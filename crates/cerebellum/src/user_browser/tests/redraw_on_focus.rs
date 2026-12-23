@@ -644,17 +644,14 @@ async fn a_missing_node_names_chromes_command_and_message_without_page_text() {
     for (message, shown) in [
         ("No node with given id found", "No node with given id found"),
         (
-            "'DOM.scrollIntoViewIfNeeded' wasn't found",
-            "'DOM.scrollIntoViewIfNeeded' wasn't found",
+            "'DOM.getContentQuads' wasn't found",
+            "'DOM.getContentQuads' wasn't found",
         ),
         (
             "Cannot access contents of url \"https://mail.example/private\"",
-            "Cannot access contents of url \"…\"",
+            "error -32000",
         ),
-        (
-            "Failed at https://mail.example/private now",
-            "Failed at [address] now",
-        ),
+        ("Failed at https://mail.example/private now", "error -32000"),
     ] {
         let page = Devices::open(|_| table(0, &devices(), None)).await;
         page.state().fail_method = Some(("DOM.getContentQuads", -32000, message.into()));

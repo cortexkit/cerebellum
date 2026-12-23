@@ -286,20 +286,6 @@ struct Claimed {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CdpError {
-    code: i64,
-    message: String,
-}
-
-impl CdpError {
-    /// Chrome looks the named node up before it does anything, so nothing ran.
-    fn is_about_a_missing_node(&self) -> bool {
-        self.message.contains("ode with given id") || self.message.contains("Node is detached")
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(untagged)]
 enum CommandResult {
     Result(Success),
@@ -1771,84 +1757,7 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
     commands
 }
 
-/// Longest Chrome error message relayed in a `cdp_error` refusal.
-const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
-
 pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
-
-/// The detail for a command the extension sent on its own, such as one that
-/// sets up the navigation guard, from what the refusal says about it.
-fn command_error(error: &Value) -> Option<Value> {
-    let method = error["method"].as_str().filter(|method| {
-        method.len() <= 64
-            && method
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
-    })?;
-    Some(cdp_error_detail(
-        method,
-        CdpError {
-            code: error["code"].as_i64()?,
-            message: error["message"].as_str()?.to_owned(),
-        },
-    ))
-}
-
-/// Take addresses and quoted text out of a Chrome message. Chrome quotes its
-/// own command and parameter names too, and those stay.
-fn withhold_page_text(message: &str) -> String {
-    let mut clean = String::new();
-    let mut rest = message;
-    while let Some(start) = rest.find(['"', '\'']) {
-        let quote = &rest[start..=start];
-        let (before, quoted) = (&rest[..start], &rest[start + 1..]);
-        clean.push_str(before);
-        clean.push_str(quote);
-        rest = quoted;
-        // An apostrophe inside a word, as in "wasn't", quotes nothing.
-        if quote == "'" && before.ends_with(char::is_alphanumeric) {
-            continue;
-        }
-        if let Some(end) = quoted.find(quote) {
-            let own = quoted[..end]
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
-            clean.push_str(if own { &quoted[..end] } else { "…" });
-            clean.push_str(quote);
-            rest = &quoted[end + 1..];
-        }
-    }
-    clean.push_str(rest);
-    clean
-        .split(' ')
-        .map(|word| {
-            if word.contains("://") || word.starts_with("www.") {
-                "[address]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Which plan command Chrome rejected, with Chrome's own error code and
-/// message, so a refused plan says what failed. CDP error messages are fixed
-/// protocol strings such as "DOM agent hasn't been enabled" and carry no page
-/// content; Chrome's optional `data` field is never relayed. A message that
-/// does not look like such a string (too long, or containing control
-/// characters) is replaced rather than passed through. The detail is part of
-/// the reply only: the journal records the outcome, not this detail.
-fn cdp_error_detail(method: &str, error: CdpError) -> Value {
-    let message = if error.message.chars().count() <= MAX_CDP_ERROR_MESSAGE_CHARS
-        && !error.message.chars().any(char::is_control)
-    {
-        withhold_page_text(&error.message)
-    } else {
-        "Chrome debugger command failed".into()
-    };
-    json!({"method":method, "code":error.code, "message":message})
-}
 
 /// The flattened DOM read used to classify and re-verify input targets.
 /// Chrome refuses `DOM.getFlattenedDocument` with "DOM agent hasn't been
@@ -4742,6 +4651,8 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 
 mod agent_enforcement;
 mod argument_text;
+mod chrome_errors;
+use chrome_errors::{cdp_error_detail, command_error, CdpError};
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;

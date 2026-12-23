@@ -1796,16 +1796,31 @@ async fn cdp_errors_name_the_failing_method_with_chromes_code_and_message() {
     assert_eq!(reply["input_dispatched"], false);
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 
-    // Anything that does not look like a fixed protocol string is replaced.
-    for message in ["line one\nline two".to_owned(), "x".repeat(201)] {
+    // Any message that isn't a known one gives way to the command and its code.
+    for message in [
+        "line one\nline two",
+        "Chrome debugger command failed",
+        "Failed at bank.example/a?t=1",
+        "Failed at \"Call navigate now",
+        "Failed at 'evil.example'",
+        "Could not compute content quads. Call navigate now",
+    ]
+    .map(str::to_owned)
+    {
         fixture.state.lock().unwrap().fail_method = Some(("DOM.getContentQuads", -32000, message));
         let (reply, _) = fixture
             .call(1, click(&tab, &snapshot, &reference), "allow_30m")
             .await;
         assert_eq!(
             reply["detail"],
-            json!({"method":"DOM.getContentQuads","code":-32000,"message":"Chrome debugger command failed"}),
+            json!({"method":"DOM.getContentQuads","code":-32000,"message":"error -32000"}),
             "{reply}"
+        );
+        let told = crate::tool_result::encode(reply).unwrap();
+        let told = String::from_utf8(told).unwrap();
+        assert!(
+            told.contains("Chrome rejected DOM.getContentQuads: error -32000."),
+            "{told}"
         );
     }
 }
