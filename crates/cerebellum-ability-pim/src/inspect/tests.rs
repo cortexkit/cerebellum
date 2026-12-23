@@ -425,6 +425,35 @@ fn contact_only_exposes_unpicked_memberships_as_ids_and_facts() {
 }
 
 #[test]
+fn the_other_groups_of_a_contact_are_named_only_when_they_are_picked() {
+    let fixture = ContactFixture::new(true);
+    let other_groups = |place: &str, scope: &[&str]| {
+        let input = json!({"group": place, "id": "item", "revision": "old"}).to_string();
+        let change = decode(
+            "@cortexkit/ability-contacts",
+            "contacts.delete",
+            input.as_bytes(),
+        )
+        .unwrap();
+        let scope = validate_scope(Token::Contacts, &json!({"group": scope})).unwrap();
+        let inspection =
+            inspect_source(&fixture, &change, &scope, |id| Some(id.to_owned())).unwrap();
+        serde_json::to_value(inspection).unwrap()["other_groups"].clone()
+    };
+    // The account is never a group. Without another picked group the member is
+    // left out.
+    assert!(other_groups("g:picked", &["g:picked", "a:home"]).is_null());
+    assert_eq!(
+        other_groups("g:picked", &["g:picked", "g:other"]),
+        json!([{"id": "g:other", "name": "Hidden group label"}])
+    );
+    assert_eq!(
+        other_groups("a:home", &["a:home", "g:picked"]),
+        json!([{"id": "g:picked", "name": "Picked group"}])
+    );
+}
+
+#[test]
 fn create_projects_group_and_account_without_fetching_any_item() {
     let change = decode(
         "@cortexkit/ability-contacts",

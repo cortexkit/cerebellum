@@ -25,6 +25,7 @@ use crate::{
     ability_changes::image::{Rule, StoredAbility},
     ability_grants::GrantRow,
     ability_helper::change_turn::{Handoff, HandoffEnd},
+    organizer_wording::WITHDRAWAL_UNCONFIRMED,
 };
 
 /// How long a withdrawal waits. An `apply` can take longer, but Settings must
@@ -32,11 +33,11 @@ use crate::{
 const WAIT: Duration = Duration::from_millis(700);
 
 /// The reply for a withdrawal that is saved while a change it covers is still
-/// running or ended with an unknown result. The wording is provisional.
+/// running or ended with an unknown result.
 pub(crate) fn unconfirmed_withdrawal() -> Value {
     json!({
         "outcome": "save_unconfirmed",
-        "message": "The permission is updated, but one change already handed over to Calendar, Contacts or Reminders may still be saved.",
+        "message": WITHDRAWAL_UNCONFIRMED,
     })
 }
 

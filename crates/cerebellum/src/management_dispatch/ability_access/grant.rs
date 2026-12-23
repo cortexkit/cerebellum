@@ -15,6 +15,7 @@ use crate::ability_grants::{
     StoreError,
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
+use crate::organizer_wording;
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
 use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
@@ -787,7 +788,7 @@ const ALL_CHATS_PICKED: &str = " (all chats)";
 /// save withdraws every Fonso's changes.
 fn summary(items: &[Listed<'_>], name: Option<&str>) -> String {
     let title = |item: &Listed<'_>| match item.changes {
-        Some(changes) => card_text::title_with_access(item.title, changes),
+        Some(changes) => organizer_wording::title_with_access(item.title, changes),
         None => item.title.into(),
     };
     let note = |item: &Listed<'_>| if item.all_chats { ALL_CHATS_PICKED } else { "" };
@@ -802,7 +803,7 @@ fn summary(items: &[Listed<'_>], name: Option<&str>) -> String {
         card_text::summary(&listed, name)
     };
     if items.iter().any(|item| item.withdraws_all_changes) {
-        summary.push_str(card_text::ALL_CHANGES_OFF);
+        summary.push_str(organizer_wording::ALL_CHANGES_OFF);
     }
     summary
 }
@@ -892,7 +893,10 @@ mod tests {
         );
         let all = ["Calendar", "Contacts", "Reminders"].map(|title| item(title, Some(true), true));
         let longest = summary(&all, None);
-        assert!(longest.ends_with(card_text::ALL_CHANGES_OFF), "{longest}");
+        assert!(
+            longest.ends_with(organizer_wording::ALL_CHANGES_OFF),
+            "{longest}"
+        );
         assert_eq!(items_that_fit(&all, None), 3);
         // The notice counts from the first item that causes it.
         let title = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  for Lin".len());
@@ -904,7 +908,7 @@ mod tests {
         let title = "y".repeat(
             CONFIRM_SUMMARY_LIMIT
                 - "Turn on  and Calendar (read only) for Lin".len()
-                - card_text::ALL_CHANGES_OFF.len(),
+                - organizer_wording::ALL_CHANGES_OFF.len(),
         );
         let items = [item(title.as_str(), None, false), items[1]];
         assert_eq!(items_that_fit(&items, Some("Lin")), 2);

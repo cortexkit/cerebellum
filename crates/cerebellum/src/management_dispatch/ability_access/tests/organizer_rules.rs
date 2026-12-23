@@ -7,10 +7,10 @@ use super::*;
 use crate::ability_changes::{
     image::Rule, store::withdrawals::unconfirmed_withdrawal, Phase, SaveError, Step,
 };
-use crate::ability_grants::card_text::{ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE};
 use crate::ability_helper::change_turn::{Handoff, HandoffEnd};
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::grant_revokes::mail_test_feed::deliver;
+use crate::organizer_wording::{ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE};
 
 const LIST_RULES: &str = crate::permissions::LIST;
 const REMOVE_RULE: &str = crate::permissions::REVOKE;

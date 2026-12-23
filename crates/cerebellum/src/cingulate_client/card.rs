@@ -221,7 +221,7 @@ pub fn ability_turn_on(
         .iter()
         .any(|operation| operation["changes"] == true)
     {
-        prompt.push(card_text::ORGANIZER_READ_ONLY.into());
+        prompt.push(crate::organizer_wording::READ_ONLY.into());
     }
     if offer.covers_a_whole_store() {
         prompt.push(card_text::specific_picks_line(title));

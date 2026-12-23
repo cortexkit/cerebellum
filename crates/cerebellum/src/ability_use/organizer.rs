@@ -28,14 +28,16 @@ use cerebellum_ability::{
     app_command::raw,
     changes::{
         self,
-        approval::{self, Decision, RuleLookup, RuleRow, RuleVersion},
+        approval::{self, Decision, Pending, RuleLookup, RuleRow, RuleVersion},
         target::{Access, AuthorizedRead, Caller, KnownBool, Subject, TargetFacts, WriteGrant},
         Change, DecodeError,
     },
     helper_server::pim_changes::{
-        ChangeRefusal, InspectReply, InspectedSubject, Inspection, PimChangeRequest,
+        expected_result, ChangeRefusal, ExpectedResult, InspectReply, InspectedSubject, Inspection,
+        PimChangeRequest,
     },
     package::Package,
+    time::SourceTimeZone,
     Token,
 };
 use serde_json::{json, Value};
@@ -63,6 +65,7 @@ use crate::{
         ChangeDeadline, ChangeStop, ChangeTurns, FrameError, InspectFrame,
     },
     management::ManagementPlane,
+    organizer_wording::preview::{Preview, PreviewError},
     Planes, TerminalArbiter,
 };
 
@@ -295,6 +298,12 @@ pub(crate) struct Admitted {
     pub(crate) decision: Decision,
     /// What the helper read, for the card and for the final comparison.
     pub(crate) inspection: Box<Inspection>,
+    /// What the card shows, the helper saves and the saved item is compared
+    /// with.
+    pub(crate) expected: ExpectedResult,
+    /// The complete text for the card. Absent when a standing rule allows the
+    /// change. It holds the person's data, so it is never stored or logged.
+    pub(crate) preview: Option<String>,
     /// The read that allows changing an existing item. Absent for a create.
     pub(crate) read: Option<AuthorizedRead>,
     pub(crate) attempt_id: String,
@@ -350,6 +359,14 @@ impl Admission {
         }
 
         let inspection = self.inspect(token, &picks).await?;
+        // The helper names only picked groups. A card never shows another name.
+        if inspection
+            .other_groups
+            .iter()
+            .any(|group| !picks.contains(&group.id))
+        {
+            return Err(Refusal::new("contact_out_of_scope"));
+        }
         let caller = Caller {
             computer: self
                 .grant
@@ -411,20 +428,29 @@ impl Admission {
             }
             Ok(decision)
         })?;
-        if let Decision::Refuse(reason) = decision {
-            return Err(refused_by_policy(
-                reason,
-                &Moment {
-                    attempt_started: true,
-                    card_shown: false,
-                    read_cut,
-                },
-            ));
-        }
+        let refuse = |reason| {
+            let moment = Moment {
+                attempt_started: true,
+                card_shown: false,
+                read_cut,
+            };
+            refused_by_policy(reason, &moment)
+        };
+        let (pending, asks) = match &decision {
+            Decision::Refuse(reason) => return Err(refuse(*reason)),
+            Decision::AskOnce { pending, .. } => (pending, true),
+            Decision::AllowedByStandingRule { pending } => (pending, false),
+        };
+        let expected = expected_result(pending.change(), &inspection).map_err(refuse)?;
+        let preview = asks
+            .then(|| preview(pending, &inspection, &expected))
+            .transpose()?;
         Ok(Admitted {
             admission: self,
             decision,
             inspection,
+            expected,
+            preview,
             read,
             attempt_id,
             clock,
@@ -510,6 +536,44 @@ impl Admission {
             InspectReply::Refused { code } => Err(refused_by_helper(code)),
         }
     }
+}
+
+/// The complete text of the card. A change that can't be shown in full is
+/// refused before anybody is asked.
+fn preview(
+    pending: &Pending,
+    inspection: &Inspection,
+    expected: &ExpectedResult,
+) -> Result<String, Refusal> {
+    let (computer, zone) = this_computer();
+    let preview = Preview {
+        change: pending.change(),
+        inspection,
+        expected,
+        sharing: pending.target().sharing(),
+        computer: computer.as_deref(),
+        zone: SourceTimeZone::from_iana_name(zone.as_deref()).ok(),
+    };
+    preview.text().map_err(|error| {
+        Refusal::new(match error {
+            PreviewError::TooLarge => "preview_too_large",
+            PreviewError::Unknown => "item_unverifiable",
+        })
+    })
+}
+
+/// The name and the time zone of this computer.
+#[cfg(target_os = "macos")]
+fn this_computer() -> (Option<String>, Option<String>) {
+    let name = cerebellum_macos::host_name()
+        .map(|name| name.strip_suffix(".local").unwrap_or(&name).to_owned());
+    (name, cerebellum_macos::system_time_zone_name())
+}
+
+/// Changes are served only on macOS. Elsewhere only tests get here.
+#[cfg(not(target_os = "macos"))]
+fn this_computer() -> (Option<String>, Option<String>) {
+    (None, Some("UTC".into()))
 }
 
 fn next_attempt_id() -> String {

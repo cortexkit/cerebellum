@@ -321,6 +321,14 @@ fn operation_allows_standing(operation: Operation) -> bool {
 }
 
 impl Pending {
+    pub fn change(&self) -> &Change {
+        &self.change
+    }
+
+    pub fn target(&self) -> &ValidatedTarget {
+        &self.target
+    }
+
     /// The version of the standing rule that allows this change. `None` for a
     /// change that needs an answer.
     pub fn rule_version(&self) -> Option<RuleVersion> {

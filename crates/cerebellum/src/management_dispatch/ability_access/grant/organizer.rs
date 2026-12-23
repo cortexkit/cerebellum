@@ -10,11 +10,11 @@ use crate::ability_changes::store::{
     LoadError, StoreState,
 };
 use crate::ability_grants::{
-    card_text::SAVE_UNCONFIRMED,
     settings_save::{OrganizerItem, SavedAccess, Settling},
     turn_on::AbilityVersion,
     AbilityGrants, GrantRow, StoreError,
 };
+use crate::organizer_wording::SAVE_UNCONFIRMED;
 
 /// One such ability of a save, as it was before the confirmation.
 #[derive(Clone, Copy)]

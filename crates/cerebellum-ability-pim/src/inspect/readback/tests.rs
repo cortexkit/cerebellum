@@ -47,6 +47,7 @@ fn inspection(subject: InspectedSubject) -> Inspection {
             account: Text::new(None),
             name_unique: KnownBool::Unknown,
         },
+        other_groups: Vec::new(),
     }
 }
 

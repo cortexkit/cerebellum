@@ -14,7 +14,7 @@ use cerebellum_core::format_floor::{module_directory, ABILITY_CHANGES_TREE};
 use std::sync::mpsc as std_mpsc;
 
 pub(super) const CALENDAR: &str = ABILITY;
-const NOTICE: &str = crate::ability_grants::card_text::ALL_CHANGES_OFF;
+const NOTICE: &str = crate::organizer_wording::ALL_CHANGES_OFF;
 
 pub(super) struct Rig {
     pub(super) f: Fixture,
