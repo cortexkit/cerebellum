@@ -372,6 +372,8 @@ impl Planes {
             health,
             catalog: None,
             permission_setup: Arc::default(),
+            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+            permission_notices: Arc::default(),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -554,6 +556,8 @@ impl Clone for Planes {
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
             permission_setup: Arc::clone(&self.permission_setup),
+            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+            permission_notices: Arc::clone(&self.permission_notices),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),
