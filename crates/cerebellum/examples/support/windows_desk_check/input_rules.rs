@@ -15,12 +15,14 @@ pub(super) const PERSON_BOUND: Duration = Duration::from_secs(60);
 
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 17] = [
+pub(super) const ROWS: [&str; 19] = [
     "I.front",
     "I.type.front",
+    "I.type.behind.first",
     "I.type.behind",
     "I.type.long",
     "I.type.password",
+    "I.type.password.behind",
     "I.keys",
     "I.keys.behind",
     "I.keys.refused",
@@ -145,6 +147,29 @@ pub(super) fn typed_problems(seen: &Seen<'_>, field: &str, text: &str) -> Proble
         "reply_does_not_promise_the_text",
     );
     check(&mut problems, field == text, "field_holds_another_text");
+    common(&mut problems, seen);
+    problems
+}
+
+/// The first text for an app that is behind goes nowhere: the conversation
+/// hasn't been told yet which field has the focus. The reply names it.
+pub(super) fn first_behind_problems(seen: &Seen<'_>, field: &str) -> Problems {
+    let mut problems = Problems::new();
+    let reply = seen.reply;
+    check(
+        &mut problems,
+        reply["outcome"] == "focus_not_known" && reply["effect_status"] == "not_dispatched",
+        "not_refused_for_an_unknown_field",
+    );
+    check(
+        &mut problems,
+        reply["remedy"].as_str().is_some_and(|remedy| {
+            remedy.starts_with("Nothing was typed. Text would go into ")
+                && remedy.contains("call type again")
+        }),
+        "reply_does_not_name_the_field",
+    );
+    check(&mut problems, field.is_empty(), "something_arrived");
     common(&mut problems, seen);
     problems
 }
@@ -433,6 +458,7 @@ mod tests {
             long.len()
         );
         assert!(long.is_ascii());
+        assert!(PERSON_BOUND <= Duration::from_secs(60));
     }
 
     #[test]
@@ -454,6 +480,10 @@ mod tests {
         assert_eq!(
             (times.times, times.longest, times.total),
             (3, ms(30), ms(45))
+        );
+        assert_eq!(
+            times.describe(),
+            "fixture_front_times=3 fixture_front_longest_ms=30 fixture_front_total_ms=45"
         );
     }
 
@@ -488,6 +518,34 @@ mod tests {
         assert_eq!(
             typed_problems(&stuck, SENTENCE, SENTENCE),
             ["a_key_stayed_down"]
+        );
+    }
+
+    #[test]
+    fn windows_desk_first_text_behind_must_only_name_the_field() {
+        let mut reply = json!({
+            "outcome": "focus_not_known",
+            "effect_status": "not_dispatched",
+            "remedy": "Nothing was typed. Text would go into ab12, text field. If that's the right field, call type again. If not, use write_text with the field's element ID.",
+        });
+        assert!(first_behind_problems(&seen(&reply), "").is_empty());
+        assert_eq!(
+            first_behind_problems(&seen(&reply), "G"),
+            ["something_arrived"]
+        );
+        let mut away = seen(&reply);
+        away.front = [Some(7), Some(8)];
+        assert_eq!(first_behind_problems(&away, ""), ["front_not_given_back"]);
+        reply["effect_status"] = json!("effect_indeterminate");
+        assert_eq!(
+            first_behind_problems(&seen(&reply), ""),
+            ["not_refused_for_an_unknown_field"]
+        );
+        reply["effect_status"] = json!("not_dispatched");
+        reply["remedy"] = json!("Call read_state.");
+        assert_eq!(
+            first_behind_problems(&seen(&reply), ""),
+            ["reply_does_not_name_the_field"]
         );
     }
 

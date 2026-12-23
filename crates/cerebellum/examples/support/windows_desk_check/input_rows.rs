@@ -288,10 +288,12 @@ async fn open_and_check(run: &mut Run, probe: &Probe, owed: &mut Owed) -> Result
 impl Desk<'_> {
     async fn all_rows(&mut self) -> Result<()> {
         self.typed("I.type.front", SENTENCE, false).await?;
+        self.first_behind().await?;
         self.typed("I.type.behind", SENTENCE, true).await?;
         let long = rules::long_text();
         self.typed("I.type.long", &long, true).await?;
-        self.password().await?;
+        self.password("I.type.password", false).await?;
+        self.password("I.type.password.behind", true).await?;
         self.keys("I.keys", false).await?;
         self.keys("I.keys.behind", true).await?;
         self.blocked_chord().await?;
@@ -341,6 +343,18 @@ impl Desk<'_> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok(())
+    }
+
+    /// Place the fixture and read it, as an agent does. Without the read the
+    /// product takes a window that came forward or went back for the person's
+    /// doing and refuses. Returns the element the read shows as focused.
+    async fn place_and_read(&mut self, behind: bool) -> Result<Value> {
+        self.place(behind).await?;
+        // The frame hands the focus to its field as it comes forward.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let args = json!({"target": self.target});
+        let read = self.call("computer.read_state", args, false).await?;
+        Ok(read.reply["focused_element_id"].clone())
     }
 
     /// What Windows says about the focus of the fixture's thread. The product
@@ -399,7 +413,7 @@ impl Desk<'_> {
 
     async fn typed(&mut self, id: &str, text: &str, behind: bool) -> Result<()> {
         self.window.reset(&self.child, false)?;
-        self.place(behind).await?;
+        self.place_and_read(behind).await?;
         let focus = self.native_focus();
         let args = json!({"target": self.target, "text": text});
         let call = self.call("computer.type", args, true).await?;
@@ -416,11 +430,33 @@ impl Desk<'_> {
         )
     }
 
-    async fn password(&mut self) -> Result<()> {
+    /// The first text for the app while it is behind. Nothing has named its
+    /// text field to this conversation yet: reads before this one saw the app
+    /// without a focus, or in front, where typing doesn't ask.
+    async fn first_behind(&mut self) -> Result<()> {
+        self.window.reset(&self.child, false)?;
+        // A read of the app behind shows no focus, so no field is known.
+        let read_focus = self.place_and_read(true).await?;
+        let focus = self.native_focus();
+        let args = json!({"target": self.target, "text": SENTENCE});
+        let call = self.call("computer.type", args, true).await?;
+        let field = self.window.text(&self.child)?;
+        let problems = rules::first_behind_problems(&call.seen(), &field);
+        self.row(
+            "I.type.behind.first",
+            &problems,
+            format!(
+                "focus_in_the_read={read_focus} field={field:?} remedy={} {focus} {}",
+                call.reply["remedy"],
+                call.describe()
+            ),
+        )
+    }
+
+    async fn password(&mut self, id: &str, behind: bool) -> Result<()> {
         self.window.reset(&self.child, true)?;
         self.place(false).await?;
-        // The frame moves the focus to the password field as it comes forward.
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.place_and_read(behind).await?;
         let before = self.window.password_changes()?;
         let args = json!({"target": self.target, "text": "not a secret"});
         let call = self.call("computer.type", args, true).await?;
@@ -434,14 +470,14 @@ impl Desk<'_> {
             call.describe()
         );
         self.window.reset(&self.child, false)?;
-        self.row("I.type.password", &problems, detail)
+        self.row(id, &problems, format!("behind={behind} {detail}"))
     }
 
     async fn keys(&mut self, id: &str, behind: bool) -> Result<()> {
         const TEXT: &str = "abcdef";
         self.window.reset(&self.child, false)?;
         self.window.set_text(&self.child, TEXT)?;
-        self.place(behind).await?;
+        self.place_and_read(behind).await?;
         let mut problems = Problems::new();
         let mut details = Vec::new();
         for (keys, wanted) in [
@@ -495,7 +531,7 @@ impl Desk<'_> {
     /// Type a long text again and again until somebody outside presses a key
     /// or moves the mouse in the middle of one.
     async fn person(&mut self, id: &str, what: &str, text: &str) -> Result<()> {
-        self.place(true).await?;
+        self.place_and_read(true).await?;
         let real = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&real);
         let wants_key = what == "key";
@@ -537,6 +573,8 @@ impl Desk<'_> {
                         "  {id} text {texts} didn't finish by itself: {}",
                         call.describe()
                     ))?;
+                    // The input between two texts can have changed the app.
+                    self.place_and_read(true).await?;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;

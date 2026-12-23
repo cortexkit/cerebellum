@@ -598,6 +598,16 @@ mod tests {
             while_locked: 0,
         };
         for call in unlocked_calls() {
+            assert_eq!(
+                call.needs_idle(),
+                matches!(
+                    call.name(),
+                    "computer.type"
+                        | "computer.keys"
+                        | "computer.takeover_move"
+                        | "computer.takeover_scroll"
+                )
+            );
             let after = before.after(call);
             assert!(unlocked_problems(call, &done, true, before, after).is_empty());
             assert!(!unlocked_problems(call, &refusal(), true, before, after).is_empty());

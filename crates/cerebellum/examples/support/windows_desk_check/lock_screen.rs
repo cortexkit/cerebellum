@@ -336,7 +336,16 @@ impl Desk<'_> {
             };
             let before = self.counts()?;
             let began = Instant::now();
-            let (reply, cards) = served(self.run, self.probe, call.name(), arguments).await;
+            let (mut reply, mut cards) =
+                served(self.run, self.probe, call.name(), arguments.clone()).await;
+            // The first text for an app that is behind only learns which field
+            // would get it. The second one is the call to judge.
+            let field_named_first = reply["outcome"] == "focus_not_known";
+            if field_named_first && self.counts()? == before {
+                super::input_rows::idle().await;
+                let again = served(self.run, self.probe, call.name(), arguments).await;
+                (reply, cards) = (again.0, cards + again.1);
+            }
             let elapsed_ms = began.elapsed().as_millis();
             steps.absorb(self.run);
             let after = self.settled_counts(before.after(call)).await?;
@@ -372,7 +381,7 @@ impl Desk<'_> {
                 &id,
                 &problems,
                 format_args!(
-                    "call={} outcome={} reason={} cards={cards} front={front} idle_before_ms={idle_ms:?} fixture_before={before:?} fixture_after={after:?} elapsed_ms={elapsed_ms}",
+                    "call={} outcome={} reason={} cards={cards} front={front} field_named_first={field_named_first} idle_before_ms={idle_ms:?} fixture_before={before:?} fixture_after={after:?} elapsed_ms={elapsed_ms}",
                     call.name(), reply["outcome"], reason(&reply)
                 ),
                 steps,
