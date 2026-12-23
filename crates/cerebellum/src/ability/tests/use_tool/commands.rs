@@ -1,15 +1,14 @@
 use super::*;
-#[cfg(app_commands_reviewed)]
-use crate::journal::call_records::CallState;
 use crate::{
-    ability::MAIL_DRAFTS,
-    ability_use::host_command::{Outcome, TestAdapter},
-    journal::call_records::Lookup,
-    test_support::HANG_GUARD,
-    TerminalArbiter,
+    ability::MAIL_DRAFTS, ability_use::host_command::TestAdapter, journal::call_records::Lookup,
+    test_support::HANG_GUARD, TerminalArbiter,
 };
+#[cfg(app_commands_reviewed)]
+use crate::{ability_use::host_command::Outcome, journal::call_records::CallState};
 use cerebellum_ability::package::builtin_mail_drafts_manifest;
-use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(app_commands_reviewed)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 
 // Without Mail's own review key, a build refuses every Mail command.

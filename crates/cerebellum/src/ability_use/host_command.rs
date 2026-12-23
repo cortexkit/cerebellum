@@ -12,7 +12,10 @@ use super::{audit_identity, refusal, Audit, Call, Failure};
 
 #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
 pub(crate) mod mail;
-#[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+#[cfg(any(
+    target_os = "macos",
+    all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+))]
 use crate::photoshop_export::command as photoshop;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
@@ -44,13 +47,19 @@ pub(crate) struct Context {
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     _running: crate::agent_data::released::Hold,
     /// Only an export uses this.
-    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
     pub(crate) mark_right: Arc<photoshop::MarkRight>,
     #[cfg(all(test, any_app_commands_reviewed))]
     pub(crate) test_checks: mail::TestChecks,
 }
 
-#[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+#[cfg(any(
+    target_os = "macos",
+    all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+))]
 impl Context {
     /// The permission, the connection, a stop and the call's own time. An error
     /// is the code to refuse with.
@@ -92,7 +101,10 @@ pub(crate) enum Outcome {
     SendUncertain,
     #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
     MailRefused(mail::Refusal),
-    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
     Photoshop(photoshop::Answer),
 }
 
@@ -107,7 +119,10 @@ impl Outcome {
             Self::DraftUncertain | Self::SendUncertain => "uncertain",
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
-            #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+            ))]
             Self::Photoshop(answer) => answer.code(),
         }
     }
@@ -141,7 +156,10 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
-            #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+            #[cfg(any(
+                target_os = "macos",
+                all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+            ))]
             Self::Photoshop(answer) => answer.reply(),
         };
         if !recorded {
@@ -219,12 +237,18 @@ pub(super) async fn invoke(
         send,
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
-        #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+        #[cfg(any(
+            target_os = "macos",
+            all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+        ))]
         mark_right: Default::default(),
         #[cfg(all(test, any_app_commands_reviewed))]
         test_checks: Default::default(),
     };
-    #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+    #[cfg(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    ))]
     let mark_right = Arc::clone(&context.mark_right);
     let browser = Arc::clone(&call.planes.browser);
     let identity = audit_identity(call.facts);
@@ -276,7 +300,10 @@ pub(super) async fn invoke(
         // The thread that saves a picture can outlive the worker. If it hasn't
         // committed yet, this keeps it from ever doing so. No other command
         // uses this right, so taking it away changes nothing for them.
-        #[cfg(any(target_os = "macos", all(test, unix, photoshop_export_reviewed)))]
+        #[cfg(any(
+            target_os = "macos",
+            all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+        ))]
         Err(_) if !mark_right.take_away() => {
             Outcome::Photoshop(photoshop::Answer::Uncertain).reply(false)
         }

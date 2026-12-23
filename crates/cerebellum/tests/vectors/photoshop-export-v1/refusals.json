@@ -1,0 +1,536 @@
+[
+  {
+    "reply": {
+      "message": "Photoshop isn't open. Open it and the document first.",
+      "outcome": "photoshop_not_running"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Two copies of Photoshop are open. Ask the person to close one.",
+      "outcome": "photoshop_several_copies"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "The open Photoshop couldn't be verified as Adobe's, so it wasn't asked. Tell the person.",
+      "outcome": "photoshop_identity_refused"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop was closed or restarted. List the documents again.",
+      "outcome": "photoshop_restarted"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop is busy. It may be showing a dialog. Look at it, then try again.",
+      "outcome": "photoshop_busy"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop didn't finish in time. Try again once, then tell the person.",
+      "outcome": "expired"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "error": -50,
+      "message": "Photoshop couldn't list its open documents. Look at Photoshop for a message, then try again.",
+      "outcome": "photoshop_failed"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop couldn't list its open documents. Look at Photoshop for a message, then try again.",
+      "outcome": "photoshop_failed"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Alfonso needs permission to control Photoshop. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Photoshop is listed under Browser and Computer Use or ck-cerebellum, turn it on.",
+      "outcome": "automation_permission_required"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "outcome": "cancelled"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "outcome": "withdrawn"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "documents",
+        "input": {}
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop isn't open. Open it and the document first.",
+      "outcome": "photoshop_not_running"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Two copies of Photoshop are open. Ask the person to close one.",
+      "outcome": "photoshop_several_copies"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "The open Photoshop couldn't be verified as Adobe's, so it wasn't asked. Tell the person.",
+      "outcome": "photoshop_identity_refused"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop was closed or restarted. List the documents again.",
+      "outcome": "photoshop_restarted"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop is busy. It may be showing a dialog. Look at it, then try again.",
+      "outcome": "photoshop_busy"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop didn't finish in time. No picture was saved. Try again once, then tell the person.",
+      "outcome": "expired"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "error": -50,
+      "message": "Photoshop couldn't export this document. Look at Photoshop for a message, then try again.",
+      "outcome": "photoshop_failed"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop couldn't export this document. Look at Photoshop for a message, then try again.",
+      "outcome": "photoshop_failed"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Alfonso needs permission to control Photoshop. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Photoshop is listed under Browser and Computer Use or ck-cerebellum, turn it on.",
+      "outcome": "automation_permission_required"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "outcome": "cancelled"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "outcome": "withdrawn"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "That document isn't open anymore. List the documents again.",
+      "outcome": "document_not_open"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205120,
+          "format": "png"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "detail": {
+        "field": "/name",
+        "reason_code": "name_invalid"
+      },
+      "message": "Use a name of at most 1,024 UTF-8 bytes, without / or \\. It cannot be . or .., or end in .png, .jpg or .jpeg.",
+      "outcome": "ability_input_invalid"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster/"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Another export is still running. Try again later.",
+      "outcome": "export_waiting"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "This document exports as several files. Use Photoshop's own export instead.",
+      "outcome": "export_several_files"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "The picture is larger than 200 MiB. No picture was saved. Try JPEG, or tell the person.",
+      "outcome": "export_too_large"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Photoshop didn't produce a usable picture. No picture was saved. Try again once, then tell the person.",
+      "outcome": "export_invalid"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "Pictures › Alfonso already has too many pictures with this name. Choose another name.",
+      "outcome": "export_names_taken"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "message": "The picture couldn't be saved to Pictures › Alfonso. Ask the person to check that folder and the free space.",
+      "outcome": "picture_not_saved"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  },
+  {
+    "reply": {
+      "outcome": "internal_error"
+    },
+    "request": {
+      "arguments": {
+        "ability": "@cortexkit/ability-photoshop-export",
+        "action": "export",
+        "input": {
+          "document": 734205118,
+          "format": "png",
+          "name": "Tide Table Poster"
+        }
+      },
+      "call_key": "sample-call",
+      "name": "ability_use"
+    }
+  }
+]

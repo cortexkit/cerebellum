@@ -12,6 +12,11 @@
 //! which decides against a withdrawal, the end of the time and a lost worker.
 //! Only after the mark does the picture get its final name.
 
+#![cfg_attr(
+    not(any(test, target_os = "macos")),
+    allow(dead_code, reason = "a pretend Photoshop doesn't fail in every way")
+)]
+
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -303,11 +308,11 @@ pub(crate) struct Surroundings {
     /// The time an export has from its start, waiting for its turn included.
     pub(crate) time: Duration,
     /// Runs on the export's own thread at each of these moments.
-    #[cfg(all(test, photoshop_export_reviewed))]
+    #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
     pub(crate) watch: Option<Arc<dyn Fn(Moment) + Send + Sync>>,
 }
 
-#[cfg(all(test, photoshop_export_reviewed))]
+#[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Moment {
     BeforeBlock,
@@ -319,7 +324,7 @@ pub(crate) enum Moment {
     Renaming(String),
 }
 
-#[cfg(all(test, photoshop_export_reviewed))]
+#[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
 impl Surroundings {
     fn reached(&self, moment: Moment) {
         if let Some(watch) = &self.watch {
@@ -511,7 +516,7 @@ fn save_picture<P: Photoshop>(
     }
     let staged = folder.take().map_err(Refusal::from).and_then(|picture| {
         let before_block = || {
-            #[cfg(all(test, photoshop_export_reviewed))]
+            #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
             surroundings.reached(Moment::BeforeBlock);
             asking.check_stop()
         };
@@ -522,18 +527,18 @@ fn save_picture<P: Photoshop>(
     folder.remove();
     let staged = staged?;
 
-    #[cfg(all(test, photoshop_export_reviewed))]
+    #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
     surroundings.reached(Moment::Staged);
 
     let names = picture_file_names(source, format);
-    #[cfg(all(test, photoshop_export_reviewed))]
+    #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
     let names = names.inspect(|name| surroundings.reached(Moment::Renaming(name.clone())));
     let published = staged.publish(names, || {
         asking.take_gate()?;
-        #[cfg(all(test, photoshop_export_reviewed))]
+        #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
         surroundings.reached(Moment::GateTaken);
         asking.mark()?;
-        #[cfg(all(test, photoshop_export_reviewed))]
+        #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
         surroundings.reached(Moment::Marked);
         Ok::<_, Refusal>(())
     })?;
@@ -717,7 +722,7 @@ fn withdrawn() -> Refusal {
 
 /// Remove what exports of an earlier run left behind more than an hour ago. A
 /// thread of its own does it, so that a slow disk doesn't delay the caller.
-#[cfg(photoshop_export_reviewed)]
+#[cfg(all(photoshop_export_reviewed, any(test, target_os = "macos")))]
 pub(crate) fn clean_up(
     temporary: PathBuf,
     home: PathBuf,
@@ -760,7 +765,7 @@ mod native {
             home,
             turn: Arc::clone(&TURN),
             time: EXPORT_TIME,
-            #[cfg(all(test, photoshop_export_reviewed))]
+            #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
             watch: None,
         };
         super::export(context, request, surroundings, find).await

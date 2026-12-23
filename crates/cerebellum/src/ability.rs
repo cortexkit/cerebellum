@@ -310,7 +310,7 @@ impl Default for AbilityPlane {
 }
 
 impl AbilityPlane {
-    #[cfg(app_commands_test_support)]
+    #[cfg(any(app_commands_test_support, all(unix, feature = "test-support")))]
     pub(crate) fn for_mail_privacy_test() -> Self {
         Self::new(
             Platform::MacOs,

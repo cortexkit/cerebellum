@@ -238,6 +238,13 @@ standalone_sources = {
         "lib.rs", "management_dispatch/email*", "email_rules*", "ability/*", "ability_use/*",
         "ability_runtime/*", "cingulate_client/*", "test_support*",
     ),
+    # The same for the Photoshop commands, with the samples of their replies. It
+    # needs only the test-support feature, and checks in each build that Mail
+    # and Photoshop answer exactly with their own review key.
+    "photoshop_privacy": (
+        "lib.rs", "photoshop_export/*", "management_dispatch/ability_access*", "ability/*",
+        "ability.rs", "ability_grants/*", "ability_use*", "cingulate_client/*", "test_support*",
+    ),
     "manifest_flag": (
         "lib.rs", "main.rs", "manifest.rs", "browser_config.rs", "flat_tools.rs",
         "content_named_fixture.rs",
