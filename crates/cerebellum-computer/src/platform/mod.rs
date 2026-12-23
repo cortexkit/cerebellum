@@ -2260,6 +2260,16 @@ pub trait FrontedDispatchHooks: Send {
         host: Box<dyn FrontingRestoreHost>,
         gate: &std::sync::Arc<crate::dispatch::CutoffGate>,
     ) -> bool;
+    /// The first front only measured the restore, and the bracket wants the
+    /// one further front a call may have (the dispatch module's
+    /// `second_front` has the order of steps). `true` promises that the first
+    /// restore is confirmed with nothing pending, that the fronting lock is
+    /// held again, and that the action's approval was checked again now; the
+    /// next [`Self::register`] then replaces the finished obligation. The
+    /// default refuses.
+    fn prepare_second_front(&mut self) -> bool {
+        false
+    }
     /// The front request is about to be made at `front_instant_ms` on the
     /// bracket's clock. `false` when cleanup already stopped the front.
     fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool;
@@ -2329,6 +2339,9 @@ struct HookedHost<'a, H> {
     registration: Registration,
     dispatching: bool,
     decided: Option<HookedRestore>,
+    /// The decision of a first front that only measured the restore, once
+    /// the call went on. Set, it also rules out a third front.
+    measured: Option<HookedRestore>,
     /// The bracket's bound.
     bound_ms: u64,
     cutoff: std::sync::Arc<crate::dispatch::CutoffGate>,
@@ -2417,8 +2430,10 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
                     .map_or(stamped, |at| at.max(stamped))
             });
             if self.registration != Registration::NotYet {
-                // One temporary front per call: a later chunk is not
-                // fronted again under the same obligation.
+                // One temporary front per obligation: a later chunk is not
+                // fronted again under it. Going on after a front that only
+                // measured the restore starts a new one first; see
+                // `prepare_second_front`.
                 return false;
             }
             let Some(Some(previous)) = self.previous else {
@@ -2523,6 +2538,37 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
     }
     fn before_front(&mut self) -> Result<(), SequencePostFailure> {
         self.inner.before_front()
+    }
+    fn prepare_second_front(&mut self) -> bool {
+        self.returned();
+        let finished = self.registration == (Registration::Registered { prevented: false })
+            && self.measured.is_none();
+        let Some(decided) = self.decided.filter(|decided| {
+            finished
+                && decided.restore == crate::dispatch::RestoreStatus::Restored
+                && !decided.person_input_during_fronting
+                && !decided.input_coverage_unavailable
+        }) else {
+            return false;
+        };
+        if !self.hooks.prepare_second_front() {
+            return false;
+        }
+        // The first front's gate is spent and its obligation settled. The
+        // bracket's next frontmost read names the application to put back.
+        self.measured = Some(decided);
+        self.decided = None;
+        self.registration = Registration::NotYet;
+        self.previous = None;
+        self.target_cap = None;
+        self.cutoff = std::sync::Arc::new(crate::dispatch::CutoffGate::new());
+        true
+    }
+    fn observer_evidence(
+        &mut self,
+        tap: &Self::Tap,
+    ) -> Option<crate::dispatch::MarkerTailEvidence> {
+        self.inner.observer_evidence(tap)
     }
     fn measured_restore_latency_ms(&mut self) -> Option<u64> {
         self.inner.measured_restore_latency_ms()
@@ -2705,6 +2751,7 @@ pub(crate) fn run_hooked_fronted_with_predictor<
         registration: Registration::NotYet,
         dispatching: false,
         decided: None,
+        measured: None,
         bound_ms: plan.maximum_interval_ms,
         cutoff: std::sync::Arc::new(crate::dispatch::CutoffGate::new()),
         target_cap: None,
@@ -2743,7 +2790,10 @@ pub(crate) fn run_hooked_fronted_with_predictor<
                     hooked.decided = Some(hooked.hooks.decide_restore());
                 }
             }
-            outcome.report.restore = RestoreStatus::NotNeeded;
+            // A first front that only measured was made and put back.
+            outcome.report.restore = hooked
+                .measured
+                .map_or(RestoreStatus::NotNeeded, |measured| measured.restore);
             outcome.report.stop = Some(BracketStop::Cancelled);
             outcome.deferred_restore = None;
         }

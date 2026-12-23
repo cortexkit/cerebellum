@@ -453,6 +453,66 @@ pub fn take_fronting_timings() -> Vec<FrontingTiming> {
     crate::terminal_arbiter::probe_timing::take_timings()
 }
 
+/// One look of the wait that follows a press on a menu item: when it was
+/// taken, what it showed apart from the item's menu, and whether it ended the
+/// wait. It holds text of the application, so it is kept only while a probe
+/// that owns the pressed document asks for it.
+#[derive(Debug, Clone)]
+pub struct MenuLook {
+    pub began: std::time::Instant,
+    pub took: Duration,
+    /// Something outside the menu differed from the read before the press.
+    pub differs: bool,
+    pub differences: Vec<cerebellum_computer::app_state::session::BesideDifference>,
+    /// How many elements outside the menu the read had.
+    pub lines: usize,
+    pub menu_open: bool,
+    /// What the pressed item said in the read before the press.
+    pub item_before: String,
+    /// What it says now.
+    pub item_line: Option<String>,
+    /// The look before showed exactly the same.
+    pub same_as_before: bool,
+    /// Why the wait ended with this look, when it did.
+    pub ended: Option<&'static str>,
+}
+
+impl MenuLook {
+    /// A last read that the deadline cut short, so the look before it counts.
+    pub(crate) fn cut_short(began: std::time::Instant, item_before: &str) -> Self {
+        Self {
+            began,
+            took: began.elapsed(),
+            differs: false,
+            differences: Vec::new(),
+            lines: 0,
+            menu_open: false,
+            item_before: item_before.to_owned(),
+            item_line: None,
+            same_as_before: false,
+            ended: Some("cut_short"),
+        }
+    }
+}
+
+static MENU_LOOKS: std::sync::Mutex<Option<Vec<MenuLook>>> = std::sync::Mutex::new(None);
+
+/// Keep the looks of the waits that begin from now on.
+pub fn begin_menu_looks() {
+    *MENU_LOOKS.lock().unwrap() = Some(Vec::new());
+}
+
+/// The looks since [`begin_menu_looks`], and keep no more.
+pub fn take_menu_looks() -> Vec<MenuLook> {
+    MENU_LOOKS.lock().unwrap().take().unwrap_or_default()
+}
+
+pub(crate) fn note_menu_look(look: impl FnOnce() -> MenuLook) {
+    if let Some(looks) = MENU_LOOKS.lock().unwrap().as_mut() {
+        looks.push(look());
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 pub struct PictureBracketProbe {

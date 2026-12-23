@@ -58,6 +58,8 @@ pub(super) fn settle(
         if person_acted() {
             return None;
         }
+        #[cfg(feature = "desk-probe")]
+        let began = Instant::now();
         let item_line = pressed_element_now(source, grant, settle.pressed.handle, deadline)
             .map(|item| menu_item_line(&item));
         let seen = SeenMarks::read(source, grant);
@@ -77,7 +79,13 @@ pub(super) fn settle(
         let read = match raw {
             Ok(read) if !(settle.fronted && read.limits_hit.any()) => read,
             Err(_) if !(settle.fronted && at_deadline) => return None,
-            _ => return previous.map(|look| settle.finish(look, End::CutShort)),
+            _ => {
+                #[cfg(feature = "desk-probe")]
+                crate::desk_probe::note_menu_look(|| {
+                    crate::desk_probe::MenuLook::cut_short(began, &settle.menu.line)
+                });
+                return previous.map(|look| settle.finish(look, End::CutShort));
+            }
         };
         let beside = sessions.look_beside_menu(conversation_key, grant, &read, &settle.menu);
         let look = Look {
@@ -90,6 +98,25 @@ pub(super) fn settle(
             && previous.as_ref().is_some_and(|previous| {
                 previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
             });
+        #[cfg(feature = "desk-probe")]
+        crate::desk_probe::note_menu_look(|| crate::desk_probe::MenuLook {
+            began,
+            took: began.elapsed(),
+            differs: look.beside.differs,
+            differences: look.beside.differences.clone(),
+            lines: look.beside.lines.len(),
+            menu_open: look.beside.open,
+            item_before: settle.menu.line.clone(),
+            item_line: look.item_line.clone(),
+            same_as_before: previous.as_ref().is_some_and(|previous| {
+                previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
+            }),
+            ended: if stopped_changing {
+                Some("stable")
+            } else {
+                at_deadline.then_some("deadline")
+            },
+        });
         if stopped_changing {
             return Some(settle.finish(look, End::Stable));
         }
