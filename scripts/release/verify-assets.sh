@@ -19,9 +19,9 @@ case ${1:-} in
   --tag-revision)
     tag=${2:?missing release tag}
     repo=${GITHUB_REPOSITORY:?missing GitHub repository}
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
     ref=$(gh api "repos/$repo/git/ref/tags/$tag")
-    [[ $(jq -er .ref <<< "$ref") == "refs/tags/$tag" ]]
+    [[ $(jq -er .ref <<< "$ref") == "refs/tags/$tag" ]] || exit 1
     # Follow annotated tags through Git's tag objects, without resolving a same-named branch.
     object=$(jq -ce .object <<< "$ref")
     for ((depth=0; depth<8; depth++)); do

@@ -1,7 +1,7 @@
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { debuggerError } from "./command-errors.mjs";
 import { NavigationBlock } from "./navigation-guard.mjs";
-import { EXTENSION_REVISION } from "./revision.mjs";
+import { ServiceContract } from "./contract.mjs";
 
 export const NATIVE_HOST = "com.cortexkit.cerebellum";
 export const MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -32,6 +32,7 @@ export class NativeBridge {
     this.agent = agent;
     this.port = null;
     this.epoch = null;
+    this.contract = null;
     this.entries = new Map();
     this.highestId = 0;
   }
@@ -54,7 +55,8 @@ export class NativeBridge {
           clearTimeout(helloTimer);
           this.epoch = frame.epoch;
           this.highestId = 0;
-          this.agent.connect(frame.epoch);
+          this.contract = new ServiceContract();
+          this.agent.connect(frame.epoch, this.contract);
         } else if (frame.type === "host_refused") {
           this.drop(port);
         } else if (frame.type === "relay" && this.epoch !== null) {
@@ -74,6 +76,7 @@ export class NativeBridge {
     if (this.port !== port) return;
     this.port = null;
     this.epoch = null;
+    this.contract = null;
     for (const entry of this.entries.values()) {
       entry.cancelled = true;
       if (entry.state) entry.state.cancelled = true;
@@ -106,11 +109,17 @@ export class NativeBridge {
       void this.agent.goodbye(body.route).catch(() => this.drop());
       return;
     }
-    if (message.id === 0) return;
+    if (message.id === 0) {
+      // A later service may send further kinds of messages or members here.
+      // Ignore those, so that it can still work with this extension.
+      if (body.type === "contract") this.contract.named(body.revision);
+      return;
+    }
     if (body.type === "attach") {
       if (message.id <= this.highestId) return;
       this.highestId = message.id;
-      const entry = { id: message.id, epoch: message.epoch, route: body.route, cancelled: false, ended: false, phase: "attaching" };
+      this.contract.fix();
+      const entry = { id: message.id, epoch: message.epoch, contract: this.contract, route: body.route, cancelled: false, ended: false, phase: "attaching" };
       this.entries.set(entry.id, entry);
       // The bridge owns queue order. Refuse overlapping actions rather than
       // creating a second extension queue whose deadlines could hide a hang.
@@ -121,7 +130,7 @@ export class NativeBridge {
         entry.state = state;
         if (entry.cancelled || this.epoch !== entry.epoch) { await this.cancel(entry); return; }
         entry.phase = "attached";
-        this.post(entry, { type: "attached", extension_revision: EXTENSION_REVISION });
+        this.post(entry, { type: "attached", extension_revision: entry.contract.answered });
         entry.timer = setTimeout(() => { void this.refuse(entry, new Refusal("dispatch_deadline")); }, DEADLINES.dispatch);
       }).catch(error => { void this.refuse(entry, error); });
       return;
@@ -163,8 +172,8 @@ export class NativeBridge {
       // An error without a reason comes from Chrome, outside the plan's own steps.
       if (!error.reason && error.commandMethod) detail = { ...detail, command_error: { method: error.commandMethod, ...debuggerError(error) } };
       // Every refusal carries the contract revision, so cerebellum can tell a
-      // refusal from a mismatched extension apart from an ordinary one.
-      this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...detail, extension_revision: EXTENSION_REVISION }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });
+      // refusal from an extension it can't work with apart from an ordinary one.
+      this.post(entry, { type: "refused", reason: JSON.stringify({ reason: error.reason ?? "extension_error", ...detail, extension_revision: entry.contract.answered }), input_dispatched: entry.state?.input ?? false, detached: error.detached !== false });
       this.end(entry);
       if (error.detached === false && this.epoch === entry.epoch) this.drop();
     } catch { if (this.epoch === entry.epoch) this.drop(); }
@@ -192,7 +201,7 @@ export class NativeBridge {
     await this.cleanup(entry);
     // Every completed result carries the contract revision; cerebellum checks
     // it before decoding anything else in the reply.
-    result = { ...result, extension_revision: EXTENSION_REVISION };
+    result = { ...result, extension_revision: entry.contract.answered };
     const metadata = { input_dispatched: entry.state?.input ?? false, detached: true };
     const body = { type: "completed", result, ...metadata };
     // Check the whole escaped JSON envelope, not just the unescaped payload.

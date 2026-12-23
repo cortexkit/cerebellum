@@ -429,7 +429,57 @@ fn schema_and_defaults_are_accepted() {
     assert_eq!(startup.health, HealthConfig::DEFAULT);
     assert!(startup.agent_cursor);
     assert_eq!(startup.browser.choice, BrowserChoice::Disabled);
-    assert_eq!(startup.live, LiveSettings::default());
+    assert_eq!(
+        startup.live,
+        LiveSettings {
+            #[cfg(permission_notice_reviewed)]
+            permission_notices: true,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn permission_notices_are_on_by_default_and_only_in_reviewed_builds() {
+    let properties = &SCHEMA.1.normalized()["properties"]["computer_use"]["properties"];
+    let off = r#"{"computer_use":{"permission_notices":false}}"#;
+    let mut view = defaults(ConfigStatus::Active);
+    #[cfg(not(permission_notice_reviewed))]
+    {
+        assert!(properties.get("permission_notices").is_none());
+        assert_eq!(
+            review_text(off, None).refusals[0].reasons,
+            ["unknown_member"]
+        );
+        view.effective["computer_use"]["permission_notices"] = json!(false);
+        assert!(config_apply(&view).is_err());
+    }
+    #[cfg(permission_notice_reviewed)]
+    {
+        assert_eq!(properties["permission_notices"]["default"], true);
+        assert_eq!(
+            properties["permission_notices"]["x-ck-platforms"],
+            json!(["macos"])
+        );
+        assert!(config_apply(&view).unwrap().permission_notices);
+        view.effective["computer_use"]["permission_notices"] = json!(false);
+        assert!(!config_apply(&view).unwrap().permission_notices);
+        view.effective["computer_use"]["permission_notices"] = json!("no");
+        assert!(config_apply(&view)
+            .unwrap_err()
+            .contains(PERMISSION_NOTICES));
+        // A change takes effect without a restart.
+        let reply = review_text(off, Some(defaults(ConfigStatus::Active)));
+        assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
+        assert_eq!(reply.fields.len(), 1);
+        assert_eq!(reply.fields[0].path, PERMISSION_NOTICES);
+        assert_eq!(reply.fields[0].apply, ApplyKind::Live);
+        let wrong = r#"{"computer_use":{"permission_notices":1}}"#;
+        assert_eq!(
+            review_text(wrong, None).refusals[0].paths,
+            [PERMISSION_NOTICES]
+        );
+    }
 }
 
 #[test]
@@ -471,6 +521,7 @@ fn existing_macos_jsonc_reviews_without_conversion() {
     assert_eq!(
         reply.fields.len(),
         18 + usize::from(cfg!(takeover_timed_approval_reviewed))
+            + usize::from(cfg!(permission_notice_reviewed))
     );
     let expected = browser_config::parse_browser_config(legacy)
         .unwrap()
@@ -762,6 +813,7 @@ fn review_reports_every_changed_field_and_source() {
     assert_eq!(
         new_install.fields.len(),
         18 + usize::from(cfg!(takeover_timed_approval_reviewed))
+            + usize::from(cfg!(permission_notice_reviewed))
     );
     assert!(new_install
         .fields
@@ -881,6 +933,8 @@ fn effective_app_use_tracks_delivery_status() {
                 approvals: ApprovalSettings::default(),
                 app_use: AppUse::Foreground,
                 approved: status != ConfigStatus::Unstamped,
+                #[cfg(permission_notice_reviewed)]
+                permission_notices: true,
             }
         );
         view.status = ConfigStatus::Failed;
@@ -1019,6 +1073,8 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
         ("/computer_use/app_approval".to_owned(), "simple".to_owned()),
         #[cfg(takeover_timed_approval_reviewed)]
         (TAKEOVER_APPROVAL.to_owned(), "simple".to_owned()),
+        #[cfg(permission_notice_reviewed)]
+        (PERMISSION_NOTICES.to_owned(), "simple".to_owned()),
         ("/browser/website_approval".to_owned(), "simple".to_owned()),
         (BROWSER_MODE.to_owned(), "simple".to_owned()),
         (
@@ -1063,10 +1119,11 @@ fn every_leaf_setting_resolves_to_its_intended_level() {
     assert_eq!(leaves, expected);
 }
 
-/// The cursor overlay exists only on macOS, so only that setting carries
-/// `x-ck-platforms`. Every other setting applies on every system.
+/// The cursor overlay and the permission windows exist only on macOS, so only
+/// their settings carry `x-ck-platforms`. Every other setting applies on every
+/// system.
 #[test]
-fn agent_cursor_is_macos_only() {
+fn only_the_settings_for_macos_name_a_platform() {
     let declaration = schema_declaration();
     let schema = Schema::new(declaration.clone()).unwrap();
     assert_eq!(
@@ -1080,7 +1137,7 @@ fn agent_cursor_is_macos_only() {
     );
     fn visit(node: &Value, path: &str) {
         if let Some(object) = node.as_object() {
-            if path == "/computer_use/agent_cursor" {
+            if matches!(path, "/computer_use/agent_cursor" | PERMISSION_NOTICES) {
                 assert_eq!(
                     object.get("x-ck-platforms"),
                     Some(&json!(["macos"])),
@@ -1163,8 +1220,10 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
         .unknown
         .into_iter()
         .filter(|heading| {
+            // Two settings exist only in builds with their review keys.
             heading != WINDOWS_ONLY_KEY
                 && (cfg!(takeover_timed_approval_reviewed) || heading != TAKEOVER_APPROVAL)
+                && (cfg!(permission_notice_reviewed) || heading != PERMISSION_NOTICES)
         })
         .collect();
     assert!(

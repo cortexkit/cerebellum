@@ -119,6 +119,14 @@ jobs:
           cargo test --locked -p cerebellum --lib -- timed_takeover takeover_setting_only_offers_timed settings_startup_serves_review_and_waits_for_the_effective_view settings::tests::
           cargo test --locked -p cerebellum --test it computer_takeover::timed::
 
+      # Without its key a build has no trace of the notice, so the gate's unkeyed
+      # build never runs these tests. A release build refuses the `-ci` value.
+      - name: Permission notice tests (review key bound)
+        env:
+          CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION: permission-notice-ci
+        run: |
+          cargo test --locked -p cerebellum --lib -- permission_notice permission_windows settings:: module_runtime lifecycle
+
       # Installed-ability code compiles only with its review key, so the gate's
       # unkeyed build never runs it. The `-ci` value is refused by release builds.
       - name: Installed-ability tests (review key bound)

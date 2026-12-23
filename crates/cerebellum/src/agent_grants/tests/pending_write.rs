@@ -298,10 +298,9 @@ fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
         ));
         assert!(!store.can_record());
         assert_marker_remedy(store.pending_recovery_remedy().unwrap());
-        use crate::management::retained_browser_ops::{listing, revoke_rows};
-        let inventory = listing(&store, "head");
-        assert_marker_remedy(inventory["store"]["detail"].as_str().unwrap());
-        let refusal = revoke_rows(
+        let error = store.shown_rows(Some("head"), NOW + 1).unwrap_err();
+        assert_marker_remedy(&store.store_error_detail(&error));
+        let refusal = crate::management::retained_browser_ops::revoke_rows(
             &store,
             BrowserTarget::UserBrowser,
             &crate::browser_standing_grants::RevokeTarget::Everything,

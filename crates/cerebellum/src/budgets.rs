@@ -832,16 +832,6 @@ budget!(
     ]
 );
 budget!(
-    MANAGEMENT_LIST_APP_GRANTS,
-    management::LIST_APP_GRANTS,
-    [("store", STORE_MS, 1)]
-);
-budget!(
-    MANAGEMENT_REVOKE_APP_GRANT,
-    management::REVOKE_APP_GRANT,
-    [("store", STORE_MS, 1), ("journal", STORE_MS, 1),]
-);
-budget!(
     MANAGEMENT_OPEN_GRANT,
     management::OPEN_GRANT,
     [
@@ -930,16 +920,6 @@ budget!(
     [("store", STORE_MS, 1), ("journal", STORE_MS, 1),]
 );
 budget!(
-    MANAGEMENT_REVOKE_GRANT,
-    management::REVOKE_GRANT,
-    [("store", STORE_MS, 1), ("journal", STORE_MS, 1),]
-);
-budget!(
-    MANAGEMENT_LIST_GRANTS,
-    management::LIST_GRANTS,
-    [("store", STORE_MS, 2)]
-);
-budget!(
     MANAGEMENT_PERMISSIONS_LIST,
     crate::permissions::LIST,
     [("store", STORE_MS, 1), ("labels", RESOLUTION_LIMIT_MS, 1)]
@@ -1024,7 +1004,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1034,8 +1014,6 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_ABILITY_ACCESS_GUIDES,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
-    MANAGEMENT_LIST_APP_GRANTS,
-    MANAGEMENT_REVOKE_APP_GRANT,
     MANAGEMENT_OPEN_GRANT,
     MANAGEMENT_IMPORT_LOGIN,
     MANAGEMENT_PRESENT,
@@ -1045,8 +1023,6 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_CLEAR_LAUNCH_RECOVERY,
     MANAGEMENT_DETECT_BROWSER,
     MANAGEMENT_REVOKE_ACCESS,
-    MANAGEMENT_REVOKE_GRANT,
-    MANAGEMENT_LIST_GRANTS,
     MANAGEMENT_PERMISSIONS_LIST,
     MANAGEMENT_PERMISSIONS_REVOKE,
     MANAGEMENT_PRIVATE_CONTENT_QUERY,
@@ -1215,7 +1191,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1229,8 +1205,6 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_ABILITY_ACCESS_GUIDES, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
-    management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
-    management_limits(MANAGEMENT_REVOKE_APP_GRANT, 0, 0),
     management_limits(MANAGEMENT_OPEN_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(
         MANAGEMENT_IMPORT_LOGIN,
@@ -1256,8 +1230,6 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     ),
     management_limits(MANAGEMENT_DETECT_BROWSER, 0, 0),
     management_limits(MANAGEMENT_REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
-    management_limits(MANAGEMENT_REVOKE_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
-    management_limits(MANAGEMENT_LIST_GRANTS, 0, 0),
     management_limits(MANAGEMENT_PERMISSIONS_LIST, 0, 0),
     management_limits(MANAGEMENT_PERMISSIONS_REVOKE, 0, 0),
     management_limits(MANAGEMENT_PRIVATE_CONTENT_QUERY, 0, 0),
@@ -1575,8 +1547,6 @@ mod tests {
                 MANAGEMENT_OPEN_TARGET,
                 RESOLUTION_LIMIT_MS + PREFLIGHT_MS + CODE_IDENTITY_MS + STORE_MS,
             ),
-            (MANAGEMENT_LIST_APP_GRANTS, STORE_MS),
-            (MANAGEMENT_REVOKE_APP_GRANT, 2 * STORE_MS),
             (MANAGEMENT_OPEN_GRANT, PREFLIGHT_MS + 2 * STORE_MS),
             (
                 MANAGEMENT_PRESENT,
@@ -1614,8 +1584,6 @@ mod tests {
             ),
             (MANAGEMENT_REVOKE_ACCESS, 2 * STORE_MS),
             (MANAGEMENT_DETECT_BROWSER, 10_000),
-            (MANAGEMENT_REVOKE_GRANT, 2 * STORE_MS),
-            (MANAGEMENT_LIST_GRANTS, 2 * STORE_MS),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
             (MANAGEMENT_PERMISSIONS_REVOKE, STORE_MS),
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
@@ -1817,8 +1785,6 @@ mod tests {
         let expected = [
             (management::WOULD_ASK, 0, 0),
             (management::OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
-            (management::LIST_APP_GRANTS, 0, 0),
-            (management::REVOKE_APP_GRANT, 0, 0),
             (management::OPEN_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
             (
                 management::IMPORT_LOGIN,
@@ -1844,8 +1810,6 @@ mod tests {
             ),
             (management::REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
             (management::DETECT_BROWSER, 0, 0),
-            (management::REVOKE_GRANT, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
-            (management::LIST_GRANTS, 0, 0),
             (crate::permissions::LIST, 0, 0),
             (crate::permissions::REVOKE, 0, 0),
             (crate::private_content::QUERY, 0, 0),

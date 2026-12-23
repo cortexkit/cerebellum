@@ -182,6 +182,9 @@ pub(super) async fn run(
         if real_module {
             crate::ability_use::host_command::mail::remove_leftovers_at_start(&planes);
         }
+        #[cfg(all(target_os = "macos", permission_notice_reviewed, not(test)))]
+        let _permission_notices = real_module
+            .then(|| crate::permission_notice::start(&config, &planes.permission_notices));
         #[cfg(not(test))]
         let bus = real_module.then(|| Arc::new(shared_bus::SharedBus::new(&config)));
         #[cfg(not(test))]
@@ -454,6 +457,10 @@ fn apply_live(planes: &Planes, settings: LiveSettings) {
         .approvals
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = settings.approvals;
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    planes
+        .permission_notices
+        .set_enabled(settings.permission_notices);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if let Ok(computer) = &planes.computer {
         computer.apply_live_settings(settings);

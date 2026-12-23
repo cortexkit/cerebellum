@@ -26,6 +26,15 @@ pub(super) fn app_state_readback(
     let window_roots = text(reply).lines().skip(1).filter_map(window_line).count();
     let focus = edge_focus.map(|read_focus| read_focus());
     let marker_id = focus.and_then(|_| element_id(reply, EDGE_FOCUS_MARKER));
+    // Without an id, the element is either missing from the read or in it more
+    // than once.
+    let marker_lines = focus.map(|_| {
+        text(reply)
+            .lines()
+            .skip(1)
+            .filter(|line| line.contains(EDGE_FOCUS_MARKER))
+            .count()
+    });
     let virtual_focus = focus.map(|(before, after)| {
         before == Some((true, None))
             && after == before
@@ -33,7 +42,7 @@ pub(super) fn app_state_readback(
     });
     (
         has_window && virtual_focus.unwrap_or(true) && unchanged,
-        format!("window_in_state_header={has_window} numbered_window_roots={window_roots} foreground_unchanged={unchanged} virtual_focus_marker_id={marker_id:?} virtual_focus_marker_selected={virtual_focus:?} independent_uia_focus_(marker,native_hwnd)_before_after={focus:?} focused_id={}", reply["focused_element_id"]),
+        format!("window_in_state_header={has_window} numbered_window_roots={window_roots} foreground_unchanged={unchanged} numbered_elements={} virtual_focus_marker_lines={marker_lines:?} virtual_focus_marker_id={marker_id:?} virtual_focus_marker_selected={virtual_focus:?} independent_uia_focus_(marker,native_hwnd)_before_after={focus:?} focused_id={}", element_count(reply), reply["focused_element_id"]),
     )
 }
 
@@ -245,6 +254,26 @@ mod tests {
             )
             .0
         );
+
+        for (page, lines) in [
+            (String::new(), 0),
+            (
+                format!("  vi28 text area {EDGE_FOCUS_MARKER}\n").repeat(2),
+                2,
+            ),
+        ] {
+            let mut read = completed.clone();
+            read["state_text"] = json!(format!("Fixture · window \"\"\n  vi1 button Back\n{page}"));
+            let (passed, detail) = app_state_readback(&read, true, Some(matching_focus));
+            assert!(!passed);
+            assert!(
+                detail.contains(&format!(
+                    "numbered_elements={} virtual_focus_marker_lines=Some({lines}) virtual_focus_marker_id=None",
+                    lines + 1
+                )),
+                "{detail}"
+            );
+        }
 
         let mut wrong_id = completed.clone();
         wrong_id["focused_element_id"] = json!("vi1");

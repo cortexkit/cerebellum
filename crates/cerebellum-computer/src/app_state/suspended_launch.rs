@@ -35,7 +35,7 @@ impl<'a, T: SuspendedChild, R: FnOnce(T)> SuspendedLaunch<'a, T, R> {
         retain_for_reap: R,
     ) -> Result<Self, OpenAppError> {
         if !gate.begin_creation() {
-            return Err(OpenAppError::StoppedBeforeResume);
+            return Err(gate.resume_refusal());
         }
         Ok(Self {
             child: None,
@@ -68,7 +68,7 @@ impl<'a, T: SuspendedChild, R: FnOnce(T)> SuspendedLaunch<'a, T, R> {
             Some(Err(WindowsResumeFailure::AlreadyRunnable)) => {
                 Err(OpenAppError::ResumeOutcomeUnknown)
             }
-            None => Err(OpenAppError::StoppedBeforeResume),
+            None => Err(self.gate.resume_refusal()),
         }
     }
 }

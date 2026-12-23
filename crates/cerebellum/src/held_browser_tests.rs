@@ -914,9 +914,12 @@ async fn ready_navigation_waits_through_unscoped_management_for_the_next_tool_ca
         },
     );
     planes.routes.insert(10, 3, management);
-    let list = json!({"method":crate::management::LIST_APP_GRANTS, "params":{}});
-    let reply = decode(exchange(&planes, 10, 51, list).await);
-    assert_eq!(reply["store"]["state"], "loaded", "{reply}");
+    // An operator's call outside any conversation. No browser launch service
+    // runs here, so it changes nothing and asks nobody.
+    let clear = json!({"method":crate::management::CLEAR_LAUNCH_RECOVERY,
+        "params":{"agent_project_id":"pj-other"}});
+    let reply = decode(exchange(&planes, 10, 51, clear).await);
+    assert_eq!(reply["reason"], "not_ready", "{reply}");
     assert_eq!(consent.methods(), before);
     assert_eq!(planes.calls.approved_browser_requests(), [key]);
     assert_eq!(page.navigation_attempts.load(Ordering::SeqCst), 0);

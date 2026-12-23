@@ -34,6 +34,8 @@ pub(super) async fn capture_browser_login(
     let cancel_for_capture = cancel.clone();
     let cancel_for_handover = cancel.clone();
     let held_calls = Arc::clone(&planes.calls);
+    let deleted_fonsos = Arc::clone(&planes.deleted_fonsos);
+    let agent = facts.identity.agent_project_id.clone();
     let held_scope = facts
         .scope
         .as_ref()
@@ -76,6 +78,9 @@ pub(super) async fn capture_browser_login(
                                 .as_ref()
                                 .is_some_and(CancelHandle::is_cancelled))
                             || draining.load(std::sync::atomic::Ordering::Acquire)
+                            // No sign-in is saved for a Fonso that was deleted
+                            // while the person signed in.
+                            || deleted_fonsos.has_ended(&agent)
                             || held_scope
                                 .as_ref()
                                 .is_some_and(|scope| held_calls.held_scope_ended(scope))

@@ -23,7 +23,7 @@ pub(super) struct ProcessState {
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     catalog_commit: Option<String>,
     /// Agents that no longer exist. No row is saved for them.
-    ended: BTreeSet<String>,
+    ended: crate::deleted_fonso::EndedAgents,
     /// Pairs whose "off" notice is still owed because their withdrawal hasn't
     /// been confirmed, with the generation of the latest one. This is evidence
     /// for notices, not for authority or for confirming durability, so changing
@@ -42,7 +42,7 @@ impl ProcessState {
             removal_epochs: BTreeMap::new(),
             removal_owed: BTreeMap::new(),
             catalog_commit: None,
-            ended: BTreeSet::new(),
+            ended: Default::default(),
             unconfirmed_revokes: BTreeMap::new(),
             offers: turn_on::Offers::default(),
             invocations: BTreeMap::new(),
@@ -90,7 +90,7 @@ impl ProcessState {
     /// Refuse every later row of an agent that no longer exists, and drop its
     /// open turn-on offers.
     pub(super) fn end_agent(&mut self, agent: &str) {
-        self.ended.insert(agent.to_owned());
+        self.ended.insert(agent);
         self.offers.remove_agent(agent);
     }
 
@@ -137,6 +137,13 @@ impl GrantCell {
             #[cfg(test)]
             pause_publication: Mutex::default(),
         }
+    }
+
+    pub(super) fn share_ended_agents(&mut self, ended: crate::deleted_fonso::EndedAgents) {
+        self.process
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended = ended;
     }
 
     /// The system whose saved store names this store uses.

@@ -96,13 +96,17 @@ async fn cingulate_management_route_refuses_grants_list_and_every_other_method_b
             "computer_use",
             "browser_use",
             "unknown.method",
+            "computer.list_app_grants",
+            "computer.revoke_app_grant",
+            "browser.revoke_grant",
+            "grants.list",
         ])
         .filter(|method| !is_operation(method))
         .enumerate()
     {
         let params = match method {
-            management::LIST_GRANTS | management::REVOKE_GRANT => json!({"agent_id":"agent-alf"}),
-            management::REVOKE_APP_GRANT => {
+            "grants.list" | "browser.revoke_grant" => json!({"agent_id":"agent-alf"}),
+            "computer.revoke_app_grant" => {
                 json!({"grantee":"agent-alf","bundle_identity":"com.apple.TextEdit"})
             }
             management::OPEN_TARGET => json!({"bundle_identity":"com.apple.TextEdit"}),

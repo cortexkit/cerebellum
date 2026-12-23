@@ -30,6 +30,7 @@ const APP_USE: &str = "/computer_use/app_use";
 const BROWSER_WEBSITE_APPROVAL: &str = "/browser/website_approval";
 const USER_BROWSER_WEBSITE_APPROVAL: &str = "/user_browser/website_approval";
 const APP_APPROVAL: &str = "/computer_use/app_approval";
+const PERMISSION_NOTICES: &str = "/computer_use/permission_notices";
 const TAKEOVER_APPROVAL: &str = "/computer_use/takeover_approval";
 const DEVICE_CHECK: &str = "/approvals/device_check";
 const WEBSITE_ACCESS: &str = "/approvals/website_access";
@@ -166,6 +167,22 @@ fn schema_declaration() -> Value {
                 timed,
                 ("each_action", "Each use of your mouse asks you"),
             ]),
+        );
+        properties
+    };
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    let computer_use = {
+        let mut properties = computer_use;
+        // Only macOS shows such windows.
+        properties["permission_notices"] = platforms(
+            field(
+                "boolean",
+                "Tell you when your Mac asks for a permission",
+                "Send a notice to your phone when macOS waits for your answer and nobody is at the Mac.",
+                json!(true),
+                Live,
+            ),
+            &["macos"],
         );
         properties
     };
@@ -458,6 +475,7 @@ fn review(
                 | USER_BROWSER_WEBSITE_APPROVAL
                 | APP_APPROVAL
                 | TAKEOVER_APPROVAL
+                | PERMISSION_NOTICES
                 | DEVICE_CHECK
                 | WEBSITE_ACCESS
         ) {
@@ -484,6 +502,10 @@ pub(crate) struct LiveSettings {
     pub(crate) app_use: AppUse,
     pub(crate) approved: bool,
     pub(crate) approvals: ApprovalSettings,
+    /// Whether a waiting permission window is reported to the phone. The
+    /// default of this type, before any settings have arrived, is off.
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    pub(crate) permission_notices: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -546,14 +568,17 @@ impl ApprovalSettings {
     }
 }
 
-// Approval choices are interpreted here, not by the legacy browser launch
-// and desktop configuration parsers. Keep all other members for their checks.
+// Approval choices and the switch for permission notices are interpreted here,
+// not by the legacy browser launch and desktop configuration parsers. Keep all
+// other members for their checks.
 fn without_approval_leaves(effective: &Value) -> Value {
     let mut value = effective.clone();
     for (group, leaf) in [
         ("browser", "website_approval"),
         ("computer_use", "app_approval"),
         ("computer_use", "takeover_approval"),
+        #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+        ("computer_use", "permission_notices"),
     ] {
         if let Some(object) = value.get_mut(group).and_then(Value::as_object_mut) {
             object.remove(leaf);
@@ -648,6 +673,13 @@ impl StartupSettings {
                 app_use: core.computer_use.app_use,
                 approved: matches!(view.status, ConfigStatus::Active | ConfigStatus::Pending),
                 approvals: ApprovalSettings::from_effective(&view.effective)?,
+                #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+                permission_notices: match view.effective.pointer(PERMISSION_NOTICES) {
+                    None => true,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        format!("settings delivery has an invalid value for {PERMISSION_NOTICES}")
+                    })?,
+                },
             },
         })
     }

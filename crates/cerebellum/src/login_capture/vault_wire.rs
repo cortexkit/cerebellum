@@ -214,12 +214,13 @@ pub fn parse_route_opened(body: &[u8]) -> Option<RouteOpened> {
 }
 
 /// The code of an Error frame, when it is shaped like one. Used for both a
-/// refused `route.open` and a failed call on the route.
+/// refused `route.open` and a failed call on the route. Some modules put their
+/// name in front, as in `notice.not_found`.
 pub fn error_frame_code(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<ErrorBody>(body)
         .ok()
         .map(|error| error.code)
-        .filter(|code| is_code(code))
+        .filter(|code| code.len() <= MAX_CODE_BYTES && code.split('.').all(is_code))
 }
 
 /// Whether `text` reads as a code (`not_found`, `capability_forbidden`, …):
@@ -683,8 +684,12 @@ mod tests {
             Some("capability_forbidden")
         );
         assert_eq!(
-            error_frame_code(br#"{"code":"Free text here","message":"m"}"#),
-            None
+            error_frame_code(br#"{"code":"notice.not_found","message":"m"}"#).as_deref(),
+            Some("notice.not_found")
         );
+        for refused in ["Free text here", "notice.", ".", "a.B", ""] {
+            let body = json!({"code": refused, "message": "m"}).to_string();
+            assert_eq!(error_frame_code(body.as_bytes()), None, "{refused:?}");
+        }
     }
 }

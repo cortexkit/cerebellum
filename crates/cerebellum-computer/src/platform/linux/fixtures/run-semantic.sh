@@ -91,7 +91,7 @@ start_xvfb() {
     start "$dir/xvfb.log" bash -c 'exec Xvfb -displayfd 3 -screen 0 1024x768x24 -nolisten tcp 3>"$1"' _ "$dir/display"
     await test -s "$dir/display"
     IFS= read -r display < "$dir/display"
-    [[ $display =~ ^[0-9]+$ ]]
+    [[ $display =~ ^[0-9]+$ ]] || exit 1
     export DISPLAY=:$display
 }
 
@@ -121,7 +121,7 @@ for kind in x11 wayland; do
     await test -S "$dir/a11y-bus"
     await test -s "$dir/a11y-bus.log"
     IFS= read -r daemon_pid < "$dir/a11y-bus.log"
-    [[ $daemon_pid =~ ^[0-9]+$ ]]
+    [[ $daemon_pid =~ ^[0-9]+$ ]] || exit 1
     export CK_SEMANTIC_DAEMON_PID=$daemon_pid
     start_xvfb "$dir"
     # Openbox publishes _NET_SUPPORTING_WM_CHECK before it is ready to handle

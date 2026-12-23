@@ -83,6 +83,11 @@ async fn invoke(planes: &Planes, corr: u64, body: Value) -> (FrameType, Value) {
     )
 }
 
+/// A reply's frame type and its `reason`.
+fn reason((ty, reply): (FrameType, Value)) -> (FrameType, Value) {
+    (ty, reply["reason"].clone())
+}
+
 async fn prepare_export(planes: &Planes) {
     call(planes, "agent_data.prepare", params()).await;
     call(planes, "agent_data.export", params()).await;
@@ -512,33 +517,22 @@ async fn check_management_approval(stamp: ScopeStamp, released: bool) {
             },
         )
     };
-    let list = json!({"method":crate::management::LIST_APP_GRANTS, "params":{}});
-    let listed = (
-        FrameType::Response,
-        json!({"grants":[], "other_machine_grants":[], "unbound_grants":[], "store":{"state":"loaded"}}),
-    );
+    // No browser launch service runs here, so this operator operation answers
+    // at once, asks nobody and changes nothing.
+    let clear = json!({"method":crate::management::CLEAR_LAUNCH_RECOVERY,
+        "params":{"agent_project_id":"pj-other"}});
+    let refused = (FrameType::Response, json!("not_ready"));
 
     planes
         .routes
         .insert(CHANNEL, EPOCH, management(Principal::Direct));
-    assert_eq!(invoke(&planes, 1, list.clone()).await, listed);
-    assert_eq!(
-        invoke(
-            &planes,
-            2,
-            json!({"method":crate::management::REVOKE_APP_GRANT, "params":{
-                "grantee":AGENT, "bundle_identity":"com.example.Fixture", "dry_run":true
-            }}),
-        )
-        .await,
-        (FrameType::Response, json!({"outcome":"grant_not_found"}))
-    );
+    assert_eq!(reason(invoke(&planes, 1, clear.clone()).await), refused);
     assert_eq!(service.opens(), 0, "agentless operator reached Approvals");
 
     let session = management(stamp.owner.clone()).with_scope(Some(stamp.clone()));
     assert_eq!(crate::permission_scope::card_stamp(&session), Some(&stamp));
     planes.routes.insert(CHANNEL, EPOCH, session);
-    assert_eq!(invoke(&planes, 3, list).await, listed);
+    assert_eq!(reason(invoke(&planes, 2, clear).await), refused);
     if let Some(descriptions) = descriptions {
         let descriptions = descriptions.lock().unwrap();
         assert_eq!(descriptions.len(), 1);

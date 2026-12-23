@@ -8,7 +8,7 @@ use std::{
 
 use serde_json::{json, Value};
 
-use super::super::identity::{is_gone, listed_as_gone, says_gone};
+use super::super::identity::{fate, fate_in, list, Fate};
 use super::{GONE, OTHER};
 use crate::ability_catalog::{
     reader::{CallError, CatalogReadReply, CatalogReadRoute},
@@ -184,6 +184,10 @@ fn renamed(record: &Value, agent: &str) -> Value {
     reply
 }
 
+pub(super) fn live(agent: &str) -> Value {
+    renamed(&records(RESOLVES)[0], agent)
+}
+
 pub(super) fn retired(agent: &str) -> Value {
     renamed(&records(RESOLVES)[2], agent)
 }
@@ -268,7 +272,7 @@ async fn recorded_list_has_its_two_gone_fonsos() {
             .map(|record| Answer::Reply(record["reply"]["result"].clone()))
             .collect(),
     );
-    let gone: Vec<_> = listed_as_gone(&entorhinal).await.into_iter().collect();
+    let gone: Vec<_> = list(&entorhinal).await.gone.into_iter().collect();
     assert_eq!(gone, ["agent_0000000000000703", "agent_0000000000000704"]);
     let cursor = |params: &Value| params.get("cursor").cloned();
     let asked: Vec<_> = {
@@ -288,24 +292,35 @@ async fn recorded_list_has_its_two_gone_fonsos() {
             }
             None => Answer::Refused("invalid_request"),
         }]);
-        assert!(listed_as_gone(&entorhinal).await.is_empty(), "{record}");
+        assert!(list(&entorhinal).await.gone.is_empty(), "{record}");
     }
 }
 
 #[test]
 fn recorded_answers_about_one_fonso_are_read_as_they_are() {
-    let mut gone = Vec::new();
+    let (mut gone, mut live) = (Vec::new(), Vec::new());
     for record in records(RESOLVES).iter().chain(&records(MERGED)) {
         let Some(result) = record["reply"].get("result") else {
             assert!(record["reply"]["code"].is_string());
             continue;
         };
         let agent = record["request"]["agent_id"].as_str().unwrap();
-        if says_gone(agent, result.clone()) {
-            gone.push(agent.to_owned());
+        match fate_in(agent, result.clone()) {
+            Fate::Gone => gone.push(agent.to_owned()),
+            Fate::Live => live.push(agent.to_owned()),
+            _ => assert_eq!(agent, "agent_ffffffffffffffff"),
         }
-        assert!(!says_gone("agent_0000000000000999", result.clone()));
+        let another = fate_in("agent_0000000000000999", result.clone());
+        assert_eq!(another, Fate::Unclear);
     }
+    assert_eq!(
+        live,
+        [
+            "agent_0000000000000001",
+            "agent_0000000000000005",
+            "agent_0000000000000602"
+        ]
+    );
     assert_eq!(gone, ["agent_0000000000000004", "agent_0000000000000601"]);
 }
 
@@ -317,8 +332,9 @@ async fn route_that_cannot_be_opened_means_not_gone() {
             Box::pin(async { Err(CallError::Transport) })
         }
     }
-    assert!(!is_gone(&Closed, GONE).await);
-    assert!(listed_as_gone(&Closed).await.is_empty());
+    assert_eq!(fate(&Closed, GONE).await, Fate::NoAnswer);
+    let listed = list(&Closed).await;
+    assert!(listed.gone.is_empty() && listed.live.is_empty());
 }
 
 /// A reply that says two things about the status says nothing.

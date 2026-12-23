@@ -12,24 +12,24 @@ cat > "$scratch/curl" <<'EOF'
 #!/usr/bin/env bash
 set -eu
 # Do not let a user curl config turn redirects on or change the transfer.
-[[ $1 == --disable ]]
+[[ $1 == --disable ]] || exit 1
 shift
 while [[ $# -gt 1 ]]; do
   case "$1" in
-    --proto) [[ $2 == '=https' ]]; https=yes; shift 2 ;;
-    --connect-timeout) [[ $2 -gt 0 ]]; connect=yes; shift 2 ;;
-    --max-time) [[ $2 -gt 0 ]]; time=yes; shift 2 ;;
-    --max-filesize) [[ $2 == 1048576 ]]; size=yes; shift 2 ;;
+    --proto) [[ $2 == '=https' ]] || exit 1; https=yes; shift 2 ;;
+    --connect-timeout) [[ $2 -gt 0 ]] || exit 1; connect=yes; shift 2 ;;
+    --max-time) [[ $2 -gt 0 ]] || exit 1; time=yes; shift 2 ;;
+    --max-filesize) [[ $2 == 1048576 ]] || exit 1; size=yes; shift 2 ;;
     --silent|--show-error) shift ;;
-    --write-out) [[ $2 == '%{http_code}' ]]; status=yes; shift 2 ;;
+    --write-out) [[ $2 == '%{http_code}' ]] || exit 1; status=yes; shift 2 ;;
     --output) out=$2; shift 2 ;;
     *) exit 80 ;;
   esac
 done
-[[ $https == yes && $connect == yes && $time == yes && $size == yes && $status == yes ]]
+[[ $https == yes && $connect == yes && $time == yes && $size == yes && $status == yes ]] || exit 1
 host=${1#https://}
 host=${host%/.well-known/cortexkit-keys.json}
-[[ $1 == "https://$host/.well-known/cortexkit-keys.json" ]]
+[[ $1 == "https://$host/.well-known/cortexkit-keys.json" ]] || exit 1
 printf '%s\n' "$host" >> "$FETCH_FIXTURE/hosts"
 printf '%s\n' "$host" > "$out"
 case "$FETCH_SCENARIO:$host" in
@@ -53,8 +53,8 @@ if [[ $1 == check-bundled-list && $# -eq 1 ]]; then
   [[ $FETCH_SCENARIO != old-program ]] || exit 24
   exit 0
 fi
-[[ $1 == newest-key-list && $# -eq 3 ]]
-[[ $(< "$3") == models.cortexkit.io ]]
+[[ $1 == newest-key-list && $# -eq 3 ]] || exit 1
+[[ $(< "$3") == models.cortexkit.io ]] || exit 1
 if [[ $FETCH_SCENARIO == refused ]]; then exit 23; fi
 cp -- "$3" "$2"
 EOF

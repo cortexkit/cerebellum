@@ -37,4 +37,9 @@ fn main() {
         Some(revision) => println!("installed ability host: enabled ({revision})"),
         None => println!("installed ability host: withheld (no package host review)"),
     }
+    // release-build.sh compares this whole line with what it was asked to build.
+    println!(
+        "review copy driver: {}",
+        cerebellum::computer_capability::review_copy_driver().unwrap_or("none")
+    );
 }

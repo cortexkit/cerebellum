@@ -1,0 +1,206 @@
+//! What is known about a Fonso after its deletion, also in a later start.
+
+use super::*;
+
+fn file(home: &Home) -> PathBuf {
+    home.0.join("journal").join(ENDED_FILE)
+}
+
+fn remembered(home: &Home) -> Vec<String> {
+    let Ok(bytes) = fs::read(file(home)) else {
+        return Vec::new();
+    };
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["version"], 1);
+    serde_json::from_value(saved["agents"].clone()).unwrap()
+}
+
+/// Whether "Signed apps don't ask" may still save an app for this Fonso. Each
+/// call asks for an app that nobody has asked for yet.
+fn setting_saves_an_app(planes: &Planes, agent: &str) -> bool {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let app = format!("com.example.app{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let grants = planes.management.agent_grants();
+    let mut row: AgentGrant = serde_json::from_value(app_row(agent)).unwrap();
+    row.subject = crate::agent_grants::GrantSubject::App(app);
+    row.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());
+    grants
+        .issue_from_app_setting(row, grants.now_ms())
+        .is_ok_and(|saved| saved)
+}
+
+async fn assert_gets_nothing_new(planes: &Planes, agent: &str) {
+    assert!(!setting_saves_an_app(planes, agent));
+    let mut identity = tool_identity();
+    identity.agent_project_id = agent.into();
+    assert!(!planes
+        .deleted_fonsos
+        .admit_launch(&planes.sessions, &identity));
+    let abilities = planes.management.ability_grants.as_ref().unwrap();
+    let mut row = ability_row(agent);
+    row.ability = "@cortexkit/ability-contacts".into();
+    let stamp = abilities.snapshot(agent, &row.ability).unwrap().stamp;
+    assert!(abilities.compare_and_write(row, stamp).unwrap().is_none());
+    assert!(add_rule(planes, agent, Effect::Allow).await.is_err());
+}
+
+#[tokio::test]
+async fn deleted_fonso_gets_nothing_after_a_restart_without_agents_and_projects() {
+    let home = Home::new().await;
+    // The person had taken this app away from it.
+    sweep(&home.start(), &Entorhinal::with_gone(false)).await;
+    assert_eq!(remembered(&home), [GONE]);
+
+    let planes = home.start();
+    assert_gets_nothing_new(&planes, GONE).await;
+    assert!(setting_saves_an_app(&planes, OTHER));
+    let mut identity = tool_identity();
+    identity.agent_project_id = OTHER.into();
+    assert!(planes
+        .deleted_fonsos
+        .admit_launch(&planes.sessions, &identity));
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn deleted_fonso_without_anything_saved_is_remembered_and_asked_about_once() {
+    let home = Home::new().await;
+    // Nothing of it is left, as if there never was anything.
+    sweep(&home.start(), &Entorhinal::with_gone(false)).await;
+    fs::remove_file(file(&home)).unwrap();
+    let planes = home.start();
+    assert!(!planes.deleted_fonsos.has_ended(GONE));
+    let entorhinal = Entorhinal::with_gone(false);
+
+    // Without a connection the pass stops, and the next one goes on there.
+    entorhinal.resolve(Answer::Transport);
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(remembered(&home), Vec::<String>::new());
+    entorhinal.resolve(Answer::Reply(replies::retired(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(remembered(&home), [GONE]);
+    assert_gets_nothing_new(&planes, GONE).await;
+    assert!(!health_says_browser_left(&planes));
+
+    sweep(&planes, &entorhinal).await;
+    sweep(&home.start(), &entorhinal).await;
+    assert_eq!(entorhinal.count("agent.resolve"), 2);
+    // Nothing was removed, so the journal says nothing.
+    assert_eq!(journal_rows(&planes).await, Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn id_is_saved_before_the_first_row_goes_and_a_stop_in_between_loses_nothing() {
+    let home = Home::new().await;
+    let rows = home.all_of(GONE);
+    let planes = home.start();
+    planes.deleted_fonsos.state().before_removal = Some(Box::new(|| panic!("the computer stops")));
+    let stopped =
+        tokio::spawn(async move { sweep(&planes, &Entorhinal::with_gone(false)).await }).await;
+    assert!(stopped.unwrap_err().is_panic());
+    assert_eq!(home.all_of(GONE), rows);
+    assert_eq!(remembered(&home), [GONE]);
+
+    let planes = home.start();
+    assert_gets_nothing_new(&planes, GONE).await;
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(remembered(&home), [GONE]);
+}
+
+#[tokio::test]
+async fn file_that_cannot_be_written_does_not_stop_the_removal() {
+    let home = Home::new().await;
+    fs::create_dir(file(&home)).unwrap();
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_gets_nothing_new(&planes, GONE).await;
+
+    fs::remove_dir(file(&home)).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(remembered(&home), [GONE]);
+}
+
+#[tokio::test]
+async fn damaged_file_counts_as_empty_and_is_written_again() {
+    for damaged in [
+        "",
+        "{",
+        r#"["agent_00000000000000bb"]"#,
+        r#"{"version": 1}"#,
+        r#"{"version": 1, "agents": "agent_00000000000000bb"}"#,
+        r#"{"version": 0, "agents": ["agent_00000000000000bb"]}"#,
+        r#"{"agents": ["agent_00000000000000bb"]}"#,
+    ] {
+        let home = Home::new().await;
+        fs::write(file(&home), damaged).unwrap();
+        let planes = home.start();
+        assert!(!planes.deleted_fonsos.has_ended(OTHER), "{damaged}");
+        assert!(setting_saves_an_app(&planes, OTHER), "{damaged}");
+        sweep(&planes, &Entorhinal::with_gone(false)).await;
+        assert_eq!(remembered(&home), [GONE], "{damaged}");
+    }
+}
+
+#[tokio::test]
+async fn file_of_a_newer_version_stays_as_it_is() {
+    let home = Home::new().await;
+    let newer = r#"{"version": 2, "ended": {"agent_00000000000000bb": "why"}}"#;
+    fs::write(file(&home), newer).unwrap();
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(fs::read_to_string(file(&home)).unwrap(), newer);
+    // The removal and this run's memory work without the file.
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_gets_nothing_new(&planes, GONE).await;
+    assert!(setting_saves_an_app(&planes, OTHER));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(entorhinal.count("agent.resolve"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn list_alone_never_stops_a_living_fonso() {
+    let home = Home::new().await;
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    for (case, answer) in replies::not_gone() {
+        entorhinal.resolve(answer);
+        sweep(&planes, &entorhinal).await;
+        assert!(!planes.deleted_fonsos.has_ended(GONE), "{case}");
+        assert!(!file(&home).exists(), "{case}");
+        assert!(setting_saves_an_app(&planes, GONE), "{case}");
+    }
+}
+
+/// Agents and Projects can say so after its registry was restored from an older
+/// backup.
+#[tokio::test(start_paused = true)]
+async fn fonso_that_lives_again_is_taken_out_when_asked_about_exactly_it() {
+    let home = Home::new().await;
+    sweep(&home.start(), &Entorhinal::with_gone(false)).await;
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    // The list alone is not enough, and neither is an unclear answer.
+    let unclear = replies::not_gone()
+        .into_iter()
+        .filter(|(case, _)| *case != "live");
+    for (case, answer) in unclear.chain([("gone", Answer::Reply(replies::retired(GONE)))]) {
+        entorhinal.resolve(answer);
+        sweep(&planes, &entorhinal).await;
+        assert!(planes.deleted_fonsos.has_ended(GONE), "{case}");
+        assert_eq!(remembered(&home), [GONE], "{case}");
+    }
+
+    entorhinal.resolve(Answer::Reply(replies::live(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(remembered(&home), Vec::<String>::new());
+    for planes in [planes, home.start()] {
+        assert!(!planes.deleted_fonsos.has_ended(GONE));
+        assert!(setting_saves_an_app(&planes, GONE));
+        add_rule(&planes, GONE, Effect::Allow).await.unwrap();
+    }
+}

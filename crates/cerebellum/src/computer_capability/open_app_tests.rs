@@ -1063,6 +1063,37 @@ mod daemon_calls {
         }
     }
 
+    /// The approved program can no longer be read once its process exists.
+    /// Nobody stopped the call, so the reply mustn't say `cancelled`.
+    #[tokio::test]
+    async fn windows_launch_of_a_program_lost_after_creation_is_not_answered_as_cancelled() {
+        let (planes, desk, _) = rig();
+        let app = installed_launch_fixture();
+        desk.state().installed.apps = vec![app.clone()];
+        let plane = planes.computer.as_ref().unwrap();
+        let program = desk.clone();
+        *plane.launch_script.lock().unwrap() = Some(Box::new(move |attempt, evidence| {
+            let (_, cleanup) = attempt.handoff(|| Some(()), |(), cleanup| cleanup.commit())?;
+            let ((), cleanup) = cleanup.receive(|_| Ok(Some(())))?;
+            let gate = open_app::daemon_resume_gate(&cleanup, evidence);
+            let finish_cleanup = cleanup.into_cleanup();
+            program.state().signature = None;
+            let resumed = gate.resume(&mut || panic!("an unread program was resumed"));
+            assert!(resumed.is_none());
+            finish_cleanup(true);
+            Err(gate.resume_refusal())
+        }));
+        let (reply, questions) =
+            wire(&planes, "open_app", json!({"target": app.bundle_identity})).await;
+        assert_eq!(questions, 1, "{reply}");
+        assert_eq!(reply["outcome"], "launch_failed", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "identity_indeterminate",
+            "{reply}"
+        );
+        assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
+    }
+
     fn find_summary<'a>(value: &'a Value, outcome: &str) -> Option<&'a Value> {
         if value["outcome"] == outcome && value["detail"]["dispatched"].is_boolean() {
             return Some(value);

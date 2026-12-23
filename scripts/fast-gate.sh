@@ -330,6 +330,8 @@ start_static_phase "release key list fetch" bash scripts/release/fetch-key-list.
 start_static_phase "release programs unchanged before signing" bash scripts/release/program-hashes.test.sh
 start_static_phase "release workflow steps pinned to full commits" \
   bash -c 'python3 scripts/release/check-workflow-pins.test.py && python3 scripts/release/check-workflow-pins.py'
+start_static_phase "false tests stop scripts under macOS's bash 3.2 too" \
+  bash -c 'python3 scripts/lib/bare-test-scan.test.py && python3 scripts/lib/bare-test-scan.py .'
 start_static_phase "Windows release CRT imports" python3 scripts/release/check-windows-crt.test.py
 # This proof builds format_versions, so it must not overlap another Cargo phase.
 run_serial_phase "format-floor gate proofs: scripts/lib/format-floor-gate.test.sh" scripts/lib/format-floor-gate.test.sh

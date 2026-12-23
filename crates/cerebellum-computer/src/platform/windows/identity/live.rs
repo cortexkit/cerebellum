@@ -3,10 +3,11 @@ use crate::platform::windows::app_state::windows::{eligible_state, is_default_de
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, direct_child_window_owners, file_change_time,
-    file_identity, lock_image_file, retain_image_process, retain_process_handle_for_image,
-    window_identity_facts, window_owner, window_routing_facts, AuthenticodeFacts, ChildWindowOwner,
-    FileIdentity, ImageMappingReading, ImageNamespace, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts, WindowRoutingFacts,
+    file_identity, file_link_count, lock_image_file, retain_image_process,
+    retain_process_handle_for_image, window_identity_facts, window_owner, window_routing_facts,
+    AuthenticodeFacts, ChildWindowOwner, FileIdentity, ImageMappingReading, ImageNamespace,
+    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    WindowRoutingFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -356,6 +357,16 @@ pub(in crate::platform::windows) struct ImageStamp {
     len: u64,
     last_write_time: u64,
     change_time: i64,
+    names: u32,
+}
+
+impl super::listed_file::Stamp for ImageStamp {
+    fn differs_only_in_change_time(&self, listed: &Self) -> bool {
+        Self {
+            change_time: listed.change_time,
+            ..*self
+        } == *listed
+    }
 }
 
 impl ImageStamp {
@@ -366,8 +377,38 @@ impl ImageStamp {
             len: metadata.len(),
             last_write_time: metadata.last_write_time(),
             change_time: file_change_time(file)?,
+            names: file_link_count(file)?,
         })
     }
+}
+
+/// Note a program file's stamp and extended attributes in the desk check's
+/// trace. Windows can change both while nobody writes to the file, for example
+/// when it caches a signature check, and two notes show what moved. An
+/// attribute's value is noted as the start of its SHA-256.
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub(in crate::platform::windows) fn trace_image_stamp(step: &'static str, file: &LockedImageFile) {
+    if cerebellum_windows::desk_trace::Context::capture().is_none() {
+        return;
+    }
+    desk_note!(step, "{}", image_stamp_text(file.read_only_handle()));
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn image_stamp_text(file: &File) -> String {
+    let attributes = cerebellum_windows::extended_attributes(file).map(|attributes| {
+        attributes
+            .into_iter()
+            .map(|(name, value)| {
+                let digest = format!("{:x}", Sha256::digest(&value));
+                format!("{name} length={} sha256={digest:.12}", value.len())
+            })
+            .collect::<Vec<_>>()
+    });
+    format!(
+        "{:?} extended_attributes={attributes:?}",
+        ImageStamp::read(file)
+    )
 }
 
 fn read_image_with(
@@ -671,13 +712,22 @@ fn read_signature(
     Ok(signer.map(AuthenticodeFacts::Signer))
 }
 
+/// What one reading of an installed program's held file found.
+#[derive(Clone)]
+pub(in crate::platform::windows) struct InstalledFile {
+    pub principal: Principal,
+    pub original: Option<String>,
+    pub session_writable: bool,
+    pub sha256: [u8; 32],
+}
+
 pub(in crate::platform::windows) fn installed_file_principal(
     file: &LockedImageFile,
     final_path: &Path,
     deadline: Instant,
     hash: &mut ImageHash,
     allow_writable: bool,
-) -> Result<(Principal, Option<String>, bool), IdentityError> {
+) -> Result<InstalledFile, IdentityError> {
     remaining(deadline)?;
     let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
@@ -686,7 +736,12 @@ pub(in crate::platform::windows) fn installed_file_principal(
     let image = read_image_with(file, hash, || Instant::now() < deadline, ImageStamp::read)?;
     let (principal, session_writable) =
         file_principal(file, &name, &image, deadline, allow_writable)?;
-    Ok((principal, image.version.original_filename, session_writable))
+    Ok(InstalledFile {
+        principal,
+        original: image.version.original_filename,
+        session_writable,
+        sha256: image.sha256,
+    })
 }
 
 fn image_name(path: &Path) -> Result<String, IdentityError> {
@@ -954,65 +1009,22 @@ fn read_inventory(
     } else {
         Recheck::AtEnd
     });
-    let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
-    let numbers = read_fact(desk_step!(
-        "running.EnumDesktopWindows",
-        desktop_window_numbers()
-    ))?;
+    let list = || {
+        read_fact(desk_step!(
+            "running.EnumDesktopWindows",
+            desktop_window_numbers()
+        ))
+    };
+    // The trace checks every owner's package, which takes much longer than
+    // reading the windows. It gets a list of its own, because windows close
+    // while it runs.
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     if exact_pid.is_none() {
-        package::trace_window_owners(&numbers, deadline);
+        package::trace_window_owners(&list()?, deadline);
     }
-    for number in numbers {
-        remaining(deadline)?;
-        let root = desk_step!(
-            "running.window_identity_facts",
-            window_root(
-                exact_pid,
-                || window_owner(number),
-                || window_identity_facts(number)
-            )
-        );
-        let root = match root {
-            Ok(Some(root)) => root,
-            Ok(None) => continue,
-            Err(_) => {
-                inventory.unattributed_windows += 1;
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                if let Ok((pid, _)) = window_owner(number) {
-                    trace_unreadable_owner(pid, None, "window facts unreadable");
-                }
-                continue;
-            }
-        };
-        match desk_step!("running.eligible_state", eligible_state(&root)) {
-            Ok(Some(_)) => (),
-            Ok(None) => continue,
-            Err(_) => {
-                inventory.unattributed_windows += 1;
-                #[cfg(all(feature = "desk-probe", debug_assertions))]
-                trace_unreadable_owner(root.pid, None, "window eligibility unreadable");
-                continue;
-            }
-        }
-        let Ok(pid) = desk_step!("running.frame_target_pid", listed_frame_target_pid(&root)) else {
-            // An exact read looks only for the target's windows: a host frame
-            // whose content cannot be attributed is not provably the target's.
-            if exact_pid.is_some_and(|exact| exact != root.pid)
-                && root.class == packaged::FRAME_CLASS
-            {
-                continue;
-            }
-            inventory.unattributed_windows += 1;
-            #[cfg(all(feature = "desk-probe", debug_assertions))]
-            trace_unreadable_owner(root.pid, None, "frame owner unproven");
-            continue;
-        };
-        if exact_pid.is_some_and(|exact| exact != pid) {
-            continue;
-        }
-        windows.entry(pid).or_default().push(root);
-    }
+    let windows;
+    (windows, inventory.unattributed_windows) =
+        attributed_windows(deadline, list, |number| attribute_window(number, exact_pid))?;
     let foreground = if let Some(list) = listing {
         *list.lock().map_err(|_| IdentityError::ReadingUnavailable)? = Some(Vec::new());
         cerebellum_windows::foreground_window_number()
@@ -1127,7 +1139,117 @@ fn read_inventory(
         logon.finish(ConsoleLogon::recheck)
     )?;
     remaining(deadline)?;
+    if inventory.unattributed_windows > 0 {
+        desk_note!(
+            "running.inventory",
+            "incomplete: unattributed_windows={}",
+            inventory.unattributed_windows
+        );
+    }
     Ok(inventory)
+}
+
+/// How many times one inventory takes the list of windows, at most. A window
+/// that closes before it is read leaves its list unusable as evidence.
+const WINDOW_LISTS: usize = 3;
+
+/// `GetLastError` for a window number that names no window.
+const ERROR_INVALID_WINDOW_HANDLE: i32 = 1400;
+
+/// What one number in a list of windows turned out to be.
+enum ListedWindow {
+    /// Not a window an app can be used through, or not the wanted process's.
+    Ignored,
+    Shown(u32, WindowIdentityFacts),
+    Unattributed,
+    /// The window no longer exists.
+    Closed,
+}
+
+/// The windows of one list, by the process that each one shows, and how many
+/// of them couldn't be attributed to a process.
+///
+/// Any window can close between the list and its reading: a tooltip or a hidden
+/// helper window of an unrelated program does so all the time. Its owner may
+/// have opened another window that this list doesn't have, so the closed window
+/// isn't skipped. The whole list is taken again, and only a list whose every
+/// window was attributed counts as complete.
+fn attributed_windows(
+    deadline: Instant,
+    mut list: impl FnMut() -> Result<Vec<u32>, IdentityError>,
+    mut attribute: impl FnMut(u32) -> ListedWindow,
+) -> Result<(BTreeMap<u32, Vec<WindowIdentityFacts>>, usize), IdentityError> {
+    let mut lists = 0;
+    loop {
+        lists += 1;
+        let mut windows = BTreeMap::<_, Vec<_>>::new();
+        let mut unattributed = 0;
+        let mut closed = 0;
+        for number in list()? {
+            remaining(deadline)?;
+            match attribute(number) {
+                ListedWindow::Ignored => (),
+                ListedWindow::Shown(pid, root) => windows.entry(pid).or_default().push(root),
+                ListedWindow::Unattributed => unattributed += 1,
+                ListedWindow::Closed => closed += 1,
+            }
+        }
+        if closed == 0 || lists == WINDOW_LISTS {
+            return Ok((windows, unattributed + closed));
+        }
+        desk_note!(
+            "running.window_list",
+            "list {lists} of at most {WINDOW_LISTS}: {closed} windows closed before they were read; taking the list again"
+        );
+    }
+}
+
+fn attribute_window(number: u32, exact_pid: Option<u32>) -> ListedWindow {
+    let unread = |_pid: Option<u32>, _cause: &'static str| {
+        if window_owner(number)
+            .is_err_and(|error| error.raw_os_error() == Some(ERROR_INVALID_WINDOW_HANDLE))
+        {
+            return ListedWindow::Closed;
+        }
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        match _pid.or_else(|| window_owner(number).ok().map(|(pid, _)| pid)) {
+            Some(pid) => trace_unreadable_owner(pid, None, _cause),
+            None => desk_note!(
+                "running.unreadable_owner",
+                "hwnd={number} pid=unreadable cause={_cause:?}"
+            ),
+        }
+        ListedWindow::Unattributed
+    };
+    let root = match desk_step!(
+        "running.window_identity_facts",
+        window_root(
+            exact_pid,
+            || window_owner(number),
+            || window_identity_facts(number)
+        )
+    ) {
+        Ok(Some(root)) => root,
+        Ok(None) => return ListedWindow::Ignored,
+        Err(_) => return unread(None, "window facts unreadable"),
+    };
+    match desk_step!("running.eligible_state", eligible_state(&root)) {
+        Ok(Some(_)) => (),
+        Ok(None) => return ListedWindow::Ignored,
+        Err(_) => return unread(Some(root.pid), "window eligibility unreadable"),
+    }
+    let Ok(pid) = desk_step!("running.frame_target_pid", listed_frame_target_pid(&root)) else {
+        // An exact read looks only for the target's windows: a host frame
+        // whose content cannot be attributed is not provably the target's.
+        if exact_pid.is_some_and(|exact| exact != root.pid) && root.class == packaged::FRAME_CLASS {
+            return ListedWindow::Ignored;
+        }
+        return unread(Some(root.pid), "frame owner unproven");
+    };
+    if exact_pid.is_some_and(|exact| exact != pid) {
+        return ListedWindow::Ignored;
+    }
+    ListedWindow::Shown(pid, root)
 }
 
 /// The window is still the same top-level window, and still shows content
@@ -1312,6 +1434,69 @@ mod tests {
         );
     }
 
+    /// Character Map has no signature of its own: a Windows catalog lists its
+    /// hash. It stays the listed file with the same signer when it is started.
+    /// Whether Windows moves its change time differs between machines and
+    /// between a first and a later start, so the test only prints that.
+    #[test]
+    fn windows_catalog_signed_program_keeps_its_identity_across_a_start() {
+        let path = cerebellum_windows::system_windows_directory()
+            .unwrap()
+            .join(r"System32\charmap.exe");
+        let file = lock_image_file(&path).unwrap();
+        let namespace = file.device_namespace().unwrap();
+        assert!(matches!(
+            namespace.embedded_facts(),
+            Ok(AuthenticodeFacts::EmbeddedAbsent)
+        ));
+        assert!(!namespace.catalog_matches().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let read = || {
+            // The check of the catalog's folder needs a signed-in person.
+            let signature =
+                read_signature(&namespace, |_| Ok(()), || remaining(deadline).map(drop)).unwrap();
+            let image = read_image(&file, deadline).unwrap();
+            let principal = classic_principal(signature, "charmap.exe", &image).unwrap();
+            (principal, image.sha256)
+        };
+        let (before, sha256) = read();
+        let Principal::Signed {
+            cn,
+            organization,
+            program,
+            ..
+        } = &before
+        else {
+            panic!("a catalog signs Character Map: {before}");
+        };
+        assert_eq!(cn, "Microsoft Windows");
+        assert_eq!(organization, "Microsoft Corporation");
+        assert!(program.eq_ignore_ascii_case("charmap.exe"), "{program}");
+
+        let stamp = ImageStamp::read(file.read_only_handle()).unwrap();
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        println!(
+            "before the start: {}",
+            image_stamp_text(file.read_only_handle())
+        );
+        // The process never runs: it is created suspended and ends with `child`.
+        let mut child = None;
+        cerebellum_windows::suspended_process(&path, &mut child).unwrap();
+        let mapped = mapped_id(child.as_ref().unwrap().process(), &file).unwrap();
+        assert_eq!(mapped, stamp.id);
+        let stamp_now = || ImageStamp::read(file.read_only_handle());
+        let looked =
+            super::super::listed_file::look(&stamp, Some(&sha256), stamp_now, || Ok(read()))
+                .unwrap_or_else(|refused| panic!("no longer the listed file: {refused:?}"));
+        assert_eq!(looked.facts, before);
+        println!("the change time moved: {}", looked.change_time_moved);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        println!(
+            "after the start: {}",
+            image_stamp_text(file.read_only_handle())
+        );
+    }
+
     #[test]
     fn windows_stream_image_refuses_a_changed_held_file() {
         let (fixture, writer) = ImageFixture::new();
@@ -1424,6 +1609,74 @@ mod tests {
 
     fn unreadable_window() -> std::io::Result<WindowIdentityFacts> {
         Err(std::io::ErrorKind::PermissionDenied.into())
+    }
+
+    fn listed(number: u32, pid: u32) -> ListedWindow {
+        ListedWindow::Shown(
+            pid,
+            WindowIdentityFacts {
+                number,
+                pid,
+                tid: 1,
+                class: "Fixture".into(),
+                title: String::new(),
+                visible_style: true,
+            },
+        )
+    }
+
+    #[test]
+    fn windows_identity_list_is_taken_again_when_a_window_closes_before_it_is_read() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut lists = [vec![10, 11], vec![10, 12]].into_iter();
+        let (windows, unattributed) = attributed_windows(
+            deadline,
+            || Ok(lists.next().expect("the second list was complete")),
+            |number| match number {
+                10 => listed(10, 100),
+                // The closed window's program had another one by the second list.
+                11 => ListedWindow::Closed,
+                _ => listed(12, 101),
+            },
+        )
+        .unwrap();
+        assert_eq!(unattributed, 0);
+        assert_eq!(windows.into_keys().collect::<Vec<_>>(), [100, 101]);
+    }
+
+    #[test]
+    fn windows_identity_list_stays_incomplete_while_windows_keep_closing_or_unread() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (attributed, expected_lists) in [
+            (
+                (|| ListedWindow::Closed) as fn() -> ListedWindow,
+                WINDOW_LISTS,
+            ),
+            (|| ListedWindow::Unattributed, 1),
+        ] {
+            let mut lists = 0;
+            let (_, unattributed) = attributed_windows(
+                deadline,
+                || {
+                    lists += 1;
+                    Ok(vec![10, 11])
+                },
+                |number| match number {
+                    10 => listed(10, 100),
+                    _ => attributed(),
+                },
+            )
+            .unwrap();
+            assert_eq!(unattributed, 1, "the list must not count as complete");
+            assert_eq!(lists, expected_lists);
+        }
+    }
+
+    #[test]
+    fn windows_identity_list_tells_a_closed_window_from_an_unread_one() {
+        // Zero never names a window.
+        assert!(matches!(attribute_window(0, None), ListedWindow::Closed));
+        assert!(matches!(attribute_window(0, Some(1)), ListedWindow::Closed));
     }
 
     #[test]

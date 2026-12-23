@@ -18,7 +18,11 @@ async function fixture(t) {
   await turn();
   let port = chrome.ports.at(-1);
   let epoch = connectionEpoch;
-  port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch });
+  const accept = () => {
+    port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch });
+    port.onMessage.emit({ type: "relay", message: { id: 0, epoch, body: { type: "contract", revision: EXTENSION_REVISION } } });
+  };
+  accept();
   t.after(async () => { if (bridge.port) bridge.drop(); await bridge.disconnecting; });
   let nextId = 0;
   const send = (id, body) => port.onMessage.emit({ type: "relay", message: { id, epoch, body } });
@@ -72,7 +76,8 @@ async function fixture(t) {
     await bridge.disconnecting;
     bridge.connect();
     port = chrome.ports.at(-1);
-    port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch: ++epoch });
+    epoch++;
+    accept();
   };
   return { chrome, agent, bridge, tabs, epochs, record, release, begin, invoke, result, claim, status, observeGroup, reconnect };
 }

@@ -146,13 +146,30 @@ impl<'a> UiWindow<'a> {
     }
 
     fn contained(&self, element: &UiaElementRef) -> ReadResult<()> {
-        if self.uia.pid(element)? != self.pid {
+        let pid = self.uia.pid(element)?;
+        if pid != self.pid {
+            desk_note!(
+                "uia.contained",
+                "another process's element: pid={pid} target_pid={} native_window={:?} class={:?}",
+                self.pid,
+                self.uia.native_window(element),
+                self.uia.class_name(element)
+            );
             return Err(ReadError::Unreadable);
         }
         if let Some(hwnd) = self.uia.native_window(element)? {
             if root_window_number(hwnd) != Some(self.window.root.number)
                 || !window_owner(hwnd).is_ok_and(|(pid, _)| pid == self.pid)
             {
+                desk_note!(
+                    "uia.contained",
+                    "another window's element: native_window={hwnd} its_root={:?} its_owner={:?} target_root={} target_pid={} class={:?}",
+                    root_window_number(hwnd),
+                    window_owner(hwnd),
+                    self.window.root.number,
+                    self.pid,
+                    self.uia.class_name(element)
+                );
                 return Err(ReadError::Unreadable);
             }
         }
@@ -401,8 +418,17 @@ impl<'a> UiWindow<'a> {
         )?;
         let element = desk_step!(
             "uia.content_root.runtime_lookup",
-            self.search(root, &key.runtime_id, MAX_PATH - 1, &mut budget)
-                .and_then(|found| found.ok_or(ReadError::Gone))
+            Search {
+                wanted: |element: &UiaElementRef| {
+                    self.contained(element)?;
+                    let id = self.uia.runtime_id(element)?;
+                    Ok(id.ok_or(ReadError::Unreadable)? == key.runtime_id)
+                },
+                child: |element: &UiaElementRef| Ok(self.uia.child(element)?),
+                sibling: |element: &UiaElementRef| Ok(self.uia.sibling(element)?),
+                skipped: None,
+            }
+            .run(root, &mut budget)
         )?;
         desk_step!(
             "uia.content_root.fingerprint",
@@ -412,38 +438,6 @@ impl<'a> UiWindow<'a> {
                     .ok_or(ReadError::Gone)
             })
         )
-    }
-
-    fn search(
-        &self,
-        element: UiaElementRef,
-        wanted: &[i32],
-        depth: usize,
-        budget: &mut usize,
-    ) -> ReadResult<Option<UiaElementRef>> {
-        *budget = budget.checked_sub(1).ok_or(ReadError::Bound)?;
-        self.contained(&element)?;
-        if self
-            .uia
-            .runtime_id(&element)?
-            .ok_or(ReadError::Unreadable)?
-            == wanted
-        {
-            return Ok(Some(element));
-        }
-        let mut next = self.uia.child(&element)?;
-        while let Some(child) = next {
-            next = self.uia.sibling(&child)?;
-            if let Some(found) = self.search(
-                child,
-                wanted,
-                depth.checked_sub(1).ok_or(ReadError::Bound)?,
-                budget,
-            )? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
     }
 
     pub fn tree(
@@ -575,6 +569,80 @@ impl<'a> UiWindow<'a> {
             }
         }
         Ok(hit.or_else(|| at_point.then_some(element)))
+    }
+}
+
+/// A search for one element below a root.
+///
+/// `wanted` refuses an element that isn't provably the target app's. The search
+/// then leaves out everything below that element and goes on beside it, as
+/// `UiWindow::tree` does. A browser's window can hold a window of the browser's
+/// graphics process, and one such element mustn't hide all the others. The
+/// element that is found has passed `wanted`, and so has each one above it.
+struct Search<W, C, S> {
+    wanted: W,
+    child: C,
+    sibling: S,
+    /// Why a part of the tree was left out.
+    skipped: Option<ReadError>,
+}
+
+impl<W, C, S> Search<W, C, S> {
+    /// `Gone` means that nothing left in the tree is the element. If a part of
+    /// the tree was left out, the element may be in it, and the error says why
+    /// that part was.
+    fn run<T>(mut self, root: T, budget: &mut usize) -> ReadResult<T>
+    where
+        W: Fn(&T) -> ReadResult<bool>,
+        C: Fn(&T) -> ReadResult<Option<T>>,
+        S: Fn(&T) -> ReadResult<Option<T>>,
+    {
+        self.below(root, MAX_PATH - 1, budget)?
+            .ok_or(self.skipped.unwrap_or(ReadError::Gone))
+    }
+
+    fn skip(&mut self, error: ReadError) -> ReadResult<()> {
+        if error == ReadError::Bound {
+            return Err(error);
+        }
+        recoverable(error)?;
+        desk_note!("uia.content_root.search", "left out a subtree: {error:?}");
+        // An element that vanished can't hold the wanted one any more, so any
+        // other error explains a failed search better.
+        if self
+            .skipped
+            .is_none_or(|earlier| earlier == ReadError::Gone)
+        {
+            self.skipped = Some(error);
+        }
+        Ok(())
+    }
+
+    fn below<T>(&mut self, element: T, depth: usize, budget: &mut usize) -> ReadResult<Option<T>>
+    where
+        W: Fn(&T) -> ReadResult<bool>,
+        C: Fn(&T) -> ReadResult<Option<T>>,
+        S: Fn(&T) -> ReadResult<Option<T>>,
+    {
+        *budget = budget.checked_sub(1).ok_or(ReadError::Bound)?;
+        match (self.wanted)(&element) {
+            Ok(true) => return Ok(Some(element)),
+            Ok(false) => (),
+            Err(error) => return self.skip(error).map(|()| None),
+        }
+        let mut next = (self.child)(&element);
+        loop {
+            let child = match next {
+                Ok(Some(child)) => child,
+                Ok(None) => return Ok(None),
+                Err(error) => return self.skip(error).map(|()| None),
+            };
+            next = (self.sibling)(&child);
+            let depth = depth.checked_sub(1).ok_or(ReadError::Bound)?;
+            if let Some(found) = self.below(child, depth, budget)? {
+                return Ok(Some(found));
+            }
+        }
     }
 }
 

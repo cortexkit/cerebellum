@@ -118,6 +118,43 @@ fn windows_custody_pre_intent_stale_break_requires_readable_journal_and_records_
     );
 }
 
+#[test]
+fn windows_dead_holder_gives_way_only_when_the_profile_is_at_rest() {
+    let fixture = Scratch::new();
+    let mut current = ProfileCustodyLocks::open_filesystem(&fixture.0).unwrap();
+    let live = current.supervisor;
+    let dead = SupervisorGeneration::from_windows_filetime(live.pid, live.start_time - 1);
+    let key = ProfileCustodyKey::durable("profile");
+    let destination = current.root.join(key.filename());
+    let next = current.mint_holder().unwrap();
+    let previous = current.mint_holder().unwrap();
+    let left_behind = ProfileCustodyLockRecord::new(previous, dead);
+    install_record(&current.root, &destination, &left_behind).unwrap();
+
+    assert!(matches!(
+        current.acquire_windows_at_rest(key.clone(), next.clone(), || false),
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ));
+    assert_eq!(read_record(&destination).unwrap(), left_behind);
+
+    let ProfileCustodyAcquisition::Acquired(claim) = current
+        .acquire_windows_at_rest(key.clone(), next.clone(), || true)
+        .unwrap()
+    else {
+        panic!("the dead holder kept the profile");
+    };
+    // The one who took over lives, and a profile at rest doesn't change that.
+    let another = current.mint_holder().unwrap();
+    assert!(matches!(
+        current.acquire_windows_at_rest(key, another, || true),
+        Ok(ProfileCustodyAcquisition::ProfileBusy { holder_id }) if holder_id == next
+    ));
+    assert_eq!(
+        current.release_exact(&claim).unwrap(),
+        ProfileCustodyRelease::Released
+    );
+}
+
 #[cfg(windows_agent_browser_reviewed)]
 mod recovery_release {
     use super::*;

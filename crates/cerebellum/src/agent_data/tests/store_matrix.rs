@@ -418,7 +418,7 @@ async fn abort_outside_staging_replays_as_v2_and_prevents_delayed_import() {
         let marks = fs::read(marks_path(&home)).unwrap();
         match step {
             "none" => {
-                door.fail_cover
+                door.lose_admit_reply
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 assert_eq!(
                     op_refusal(&receiver, Op::Prepare).await.code,

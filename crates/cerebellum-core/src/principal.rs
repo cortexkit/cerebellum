@@ -125,9 +125,8 @@ pub const SESSION_CALLER_NOT_ADMITTED: &str = "session_caller_not_admitted";
 pub const SESSION_CALLER_NOT_ADMITTED_REMEDY: &str =
     "calls made in a conversation's name reach cerebellum only through Prefrontal's forwarding \
      operations; route this call through them. Only the operator's \
-     own operations (browser.rebind_profile_root, browser.clear_launch_recovery, \
-     computer.list_app_grants, computer.revoke_app_grant) are served to other callers, and \
-     those run outside any conversation";
+     own operations (browser.rebind_profile_root, browser.clear_launch_recovery) are served to \
+     other callers, and those run outside any conversation";
 
 /// Whether a bind principal may make calls in a conversation's name.
 ///

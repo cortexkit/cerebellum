@@ -1,12 +1,10 @@
 //! List and revoke the operator's durable "always allow" app grants.
 //!
-//! The same listing and revoke the module serves as the management operations
-//! `computer.list_app_grants` and `computer.revoke_app_grant`, run directly on
-//! the grant store under the cerebellum data home. A running module reads the
-//! store once when it starts, so run this while the module is stopped, or use
-//! the management operations against the running module instead: a revoke
-//! written here is not seen by a module that is already running, and that
-//! module could write the record back.
+//! This works directly on the grant store under the cerebellum data home. A
+//! running module reads the store once when it starts, so run this while the
+//! module is stopped, or use the Permissions page in the Alfonso apps instead:
+//! a revoke written here is not seen by a module that is already running, and
+//! that module could write the record back.
 //!
 //! Records bound to another machine (restored from a backup, for instance) are
 //! listed apart; they grant nothing on this machine.

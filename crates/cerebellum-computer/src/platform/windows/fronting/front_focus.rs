@@ -231,6 +231,19 @@ mod tests {
     }
 
     #[test]
+    fn windows_front_focus_looks_for_the_person_again_after_the_read() {
+        // Reading the field can take a while, and the person may act meanwhile.
+        let mut app = App::new(vec![Some(9)], Ok(1));
+        app.read_takes = 20;
+        app.disturbed_at = Some((10, || Refusal::Failed("person_active")));
+        assert!(matches!(
+            app.decide(Some(&[field(1)])),
+            Err(Refusal::Failed("person_active"))
+        ));
+        assert_eq!(app.reads(), 1);
+    }
+
+    #[test]
     fn windows_front_focus_tells_running_out_of_time_from_a_cancel() {
         // The read ends when the app has to go back.
         let mut app = App::new(vec![Some(9)], Ok(1));

@@ -233,10 +233,10 @@ probe start source-launcher
 source scripts/release/clean-env.sh
 probe done source-launcher
 probe start check-arguments
-[[ $# == 1 && $1 == --preflight ]]
+[[ $# == 1 && $1 == --preflight ]] || exit 1
 probe done check-arguments
 probe start check-runtime-env
-[[ -n ${SystemRoot:-${SYSTEMROOT:-}} && -n ${USERPROFILE:-} ]]
+[[ -n ${SystemRoot:-${SYSTEMROOT:-}} && -n ${USERPROFILE:-} ]] || exit 1
 probe done check-runtime-env
 probe start check-overrides
 for name in MSYSTEM BASH_ENV CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER RUSTFLAGS CL _CL_ LINK _LINK_; do

@@ -86,7 +86,10 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
 /// Delete the folders of a deletion that was interrupted after its Fonso was
 /// proven gone.
 pub(super) async fn finish_deletions(planes: &Planes) {
-    on_profiles(planes, |registry| registry.finish_deletions()).await;
+    // Without an answer, what was known about the folders still holds.
+    if let Some(left) = on_profiles(planes, |registry| registry.finish_deletions()).await {
+        planes.deleted_fonsos.state().folders_left = left > 0;
+    }
 }
 
 /// Whether the Fonso has no browser profile here any more.
@@ -102,7 +105,10 @@ pub(super) async fn delete_profile(planes: &Planes, agent: &str, counts: &mut Co
     .await;
     match deleted {
         Some(DurableDeletion::Deleted) => counts.add("browser_profiles", 1),
-        Some(DurableDeletion::FolderLeft) => counts.add("browser_profiles_unfinished", 1),
+        Some(DurableDeletion::FolderLeft) => {
+            counts.add("browser_profiles_unfinished", 1);
+            planes.deleted_fonsos.state().folders_left = true;
+        }
         Some(DurableDeletion::NoProfile) => {}
         None => return false,
     }
@@ -125,10 +131,17 @@ fn delete(
     let mut locks =
         ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
     let holder = locks.mint_holder().map_err(taken)?;
-    let ProfileCustodyAcquisition::Acquired(claim) = locks
-        .acquire(ProfileCustodyKey::durable(agent), holder)
-        .map_err(taken)?
-    else {
+    let key = ProfileCustodyKey::durable(agent);
+    // A holder that died gives way. macOS and Linux then look at every process
+    // before anything is moved. On Windows only the registry can say that no
+    // browser is left, and a deleted Fonso never starts another one that would
+    // clear the lock.
+    #[cfg(not(windows))]
+    let acquired = locks.acquire(key, holder);
+    #[cfg(windows)]
+    let acquired =
+        locks.acquire_windows_at_rest(key, holder, || registry.durable_is_at_rest(agent));
+    let ProfileCustodyAcquisition::Acquired(claim) = acquired.map_err(taken)? else {
         return Err(RegistryError::Conflict);
     };
     let deleted =

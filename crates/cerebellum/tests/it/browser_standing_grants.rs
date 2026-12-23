@@ -630,6 +630,57 @@ impl Fixture {
         .await
     }
 
+    /// Bind a management route for Approvals, which lists and revokes every
+    /// agent's permissions for the person.
+    async fn approvals_route(&mut self) -> Route {
+        let channel = self.next_channel;
+        self.next_channel += 1;
+        let identity = BindIdentity::new("test", "approvals".to_string());
+        let principal = Some(subc_protocol::Principal::Reserved {
+            module_id: "cingulate".into(),
+        });
+        let route = Route {
+            channel,
+            next_corr: Arc::new(Mutex::new(100)),
+            identity: cerebellum_core::identity::RouteIdentity::from_accepted_bind(
+                &identity, &principal, None,
+            ),
+        };
+        let request = ModuleControlRequest::RouteBind {
+            role_versions: None,
+            call_mode: None,
+            route_channel: channel,
+            epoch: 1,
+            target: RouteTarget::ManagementSurface {
+                module_id: "cerebellum".to_string(),
+            },
+            identity,
+            principal,
+            consumer_capabilities: None,
+            admission_facts: None,
+            scope: None,
+        };
+        self.send_bind(channel, &request).await;
+        route
+    }
+
+    /// The live rows Approvals lists for `agent`, as `(id, scope_label)`.
+    async fn listed(&self, approvals: &Route, agent: &str) -> Vec<(String, String)> {
+        let reply = self
+            .operate(approvals, "permissions.list", json!({"agent_id": agent}))
+            .await;
+        reply["grants"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .iter()
+            .map(|row| {
+                assert_eq!(row["agent_id"], agent, "{reply}");
+                let text = |field: &str| row[field].as_str().unwrap().to_owned();
+                (text("id"), text("scope_label"))
+            })
+            .collect()
+    }
+
     async fn bind(&mut self, session: Session<'_>, management: bool) -> Route {
         self.bind_mode(
             session,
@@ -714,27 +765,7 @@ impl Fixture {
                 })
             },
         };
-        let frame = Frame::build_with_version(
-            PROTOCOL_VERSION,
-            FrameType::Request,
-            Flags::new(false, Priority::Passive, false),
-            0,
-            0,
-            u64::from(channel),
-            serde_json::to_vec(&request).unwrap(),
-        )
-        .unwrap();
-        let (tx, mut rx) = mpsc::channel(4);
-        cerebellum::handle_frame_for_test(frame, &tx, &self.planes)
-            .await
-            .expect("the bind is handled");
-        let reply = rx.recv().await.expect("route.bind replies");
-        assert_eq!(
-            reply.header.ty,
-            FrameType::Response,
-            "{}",
-            String::from_utf8_lossy(&reply.body)
-        );
+        self.send_bind(channel, &request).await;
         let route = Route {
             channel,
             next_corr: Arc::new(Mutex::new(100)),
@@ -767,6 +798,30 @@ impl Fixture {
             assert_eq!(launched["outcome"], "launched", "{launched}");
         }
         route
+    }
+
+    async fn send_bind(&self, channel: u16, request: &ModuleControlRequest) {
+        let frame = Frame::build_with_version(
+            PROTOCOL_VERSION,
+            FrameType::Request,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            u64::from(channel),
+            serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        cerebellum::handle_frame_for_test(frame, &tx, &self.planes)
+            .await
+            .expect("the bind is handled");
+        let reply = rx.recv().await.expect("route.bind replies");
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
     }
 
     /// Send one request on `route` and return its reply, failing if it asks a
@@ -1603,10 +1658,10 @@ async fn revoke_access_removes_the_calling_agents_rows_only() {
     );
 }
 
-/// The operator lists an agent's standing access with its always-allow app
-/// grants, and revokes one origin, the all-sites rows, or everything.
+/// The person lists one agent's standing access through Approvals and removes
+/// it row by row. No other row goes with it, the agent's own or another's.
 #[tokio::test]
-async fn the_operator_lists_and_revokes_an_agents_standing_access() {
+async fn approvals_lists_and_revokes_an_agents_standing_access() {
     let mut fixture = Fixture::new();
     fixture.seed(AGENT, GrantSubject::Origin(PUBLIC.into()), 3, &[]);
     fixture.seed(
@@ -1617,75 +1672,33 @@ async fn the_operator_lists_and_revokes_an_agents_standing_access() {
     );
     fixture.seed(AGENT, GrantSubject::AllSites, 3, &[]);
     fixture.seed(OTHER_AGENT, GrantSubject::AllSites, 3, &[]);
-    let desk = fixture.management_route().await;
+    let approvals = fixture.approvals_route().await;
 
-    let listed = fixture
-        .operate(&desk, "grants.list", json!({"agent_id": AGENT}))
-        .await;
-    assert_eq!(listed["agent_id"], AGENT, "{listed}");
-    let rows = listed["browser"]["grants"].as_array().unwrap();
-    assert_eq!(rows.len(), 3, "{listed}");
-    assert_eq!(
-        rows[1],
-        json!({
-            "agent_id": AGENT,
-            "subject": {"origin": "https://docs.example"},
-            "max_level": 4,
-            "hazards": ["credential_form_submit"],
-            "expires_at_ms": null,
-            "granted_at_ms": fixture.clock_now(),
-            "consent_ref": "el_seeded",
-            "revoked_at_ms": null,
-        })
-    );
-    assert_eq!(listed["browser"]["store"], json!({"state": "loaded"}));
-    assert_eq!(listed["apps"]["grants"], json!([]), "{listed}");
-
-    let all_sites = fixture
-        .operate(
-            &desk,
-            "browser.revoke_grant",
-            json!({"agent_id": AGENT, "all_sites": true}),
-        )
-        .await;
-    assert_eq!(all_sites, json!({"outcome": "revoked", "revoked": 1}));
-    let origin = fixture
-        .operate(
-            &desk,
-            "browser.revoke_grant",
-            json!({"agent_id": AGENT, "origin": PUBLIC}),
-        )
-        .await;
-    assert_eq!(origin, json!({"outcome": "revoked", "revoked": 1}));
-    let listed = fixture
-        .operate(&desk, "grants.list", json!({"agent_id": AGENT}))
-        .await;
-    assert_eq!(listed["browser"]["grants"].as_array().unwrap().len(), 1);
-
-    let everything = fixture
-        .operate(&desk, "browser.revoke_grant", json!({"agent_id": AGENT}))
-        .await;
-    assert_eq!(everything, json!({"outcome": "revoked", "revoked": 1}));
+    let mut expected: Vec<_> = permission_support::rows(&fixture.store, AGENT)
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    expected.sort();
+    assert_eq!(expected.len(), 3);
+    while !expected.is_empty() {
+        let listed: Vec<_> = fixture
+            .listed(&approvals, AGENT)
+            .await
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(listed, expected);
+        let id = expected.remove(0);
+        let revoked = fixture
+            .operate(&approvals, "permissions.revoke", json!({"id": id}))
+            .await;
+        assert_eq!(revoked, json!({"outcome": "revoked"}));
+    }
     assert!(permission_support::rows(&fixture.store, AGENT).is_empty());
     assert_eq!(
         permission_support::rows(&fixture.store, OTHER_AGENT).len(),
         1
     );
-
-    for (params, field) in [
-        (
-            json!({"agent_id": AGENT, "origin": PUBLIC, "all_sites": true}),
-            "all_sites",
-        ),
-        (json!({"origin": PUBLIC}), "agent_id"),
-        (json!({"agent_id": AGENT, "everything": true}), "everything"),
-    ] {
-        let refused = fixture
-            .operate(&desk, "browser.revoke_grant", params.clone())
-            .await;
-        assert_eq!(refused["outcome"], "invalid_request", "{params}: {refused}");
-        assert_eq!(refused["detail"]["field"], field, "{params}: {refused}");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1747,13 +1760,15 @@ async fn reanswering_an_origin_keeps_one_row_and_its_original_id() {
         Some("el_second")
     );
     let mut fixture = Fixture::with_store(store, clock);
-    let desk = fixture.management_route().await;
-    let listed = fixture
-        .operate(&desk, "grants.list", json!({"agent_id": AGENT}))
+    let approvals = fixture.approvals_route().await;
+    let listed = fixture.listed(&approvals, AGENT).await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, first_id);
+    let revoked = fixture
+        .operate(&approvals, "permissions.revoke", json!({"id": first_id}))
         .await;
-    let listed_rows = listed["browser"]["grants"].as_array().unwrap();
-    assert_eq!(listed_rows.len(), 1);
-    assert_eq!(listed_rows[0]["consent_ref"], "el_second");
+    assert_eq!(revoked, json!({"outcome": "revoked"}));
+    assert!(permission_support::rows(&fixture.store, AGENT).is_empty());
 }
 
 /// A row answered before a restart still authorizes after it, read back
@@ -1964,7 +1979,7 @@ async fn domain_rows_never_cover_sibling_domains() {
 
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
-async fn domain_rows_are_listed_and_revoked_by_operator_and_agent() {
+async fn domain_rows_are_listed_and_revoked_by_approvals_and_agent() {
     let mut fixture = Fixture::new();
     fixture.seed(
         AGENT,
@@ -1972,22 +1987,17 @@ async fn domain_rows_are_listed_and_revoked_by_operator_and_agent() {
         4,
         &[HazardClass::CredentialFormSubmit],
     );
-    let desk = fixture.management_route().await;
-    let listed = fixture
-        .operate(&desk, "grants.list", json!({"agent_id":AGENT}))
-        .await;
-    assert_eq!(
-        listed["browser"]["grants"][0]["subject"],
-        json!({"domain":"ovhcloud.com"})
-    );
+    let approvals = fixture.approvals_route().await;
+    let listed = fixture.listed(&approvals, AGENT).await;
+    let [(id, scope)] = &listed[..] else {
+        panic!("expected one row: {listed:?}")
+    };
+    assert!(scope.contains("ovhcloud.com"), "{scope}");
     let revoked = fixture
-        .operate(
-            &desk,
-            "browser.revoke_grant",
-            json!({"agent_id":AGENT,"domain":"ovhcloud.com"}),
-        )
+        .operate(&approvals, "permissions.revoke", json!({"id": id}))
         .await;
-    assert_eq!(revoked["revoked"], 1);
+    assert_eq!(revoked, json!({"outcome": "revoked"}));
+    assert!(permission_support::rows(&fixture.store, AGENT).is_empty());
     fixture.seed(AGENT, GrantSubject::Domain("ovhcloud.com".into()), 3, &[]);
     let route = fixture.route(Session::primary("c-withdraw", AGENT)).await;
     let revoked = fixture

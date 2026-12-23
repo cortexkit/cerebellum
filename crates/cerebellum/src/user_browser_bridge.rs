@@ -14,6 +14,9 @@
 //! may exceed 1 MiB when serialized for Chrome. Commands above that limit are
 //! refused locally rather than split or partially executed.
 //!
+//! Before the first Attach of a connection the server sends Contract, with id 0,
+//! so that a newer extension keeps to the contract this service speaks.
+//!
 //! Cancel stops attachment, input and chunk production; the extension replies
 //! Cancelled only after detaching. Goodbye also releases the named route's
 //! claims, without closing tabs. Missing cancellation acknowledgement closes
@@ -93,6 +96,13 @@ pub enum MessageBody {
     },
     Goodbye {
         route: Route,
+    },
+    /// The contract this service speaks, sent once with id 0 before anything
+    /// else. Chrome updates the extension by itself, so it can be newer than
+    /// this service; it then keeps to this contract. An extension that doesn't
+    /// know the message ignores it.
+    Contract {
+        revision: u64,
     },
     ReplyStart {
         bytes: usize,

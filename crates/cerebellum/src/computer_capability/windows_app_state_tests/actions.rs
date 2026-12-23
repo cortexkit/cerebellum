@@ -312,7 +312,9 @@ impl crate::management::TargetResolver for UnreadResolver {
     }
 
     fn resolve_with_policy(&self, _: &str) -> Result<TargetResolution, Value> {
-        Err(windows_identity::unreadable())
+        Err(windows_identity::unreadable(
+            "the identity proof ran out of time",
+        ))
     }
 }
 

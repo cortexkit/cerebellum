@@ -226,7 +226,10 @@ mod wire {
                 Frame::HostAccepted {
                     protocol: PROTOCOL_VERSION,
                     epoch,
-                } => (stream, epoch),
+                } => {
+                    session::read_contract(&mut stream, epoch).await;
+                    (stream, epoch)
+                }
                 frame => panic!("unexpected admission {frame:?}"),
             }
         }
@@ -856,6 +859,7 @@ async fn relay_body_limit_refuses_one_byte_over_and_keeps_the_native_port_usable
     let Frame::HostAccepted { epoch, .. } = session::read_frame(&mut native).await.unwrap() else {
         panic!("expected a connected native port");
     };
+    session::read_contract(&mut native, epoch).await;
     let id = bridge.state().next_id;
     let body_bytes_without_text = |id| {
         let frame = Frame::Relay {

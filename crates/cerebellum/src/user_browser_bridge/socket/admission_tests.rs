@@ -1,4 +1,5 @@
 use super::*;
+use crate::user_browser_bridge::session::read_contract;
 use crate::user_browser_bridge::{Message, MessageBody, Route, Terminal, CANCEL_DEADLINE};
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::{Frame, ParentAttestation, EXTENSION_ORIGIN, PROTOCOL_VERSION};
@@ -121,6 +122,7 @@ async fn accepted(path: &Path) -> (UnixStream, u64) {
     let Frame::HostAccepted { epoch, .. } = bounded_frame(&mut stream).await else {
         panic!("control peer was not accepted");
     };
+    read_contract(&mut stream, epoch).await;
     (stream, epoch)
 }
 

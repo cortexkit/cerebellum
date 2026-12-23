@@ -1,18 +1,20 @@
 //! The desktop app's review build as exercised through computer-use actions.
 //!
-//! Only the agents in `DEV_BUILD_DRIVERS` may drive a development build, and
-//! they do so with no card: the call is admitted as if an "always" app grant
-//! were held, and nothing is stored. Every other agent, and every other kind
-//! of caller acting for a driver, is refused it. The daily app, the released
-//! app and iPhone Mirroring stay refused for the drivers too. A review build
-//! is also refused if part of its identity cannot be read or if its signature
-//! belongs to the release team.
+//! Only `REVIEW_COPY_DRIVER` may drive a development build, and it does so
+//! with no card: the call is admitted as if an "always" app grant were held,
+//! and nothing is stored. Every other agent, and every other kind of caller
+//! acting for the driver, is refused it. The daily app, the released app and
+//! iPhone Mirroring stay refused for the driver too. A review build is also
+//! refused if part of its identity cannot be read or if its signature belongs
+//! to the release team.
 //!
 //! The `serve_as` helper calls with a carrier that has no answers queued and
 //! checks that no question was sent: an admitted call that asked one would
 //! wait for an answer that never comes.
 
-use super::operator_apps::{drives_development_builds, DEV_BUILD_DRIVERS, RELEASE_TEAM_ID};
+use super::operator_apps::{
+    driver_named_by, drives_development_builds, BOUND_DRIVER, RELEASE_TEAM_ID, REVIEW_COPY_DRIVER,
+};
 use super::*;
 use crate::agent_grants::GrantHolder;
 use crate::computer_grants::{
@@ -44,8 +46,8 @@ type Plane = ComputerPlane<
     InMemoryJournalStorage,
 >;
 
-/// The reserved identity of the agent that develops the desktop app.
-const CKDESK: &str = "agent_16013c86";
+/// The agent that develops the desktop app, as the fixture build names it.
+const CKDESK: &str = BOUND_DRIVER;
 /// Any other agent.
 const OTHER_AGENT: &str = "agent_0badc0de";
 
@@ -748,15 +750,9 @@ async fn assert_target_refused(rig: &Rig, caller: &GrantCaller, target: &str) {
 }
 
 #[test]
-fn ckdesk_is_the_one_development_build_driver() {
-    assert_eq!(DEV_BUILD_DRIVERS, [CKDESK]);
-    for driver in DEV_BUILD_DRIVERS {
-        let lower = driver.to_ascii_lowercase();
-        assert!(
-            !driver.trim().is_empty() && !lower.contains("placeholder") && !lower.contains("todo"),
-            "{driver} is not a real agent id"
-        );
-    }
+fn the_agent_the_build_names_is_the_one_development_build_driver() {
+    assert_eq!(REVIEW_COPY_DRIVER, Some(CKDESK));
+    assert_eq!(driver_named_by(""), None);
 }
 
 #[tokio::test]

@@ -6,6 +6,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::ability_grants::InvocationGuard;
+#[cfg(any(windows, test))]
+use crate::agent_grants::GrantLapse;
 use crate::agent_grants::{ClassificationUse, GrantUse};
 #[cfg(any(windows, test))]
 use crate::computer_grants::process_approval::ProcessApprovalUse;
@@ -245,26 +247,28 @@ impl LaunchGrantWitness {
     /// The full check, which can read the grant files and the process. Call it
     /// with no lock held that another thread may wait on. `admit` later
     /// confirms the returned proof without blocking.
-    pub(crate) fn prove(&self) -> Option<LaunchProof> {
+    pub(crate) fn prove(&self) -> Result<LaunchProof, GrantLapse> {
         // Read before the guard's full check, so a publication during that
         // check refuses at the final step as well.
         let invocation = match &self.invocation {
-            Some(guard) => Some(guard.launch_publication()?),
+            Some(guard) => Some(guard.launch_publication().ok_or(GrantLapse::Ended)?),
             None => None,
         };
         if !self.active() || !self.processes.iter().all(ProcessApprovalUse::is_live) {
-            return None;
+            return Err(GrantLapse::Ended);
         }
         let rows = self
             .rows
             .iter()
             .map(GrantUse::prove_for_launch)
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
         let invocation_live = self
             .invocation
             .as_ref()
             .is_none_or(|guard| guard.check().is_ok());
-        (invocation_live && self.active()).then_some(LaunchProof { rows, invocation })
+        (invocation_live && self.active())
+            .then_some(LaunchProof { rows, invocation })
+            .ok_or(GrantLapse::Ended)
     }
 
     /// The final admission step immediately before an irreversible launch

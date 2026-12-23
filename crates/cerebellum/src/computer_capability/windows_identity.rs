@@ -48,7 +48,10 @@ pub(super) fn blocked(identity: &LiveIdentity) -> bool {
         || operator_apps::identity_blocked(&identity.principal.to_string())
 }
 
-pub(crate) fn unreadable() -> Value {
+/// The refusal of an app whose identity can't be confirmed. The agent isn't
+/// told what stood in the way; `_cause` puts it in the desk check's trace.
+pub(crate) fn unreadable(_cause: impl std::fmt::Debug) -> Value {
+    cerebellum_windows::desk_note!("target.identity_unreadable", "{_cause:?}");
     json!({
         "outcome": "consent_unavailable",
         "detail": { "reason": "app_identity_unreadable" },
@@ -126,10 +129,9 @@ pub(crate) fn resolve_in_inventory(
                 return Err(refusal);
             }
         }
-        return if matches!(resolution, TargetResolution::Unreadable(_)) {
-            Err(unreadable())
-        } else {
-            Ok(resolution)
+        return match resolution {
+            TargetResolution::Unreadable(cause) => Err(unreadable(cause)),
+            resolution => Ok(resolution),
         };
     }
     let named = |name: &str| name.eq_ignore_ascii_case(target) || names_in_part(name, target);
@@ -167,10 +169,10 @@ pub(crate) fn resolve_in_inventory(
         {
             Err(operator_apps::refusal())
         } else {
-            Err(unreadable())
+            Err(unreadable("an app with this name could not be identified"))
         };
     }
-    inventory.require_complete().map_err(|_| unreadable())?;
+    inventory.require_complete().map_err(unreadable)?;
     let principals: BTreeSet<_> = matches
         .iter()
         .map(|app| app.identity.principal.to_string())
@@ -210,7 +212,7 @@ pub(crate) fn resolve_target(target: &str) -> Result<TargetResolution, Value> {
         Err(_) if operator_apps::title_names_operator_app(target) => {
             return Err(operator_apps::refusal())
         }
-        Err(_) => return Err(unreadable()),
+        Err(cause) => return Err(unreadable(cause)),
     };
     resolve_in_inventory(target, &inventory)
 }
@@ -222,12 +224,14 @@ pub(crate) fn prove_exact_process(grant: &ProcessGrant) -> Result<(), Value> {
         return Err(operator_apps::refusal());
     }
     let identity =
-        exact_process_identity(grant, Instant::now() + IDENTITY_BOUND).map_err(|_| unreadable())?;
+        exact_process_identity(grant, Instant::now() + IDENTITY_BOUND).map_err(unreadable)?;
     if blocked(&identity) {
         return Err(operator_apps::refusal());
     }
     if !identity.session_writable {
-        return Err(unreadable());
+        return Err(unreadable(
+            "only an app that the person's account can change is used this way",
+        ));
     }
     Ok(())
 }

@@ -3,6 +3,11 @@
 # checksum only after this script returns.
 set -euo pipefail
 
+fail() {
+  echo "$*" >&2
+  exit 1
+}
+
 usage="usage: $0 <binary> <archive> <THIRD-PARTY-NOTICES.md> [entitlements]"
 binary="${1:?$usage}"
 archive="${2:?$usage}"
@@ -10,13 +15,10 @@ notices="${3:?$usage}"
 : "${APP_STORE_CONNECT_API_KEY_PATH:?App Store Connect API key path is required}"
 : "${APP_STORE_CONNECT_API_KEY_ID:?App Store Connect API key ID is required}"
 : "${APP_STORE_CONNECT_API_ISSUER_ID:?App Store Connect API issuer ID is required}"
-[[ -r "$APP_STORE_CONNECT_API_KEY_PATH" && -f "$binary" && ! -e "$archive" ]]
-[[ ${notices##*/} == THIRD-PARTY-NOTICES.md && -f "$notices" && -s "$notices" ]]
-
-fail() {
-  echo "$*" >&2
-  exit 1
-}
+[[ -r "$APP_STORE_CONNECT_API_KEY_PATH" && -f "$binary" && ! -e "$archive" ]] ||
+  fail "Needs a readable API key, the program $binary and no $archive yet."
+[[ ${notices##*/} == THIRD-PARTY-NOTICES.md && -f "$notices" && -s "$notices" ]] ||
+  fail "Not a non-empty THIRD-PARTY-NOTICES.md: $notices"
 
 all_identities=$(security find-identity -v -p codesigning)
 identity=$(awk -F'"' '$2 ~ /^Developer ID Application:/ { print $2 }' <<< "$all_identities")

@@ -198,7 +198,7 @@ jobs:
           TITLE: ${{ steps.release-text.outputs.title }}
         shell: bash
         run: |
-          [[ $(bash trusted/scripts/release/verify-assets.sh --tag-revision "$RELEASE_TAG") == "$RELEASE_COMMIT" ]]
+          [[ $(bash trusted/scripts/release/verify-assets.sh --tag-revision "$RELEASE_TAG") == "$RELEASE_COMMIT" ]] || exit 1
           gh release create "$RELEASE_TAG" candidate/assets/* --repo "$GITHUB_REPOSITORY" \
             --draft --verify-tag --title "$TITLE" --notes-file "$TEXT_FILE"
 
@@ -219,5 +219,5 @@ jobs:
           for asset in candidate/assets/*; do
             cmp "$asset" "draft-assets/${asset##*/}"
           done
-          [[ $(bash "$checker" --tag-revision "$RELEASE_TAG") == "$RELEASE_COMMIT" ]]
+          [[ $(bash "$checker" --tag-revision "$RELEASE_TAG") == "$RELEASE_COMMIT" ]] || exit 1
           gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest

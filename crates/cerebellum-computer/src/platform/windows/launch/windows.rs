@@ -1,3 +1,5 @@
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+use super::super::identity::trace_image_stamp;
 use super::super::{
     app_state::windows::{eligible_state, is_default_desktop},
     identity::{
@@ -107,7 +109,11 @@ fn start_shortcut(
     }
     let reap = reap.reserve().ok_or(OpenAppError::PendingReap)?;
     let mut launch = SuspendedLaunch::begin(gate, |child| reap.retain(child))?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    trace_image_stamp("launch.image_before_create", &fresh.file);
     suspended_process(&fresh.final_path, &mut launch.child).map_err(launch_error)?;
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    trace_image_stamp("launch.image_after_create", &fresh.file);
     // Trace individual checks instead of nesting a trace around the owner:
     // a failing trace must be able to unwind to the child's cleanup.
     launch.finish(
@@ -220,7 +226,8 @@ pub(in crate::platform::windows) fn open(
             let bound = super::daemon::bind(app, sent, reap, cleanup)?;
             bound.check_policy_and_resume(&fresh, deadline, &*gate)
         }
-    })?;
+    })
+    .inspect_err(|_error| desk_note!("launch.refused", "{_error:?}"))?;
     let started = Instant::now();
     let launched = Arc::new(launched);
     let end = ready.min(started + bounds.window_timeout);

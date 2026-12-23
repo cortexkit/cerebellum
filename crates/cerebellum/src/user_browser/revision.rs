@@ -4,16 +4,44 @@ use serde_json::{json, Value};
 
 use super::{invoke, refusal, Context};
 
-/// The revision of the cerebellum-to-extension contract this build speaks.
-/// The extension stamps its own revision (`EXTENSION_REVISION` in
-/// `extension/revision.mjs`) on each Attach acknowledgement and terminal result, and
-/// both numbers must change together whenever a plan, reply or refusal shape
-/// changes, or when an extension fix must reach the person's Chrome. The
+/// The revision of the cerebellum-to-extension contract this build speaks. It
+/// is told to the extension on each connection. The extension stamps its own
+/// revision (`EXTENSION_REVISION` in `extension/revision.mjs`) on each Attach
+/// acknowledgement and terminal result, or this one if this is lower, because
+/// Chrome can update the extension before the person updates cerebellum.
+/// `extension/PROTOCOL.md` says how to change the contract; both numbers rise
+/// together then, and when an extension fix must reach the person's Chrome. The
 /// manifest `version` is not used for this: the person's Chrome can keep
-/// running an old unpacked copy that reports the same `version`, and replies
-/// from such a copy must refuse with a reload remedy instead of failing to
+/// running an old copy that reports the same `version`, and replies
+/// from such a copy must refuse with a remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 40;
+pub(crate) const EXTENSION_REVISION: u64 = 41;
+
+// An extension newer than this build stamps this build's revision, so that number
+// has to meet every minimum below. A revision never switches a check off. A lower
+// one gets the operation refused, or, for `FOCUS_HOLD_MIN_REVISION` alone, the same
+// checks with one debugger attachment per plan instead of one for the call.
+const _: () = {
+    let minimums = [
+        SETTLE_MIN_REVISION,
+        PAINT_INPUT_MIN_REVISION,
+        TYPE_CLEAR_MIN_REVISION,
+        VERIFIED_CLICK_MIN_REVISION,
+        NAVIGATION_GUARD_MIN_REVISION,
+        RELEASE_TAB_MIN_REVISION,
+        FOCUS_HOLD_MIN_REVISION,
+        FRAME_RECTS_MIN_REVISION,
+        PRESENT_MIN_REVISION,
+        DOCUMENT_PEERS_MIN_REVISION,
+        MINIMUM_EXTENSION_REVISION,
+        NATIVE_SELECT_MIN_REVISION,
+    ];
+    let mut index = 0;
+    while index < minimums.len() {
+        assert!(minimums[index] <= EXTENSION_REVISION);
+        index += 1;
+    }
+};
 
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
@@ -34,7 +62,11 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 
-const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. Ask the person to reload it in chrome://extensions, then call status.";
+/// Cerebellum can't tell a copy from the Chrome Web Store from one loaded from a
+/// folder, because both have the same ID. So this says what to do for each.
+pub(crate) const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. If it came from the Chrome Web Store, Chrome updates it by itself within a few hours. To have it now, ask the person to open chrome://extensions, turn on Developer mode and press Update. If they loaded it from a folder, ask them to press its reload button there instead. Then call status.";
+/// Only an extension from before contracts were named can be newer than this
+/// build and say so, or a broken one. Later ones keep to this build's contract.
 const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than Browser and Computer Use. Ask the person to update Browser and Computer Use, or to load the extension copy installed with it and reload that in chrome://extensions. Then call status.";
 
 /// Refuse an extension older than `required`, and return the revision found.
@@ -51,10 +83,26 @@ pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Re
         Some(context.connection),
     )
     .await?;
+    // The stamped number, never the installed one: only the stamped one says
+    // what the extension will do for this build.
     let found = status["extension_revision"].as_u64();
     found
         .filter(|revision| *revision >= required)
         .ok_or_else(|| extension_revision_mismatch(found, Some(false), required))
+}
+
+/// The revision of the extension copy that Chrome runs, taken out of a status
+/// reply. An extension newer than this build stamps this build's revision and
+/// names its own beside it. That one is only shown; no check may use it.
+pub(super) fn take_installed(status: &mut Value) -> Option<u64> {
+    let fields = status.as_object_mut()?;
+    let installed = fields.remove("installed_revision");
+    let stamped = fields.remove("extension_revision")?.as_u64()?;
+    Some(
+        installed
+            .and_then(|installed| installed.as_u64())
+            .map_or(stamped, |installed| installed.max(stamped)),
+    )
 }
 
 /// The refusal for a reply whose extension revision cannot serve the

@@ -97,7 +97,7 @@ cp "$scratch/fda" "$scratch/unsigned"
 codesign --remove-signature "$scratch/unsigned"
 refuses 'unsigned image on signed path' 'codesign --verify failed' "$scratch/unsigned" fda
 out=$("$checker" --unsigned "$scratch/unsigned" fda)
-[[ "$out" == *'signature and entitlements NOT checked'* ]]
+[[ "$out" == *'signature and entitlements NOT checked'* ]] || exit 1
 echo 'ok: explicit unsigned mode reports the skipped signature checks'
 
 for key in calendars addressbook; do

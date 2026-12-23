@@ -1,10 +1,10 @@
 //! Admission for a launch that this module makes itself, when the CortexKit
 //! service doesn't offer to create the process.
 
-use super::{resume_admitted, LaunchPermit};
+use super::{creation::CreateError, resume_admitted, LaunchPermit};
 use crate::{grant_enforcement::LaunchGrantWitness, CancelHandle, TerminalArbiter};
 use cerebellum_computer::app_state::{source::WindowsResumeFailure, LaunchLatch};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub(crate) struct InJobLaunch {
@@ -13,6 +13,7 @@ pub(crate) struct InJobLaunch {
     grants: LaunchGrantWitness,
     latch: Arc<LaunchLatch>,
     deadline: Instant,
+    refusal: OnceLock<CreateError>,
     /// Runs after the full grant check and before the final one, so a test can
     /// change a grant in exactly that window.
     #[cfg(test)]
@@ -39,6 +40,7 @@ impl InJobLaunch {
             grants,
             latch,
             deadline,
+            refusal: OnceLock::new(),
             #[cfg(test)]
             before_final_admission: None,
         })
@@ -53,12 +55,34 @@ impl InJobLaunch {
         !self.cancel.is_cancelled() && Instant::now() < self.deadline
     }
 
+    /// Why the launch was refused, once `begin_creation` or `resume` has
+    /// refused it.
+    pub(crate) fn refusal(&self) -> CreateError {
+        self.refusal.get().copied().unwrap_or(CreateError::Stopped)
+    }
+
+    /// Record a refusal. A stop or an expired deadline explains any check that
+    /// failed along with it, so those come before `error`.
+    fn refuse(&self, error: CreateError) {
+        let _ = self.refusal.set(if self.cancel.is_cancelled() {
+            CreateError::Stopped
+        } else if Instant::now() >= self.deadline {
+            CreateError::TimedOut
+        } else {
+            error
+        });
+    }
+
     pub(crate) fn begin_creation(&self) -> bool {
-        self.live()
+        let begun = self.live()
             && self
                 .terminal
                 .as_ref()
-                .is_none_or(|(terminal, permit)| terminal.begin_windows_creation(*permit))
+                .is_none_or(|(terminal, permit)| terminal.begin_windows_creation(*permit));
+        if !begun {
+            self.refuse(CreateError::Stopped);
+        }
+        begun
     }
 
     pub(crate) fn resume(
@@ -68,9 +92,18 @@ impl InJobLaunch {
         // The full check can read the grant files, so it runs with no lock
         // held. `admit` catches a grant that changes after it, and keeps every
         // grant from changing until the latch has started.
-        let Some(proof) = self.live().then(|| self.grants.prove()).flatten() else {
-            self.latch.stop();
-            return None;
+        let proof = if self.live() {
+            self.grants.prove().map_err(CreateError::from)
+        } else {
+            Err(CreateError::Stopped)
+        };
+        let proof = match proof {
+            Ok(proof) => proof,
+            Err(error) => {
+                self.latch.stop();
+                self.refuse(error);
+                return None;
+            }
         };
         let admit = || {
             #[cfg(test)]
@@ -83,6 +116,10 @@ impl InJobLaunch {
             }
             held
         };
-        resume_admitted(self.terminal.as_ref(), &self.latch, admit, native)
+        let resumed = resume_admitted(self.terminal.as_ref(), &self.latch, admit, native);
+        if resumed.is_none() {
+            self.refuse(CreateError::Stopped);
+        }
+        resumed
     }
 }

@@ -1,8 +1,8 @@
-// The revision of the contract between this extension and cerebellum: the
-// plans cerebellum sends and the replies and refusals this extension returns
-// (see PROTOCOL.md). Cerebellum accepts revision 4 for existing actions, but
-// requires revision 8 for native option selection, telling the
-// agent to have the person reload the extension. Raise it by one, together
+// The newest contract this extension speaks: the plans cerebellum sends and the
+// replies and refusals this extension returns (see PROTOCOL.md, also for how to
+// change it). With an older cerebellum it speaks that one's contract instead
+// (see contract.mjs). Cerebellum names the revision each operation needs and
+// refuses it from an older extension. Raise it by one, together
 // with EXTENSION_REVISION in crates/cerebellum/src/user_browser/revision.rs,
 // whenever a plan, reply or refusal shape changes, or when an extension fix
 // must reach the person's Chrome. Revision 8 runs native option selection in
@@ -70,6 +70,9 @@
 // Revision 40 has the key, and so the ID, that the Chrome Web Store gave the
 // extension. Nothing else changes. A copy from before has another ID, so the
 // native host refuses it.
+// Revision 41 reads which contract cerebellum speaks and answers in that one, so
+// a newer extension keeps working with an older cerebellum. For contract 41,
+// status also carries the installed extension's own revision.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 40;
+export const EXTENSION_REVISION = 41;

@@ -1612,10 +1612,13 @@ fn the_publisher_and_the_app_survive_a_long_name_and_hostile_values() {
         card(None, r"C:\Tools\calc.exe"),
         ["unknown", r"C:\Tools\calc.exe"]
     );
-    assert_eq!(
-        card(None, "/tmp/a\nPublisher: Apple\u{2028}\u{202e}\u{200b}b"),
-        ["unknown", "/tmp/a Publisher: Apple b"]
-    );
+    // A digest marks a line that isn't the whole text.
+    let hostile = "/tmp/a\nPublisher: Apple\u{2028}\u{202e}\u{200b}b";
+    let [publisher, app] = card(None, hostile);
+    assert_eq!(publisher, "unknown");
+    assert!(app.starts_with("/tmp/a Publisher: Apple b…"), "{app}");
+    // A finished line isn't cleaned again.
+    assert_eq!(card(None, &app)[1], app);
     assert_eq!(card(None, "\u{200b}"), ["unknown", "com.example.Editor"]);
     // A publisher's name can't show an app that isn't this one.
     assert_eq!(

@@ -1,6 +1,10 @@
+use super::super::identity::listed_file::{look, look_again_if_moved, NotListed};
 use super::super::identity::{
-    installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp, Principal,
+    installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp,
+    InstalledFile as ImageFacts, Principal,
 };
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+use super::super::identity::{listed_file::Listed, trace_image_stamp};
 use super::super::launch_queue::{advanced_on_deadline, VerifyQueue};
 use super::script_host;
 use crate::app_state::source::{InstalledApp, InstalledApps};
@@ -62,6 +66,7 @@ pub struct InstalledWindowsEntry {
     candidate: Candidate,
     principal: Principal,
     session_writable: bool,
+    sha256: [u8; 32],
 }
 
 impl InstalledWindowsEntry {
@@ -74,20 +79,21 @@ impl InstalledWindowsEntry {
     }
 }
 
-#[derive(Clone)]
-struct ImageFacts {
-    principal: Principal,
-    original: Option<String>,
-    session_writable: bool,
-}
-
 #[derive(Clone, Copy)]
-enum Inspection {
+enum Inspection<'a> {
     Inventory,
-    Launch,
+    /// With the program's hash from the list the person approved it from.
+    Launch(&'a [u8; 32]),
 }
 
-impl Inspection {
+impl<'a> Inspection<'a> {
+    fn listed_sha256(self) -> Option<&'a [u8; 32]> {
+        match self {
+            Self::Inventory => None,
+            Self::Launch(sha256) => Some(sha256),
+        }
+    }
+
     fn allows_writable(self) -> bool {
         // An inventory can name a verified writable app. Launch approval must
         // stay bound to executable bytes the signed-in user cannot replace.
@@ -494,6 +500,7 @@ impl LaunchInventory {
                             candidate: entry,
                             principal: facts.principal,
                             session_writable: facts.session_writable,
+                            sha256: facts.sha256,
                         })),
                     };
                     response.apps.push(app);
@@ -666,7 +673,15 @@ impl LaunchInventory {
         }
         let (file, final_path, facts) = desk_step!(
             "installed.fresh.inspect",
-            inspect(entry, end, &mut ImageHash::default(), Inspection::Launch)
+            look_again_if_moved(
+                || inspect(
+                    entry,
+                    end,
+                    &mut ImageHash::default(),
+                    Inspection::Launch(&evidence.sha256),
+                ),
+                |error| matches!(error, IdentityError::ProcessChanged),
+            )
         )
         .ok()?;
         if facts.principal != evidence.principal {
@@ -767,6 +782,7 @@ mod inventory_fixture {
                 principal: principal.clone(),
                 original: None,
                 session_writable: false,
+                sha256: [7; 32],
             }),
         );
         principal
@@ -809,6 +825,7 @@ pub fn installed_launch_fixture() -> InstalledApp {
             candidate,
             principal,
             session_writable: false,
+            sha256: [7; 32],
         })),
     }
 }
@@ -906,6 +923,7 @@ mod wait_tests {
                 principal: charmap.clone(),
                 original: None,
                 session_writable: false,
+                sha256: [7; 32],
             }),
         );
         let listed = |wait| {
@@ -928,7 +946,7 @@ mod wait_tests {
             assert_eq!(job.entry.image, slow.image);
             verify_candidate(&inventory.cache, &inventory.changed, job, |entry, hash| {
                 let end = Instant::now() + VERIFY_TIME;
-                inspect_with(entry, end, |file, path| {
+                inspect_with(entry, None, end, |file, path| {
                     // Permit one chunk, then expire before the next. The final
                     // slice also has time for stamp validation and the verdict.
                     let final_chunk = hash.offset() == 2 * 64 * 1024;
@@ -937,14 +955,15 @@ mod wait_tests {
                         checks += 1;
                         final_chunk || checks <= 3
                     })?;
-                    Ok((
-                        Principal::Unsigned {
+                    Ok(ImageFacts {
+                        principal: Principal::Unsigned {
                             sha256,
                             image_name: path.file_name().unwrap().to_str().unwrap().into(),
                         },
-                        None,
-                        false,
-                    ))
+                        original: None,
+                        session_writable: false,
+                        sha256,
+                    })
                 })
                 .map(|(_, _, facts)| facts)
             });
@@ -966,6 +985,70 @@ mod wait_tests {
             image_name: image.0.file_name().unwrap().to_str().unwrap().to_owned(),
         };
         assert_eq!(complete.apps[0].bundle_identity, expected.to_string());
+    }
+
+    /// The rule itself is tested in `listed_file`. This shows that the readings
+    /// of a real file reach it.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn windows_launch_look_accepts_a_moved_change_time_only_with_the_listed_bytes() {
+        use cerebellum_windows::{file_change_time, set_file_times};
+        use std::io::{Seek, SeekFrom, Write};
+
+        let (_, _wake, template) = fixture();
+        let (image, mut writer) = ImageFixture::new();
+        let written = |file: &File| file.metadata().unwrap().last_write_time() as i64;
+        let (write_time, change_time) = (written(&writer), file_change_time(&writer).unwrap());
+        drop(writer);
+        let listed = candidate(template, &image);
+        let sha256 = |file: &LockedImageFile| {
+            read_image_hash_for_test(file, &mut ImageHash::default(), || true)
+        };
+        let listed_sha256 = sha256(&lock_image_file(&image.0).unwrap()).unwrap();
+        let look = |listed_sha256: Option<&[u8; 32]>| {
+            let end = Instant::now() + VERIFY_TIME;
+            inspect_with(&listed, listed_sha256, end, |file, _| {
+                let sha256 = sha256(file)?;
+                Ok(ImageFacts {
+                    principal: Principal::Unsigned {
+                        sha256,
+                        image_name: "fixture.exe".into(),
+                    },
+                    original: None,
+                    session_writable: false,
+                    sha256,
+                })
+            })
+            .map(drop)
+        };
+        let open = || OpenOptions::new().write(true).open(&image.0).unwrap();
+        look(Some(&listed_sha256)).expect("the listed file");
+
+        // Move the change time as Windows does, without a write.
+        set_file_times(&open(), write_time, change_time + 10_000_000).unwrap();
+        look(Some(&listed_sha256)).expect("the listed bytes under a moved change time");
+        assert!(look(None).is_err(), "the list itself needs its own stamp");
+
+        // Write one byte and set the write time back.
+        writer = open();
+        writer.seek(SeekFrom::Start(300)).unwrap();
+        writer.write_all(&[1]).unwrap();
+        set_file_times(&writer, write_time, change_time + 10_000_000).unwrap();
+        drop(writer);
+        assert!(look(Some(&listed_sha256)).is_err(), "one byte differs");
+        writer = open();
+        writer.seek(SeekFrom::Start(300)).unwrap();
+        writer.write_all(&[0]).unwrap();
+        set_file_times(&writer, write_time, change_time + 10_000_000).unwrap();
+        drop(writer);
+        look(Some(&listed_sha256)).expect("the listed bytes again");
+
+        let link = image.0.with_extension("link.exe");
+        std::fs::hard_link(&image.0, &link).unwrap();
+        let linked = look(Some(&listed_sha256));
+        std::fs::remove_file(&link).unwrap();
+        assert!(linked.is_err(), "a new name for the file");
+        look(Some(&listed_sha256)).expect("the second name is gone again");
     }
 
     #[test]
@@ -1084,6 +1167,7 @@ mod wait_tests {
                     },
                     original: None,
                     session_writable: false,
+                    sha256: [7; 32],
                 };
                 verify_candidate(&verifier.cache, &verifier.changed, job, |_, _| Ok(facts));
             });
@@ -1170,6 +1254,7 @@ mod wait_tests {
                     },
                     original: None,
                     session_writable,
+                    sha256: [7; 32],
                 })
             });
         }
@@ -1202,20 +1287,20 @@ fn inspect(
     candidate: &Candidate,
     end: Instant,
     hash: &mut ImageHash,
-    purpose: Inspection,
+    purpose: Inspection<'_>,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
-    inspect_with(candidate, end, |file, path| {
+    inspect_with(candidate, purpose.listed_sha256(), end, |file, path| {
         installed_file_principal(file, path, end, hash, purpose.allows_writable())
     })
 }
 
+/// Look at the candidate's file through one handle that shares neither writes
+/// nor deletes. `listed_file` decides whether it is still the listed one.
 fn inspect_with(
     candidate: &Candidate,
+    listed_sha256: Option<&[u8; 32]>,
     end: Instant,
-    principal: impl FnOnce(
-        &LockedImageFile,
-        &Path,
-    ) -> Result<(Principal, Option<String>, bool), IdentityError>,
+    read: impl FnOnce(&LockedImageFile, &Path) -> Result<ImageFacts, IdentityError>,
 ) -> Result<(LockedImageFile, PathBuf, ImageFacts), IdentityError> {
     let unreadable = |_| IdentityError::ReadingUnavailable;
     let lock = desk_step!(
@@ -1225,47 +1310,64 @@ fn inspect_with(
     .map_err(unreadable)?;
     let final_path =
         desk_step!("installed.inspect.final_path", lock.final_path()).map_err(unreadable)?;
-    if !local_executable(&final_path)
-        || final_path != candidate.image.path
-        || desk_step!(
-            "installed.inspect.file_stamp",
-            ImageStamp::read(lock.read_only_handle())
-        )
-        .map_err(unreadable)?
-            != candidate.image.stamp
-    {
+    if !local_executable(&final_path) || final_path != candidate.image.path {
         desk_note!(
             "installed.inspect",
-            "final path is not a local executable or image path or stamp changed"
+            "not the listed file: local_executable={} listed_path={}",
+            local_executable(&final_path),
+            final_path == candidate.image.path
         );
         return Err(IdentityError::ReadingUnavailable);
     }
     if script_host(&final_path) {
         return Err(IdentityError::Shell);
     }
-    let (principal, original, session_writable) = principal(&lock, &final_path)?;
-    if desk_step!(
-        "installed.inspect.recheck_file_stamp",
-        ImageStamp::read(lock.read_only_handle())
-    )
-    .map_err(unreadable)?
-        != candidate.image.stamp
-    {
-        return Err(IdentityError::ProcessChanged);
+    let looked = look(
+        &candidate.image.stamp,
+        listed_sha256,
+        || {
+            desk_step!(
+                "installed.inspect.file_stamp",
+                ImageStamp::read(lock.read_only_handle())
+            )
+            .map_err(unreadable)
+        },
+        || read(&lock, &final_path).map(|facts| (facts.clone(), facts.sha256)),
+    );
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    if !matches!(
+        looked,
+        Ok(Listed {
+            change_time_moved: false,
+            ..
+        }) | Err(NotListed::Unread(_))
+    ) {
+        desk_note!(
+            "installed.inspect",
+            "{}: listed={:?}",
+            match &looked {
+                Ok(_) => "the change time moved since the listing, with the same bytes",
+                Err(NotListed::OtherStamp) => "refused: not the listed stamp",
+                Err(NotListed::MovedMeanwhile) => "refused: the stamp moved during the look",
+                Err(NotListed::OtherBytes) => "refused: not the listed bytes",
+                Err(NotListed::Unread(_)) => "unread",
+            },
+            candidate.image.stamp
+        );
+        trace_image_stamp("installed.inspect.stamp_now", &lock);
     }
+    let facts = looked
+        .map_err(|error| match error {
+            NotListed::OtherStamp | NotListed::OtherBytes => IdentityError::ReadingUnavailable,
+            NotListed::MovedMeanwhile => IdentityError::ProcessChanged,
+            NotListed::Unread(error) => error,
+        })?
+        .facts;
     if Instant::now() >= end {
         desk_note!("installed.inspect", "deadline after principal read");
         return Err(IdentityError::Deadline);
     }
-    Ok((
-        lock,
-        final_path,
-        ImageFacts {
-            principal,
-            original,
-            session_writable,
-        },
-    ))
+    Ok((lock, final_path, facts))
 }
 
 fn local_executable(path: &Path) -> bool {
@@ -1560,15 +1662,8 @@ mod tests {
             .unwrap()
             .expect("a classic no-arguments shortcut");
         assert_eq!(candidate.title, "Developer Tools");
-        let result = inspect_with(&candidate, Instant::now() + VERIFY_TIME, |_, _| {
-            Ok((
-                Principal::Unsigned {
-                    sha256: [0; 32],
-                    image_name: "fixture.exe".into(),
-                },
-                None,
-                false,
-            ))
+        let result = inspect_with(&candidate, None, Instant::now() + VERIFY_TIME, |_, _| {
+            panic!("a script host is refused before its file is read")
         });
         assert!(
             matches!(result, Err(IdentityError::Shell)),

@@ -475,7 +475,7 @@ async fn prepare_does_not_authorize_another_write_or_upload_after_a_stop() {
         let running = route.start(1, Op::Prepare, params()).await;
         paused.wait().await;
         let calls = door.calls.lock().unwrap().clone();
-        assert_eq!(calls.iter().any(|(op, _)| op == "session.cover"), uploaded);
+        assert_eq!(calls.iter().any(|(op, _)| op == "session.admit"), uploaded);
         stop.trigger(&route, &running, 1).await;
         if final_reply {
             assert_silent(&route, &running).await;

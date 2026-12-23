@@ -115,6 +115,15 @@ impl ProfileRegistry {
         })
     }
 
+    /// Whether the registry can be read and names no browser that has the
+    /// durable profile of `project_id` or may still have it.
+    #[cfg(windows)]
+    pub(crate) fn durable_is_at_rest(&self, project_id: &str) -> bool {
+        self.durable_record(project_id).is_ok_and(|record| {
+            record.is_none_or(|record| require_deletable(project_id, &record).is_ok())
+        })
+    }
+
     fn durable_record(&self, project_id: &str) -> Result<Option<RegistryRecord>, RegistryError> {
         Ok(self
             .read_document()?

@@ -113,6 +113,16 @@ impl GrantDemand {
     }
 }
 
+/// Why a selected grant can't be used any longer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrantLapse {
+    /// It was revoked, replaced or has expired.
+    Ended,
+    /// It may still stand, but the program couldn't be confirmed to be the one
+    /// it was given for.
+    ProgramUnconfirmed,
+}
+
 /// Owned by the admitted action and rechecked at its commit boundary. A
 /// temporary website use stays tied to its issuance. Other uses recheck an
 /// in-place replacement against the original demand, not a substitute row.
@@ -197,7 +207,7 @@ impl GrantUse {
     }
 
     pub fn is_live(&self) -> bool {
-        self.confirmed_row(|_, _| ()).is_some()
+        self.confirmed_row(|_, _| ()).is_ok()
     }
 
     /// The full check for a launch: the current row that still covers the
@@ -208,9 +218,9 @@ impl GrantUse {
     /// A temporary website grant refuses. No launch selects one, and the final
     /// admission checks only wall-clock expiry, which does not end it.
     #[cfg(any(windows, test))]
-    pub(crate) fn prove_for_launch(&self) -> Option<LaunchRowProof> {
+    pub(crate) fn prove_for_launch(&self) -> Result<LaunchRowProof, GrantLapse> {
         if self.inner.row.temporary_website() {
-            return None;
+            return Err(GrantLapse::Ended);
         }
         self.confirmed_row(|store, state| store.state.publication(state))
             .map(|(row, publication)| LaunchRowProof { row, publication })
@@ -220,7 +230,7 @@ impl GrantUse {
     fn confirmed_row<T>(
         &self,
         under_state: impl Fn(&AgentGrants, &MutexGuard<'_, GrantState>) -> T,
-    ) -> Option<(AgentGrant, T)> {
+    ) -> Result<(AgentGrant, T), GrantLapse> {
         let store = &self.inner.store;
         loop {
             let current = {
@@ -240,23 +250,28 @@ impl GrantUse {
                         })
                         .cloned()
                 })
-            }?;
+            }
+            .ok_or(GrantLapse::Ended)?;
             // Signature verification may read the process. Do not hold the
             // store lock across that work; then confirm the row did not change.
             if !self.inner.demand.covers(&current) {
-                return None;
+                return Err(match self.inner.demand {
+                    GrantDemand::App { .. } => GrantLapse::ProgramUnconfirmed,
+                    _ => GrantLapse::Ended,
+                });
             }
             let mut state = store.state.lock();
             let now = store.now_ms();
             if self.inner.issuance.is_some() {
                 state.websites.refresh(store);
             }
-            let stored = state.stored().as_ref().ok()?;
+            let stored = state.stored().as_ref().map_err(|_| GrantLapse::Ended)?;
             if stored.grants.contains(&current) {
                 return self
                     .inner
                     .usable(&state, &current, now)
-                    .then(|| (current, under_state(store, &state)));
+                    .then(|| (current, under_state(store, &state)))
+                    .ok_or(GrantLapse::Ended);
             }
         }
     }

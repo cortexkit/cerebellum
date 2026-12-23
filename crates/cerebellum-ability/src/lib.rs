@@ -24,6 +24,7 @@ pub mod mime;
 pub mod order;
 pub mod package;
 pub mod page;
+pub mod permission_sentence;
 #[cfg(organizer_changes_reviewed)]
 pub mod pim_revision;
 pub mod recurrence;

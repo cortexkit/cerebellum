@@ -108,7 +108,8 @@ struct FakeDoor {
     /// Untyped response bodies to exercise the session door's wire decoder.
     raw_replies: Mutex<BTreeMap<&'static str, Vec<u8>>>,
     read_delay: Mutex<Duration>,
-    fail_cover: std::sync::atomic::AtomicBool,
+    /// The next `session.admit` stores its bytes, but its reply is lost.
+    lose_admit_reply: std::sync::atomic::AtomicBool,
 }
 
 fn digest_reply(bytes: &[u8]) -> Value {
@@ -173,17 +174,18 @@ impl door::Door for FakeDoor {
                         ));
                     }
                     bytes.extend(door::unhex(params["bytes"].as_str().unwrap()).unwrap());
-                    Ok(json!({"durableOffset":bytes.len()}))
-                }
-                "session.cover" => {
                     if self
-                        .fail_cover
+                        .lose_admit_reply
                         .swap(false, std::sync::atomic::Ordering::Relaxed)
                     {
-                        return Err(unavailable("temporary cloud failure"));
+                        return Err(unavailable("the connection ended"));
                     }
-                    Ok(json!({"durableOffset":bytes.len(),"cloudOffset":bytes.len()}))
+                    Ok(json!({"durableOffset":bytes.len()}))
                 }
+                // Backup and Restore answers so when nobody has cloud backup.
+                "session.cover" => Ok(json!({
+                    "durableOffset":bytes.len(),"cloudOffset":0,"cloudBackup":false,
+                })),
                 "session.read" => {
                     let offset = params["fromOffset"].as_u64().unwrap() as usize;
                     let limit = params["limit"].as_u64().unwrap() as usize;
@@ -1142,7 +1144,7 @@ async fn failed_prepare_retries_its_original_snapshot_and_checks_admitted_prefix
         .private_content
         .import_agent(AGENT, &BTreeSet::from([Source::PersonBrowser]))
         .await;
-    door.fail_cover
+    door.lose_admit_reply
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let (ty, e) = wire(
         &source,

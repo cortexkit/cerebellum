@@ -49,6 +49,37 @@ struct LayoutReading {
     layouts: Option<KeyboardLayouts>,
 }
 
+impl LayoutReading {
+    /// Read the layout that `in_use` names. A read can take seconds, and the
+    /// person can switch the layout meanwhile, so what is in use is asked again
+    /// behind it. A read of a layout that is no longer in use counts for
+    /// nothing, and the new one is read in the time that is left.
+    fn of_layout_in_use(
+        in_use: impl Fn() -> Option<String>,
+        reader: Option<&KeyboardLayoutReader>,
+        deadline: Instant,
+    ) -> Self {
+        let mut identifier = in_use();
+        loop {
+            let layouts = reader.and_then(|reader| (reader.0)(identifier.as_deref(), deadline));
+            let now = in_use();
+            if now == identifier {
+                return Self {
+                    identifier,
+                    layouts,
+                };
+            }
+            identifier = now;
+            if Instant::now() >= deadline {
+                return Self {
+                    identifier,
+                    layouts: None,
+                };
+            }
+        }
+    }
+}
+
 /// One shortcut on its way to an application.
 pub(super) struct Chord {
     key: SyntheticKey,
@@ -73,14 +104,11 @@ impl Chord {
                     .as_ref()
                     .is_some_and(|reading| reading.identifier == identifier);
             if !current {
-                let layouts = self
-                    .reader
-                    .as_ref()
-                    .and_then(|reader| (reader.0)(identifier.as_deref(), Instant::now() + limit));
-                self.reading = Some(LayoutReading {
-                    identifier,
-                    layouts,
-                });
+                self.reading = Some(LayoutReading::of_layout_in_use(
+                    cerebellum_macos::keyboard_layout_identifier,
+                    self.reader.as_ref(),
+                    Instant::now() + limit,
+                ));
             }
         }
         let layouts = self

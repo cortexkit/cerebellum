@@ -167,34 +167,49 @@ fn not_absence(error: io::Error) -> io::Error {
 }
 
 /// Empty the held `directory`. Links in it are removed, never followed, and
-/// another file system mounted inside stops the removal.
+/// another file system mounted inside is left as it is.
 pub(crate) fn remove_everything_in(directory: &File) -> io::Result<()> {
     let device = directory.metadata()?.dev();
     let mut gate = RemovalGate::new(|| true);
     remove_contents(directory, device, 0, &mut gate).map_err(not_absence)
 }
 
+/// Empty `directory`. An entry that can't be removed stays and the others go all
+/// the same, because the cookies may come after it. The first error is returned
+/// at the end. Only a refusal of `gate` stops at once.
 fn remove_contents(
     directory: &File,
     device: u64,
     depth: usize,
     gate: &mut RemovalGate<'_>,
 ) -> io::Result<()> {
-    if depth > MAX_DEPTH {
-        return Err(io::Error::other(
+    let mut first_error = None;
+    remove_what_goes(directory, device, depth, gate, &mut first_error)?;
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Fails only when `gate` refuses. Every other error is kept in `first_error`.
+fn remove_what_goes(
+    directory: &File,
+    device: u64,
+    depth: usize,
+    gate: &mut RemovalGate<'_>,
+    first_error: &mut Option<io::Error>,
+) -> io::Result<()> {
+    let names = if depth > MAX_DEPTH {
+        Err(io::Error::other(
             "the profile directory is deeper than removal descends",
-        ));
-    }
-    // Names first, then removal, so the listing never reads a directory
-    // that is changing under it.
-    let mut names = Vec::new();
-    for entry in Dir::read_from(directory)? {
-        let entry = entry?;
-        let name = entry.file_name().to_bytes();
-        if !matches!(name, b"." | b"..") {
-            names.push(OsString::from_vec(name.to_vec()));
+        ))
+    } else {
+        names_in(directory)
+    };
+    let names = match names {
+        Ok(names) => names,
+        Err(error) => {
+            first_error.get_or_insert(error);
+            return Ok(());
         }
-    }
+    };
     for name in names {
         #[cfg(test)]
         if let Some(hook) = BEFORE_CHILD
@@ -204,28 +219,56 @@ fn remove_contents(
         {
             hook(&name);
         }
-        match openat(directory, &name, WALK, Mode::empty()) {
-            Ok(child) => {
-                let child = File::from(child);
-                if child.metadata()?.dev() != device {
-                    return Err(io::Error::other(
-                        "another file system is mounted inside the profile directory",
-                    ));
-                }
-                remove_contents(&child, device, depth + 1, gate)?;
-                gate.pass()?;
-                unlinkat(directory, &name, AtFlags::REMOVEDIR)?;
+        let flags = match open_child_directory(directory, &name, device) {
+            Ok(Some(child)) => {
+                remove_what_goes(&child, device, depth + 1, gate, first_error)?;
+                AtFlags::REMOVEDIR
             }
-            // A file, a symbolic link (removed itself, never followed) or a
-            // special file.
-            Err(Errno::LOOP | Errno::NOTDIR) => {
-                gate.pass()?;
-                unlinkat(directory, &name, AtFlags::empty())?;
+            Ok(None) => AtFlags::empty(),
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
             }
-            Err(error) => return Err(error.into()),
+        };
+        gate.pass()?;
+        // A folder that kept something isn't empty and stays too.
+        if let Err(error) = unlinkat(directory, &name, flags) {
+            first_error.get_or_insert(error.into());
         }
     }
     Ok(())
+}
+
+/// Every name in `directory`, read before anything is removed, so that the
+/// listing never reads a directory that is changing under it.
+fn names_in(directory: &File) -> io::Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if !matches!(name, b"." | b"..") {
+            names.push(OsString::from_vec(name.to_vec()));
+        }
+    }
+    Ok(names)
+}
+
+/// The directory `name`, or `None` for a file, a special file or a symbolic
+/// link, which is removed itself and never followed.
+fn open_child_directory(directory: &File, name: &OsStr, device: u64) -> io::Result<Option<File>> {
+    match openat(directory, name, WALK, Mode::empty()) {
+        Ok(child) => {
+            let child = File::from(child);
+            if child.metadata()?.dev() != device {
+                return Err(io::Error::other(
+                    "another file system is mounted inside the profile directory",
+                ));
+            }
+            Ok(Some(child))
+        }
+        Err(Errno::LOOP | Errno::NOTDIR) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The capture root, opened from `/` one component at a time without

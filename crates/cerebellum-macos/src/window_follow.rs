@@ -15,6 +15,9 @@
 //! notification can never race the removal of its watch. Each notification
 //! names its watch by number, not by pointer: one arriving for a watch already
 //! removed finds nothing and is ignored.
+//!
+//! The watch for macOS's permission windows (`permission_window`) runs on the
+//! same thread and shares the exit registrations.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -79,25 +82,25 @@ fn notification_change(name: &str) -> Option<AxWindowChange> {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXObserverCreate(
+    pub(crate) fn AXObserverCreate(
         application: c_int,
         callback: unsafe extern "C" fn(CfTypeRef, CfTypeRef, CfTypeRef, *mut c_void),
         observer: *mut CfTypeRef,
     ) -> i32;
-    fn AXObserverAddNotification(
+    pub(crate) fn AXObserverAddNotification(
         observer: CfTypeRef,
         element: CfTypeRef,
         notification: CfTypeRef,
         refcon: *mut c_void,
     ) -> i32;
-    fn AXObserverRemoveNotification(
+    pub(crate) fn AXObserverRemoveNotification(
         observer: CfTypeRef,
         element: CfTypeRef,
         notification: CfTypeRef,
     ) -> i32;
-    fn AXObserverGetRunLoopSource(observer: CfTypeRef) -> CfTypeRef;
+    pub(crate) fn AXObserverGetRunLoopSource(observer: CfTypeRef) -> CfTypeRef;
     fn AXUIElementGetPid(element: CfTypeRef, pid: *mut c_int) -> i32;
-    fn AXUIElementCreateApplication(pid: c_int) -> CfTypeRef;
+    pub(crate) fn AXUIElementCreateApplication(pid: c_int) -> CfTypeRef;
 }
 
 use crate::kqueue::{
@@ -191,7 +194,7 @@ fn run_follower(ready: std::sync::mpsc::Sender<Option<Follower>>) {
 }
 
 /// Run `work` on the follower thread, soon. Never waits for it.
-fn on_follower(work: impl FnOnce() + Send + 'static) -> bool {
+pub(crate) fn on_follower(work: impl FnOnce() + Send + 'static) -> bool {
     let Some(follower) = follower() else {
         return false;
     };
@@ -369,23 +372,29 @@ fn remove(id: u64) {
         // exports for the life of the process, so the reference never dangles.
         run_loop.remove_source(Some(source), unsafe { kCFRunLoopDefaultMode });
     }
-    let still_watched = WATCHES.with(|watches| {
-        watches
-            .borrow()
-            .values()
-            .any(|other| other.pid == watch.pid)
-    });
-    if !still_watched {
-        watch_exit(watch.pid, EV_DELETE);
+    release_exit_watch(watch.pid);
+}
+
+/// Stop watching for the exit of `pid` unless a watch still needs it.
+pub(crate) fn release_exit_watch(pid: c_int) {
+    let followed = WATCHES.with(|watches| watches.borrow().values().any(|watch| watch.pid == pid));
+    if !followed && !crate::permission_window::watches(pid) {
+        watch_exit(pid, EV_DELETE);
     }
 }
 
-/// Add or remove the exit registration for `pid`. Failure is harmless: an
-/// application already gone is reported by its windows' destruction or by the
-/// next read of its window failing.
-fn watch_exit(pid: c_int, flags: u16) {
+/// Report the exit of `pid` on this thread, once. False when that isn't
+/// possible, for example because the process is already gone.
+pub(crate) fn await_exit(pid: c_int) -> bool {
+    watch_exit(pid, EV_ADD | EV_ONESHOT)
+}
+
+/// Add or remove the exit registration for `pid`. Failure is harmless for a
+/// followed window: an application already gone is reported by its windows'
+/// destruction or by the next read of its window failing.
+fn watch_exit(pid: c_int, flags: u16) -> bool {
     let Some(follower) = FOLLOWER.get().and_then(Option::as_ref) else {
-        return;
+        return false;
     };
     let change = KernelEvent {
         ident: pid as usize,
@@ -406,8 +415,8 @@ fn watch_exit(pid: c_int, flags: u16) {
             std::ptr::null_mut(),
             0,
             std::ptr::null(),
-        )
-    };
+        ) == 0
+    }
 }
 
 /// Report `change` to watch `id` without holding the registry while the
@@ -488,6 +497,7 @@ unsafe extern "C-unwind" fn on_exit(
             report(id, AxWindowChange::Gone);
             remove(id);
         }
+        crate::permission_window::process_ended(pid);
     }
     // Callbacks are one-shot; ask for the next exit.
     // SAFETY: Core Foundation passes the live descriptor this source wraps.

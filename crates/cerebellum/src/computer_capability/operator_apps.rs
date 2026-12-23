@@ -15,22 +15,29 @@
 //!
 //! # Development builds
 //!
-//! One exception is compiled in too. The agents in [`DEV_BUILD_DRIVERS`],
-//! which develop the desktop app, may drive its review copy:
-//! `dev.cortexkit.alfonso.review` and identifiers under it, running the
-//! `alfonso-desktop` executable with a signature that can be read and is not
-//! the released app's (Team ID [`RELEASE_TEAM_ID`]). For those agents the
-//! review copy is admitted as if an "always" app grant were held for it: no
+//! A build can make one exception, for the one agent that develops the
+//! desktop app ([`REVIEW_COPY_DRIVER`]). That agent may drive the app's
+//! review copy: `dev.cortexkit.alfonso.review` and identifiers under it,
+//! running the `alfonso-desktop` executable with a signature that can be read
+//! and is not the released app's (Team ID [`RELEASE_TEAM_ID`]). For that agent
+//! the review copy is admitted as if an "always" app grant were held for it: no
 //! card is shown, no grant is stored, and every other check of the action
 //! still runs. Every other agent is refused the review copy. The person's
 //! daily app (`dev.cortexkit.alfonso`), the released app and iPhone Mirroring
 //! are refused for every agent.
 //!
+//! The agent is named when the module is compiled, by the build variable
+//! `CEREBELLUM_REVIEW_COPY_DRIVER`. A build without it names nobody, and then
+//! the review copy is refused for every agent like the other apps. A public
+//! release is always such a build: the release launcher
+//! (`scripts/release/clean-env.sh`) drops the variable, and only
+//! `scripts/stage.sh`, which builds for our own Macs, hands it over.
+//!
 //! The exemption keys on the caller's admitted head identity, the same
 //! `agent_project_id` grants are held under, which the route's accepted bind
-//! supplies. It reads no file, environment variable or setting: an agent's
-//! shell can edit those, and an exemption it could edit would let any agent
-//! grant itself the operator's apps.
+//! supplies. The running module reads no file, environment variable or setting
+//! for it: an agent's shell can edit those, and an exemption it could edit
+//! would let any agent grant itself the operator's apps.
 //!
 //! # How an application is recognised
 //!
@@ -62,8 +69,8 @@
 //!
 //! Otherwise the call goes on as it would have without this check, and any
 //! refusal the unreadable identity causes comes from the action itself. This
-//! holds for the agents in [`DEV_BUILD_DRIVERS`] too, because an application
-//! that cannot be identified could be the released app.
+//! holds for [`REVIEW_COPY_DRIVER`] too, because an application that cannot be
+//! identified could be the released app.
 
 use std::sync::Arc;
 
@@ -88,10 +95,34 @@ use crate::CancelHandle;
 /// `authorization_denied`.
 pub(crate) const OPERATOR_APP_BLOCKED: &str = "operator_app_blocked";
 
-/// The agents that may drive desktop review builds, identified by the
-/// same agent identity used for grants. Only the app's development agent is
-/// admitted.
-pub(crate) const DEV_BUILD_DRIVERS: &[&str] = &["agent_16013c86"];
+/// The agent id `build.rs` bound from `CEREBELLUM_REVIEW_COPY_DRIVER`, empty
+/// when the build names no agent.
+#[cfg(not(test))]
+const BOUND_DRIVER: &str = env!("CEREBELLUM_BUILD_REVIEW_COPY_DRIVER");
+/// The unit tests are built as if this made-up agent had been named, so they
+/// can drive the exemption whatever the build variable says.
+#[cfg(test)]
+pub(super) const BOUND_DRIVER: &str = "agent_5ca1ab1e";
+
+/// The one agent that may drive desktop review builds, identified by the same
+/// agent identity used for grants, or `None` in a build that names no agent,
+/// as every public release is.
+pub(crate) const REVIEW_COPY_DRIVER: Option<&str> = driver_named_by(BOUND_DRIVER);
+
+pub(super) const fn driver_named_by(bound: &'static str) -> Option<&'static str> {
+    if bound.is_empty() {
+        None
+    } else {
+        Some(bound)
+    }
+}
+
+/// The agent this build lets drive the desktop app's review copy. The release
+/// build reads it back to refuse a public build that names one.
+#[doc(hidden)]
+pub fn review_copy_driver() -> Option<&'static str> {
+    REVIEW_COPY_DRIVER
+}
 
 /// The Apple Developer Team ID that signs the released desktop app.
 /// A process carrying it is never taken for a development build, which is
@@ -113,8 +144,8 @@ enum Identity {
 enum Class {
     /// No agent: for example, the daily app, the released app and iPhone Mirroring.
     Always,
-    /// An identity of the desktop review build, which only the agents in
-    /// [`DEV_BUILD_DRIVERS`] may use when both identities match and the build
+    /// An identity of the desktop review build, which only
+    /// [`REVIEW_COPY_DRIVER`] may use, when both identities match and the build
     /// is not signed as the released app.
     DevelopmentBuild,
 }
@@ -135,7 +166,7 @@ struct OperatorApp {
 }
 
 /// The applications every `computer_use` action refuses, apart from the
-/// review builds [`DEV_BUILD_DRIVERS`] may use. All comparisons ignore
+/// review builds [`REVIEW_COPY_DRIVER`] may use. All comparisons ignore
 /// ASCII case: bundle identifiers are case-insensitive to macOS's
 /// LaunchServices and file names are case-insensitive on Windows, and a
 /// lower-case spelling of one of these names is still that app on Linux.
@@ -276,13 +307,13 @@ pub(crate) fn title_names_operator_app(title: &str) -> bool {
     named(title) || named(&visible)
 }
 
-/// Whether `caller` is one of [`DEV_BUILD_DRIVERS`].
+/// Whether `caller` is [`REVIEW_COPY_DRIVER`].
 ///
 /// Only an admitted head counts: the route's accepted bind named the agent,
 /// the daemon attested it, and the grant holder resolved from it is that
 /// agent's head. A codemode run its head admitted counts as that head, since
 /// it acts as the head. A worker does not: its holder is a worker even when
-/// it works for a driver, and attribution to an agent is not that agent's
+/// it works for the driver, and attribution to an agent is not that agent's
 /// authority.
 pub(crate) fn drives_development_builds(caller: &GrantCaller) -> bool {
     if cfg!(windows) {
@@ -293,7 +324,7 @@ pub(crate) fn drives_development_builds(caller: &GrantCaller) -> bool {
             &caller.holder,
             Some(GrantHolder::Head { agent_id })
                 if *agent_id == caller.agent_project_id
-                    && DEV_BUILD_DRIVERS.contains(&agent_id.as_str())
+                    && REVIEW_COPY_DRIVER == Some(agent_id.as_str())
         )
 }
 
@@ -533,7 +564,7 @@ fn readable(identity: &str) -> Option<String> {
 }
 
 /// Whether `caller` may use the resolved process as a development build:
-/// the caller is one of [`DEV_BUILD_DRIVERS`], the process's bundle identity
+/// the caller is [`REVIEW_COPY_DRIVER`], the process's bundle identity
 /// and executable are both read and name a development build and nothing
 /// refused to every agent, and its signature is not the released app's.
 ///
@@ -737,7 +768,7 @@ pub(super) struct Lookup {
     pub(super) source: Arc<dyn AppStateSource>,
     pub(super) executable: ExecutableReader,
     target_syntax: super::TargetSyntax,
-    /// Whether the caller is one of [`DEV_BUILD_DRIVERS`].
+    /// Whether the caller is [`REVIEW_COPY_DRIVER`].
     pub(super) drives_development_builds: bool,
 }
 
