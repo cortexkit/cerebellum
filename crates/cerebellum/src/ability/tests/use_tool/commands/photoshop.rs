@@ -79,7 +79,7 @@ fn refused(action: &str, code: &str) -> Value {
             "Two copies of Photoshop are open. Ask the person to close one."
         }
         ("photoshop_identity_refused", _) => {
-            "The open Photoshop couldn't be verified, so it wasn't asked."
+            "The open Photoshop couldn't be verified as Adobe's, so it wasn't asked. Tell the person."
         }
         ("photoshop_restarted", _) => {
             "Photoshop was closed or restarted. List the documents again."
@@ -91,23 +91,23 @@ fn refused(action: &str, code: &str) -> Value {
             "Photoshop is busy. It may be showing a dialog. Look at it, then try again."
         }
         ("export_waiting", "export") => "Another export is still running. Try again later.",
-        ("expired", "export") => "Photoshop didn't finish in time. No picture was saved.",
-        ("expired", "documents") => "Photoshop didn't finish in time.",
+        ("expired", "export") => "Photoshop didn't finish in time. No picture was saved. Try again once, then tell the person.",
+        ("expired", "documents") => "Photoshop didn't finish in time. Try again once, then tell the person.",
         ("export_several_files", "export") => {
             "This document exports as several files. Use Photoshop's own export instead."
         }
         ("export_too_large", "export") => {
-            "The picture is larger than 200 MiB. No picture was saved."
+            "The picture is larger than 200 MiB. No picture was saved. Try JPEG, or tell the person."
         }
         ("export_invalid", "export") => {
-            "Photoshop didn't produce a usable picture. No picture was saved."
+            "Photoshop didn't produce a usable picture. No picture was saved. Try again once, then tell the person."
         }
-        ("photoshop_failed", "export") => "Photoshop couldn't export this document.",
-        ("photoshop_failed", "documents") => "Photoshop couldn't list its open documents.",
+        ("photoshop_failed", "export") => "Photoshop couldn't export this document. Look at Photoshop for a message, then try again.",
+        ("photoshop_failed", "documents") => "Photoshop couldn't list its open documents. Look at Photoshop for a message, then try again.",
         ("export_names_taken", "export") => {
             "Pictures › Alfonso already has too many pictures with this name. Choose another name."
         }
-        ("picture_not_saved", "export") => "The picture couldn't be saved to Pictures › Alfonso.",
+        ("picture_not_saved", "export") => "The picture couldn't be saved to Pictures › Alfonso. Ask the person to check that folder and the free space.",
         ("automation_permission_required", _) => {
             "Alfonso needs permission to control Photoshop. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Photoshop is listed under Browser and Computer Use or ck-cerebellum, turn it on."
         }

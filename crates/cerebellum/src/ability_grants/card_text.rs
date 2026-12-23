@@ -158,12 +158,14 @@ pub fn summary(ability_title: &str, name: Option<&str>) -> String {
     format!("Turn on {ability_title} for {}", alfonso_name(name))
 }
 
-pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
+/// `acts` is `None` for an ability made only of app commands: it doesn't press
+/// or type anywhere, and the card lists each command by itself.
+pub fn prompt(publisher_scope: &str, version: &str, acts: Option<bool>) -> Vec<String> {
     let mut lines = vec![format!("{publisher_scope} · version {version}")];
     if let Some(sentence) = audit_sentence(publisher_scope) {
         lines.push(sentence.into());
     }
-    lines.push(acts_sentence(acts).into());
+    lines.extend(acts.map(|acts| acts_sentence(acts).to_owned()));
     lines
 }
 
