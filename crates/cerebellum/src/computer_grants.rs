@@ -737,8 +737,19 @@ enum Subject {
 impl Subject {
     #[cfg(any(windows, test))]
     fn process_scope(&self) -> Option<&crate::scope_watch::ScopeKey> {
+        self.process_asker().map(|(scope, _)| scope)
+    }
+
+    /// The scope and the holder that ask about one running process.
+    #[cfg(any(windows, test))]
+    fn process_asker(
+        &self,
+    ) -> Option<(
+        &crate::scope_watch::ScopeKey,
+        Option<&crate::agent_grants::GrantHolder>,
+    )> {
         match self {
-            Self::AppProcess { scope, .. } => Some(scope),
+            Self::AppProcess { scope, holder, .. } => Some((scope, holder.as_ref())),
             _ => None,
         }
     }
@@ -1301,9 +1312,9 @@ struct GrantState {
     creating: HashSet<String>,
     /// There is only one raise at a time under `creation`. Clearing this
     /// marker under the state mutex prevents a late receipt from opening a
-    /// process question after the scope was revoked.
+    /// process question after its scope or its agent ended.
     #[cfg(any(windows, test))]
-    raising_process_in: Option<crate::scope_watch::ScopeKey>,
+    raising_process: Option<Subject>,
     questions: HashMap<String, OpenQuestion>,
     /// Removed pending records stay available to joining callers while their
     /// elected caller stores the grant and marks the desk record applied.
@@ -2415,7 +2426,7 @@ impl ComputerGrants {
             state.creating.insert(key.clone());
             #[cfg(any(windows, test))]
             {
-                state.raising_process_in = subject.process_scope().cloned();
+                state.raising_process = process_code.is_some().then(|| subject.clone());
             }
         }
         let _raising = Raising {
@@ -2453,10 +2464,7 @@ impl ComputerGrants {
         let (completion_tx, completion) = watch::channel(false);
         let mut state = lock(&self.state);
         #[cfg(any(windows, test))]
-        if subject
-            .process_scope()
-            .is_some_and(|scope| state.raising_process_in.as_ref() != Some(scope))
-        {
+        if process_code.is_some() && state.raising_process.as_ref() != Some(&subject) {
             drop(state);
             desk.forget(std::slice::from_ref(&ask_id));
             return Err(no_card(NoCard::ScopeEnded));
@@ -2620,6 +2628,14 @@ impl ComputerGrants {
                 Some(process_approval::ALLOW_RUNNING_APP) if self.remember_process_approval(open) => {
                     Settlement::ProcessApproved
                 }
+                // Like an answer that would be saved for such an agent.
+                Some(process_approval::ALLOW_RUNNING_APP)
+                    if open.holder.as_ref().is_some_and(|holder| {
+                        self.agent_grants.has_ended(holder.agent_id())
+                    }) =>
+                {
+                    self.grant_not_recorded()
+                }
                 Some(DENY) => {
                     self.remember_deny(&open.subject);
                     Settlement::Denied
@@ -2636,12 +2652,7 @@ impl ComputerGrants {
                 Ok(()) => Settlement::Allowed {
                     persisted: matches!(choice_id.as_str(), ALLOW_ALWAYS | COMPUTER_ALWAYS).then_some(Ok(())),
                 },
-                Err(_) => Settlement::Ended {
-                    reason: "grant_not_recorded",
-                    remedy: self.agent_grants.pending_recovery_remedy().unwrap_or(
-                        "the permission could not be stored; retry after repairing the grant store",
-                    ),
-                },
+                Err(_) => self.grant_not_recorded(),
             },
             Some(DENY) => {
                 self.remember_deny(&open.subject);
@@ -2651,6 +2662,15 @@ impl ComputerGrants {
                 reason: "unrecognized_answer",
                 remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             },
+        }
+    }
+
+    fn grant_not_recorded(&self) -> Settlement {
+        Settlement::Ended {
+            reason: "grant_not_recorded",
+            remedy: self.agent_grants.pending_recovery_remedy().unwrap_or(
+                "the permission could not be stored; retry after repairing the grant store",
+            ),
         }
     }
 
@@ -2768,7 +2788,7 @@ impl ComputerGrants {
         &self,
         matches: impl Fn(&crate::scope_watch::ScopeKey) -> bool,
     ) {
-        process_approval::revoke_scopes(&mut lock(&self.state), matches);
+        process_approval::revoke_matching(&mut lock(&self.state), |scope, _| matches(scope));
     }
 
     /// Close one open question, so an answer that arrives afterwards grants
@@ -3264,7 +3284,7 @@ impl Drop for Raising<'_> {
         state.creating.remove(&self.subject);
         #[cfg(any(windows, test))]
         {
-            state.raising_process_in = None;
+            state.raising_process = None;
         }
     }
 }

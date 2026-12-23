@@ -77,18 +77,31 @@ pub(super) fn read(need: &GrantNeed) -> Result<Option<ProcessScope>, AppIdentity
     Ok(Some(process.into()))
 }
 
-pub(super) fn revoke_scopes(state: &mut super::GrantState, matches: impl Fn(&ScopeKey) -> bool) {
-    if state.raising_process_in.as_ref().is_some_and(&matches) {
-        state.raising_process_in = None;
+/// End every approval that `matches`, by its scope and by whose it is, and
+/// every question that could still become one.
+pub(super) fn revoke_matching(
+    state: &mut super::GrantState,
+    matches: impl Fn(&ScopeKey, Option<&GrantHolder>) -> bool,
+) {
+    let keep = |subject: &Subject| {
+        !subject
+            .process_asker()
+            .is_some_and(|(scope, holder)| matches(scope, holder))
+    };
+    if state
+        .raising_process
+        .as_ref()
+        .is_some_and(|subject| !keep(subject))
+    {
+        state.raising_process = None;
     }
     state.process_approvals.retain(|(scope, _, _), approval| {
-        if !matches(scope) {
+        if !matches(scope, Some(&approval.holder)) {
             return true;
         }
         approval.revoke();
         false
     });
-    let keep = |subject: &Subject| !subject.process_scope().is_some_and(&matches);
     state
         .questions
         .retain(|_, question| keep(&question.subject));
@@ -203,6 +216,41 @@ impl ComputerGrants {
         live
     }
 
+    /// End everything that was allowed until the app closes for an agent that no
+    /// longer exists, in all of its sessions. Call it after
+    /// [`crate::agent_grants::AgentGrants::remove_agent`], which makes
+    /// [`Self::remember_process_approval`] refuse an answer that comes later.
+    pub(crate) fn revoke_process_approvals_for_agent(&self, agent: &str) {
+        revoke_matching(&mut lock(&self.state), |_, holder| {
+            holder.is_some_and(|holder| holder.agent_id() == agent)
+        });
+    }
+
+    /// Every agent that has such an approval or is being asked about one. No
+    /// file names it for that.
+    pub(crate) fn agents_with_process_approvals(&self) -> std::collections::BTreeSet<String> {
+        let state = lock(&self.state);
+        // A question stays in `applying` after its answer took effect.
+        let applying = state
+            .applying
+            .values()
+            .filter(|question| !*question.completion.borrow());
+        let asking = state
+            .questions
+            .values()
+            .chain(applying)
+            .map(|question| &question.subject)
+            .chain(&state.raising_process)
+            .filter_map(|subject| subject.process_asker()?.1);
+        state
+            .process_approvals
+            .values()
+            .map(|approval| &approval.holder)
+            .chain(asking)
+            .map(|holder| holder.agent_id().to_owned())
+            .collect()
+    }
+
     pub(super) fn remember_process_approval(&self, open: &AnsweredQuestion) -> bool {
         let (
             Subject::AppProcess {
@@ -222,6 +270,12 @@ impl ComputerGrants {
         }
         let mut state = lock(&self.state);
         if !state.applying.contains_key(&open.card_ref) {
+            return false;
+        }
+        // Asked with the state locked, which the removal of a deleted agent locks
+        // after it marked the agent as ended. So it either finds this approval
+        // or is seen here.
+        if self.agent_grants.has_ended(holder.agent_id()) {
             return false;
         }
         let approval = Arc::new(ProcessApproval {

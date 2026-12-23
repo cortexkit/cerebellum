@@ -148,12 +148,20 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     }
 }
 
-/// Every Fonso that a file of ours names. A file that can't be read names none
-/// here, and nothing in it is changed.
+/// Every Fonso that a file of ours names, or that may use an app until it closes,
+/// which no file says. A file that can't be read names none here, and nothing in
+/// it is changed.
 async fn known_agents(planes: &Planes) -> BTreeSet<String> {
     let mut known = permissions::known_agents(planes).await;
     known.extend(planes.consent.agents_with_cards());
     known.extend(planes.signed_in.agents());
+    #[cfg(any(windows, test))]
+    known.extend(
+        planes
+            .management
+            .computer_grants()
+            .agents_with_process_approvals(),
+    );
     known.extend(browser::known_agents(planes).await);
     known.remove("");
     known
