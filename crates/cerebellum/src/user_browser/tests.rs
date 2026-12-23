@@ -5090,6 +5090,13 @@ async fn status_shows_the_installed_revision_but_checks_use_the_stamped_one() {
         "{reply}"
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
+
+    // Some operations ask for a status first, whose reply carries both numbers.
+    fixture.state.lock().unwrap().extension_revision =
+        Some(Some(revision::PRESENT_MIN_REVISION - 1));
+    let present = json!({"browser":"user","action":"present","tab":tab});
+    let (reply, _) = fixture.call(1, present, "allow_30m").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
 }
 
 #[tokio::test]

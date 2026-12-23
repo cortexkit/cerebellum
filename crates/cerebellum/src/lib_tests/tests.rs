@@ -4757,7 +4757,9 @@ fn pointer_fronting_review_admits_measured_down_gestures_and_keeps_legacy_drag()
     assert!(bound_names
         .iter()
         .any(|name| name == "computer.takeover_scroll"));
-    let definition = flat_tools::computer_tool(&bound_names).unwrap();
+    // No Windows build serves the button rows. What agents read there has its
+    // own size test beside the texts.
+    let definition = flat_tools::computer_tool_on(&bound_names, flat_tools::System::Other).unwrap();
     let bytes = serde_json::to_string(&definition).unwrap();
     assert!(
         bytes.len() <= 7_000,
