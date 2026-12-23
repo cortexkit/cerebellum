@@ -335,6 +335,12 @@ async fn the_ability_list_marks_an_unconfirmed_mail_withdrawal_until_the_call_re
     let during = f.call(ability_access::LIST, params.clone()).await;
     drop(outstanding);
     let after = f.call(ability_access::LIST, params.clone()).await;
+    // A build with the mail for one address lists that ability, too.
+    let [during, after] = [during, after].map(|mut list| {
+        let abilities = list["result"]["abilities"].as_array_mut().unwrap();
+        abilities.retain(|row| row["ability"] != cerebellum_ability::package::MAIL_ADDRESS);
+        list
+    });
     mail_vectors::recording(
         "withdrawal-list.json",
         &json!([

@@ -336,6 +336,10 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
     // code nor Approvals' recorded request contract sets a length or count cap
     // on facts (unlike the 200-character option label cap).
     assert_eq!(value.chars().count(), 171);
+    // The recorded contract is older than the preview and the one-time choice.
     params.as_object_mut().unwrap().remove("transient_preview");
+    for option in params["options"].as_array_mut().unwrap() {
+        option.as_object_mut().unwrap().remove("once");
+    }
     assert_eq!(crate::consent_card::core_verdict(&params), Ok(()));
 }

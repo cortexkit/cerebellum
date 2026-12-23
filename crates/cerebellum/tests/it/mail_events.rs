@@ -197,7 +197,7 @@ fn one_call_sends_mail_events_and_it_refuses_while_they_are_closed() {
 
 /// macOS asks the person about Mail only where the program lets it: in the
 /// question itself, and for the Mail commands, which the person approves one by
-/// one.
+/// one. A process handle says whether it may, and `never_asking` takes that away.
 #[test]
 fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     // The declaration and one call.
@@ -208,13 +208,23 @@ fn reading_mail_never_makes_macos_ask_and_no_test_reaches_the_question() {
     let checked = permission.find("if !events_open()").expect("the check");
     assert!(checked < permission.find(asks).expect("the call"));
 
+    let seam = code(SEAM);
+    let quiet = function_body(&seam, "pub fn never_asking(");
+    assert!(quiet.contains("may_ask: false"));
+    let exchange = function_body(&seam, "fn exchange<");
+    assert!(exchange.contains("event.send(ticks, self.may_ask,"));
+
     let inbox = code("crates/cerebellum-macos/src/apple_mail/inbox.rs");
-    assert_eq!(inbox.matches("Prompt::Allowed").count(), 1);
+    let status = function_body(&inbox, "pub fn permission(");
+    assert!(status.contains("native::permission(self.pid, false)"));
     let ask = function_body(&inbox, "pub fn ask_permission(");
-    assert!(ask.contains("Prompt::Allowed"));
+    assert!(ask.contains("native::permission(self.pid, true)"));
+    assert_eq!(inbox.matches("native::permission(").count(), 2);
     let read = function_body(&inbox, "fn read_received(");
-    assert!(read.contains("Prompt::Never"));
-    assert!(!inbox.contains("exchange("));
+    assert!(read.contains("let quiet = self.never_asking();"));
+    assert!(read.contains("quiet.exchange("));
+    assert_eq!(inbox.matches("exchange(").count(), 1);
+    assert_eq!(inbox.matches(".send(").count(), 0);
     // The question itself, the worker's way to it, and the save in settings.
     assert_eq!(
         users("ask_permission"),
