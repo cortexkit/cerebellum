@@ -164,11 +164,14 @@ impl Admission {
             })?;
 
         let Journal {
-            identity, mut row, ..
+            identity,
+            mut row,
+            change,
+            ..
         } = self.journal;
-        match self.attempt.rule_id() {
-            Some(rule) => row["rule_id"] = json!(rule),
-            None => row["review_id"] = json!(self.review_id.get()),
+        change.add_to(&mut row);
+        if !by_rule {
+            row["review_id"] = json!(self.review_id.get());
         }
         let grants = self.management.ability_grants.as_ref();
         let (agent, ability) = (&self.grant.agent_id, &self.grant.ability);

@@ -151,11 +151,14 @@ async fn an_approved_change_is_recorded_and_sent_once_with_the_facts_of_the_last
         panic!("a row before the change is sent and one at its end: {rows:?}");
     };
     assert_eq!(sent["outcome"], "dispatch_committed");
-    assert_eq!(sent["place"], "home");
-    assert_eq!(sent["item"], "task");
-    assert_eq!(sent["review_id"], card["requester_ref"]);
-    assert!(sent.get("rule_id").is_none());
     assert_eq!(ended["outcome"], "done");
+    for row in [sent, ended] {
+        assert_eq!(row["place"], "home");
+        assert_eq!(row["item"], "task");
+        assert_eq!(row["review_id"], card["requester_ref"]);
+        assert!(row.get("rule_id").is_none());
+        assert!(row.get("saved_item").is_none(), "the id didn't change");
+    }
 
     assert_eq!(rig.complete_keyed("key").await, reply);
     assert_eq!(rig.applies().len(), 1);
@@ -169,8 +172,12 @@ async fn a_change_under_a_rule_is_sent_without_a_card() {
     assert!(rig.cards().is_empty());
     assert_eq!(rig.applies().len(), 1);
     let rows = rig.rows().await;
-    assert_eq!(rows[0]["rule_id"], json!(rule.id));
-    assert!(rows[0].get("review_id").is_none());
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["rule_id"], json!(rule.id));
+        assert_eq!(row["item"], "task");
+        assert!(row.get("review_id").is_none());
+    }
 }
 
 /// Whether removals from other devices are up to date matters only for a rule.

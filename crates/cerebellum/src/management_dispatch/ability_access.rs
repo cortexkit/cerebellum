@@ -353,7 +353,12 @@ fn builtins_with_guides(platform: Platform) -> impl Iterator<Item = (Package, &'
     platform
         .tokens()
         .iter()
-        .map(move |&token| (reader_manifest(platform, token), builtin_guide(token)))
+        .map(move |&token| {
+            (
+                reader_manifest(platform, token),
+                reader_guide(platform, token),
+            )
+        })
         .chain(crate::ability::app_commands_reviewed(platform).then(|| {
             (
                 builtin_mail_drafts_manifest(),
@@ -375,6 +380,16 @@ fn reader_manifest(_platform: Platform, token: cerebellum_ability::Token) -> &'s
             .unwrap_or_else(|| builtin_manifest(token));
     }
     builtin_manifest(token)
+}
+
+/// The guide for what [`reader_manifest`] declares.
+fn reader_guide(_platform: Platform, token: cerebellum_ability::Token) -> &'static str {
+    #[cfg(organizer_changes_reviewed)]
+    if _platform == Platform::MacOs {
+        return cerebellum_ability::package::builtin_organizer_changes_guide(token)
+            .unwrap_or_else(|| builtin_guide(token));
+    }
+    builtin_guide(token)
 }
 
 pub(crate) enum ResolvedPackage {

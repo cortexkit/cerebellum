@@ -875,6 +875,9 @@ struct Audit {
     /// The call is a change to Calendar, Reminders or Contacts.
     #[cfg(any(test, organizer_changes_reviewed))]
     change: bool,
+    /// What such a change notes for its row while it runs.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    change_row: Arc<organizer::ChangeRow>,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
@@ -952,6 +955,8 @@ impl Audit {
         if let Some(review_id) = &self.review_id {
             detail["review_id"] = json!(review_id);
         }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        self.change_row.add_to(&mut detail);
         if self.residual_message {
             detail["residual_message"] = json!(true);
         }

@@ -31,7 +31,7 @@ use super::{
     reads::Reads,
     refused_by_policy,
     replies::{applied, StandingApproval},
-    rule_rows, Admission, Admitted, Moment, Refusal,
+    rule_rows, Admission, Admitted, ChangeRow, Moment, Refusal,
 };
 use crate::{
     ability_changes::{image::Labels, store::mutations::RuleSaveError, SaveError},
@@ -335,6 +335,7 @@ impl Approved {
             management: Arc::clone(&admission.management),
             terminal: Arc::clone(&admission.terminal),
             reads: admission.reads.clone(),
+            row: Arc::clone(&admission.journal.change),
             operation,
             place,
             save,
@@ -419,6 +420,7 @@ pub(crate) struct Completion {
     management: Arc<ManagementPlane>,
     terminal: Arc<TerminalArbiter>,
     reads: Reads,
+    row: Arc<ChangeRow>,
     operation: Operation,
     place: String,
     /// Set when the person chose to always allow changes like this one.
@@ -445,6 +447,9 @@ impl Completion {
     /// and saves the standing approval.
     pub(crate) fn applied(mut self, outcome: ApplyOutcome) -> Outcome {
         self.reads.record_saved(&self.place, &outcome);
+        if let ApplyOutcome::Done { id, .. } = &outcome {
+            self.row.saved(id);
+        }
         let approval = match (self.save.take(), &outcome) {
             (None, _) => StandingApproval::AsAnswered,
             (Some(save), ApplyOutcome::Done { .. }) => self.save_rule(save),

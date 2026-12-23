@@ -19,6 +19,9 @@ fn organizer_changes_manifest_is_selected_only_for_keyed_macos() {
             if !changes_expected {
                 assert_eq!(bytes, builtin_manifest(token));
             }
+            let guide = reader_guide(platform, token);
+            assert_eq!(guide == builtin_guide(token), !changes_expected);
+            assert_eq!(guide.contains(action), changes_expected);
             let package = parse_builtin(bytes).unwrap();
             assert_eq!(
                 package.operation_schemas(action).is_some(),
