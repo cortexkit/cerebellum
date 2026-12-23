@@ -19,6 +19,11 @@ use crate::email_rules::automation_permission_remedy;
 pub(super) const MAY_BE_SAVED: &str =
     "The picture may be in Pictures › Alfonso. Look there before exporting again.";
 
+/// Added to the reply of an export after which Photoshop couldn't bring the
+/// person's document back to the front.
+pub(super) const OTHER_DOCUMENT_IN_FRONT: &str =
+    "Photoshop shows another document than before. Tell the person.";
+
 /// The sentence for a refused `command`. There is none for a code that every
 /// ability can answer with, such as `cancelled` or `withdrawn`.
 pub(super) fn refusal(command: AppCommand, code: &str) -> Option<&'static str> {
@@ -33,6 +38,9 @@ pub(super) fn refusal(command: AppCommand, code: &str) -> Option<&'static str> {
         }
         "photoshop_restarted" => "Photoshop was closed or restarted. List the documents again.",
         "document_not_open" => "That document isn't open anymore. List the documents again.",
+        "photoshop_in_use" => "The person is working in another document in Photoshop. Try again when Photoshop isn't in front, or ask them to bring this document to the front.",
+        "document_not_in_front" => "Another document came to the front in Photoshop during the export. No picture was saved. Try again when the person isn't using Photoshop.",
+        "photoshop_window_closed" => "Photoshop stopped the export; a window of it may have been closed. No picture was saved. Look at Photoshop, then try again once.",
         "photoshop_busy" => {
             "Photoshop is busy. It may be showing a dialog. Look at it, then try again."
         }
@@ -45,7 +53,7 @@ pub(super) fn refusal(command: AppCommand, code: &str) -> Option<&'static str> {
         "export_too_large" => "The picture is larger than 200 MiB. No picture was saved. Try JPEG, or tell the person.",
         "export_invalid" => "Photoshop didn't produce a usable picture. No picture was saved. Try again once, then tell the person.",
         "photoshop_failed" if documents => "Photoshop couldn't list its open documents. Look at Photoshop for a message, then try again.",
-        "photoshop_failed" => "Photoshop couldn't export this document. Look at Photoshop for a message, then try again.",
+        "photoshop_failed" => "Photoshop couldn't export this document. No picture was saved. Try again once, then tell the person.",
         "export_names_taken" => {
             "Pictures › Alfonso already has too many pictures with this name. Choose another name."
         }

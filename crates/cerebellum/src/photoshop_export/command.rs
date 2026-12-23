@@ -5,6 +5,7 @@
 //! Every request can hang, because Photoshop may be showing a dialog. So each
 //! call runs on a thread of its own that nobody joins, and `Photoshop` returns
 //! by the request's time limit even if the system call behind it never does.
+//! `front.rs` says what an export changes in Photoshop and puts back.
 //!
 //! An export commits in two steps. First it takes the gate of the call's
 //! terminal arbiter, which alone decides against a stop or a closed connection.
@@ -30,6 +31,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 
 use super::{
     file::{remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture},
+    front::{with_document_in_front, DialogsBefore, InFront},
     names::{picture_file_names, NameSource},
     texts,
 };
@@ -114,6 +116,16 @@ pub(crate) enum Why {
     IdentityRefused,
     Restarted,
     DocumentNotOpen,
+    /// Another document is in front inside Photoshop.
+    NotInFront,
+    /// Photoshop ended the request itself, for example because a window of it
+    /// was closed.
+    WindowClosed,
+    /// What was asked for isn't there or can't be done now. Photoshop says the
+    /// same about a document that isn't open, so only its list tells.
+    NotAvailable(i32),
+    /// The private folder is gone.
+    NoFolder(i32),
     Busy,
     AutomationRefused,
     Expired,
@@ -131,6 +143,15 @@ pub(crate) enum Ended {
     /// Sending failed before the time limit, without a reply.
     SendFailed,
     Replied,
+}
+
+/// Whether Photoshop shows its windows while another program controls it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Dialogs {
+    Always,
+    /// Only for errors.
+    Errors,
+    Never,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +194,7 @@ pub(crate) trait Photoshop: Send + 'static {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<String, RequestError>;
+    /// Works only for the document in front inside Photoshop.
     fn export(
         &self,
         document: i32,
@@ -181,6 +203,29 @@ pub(crate) trait Photoshop: Send + 'static {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<(), RequestError>;
+    fn dialogs(
+        &self,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<Dialogs, RequestError>;
+    fn set_dialogs(
+        &self,
+        dialogs: Dialogs,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), RequestError>;
+    /// Put one document in front of the others inside Photoshop. It must have
+    /// been in the list just before, because for another number Photoshop can
+    /// show a window and answer nothing until a person closes it.
+    fn set_current_document(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), RequestError>;
+    /// Whether Photoshop is the application in front on this computer. Photoshop
+    /// isn't asked.
+    fn is_in_front(&self) -> bool;
 }
 
 #[derive(Debug)]
@@ -193,6 +238,11 @@ pub(crate) struct Refusal {
 impl Refusal {
     fn new(code: &'static str) -> Self {
         Self { code, error: None }
+    }
+
+    /// The person is working in another document.
+    pub(super) fn photoshop_in_use() -> Self {
+        Self::new("photoshop_in_use")
     }
 }
 
@@ -211,14 +261,18 @@ impl From<Why> for Refusal {
                 Why::IdentityRefused => "photoshop_identity_refused",
                 Why::Restarted => "photoshop_restarted",
                 Why::DocumentNotOpen => DOCUMENT_NOT_OPEN,
+                Why::NotInFront => "document_not_in_front",
+                Why::WindowClosed => "photoshop_window_closed",
+                Why::NoFolder(_) => "export_invalid",
                 Why::Busy => "photoshop_busy",
                 Why::AutomationRefused => "automation_permission_required",
                 Why::Expired => EXPIRED,
                 Why::Stopped => "cancelled",
-                Why::Failed(_) => "photoshop_failed",
+                Why::NotAvailable(_) | Why::Failed(_) => "photoshop_failed",
             },
             error: match why {
                 Why::Failed(number) => number,
+                Why::NotAvailable(number) | Why::NoFolder(number) => Some(number),
                 _ => None,
             },
         }
@@ -243,6 +297,9 @@ pub(crate) enum Answer {
     /// The export was lost after it had committed.
     Uncertain,
     Refused(AppCommand, Refusal),
+    /// The export ended like this, and the document that was in front inside
+    /// Photoshop couldn't be brought back.
+    OtherDocumentInFront(Box<Answer>),
 }
 
 impl Answer {
@@ -251,6 +308,7 @@ impl Answer {
             Self::Documents(_) | Self::Exported(_) => "ok",
             Self::Uncertain => "uncertain",
             Self::Refused(_, refusal) => refusal.code,
+            Self::OtherDocumentInFront(answer) => answer.code(),
         }
     }
 
@@ -294,6 +352,16 @@ impl Answer {
                 }
                 (reply, true)
             }
+            Self::OtherDocumentInFront(answer) => {
+                let (mut reply, refused) = answer.reply();
+                let mut message = match reply["message"].as_str() {
+                    Some(message) => format!("{message} "),
+                    None => String::new(),
+                };
+                message.push_str(texts::OTHER_DOCUMENT_IN_FRONT);
+                reply["message"] = json!(message);
+                (reply, refused)
+            }
         }
     }
 }
@@ -305,6 +373,8 @@ pub(crate) struct Surroundings {
     pub(crate) home: PathBuf,
     /// Holds one permit, so that one export runs at a time.
     pub(crate) turn: Arc<Semaphore>,
+    /// Shared by all exports of this process.
+    pub(crate) dialogs_before: DialogsBefore,
     /// The time an export has from its start, waiting for its turn included.
     pub(crate) time: Duration,
     /// Runs on the export's own thread at each of these moments.
@@ -363,7 +433,21 @@ pub(crate) async fn export<P: Photoshop>(
         Err(refusal) => return Answer::Refused(COMMAND, refusal),
     };
     on_own_thread(COMMAND, Arc::clone(&context.mark_right), move || {
-        let answer = save_picture(&context, &request, &surroundings, deadline, find);
+        let mut not_put_back = false;
+        let answer = save_picture(
+            &context,
+            &request,
+            &surroundings,
+            deadline,
+            find,
+            &mut not_put_back,
+        );
+        let answer = if not_put_back {
+            let answer = answer.unwrap_or_else(|refusal| Answer::Refused(COMMAND, refusal));
+            Ok(Answer::OtherDocumentInFront(Box::new(answer)))
+        } else {
+            answer
+        };
         // Given back only here, when all file work has ended. A caller that has
         // gone doesn't change that.
         drop(turn);
@@ -460,9 +544,13 @@ fn list_documents<P: Photoshop>(
                 name: name.chars().take(MAX_NAME_CHARS).collect(),
                 front: front == Some(id),
             }),
-            // Closed since the list was read. No later document takes its place.
-            Err(unanswered) if unanswered.refusal.code == DOCUMENT_NOT_OPEN => {}
-            Err(unanswered) => return Err(unanswered.refusal),
+            Err(unanswered) => {
+                let refusal = asking.unless_closed(id, unanswered);
+                // Closed since the list was read. No later document takes its place.
+                if refusal.code != DOCUMENT_NOT_OPEN {
+                    return Err(refusal);
+                }
+            }
         }
     }
     Ok(Documents {
@@ -471,26 +559,43 @@ fn list_documents<P: Photoshop>(
     })
 }
 
+/// `not_put_back` becomes true if the person may now see another document in
+/// front inside Photoshop than before.
 fn save_picture<P: Photoshop>(
     context: &Context,
     request: &PhotoshopExport,
     surroundings: &Surroundings,
     deadline: Instant,
     find: impl FnOnce(Instant) -> Result<P, RequestError>,
+    not_put_back: &mut bool,
 ) -> Result<Answer, Refusal> {
     let Surroundings {
-        temporary, home, ..
+        temporary,
+        home,
+        dialogs_before,
+        ..
     } = surroundings;
     remove_leftovers(temporary, home, SystemTime::now());
 
     let mut asking = Asking::start(context, deadline, find)?;
     let (document, format) = (request.document(), request.format());
+    let open = asking.ask(|app, time, before| app.document_numbers(time, before))?;
+    if !open.contains(&document) {
+        return Err(Refusal::new(DOCUMENT_NOT_OPEN));
+    }
+    let front = asking.ask(|app, time, before| app.current_document(time, before))?;
+    // The person is working in the document in front. To change it in the middle
+    // of a stroke or a shortcut would make that hit the wrong one.
+    if front != Some(document) && asking.app.is_in_front() {
+        return Err(Refusal::photoshop_in_use());
+    }
     let document_name;
     let source = match request.name() {
         Some(name) => NameSource::Requested(name),
         None => {
-            document_name =
-                asking.ask(|app, time, before| app.document_name(document, time, before))?;
+            document_name = asking
+                .ask(|app, time, before| app.document_name(document, time, before))
+                .map_err(|unanswered| asking.unless_closed(document, unanswered))?;
             NameSource::Document(&document_name)
         }
     };
@@ -504,15 +609,21 @@ fn save_picture<P: Photoshop>(
         .target()
         .parent()
         .expect("the picture is in the folder");
-    if let Err(unanswered) =
-        asking.ask(|app, time, before| app.export(document, format, path, time, before))
-    {
-        match unanswered.ended {
-            Ended::NotSent | Ended::Replied => folder.remove(),
-            // Photoshop may still be writing. A later export removes the folder.
-            Ended::TimedOut | Ended::SendFailed => {}
+    let mut may_be_writing = false;
+    let exported = with_document_in_front(&mut asking, document, front, dialogs_before, |asking| {
+        let exported =
+            asking.ask(|app, time, before| app.export(document, format, path, time, before));
+        may_be_writing = asking.silent.is_some();
+        exported
+    });
+    let InFront { result, .. } = exported;
+    *not_put_back = exported.not_put_back;
+    if let Err(unanswered) = result {
+        // Otherwise a later export removes the folder.
+        if !may_be_writing {
+            folder.remove();
         }
-        return Err(unanswered.refusal);
+        return Err(asking.unless_closed(document, unanswered));
     }
     let staged = folder.take().map_err(Refusal::from).and_then(|picture| {
         let before_block = || {
@@ -546,9 +657,22 @@ fn save_picture<P: Photoshop>(
 }
 
 /// A request without a result.
-struct Unanswered {
+pub(super) struct Unanswered {
     refusal: Refusal,
-    ended: Ended,
+    pub(super) ended: Ended,
+    /// Perhaps because the document isn't open.
+    not_available: bool,
+}
+
+impl Unanswered {
+    /// A reason of our own not to send the next request.
+    pub(super) fn not_sent(refusal: Refusal) -> Self {
+        Self {
+            refusal,
+            ended: Ended::NotSent,
+            not_available: false,
+        }
+    }
 }
 
 impl From<Unanswered> for Refusal {
@@ -558,12 +682,15 @@ impl From<Unanswered> for Refusal {
 }
 
 /// The requests of one call to one copy of Photoshop.
-struct Asking<'a, P> {
+pub(super) struct Asking<'a, P> {
     app: P,
     context: &'a Context,
     deadline: Instant,
     /// macOS had no decision when it was read, and nothing was sent since.
     undecided: bool,
+    /// Why a request got no answer. Photoshop may still carry it out later, so
+    /// this call sends nothing more.
+    silent: Option<Why>,
 }
 
 impl<'a, P: Photoshop> Asking<'a, P> {
@@ -599,10 +726,11 @@ impl<'a, P: Photoshop> Asking<'a, P> {
             context,
             deadline,
             undecided,
+            silent: None,
         })
     }
 
-    fn ask<T>(
+    pub(super) fn ask<T>(
         &mut self,
         request: impl FnOnce(&P, RequestTime, &mut dyn FnMut() -> bool) -> Result<T, RequestError>,
     ) -> Result<T, Unanswered> {
@@ -621,6 +749,7 @@ impl<'a, P: Photoshop> Asking<'a, P> {
             }
         };
         let result = request(&self.app, time, &mut before);
+        self.notice_silence(&result);
         result.map_err(|RequestError { why, ended }| {
             let refusal = match (why, stopped) {
                 (Why::Stopped, Some(code)) => Refusal::new(code),
@@ -628,8 +757,56 @@ impl<'a, P: Photoshop> Asking<'a, P> {
                 _ if person_may_be_asked && ended == Ended::TimedOut => self.after_silence(),
                 _ => why.into(),
             };
-            Unanswered { refusal, ended }
+            Unanswered {
+                refusal,
+                ended,
+                not_available: matches!(why, Why::NotAvailable(_)),
+            }
         })
+    }
+
+    fn notice_silence<T>(&mut self, result: &Result<T, RequestError>) {
+        if let Err(RequestError {
+            why,
+            ended: Ended::TimedOut | Ended::SendFailed,
+        }) = result
+        {
+            self.silent = Some(*why);
+        }
+    }
+
+    /// Like `ask`, for putting something back that an export changed. The person
+    /// gets their own state back whatever has become of the call.
+    pub(super) fn put_back<T>(
+        &mut self,
+        deadline: Instant,
+        request: impl FnOnce(&P, RequestTime) -> Result<T, RequestError>,
+    ) -> Result<T, RequestError> {
+        if let Some(why) = self.silent {
+            return Err(RequestError {
+                why,
+                ended: Ended::NotSent,
+            });
+        }
+        let time = RequestTime {
+            deadline,
+            person_may_be_asked: false,
+        };
+        let result = request(&self.app, time);
+        self.notice_silence(&result);
+        result
+    }
+
+    /// Why a request about `document` was refused. If Photoshop didn't have
+    /// something, its list tells whether that was the document.
+    fn unless_closed(&mut self, document: i32, unanswered: Unanswered) -> Refusal {
+        if unanswered.not_available && self.silent.is_none() {
+            let open = self.ask(|app, time, before| app.document_numbers(time, before));
+            if open.is_ok_and(|open| !open.contains(&document)) {
+                return Refusal::new(DOCUMENT_NOT_OPEN);
+            }
+        }
+        unanswered.refusal
     }
 
     /// A request that made macOS ask, or could have, got no answer at all.
@@ -751,6 +928,7 @@ mod native {
     /// A data home has one running module, and another account has its own
     /// Photoshop, so a lock in this process is enough.
     static TURN: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+    static DIALOGS_BEFORE: LazyLock<DialogsBefore> = LazyLock::new(DialogsBefore::default);
 
     pub(crate) async fn documents(context: Context) -> Answer {
         super::documents(context, DOCUMENTS_TIME, find).await
@@ -764,6 +942,7 @@ mod native {
             temporary: std::env::temp_dir(),
             home,
             turn: Arc::clone(&TURN),
+            dialogs_before: DIALOGS_BEFORE.clone(),
             time: EXPORT_TIME,
             #[cfg(all(photoshop_export_reviewed, any(test, app_commands_test_support)))]
             watch: None,
@@ -801,6 +980,10 @@ mod native {
                     Reason::IdentityRefused => Why::IdentityRefused,
                     Reason::Restarted => Why::Restarted,
                     Reason::DocumentNotOpen => Why::DocumentNotOpen,
+                    Reason::NotInFront => Why::NotInFront,
+                    Reason::WindowClosed => Why::WindowClosed,
+                    Reason::NotAvailable(number) => Why::NotAvailable(number),
+                    Reason::NoFolder(number) => Why::NoFolder(number),
                     Reason::Busy => Why::Busy,
                     Reason::AutomationRefused => Why::AutomationRefused,
                     Reason::Expired => Why::Expired,
@@ -824,6 +1007,26 @@ mod native {
                 Self::while_macos_asks(time.deadline)
             } else {
                 Self::until(time.deadline)
+            }
+        }
+    }
+
+    impl From<photoshop::Dialogs> for Dialogs {
+        fn from(dialogs: photoshop::Dialogs) -> Self {
+            match dialogs {
+                photoshop::Dialogs::Always => Self::Always,
+                photoshop::Dialogs::Errors => Self::Errors,
+                photoshop::Dialogs::Never => Self::Never,
+            }
+        }
+    }
+
+    impl From<Dialogs> for photoshop::Dialogs {
+        fn from(dialogs: Dialogs) -> Self {
+            match dialogs {
+                Dialogs::Always => Self::Always,
+                Dialogs::Errors => Self::Errors,
+                Dialogs::Never => Self::Never,
             }
         }
     }
@@ -877,6 +1080,36 @@ mod native {
             };
             Ok(self.export(document, format, folder, time.into(), before)?)
         }
+
+        fn dialogs(
+            &self,
+            time: RequestTime,
+            before: impl FnOnce() -> bool,
+        ) -> Result<Dialogs, RequestError> {
+            Ok(self.dialogs(time.into(), before)?.into())
+        }
+
+        fn set_dialogs(
+            &self,
+            dialogs: Dialogs,
+            time: RequestTime,
+            before: impl FnOnce() -> bool,
+        ) -> Result<(), RequestError> {
+            Ok(self.set_dialogs(dialogs.into(), time.into(), before)?)
+        }
+
+        fn set_current_document(
+            &self,
+            document: i32,
+            time: RequestTime,
+            before: impl FnOnce() -> bool,
+        ) -> Result<(), RequestError> {
+            Ok(self.set_current_document(document, time.into(), before)?)
+        }
+
+        fn is_in_front(&self) -> bool {
+            cerebellum_macos::frontmost_process_id() == Some(self.pid())
+        }
     }
 
     #[cfg(test)]
@@ -915,11 +1148,12 @@ mod tests {
                 bytes: 200 * 1024 * 1024,
             },
         });
-        for answer in [saved, Answer::Uncertain] {
+        let left = Answer::OtherDocumentInFront(Box::new(Answer::Uncertain));
+        for answer in [saved, Answer::Uncertain, left] {
             // Listing every kind of answer makes a new one show up here.
             let members: &[&str] = match answer {
                 Answer::Exported(_) => &["bytes", "file", "height", "width"],
-                Answer::Uncertain => &["status"],
+                Answer::Uncertain | Answer::OtherDocumentInFront(_) => &["status"],
                 Answer::Documents(_) | Answer::Refused(..) => unreachable!(),
             };
             let (reply, refused) = answer.reply();

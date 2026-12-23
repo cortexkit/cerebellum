@@ -1,9 +1,9 @@
 # Photoshop's Apple Event codes
 
 Read from the scripting dictionary of Adobe Photoshop 2026, version 27.11.0
-(`Contents/Resources/Photoshop.sdef`), on 22 December 2026. Only the codes this
-module needs are listed. Photoshop itself wasn't asked: what it really answers
-is recorded in an attended run and added below.
+(`Contents/Resources/Photoshop.sdef`), on 22 and 23 December 2026. Only the codes
+this module needs are listed. What Photoshop itself answered in an attended run on
+23 December is under "Measured".
 
 The application: identifier `com.adobe.Photoshop`, signed for the team
 `JQ525L2MZD`, code requirement `anchor apple generic` with that team.
@@ -13,7 +13,8 @@ The application: identifier `com.adobe.Photoshop`, signed for the team
 | Name | Code | Type | Remark |
 | --- | --- | --- | --- |
 | application | `capp` | class | |
-| `current document` of the application | `pADc` | document | the front document |
+| `current document` of the application | `pADc` | document | the front document; it can be set |
+| `display dialogs` of the application | `AUiL` | enumeration `e050` | `always` is `e051`, `error dialogs` is `e052`, `never` is `Nevr`; it can be set |
 | document | `docu` | class, element of the application | |
 | `id` of a document | `ID  ` (two spaces) | integer | unique number |
 | `name` of a document | `pnam` | text | |
@@ -25,6 +26,10 @@ A document is addressed by its number: class `docu`, key form unique ID
 Reading a property uses the standard event `core` / `getd` with the object as
 the direct parameter (`----`). The dictionary lists `count` (`core` / `cnte`,
 parameter `kocl`) and `exists` (`core` / `doex`), but not `get`, as usual.
+
+Changing a property uses `core` / `setd` with the property as the direct parameter
+and the new value in `data`. The new current document is a document by its number.
+Only the two properties in the table are ever set, and the caller puts both back.
 
 ## Export
 
@@ -59,21 +64,44 @@ The defaults matter: GIF, eight-bit PNG and no colour profile. So `web format`,
 
 `do javascript` (`misc` / `DjxM`), `do action` (`misc` / `DoAc`), `save`
 (`PsCS` / `save`) and every command that changes a document or a setting. That
-includes `display dialogs` (`AUiL`) and `ruler units` (`Pr25`).
+includes `ruler units` (`Pr25`). `display dialogs` is the one setting that an export
+changes and puts back.
 
 The attended check is the only exception. `desk.rs` sends the first two, and only
 a build with the feature `desk-probe` has that file. Its scripts are the files in
 the folder `desk`. They take their arguments from `JArg`, a list of text. An
 Action's name is the direct parameter, and its set is the parameter `from`.
 
+## Measured
+
+Photoshop 2026 answered this on 23 December 2026. Unless it says otherwise,
+`display dialogs` was `error dialogs`.
+
+- A file URL (`furl`) is accepted for `in`. The numbers of all documents are one
+  list of integers.
+- Only the document in front inside Photoshop can be exported. For another one the
+  answer is 8100 at once, without a window.
+- The current document can be set while Photoshop is in the background, and
+  Photoshop stays there. That took 170 to 270 ms, and an export 180 ms.
+- Setting the current document to a number that isn't open opened a window, and
+  nothing was answered until a person closed it.
+- An error of an export opens a window too. A folder that can't be written gave
+  8007 after a person closed the window, and a folder that doesn't exist gave -120.
+- With `never`, a set or an Action that doesn't exist gave 8800 at once and no
+  window. A step of an Action that stops for a person still opens its window.
+- The name of a document that isn't open gave 8800. Without any open document,
+  each read gave -1728.
+- -1744 means that macOS would have to ask the person first.
+- While a window is open, Photoshop answers nothing. Requests whose sender has
+  given up by then are still carried out after the window is closed.
+- An existing file is replaced without a question.
+
 ## Not known yet
 
-Each of these is an assumption until the attended run has confirmed it. The
-program for that run is `crates/cerebellum/examples/photoshop_desk_check.rs`:
+The program for the attended run is
+`crates/cerebellum/examples/photoshop_desk_check.rs`. It still has to find out:
 
-- the descriptor type Photoshop accepts for `in` (a file URL, `furl`, is the
-  first choice);
-- whether reading `id` of every document answers as one list of integers;
-- the reply when no document is open, when the number doesn't exist, while a
-  dialog is open, and for a document mode that save for web doesn't take;
-- the error numbers for a full or read-only folder.
+- what an export answers with `never` for a read-only folder and a full disk, and
+  what setting the current document answers for a number that isn't open;
+- the reply while a person has a dialog open;
+- the reply for a document mode that save for web doesn't take.

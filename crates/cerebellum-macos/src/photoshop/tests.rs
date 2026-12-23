@@ -136,6 +136,51 @@ fn a_folder_cannot_end_the_file_url_or_reach_photoshop_unescaped() {
     assert_eq!(url.bytes(1_024), Some(expected.into()));
 }
 
+#[test]
+fn only_the_front_document_and_the_dialog_setting_are_ever_set() {
+    for document in [1, i32::MAX] {
+        let set = event(PID, &Request::SetCurrentDocument { document }).unwrap();
+        assert_event(&set, b"core", b"setd", 2);
+        let field = property(&set.get(code(b"----")).unwrap(), b"pADc");
+        assert_eq!(field.kind(), code(b"null"));
+        assert_document(&set.get(code(b"data")).unwrap(), document);
+    }
+    for document in [0, -1] {
+        assert!(event(PID, &Request::SetCurrentDocument { document }).is_err());
+    }
+
+    let read = event(PID, &Request::Dialogs).unwrap();
+    assert_event(&read, b"core", b"getd", 1);
+    let field = property(&read.get(code(b"----")).unwrap(), b"AUiL");
+    assert_eq!(field.kind(), code(b"null"));
+    for (dialogs, value) in [
+        (Dialogs::Always, b"e051"),
+        (Dialogs::Errors, b"e052"),
+        (Dialogs::Never, b"Nevr"),
+    ] {
+        let set = event(PID, &Request::SetDialogs(dialogs)).unwrap();
+        assert_event(&set, b"core", b"setd", 2);
+        let field = property(&set.get(code(b"----")).unwrap(), b"AUiL");
+        assert_eq!(field.kind(), code(b"null"));
+        let new = set.get(code(b"data")).unwrap();
+        assert_eq!(new.as_code(code(b"enum")), Some(code(value)));
+        // What is read can be written back.
+        assert_eq!(
+            replies::answer(&reply(None, Some(new)), replies::dialogs),
+            Ok(dialogs)
+        );
+    }
+    for unknown in [
+        Desc::tagged(code(b"enum"), code(b"e053")).unwrap(),
+        Desc::text("never").unwrap(),
+    ] {
+        assert_eq!(
+            replies::answer(&reply(None, Some(unknown)), replies::dialogs),
+            Err(failed(Reason::Failed(None), Ended::Replied))
+        );
+    }
+}
+
 fn reply(error: Option<i32>, body: Option<Desc>) -> Desc {
     let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
     if let Some(error) = error {
@@ -205,7 +250,11 @@ fn error_numbers_have_fixed_reasons_and_unknown_ones_keep_their_number() {
         (-1744, Reason::AutomationRefused),
         (-1712, Reason::Failed(Some(-1712))),
         (-600, Reason::Failed(Some(-600))),
-        (8800, Reason::Failed(Some(8800))),
+        (8100, Reason::NotInFront),
+        (8007, Reason::WindowClosed),
+        (8800, Reason::NotAvailable(8800)),
+        (-120, Reason::NoFolder(-120)),
+        (8801, Reason::Failed(Some(8801))),
     ] {
         let body = Some(Desc::text("text from Photoshop").unwrap());
         assert_eq!(
@@ -510,6 +559,14 @@ fn a_test_build_neither_looks_for_photoshop_nor_sends_it_a_request() {
     let asked = || -> bool { panic!("the caller was asked about a replaced copy") };
     assert_eq!(
         gone.document_numbers(RequestTime::until(deadline), asked),
+        Err(restarted)
+    );
+    assert_eq!(
+        gone.set_current_document(1, RequestTime::until(deadline), asked),
+        Err(restarted)
+    );
+    assert_eq!(
+        gone.set_dialogs(Dialogs::Never, RequestTime::until(deadline), asked),
         Err(restarted)
     );
     assert_eq!(

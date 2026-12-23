@@ -1,22 +1,30 @@
 //! What Photoshop's replies and error numbers mean.
 
-use super::{Ended, PhotoshopError, Reason};
-use crate::apple_events::native::{reply_status, Desc, ReplyError, SendError, DIRECT};
+use super::{requests::DIALOGS, Dialogs, Ended, PhotoshopError, Reason};
+use crate::apple_events::native::{reply_status, Desc, ReplyError, SendError, DIRECT, ENUM};
 
-/// The table of error numbers, from a reply or from sending. No answer of
-/// Photoshop has been recorded yet, so every row is an assumption from the
-/// general meaning that macOS's headers give the number. A person has to run
-/// each case with the real Photoshop before anyone can rely on this table. The
-/// attended check `photoshop_desk_check` of the `cerebellum` crate does that.
+/// The table of error numbers, from a reply or from sending. The numbers without
+/// "assumption" are what Photoshop 2026 answered on 23 December 2026. The attended
+/// check `photoshop_desk_check` of the `cerebellum` crate asks for them again.
 fn reason(number: i32) -> Reason {
     match number {
-        // Assumption: errAENoSuchObject, no document has this number or none is open.
+        // Only the document in front inside Photoshop can be exported.
+        8100 => Reason::NotInFront,
+        // "User cancelled the operation". It came after a person had closed a
+        // window that Photoshop showed because of an error.
+        8007 => Reason::WindowClosed,
+        // "This functionality may not be available". A document that isn't open
+        // gets this, but so does anything else that can't be done just now.
+        n @ 8800 => Reason::NotAvailable(n),
+        // The folder for the picture isn't there.
+        n @ -120 => Reason::NoFolder(n),
+        // No document is open at all.
         -1728 => Reason::DocumentNotOpen,
         // Assumption: errAENoUserInteraction, an answer from the person is
         // needed, but the request doesn't let Photoshop ask for one.
         -1713 => Reason::Busy,
-        // Assumption: errAEEventNotPermitted and
-        // errAEEventWouldRequireUserConsent, macOS stopped the request.
+        // macOS stopped the request. Assumption: errAEEventNotPermitted, the
+        // person refused. Measured: -1744, macOS would have to ask first.
         -1743 | -1744 => Reason::AutomationRefused,
         n => Reason::Failed(Some(n)),
     }
@@ -55,8 +63,8 @@ pub(super) fn answer<T>(
     decode(reply).ok_or(replied(Reason::Failed(None)))
 }
 
-/// Assumption: Photoshop answers a read of its documents with "no such object"
-/// if none is open. That is a result, not a failure.
+/// Photoshop answers a read of its documents with "no such object" if none is
+/// open. That is a result, not a failure.
 pub(super) fn unless_none_open<T>(
     result: Result<T, PhotoshopError>,
     none: T,
@@ -70,7 +78,7 @@ pub(super) fn unless_none_open<T>(
     }
 }
 
-/// Assumption: the numbers of all documents arrive as one list of integers.
+/// The numbers of all documents arrive as one list of integers.
 pub(super) fn numbers(reply: &Desc) -> Option<Vec<i32>> {
     let list = reply.get(DIRECT).ok()?;
     let numbers = list.items()?.map(|item| document_number(&item?)).collect();
@@ -87,6 +95,14 @@ fn document_number(value: &Desc) -> Option<i32> {
 
 pub(super) fn text(reply: &Desc) -> Option<String> {
     reply.get(DIRECT).ok()?.as_text()
+}
+
+/// A value that isn't in the table couldn't be put back later, so it is an
+/// unreadable reply.
+pub(super) fn dialogs(reply: &Desc) -> Option<Dialogs> {
+    let value = reply.get(DIRECT).ok()?.as_code(ENUM)?;
+    let known = DIALOGS.iter().find(|(_, code)| *code == value);
+    known.map(|(dialogs, _)| *dialogs)
 }
 
 #[cfg(feature = "desk-probe")]
@@ -132,6 +148,9 @@ mod recorded {
             Request::CurrentDocument => "current document",
             Request::Name { .. } => "document name",
             Request::Export { .. } => "export",
+            Request::Dialogs => "dialogs",
+            Request::SetDialogs(_) => "set dialogs",
+            Request::SetCurrentDocument { .. } => "set current document",
         };
         ENDS.lock()
             .unwrap_or_else(PoisonError::into_inner)

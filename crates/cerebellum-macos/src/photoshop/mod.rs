@@ -1,7 +1,8 @@
 //! Native Apple Events for one running copy of Photoshop: reading its open
-//! documents and exporting one of them. Every call blocks, at most until its
-//! time limit. The caller owns consent, the folder and what is done with the
-//! file. The codes come from `dictionary.md` beside this file.
+//! documents, putting one of them in front inside it, and exporting that one.
+//! Every call blocks, at most until its time limit. The caller owns consent, the
+//! folder, what is done with the file, and putting back what it changed. The
+//! codes come from `dictionary.md` beside this file.
 
 #[cfg(feature = "desk-probe")]
 mod desk;
@@ -42,7 +43,18 @@ pub enum Reason {
     IdentityRefused,
     /// Photoshop quit or restarted after this copy was selected.
     Restarted,
+    /// No document is open, or none has this number.
     DocumentNotOpen,
+    /// Another document is in front inside Photoshop.
+    NotInFront,
+    /// Photoshop ended the request itself, for example because a window of it
+    /// was closed.
+    WindowClosed,
+    /// What was asked for isn't there or can't be done now. A document that isn't
+    /// open gets this answer too, so only the list of open documents tells.
+    NotAvailable(i32),
+    /// The folder for the picture doesn't exist.
+    NoFolder(i32),
     /// Photoshop said that it needs the person, or a read used up
     /// [`READ_TIMEOUT`] while the caller still had time.
     Busy,
@@ -166,6 +178,16 @@ impl ExportFormat {
     }
 }
 
+/// Whether Photoshop shows its windows while another program controls it (the
+/// property `display dialogs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialogs {
+    Always,
+    /// Only for errors. This is what Photoshop starts with.
+    Errors,
+    Never,
+}
+
 /// One running copy, selected and with its signature checked, without opening
 /// Photoshop or bringing it to the front.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,8 +202,7 @@ impl PhotoshopProcess {
         )?))
     }
 
-    /// Lets the attended check see whether Photoshop came to the front.
-    #[cfg(feature = "desk-probe")]
+    /// For comparing with the process in front.
     pub fn pid(&self) -> i32 {
         self.0.pid()
     }
@@ -249,6 +270,36 @@ impl PhotoshopProcess {
         self.exchange(time, before, request, |_| Some(()))
     }
 
+    pub fn dialogs(
+        &self,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<Dialogs, PhotoshopError> {
+        self.exchange(time, before, Request::Dialogs, replies::dialogs)
+    }
+
+    /// This stays until somebody changes it again.
+    pub fn set_dialogs(
+        &self,
+        dialogs: Dialogs,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), PhotoshopError> {
+        self.exchange(time, before, Request::SetDialogs(dialogs), |_| Some(()))
+    }
+
+    /// Put one document in front of the others inside Photoshop. Photoshop itself
+    /// stays where it is. Ask only for a document that was just in the list.
+    pub fn set_current_document(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), PhotoshopError> {
+        let request = Request::SetCurrentDocument { document };
+        self.exchange(time, before, request, |_| Some(()))
+    }
+
     fn exchange<T: Send + 'static>(
         &self,
         time: RequestTime,
@@ -257,8 +308,15 @@ impl PhotoshopProcess {
         decode: fn(&Desc) -> Option<T>,
     ) -> Result<T, PhotoshopError> {
         let most = match request {
-            Request::Export { .. } => None,
-            _ => Some(READ_TIMEOUT),
+            Request::DocumentNumbers
+            | Request::CurrentDocument
+            | Request::Name { .. }
+            | Request::Dialogs => Some(READ_TIMEOUT),
+            // Photoshop carries out a request even after the sender has given up.
+            // So one that changes something is waited for as long as possible.
+            Request::Export { .. }
+            | Request::SetDialogs(_)
+            | Request::SetCurrentDocument { .. } => None,
         };
         let pid = self.0.pid();
         checked_exchange(

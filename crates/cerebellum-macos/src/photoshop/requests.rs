@@ -1,10 +1,12 @@
-//! The four requests this module can build. None of them changes a document,
-//! the selection or a setting, or brings Photoshop to the front.
+//! The seven requests this module can build. None of them changes a document or
+//! brings Photoshop to the front of the other applications. Two change something
+//! that the caller has to put back: which document is in front inside Photoshop,
+//! and whether Photoshop shows dialogs to programs.
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use super::ExportFormat;
+use super::{Dialogs, ExportFormat};
 use crate::apple_events::native::{code, Code, Desc, DIRECT, ENUM, INTEGER, NULL, TYPE};
 
 const DOCUMENT: Code = code(b"docu");
@@ -12,7 +14,10 @@ const CURRENT_DOCUMENT: Code = code(b"pADc");
 const ID: Code = code(b"ID  ");
 const NAME: Code = code(b"pnam");
 const PROPERTY: Code = code(b"prop");
+const DISPLAY_DIALOGS: Code = code(b"AUiL");
 const GET: (Code, Code) = (code(b"core"), code(b"getd"));
+const SET: (Code, Code) = (code(b"core"), code(b"setd"));
+const NEW_VALUE: Code = code(b"data");
 
 const EXPORT: (Code, Code) = (code(b"8BIM"), code(b"Expr"));
 const IN_FILE: Code = code(b"kfil");
@@ -43,7 +48,21 @@ pub(super) enum Request {
         format: ExportFormat,
         folder: PathBuf,
     },
+    Dialogs,
+    SetDialogs(Dialogs),
+    /// Photoshop has to have this number open. For another one it can show a
+    /// window and answer nothing until a person closes it.
+    SetCurrentDocument {
+        document: i32,
+    },
 }
+
+/// The code of each value that `display dialogs` can have.
+pub(super) const DIALOGS: [(Dialogs, Code); 3] = [
+    (Dialogs::Always, code(b"e051")),
+    (Dialogs::Errors, code(b"e052")),
+    (Dialogs::Never, code(b"Nevr")),
+];
 
 pub(super) fn event(pid: i32, request: &Request) -> Result<Desc, i32> {
     let read = |object, field| subject_event(pid, GET, property(object, field)?);
@@ -66,7 +85,22 @@ pub(super) fn event(pid: i32, request: &Request) -> Result<Desc, i32> {
             event.put(WITH_OPTIONS, &options(*format)?)?;
             Ok(event)
         }
+        Request::Dialogs => subject_event(pid, GET, property(root()?, DISPLAY_DIALOGS)?),
+        Request::SetDialogs(dialogs) => {
+            let value = DIALOGS.iter().find(|(value, _)| value == dialogs);
+            let (_, value) = value.ok_or(BAD_ARGUMENT)?;
+            set(pid, DISPLAY_DIALOGS, &Desc::tagged(ENUM, *value)?)
+        }
+        Request::SetCurrentDocument { document } => {
+            set(pid, CURRENT_DOCUMENT, &by_number(*document)?)
+        }
     }
+}
+
+fn set(pid: i32, field: Code, value: &Desc) -> Result<Desc, i32> {
+    let mut event = subject_event(pid, SET, property(root()?, field)?)?;
+    event.put(NEW_VALUE, value)?;
+    Ok(event)
 }
 
 fn root() -> Result<Desc, i32> {
