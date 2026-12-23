@@ -10,15 +10,16 @@ use super::{
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
 
-/// For an event about every mail of an inbox. With 30,000 mails Mail took up
-/// to 0.84 seconds.
-const INBOX_LIMIT: Duration = Duration::from_secs(5);
-/// For any other event. Mail took about 16 milliseconds.
-const MAIL_LIMIT: Duration = Duration::from_secs(2);
-/// An event is only sent with at least this much time. One that Mail would
-/// have answered must not look like one that blocks it.
+/// The most time for one event. With 30,000 mails Mail took up to 0.84 seconds
+/// for one about the whole inbox, and about 16 milliseconds for any other. But
+/// right after it had loaded an inbox, it once took 1.8 seconds for a small one.
+const LIMIT: Duration = Duration::from_secs(5);
+/// An event is only sent with at least this much time.
 const INBOX_LEAST: Duration = Duration::from_secs(2);
 const MAIL_LEAST: Duration = Duration::from_millis(500);
+/// Mail counts as not answering only if an event had this much time. With less,
+/// the question was short of time, and that is no reason to leave Mail alone.
+const ENOUGH: Duration = Duration::from_secs(3);
 
 /// What macOS reports for an event without an answer in time.
 pub(super) const TIMED_OUT: SourceError = SourceError::OsStatus(-1712);
@@ -78,27 +79,30 @@ impl<R: RawMail> Asking<'_, R> {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
-    fn time(&self, limit: Duration, least: Duration) -> Result<Duration, SourceError> {
+    fn time(&self, least: Duration) -> Result<Duration, SourceError> {
         let left = self.left();
         if left < least {
             return Err(SourceError::Deadline);
         }
-        Ok(left.min(limit))
+        Ok(left.min(LIMIT))
     }
 
     pub(super) fn inboxes(&self) -> Result<Vec<Inbox>, SourceError> {
-        let limit = self.time(MAIL_LIMIT, MAIL_LEAST)?;
-        self.raw.inboxes(self.mail, limit).map_err(whole)
+        let limit = self.time(MAIL_LEAST)?;
+        let inboxes = self.raw.inboxes(self.mail, limit);
+        inboxes.map_err(|error| whole(error, limit))
     }
 
     pub(super) fn numbers(&self, inbox: &Inbox) -> Result<Vec<u64>, SourceError> {
-        let limit = self.time(INBOX_LIMIT, INBOX_LEAST)?;
-        self.raw.numbers(self.mail, inbox, limit).map_err(whole)
+        let limit = self.time(INBOX_LEAST)?;
+        let numbers = self.raw.numbers(self.mail, inbox, limit);
+        numbers.map_err(|error| whole(error, limit))
     }
 
     pub(super) fn dates(&self, inbox: &Inbox) -> Result<Vec<Option<i64>>, SourceError> {
-        let limit = self.time(INBOX_LIMIT, INBOX_LEAST)?;
-        self.raw.dates(self.mail, inbox, limit).map_err(whole)
+        let limit = self.time(INBOX_LEAST)?;
+        let dates = self.raw.dates(self.mail, inbox, limit);
+        dates.map_err(|error| whole(error, limit))
     }
 
     /// Reads the facts of several mails, in their order. A mail is None if it
@@ -113,7 +117,7 @@ impl<R: RawMail> Asking<'_, R> {
         'mails: for mail in wanted {
             let mut facts = BTreeMap::new();
             for fact in mail.facts {
-                let Ok(limit) = self.time(MAIL_LIMIT, MAIL_LEAST) else {
+                let Ok(limit) = self.time(MAIL_LEAST) else {
                     return Ok(read);
                 };
                 let answer = self
@@ -125,7 +129,10 @@ impl<R: RawMail> Asking<'_, R> {
                         read.push(None);
                         continue 'mails;
                     }
-                    Err(error) => return Err(whole(error)),
+                    Err(error) => match whole(error, limit) {
+                        SourceError::Deadline => return Ok(read),
+                        error => return Err(error),
+                    },
                 };
             }
             read.push(Some(Facts(facts)));
@@ -149,13 +156,15 @@ impl<R: RawMail> Asking<'_, R> {
     }
 }
 
-/// What an event's error means for the whole question.
-fn whole(error: EventError) -> SourceError {
+/// What the error of an event that had this much time means for the whole
+/// question.
+fn whole(error: EventError, limit: Duration) -> SourceError {
     match error {
         EventError::NotRunning => SourceError::NotRunning,
         // An inbox that is gone was listed a moment ago, so its account was
         // removed or switched off meanwhile. The next question knows it.
         EventError::Restarted | EventError::Gone => SourceError::Restarted,
+        EventError::TimedOut if limit < ENOUGH => SourceError::Deadline,
         EventError::TimedOut => TIMED_OUT,
         EventError::Unreadable => SourceError::Internal,
         EventError::Os(status) => SourceError::OsStatus(status),
