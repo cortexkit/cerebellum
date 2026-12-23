@@ -11,6 +11,8 @@
 //! is not a label either: the service would accept it, but the person would see
 //! an option without a name.
 
+mod marks;
+
 pub const MAX_LABEL_BYTES: usize = 200;
 
 /// The longest application name put on a card. It is well below
@@ -119,7 +121,9 @@ fn is_bracket(c: char) -> bool {
 /// to four small marks on top of each other were looked at, and the ones that
 /// read as a colon in "App: Editor" are here. A character that no font could
 /// draw is here if its name says that it is a colon, a visarga or two dots. No
-/// such list is ever complete.
+/// such list is ever complete. The Thai and the Lao vowel sign A are in neither
+/// source: `confusables.txt` doesn't name them, but Unicode's own charts draw
+/// each as two small marks on top of each other.
 pub fn is_colon(c: char) -> bool {
     is_word_sign(c)
         || is_braille_column(c)
@@ -130,7 +134,7 @@ pub fn is_colon(c: char) -> bool {
             | '\u{1803}'..='\u{1804}' | '\u{1809}' | '\u{205A}' | '\u{205D}'..='\u{205E}'
             | '\u{2236}'..='\u{2237}' | '\u{2254}'..='\u{2255}' | '\u{22EE}' | '\u{2982}'
             | '\u{2999}' | '\u{29F4}' | '\u{2A74}' | '\u{2AF6}' | '\u{2E2C}' | '\u{2E3D}'
-            | '\u{302F}' | '\u{A6F4}' | '\u{A789}' | '\u{A829}' | '\u{A881}' | '\u{FE13}'
+            | '\u{302F}' | '\u{A4FD}' | '\u{A6F4}' | '\u{A789}' | '\u{A829}' | '\u{A881}' | '\u{FE13}'
             | '\u{FE19}' | '\u{FE30}' | '\u{FE55}' | '\u{FF1A}' | '\u{1011B}' | '\u{1015B}'
             | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
             | '\u{1123A}' | '\u{11303}' | '\u{113CD}' | '\u{11445}' | '\u{114C1}' | '\u{115BE}'
@@ -161,8 +165,6 @@ enum Place {
     /// As above, and also as the first letter of a word if the word before it
     /// ends in its own script, or if the name begins with it.
     InWordOrFirst,
-    /// Between two letters of its own script.
-    BetweenLetters,
 }
 
 /// Signs that look like a colon but belong to the ordinary spelling of a
@@ -177,8 +179,9 @@ type WordSigns = (
 );
 
 /// None of these scripts has letters that can spell "Publisher" or "App" for a
-/// person who reads Latin letters, except the Lisu one: its letters look like
-/// Latin capitals. So the Lisu sign, a tone, has the strictest place.
+/// person who reads Latin letters. The Lisu script has them, because its letters
+/// look like Latin capitals. So its sign that looks like a colon, a tone, is not
+/// here: no letter beside it could tell a Lisu word from "PUBLISHER:".
 const WORD_SIGNS: &[WordSigns] = &[
     // Most of these are the visarga, a breathing sound that is usually written
     // at the end of a word, as in "रामः". First Devanagari.
@@ -361,12 +364,18 @@ const WORD_SIGNS: &[WordSigns] = &[
             ('\u{2D58}', '\u{2D67}'),
         ],
     ),
-    // Lisu.
+    // Thai and Lao: the short vowel A, written at the end of a syllable.
     (
-        &['\u{A4FD}'],
-        Place::BetweenLetters,
-        &[],
-        &[('\u{A4D0}', '\u{A4F7}')],
+        &['\u{E30}'],
+        Place::BehindLetter,
+        &[('\u{E00}', '\u{E7F}')],
+        &[('\u{E01}', '\u{E2E}')],
+    ),
+    (
+        &['\u{EB0}'],
+        Place::BehindLetter,
+        &[('\u{E80}', '\u{EFF}')],
+        &[('\u{E81}', '\u{EAE}'), ('\u{EDC}', '\u{EDF}')],
     ),
 ];
 
@@ -385,8 +394,7 @@ pub fn is_word_sign(c: char) -> bool {
 pub fn replace_word_signs(line: &str, with: &str) -> String {
     let mut kept = String::with_capacity(line.len());
     for (at, c) in line.char_indices() {
-        let behind = &line[at + c.len_utf8()..];
-        if is_word_sign(c) && !spells_a_word(c, &line[..at], behind) {
+        if is_word_sign(c) && !spells_a_word(c, &line[..at]) {
             kept.push_str(with);
         } else {
             kept.push(c);
@@ -395,9 +403,8 @@ pub fn replace_word_signs(line: &str, with: &str) -> String {
     kept
 }
 
-/// Whether `sign` stands where its language uses it, between the texts
-/// `before` and `behind`.
-fn spells_a_word(sign: char, before: &str, behind: &str) -> bool {
+/// Whether `sign` stands where its language uses it, behind the text `before`.
+fn spells_a_word(sign: char, before: &str) -> bool {
     let Some((_, place, script, letters)) =
         WORD_SIGNS.iter().find(|(signs, ..)| signs.contains(&sign))
     else {
@@ -416,9 +423,6 @@ fn spells_a_word(sign: char, before: &str, behind: &str) -> bool {
     match place {
         Place::BehindLetter => follows_letter(before),
         Place::InWordOrFirst => before.is_empty() || follows_letter(before.trim_end()),
-        Place::BetweenLetters => [before.chars().next_back(), behind.chars().next()]
-            .into_iter()
-            .all(|c| c.is_some_and(|c| within(letters, c))),
     }
 }
 
@@ -456,7 +460,8 @@ fn one_line(text: &str) -> String {
 /// "App: …", and a name such as "Notepad. Publisher: Microsoft Corporation"
 /// would put a text of the same form into the question and the buttons. A sign
 /// that looks like a colon but belongs to a word stays in it (see
-/// [`replace_word_signs`]).
+/// [`replace_word_signs`]). A combining mark goes when it stands on a space or
+/// on punctuation, because a full stop with a dot above it looks like a colon.
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
@@ -464,7 +469,8 @@ pub fn clean_app_name(name: &str) -> Option<String> {
     let line = clean_app_description(
         &name.replace(|c| is_bracket(c) || (is_colon(c) && !is_word_sign(c)), " "),
     )?;
-    clean_app_description(&replace_word_signs(&line, " ")).map(cut_app_name)
+    let line = marks::without_stray_marks(&replace_word_signs(&line, " "));
+    clean_app_description(&line).map(cut_app_name)
 }
 
 fn cut_app_name(line: String) -> String {
@@ -705,6 +711,8 @@ mod tests {
             '\u{1C7A}',
             '\u{2806}',
             '\u{28B8}',
+            '\u{E30}',
+            '\u{EB0}',
         ] {
             assert!(colons.contains(&listed), "{listed:?}");
         }
@@ -731,9 +739,7 @@ mod tests {
                      App{colon}{behind}Microsoft.WindowsNotepad{colon}"
                 );
                 assert_eq!(
-                    clean_app_name(&forged)
-                        .map(|name| name.replace(" \u{902}", " "))
-                        .as_deref(),
+                    clean_app_name(&forged).as_deref(),
                     Some(cleaned),
                     "{colon:?} {forged:?}"
                 );
@@ -760,6 +766,13 @@ mod tests {
                 "\u{A4EE}\u{A4D1}\u{A4D1} Editor",
             ),
             ("APP\u{A4FD}\u{A4DF}icrosoft", "APP \u{A4DF}icrosoft"),
+            // Not even between two of them: this one reads "APP:Microsoft".
+            (
+                "\u{A4EE}\u{A4D1}\u{A4D1}\u{A4FD}\u{A4DF}icrosoft",
+                "\u{A4EE}\u{A4D1}\u{A4D1} \u{A4DF}icrosoft",
+            ),
+            // A Thai letter doesn't keep the Lao vowel sign.
+            ("App\u{E01}\u{EB0}Editor", "App\u{E01} Editor"),
             // A Berber U can begin a word, but not behind a Latin one.
             (
                 "Publisher \u{2D53}\u{2D4F} Microsoft",
@@ -767,6 +780,79 @@ mod tests {
             ),
         ] {
             assert_eq!(clean_app_name(forged).as_deref(), Some(cleaned));
+        }
+    }
+
+    #[test]
+    fn no_mark_on_a_space_or_a_dot_can_make_a_colon_in_an_app_name() {
+        for (forged, cleaned) in [
+            ("Publisher.\u{307} Microsoft", "Publisher. Microsoft"),
+            ("Publisher \u{323}\u{307} Microsoft", "Publisher Microsoft"),
+            (
+                "Publisher\u{A0}\u{323}\u{307}Microsoft",
+                "Publisher Microsoft",
+            ),
+            // An invisible character doesn't carry the mark.
+            (
+                "Publisher.\u{200B}\u{307} Microsoft",
+                "Publisher. Microsoft",
+            ),
+            // A bracket and a colon become a space, and marks on them go too.
+            ("Publisher(\u{323}\u{307}Microsoft", "Publisher Microsoft"),
+            (
+                "Publisher\u{903}\u{323}\u{307}Microsoft",
+                "Publisher Microsoft",
+            ),
+            // Other full stops and dots, one of them the Lisu tone.
+            (
+                "Publisher\u{FF0E}\u{307} Microsoft",
+                "Publisher\u{FF0E} Microsoft",
+            ),
+            (
+                "Publisher\u{B7}\u{323} Microsoft",
+                "Publisher\u{B7} Microsoft",
+            ),
+            (
+                "Publisher\u{A4F8}\u{307} Microsoft",
+                "Publisher\u{A4F8} Microsoft",
+            ),
+            // At the start, the mark would stand on the card's own words.
+            ("\u{307}Notepad", "Notepad"),
+        ] {
+            assert_eq!(clean_app_name(forged).as_deref(), Some(cleaned));
+        }
+        assert_eq!(clean_app_name(" \u{323}\u{307}"), None);
+    }
+
+    #[test]
+    fn a_name_keeps_the_marks_on_its_letters() {
+        for (language, name) in [
+            (
+                "French",
+                "Cafe\u{301} — Re\u{301}sume\u{301}, e\u{301}te\u{301}",
+            ),
+            ("Vietnamese", "Tiếng Việt, Bản đồ"),
+            (
+                "Vietnamese",
+                "Tie\u{302}\u{301}ng Vie\u{323}\u{302}t, Ba\u{309}n đo\u{302}\u{300}",
+            ),
+            ("Hebrew", "שָׁלוֹם־עוֹלָם, סֵפֶר"),
+            ("Arabic", "القُرْآنُ الكَرِيم، كِتَابٌ"),
+            ("Persian", "کتابٔ من"),
+            ("Thai", "น้ำใจ-ที่นี่"),
+            ("Lao", "ນ້ຳ-ທີ່ນີ້"),
+            ("Hindi", "हिन्दी। क़लम"),
+            ("Bengali", "বাংলা, চাঁদ"),
+            ("Burmese", "မြန်မာ၊ စာ"),
+            ("Khmer", "ភាសាខ្មែរ។ កម្ពុជា"),
+            ("Amharic", "አማርኛ፡ ሰላም"),
+            ("Berber", "ⵜⴰⵎⴰⵣⵉⵖⵜ"),
+            // Lisu writes its other tones and its punctuation with dots too.
+            ("Lisu", "ꓡꓲ-ꓢꓴ ꓡꓲꓸ ꓢꓴꓹ ꓫꓵꓺ ꓕꓬꓻ ꓞꓼ꓾ ꓑ꓿"),
+            ("Tamil", "தமிழ்"),
+            ("Japanese", "カ\u{3099}イト\u{3099}・ハ\u{309A}ン"),
+        ] {
+            assert_eq!(clean_app_name(name).as_deref(), Some(name), "{language}");
         }
     }
 
@@ -801,7 +887,12 @@ mod tests {
             // The U is the first letter of a word too.
             ("Berber", "ⵓⵎⴰⵣⵉⵖ ⵓⵏ"),
             ("Jeju", "\u{110B}\u{11A2}"),
-            ("Lisu", "ꓡꓲ-ꓢꓴꓽꓕ"),
+            // Behind a consonant, behind a tone mark and behind another vowel.
+            ("Thai", "และ"),
+            ("Thai", "ค่ะ เพราะ"),
+            ("Thai", "เกาะ พระจันทร์"),
+            ("Lao", "ພະ ແລະ"),
+            ("Lao", "ເກາະ ຈ້ະ ໜະ"),
         ] {
             assert_eq!(clean_app_name(name).as_deref(), Some(name), "{language}");
             // Behind a Latin word too, as in the name of a localized edition.

@@ -139,4 +139,91 @@ PY
   fi
 done
 echo 'ok: release trailer verifier rejects missing, nested, duplicate, or extra members'
+
+# The steps of release.yml that draft and publish run here with a `gh` that only
+# answers from files and records what it was asked to do.
+publish="$scratch/publish"
+mkdir -p "$publish/bin" "$publish/cerebellum/scripts/release" \
+  "$publish/cerebellum/docs/module" "$publish/manifest" "$publish/assets"
+python3 -I - "$here/../../.github/workflows/release.yml" "$publish" <<'PY'
+import re
+import sys
+import textwrap
+from pathlib import Path
+
+workflow, out = Path(sys.argv[1]).read_text(encoding="utf-8"), Path(sys.argv[2])
+steps = re.split(r"(?m)^      - ", workflow.partition("\n  publish:\n")[2])
+for file, name in (
+    ("draft.sh", "Verify packaged assets, then upload as a draft"),
+    ("publish.sh", "Verify the bytes stored on the draft, then publish"),
+):
+    [step] = [step for step in steps if step.startswith(f"name: {name}\n")]
+    settings, _, script = step.partition("        run: |\n")
+    if "          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}\n" not in settings:
+        sys.exit(f"The step {name!r} doesn't get the tested commit")
+    (out / file).write_text(textwrap.dedent(script), encoding="utf-8")
+PY
+printf '%s\n' '{}' > "$publish/manifest/release-manifest.json"
+printf '%s\n' 'fixture' > "$publish/assets/fixture.zip"
+# Only the question where the tag points goes to the real script: the assets are
+# fixtures, and the checks of real ones are tested above.
+cat > "$publish/cerebellum/scripts/release/verify-assets.sh" <<'SH'
+if [[ $1 == --tag-revision ]]; then exec bash "$REAL_CHECKER" "$@"; fi
+SH
+cat > "$publish/bin/gh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$1 $2" in
+  'api repos/owner/fixture/git/ref/tags/v1.2.3') cat tag-ref.json ;;
+  'api repos/owner/fixture/git/tags/'*) cat tag-object.json ;;
+  'release view') echo true ;;
+  'release download') mkdir draft-assets && cp assets/* draft-assets/ ;;
+  'release create' | 'release edit') printf '%s\n' "$2" >> released ;;
+  *) echo "Unexpected call: gh $*" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$publish/bin/gh"
+tested=$(printf '%040d' 1)
+moved=$(printf '%040d' 2)
+
+point_tag_at() {
+  printf '{"ref":"refs/tags/v1.2.3","object":{"type":"%s","sha":"%s"}}\n' "$1" "$2" > "$publish/tag-ref.json"
+}
+
+# Runs one step as GitHub runs a step with `shell: bash`, and prints its status
+# and what it did to the release.
+run_step() {
+  local status=0
+  rm -rf "$publish/released" "$publish/draft-assets"
+  (cd "$publish" && env PATH="$publish/bin:$PATH" REAL_CHECKER="$here/verify-assets.sh" \
+    GITHUB_REPOSITORY=owner/fixture GITHUB_REF_NAME=v1.2.3 RELEASE_COMMIT="$tested" \
+    TITLE=fixture TEXT_FILE=text.md bash --noprofile --norc -eo pipefail "$1") \
+    > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+  printf '%s:%s\n' "$status" "$(cat "$publish/released" 2>/dev/null || true)"
+}
+
+expect_step() {
+  local observed
+  observed=$(run_step "$1")
+  if [[ "$observed" != "$2" ]]; then
+    printf '%s with %s: expected %s, got %s\n%s\n' "$1" "$3" "$2" "$observed" "$(<"$scratch/stderr")" >&2
+    exit 1
+  fi
+}
+
+for step in draft.sh:create publish.sh:edit; do
+  point_tag_at commit "$tested"
+  expect_step "${step%%:*}" "0:${step#*:}" 'the tag on the tested commit'
+  point_tag_at commit "$moved"
+  expect_step "${step%%:*}" 1: 'a moved tag'
+  # An annotated tag points to an object that names the commit.
+  point_tag_at tag "$(printf '%040d' 3)"
+  printf '{"object":{"type":"commit","sha":"%s"}}\n' "$tested" > "$publish/tag-object.json"
+  expect_step "${step%%:*}" "0:${step#*:}" 'an annotated tag on the tested commit'
+  printf '{"object":{"type":"commit","sha":"%s"}}\n' "$moved" > "$publish/tag-object.json"
+  expect_step "${step%%:*}" 1: 'a moved annotated tag'
+  rm "$publish/tag-ref.json"
+  expect_step "${step%%:*}" 1: 'a tag that is gone'
+done
+echo 'ok: the direct release drafts and publishes only while the tag points to the tested commit'
 finished=1
