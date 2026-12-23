@@ -1119,7 +1119,8 @@ fn dates_come_back_as_the_same_second() {
     assert_eq!(Desc::boolean(true).unwrap().as_unix_second(), None);
 }
 
-/// Mail answers with one entry for each mail, and a call has seconds.
+/// Mail's answer about an inbox has one entry for each mail in it. Reading the
+/// entries must stay far below the few seconds that a check for new mail has.
 #[test]
 fn a_list_of_many_mails_is_read_in_a_moment() {
     let number = |number: i32| Desc::data(code(b"long"), &number.to_ne_bytes()).unwrap();
