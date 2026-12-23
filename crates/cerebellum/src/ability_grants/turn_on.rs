@@ -124,6 +124,11 @@ impl Offers {
         });
         agents
     }
+
+    pub(super) fn remove_agent(&mut self, agent: &str) {
+        self.0
+            .retain(|_, offer| offer.filing.pair.agent_id != agent || offer.settled.is_some());
+    }
 }
 
 impl AbilityGrants {

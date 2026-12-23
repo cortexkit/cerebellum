@@ -44,6 +44,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod cleanup;
 #[cfg(unix)]
 mod host_fs;
+#[cfg(unix)]
+pub(crate) use host_fs::remove_everything_in;
 mod scratch;
 use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
