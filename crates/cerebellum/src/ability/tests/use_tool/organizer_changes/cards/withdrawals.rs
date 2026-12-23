@@ -563,7 +563,9 @@ async fn an_older_build_keeps_the_grants_and_ends_only_the_opt_ins_whose_grant_i
         assert_eq!(page.turn_off(&rig).await, saved(false));
         page.turn_on_again(&rig, true).await;
         rig.save_complete_rule();
-        // The staging gate of an older build looks only at the floors it knows.
+        // A build is staged only if it reads every format listed in the files
+        // `format-floor.json` it knows of. An older one knows the one in
+        // `journal`, not the one beside the changes.
         let floor = rig.module_file("journal/format-floor.json");
         let floor = std::fs::read_to_string(floor).unwrap_or_default();
         assert!(!floor.contains("ability-changes"), "{floor}");
