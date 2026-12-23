@@ -20,24 +20,20 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
             name,
             management::OPEN_TARGET
                 | management::WOULD_ASK
-                | management::LIST_APP_GRANTS
-                | management::REVOKE_APP_GRANT
                 | management::OPEN_GRANT
                 | management::IMPORT_LOGIN
                 | management::REBIND_PROFILE_ROOT
                 | management::CAPTURE_LOGIN
                 | management::CLEAR_LAUNCH_RECOVERY
                 | management::REVOKE_ACCESS
-                | management::REVOKE_GRANT
-                | management::LIST_GRANTS
                 | management::SESSION_TURN_ENDED
         )
         || (matches!(name, management::PRESENT | management::RESUME)
             && browser::has_wire_dispatch_route(name))
 }
 
-/// The request fields of the standing-grant operations, checked in one
-/// place: `Err` names the field and the reason code of the refusal.
+/// The request fields of `browser.revoke_access`, checked in one place: `Err`
+/// names the field and the reason code of the refusal.
 mod standing_grant_params {
     use serde_json::{Map, Value};
 
@@ -84,16 +80,6 @@ mod standing_grant_params {
             }
             Some(Value::String(_)) => Err(("domain", "invalid_domain")),
             Some(_) => Err(("domain", "wrong_type")),
-        }
-    }
-
-    /// The required, nonempty `agent_id` an operator names.
-    pub(super) fn agent_id(params: &Map<String, Value>) -> Result<String, Refusal> {
-        match params.get("agent_id") {
-            Some(Value::String(agent)) if !agent.is_empty() => Ok(agent.clone()),
-            Some(Value::String(_)) => Err(("agent_id", "empty_value")),
-            Some(_) => Err(("agent_id", "wrong_type")),
-            None => Err(("agent_id", "missing_field")),
         }
     }
 }
@@ -767,107 +753,8 @@ pub(super) async fn handle_management_request_observed(
         return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
     }
 
-    if method == management::LIST_APP_GRANTS {
-        if let Some(field) = params_object.keys().min() {
-            return send_invalid_request_response(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                field,
-                "unknown_field",
-            )
-            .await;
-        }
-        let reply = planes.management.computer_grants().list();
-        return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
-    }
-
-    if method == management::REVOKE_APP_GRANT {
-        if let Some(field) = params_object
-            .keys()
-            .filter(|field| !matches!(field.as_str(), "grantee" | "bundle_identity" | "dry_run"))
-            .min()
-        {
-            return send_invalid_request_response(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                field,
-                "unknown_field",
-            )
-            .await;
-        }
-        let mut named = [None, None];
-        for (slot, field) in named.iter_mut().zip(["grantee", "bundle_identity"]) {
-            match params_object.get(field) {
-                Some(serde_json::Value::String(value)) if !value.is_empty() => {
-                    *slot = Some(value.clone())
-                }
-                Some(serde_json::Value::String(_)) => {
-                    return send_invalid_request_response(
-                        writer,
-                        ver,
-                        channel,
-                        epoch,
-                        corr,
-                        field,
-                        "empty_value",
-                    )
-                    .await
-                }
-                other => {
-                    return send_invalid_request_response(
-                        writer,
-                        ver,
-                        channel,
-                        epoch,
-                        corr,
-                        field,
-                        if other.is_some() {
-                            "wrong_type"
-                        } else {
-                            "missing_field"
-                        },
-                    )
-                    .await
-                }
-            }
-        }
-        let dry_run = match params_object.get("dry_run") {
-            None => false,
-            Some(serde_json::Value::Bool(dry_run)) => *dry_run,
-            Some(_) => {
-                return send_invalid_request_response(
-                    writer,
-                    ver,
-                    channel,
-                    epoch,
-                    corr,
-                    "dry_run",
-                    "wrong_type",
-                )
-                .await
-            }
-        };
-        let [Some(grantee), Some(bundle_identity)] = named else {
-            unreachable!("both fields were checked above");
-        };
-        let reply = planes
-            .management
-            .computer_grants()
-            .revoke(&grantee, &bundle_identity, dry_run);
-        return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
-    }
-
-    if matches!(
-        method,
-        management::REVOKE_ACCESS | management::REVOKE_GRANT | management::LIST_GRANTS
-    ) {
-        let reply = match standing_grant_operation(method, params_object, facts, planes) {
+    if method == management::REVOKE_ACCESS {
+        let reply = match revoke_own_browser_access(params_object, facts, planes) {
             Ok(reply) => reply,
             Err(StandingGrantOperationRefusal::UnknownField(field)) => {
                 return send_invalid_request_response(
@@ -888,30 +775,26 @@ pub(super) async fn handle_management_request_observed(
                 .await
             }
         };
-        // The agent's own revocation is reached from the browser tool, so its
-        // reply is held to the result schema the tool declares for it.
-        let reply = if method == management::REVOKE_ACCESS {
-            match planes.browser.finish_reply(method, reply) {
-                Ok(reply) => reply,
-                Err(error) => {
-                    return send_route_error(
-                        writer,
-                        ver,
-                        channel,
-                        epoch,
-                        corr,
-                        browser::RESULT_SCHEMA_VIOLATION_CODE,
-                        &format!(
-                            "the revoke_access reply violated its declared result schema \
-                             ({error}); the access may already have been removed, so call \
-                             revoke_access again rather than retrying from this response"
-                        ),
-                    )
-                    .await
-                }
+        // The browser tool offers this operation, so the reply is held to the
+        // result schema the tool declares for it.
+        let reply = match planes.browser.finish_reply(method, reply) {
+            Ok(reply) => reply,
+            Err(error) => {
+                return send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    browser::RESULT_SCHEMA_VIOLATION_CODE,
+                    &format!(
+                        "the revoke_access reply violated its declared result schema \
+                         ({error}); the access may already have been removed, so call \
+                         revoke_access again rather than retrying from this response"
+                    ),
+                )
+                .await
             }
-        } else {
-            reply
         };
         return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
     }
@@ -1239,7 +1122,7 @@ pub(super) async fn handle_management_request_observed(
     send_tool_response(writer, ver, channel, epoch, corr, reply).await
 }
 
-/// Why a standing-grant operation's request was refused before it ran.
+/// Why a `browser.revoke_access` request was refused before it ran.
 enum StandingGrantOperationRefusal {
     UnknownField(String),
     Invalid(standing_grant_params::Refusal),
@@ -1251,118 +1134,48 @@ impl From<standing_grant_params::Refusal> for StandingGrantOperationRefusal {
     }
 }
 
-/// Serve `browser.revoke_access`, `browser.revoke_grant` or `grants.list`.
-///
-/// `browser.revoke_access` acts for the route's own agent, which must be
-/// attested, since it names the rows it removes; it asks nobody because it
-/// only narrows. The other two name the agent explicitly and are the
-/// operator's (see `is_operator_operation`).
-fn standing_grant_operation(
-    method: &str,
+/// Serve `browser.revoke_access`: remove the standing browser access of the
+/// route's own agent. The agent must be attested, since it names the rows that
+/// go. Nobody is asked, because this only narrows.
+fn revoke_own_browser_access(
     params: &serde_json::Map<String, Value>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
 ) -> Result<Value, StandingGrantOperationRefusal> {
     use browser_standing_grants::RevokeTarget;
-    let standing = planes.management.standing_browser_grants();
-    match method {
-        management::REVOKE_ACCESS => {
-            standing_grant_params::only(params, &["origin", "domain"])
-                .map_err(StandingGrantOperationRefusal::UnknownField)?;
-            let origin = standing_grant_params::origin(params)?;
-            let holder = permission_scope::authorizing_holder(facts);
-            if (planes.management.unified_agent_grants().is_some() && holder.is_none())
-                || (planes.management.unified_agent_grants().is_none()
-                    && (!facts.agent_project_id_attested || !facts.acts_as_agent))
-            {
-                return Ok(json!({
-                    "outcome": "agent_not_attested",
-                    "revoked": 0,
-                    "remedy": "this route's agent identity is not attested, so it holds no standing browser access to remove",
-                }));
-            }
-            let domain = standing_grant_params::domain(params)?;
-            let target = match (origin, domain) {
-                (Some(_), Some(_)) => return Err(("domain", "conflicting_fields").into()),
-                (Some(origin), None) => RevokeTarget::Origin(origin),
-                (None, Some(domain)) => RevokeTarget::Domain(domain),
-                (None, None) => RevokeTarget::Everything,
-            };
-            if let Some(store) = planes.management.unified_agent_grants() {
-                return Ok(management::retained_browser_ops::revoke_rows(
-                    store,
-                    agent_grants::BrowserTarget::AgentProfile,
-                    &target,
-                    |row_holder| Some(row_holder) == holder.as_ref(),
-                ));
-            }
-            Ok(standing.revoke(&facts.identity.agent_project_id, &target))
-        }
-        management::REVOKE_GRANT => {
-            standing_grant_params::only(params, &["agent_id", "origin", "domain", "all_sites"])
-                .map_err(StandingGrantOperationRefusal::UnknownField)?;
-            let agent_id = standing_grant_params::agent_id(params)?;
-            let origin = standing_grant_params::origin(params)?;
-            let all_sites = match params.get("all_sites") {
-                None => false,
-                Some(Value::Bool(true)) => true,
-                Some(Value::Bool(false)) => {
-                    return Err(("all_sites", "unsupported_value").into());
-                }
-                Some(_) => return Err(("all_sites", "wrong_type").into()),
-            };
-            let domain = standing_grant_params::domain(params)?;
-            if domain.is_some() && (origin.is_some() || all_sites) {
-                return Err(("domain", "conflicting_fields").into());
-            }
-            let target = match (origin, all_sites) {
-                (Some(_), true) => return Err(("all_sites", "conflicting_fields").into()),
-                (Some(origin), false) => RevokeTarget::Origin(origin),
-                (None, true) => RevokeTarget::AllSites,
-                (None, false) => domain.map_or(RevokeTarget::Everything, RevokeTarget::Domain),
-            };
-            if let Some(store) = planes.management.unified_agent_grants() {
-                return Ok(management::retained_browser_ops::revoke_rows(
-                    store,
-                    agent_grants::BrowserTarget::AgentProfile,
-                    &target,
-                    |holder| holder.agent_id() == agent_id,
-                ));
-            }
-            Ok(standing.revoke(&agent_id, &target))
-        }
-        _ => {
-            standing_grant_params::only(params, &["agent_id"])
-                .map_err(StandingGrantOperationRefusal::UnknownField)?;
-            let agent_id = standing_grant_params::agent_id(params)?;
-            let apps = planes.management.computer_grants().list();
-            let app_grants: Vec<Value> = apps["grants"]
-                .as_array()
-                .map(|grants| {
-                    grants
-                        .iter()
-                        .filter(|grant| grant["grantee"] == agent_id.as_str())
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            Ok(json!({
-                "agent_id": agent_id,
-                "browser": planes.management.unified_agent_grants().map_or_else(|| json!({
-                    "grants": standing
-                        .live_rows(&agent_id)
-                        .iter()
-                        .map(browser_standing_grants::StandingBrowserGrant::describe)
-                        .collect::<Vec<_>>(),
-                    "store": standing.store_state(),
-                }), |store| management::retained_browser_ops::listing(store, &agent_id)),
-                "apps": {
-                    "grants": app_grants,
-                    "store": apps["store"].clone(),
-                },
-            }))
-        }
+    standing_grant_params::only(params, &["origin", "domain"])
+        .map_err(StandingGrantOperationRefusal::UnknownField)?;
+    let origin = standing_grant_params::origin(params)?;
+    let holder = permission_scope::authorizing_holder(facts);
+    if (planes.management.unified_agent_grants().is_some() && holder.is_none())
+        || (planes.management.unified_agent_grants().is_none()
+            && (!facts.agent_project_id_attested || !facts.acts_as_agent))
+    {
+        return Ok(json!({
+            "outcome": "agent_not_attested",
+            "revoked": 0,
+            "remedy": "this route's agent identity is not attested, so it holds no standing browser access to remove",
+        }));
     }
+    let domain = standing_grant_params::domain(params)?;
+    let target = match (origin, domain) {
+        (Some(_), Some(_)) => return Err(("domain", "conflicting_fields").into()),
+        (Some(origin), None) => RevokeTarget::Origin(origin),
+        (None, Some(domain)) => RevokeTarget::Domain(domain),
+        (None, None) => RevokeTarget::Everything,
+    };
+    if let Some(store) = planes.management.unified_agent_grants() {
+        return Ok(management::retained_browser_ops::revoke_rows(
+            store,
+            agent_grants::BrowserTarget::AgentProfile,
+            &target,
+            |row_holder| Some(row_holder) == holder.as_ref(),
+        ));
+    }
+    Ok(planes
+        .management
+        .standing_browser_grants()
+        .revoke(&facts.identity.agent_project_id, &target))
 }
 
 async fn import_browser_login(

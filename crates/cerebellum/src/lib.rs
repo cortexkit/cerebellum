@@ -1141,21 +1141,15 @@ pub use management_dispatch::dispatchable_management_operation;
 /// conversation.
 ///
 /// Each works on state that belongs to the machine or the operator rather than
-/// to a conversation: the browser profile root, a browser launch record that
-/// module startup kept because it could not prove that browser gone, and the
-/// durable "always allow" app grants. None of them
+/// to a conversation: the browser profile root, and a browser launch record that
+/// module startup kept because it could not prove that browser gone. Neither
 /// needs a conversation's grants, so running them with no conversation costs
 /// the operator nothing. Every other operation asks for, reads or acts under a
 /// conversation's permissions, and is a session-bound call.
 fn is_operator_operation(name: &str) -> bool {
     matches!(
         name,
-        management::REBIND_PROFILE_ROOT
-            | management::CLEAR_LAUNCH_RECOVERY
-            | management::LIST_APP_GRANTS
-            | management::REVOKE_APP_GRANT
-            | management::REVOKE_GRANT
-            | management::LIST_GRANTS
+        management::REBIND_PROFILE_ROOT | management::CLEAR_LAUNCH_RECOVERY
     )
 }
 

@@ -9645,7 +9645,7 @@ async fn flow_basal_bind_requires_admitted_carrier() {
 }
 
 #[tokio::test]
-async fn flow_operator_operations_cannot_list_or_revoke_app_grants() {
+async fn flow_operator_operations_are_refused_and_app_grants_stay_untouched() {
     use cerebellum::computer_grants::{
         AlwaysGrantRecord, ComputerGrants, GrantStorage, GrantStoreState, InMemoryGrantStorage,
         GRANT_STORE_VERSION,
@@ -9690,24 +9690,12 @@ async fn flow_operator_operations_cannot_list_or_revoke_app_grants() {
     )
     .await;
     for (corr, method, params) in [
-        (2, cerebellum::management::LIST_APP_GRANTS, json!({})),
         (
-            3,
-            cerebellum::management::REVOKE_APP_GRANT,
-            json!({"grantee":"pj-scope-agent","bundle_identity":"com.example.Editor"}),
-        ),
-        (
-            4,
+            2,
             cerebellum::management::CLEAR_LAUNCH_RECOVERY,
             json!({"agent_project_id":"pj-scope-agent"}),
         ),
-        (5, cerebellum::management::REBIND_PROFILE_ROOT, json!({})),
-        (6, cerebellum::management::REVOKE_GRANT, json!({})),
-        (
-            7,
-            cerebellum::management::LIST_GRANTS,
-            json!({"agent_id":"pj-scope-agent"}),
-        ),
+        (3, cerebellum::management::REBIND_PROFILE_ROOT, json!({})),
     ] {
         let mut frame = request(corr, "unused", json!({}));
         frame.body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();

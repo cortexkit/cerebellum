@@ -781,44 +781,15 @@ async fn principals_resembling_the_session_caller_are_refused() {
     }
 }
 
-/// The operator's own operations (listing and revoking app grants, clearing a
-/// kept launch record, rebinding the profile root) are served to a `direct`
-/// desk route, even though that route names a conversation. That they run
-/// outside the conversation is shown in `profile_root_rebind.rs`, where the
-/// rebind records which conversation it was made in.
+/// The operator's own operations (clearing a kept launch record, rebinding the
+/// profile root) are served to a `direct` desk route, even though that
+/// route names a conversation. That they run outside the conversation is shown
+/// in `profile_root_rebind.rs`, where the rebind records which conversation it
+/// was made in.
 #[tokio::test]
 async fn operator_operations_are_served_to_a_direct_route() {
     let planes = planes_with_a_grant().await;
     bind_acked(&planes, Some(Principal::Direct), management_route()).await;
-
-    let listed = frames_for(
-        &planes,
-        route_request(
-            1,
-            json!({"method": "computer.list_app_grants", "params": {}}),
-        ),
-    )
-    .await;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].header.ty, FrameType::Response);
-    let body: Value = serde_json::from_slice(&listed[0].body).unwrap();
-    assert_eq!(body["store"]["state"], "loaded", "{body}");
-
-    let revoked = frames_for(
-        &planes,
-        route_request(
-            2,
-            json!({
-                "method": "computer.revoke_app_grant",
-                "params": {"grantee": "pj-other", "bundle_identity": "com.example.Editor", "dry_run": true},
-            }),
-        ),
-    )
-    .await;
-    assert_eq!(revoked.len(), 1);
-    assert_eq!(revoked[0].header.ty, FrameType::Response);
-    let body: Value = serde_json::from_slice(&revoked[0].body).unwrap();
-    assert_eq!(body["outcome"], "grant_not_found", "{body}");
 
     // Nothing is kept by startup recovery on these planes, so the clear
     // answers that there is nothing to clear rather than being refused.
