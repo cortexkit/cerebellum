@@ -2968,9 +2968,11 @@ mod desk {
             let mut stamps = take_picture_timing_for_probe();
             stamps.sort_by_key(|&(_, at)| at);
             let timings = take_fronting_timings();
+            // The last: a call may front once before only to measure the
+            // restore, and the picture is taken in the front after it.
             let timing = timings
                 .iter()
-                .find(|timing| timing.target_pid == scratch.pid());
+                .rfind(|timing| timing.target_pid == scratch.pid());
             let front_confirmed_ms = timing.and_then(|t| t.confirmed_front_ms);
             let kind = attempt_kind(&bracket, front_confirmed_ms.is_some());
             attempts.record(kind);
@@ -3006,6 +3008,7 @@ mod desk {
                     "bracket_stop": bracket.bracket.as_ref().and_then(|b| b.stop.as_ref().map(|s| format!("{s:?}"))),
                     "waiting_out_slow_restore": bracket.bracket.as_ref().map(|b| b.waiting_out_slow_restore),
                     "restore_calibrated": bracket.bracket.as_ref().map(|b| b.restore_calibrated),
+                    "fronts": bracket.bracket.as_ref().map(|b| b.chunks),
                     "restore_started_by_cutoff": bracket.bracket.as_ref().map(|b| b.restore_started_by_cutoff),
                     "slowest_restore_ms": bracket.bracket.as_ref().map(|b| b.slowest_restore_ms),
                     "before_capture": bracket.before_capture,
@@ -3607,7 +3610,21 @@ mod desk {
                 activate_first,
                 ..AttemptTiming::default()
             };
-            match timings.as_slice() {
+            // The last one sent the chord. One before it only measured the
+            // restore; its steps are printed, not counted.
+            let timings = match timings.as_slice() {
+                [measuring, sending] if measuring.target_pid == sending.target_pid => {
+                    println!(
+                        "RECORD needs-front attempt {attempt}: the call measured a restore first:"
+                    );
+                    for line in measuring.record_lines(attempt) {
+                        println!("{line}");
+                    }
+                    std::slice::from_ref(sending)
+                }
+                timings => timings,
+            };
+            match timings {
                 [timing] if timing.target_pid == scratch.pid() => {
                     measured.first_restore =
                         timing

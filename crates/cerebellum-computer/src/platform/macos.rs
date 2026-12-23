@@ -673,6 +673,14 @@ impl crate::dispatch::FrontingBracketHost for MacBracketHost {
             .then(|| marker_tail_evidence(Some(tap)))
     }
 
+    // Asked before anything was posted, so it holds for a pointer gesture too.
+    fn observer_evidence(
+        &mut self,
+        tap: &Self::Tap,
+    ) -> Option<crate::dispatch::MarkerTailEvidence> {
+        Some(marker_tail_evidence(Some(tap)))
+    }
+
     fn cap_target_waits_until(&mut self, until: Instant) -> Option<crate::dispatch::TargetWaitCap> {
         Some(cap_target_waits_until(until))
     }

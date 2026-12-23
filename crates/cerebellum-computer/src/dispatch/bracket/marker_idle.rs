@@ -60,6 +60,16 @@ pub struct MarkerSequence {
     marker_at: Instant,
 }
 
+impl MarkerSequence {
+    pub(super) fn reading_began(&self) -> Instant {
+        self.reading_began
+    }
+
+    pub(super) fn reading_began_ms(&self) -> u64 {
+        self.reading_began_ms
+    }
+}
+
 /// How a sequence ended, as its idle history needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerSequenceEnd {
@@ -198,7 +208,7 @@ pub fn finish_marker_sequence<H: FrontingBracketHost>(
 
 /// Whether the hardware table shows a key press, button press or scroll since
 /// `since`. An unreadable table counts as one.
-fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
+pub(super) fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
     // `now` is read after the table, and rounded up against a reading that
     // was rounded down: both can only make older input look newer.
     let elapsed = ceil_ms(now().saturating_duration_since(since));
@@ -207,7 +217,10 @@ fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool 
 
 /// Whether the process-wide observer saw hardware input since `since_ms`, or
 /// cannot vouch for all of that time.
-fn observer_may_have_missed_input(snapshot: Option<HardwareInputSnapshot>, since_ms: u64) -> bool {
+pub(super) fn observer_may_have_missed_input(
+    snapshot: Option<HardwareInputSnapshot>,
+    since_ms: u64,
+) -> bool {
     // Input from before the host's clock began is reported as 0, which is
     // also the reading's own millisecond when the reading came that early.
     // The hardware table, already checked, tells the two apart.

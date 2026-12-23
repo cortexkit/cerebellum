@@ -492,6 +492,33 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
     }
 }
 
+/// What to tell the caller of a pointer action whose application had no time
+/// left, or was given none, to receive it. Nothing was sent in any of these.
+fn nothing_sent_in_time_remedy(
+    report: &cerebellum_computer::dispatch::BracketReport,
+) -> &'static str {
+    if report.only_measured() {
+        "No click, drag, scroll or pointer move was sent. The app came to the front only to \
+         measure how long the person's app takes to come back, and the person's app is in front \
+         again. That time is known now, so call this action again."
+    } else if report.stop == Some(cerebellum_computer::dispatch::BracketStop::FrontFailed) {
+        "No click, drag, scroll or pointer move was sent. The app came to the front once, to \
+         measure how long the person's app takes to come back, but not in time the second time. \
+         Call this action again."
+    } else if report.chunks == 0 {
+        "No click, drag, scroll or pointer move was sent, and no app was brought to the front: the \
+         person's app has lately been too slow to come back afterwards. Call this action again in \
+         a minute, or ask the person to do this step."
+    } else if report.waiting_out_slow_restore {
+        "No click, drag, scroll or pointer move was sent. The app came to the front, but the \
+         person's app has lately been slow to come back, so too little time was left for the \
+         action. Call this action again. If it is refused again, ask the person to do this step."
+    } else {
+        "No click, drag, scroll or pointer move was sent. The app came to the front, but too late \
+         to carry out the action in the time it may stay there. Call this action again."
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
     use cerebellum_computer::platform::linux::pointer;
@@ -1370,6 +1397,7 @@ where
             super::held_input::HeldPress::global(&target, &action)
         };
         let target_name = management.application_name(&target);
+        let admission = takeover.admission().clone();
         #[cfg(not(takeover_timed_approval_reviewed))]
         let token = takeover.into_token();
         #[cfg(takeover_timed_approval_reviewed)]
@@ -1474,6 +1502,37 @@ where
                 // Takeover pointer fronts restore only through the route
                 // admitted under `takeover_dispatch_review_revision`.
                 restore_fallback: false,
+            });
+            // The held-input ticket below keeps this call's hold on the
+            // fronting lock past the first restore, so a second front shares
+            // that hold instead of taking the lock a second time.
+            let held_lock = Arc::downgrade(&lock);
+            let gate = work.gate();
+            #[cfg(takeover_timed_approval_reviewed)]
+            let timed = timed.clone();
+            #[cfg(takeover_timed_approval_reviewed)]
+            let scopes = scopes.clone();
+            hooks.allow_second_front(super::fronting::SecondFront {
+                relock: Box::new(move || {
+                    held_lock
+                        .upgrade()
+                        .map(|lock| Box::new(lock) as crate::terminal_arbiter::FrontingLockGuard)
+                }),
+                approved: Box::new(move || {
+                    if !gate.begin_mutation() || !admission.commit() {
+                        return false;
+                    }
+                    // The one-use token stays with the dispatch under way and
+                    // is spent by its posts. A timed approval can end between
+                    // the fronts, so it is asked again.
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    if let Some((approval, grants, clock)) = &timed {
+                        return approval
+                            .begin_posting(grants, clock, scopes.as_deref(), || ())
+                            .is_some();
+                    }
+                    true
+                }),
             });
             (
                 Some(hooks),
@@ -1710,6 +1769,16 @@ where
             }
             if let Some(report) = &end.report {
                 if report.posts_returned == 0
+                    && report.chunks > 0
+                    && report.stop
+                        == Some(cerebellum_computer::dispatch::BracketStop::BoundExceeded)
+                {
+                    // The application did come to the front, so this is not
+                    // the refusal of one that did not, and `fronting` stays
+                    // what the restore obligation recorded.
+                    reply = refusal_reply(&DispatchError::FrontingBoundExceeded);
+                    reply["remedy"] = json!(nothing_sent_in_time_remedy(report));
+                } else if report.posts_returned == 0
                     && matches!(
                         report.stop,
                         Some(
@@ -1730,7 +1799,14 @@ where
                         stop,
                     );
                     stopped.restore = fronting.restore;
+                    stopped.fronted = report.restore_calibrated;
                     reply = super::fronting::not_fronted_reply(stopped);
+                    if report.restore_calibrated
+                        || report.stop
+                            == Some(cerebellum_computer::dispatch::BracketStop::BoundExceeded)
+                    {
+                        reply["remedy"] = json!(nothing_sent_in_time_remedy(report));
+                    }
                     fronting = stopped;
                 }
             }

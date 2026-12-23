@@ -518,10 +518,17 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     }
 }
 
+/// Every front of the scratch app since the last call, in order. A call may
+/// front once only to measure the restore, and then once more to act.
+fn take_timings(pid: u32) -> Vec<cerebellum::desk_probe::FrontingTiming> {
+    let mut timings = cerebellum::desk_probe::take_fronting_timings();
+    timings.retain(|timing| timing.target_pid == pid);
+    timings
+}
+
+/// The last front, which is the one that acted.
 fn take_timing(pid: u32) -> Option<cerebellum::desk_probe::FrontingTiming> {
-    cerebellum::desk_probe::take_fronting_timings()
-        .into_iter()
-        .find(|timing| timing.target_pid == pid)
+    take_timings(pid).pop()
 }
 
 fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Instant> {
@@ -542,7 +549,12 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
     let cold = call("computer.takeover_click", image.click()).await;
     let cold_call_ms = millis(started.elapsed());
     tokio::time::sleep(QUIET).await;
-    let cold_front = take_timing(pid);
+    let mut cold_fronts = take_timings(pid);
+    let fronts_confirmed_ms: Vec<_> = cold_fronts
+        .iter()
+        .map(|timing| timing.confirmed_front_ms)
+        .collect();
+    let cold_front = cold_fronts.pop();
     let front_ms = cold_front
         .as_ref()
         .and_then(|timing| timing.confirmed_front_ms.or(timing.late_landing_ms));
@@ -551,7 +563,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         json!({
             "call_ms": cold_call_ms, "confirmed_front_ms": cold_front.as_ref().and_then(|timing| timing.confirmed_front_ms),
             "late_landing_ms": cold_front.as_ref().and_then(|timing| timing.late_landing_ms),
-            "over_300_ms": front_ms.map(|ms| ms > 300.0), "reply": reply_evidence(&cold),
+            "fronts_confirmed_ms": fronts_confirmed_ms, "over_300_ms": front_ms.map(|ms| ms > 300.0), "reply": reply_evidence(&cold),
         })
     );
     let mut measured = 0;
@@ -632,6 +644,7 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
         eprintln!("UNMEASURABLE: need an owned TextEdit with the find bar closed");
         return 2;
     }
+    let _ = cerebellum::desk_probe::take_fronting_timings();
     // Command-F must open the Find bar, not replace the selection through accessibility.
     let first = call(
         "computer.keys",
@@ -645,25 +658,25 @@ pub(super) async fn first_chord<F: Future<Output = Value>>(
     let after = call("computer.read_state", json!({"target": TARGET})).await;
     let sent = first["posts_returned"].as_u64();
     let effect = find_bar(&after);
+    let fronts = cerebellum::desk_probe::take_fronting_timings().len();
     println!(
         "RECORD first_chord {}",
         json!({
-            "restart": restarted, "reply": reply_evidence(&first), "find_bar_in_followup": effect,
+            "restart": restarted, "fronts": fronts, "reply": reply_evidence(&first), "find_bar_in_followup": effect,
             "find_bar_readable": after["outcome"] == "completed",
         })
     );
     if first["fronting"]["purpose"] != "needs_front" || after["outcome"] != "completed" {
         eprintln!("UNMEASURABLE: did not exercise a readable needs-front chord");
         2
-    } else if (restarted
+    // Both send in this one call. Without a history the app is fronted once
+    // more before that, to measure the restore; a restart has the history.
+    } else if fronts == if restarted { 1 } else { 2 }
         // A reply names its posts only when a send ended early.
         && sent != Some(0)
         && first["effect_status"] != "not_dispatched"
-        && effect)
-        || (!restarted
-            && sent.unwrap_or(0) == 0
-            && !effect
-            && first["fronting"]["restore"] == "restored")
+        && first["fronting"]["restore"] == "restored"
+        && effect
     {
         println!("PASS first-chord observation matched the expected history condition");
         0
