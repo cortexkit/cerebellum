@@ -2039,7 +2039,8 @@ mod tests {
             .unwrap();
         assert!(wait.contains("settle waits within a limit"));
         assert!(!wait.contains("refuses settle"));
-        let computer = computer_tool(&computer_names()).unwrap();
+        // What Windows says about keys instead has a test of its own.
+        let computer = computer_tool_on(&computer_names(), System::Other).unwrap();
         let keys = computer.schema["properties"]["keys"]["description"]
             .as_str()
             .unwrap();
