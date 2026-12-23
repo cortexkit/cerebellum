@@ -11,7 +11,7 @@ const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.me
 test("MV3 module manifest pins the native host's independently derived extension id", () => {
   const hex = createHash("sha256").update(Buffer.from(manifest.key, "base64")).digest("hex").slice(0, 32);
   const id = [...hex].map(nibble => String.fromCharCode("a".charCodeAt(0) + parseInt(nibble, 16))).join("");
-  assert.equal(id, "bfmlflnlaflnibiellpjjifdbcifciei");
+  assert.equal(id, "ffbopfgglnaaeofdlccenjbaclhhfemi");
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.background.type, "module");
   for (const permission of ["debugger", "tabGroups", "nativeMessaging", "webRequest"]) assert.ok(manifest.permissions.includes(permission));

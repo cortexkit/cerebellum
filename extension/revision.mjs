@@ -67,6 +67,9 @@
 // typing call, so a background page gets focus once and not again just before
 // the input, and it names the command Chrome rejected while the navigation guard
 // was set up. Older copies still click and type, one attachment per plan.
+// Revision 40 has the key, and so the ID, that the Chrome Web Store gave the
+// extension. Nothing else changes. A copy from before has another ID, so the
+// native host refuses it.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 39;
+export const EXTENSION_REVISION = 40;

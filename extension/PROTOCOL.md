@@ -9,9 +9,10 @@ other browser targets must not authorize these plans.
 
 ## Native connection and action lifecycle
 
-Native host name: **`com.cortexkit.cerebellum`**. The fixed unpacked extension id is
-`bfmlflnlaflnibiellpjjifdbcifciei`; the public manifest key is pinned by
-`cerebellum-bridge-protocol`. The native host, not the extension, constructs and
+Native host name: **`com.cortexkit.cerebellum`**. The extension id is
+`ffbopfgglnaaeofdlccenjbaclhhfemi`, which the Chrome Web Store assigned. The store's
+public key stands in `manifest.json`, so a copy loaded from a folder has the same id,
+and `cerebellum-bridge-protocol` pins both. The native host, not the extension, constructs and
 attests `host_hello`. Chrome's native messaging API performs stdio length framing;
 the extension never writes length prefixes itself.
 

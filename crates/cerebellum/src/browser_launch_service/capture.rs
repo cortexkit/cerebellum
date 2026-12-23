@@ -60,13 +60,7 @@ fn capture_launch_refusal(refusal: &Value) -> (CaptureLaunchRefusal, CaptureScra
     } else {
         CaptureScratch::Dispose
     };
-    let stage = refusal
-        .get("stage")
-        .or_else(|| refusal.get("outcome"))
-        .and_then(Value::as_str)
-        .unwrap_or("launch")
-        .to_owned();
-    (CaptureLaunchRefusal { stage }, scratch)
+    (CaptureLaunchRefusal::from_launch(refusal), scratch)
 }
 
 /// What the capture directory's checked cleanup reads from this service:
@@ -377,7 +371,7 @@ impl CloseProgress {
 fn capture_drive<T>(
     result: Result<T, NavigationDriveError>,
 ) -> Result<T, crate::login_capture::CaptureDriveError> {
-    result.map_err(|_| crate::login_capture::CaptureDriveError)
+    result.map_err(Into::into)
 }
 
 impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
@@ -445,7 +439,7 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
             .process
             .driver
             .as_mut()
-            .ok_or(crate::login_capture::CaptureDriveError)?;
+            .ok_or(crate::login_capture::CaptureDriveError::BrowserEnded)?;
         capture_drive(driver.cookie_request_header_for_url(CAPTURE_CONTEXT_KEY, url, deadline_ms))
     }
 
@@ -458,7 +452,7 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
             .process
             .driver
             .as_mut()
-            .ok_or(crate::login_capture::CaptureDriveError)?;
+            .ok_or(crate::login_capture::CaptureDriveError::BrowserEnded)?;
         capture_drive(driver.load_in_background_tab(url, deadline_ms))
     }
 
@@ -510,7 +504,7 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
         if closed {
             Ok(())
         } else {
-            Err(crate::login_capture::CaptureDriveError)
+            Err(crate::login_capture::CaptureDriveError::StepFailed)
         }
     }
 }
