@@ -108,8 +108,7 @@ impl Adapter for Native {
 
     fn worker_threads(&mut self, deadline: Instant) -> Option<Threads> {
         let process = self.process_by(deadline).ok()?;
-        let read = process.worker_threads(deadline.into_std());
-        read.map(Threads::from)
+        crate::mail_threads::read(&process, deadline.into_std())
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {

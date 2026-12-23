@@ -13,7 +13,12 @@ mod text;
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap},
-    sync::{atomic::AtomicU64, Arc},
+    sync::{
+        atomic::AtomicU64,
+        mpsc::{self, RecvTimeoutError, TryRecvError},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -29,7 +34,7 @@ use super::{
     page::{Direction, Entry, Page, PageQuery},
     Details, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
 };
-use crate::mail_threads::Threads;
+use crate::mail_threads::{note, Threads};
 
 #[cfg(target_os = "macos")]
 pub(super) use native::Native;
@@ -78,8 +83,12 @@ const ORIGINAL: &[Fact] = &[
 const UNNAMED_ATTACHMENT: &str = "Mail Attachment";
 /// Kept free at the end of a question. An event can wait for its answer as long
 /// as the question has time, and what its silence means has to reach the caller
-/// before that time is over.
-const ANSWER_RESERVE: Duration = Duration::from_millis(100);
+/// before that time is over. On a Mac, waits of 4 and 10 seconds ended about 0.1
+/// seconds late.
+const ANSWER_RESERVE: Duration = Duration::from_millis(300);
+/// How long to wait until macOS tells whether this program may control Mail. That
+/// takes milliseconds while Mail answers.
+const STATE_LIMIT: Duration = Duration::from_secs(2);
 /// The most mails received in one second that are asked for their Message-ID.
 const SAME_SECOND: usize = 10;
 
@@ -122,6 +131,9 @@ pub(crate) struct AppleMail<R: RawMail> {
     pause: Pause,
     /// The run of Mail that was silent because it answers no program any more.
     used_up: Option<R::Process>,
+    /// The question for the permission that macOS hasn't answered yet, and the run
+    /// of Mail it is about.
+    asked_state: Option<(R::Process, mpsc::Receiver<State>)>,
 }
 
 impl<R: RawMail> AppleMail<R> {
@@ -134,7 +146,54 @@ impl<R: RawMail> AppleMail<R> {
             page: HashMap::new(),
             pause: Pause::new(pauses),
             used_up: None,
+            asked_state: None,
         }
+    }
+
+    /// Whether macOS lets this program control Mail, or `Unknown` if macOS doesn't
+    /// say in time.
+    ///
+    /// macOS has no time limit for this answer. For a Mail that answers no program
+    /// it doesn't come, perhaps never. Waiting for it here would use up the call's
+    /// time and then keep everybody from reading. So a thread of its own waits, at
+    /// most one for each run of Mail. After `Unknown` the caller sends an event,
+    /// which has a time limit, and its silence is looked into.
+    fn state_in_time(&mut self, deadline: Instant) -> State {
+        let started = Instant::now();
+        let mail = self.raw.process(deadline).ok();
+        let open = self.asked_state.take().filter(|(of, answer)| {
+            // An answer that came after its caller had left may be old.
+            Some(*of) == mail && matches!(answer.try_recv(), Err(TryRecvError::Empty))
+        });
+        let answer = match open {
+            Some((_, answer)) => answer,
+            None => {
+                let (sender, answer) = mpsc::channel();
+                let raw = Arc::clone(&self.raw);
+                let asking = thread::Builder::new()
+                    .name("mail-permission".into())
+                    .spawn(move || sender.send(raw.state(deadline)));
+                if asking.is_err() {
+                    return State::Unknown;
+                }
+                answer
+            }
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let state = answer.recv_timeout(left.min(STATE_LIMIT));
+        note(|| {
+            let answered = if state.is_ok() {
+                "answered"
+            } else {
+                "no answer"
+            };
+            let took = started.elapsed().as_millis();
+            format!("macOS's permission for Mail: {answered} after {took} ms")
+        });
+        if state == Err(RecvTimeoutError::Timeout) {
+            self.asked_state = mail.map(|mail| (mail, answer));
+        }
+        state.unwrap_or(State::Unknown)
     }
 
     /// Runs one question against the Mail that is running now.
@@ -503,7 +562,7 @@ impl<R: RawMail> AppleMail<R> {
 impl<R: RawMail> MailSource for AppleMail<R> {
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError> {
         self.page.clear();
-        Ok(self.raw.state(deadline))
+        Ok(self.state_in_time(deadline))
     }
 
     fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError> {

@@ -87,7 +87,8 @@ pub(crate) trait RawMail: Send + Sync + 'static {
     /// One run of Mail.
     type Process: Copy + Eq + Send + Sync;
 
-    /// Sends no event.
+    /// Sends no event. It may never return while Mail answers nobody, whatever
+    /// the deadline.
     fn state(&self, deadline: Instant) -> State;
     /// Sends no event.
     fn process(&self, deadline: Instant) -> Result<Self::Process, EventError>;

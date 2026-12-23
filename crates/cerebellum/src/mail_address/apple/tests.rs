@@ -11,14 +11,27 @@ use std::{
 
 use cerebellum_ability::items::BodyState;
 
+use serde_json::json;
+
+#[cfg(mail_address_reviewed)]
+use super::super::{
+    cursor::GrantDigest,
+    reads::{Limits, Reader},
+};
 use super::{
-    super::page::{Direction, Position},
+    super::{
+        desk::MailOfAddress,
+        page::{Direction, Position},
+        MailWorker,
+    },
     raw::Value,
     *,
 };
 use crate::test_support::HANG_GUARD;
 
 const ADDRESS: &str = "billing@example.com";
+/// So much later than asked for a wait can end on a Mac.
+const LATE: Duration = Duration::from_millis(100);
 
 #[derive(Clone)]
 struct Letter {
@@ -68,6 +81,9 @@ struct Mail {
     accounts: Vec<&'static str>,
     letters: Vec<Letter>,
     events: Vec<Event>,
+    /// This run of Mail lets everybody wait: an event for all of its time, and
+    /// macOS's answer about the permission until the run has ended.
+    unresponsive: Option<u32>,
     /// By the run of Mail. The number of another run can't be read.
     threads: Vec<(u32, Threads)>,
     /// Sees each event before it is answered, can change the mail and can let
@@ -77,6 +93,8 @@ struct Mail {
 
 struct Fake {
     mail: Mutex<Mail>,
+    /// How often macOS was asked about the permission.
+    states: AtomicUsize,
     running: AtomicUsize,
     most: AtomicUsize,
     limits: Mutex<Vec<(Event, Duration)>>,
@@ -96,9 +114,11 @@ fn rig(letters: Vec<Letter>) -> Rig {
             accounts: accounts.into_iter().collect(),
             letters,
             events: vec![],
+            unresponsive: None,
             threads: vec![],
             hook: None,
         }),
+        states: AtomicUsize::new(0),
         running: AtomicUsize::new(0),
         most: AtomicUsize::new(0),
         limits: Mutex::default(),
@@ -112,6 +132,12 @@ fn rig(letters: Vec<Letter>) -> Rig {
 }
 
 impl Fake {
+    /// Whether the Mail that runs now lets everybody wait.
+    fn unresponsive(&self) -> bool {
+        let mail = self.mail.lock().unwrap();
+        mail.unresponsive == Some(mail.process)
+    }
+
     fn ask<T>(
         &self,
         process: u32,
@@ -119,6 +145,11 @@ impl Fake {
         event: Event,
         answer: impl FnOnce(&Mail) -> Option<T>,
     ) -> Result<T, EventError> {
+        if self.unresponsive() {
+            self.mail.lock().unwrap().events.push(event);
+            std::thread::sleep(limit + LATE);
+            return Err(EventError::TimedOut);
+        }
         let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.most.fetch_max(running, Ordering::SeqCst);
         if matches!(event, Event::Fact(..)) {
@@ -156,6 +187,10 @@ impl RawMail for Fake {
     type Process = u32;
 
     fn state(&self, _: Instant) -> State {
+        self.states.fetch_add(1, Ordering::SeqCst);
+        while self.unresponsive() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         State::Ready
     }
 
@@ -744,6 +779,87 @@ fn a_mail_that_answers_is_read_however_many_threads_it_blocks() {
     // Another error than silence keeps its meaning.
     rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::Unreadable));
     assert_eq!(rig.newest(9).err(), Some(SourceError::Internal));
+}
+
+/// What a call answers with, with a call's own limits.
+type Call = fn(&MailOfAddress, &str) -> serde_json::Value;
+
+const CALLS: &[(&str, Call)] = &[
+    ("messages.list", |mail, _| {
+        let page = mail.read("messages.list", &json!({"limit": 5}));
+        page.unwrap().reply
+    }),
+    ("messages.get", |mail, id| {
+        mail.read("messages.get", &json!({"id": id})).unwrap().reply
+    }),
+    ("mail_address_new", |mail, _| mail.check(None).reply),
+    #[cfg(mail_address_reviewed)]
+    ("the mail that a reply answers", |mail, id| {
+        let worker = mail.worker();
+        let reader = Reader {
+            worker: &worker,
+            address: ADDRESS,
+            grant: GrantDigest::new("a test", ADDRESS, 1),
+            call_end: None,
+            limits: Limits::default(),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        match runtime.block_on(reader.original(id)) {
+            Ok(_) => json!({"found": true}),
+            Err(error) => error.reply(),
+        }
+    }),
+];
+
+/// Such a Mail doesn't refuse: every wait for it lasts until its own limit, and
+/// the wait for macOS's answer about the permission has none.
+#[test]
+fn a_mail_that_uses_up_the_time_of_a_call_is_told_as_what_it_is() {
+    let restart = ("mail_restart_needed", None);
+    let slow = ("mail_unavailable", Some("timeout"));
+    std::thread::scope(|scope| {
+        for (what, call) in CALLS {
+            for (blocked, state, expected) in [(64, 0x11, restart), (5, 0, slow)] {
+                scope.spawn(move || {
+                    let rig = rig(vec![letter("a", 1, 10)]);
+                    let raw = Arc::clone(&rig.raw);
+                    let worker = MailWorker::start(rig.source).unwrap();
+                    let mail = MailOfAddress::new(worker, ADDRESS).unwrap();
+                    let page = mail.read("messages.list", &json!({"limit": 1}));
+                    let page = page.unwrap().reply;
+                    let id = page["items"][0]["id"].as_str().unwrap();
+                    let asked = raw.states.load(Ordering::SeqCst);
+                    {
+                        let mut mail = raw.mail.lock().unwrap();
+                        mail.unresponsive = Some(1);
+                        mail.threads = vec![(1, Threads { blocked, state })];
+                        mail.events.clear();
+                    }
+                    for again in [false, true] {
+                        let reply = call(&mail, id);
+                        let told = (reply["outcome"].as_str().unwrap(), reply["reason"].as_str());
+                        assert_eq!(told, expected, "{what}, again: {again}");
+                    }
+                    // Mail isn't asked a second time, and only one thread waits
+                    // for macOS.
+                    let events = std::mem::take(&mut raw.mail.lock().unwrap().events);
+                    assert_eq!(events, [Event::Inboxes], "{what}");
+                    assert_eq!(raw.states.load(Ordering::SeqCst), asked + 1, "{what}");
+
+                    // The restarted Mail is read, however long the old one was silent.
+                    if expected == restart {
+                        raw.mail.lock().unwrap().process = 2;
+                        let reply = call(&mail, id);
+                        assert!(reply.get("outcome").is_none(), "{what}: {reply}");
+                    }
+                    raw.mail.lock().unwrap().unresponsive = None;
+                });
+            }
+        }
+    });
 }
 
 /// The limit can be reached while Mail is left alone.
