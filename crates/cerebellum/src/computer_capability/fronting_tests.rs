@@ -1964,7 +1964,7 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     assert!(reply.get("errorCode").is_none(), "{reply}");
     assert!(reply["content"].as_array().unwrap().iter().any(|part| {
         part["text"].as_str().is_some_and(|text| text.contains(
-            "Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."
+            "Keys were sent to the app, but their effect couldn't be confirmed.\nCall read_state to see the result before you send them again."
         ))
     }), "{reply}");
     assert_eq!(screen.log(), ["front:4242", "post", "restore:100"]);
