@@ -679,7 +679,9 @@ pub struct ManagementPlane {
     /// with it.
     app_state_sessions: Arc<AppStateSessions>,
     resolver: Arc<dyn TargetResolver>,
-    /// Held while [`Self::names_of_running`] checks signatures.
+    /// Held while [`Self::names_of_running`] checks signatures. A check that
+    /// panics frees it: unlike the standard library's mutex, Tokio's has no
+    /// poisoned state that would keep names away until the module restarts.
     names_check: Arc<Mutex<()>>,
     pub(crate) browser_consent: crate::browser_consent::BrowserCards,
     browser_grants: Arc<Mutex<GrantStore>>,
@@ -1288,8 +1290,9 @@ impl ManagementPlane {
         // checks run on a thread that the list doesn't wait for.
         let started = std::thread::Builder::new().name("app-names".into()).spawn(
             crate::thread_entry::protect(move || {
-                // Dropped in the opposite order: the list ends with the sender, and
-                // the next one may check again by then.
+                // Rust drops these last to first, after a panic too. The lock goes
+                // first, so when the list ends with the sender, the next one can
+                // check names again.
                 let sender = sender;
                 let _only_check = only_check;
                 proven_names(resolver.as_ref(), apps, |app, name| {
@@ -4391,6 +4394,7 @@ mod tests {
 
 mod agent_enforcement;
 pub(crate) use agent_enforcement::WebsiteAnswer;
+mod existing_profiles;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]
 mod retained_browser_ops_tests;

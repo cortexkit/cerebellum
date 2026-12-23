@@ -385,14 +385,16 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
         &mut self,
         url: &str,
         deadline_ms: u64,
-    ) -> Result<(), crate::login_capture::CaptureDriveError> {
-        capture_drive(self.process.navigate(
-            CAPTURE_CONTEXT_KEY,
-            url,
-            NavigationWait::None,
-            deadline_ms,
-            &mut Tracker::default(),
-        ))
+    ) -> Result<(), crate::login_capture::CaptureNavigateError> {
+        self.process
+            .navigate(
+                CAPTURE_CONTEXT_KEY,
+                url,
+                NavigationWait::None,
+                deadline_ms,
+                &mut Tracker::default(),
+            )
+            .map_err(Into::into)
     }
 
     fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {

@@ -56,6 +56,9 @@ fn only_the_exact_form_binds_an_optimised_build() {
 
 /// release-build.sh without the lines of the keys that these tests bind. A
 /// release branch already has some of them.
+///
+/// So no test here judges the real key lines. build.rs compares the real script
+/// with the reviewed commit and stops the build if anything else changed.
 fn unbound_script() -> String {
     let keys = [READERS, picture_text_review::BINDING, BINDING].map(|binding| binding.key);
     let bound = |line: &&str| {

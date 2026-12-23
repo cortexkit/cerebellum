@@ -311,6 +311,44 @@ fn a_stalled_guardian_fails_the_command_by_one_deadline_even_after_containment()
     }
 }
 
+/// A caller with less time than a whole budget gets its answer by its own end,
+/// and still nothing is left without a waiter.
+#[test]
+fn a_stalled_guardian_costs_a_caller_no_more_than_the_time_it_has() {
+    for left in [Duration::from_millis(800), Duration::ZERO] {
+        let mut script = Script::stalled();
+        let end = script.start + left;
+        assert_eq!(
+            command_barred_target_until(&mut script, Release, end),
+            Err(ProcessControlError::Reap(io::ErrorKind::TimedOut)),
+        );
+        assert!(
+            script.guardian_signalled_at.unwrap() >= left * 3 / 4,
+            "the guardian had time to answer"
+        );
+        assert!(
+            script.elapsed <= left + 2 * REAP_POLL_INTERVAL,
+            "took {:?} of {left:?}",
+            script.elapsed
+        );
+        assert_eq!(script.signals(), 2);
+        assert!(script.count(Call::ReapTarget) == 1 || script.deferrals() == 1);
+    }
+
+    let mut script = Script::stalled();
+    let end = script.start + 10 * BARRED_CLEANUP_BUDGET;
+    assert!(command_barred_target_until(&mut script, Release, end).is_err());
+    script.assert_within_one_budget();
+
+    let mut script = Script::answering(exited(0));
+    let end = script.start + Duration::from_millis(800);
+    assert_eq!(
+        command_barred_target_until(&mut script, Release, end),
+        Ok(())
+    );
+    assert_eq!(script.signals(), 0);
+}
+
 #[test]
 fn a_guardian_that_survives_its_kill_leaves_the_target_unreaped() {
     let mut script = Script::stalled();

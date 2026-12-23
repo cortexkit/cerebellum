@@ -10,6 +10,7 @@
 use std::{
     ffi::OsString,
     io::{self, ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
     path::Path,
     process::{self, ExitCode},
     sync::Arc,
@@ -19,7 +20,9 @@ use std::{
 use cerebellum_ability::helper_server::{Transport, UnixTransport};
 use cerebellum_computer::platform::key_layout::{KeyboardLayout, KeyboardLayouts};
 use cerebellum_computer::platform::macos::KeyboardLayoutReader;
-use cerebellum_macos::{executed_image_identity, installed_image_identity, ExecutedImageIdentity};
+use cerebellum_macos::{
+    executed_image_identity, installed_image_identity, ExecutedImageIdentity, ReleasedChild,
+};
 
 const ARG: &str = "--keyboard-layout-copy";
 
@@ -96,34 +99,105 @@ pub fn keyboard_layout_reader() -> KeyboardLayoutReader {
         if installed_image_identity(&executable).as_ref() != Some(&running) {
             return None;
         }
-        keyboard_layouts_from_copy(&executable, &running, identifier, deadline)
+        keyboard_layouts_from_copy(&executable, &running, identifier, deadline, &mut |_| {})
     }))
 }
 
+/// Why a copy gave no layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyFailure {
+    /// It ended, or was given up, without a word of its answer. Another copy
+    /// may do better: on a busy Mac a start sometimes doesn't finish in time.
+    NoAnswer,
+    /// It is another program, or its answer had begun and isn't whole. Another
+    /// copy isn't asked, so that no answer is made up of two.
+    Refused,
+}
+
 /// Start `executable` if it still is `expected`, and read the layouts it prints.
+/// A copy that fails before it answers is followed by one more, if there still
+/// is time before `deadline`. `part_ended` hears the name of each part of a
+/// start as it ends, so that a test can measure them apart.
 #[doc(hidden)]
 pub fn keyboard_layouts_from_copy(
     executable: &Path,
     expected: &ExecutedImageIdentity,
     identifier: Option<&str>,
     deadline: Instant,
+    part_ended: &mut dyn FnMut(&'static str),
 ) -> Option<KeyboardLayouts> {
+    layouts_from_copies(
+        || Instant::now() < deadline,
+        || {
+            let (mut child, output) =
+                start_copy(executable, expected, identifier, deadline, part_ended)?;
+            layouts_from(output, deadline, || {
+                part_ended("answer");
+                let status = child.exit_status_until(deadline);
+                part_ended("exit");
+                status
+            })
+        },
+    )
+}
+
+/// What the first copy that answers says. No more than two are asked.
+fn layouts_from_copies(
+    time_left: impl FnOnce() -> bool,
+    mut ask_copy: impl FnMut() -> Result<KeyboardLayouts, CopyFailure>,
+) -> Option<KeyboardLayouts> {
+    match ask_copy() {
+        Err(CopyFailure::NoAnswer) if time_left() => ask_copy(),
+        first => first,
+    }
+    .ok()
+}
+
+/// A running copy that is `expected`, and the stream it prints to.
+fn start_copy(
+    executable: &Path,
+    expected: &ExecutedImageIdentity,
+    identifier: Option<&str>,
+    deadline: Instant,
+    part_ended: &mut dyn FnMut(&'static str),
+) -> Result<(ReleasedChild, UnixStream), CopyFailure> {
     let argument = identifier.map_or_else(|| ARG.into(), |name| format!("{ARG}={name}").into());
     let (child, output) =
-        cerebellum_macos::spawn_barred_stdout_until(executable, argument, deadline).ok()?;
-    let mut output = UnixTransport::new(output).ok()?;
+        cerebellum_macos::spawn_barred_stdout_until(executable, argument, deadline)
+            .map_err(|_| CopyFailure::NoAnswer)?;
+    part_ended("creation");
     // The file can be replaced after it was compared. The copy runs its first
     // instruction only after this comparison.
-    if executed_image_identity(child.generation().pid)
-        .ok()
-        .as_ref()
-        != Some(expected)
-    {
-        return None;
+    let identity = executed_image_identity(child.generation().pid);
+    part_ended("signature check");
+    match identity {
+        Ok(identity) if identity == *expected => {}
+        Ok(_) => return Err(CopyFailure::Refused),
+        Err(_) => return Err(CopyFailure::NoAnswer),
     }
-    let mut child = child.release().ok()?;
+    let released = child.release_until(deadline);
+    part_ended("guardian");
+    let child = released.map_err(|_| CopyFailure::NoAnswer)?;
+    Ok((child, output))
+}
+
+/// The whole answer of one copy that then ended well and wrote nothing else.
+fn layouts_from(
+    output: UnixStream,
+    deadline: Instant,
+    exit_status: impl FnOnce() -> Option<i32>,
+) -> Result<KeyboardLayouts, CopyFailure> {
+    let mut output = UnixTransport::new(output).map_err(|_| CopyFailure::NoAnswer)?;
     let answer = read_answer(&mut output, deadline)?;
-    if child.exit_status_until(deadline) != Some(0) {
+    checked_layouts(output, &answer, exit_status).ok_or(CopyFailure::Refused)
+}
+
+fn checked_layouts(
+    output: UnixTransport,
+    answer: &[u8],
+    exit_status: impl FnOnce() -> Option<i32>,
+) -> Option<KeyboardLayouts> {
+    if exit_status() != Some(0) {
         return None;
     }
     // The copy has ended, so whatever it wrote after its answer is here now.
@@ -133,22 +207,26 @@ pub fn keyboard_layouts_from_copy(
         Ok(length) => length == 0,
         Err(error) => error.kind() == ErrorKind::WouldBlock,
     };
-    ended.then(|| KeyboardLayouts::decode(&answer)).flatten()
+    ended.then(|| KeyboardLayouts::decode(answer)).flatten()
 }
 
 /// Read as many bytes as the beginning of the answer announces, and no more
 /// than the largest one has. The copy may still be writing: an answer with
 /// several layouts is longer than the stream's buffer.
-fn read_answer(output: &mut UnixTransport, deadline: Instant) -> Option<Vec<u8>> {
+fn read_answer(output: &mut UnixTransport, deadline: Instant) -> Result<Vec<u8>, CopyFailure> {
     let mut answer = vec![0; KeyboardLayouts::START_LENGTH];
-    read_exactly(output, &mut answer, deadline)?;
-    answer.resize(KeyboardLayouts::encoded_length(&answer)?, 0);
+    let (first, rest) = answer.split_at_mut(1);
+    read_exactly(output, first, deadline).ok_or(CopyFailure::NoAnswer)?;
+    read_exactly(output, rest, deadline).ok_or(CopyFailure::Refused)?;
+    let length = KeyboardLayouts::encoded_length(&answer).ok_or(CopyFailure::Refused)?;
+    answer.resize(length, 0);
     read_exactly(
         output,
         &mut answer[KeyboardLayouts::START_LENGTH..],
         deadline,
-    )?;
-    Some(answer)
+    )
+    .ok_or(CopyFailure::Refused)?;
+    Ok(answer)
 }
 
 fn read_exactly(output: &mut UnixTransport, mut free: &mut [u8], deadline: Instant) -> Option<()> {
@@ -165,7 +243,7 @@ fn read_exactly(output: &mut UnixTransport, mut free: &mut [u8], deadline: Insta
 
 #[cfg(test)]
 mod tests {
-    use std::{os::unix::net::UnixStream, time::Duration};
+    use std::time::Duration;
 
     use super::*;
 
@@ -263,13 +341,82 @@ mod tests {
         };
         let bytes = layouts.encode();
         assert_eq!(bytes.len(), KeyboardLayouts::START_LENGTH + 64 * 4096);
-        assert_eq!(answer(bytes.clone(), true), Some(bytes.clone()));
+        assert_eq!(answer(bytes.clone(), true), Ok(bytes.clone()));
         let longer = [bytes.clone(), vec![0; 100_000]].concat();
-        assert_eq!(answer(longer, true), Some(bytes.clone()));
+        assert_eq!(answer(longer, true), Ok(bytes.clone()));
         let cut = bytes[..bytes.len() - 1].to_vec();
-        assert_eq!(answer(cut.clone(), true), None);
-        assert_eq!(answer(cut, false), None);
-        assert_eq!(answer(Vec::new(), false), None);
-        assert_eq!(answer(vec![b'x'; 300_000], true), None);
+        assert_eq!(answer(cut.clone(), true), Err(CopyFailure::Refused));
+        assert_eq!(answer(cut, false), Err(CopyFailure::Refused));
+        assert_eq!(answer(Vec::new(), false), Err(CopyFailure::NoAnswer));
+        assert_eq!(answer(vec![b'x'; 300_000], true), Err(CopyFailure::Refused));
+    }
+
+    /// What one scripted copy does.
+    enum Copy {
+        /// It never runs, as when its guardian doesn't answer in time.
+        NotStarted,
+        /// It writes these bytes and ends with this status.
+        Ends(Vec<u8>, i32),
+    }
+
+    /// The layouts read from these copies, and how many of them were started.
+    fn asked(time_left: bool, copies: Vec<Copy>) -> (Option<KeyboardLayouts>, usize) {
+        // Every byte is there before the read, so no read waits for this long.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut copies = copies.into_iter();
+        let mut started = 0;
+        let read = layouts_from_copies(
+            || time_left,
+            || {
+                started += 1;
+                match copies.next().expect("no third copy is started") {
+                    Copy::NotStarted => Err(CopyFailure::NoAnswer),
+                    Copy::Ends(bytes, status) => {
+                        let (reader, mut writer) = UnixStream::pair().unwrap();
+                        writer.write_all(&bytes).unwrap();
+                        drop(writer);
+                        layouts_from(reader, deadline, || Some(status))
+                    }
+                }
+            },
+        );
+        (read, started)
+    }
+
+    #[test]
+    fn a_copy_that_fails_before_it_answers_is_followed_by_one_more() {
+        // Small enough for the stream to hold without a reader.
+        let layouts = KeyboardLayouts::new(layout(5), Vec::new(), None).unwrap();
+        let good = || Copy::Ends(layouts.encode(), 0);
+        let other = KeyboardLayouts::new(layout(6), Vec::new(), None).unwrap();
+
+        assert_eq!(asked(true, vec![good()]), (Some(layouts.clone()), 1));
+        for silent in [
+            Copy::NotStarted,
+            Copy::Ends(Vec::new(), 1),
+            Copy::Ends(Vec::new(), 9),
+        ] {
+            assert_eq!(
+                asked(true, vec![silent, good()]),
+                (Some(layouts.clone()), 2)
+            );
+        }
+        assert_eq!(
+            asked(true, vec![Copy::NotStarted, Copy::NotStarted]),
+            (None, 2)
+        );
+        assert_eq!(asked(false, vec![Copy::NotStarted]), (None, 1));
+
+        // An answer that began is the only one, whatever is wrong with it.
+        let bytes = other.encode();
+        let longer = [bytes.clone(), vec![0]].concat();
+        for begun in [
+            Copy::Ends(bytes[..1].to_vec(), 0),
+            Copy::Ends(bytes[..bytes.len() - 1].to_vec(), 0),
+            Copy::Ends(longer, 0),
+            Copy::Ends(bytes, 1),
+        ] {
+            assert_eq!(asked(true, vec![begun]), (None, 1));
+        }
     }
 }

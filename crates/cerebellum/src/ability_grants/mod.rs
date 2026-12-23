@@ -4,6 +4,7 @@ pub mod card_picks;
 pub mod card_text;
 mod catalog;
 mod coverage;
+mod deleted;
 pub(crate) mod invocation;
 mod publication;
 mod removal;
@@ -412,7 +413,9 @@ impl AbilityGrants {
             .map(|(row, expected)| {
                 let pair = Pair::from(row);
                 // An ability still owed cleanup was removed after its stamp was taken.
-                state.removal_owed(&pair.ability) || state.stamp(&pair) != *expected
+                state.removal_owed(&pair.ability)
+                    || state.stamp(&pair) != *expected
+                    || state.ended(&pair.agent_id)
             })
             .collect();
         if !admit(&stale) || stale.contains(&true) {
@@ -433,7 +436,7 @@ impl AbilityGrants {
         if state.removal_owed(&pair.ability) {
             return Err(StoreError::RemovalOwed);
         }
-        if state.stamp(&pair) != expected {
+        if state.stamp(&pair) != expected || state.ended(&pair.agent_id) {
             return Ok(None);
         }
         let mut changes = self.save_grants_locked(state, stored, vec![row])?;

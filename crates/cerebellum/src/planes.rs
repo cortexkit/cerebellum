@@ -371,6 +371,7 @@ impl Planes {
         let planes = Self {
             health,
             catalog: None,
+            deleted_fonsos: Arc::default(),
             permission_setup: Arc::default(),
             mail_address: None,
             agent_data: Arc::new(match journal {
@@ -554,6 +555,7 @@ impl Clone for Planes {
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
+            deleted_fonsos: Arc::clone(&self.deleted_fonsos),
             permission_setup: Arc::clone(&self.permission_setup),
             mail_address: self.mail_address.clone(),
             image_handles: Arc::clone(&self.image_handles),

@@ -127,6 +127,7 @@ pub mod coordinate;
 #[cfg(test)]
 mod cursor_end_tests;
 pub mod custody;
+mod deleted_fonso;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos", windows),
     feature = "desk-probe"
@@ -3095,6 +3096,7 @@ type RouteTestHandler =
 pub struct Planes {
     agent_data: Arc<agent_data::Participant>,
     catalog: Option<Arc<ability_catalog::Consumer>>,
+    deleted_fonsos: Arc<deleted_fonso::Ended>,
     permission_setup: Arc<permission_setup::Signals>,
     mail_address: Option<Arc<mail_address::MailWorker>>,
     #[cfg(test)]

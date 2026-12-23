@@ -1,0 +1,121 @@
+//! Remove every row of an agent that no longer exists. Its id never comes
+//! back, so rows of other computers and expired ones go too.
+
+use std::collections::BTreeSet;
+
+use super::{
+    lock, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState, LegacyGrantStores,
+};
+use crate::deleted_fonso::Counts;
+
+impl AgentGrants {
+    /// Every agent that a readable grant file names.
+    pub(crate) fn agents_with_rows(&self) -> BTreeSet<String> {
+        let mut agents = BTreeSet::new();
+        if let Ok(stored) = self.state.lock().stored() {
+            agents.extend(
+                stored
+                    .grants
+                    .iter()
+                    .map(|row| row.holder.agent_id().to_owned()),
+            );
+        }
+        agents.extend(lock(&self.app_approval_exceptions).agents());
+        if let Some(legacy) = &self.legacy {
+            legacy.collect_agents(&mut agents);
+        }
+        agents
+    }
+
+    /// Remove the agent's rows from all grant files and refuse every later one.
+    /// `counts` has what is durably gone, also when a later file fails.
+    pub(crate) fn remove_agent(
+        &self,
+        agent: &str,
+        counts: &mut Counts,
+    ) -> Result<(), AgentGrantStoreError> {
+        // The same order as a person's removal: first the registry of running
+        // uses, then the grants.
+        let _active = lock(&self.active);
+        let mut state = self.state.write();
+        // An answer that is waiting for this lock must not add a row afterwards.
+        lock(&self.ended).insert(agent.to_owned());
+        self.recover_for_write(&mut state)?;
+        let mut next = state.stored().as_ref().map_err(Clone::clone)?.clone();
+        let before = next.grants.len();
+        next.grants.retain(|row| row.holder.agent_id() != agent);
+        let removed = before - next.grants.len();
+        if removed > 0 {
+            self.publish(&mut state, next, self.now_ms(), &[], None)?;
+            counts.add("agent_grants", removed);
+        }
+        // The exceptions go last. Without them a setting could grant an app.
+        let removed = lock(&self.app_approval_exceptions).remove_agent(agent)?;
+        counts.add("app_approval_exceptions", removed);
+        match &self.legacy {
+            Some(legacy) => legacy.remove_agent(agent, counts),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `next` has a new row for an agent that no longer exists.
+    pub(super) fn adds_ended_agent(&self, state: &GrantState, next: &AgentGrantStoreState) -> bool {
+        let ended = lock(&self.ended);
+        next.grants.iter().any(|row| {
+            ended.contains(row.holder.agent_id())
+                && !state
+                    .stored()
+                    .as_ref()
+                    .is_ok_and(|current| current.grants.contains(row))
+        })
+    }
+}
+
+/// These files are read only until `agent-grants.json` exists, but they stay on
+/// the disk with their rows.
+impl LegacyGrantStores {
+    fn collect_agents(&self, agents: &mut BTreeSet<String>) {
+        for storage in [&self.browser, &self.user_browser] {
+            if let Ok(state) = storage.load() {
+                agents.extend(state.grants.into_iter().map(|row| row.agent_id));
+            }
+        }
+        if let Ok(state) = self.apps.load() {
+            agents.extend(state.records.into_iter().map(|row| row.agent_project_id));
+        }
+    }
+
+    fn remove_agent(&self, agent: &str, counts: &mut Counts) -> Result<(), AgentGrantStoreError> {
+        for (store, storage) in [
+            ("browser", &self.browser),
+            ("user_browser", &self.user_browser),
+        ] {
+            let failed = |error: crate::browser_standing_grants::StandingGrantStoreError| {
+                legacy(store, error)
+            };
+            let mut state = storage.load().map_err(failed)?;
+            let before = state.grants.len();
+            state.grants.retain(|row| row.agent_id != agent);
+            if state.grants.len() != before {
+                storage.save(&state).map_err(failed)?;
+                counts.add("browser_standing_grants", before - state.grants.len());
+            }
+        }
+        let failed = |error: crate::computer_grants::GrantStoreError| legacy("apps", error);
+        let mut state = self.apps.load().map_err(failed)?;
+        let before = state.records.len();
+        state.records.retain(|row| row.agent_project_id != agent);
+        if state.records.len() != before {
+            self.apps.save(&state).map_err(failed)?;
+            counts.add("computer_grants", before - state.records.len());
+        }
+        Ok(())
+    }
+}
+
+fn legacy(store: &'static str, error: impl std::fmt::Display) -> AgentGrantStoreError {
+    AgentGrantStoreError::Legacy {
+        store,
+        detail: error.to_string(),
+    }
+}

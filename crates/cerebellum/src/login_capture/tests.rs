@@ -23,6 +23,7 @@ use crate::computer_grants::{AlwaysOpenRoute, LoginCapability, QuestionCarrier};
 
 #[cfg(unix)]
 mod cleanup_tests;
+mod navigate_tests;
 
 fn accepted() -> AcceptedBindFacts {
     AcceptedBindFacts::from_bind(

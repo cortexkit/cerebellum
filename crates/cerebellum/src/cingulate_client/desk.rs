@@ -1350,6 +1350,45 @@ impl ConsentDesk {
         self.save()
     }
 
+    /// The agents that have a card here whose session hasn't ended.
+    pub(crate) fn agents_with_cards(&self) -> BTreeSet<String> {
+        lock(&self.registry)
+            .values()
+            .filter(|card| !card.lifecycle.ended)
+            .filter_map(|card| card.lifecycle.agent_id.clone())
+            .collect()
+    }
+
+    /// End the sessions in which cards were raised for an agent that no longer
+    /// exists, as [`Self::forget_session`] does for one. A session that also
+    /// has another agent's card is left alone. Returns how many cards were open.
+    pub(crate) fn forget_agent(&self, agent: &str) -> Result<usize, String> {
+        let (sessions, open) = {
+            let registry = lock(&self.registry);
+            let of = |card: &RaisedCard| card.lifecycle.agent_id.as_deref() == Some(agent);
+            let mut sessions: BTreeSet<_> = registry
+                .values()
+                .filter(|card| of(card) && !card.lifecycle.ended)
+                .map(|card| card.session.clone())
+                .collect();
+            for card in registry.values() {
+                if card.lifecycle.agent_id.is_some() && !of(card) {
+                    sessions.remove(&card.session);
+                }
+            }
+            let open = registry
+                .values()
+                .filter(|card| of(card) && sessions.contains(&card.session))
+                .filter(|card| !card.lifecycle.answered && !card.applied)
+                .count();
+            (sessions, open)
+        };
+        for session in &sessions {
+            self.forget_session(session)?;
+        }
+        Ok(open)
+    }
+
     #[cfg(test)]
     pub(crate) fn has_single_use_approvals(&self) -> bool {
         !lock(&self.single_use).approvals.is_empty()
