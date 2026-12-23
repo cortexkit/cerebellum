@@ -231,6 +231,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             card_picks: true,
             card_presence: true,
             transient_preview_once: true,
+            option_presence: false,
             deny_revoke_check: false,
             answer_uptime: true,
         },

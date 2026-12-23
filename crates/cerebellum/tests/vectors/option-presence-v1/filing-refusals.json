@@ -1,0 +1,209 @@
+{
+  "false": {
+    "method": "consent.request",
+    "params": {
+      "default": "deny",
+      "expires_in_ms": 60000,
+      "facts": [],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Send",
+          "once": true
+        },
+        {
+          "effect": "grant",
+          "id": "always_exact",
+          "label": "Always allow emails to zoe@example.com",
+          "require_presence": false
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't send"
+        }
+      ],
+      "prompt": "Send this email with Gmail?",
+      "scope": {
+        "operation": "gmail.send"
+      },
+      "target": {
+        "kind": "app",
+        "label": "Gmail"
+      },
+      "title": "Send email with Gmail",
+      "transient_preview": {
+        "complete": true,
+        "label": "Email",
+        "text": "To: \"Zoë Example\" <zoe@example.com>\nSubject: Café on Friday\n\n\tHi Zoë,\n\tSee you at \"Le Café\" — 10:00 ☕\n\t— Ana\n"
+      },
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "options[].require_presence must be true or omitted"
+      }
+    },
+    "route": "requester"
+  },
+  "not_boolean": {
+    "method": "consent.request",
+    "params": {
+      "default": "deny",
+      "expires_in_ms": 60000,
+      "facts": [],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Send",
+          "once": true
+        },
+        {
+          "effect": "grant",
+          "id": "always_exact",
+          "label": "Always allow emails to zoe@example.com",
+          "require_presence": "true"
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't send"
+        }
+      ],
+      "prompt": "Send this email with Gmail?",
+      "scope": {
+        "operation": "gmail.send"
+      },
+      "target": {
+        "kind": "app",
+        "label": "Gmail"
+      },
+      "title": "Send email with Gmail",
+      "transient_preview": {
+        "complete": true,
+        "label": "Email",
+        "text": "To: \"Zoë Example\" <zoe@example.com>\nSubject: Café on Friday\n\n\tHi Zoë,\n\tSee you at \"Le Café\" — 10:00 ☕\n\t— Ana\n"
+      },
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "options[].require_presence must be true or omitted"
+      }
+    },
+    "route": "requester"
+  },
+  "on_decline": {
+    "method": "consent.request",
+    "params": {
+      "default": "deny",
+      "expires_in_ms": 60000,
+      "facts": [],
+      "kind": "consent",
+      "late_execution": "execute",
+      "material_damage": true,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Send",
+          "once": true
+        },
+        {
+          "effect": "grant",
+          "id": "always_exact",
+          "label": "Always allow emails to zoe@example.com",
+          "require_presence": true
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't send",
+          "require_presence": true
+        }
+      ],
+      "prompt": "Send this email with Gmail?",
+      "scope": {
+        "operation": "gmail.send"
+      },
+      "target": {
+        "kind": "app",
+        "label": "Gmail"
+      },
+      "title": "Send email with Gmail",
+      "transient_preview": {
+        "complete": true,
+        "label": "Email",
+        "text": "To: \"Zoë Example\" <zoe@example.com>\nSubject: Café on Friday\n\n\tHi Zoë,\n\tSee you at \"Le Café\" — 10:00 ☕\n\t— Ana\n"
+      },
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "options[].require_presence requires effect grant"
+      }
+    },
+    "route": "requester"
+  },
+  "on_other_kind": {
+    "method": "consent.request",
+    "params": {
+      "default": "deny",
+      "expires_in_ms": 60000,
+      "facts": [],
+      "kind": "package",
+      "late_execution": "execute",
+      "material_damage": true,
+      "on_expiry": "deny",
+      "options": [
+        {
+          "effect": "grant",
+          "id": "approve",
+          "label": "Send"
+        },
+        {
+          "effect": "grant",
+          "id": "always_exact",
+          "label": "Always allow emails to zoe@example.com",
+          "require_presence": true
+        },
+        {
+          "effect": "decline",
+          "id": "deny",
+          "label": "Don't send"
+        }
+      ],
+      "prompt": "Send this email with Gmail?",
+      "scope": {
+        "operation": "gmail.send"
+      },
+      "target": {
+        "kind": "app",
+        "label": "Gmail"
+      },
+      "title": "Send email with Gmail",
+      "urgency": "normal"
+    },
+    "reply": {
+      "error": {
+        "code": "elicitation_invalid_request",
+        "message": "options[].require_presence requires consent kind"
+      }
+    },
+    "route": "requester"
+  }
+}

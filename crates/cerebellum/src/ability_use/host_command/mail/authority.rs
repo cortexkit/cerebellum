@@ -232,7 +232,7 @@ fn mark_failure(cause: MutationDenied) -> Refusal {
     })
 }
 
-fn check_cutoff(cutoff: Instant) -> Result<(), Refusal> {
+pub(super) fn check_cutoff(cutoff: Instant) -> Result<(), Refusal> {
     if Instant::now() >= cutoff {
         Err(Refusal::new("expired"))
     } else {

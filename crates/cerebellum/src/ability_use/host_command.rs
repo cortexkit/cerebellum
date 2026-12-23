@@ -296,9 +296,7 @@ where
     #[cfg(not(any(mail_command_worker, all(test, mail_reviewed))))]
     let _ = sends;
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    let review = send
-        .as_ref()
-        .map(|send| (Arc::clone(&send.review_id), Arc::clone(&send.card_notes)));
+    let card = send.as_ref().map(|send| send.card.clone());
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.management.email_rules.leftovers,
@@ -350,9 +348,11 @@ where
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                review_id: review.as_ref().and_then(|(id, _)| id.get().cloned()),
+                review_id: card.as_ref().and_then(|card| card.review_id.get().cloned()),
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                card_notes: review.and_then(|(_, notes)| notes.get().cloned()),
+                card_notes: card.as_ref().and_then(|card| card.notes.get().cloned()),
+                #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+                card_rule: card.and_then(|card| card.rule.get().cloned()),
                 ..worker_audit
             };
             let recorded = worker_audit
@@ -362,13 +362,19 @@ where
             outcome.reply(recorded)
         })
         .await;
-    match reply {
+    #[allow(unused_mut, reason = "only a build with the Mail worker changes it")]
+    let mut reply = match reply {
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect even without its audit row.
         Err(_) if call.gate.witness.committed() => Outcome::Uncertain.reply(false),
         Err(_) => Err(refusal("internal_error")),
+    };
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    if let Ok(body) | Err(Failure::Reply(body)) = &mut reply {
+        call.gate.rule_save.disclose(body);
     }
+    reply
 }
 
 async fn run_adapter(_context: Context, _args: CommandArgs) -> Outcome {

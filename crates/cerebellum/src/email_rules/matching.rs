@@ -77,7 +77,7 @@ pub(crate) enum Refusal {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReviewState {
+pub(super) enum ReviewState {
     Open,
     Withdrawn,
     Approved,
@@ -95,6 +95,10 @@ impl Review {
         &self.id
     }
 
+    pub(super) fn belongs_to(&self, pending: &PendingReview) -> bool {
+        pending.state.subscribe().same_channel(&self.state)
+    }
+
     pub(crate) async fn withdrawn(&mut self) {
         let _ = self
             .state
@@ -107,7 +111,7 @@ pub(super) struct PendingReview {
     agent_id: String,
     computer: ComputerId,
     mail_account_id: String,
-    state: watch::Sender<ReviewState>,
+    pub(super) state: watch::Sender<ReviewState>,
 }
 
 impl State {
@@ -355,8 +359,8 @@ impl Store {
 }
 
 pub(crate) struct CommitRules<'a> {
-    state: tokio::sync::MutexGuard<'a, State>,
-    rows: Result<Vec<Rule>, Refusal>,
+    pub(super) state: tokio::sync::MutexGuard<'a, State>,
+    pub(super) rows: Result<Vec<Rule>, Refusal>,
 }
 
 pub(crate) struct MarkedRules {
@@ -398,7 +402,7 @@ impl CommitRules<'_> {
             Path::Covered(_) => Err(Refusal::Withdrawn),
             Path::Review(review) => {
                 let pending = self.pending_review(scope, computer, review.id())?;
-                if !pending.state.subscribe().same_channel(&review.state) {
+                if !review.belongs_to(pending) {
                     return Err(Refusal::Withdrawn);
                 }
                 if pending.state.send_if_modified(|state| {
@@ -460,7 +464,7 @@ impl CommitRules<'_> {
         })
     }
 
-    fn live_allows(
+    pub(super) fn live_allows(
         &self,
         scope: SendScope<'_>,
         expected: &ComputerId,
@@ -473,7 +477,7 @@ impl CommitRules<'_> {
         matching_allows(self.rows.as_ref().map_err(|error| *error)?, scope, computer)
     }
 
-    fn pending_review(
+    pub(super) fn pending_review(
         &self,
         scope: SendScope<'_>,
         computer: &ComputerId,

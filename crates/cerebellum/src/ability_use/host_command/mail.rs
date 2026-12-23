@@ -32,7 +32,11 @@ use cerebellum_ability::{
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::mail_handoffs::Token;
+use crate::{
+    email_rules::{LiveAccount, ReviewedAccount},
+    mail_handoffs::Token,
+    mail_rule_save,
+};
 
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
@@ -157,7 +161,18 @@ impl Refusal {
         if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
             reply["retryable"] = json!(true);
         }
-        if let Some(command) = self.residual {
+        if self.code == "rule_not_saved" {
+            reply["message"] = json!(mail_rule_save::NOT_SAVED);
+            if self.cause == Some("automation_permission_required") {
+                reply["message"] = json!(format!(
+                    "{} {}",
+                    mail_rule_save::NOT_SAVED,
+                    crate::email_rules::AUTOMATION_PERMISSION_REMEDY
+                ));
+            }
+        } else if self.code == "save_unconfirmed" {
+            reply["message"] = json!(mail_rule_save::UNCONFIRMED);
+        } else if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
             reply["message"] = match self.told {
                 Some(told) => json!(format!("{told} {DRAFT_MAY_BE_LEFT}")),
@@ -215,10 +230,13 @@ struct Account {
     addresses: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Sender {
     account_id: String,
     address: String,
     inferred: bool,
+    /// Whether the accounts read at the start allow a rule for this sender.
+    can_have_rule: bool,
 }
 
 fn enabled_accounts<'a>(
@@ -264,11 +282,34 @@ impl Sender {
         } else {
             sole_sender(accounts).ok_or_else(|| Refusal::new("sender_unresolved"))?
         };
-        Ok(Self {
+        let mut sender = Self {
             account_id: account.id.clone(),
             address: address.to_owned(),
             inferred: from.is_none(),
-        })
+            can_have_rule: false,
+        };
+        sender.can_have_rule = sender.may_have_rule(accounts);
+        Ok(sender)
+    }
+
+    /// The comparison that the Permissions page makes before it saves a rule.
+    /// It is stricter than the one for a send: no other account may have the
+    /// address, not even a disabled one.
+    fn may_have_rule(&self, accounts: &[Account]) -> bool {
+        let live: Vec<_> = accounts
+            .iter()
+            .map(|account| LiveAccount {
+                id: &account.id,
+                enabled: account.enabled,
+                addresses: &account.addresses,
+            })
+            .collect();
+        ReviewedAccount {
+            mail_account_id: self.account_id.clone(),
+            addresses: vec![self.address.clone()],
+        }
+        .changed_addresses(&live)
+        .is_empty()
     }
 
     fn check(&self, accounts: &[Account]) -> Result<(), Refusal> {
@@ -363,7 +404,7 @@ trait Adapter: Send + 'static {
     /// The Save or Send that carries out what the person allowed.
     const COMMIT_TIMEOUT: Duration;
 
-    /// Held from before the clean-up of old temporary signatures until this
+    /// Held from before the save of a rule and the clean-up of old temporary signatures until this
     /// call's own is deleted and Mail was asked again, and while they are
     /// removed outside a call. Everything that uses the same Mail shares it.
     fn text_lock(&self) -> Arc<Mutex<()>>;
@@ -544,12 +585,21 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         Sender::resolve(&accounts, self.draft.from())
     }
 
-    fn construct(&mut self, context: &Context, sender: &Sender) -> Result<Vec<Account>, Refusal> {
+    /// `before_make` runs once no other call or try uses Mail's signatures. Only
+    /// after it has succeeded is anything written in Mail.
+    fn construct(
+        &mut self,
+        context: &Context,
+        sender: &Sender,
+        before_make: impl FnOnce(&mut Self) -> Result<(), Refusal>,
+    ) -> Result<Vec<Account>, Refusal> {
         let check_before_make = || {
             context.check_pre_make()?;
             context.check_before_write()
         };
-        self.make_and_set(sender, check_before_make, || context.check_before_write())?;
+        self.make_and_set(sender, check_before_make, before_make, || {
+            context.check_before_write()
+        })?;
         context.check_running()?;
         self.read_back(sender)?;
         context.check_running()?;
@@ -565,14 +615,14 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         &mut self,
         sender: &Sender,
         check_before_make: impl Fn() -> Result<(), Refusal>,
+        before_make: impl FnOnce(&mut Self) -> Result<(), Refusal>,
         check_before_write: impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         check_before_make()?;
         let lock = self.adapter.text_lock();
-        // When this ends, too little time is left for making the message.
-        let cutoff = self.budget.cutoff(Self::COMMIT_RESERVE + A::MAKE_TIMEOUT);
-        let _held = hold(&lock, cutoff, &check_before_make)?;
+        let _held = hold(&lock, self.make_cutoff(), &check_before_make)?;
         check_before_make()?;
+        before_make(self)?;
         // Before the message is made, because Mail can't be made to forget it.
         let expected = self.temporary.leftovers.expect().map_err(|_| Refusal {
             note_not_written: true,
@@ -617,6 +667,11 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         // After the sender, because Mail may put in the signature of the
         // sender's account when the sender changes.
         self.put_text(expected, &check_before_write)
+    }
+
+    /// When this ends, too little time is left for making the message.
+    fn make_cutoff(&self) -> Instant {
+        self.budget.cutoff(Self::COMMIT_RESERVE + A::MAKE_TIMEOUT)
     }
 
     /// A Make that is stopped early would leave a draft for nothing.
@@ -721,7 +776,7 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
-            let accounts = work.construct(&prepare_context, &sender)?;
+            let accounts = work.construct(&prepare_context, &sender, |_| Ok(()))?;
             Ok((sender, accounts))
         });
         (work, prepared)

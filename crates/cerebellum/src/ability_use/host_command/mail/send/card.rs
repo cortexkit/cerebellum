@@ -3,15 +3,20 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, time::Instant};
 
-use crate::cingulate_client::{
-    desk::ConsentDesk,
-    live_call::LiveCall,
-    route::{CallError, CingulateRoute},
-    wire::{self, CardState, Record, RefusalCode},
+use crate::{
+    cingulate_client::{
+        desk::ConsentDesk,
+        live_call::LiveCall,
+        route::{CallError, CingulateRoute},
+        wire::{self, CardState, Record, RefusalCode},
+    },
+    consent_card::MAX_OPTION_LABEL_CHARS,
 };
 
 use super::{MailDraft, Refusal};
 
+const APPROVE: &str = "approve";
+const ALWAYS: &str = "always_exact";
 const MAX_PREVIEW_BYTES: usize = 81_920;
 const AWAIT_MS: u64 = 1_000;
 
@@ -71,26 +76,42 @@ impl Card {
     };
 }
 
+/// The words of the answer that saves a rule for `recipient`, or `None` when
+/// the whole address doesn't fit. A shortened one could look like another.
+/// This is the only place that words it.
+pub(super) fn always_label(recipient: &str) -> Option<String> {
+    let label = format!("Always allow emails to {recipient}");
+    (label.chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
+}
+
 /// The card names no Fonso in its own text. Browser and Computer Use knows
 /// only the Fonso's internal id, and the apps already name the asking Fonso
 /// in the card's header from the verified subject Approvals serves.
 pub(super) struct Preview {
     pub(super) review_id: String,
     pub(super) text: String,
+    /// The label of the answer that saves a rule, when the card offers it.
+    pub(super) always: Option<String>,
 }
 
 impl Preview {
     fn render(self, card: &Card, expires_in_ms: u64) -> Value {
+        let mut options = vec![json!({
+            "id": APPROVE, "label": card.send, "effect": "grant", "once": true
+        })];
+        if let Some(label) = self.always {
+            options.push(json!({
+                "id": ALWAYS, "label": label, "effect": "grant", "require_presence": true
+            }));
+        }
+        options.push(json!({"id": "deny", "label": card.decline, "effect": "decline"}));
         let mut request = json!({
             "kind": "consent",
             "title": card.title,
             "prompt": card.prompt,
             "target": {"kind": "app", "label": "Apple Mail"},
             "scope": {"operation": card.operation},
-            "options": [
-                {"id": "approve", "label": card.send, "effect": "grant", "once": true},
-                {"id": "deny", "label": card.decline, "effect": "decline"},
-            ],
+            "options": options,
             "default": "deny", "on_expiry": "deny", "urgency": "high",
             "material_damage": true, "late_execution": "notify_only",
             "requester_ref": self.review_id, "expires_in_ms": expires_in_ms,
@@ -131,7 +152,31 @@ pub(super) async fn open(
     Ok(route)
 }
 
-type Decision = oneshot::Receiver<Result<oneshot::Sender<()>, Refusal>>;
+/// What a granting answer allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
+    /// This email only.
+    Once,
+    /// A rule for this sender and recipient, and then this email.
+    Always,
+}
+
+/// The answer, and the channel that says it was applied.
+pub(super) type Granted = (Grant, oneshot::Sender<()>);
+type Decision = oneshot::Receiver<Result<Granted, Refusal>>;
+
+/// An answer that saves a rule counts only on a card that offered it, and only
+/// with the device check that Approvals recorded with it.
+fn grant(record: &Record, always_offered: bool) -> Option<Grant> {
+    if record.state != CardState::Answered {
+        return None;
+    }
+    match record.answered_choice_id.as_deref()? {
+        APPROVE => Some(Grant::Once),
+        ALWAYS if always_offered && record.raw["presence"] == "verified" => Some(Grant::Always),
+        _ => None,
+    }
+}
 
 pub(super) fn file(
     mut route: Box<dyn CingulateRoute>,
@@ -156,6 +201,7 @@ pub(super) fn file(
             return;
         }
         let review_id = preview.review_id.clone();
+        let always_offered = preview.always.is_some();
         let filed = route
             .call(wire::CONSENT_REQUEST, preview.render(&card, millis))
             .await;
@@ -172,7 +218,16 @@ pub(super) fn file(
                 return;
             }
         };
-        if wait(&mut *route, &id, &review_id, expires, answer).await {
+        if wait(
+            &mut *route,
+            &id,
+            &review_id,
+            always_offered,
+            expires,
+            answer,
+        )
+        .await
+        {
             let _ = route
                 .call(wire::CONSENT_WITHDRAW, wire::id_params(&id))
                 .await;
@@ -186,8 +241,9 @@ async fn wait(
     route: &mut dyn CingulateRoute,
     id: &str,
     review_id: &str,
+    always_offered: bool,
     expires: Instant,
-    mut answer: oneshot::Sender<Result<oneshot::Sender<()>, Refusal>>,
+    mut answer: oneshot::Sender<Result<Granted, Refusal>>,
 ) -> bool {
     loop {
         let remaining = expires
@@ -221,18 +277,18 @@ async fn wait(
                 return true;
             }
         };
+        if let Some(grant) = grant(&record, always_offered) {
+            let (registered, applied) = oneshot::channel();
+            // Only the invocation that owns the matching open review can
+            // turn this answer into approval. No other consumer sees it.
+            return answer.send(Ok((grant, registered))).is_err() || applied.await.is_err();
+        }
         match (record.state, record.answered_choice_id.as_deref()) {
             (CardState::Pending, _) => {
                 tokio::select! {
                     _ = answer.closed() => return true,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                 }
-            }
-            (CardState::Answered, Some("approve")) => {
-                let (registered, applied) = oneshot::channel();
-                // Only the invocation that owns the matching open review can
-                // turn this answer into approval. No other consumer sees it.
-                return answer.send(Ok(registered)).is_err() || applied.await.is_err();
             }
             (state, choice) => {
                 let (code, withdraw) = match (state, choice) {
@@ -267,6 +323,7 @@ fn send_card_names_mail_without_the_fonso_id_or_the_answering_device() {
     let card = Preview {
         review_id: "review".into(),
         text: "message".into(),
+        always: None,
     }
     .render(&Card::SEND, 10_000);
 
@@ -317,6 +374,7 @@ fn every_note_goes_into_one_fact_that_approvals_accepts() {
     let preview = Preview {
         review_id: "00000000000000000000000000000001".into(),
         text: "body".into(),
+        always: None,
     };
     let mut params = preview.render(&card, 10_000);
     let value = format!(

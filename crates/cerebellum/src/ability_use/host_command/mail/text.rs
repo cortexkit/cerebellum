@@ -73,7 +73,9 @@ fn temporary_name() -> Result<String, Refusal> {
 }
 
 /// Wait for the other calls and tries. A call holds the lock for the time of its
-/// events from the clean-up to the end of the text, about 17 seconds at most.
+/// events from the clean-up to the end of the text, about 17 seconds at most. A
+/// call that saves a rule first reads Mail's accounts and waits for the lock of
+/// the rules in that time, too.
 pub(super) fn hold<'a>(
     lock: &'a Mutex<()>,
     cutoff: Instant,

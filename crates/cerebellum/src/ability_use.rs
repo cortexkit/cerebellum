@@ -858,6 +858,9 @@ struct Audit {
     review_id: Option<String>,
     /// What the card told the person about an email that is being answered.
     card_notes: Option<Vec<&'static str>>,
+    /// The rule that the answer to this call's Mail card asked for: its id and
+    /// where it came from. Its addresses stay out of the audit.
+    card_rule: Option<(String, &'static str)>,
     setup_feature: Option<crate::permission_setup::Feature>,
     /// Set once Mail is about to be asked for one address.
     asked_mail: bool,
@@ -900,6 +903,10 @@ impl Audit {
         }
         if let Some(notes) = self.card_notes.as_ref().filter(|notes| !notes.is_empty()) {
             detail["card_notes"] = json!(notes);
+        }
+        if let Some((id, source)) = &self.card_rule {
+            detail["rule_id"] = json!(id);
+            detail["rule_source"] = json!(source);
         }
         if self.residual_message {
             detail["residual_message"] = json!(true);
