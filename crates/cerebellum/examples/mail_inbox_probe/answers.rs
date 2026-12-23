@@ -219,13 +219,13 @@ impl Probe {
                 Around::Move => {
                     let (mut twin, left_inbox) = (self.twin()?, Arc::clone(&left_inbox));
                     let (message_id, number) = (case.message_id.clone(), *number);
-                    Box::new(move |_| {
+                    Box::new(move |_: &Value| {
                         let left = twin.move_out(message_id, number).unwrap_or(false);
                         left_inbox.store(left, Ordering::Release);
                         left
                     })
                 }
-                _ => Box::new(|_| true),
+                _ => Box::new(|_: &Value| true),
             };
             // The same check as before every other sending of this program. It
             // is the last thing before the event, when nothing changes any more.
@@ -249,9 +249,9 @@ impl Probe {
             let status = answered.reply["result"]["status"].as_str();
             may_have_left += usize::from(matches!(status, Some("sent" | "uncertain")));
             seen["reply"] = answered.reply.clone();
-            seen["facts"] = answered
-                .card
-                .map_or(Value::Null, |card| card["facts"].clone());
+            if let Some(card) = answered.card {
+                self.line(format!("  the card besides the email: {}", card["facts"]))?;
+            }
             seen["took_ms"] = json!(answered.took.as_millis() as u64);
             seen["mail_ms"] = json!(in_mail.time.as_millis() as u64);
             seen["files"] = json!(in_mail.files);

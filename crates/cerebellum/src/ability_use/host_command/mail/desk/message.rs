@@ -2,6 +2,8 @@
 //! commands' own code. It leaves out what only a call of an agent has: the
 //! permission, the rules and the approval. The programs have their own checks.
 
+use std::sync::MutexGuard;
+
 use cerebellum_ability::app_command::{decode, AppCommand, CommandArgs};
 use cerebellum_macos::apple_mail::OutgoingMessage;
 

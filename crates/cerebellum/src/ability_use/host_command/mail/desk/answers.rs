@@ -145,16 +145,18 @@ impl Replies {
     #[cfg(not(test))]
     pub fn in_apple_mail(mail: &MailOfAddress) -> Result<Self, String> {
         let notes = cerebellum_core::journal::journal_data_path(crate::mail_replies::FILE)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("{error:?}"))?;
         let computer = email_rules::ComputerId::from_connected_devices_self("1".repeat(32))
             .ok_or("no made-up computer")?;
         let replies = Self::new(mail, email_rules::Store::production(), notes)?;
         let management = &replies.planes.management;
         let reader = email_rules::ComputerReader::made_up(computer);
         let _ = management.email_computer.set(reader);
-        // As the module does at its start.
-        let _entered = replies.runtime.enter();
-        super::super::remove_leftovers_at_start(&replies.planes);
+        {
+            // As the module does at its start.
+            let _entered = replies.runtime.enter();
+            super::super::remove_leftovers_at_start(&replies.planes);
+        }
         Ok(replies)
     }
 
@@ -359,7 +361,8 @@ mod in_mail {
         ) -> Result<(Answered, InMail), String> {
             let seen = Arc::<Mutex<Seen>>::default();
             let mail = Logged::watched(Arc::clone(&seen), before_send);
-            let run = move |context, request| send::run(context, request, mail);
+            let run =
+                move |context: Context, request: ReplyRequest| send::run(context, request, mail);
             let answered = self.answer_with(id, text, at_card, run)?;
             let mut seen = locked(&seen);
             let in_mail = InMail {

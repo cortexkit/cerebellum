@@ -828,10 +828,10 @@ class ExactReader(QuoteReader):
         super().handle_data(data)
 
     def shown(self, quoted):
-        return [_shown(line) for line in "".join(self.text[quoted]).split("\n")]
+        return [shown_line(line) for line in "".join(self.text[quoted]).split("\n")]
 
 
-def _shown(line):
+def shown_line(line):
     return line.replace("\u00a0", " ").strip(" ")
 
 
@@ -849,7 +849,7 @@ def _unwrapped(text, delsp):
     return lines + ([before] if before is not None else [])
 
 
-def _split_exactly(part, text):
+def split_exactly(part, text):
     """The lines a reader sees behind a quote mark or bar, and all others."""
     if part.get_content_type() == "text/html":
         reader = ExactReader()
@@ -862,15 +862,15 @@ def _split_exactly(part, text):
         lines = text.splitlines()
     # A line of the text itself may begin with the mark, so a line counts as
     # quoted only without the first one.
-    quoted = [_shown(line[1:]) for line in lines if line.startswith(">")]
-    return quoted, [_shown(line) for line in lines]
+    quoted = [shown_line(line[1:]) for line in lines if line.startswith(">")]
+    return quoted, [shown_line(line) for line in lines]
 
 
 def product_parts(case, mail):
     """For each text part: how many lines of the text are there as normal text,
     how many as a quote, how many of the normal ones have other spaces, and how
     many are missing."""
-    wanted = [_shown(line) for line in product_text(case).split("\n") if line.strip()]
+    wanted = [shown_line(line) for line in product_text(case).split("\n") if line.strip()]
     found = {}
     for part in mail.walk():
         kind = part.get_content_type()
@@ -881,7 +881,7 @@ def product_parts(case, mail):
             text = data.decode(part.get_content_charset("us-ascii"), "replace")
         except LookupError:
             text = data.decode("utf-8", "replace")
-        quoted, normal = _split_exactly(part, text)
+        quoted, normal = split_exactly(part, text)
         flat = {_flat(line) for line in normal}
         flat_quoted = {_flat(line) for line in quoted}
         state = {"normal": 0, "quoted": 0, "spaces": 0, "missing": 0}
@@ -1190,12 +1190,16 @@ class Store:
 
     def load_replies(self, mails=REPLY_MAILS):
         """Replace the inbox with the mails to reply to, the first one oldest."""
-        self.load(0)
         now = int(time.time())
-        for age, name in zip(range(len(mails), 0, -1), mails):
-            date = now - age * 600
-            raw = reply_mail(name, self.seed, date)
-            self.boxes["INBOX"].put(Stored(raw=raw, date=date), self.version)
+        ages = zip(range(len(mails), 0, -1), mails)
+        dated = [(name, now - age * 600) for age, name in ages]
+        self.load_whole((reply_mail(name, self.seed, date), date, ()) for name, date in dated)
+
+    def load_whole(self, mails):
+        """Replace the inbox with these mails: the bytes, date and flags of each."""
+        self.load(0)
+        for raw, date, flags in mails:
+            self.boxes["INBOX"].put(Stored(raw=raw, date=date, flags=flags), self.version)
 
     def mark(self):
         """From here on, `after_reply` counts what Mail puts into its folders."""
@@ -1251,13 +1255,31 @@ class Store:
             "mails": [source_facts(uid, m, m.plan.number in with_text) for uid, m in plans],
         }
 
-    def move_out(self, number=None):
+    def contents(self):
+        """What is in each folder, without the texts."""
+
+        def shown(mail):
+            fields = Part(mail.bytes()).fields
+            names = ("Message-ID", "In-Reply-To", "To", "Subject")
+            heads = {name: str(fields[name]) for name in names if name in fields}
+            return {"flags": sorted(mail.flags), **heads}
+
+        return {
+            name: [shown(mail) for mail in box.mails.values()] for name, box in self.boxes.items()
+        }
+
+    def move_out(self, number=None, message_id=None):
         inbox = self.boxes["INBOX"]
-        generated = {uid: mail.plan.number for uid, mail in inbox.mails.items() if mail.plan}
-        uid = max(uid for uid in generated if number in (None, generated[uid]))
-        mail = inbox.mails.pop(uid)
-        self.moved = self.boxes["Archive"].put(mail, self.changed())
-        return mail.plan.message_id
+        if message_id is not None:
+            found = [
+                uid
+                for uid, mail in inbox.mails.items()
+                if Part(mail.bytes()).fields.get("Message-ID", "").strip() == message_id
+            ]
+        else:
+            generated = {uid: mail.plan.number for uid, mail in inbox.mails.items() if mail.plan}
+            found = [uid for uid in generated if number in (None, generated[uid])]
+        self.moved = self.boxes["Archive"].put(inbox.mails.pop(max(found)), self.changed())
 
     def move_back(self):
         mail = self.boxes["Archive"].mails.pop(self.moved)
@@ -2212,13 +2234,22 @@ class Lab:
                 with open(path, "w", encoding="utf-8") as file:
                     json.dump(truth, file)
             elif command == "move-out":
-                self.store.move_out(request.get("number"))
+                self.store.move_out(request.get("number"), request.get("message_id"))
             elif command == "move-back":
                 self.store.move_back()
             elif command == "renumber":
                 self.store.renumber()
             elif command == "load-replies":
                 self.store.load_replies()
+            elif command == "load-whole":
+                # As a file, because a mail can be larger than a line may be.
+                with open(whole_path(self.folder), encoding="utf-8") as file:
+                    mails = json.load(file)
+                self.store.load_whole(
+                    (base64.b64decode(mail["raw"]), mail["date"], mail["flags"]) for mail in mails
+                )
+            elif command == "contents":
+                return self.store.contents()
             elif command == "load-texts":
                 self.store.load_replies(TEXT_MAILS)
             elif command == "smtp":
@@ -2246,6 +2277,11 @@ def truth_path(folder, name):
     if not re.fullmatch(r"[a-z0-9-]+", name):
         raise ValueError("a name has only small letters, digits and hyphens")
     return os.path.join(folder, "truth-%s.json" % name)
+
+
+def whole_path(folder):
+    """Where the mails for `load-whole` lie, each with its bytes in base64."""
+    return os.path.join(folder, "whole-mails.json")
 
 
 def ask(folder, request):
