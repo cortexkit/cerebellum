@@ -144,6 +144,9 @@ impl Admission {
         cutoff: Instant,
     ) -> Result<ChangeHandoff, Refusal> {
         let live = || !self.terminal.gate.stopped();
+        // Every save or removal of this grant holds the change store while it
+        // writes. So the grant that `check_call` checks below can't change
+        // until `changes` is dropped, after the handoff.
         let (changes, grant) = lock_permitted(&self.management, &self.grant, &self.attempt, &live)?;
         self.check_call(cutoff)?;
         let withdrawn = || Refusal::new("withdrawn");
@@ -177,39 +180,30 @@ impl Admission {
         if !by_rule {
             row["review_id"] = json!(self.review_id.get());
         }
-        let grants = self.management.ability_grants.as_ref();
-        let (agent, ability) = (&self.grant.agent_id, &self.grant.ability);
-        grants
-            .ok_or(Refusal::new("changes_unavailable"))?
-            .with_current_stamp(agent, ability, self.stamp, |unchanged| {
-                if !unchanged {
-                    return Err(withdrawn());
-                }
-                if let Some(journal) = journal {
-                    journal
-                        .commit_policy_event(super::super::journal_row(
-                            identity,
-                            row,
-                            "dispatch_committed",
-                        ))
-                        .map_err(|_| Refusal::new("internal_error"))?;
-                }
-                self.terminal.witness.mark_committed();
-                #[cfg(test)]
-                if let Some(run) = &self.management.ability_access_fixture.after_change_commit {
-                    run();
-                }
-                drain.while_checking_ready(|ready| {
-                    revocations_are_current(ready)?;
-                    // Writing the row took time.
-                    if Instant::now() >= cutoff {
-                        return Err(Refusal::new("expired"));
-                    }
-                    changes
-                        .hand_over(self.attempt, Some(&grant))
-                        .map_err(refused_attempt)
-                })
-            })
+        if let Some(journal) = journal {
+            journal
+                .commit_policy_event(super::super::journal_row(
+                    identity,
+                    row,
+                    "dispatch_committed",
+                ))
+                .map_err(|_| Refusal::new("internal_error"))?;
+        }
+        self.terminal.witness.mark_committed();
+        #[cfg(test)]
+        if let Some(run) = &self.management.ability_access_fixture.after_change_commit {
+            run();
+        }
+        drain.while_checking_ready(|ready| {
+            revocations_are_current(ready)?;
+            // Writing the row took time.
+            if Instant::now() >= cutoff {
+                return Err(Refusal::new("expired"));
+            }
+            changes
+                .hand_over(self.attempt, Some(&grant))
+                .map_err(refused_attempt)
+        })
     }
 
     /// Whether the call is still the one the change was admitted for.
