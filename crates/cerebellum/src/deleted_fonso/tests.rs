@@ -284,11 +284,15 @@ async fn add_rule(planes: &Planes, agent: &str, effect: Effect) -> Result<(), em
 fn save_browser(planes: &Planes, agent: &str) {
     use crate::profile::{stamped_bind_context, BindFacts, PrepareResult, ReleaseCause};
     use crate::profile::{DispatchCommitmentToken, InvocationToken, JournalReservationHandle};
-    let root = planes.management.existing_profiles().unwrap().unwrap();
-    let config = root.registry().config().clone();
-    let mut profiles =
-        ProfileLifecycle::open_with_config(root.registry().root().canonical_path(), config)
-            .unwrap();
+    let (root, config) = planes
+        .management
+        .with_existing_profiles(|registry| {
+            let root = registry.root().canonical_path().to_owned();
+            Ok((root, registry.config().clone()))
+        })
+        .unwrap()
+        .unwrap();
+    let mut profiles = ProfileLifecycle::open_with_config(root, config).unwrap();
     let context = stamped_bind_context(BindFacts {
         principal: "direct:agent".into(),
         conversation_key: format!("conversation of {agent}"),

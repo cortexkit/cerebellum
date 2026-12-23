@@ -87,18 +87,23 @@ impl ProfileRegistry {
         if !self.artifact_enabled() {
             return Err(RegistryError::InvalidTransition);
         }
+        let Some(record) = self.durable_record(project_id)? else {
+            return Ok(DurableDeletion::NoProfile);
+        };
+        require_deletable(project_id, &record)?;
+        // Looking at every process takes a while, and other Fonsos can't start
+        // a browser while the slot is held. The caller's custody keeps this
+        // Fonso from starting one meanwhile.
+        if !unused(&self.root.canonical_path().join(&record.target)) {
+            return Err(RegistryError::Conflict);
+        }
         let slot = self.acquire_slot_lock()?;
-        let Some(document) = self.read_document()? else {
-            return Ok(DurableDeletion::NoProfile);
-        };
-        let Some(record) = document.records.get(project_id) else {
-            return Ok(DurableDeletion::NoProfile);
-        };
-        require_deletable(project_id, record)?;
-        let renamed = self.move_out_of_profiles(record, unused, &mut after)?;
+        if self.durable_record(project_id)?.as_ref() != Some(&record) {
+            return Err(RegistryError::Conflict);
+        }
+        let renamed = self.move_out_of_profiles(&record, &mut after)?;
         self.remove_record_locked(project_id)?;
-        // Deleting a large folder takes a while, and other Fonsos can't start
-        // a browser while the slot is held.
+        // Deleting a large folder takes a while too.
         drop(slot);
         after(DeletionStep::RecordRemoved)?;
         let Some(renamed) = renamed else {
@@ -108,6 +113,12 @@ impl ProfileRegistry {
             Ok(()) => DurableDeletion::Deleted,
             Err(_) => DurableDeletion::FolderLeft,
         })
+    }
+
+    fn durable_record(&self, project_id: &str) -> Result<Option<RegistryRecord>, RegistryError> {
+        Ok(self
+            .read_document()?
+            .and_then(|mut document| document.records.remove(project_id)))
     }
 
     /// Delete the `.deleted-<random>` folders that an interrupted deletion left
@@ -177,10 +188,6 @@ fn is_deleted_name(name: &str) -> bool {
     })
 }
 
-fn in_use() -> RegistryError {
-    RegistryError::Untrustworthy(UntrustworthyRegistryReason::LockContentionWithoutOwnerProof)
-}
-
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FolderIdentity {
@@ -238,7 +245,6 @@ impl ProfileRegistry {
     fn move_out_of_profiles(
         &self,
         record: &RegistryRecord,
-        unused: impl FnOnce(&Path) -> bool,
         after: &mut impl FnMut(DeletionStep) -> io::Result<()>,
     ) -> Result<Option<Renamed>, RegistryError> {
         self.root.revalidate()?;
@@ -263,9 +269,6 @@ impl ProfileRegistry {
         };
         let identity = FolderIdentity::of(&held)?;
         self.require_own_folder(&held, identity)?;
-        if !unused(&self.root.canonical_path().join("profiles").join(name)) {
-            return Err(in_use());
-        }
         after(DeletionStep::Checked)?;
         rename_to_free_name((&profiles, name), (root, &removing))?;
         after(DeletionStep::SetAside)?;
@@ -347,7 +350,6 @@ impl ProfileRegistry {
     fn move_out_of_profiles(
         &self,
         record: &RegistryRecord,
-        unused: impl FnOnce(&Path) -> bool,
         after: &mut impl FnMut(DeletionStep) -> io::Result<()>,
     ) -> Result<Option<Renamed>, RegistryError> {
         self.root.revalidate()?;
@@ -363,9 +365,6 @@ impl ProfileRegistry {
         };
         self.check_profile_pin(record, &held)?;
         revalidate_windows_profile(&held).map_err(RootError::from)?;
-        if !unused(held.path()) {
-            return Err(in_use());
-        }
         after(DeletionStep::Checked)?;
         let identity = held.identity();
         let deleted = deleted_name()?;

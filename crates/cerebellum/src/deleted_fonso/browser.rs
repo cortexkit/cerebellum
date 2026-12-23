@@ -4,8 +4,7 @@ use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use super::Counts;
 use crate::{
-    management::ManagementPlane,
-    profile::deleted::DurableDeletion,
+    profile::{deleted::DurableDeletion, ProfileRegistry, RegistryError},
     profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks},
     scope_watch::ScopeKey,
     user_browser_bridge::{ClaimRelease, Route},
@@ -79,22 +78,15 @@ pub(super) async fn end_live_work(
 }
 
 pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
-    on_profiles(planes, |management| {
-        let profiles = management.existing_profiles().ok()??;
-        profiles.registry().durable_projects().ok()
-    })
-    .await
-    .unwrap_or_default()
+    on_profiles(planes, |registry| registry.durable_projects())
+        .await
+        .unwrap_or_default()
 }
 
 /// Delete the folders of a deletion that was interrupted after its Fonso was
 /// proven gone.
 pub(super) async fn finish_deletions(planes: &Planes) {
-    on_profiles(planes, |management| {
-        let profiles = management.existing_profiles().ok()??;
-        profiles.registry().finish_deletions().ok()
-    })
-    .await;
+    on_profiles(planes, |registry| registry.finish_deletions()).await;
 }
 
 /// Whether the Fonso has no browser profile here any more.
@@ -104,8 +96,8 @@ pub(super) async fn delete_profile(planes: &Planes, agent: &str, counts: &mut Co
         .browser_config
         .as_ref()
         .and_then(|config| config.executable_path.clone());
-    let deleted = on_profiles(planes, move |management| {
-        delete(management, &owned, executable.as_deref())
+    let deleted = on_profiles_or(planes, DurableDeletion::NoProfile, move |registry| {
+        delete(registry, &owned, executable.as_deref())
     })
     .await;
     match deleted {
@@ -117,33 +109,32 @@ pub(super) async fn delete_profile(planes: &Planes, agent: &str, counts: &mut Co
     true
 }
 
-/// `None` when anything about the profile is in doubt. It is then unchanged, or
-/// at a step from which the next attempt goes on.
+/// An error when anything about the profile is in doubt. It is then unchanged,
+/// or at a step from which the next attempt goes on.
 fn delete(
-    management: &ManagementPlane,
+    registry: &ProfileRegistry,
     agent: &str,
     executable: Option<&Path>,
-) -> Option<DurableDeletion> {
-    let Some(profiles) = management.existing_profiles().ok()? else {
-        return Some(DurableDeletion::NoProfile);
-    };
-    let registry = profiles.registry();
-    if !registry.durable_projects().ok()?.contains(agent) {
-        return Some(DurableDeletion::NoProfile);
+) -> Result<DurableDeletion, RegistryError> {
+    if !registry.durable_projects()?.contains(agent) {
+        return Ok(DurableDeletion::NoProfile);
     }
+    let taken = |_| RegistryError::Conflict;
     // A launch takes the same custody first. While a browser of this profile
     // runs, or couldn't be proven to have ended, it is taken.
-    let mut locks = ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).ok()?;
-    let holder = locks.mint_holder().ok()?;
-    let Ok(ProfileCustodyAcquisition::Acquired(claim)) =
-        locks.acquire(ProfileCustodyKey::durable(agent), holder)
+    let mut locks =
+        ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
+    let holder = locks.mint_holder().map_err(taken)?;
+    let ProfileCustodyAcquisition::Acquired(claim) = locks
+        .acquire(ProfileCustodyKey::durable(agent), holder)
+        .map_err(taken)?
     else {
-        return None;
+        return Err(RegistryError::Conflict);
     };
     let deleted =
         registry.delete_durable_for_good(agent, |folder| is_unused(folder, executable), |_| Ok(()));
     let _ = locks.release_exact(&claim);
-    deleted.ok()
+    deleted
 }
 
 #[cfg(unix)]
@@ -161,13 +152,23 @@ fn is_unused(_folder: &Path, _executable: Option<&Path>) -> bool {
     true
 }
 
-async fn on_profiles<T: Send + 'static>(
+async fn on_profiles<T: Default + Send + 'static>(
     planes: &Planes,
-    work: impl FnOnce(&ManagementPlane) -> Option<T> + Send + 'static,
+    work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError> + Send + 'static,
+) -> Option<T> {
+    on_profiles_or(planes, T::default(), work).await
+}
+
+/// `without` when there are no profiles here, `None` when the work failed.
+async fn on_profiles_or<T: Send + 'static>(
+    planes: &Planes,
+    without: T,
+    work: impl FnOnce(&ProfileRegistry) -> Result<T, RegistryError> + Send + 'static,
 ) -> Option<T> {
     let management = Arc::clone(&planes.management);
-    tokio::task::spawn_blocking(move || work(&management))
+    tokio::task::spawn_blocking(move || management.with_existing_profiles(work))
         .await
+        .ok()?
         .ok()
-        .flatten()
+        .map(|done| done.unwrap_or(without))
 }

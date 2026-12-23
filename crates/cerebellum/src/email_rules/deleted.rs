@@ -42,6 +42,9 @@ impl Store {
                 }
             }
             saved.map_err(AddError::ordinary)?;
+        } else if present {
+            // An earlier removal may have failed only at its last sync.
+            self.storage.sync_present_store()?;
         }
         Ok((removed.len(), self.handoffs.for_agent(agent)))
     }
