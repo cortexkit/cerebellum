@@ -139,7 +139,7 @@ fn mac() -> Mac {
     // offers changes without this switch.
     rig.management().ability_access_fixture.serve_changes = false;
     rig.turn_on();
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     Mac { rig, helper }
 }
 

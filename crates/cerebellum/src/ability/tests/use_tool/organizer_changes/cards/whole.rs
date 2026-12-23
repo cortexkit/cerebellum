@@ -15,7 +15,7 @@ fn next_saves(rig: &Rig, revision: u32) {
 
 async fn ready() -> Rig {
     let rig = rig();
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     rig.list(&[reminder("1", &[])]).await;
     next_saves(&rig, 1);
     rig
