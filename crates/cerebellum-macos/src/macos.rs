@@ -33,6 +33,8 @@ pub mod dock_overlay_probe {
 mod dock_overlay;
 #[path = "fronted_visibility.rs"]
 pub(crate) mod fronted_visibility;
+#[cfg(any(test, feature = "test-support"))]
+pub use fronted_visibility::ScriptedVisibility;
 pub use fronted_visibility::{
     DockExemption, FrontedVisibilityPrepareError, FrontedWindowProof, PreparedFrontedVisibility,
 };
