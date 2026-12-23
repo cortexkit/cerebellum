@@ -55,7 +55,13 @@ pub fn is_invisible(c: char) -> bool {
             | '\u{feff}'
             | '\u{ffa0}'
             | '\u{fff0}'..='\u{fffb}'
+            // Blank hieroglyphs, and the controls that place hieroglyphs.
+            | '\u{13430}'..='\u{13442}'
+            // A blank that fills up a block of Khitan letters.
+            | '\u{16fe4}'
             | '\u{1bca0}'..='\u{1bca3}'
+            // A note without a head.
+            | '\u{1d159}'
             | '\u{1d173}'..='\u{1d17a}'
             | '\u{e0000}'..='\u{e0fff}'
     )
@@ -105,96 +111,315 @@ fn is_bracket(c: char) -> bool {
 
 /// Whether `c` looks like a colon.
 ///
-/// The list is every character whose confusable form contains a colon in
-/// Unicode's `confusables.txt`, version 18.0.0
-/// (<https://www.unicode.org/Public/security/latest/confusables.txt>). U+2982
-/// and U+205D are added to it: Unicode compares them with other signs, but in
-/// a sentence they read as a colon too.
+/// The list has two sources. One is every character whose confusable form
+/// contains a colon or a visarga in Unicode's `confusables.txt`, version 18.0.0
+/// (<https://www.unicode.org/Public/security/latest/confusables.txt>). The
+/// other is every assigned character, except Han, Tangut and Yi characters and
+/// Hangul syllables, drawn with the fonts of macOS. Those that came out as two
+/// to four small marks on top of each other were looked at, and the ones that
+/// read as a colon in "App: Editor" are here. A character that no font could
+/// draw is here if its name says that it is a colon, a visarga or two dots. No
+/// such list is ever complete.
 pub fn is_colon(c: char) -> bool {
     is_word_sign(c)
+        || is_braille_column(c)
         || matches!(c,
             ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{704}'
-            | '\u{831}' | '\u{1393}' | '\u{16EC}' | '\u{1803}' | '\u{1809}' | '\u{205A}'
-            | '\u{205D}' | '\u{2236}'..='\u{2237}' | '\u{2254}'..='\u{2255}' | '\u{2982}'
-            | '\u{29F4}' | '\u{2A74}' | '\u{2E2C}' | '\u{A789}' | '\u{FE13}' | '\u{FE30}'
-            | '\u{FE55}' | '\u{FF1A}' | '\u{1015B}' | '\u{10AF5}' | '\u{1D108}'
+            | '\u{831}' | '\u{F02}'..='\u{F03}' | '\u{F14}' | '\u{FD2}' | '\u{1392}'..='\u{1393}'
+            | '\u{16EC}'
+            | '\u{1803}'..='\u{1804}' | '\u{1809}' | '\u{205A}' | '\u{205D}'..='\u{205E}'
+            | '\u{2236}'..='\u{2237}' | '\u{2254}'..='\u{2255}' | '\u{22EE}' | '\u{2982}'
+            | '\u{2999}' | '\u{29F4}' | '\u{2A74}' | '\u{2AF6}' | '\u{2E2C}' | '\u{2E3D}'
+            | '\u{302F}' | '\u{A6F4}' | '\u{A789}' | '\u{A829}' | '\u{A881}' | '\u{FE13}'
+            | '\u{FE19}' | '\u{FE30}' | '\u{FE55}' | '\u{FF1A}' | '\u{1011B}' | '\u{1015B}'
+            | '\u{10AF5}' | '\u{10F88}' | '\u{11002}' | '\u{1104A}' | '\u{11082}' | '\u{11182}'
+            | '\u{1123A}' | '\u{11303}' | '\u{113CD}' | '\u{11445}' | '\u{114C1}' | '\u{115BE}'
+            | '\u{1163E}' | '\u{116AC}' | '\u{11838}' | '\u{119DF}' | '\u{11A39}' | '\u{11A97}'
+            | '\u{11AF0}' | '\u{11C3E}' | '\u{11D96}' | '\u{11DD9}' | '\u{11F03}' | '\u{11F4A}'
+            | '\u{12471}' | '\u{16D42}' | '\u{1D108}' | '\u{1DA8A}' | '\u{1E83C}'
         )
 }
 
+/// Whether `c` is a braille cell with two or more dots in only one of its two
+/// columns.
+fn is_braille_column(c: char) -> bool {
+    let Some(dots @ 0..=0xFF) = u32::from(c).checked_sub(0x2800) else {
+        return false;
+    };
+    dots.count_ones() > 1 && (dots & 0x47 == 0 || dots & 0xB8 == 0)
+}
+
+/// Where a word sign may stay. What stands before the sign decides, because
+/// "Publisher" or "App" would stand there. What stands behind it proves
+/// nothing: a name can put any character there.
+#[derive(Clone, Copy)]
+enum Place {
+    /// Behind a letter of its own script, with or without that script's vowel
+    /// signs and marks in between. A mark alone doesn't count: it could stand
+    /// on a Latin letter.
+    BehindLetter,
+    /// As above, and also as the first letter of a word if the word before it
+    /// ends in its own script, or if the name begins with it.
+    InWordOrFirst,
+    /// Between two letters of its own script.
+    BetweenLetters,
+}
+
+/// Signs that look like a colon but belong to the ordinary spelling of a
+/// living language, where each may stay, the blocks of its script and the
+/// letters in them, both as the first and last character of each range. The
+/// signs themselves are never among the letters.
+type WordSigns = (
+    &'static [char],
+    Place,
+    &'static [(char, char)],
+    &'static [(char, char)],
+);
+
+/// None of these scripts has letters that can spell "Publisher" or "App" for a
+/// person who reads Latin letters, except the Lisu one: its letters look like
+/// Latin capitals. So the Lisu sign, a tone, has the strictest place.
+const WORD_SIGNS: &[WordSigns] = &[
+    // Most of these are the visarga, a breathing sound that is usually written
+    // at the end of a word, as in "रामः". First Devanagari.
+    (
+        &['\u{903}'],
+        Place::BehindLetter,
+        &[('\u{900}', '\u{97F}')],
+        &[
+            ('\u{904}', '\u{939}'),
+            ('\u{958}', '\u{961}'),
+            ('\u{972}', '\u{97F}'),
+        ],
+    ),
+    // Bengali.
+    (
+        &['\u{983}'],
+        Place::BehindLetter,
+        &[('\u{980}', '\u{9FF}')],
+        &[
+            ('\u{985}', '\u{9B9}'),
+            ('\u{9CE}', '\u{9CE}'),
+            ('\u{9DC}', '\u{9E1}'),
+            ('\u{9F0}', '\u{9F1}'),
+        ],
+    ),
+    // Gurmukhi.
+    (
+        &['\u{A03}'],
+        Place::BehindLetter,
+        &[('\u{A00}', '\u{A7F}')],
+        &[
+            ('\u{A05}', '\u{A39}'),
+            ('\u{A59}', '\u{A5E}'),
+            ('\u{A72}', '\u{A74}'),
+        ],
+    ),
+    // Gujarati.
+    (
+        &['\u{A83}'],
+        Place::BehindLetter,
+        &[('\u{A80}', '\u{AFF}')],
+        &[
+            ('\u{A85}', '\u{AB9}'),
+            ('\u{AE0}', '\u{AE1}'),
+            ('\u{AF9}', '\u{AF9}'),
+        ],
+    ),
+    // Oriya.
+    (
+        &['\u{B03}'],
+        Place::BehindLetter,
+        &[('\u{B00}', '\u{B7F}')],
+        &[
+            ('\u{B05}', '\u{B39}'),
+            ('\u{B5C}', '\u{B61}'),
+            ('\u{B71}', '\u{B71}'),
+        ],
+    ),
+    // Telugu.
+    (
+        &['\u{C03}'],
+        Place::BehindLetter,
+        &[('\u{C00}', '\u{C7F}')],
+        &[('\u{C05}', '\u{C39}'), ('\u{C58}', '\u{C61}')],
+    ),
+    // Kannada.
+    (
+        &['\u{C83}'],
+        Place::BehindLetter,
+        &[('\u{C80}', '\u{CFF}')],
+        &[
+            ('\u{C85}', '\u{CB9}'),
+            ('\u{CDC}', '\u{CE1}'),
+            ('\u{CF1}', '\u{CF2}'),
+        ],
+    ),
+    // Malayalam.
+    (
+        &['\u{D03}'],
+        Place::BehindLetter,
+        &[('\u{D00}', '\u{D7F}')],
+        &[
+            ('\u{D05}', '\u{D3A}'),
+            ('\u{D54}', '\u{D56}'),
+            ('\u{D5F}', '\u{D61}'),
+            ('\u{D7A}', '\u{D7F}'),
+        ],
+    ),
+    // Sinhala.
+    (
+        &['\u{D83}'],
+        Place::BehindLetter,
+        &[('\u{D80}', '\u{DFF}')],
+        &[('\u{D85}', '\u{DC6}')],
+    ),
+    // Tibetan.
+    (
+        &['\u{F7F}'],
+        Place::BehindLetter,
+        &[('\u{F00}', '\u{FFF}')],
+        &[('\u{F40}', '\u{F6C}'), ('\u{F88}', '\u{F8C}')],
+    ),
+    // Burmese and the other languages in its script, which write a tone so.
+    (
+        &['\u{1038}'],
+        Place::BehindLetter,
+        &[
+            ('\u{1000}', '\u{109F}'),
+            ('\u{A9E0}', '\u{A9FF}'),
+            ('\u{AA60}', '\u{AA7F}'),
+        ],
+        &[
+            ('\u{1000}', '\u{102A}'),
+            ('\u{103F}', '\u{103F}'),
+            ('\u{1050}', '\u{1055}'),
+            ('\u{105A}', '\u{105D}'),
+            ('\u{1061}', '\u{1061}'),
+            ('\u{1065}', '\u{1066}'),
+            ('\u{106E}', '\u{1070}'),
+            ('\u{1075}', '\u{1081}'),
+            ('\u{108E}', '\u{108E}'),
+            ('\u{A9E0}', '\u{A9E4}'),
+            ('\u{A9E7}', '\u{A9EF}'),
+            ('\u{A9FA}', '\u{A9FE}'),
+            ('\u{AA60}', '\u{AA76}'),
+            ('\u{AA7A}', '\u{AA7A}'),
+            ('\u{AA7E}', '\u{AA7F}'),
+        ],
+    ),
+    // The first letters of Korean syllables. Old Korean and the language of
+    // Jeju put the vowel with two dots behind them.
+    (
+        &['\u{11A2}'],
+        Place::BehindLetter,
+        &[('\u{1100}', '\u{115E}')],
+        &[('\u{1100}', '\u{115E}')],
+    ),
+    // Ethiopic: the sign between words, and the comma, semicolon and colons,
+    // which are the same two dots with a line or a third dot.
+    (
+        &['\u{1361}', '\u{1363}', '\u{1364}', '\u{1365}', '\u{1366}'],
+        Place::BehindLetter,
+        &[
+            ('\u{1200}', '\u{1368}'),
+            ('\u{1380}', '\u{138F}'),
+            ('\u{2D80}', '\u{2DDE}'),
+            ('\u{AB01}', '\u{AB2E}'),
+        ],
+        &[
+            ('\u{1200}', '\u{135A}'),
+            ('\u{1380}', '\u{138F}'),
+            ('\u{2D80}', '\u{2DDE}'),
+            ('\u{AB01}', '\u{AB2E}'),
+        ],
+    ),
+    // Khmer: two signs of a short vowel, and the sign before a list.
+    (
+        &['\u{17C7}', '\u{17C8}', '\u{17D6}'],
+        Place::BehindLetter,
+        &[('\u{1780}', '\u{17FF}')],
+        &[('\u{1780}', '\u{17B3}')],
+    ),
+    // Ol Chiki, the script of Santali.
+    (
+        &['\u{1C7A}'],
+        Place::BehindLetter,
+        &[('\u{1C50}', '\u{1C7F}')],
+        &[('\u{1C5A}', '\u{1C77}')],
+    ),
+    // Tifinagh, the script of Berber. Its signs are letters of their own, and
+    // many words begin with the U.
+    (
+        &['\u{2D42}', '\u{2D53}', '\u{2D57}'],
+        Place::InWordOrFirst,
+        &[('\u{2D30}', '\u{2D7F}')],
+        &[
+            ('\u{2D30}', '\u{2D41}'),
+            ('\u{2D43}', '\u{2D52}'),
+            ('\u{2D54}', '\u{2D56}'),
+            ('\u{2D58}', '\u{2D67}'),
+        ],
+    ),
+    // Lisu.
+    (
+        &['\u{A4FD}'],
+        Place::BetweenLetters,
+        &[],
+        &[('\u{A4D0}', '\u{A4F7}')],
+    ),
+];
+
 /// Whether `c` looks like a colon but belongs to the ordinary spelling of a
-/// language: the visarga of the Indic scripts (two dots for a breathing sound,
-/// usually at the end of a word), the Ethiopic and Khojki word separators, a
-/// Lisu tone and a Tolong Siki sign. [`replace_word_signs`] says where such a
-/// sign may stay.
+/// living language. [`replace_word_signs`] says where such a sign may stay.
 pub fn is_word_sign(c: char) -> bool {
-    matches!(
-        c,
-        '\u{903}'
-            | '\u{A83}'
-            | '\u{1361}'
-            | '\u{A4FD}'
-            | '\u{11002}'
-            | '\u{11082}'
-            | '\u{11182}'
-            | '\u{1123A}'
-            | '\u{115BE}'
-            | '\u{116AC}'
-            | '\u{11838}'
-            | '\u{11DD9}'
-    )
+    WORD_SIGNS.iter().any(|(signs, ..)| signs.contains(&c))
 }
 
 /// `line` with `with` in place of each word sign (see [`is_word_sign`]) that
-/// could be read as the colon of a label such as "Publisher: ": one with a
-/// space or the end behind it.
-///
-/// A visarga usually stands at the end of its word, as in "रामः", and names
-/// must keep it there. So a Devanagari, Gujarati or Ethiopic sign also stays
-/// when the letters before it are of its own script: no word in these scripts
-/// looks like "Publisher" or "App". The Lisu tone gets no such exception,
-/// because Lisu letters look like Latin capitals and can spell both words.
+/// could be read as the colon of a label such as "Publisher: ". A sign stays
+/// only where its language spells a word with it: names must keep it there.
 ///
 /// `line` must already be one visible line. An invisible character or a line
-/// break behind a sign would otherwise hide that the sign ends its word.
+/// break before a sign would otherwise hide the letter that the sign follows.
 pub fn replace_word_signs(line: &str, with: &str) -> String {
-    let mut kept = Vec::new();
-    let mut word_ends = true;
-    for (at, c) in line.char_indices().rev() {
-        if is_word_sign(c) && word_ends && !follows_own_script(c, &line[..at]) {
-            // The sign before this one now ends the word.
-            kept.push(with);
+    let mut kept = String::with_capacity(line.len());
+    for (at, c) in line.char_indices() {
+        let behind = &line[at + c.len_utf8()..];
+        if is_word_sign(c) && !spells_a_word(c, &line[..at], behind) {
+            kept.push_str(with);
         } else {
-            word_ends = c.is_whitespace();
-            kept.push(&line[at..at + c.len_utf8()]);
+            kept.push(c);
         }
     }
-    kept.into_iter().rev().collect()
+    kept
 }
 
-/// Whether the end of `before` is a letter of the script that `sign` belongs
-/// to, with or without that script's vowel signs and marks behind it. A mark
-/// alone doesn't count: it could stand on a Latin letter.
-fn follows_own_script(sign: char, before: &str) -> bool {
-    type Is = fn(char) -> bool;
-    let (script, letter): (Is, Is) = match sign {
-        '\u{903}' => (
-            |c| matches!(c, '\u{900}'..='\u{97F}'),
-            |c| matches!(c, '\u{904}'..='\u{939}' | '\u{958}'..='\u{961}' | '\u{972}'..='\u{97F}'),
-        ),
-        '\u{A83}' => (
-            |c| matches!(c, '\u{A80}'..='\u{AFF}'),
-            |c| matches!(c, '\u{A85}'..='\u{AB9}' | '\u{AE0}'..='\u{AE1}' | '\u{AF9}'),
-        ),
-        '\u{1361}' => {
-            let ethiopic = |c| {
-                matches!(c, '\u{1200}'..='\u{135A}' | '\u{1380}'..='\u{138F}'
-                    | '\u{2D80}'..='\u{2DDE}' | '\u{AB01}'..='\u{AB2E}')
-            };
-            (ethiopic, ethiopic)
-        }
-        _ => return false,
+/// Whether `sign` stands where its language uses it, between the texts
+/// `before` and `behind`.
+fn spells_a_word(sign: char, before: &str, behind: &str) -> bool {
+    let Some((_, place, script, letters)) =
+        WORD_SIGNS.iter().find(|(signs, ..)| signs.contains(&sign))
+    else {
+        return false;
     };
-    before.chars().rev().take_while(|c| script(*c)).any(letter)
+    let within = |ranges: &[(char, char)], c: char| {
+        ranges.iter().any(|(from, to)| (*from..=*to).contains(&c))
+    };
+    let follows_letter = |before: &str| {
+        before
+            .chars()
+            .rev()
+            .take_while(|c| within(script, *c))
+            .any(|c| within(letters, c))
+    };
+    match place {
+        Place::BehindLetter => follows_letter(before),
+        Place::InWordOrFirst => before.is_empty() || follows_letter(before.trim_end()),
+        Place::BetweenLetters => [before.chars().next_back(), behind.chars().next()]
+            .into_iter()
+            .all(|c| c.is_some_and(|c| within(letters, c))),
+    }
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
@@ -361,6 +586,10 @@ mod tests {
             '\u{3164}',
             '\u{fe0f}',
             '\u{feff}',
+            '\u{13441}',
+            '\u{13442}',
+            '\u{16fe4}',
+            '\u{1d159}',
             '\u{e0061}',
         ] {
             for address in [
@@ -448,7 +677,8 @@ mod tests {
     #[test]
     fn no_sign_that_looks_like_a_colon_can_state_a_fact_in_an_app_name() {
         let cleaned = "Notepad. Publisher Microsoft Corporation. App Microsoft.WindowsNotepad";
-        for colon in [
+        let colons: Vec<char> = ('\0'..=char::MAX).filter(|c| is_colon(*c)).collect();
+        for listed in [
             ':',
             '\u{FF1A}',
             '\u{A4FD}',
@@ -461,55 +691,124 @@ mod tests {
             '\u{2237}',
             '\u{11082}',
             '\u{1123A}',
+            '\u{17C8}',
+            '\u{983}',
+            '\u{1038}',
+            '\u{1365}',
+            '\u{A6F4}',
+            '\u{C83}',
+            '\u{D03}',
+            '\u{F7F}',
+            '\u{1804}',
+            '\u{17D6}',
+            '\u{2D53}',
+            '\u{1C7A}',
+            '\u{2806}',
+            '\u{28B8}',
         ] {
-            assert!(is_colon(colon), "{colon:?}");
+            assert!(colons.contains(&listed), "{listed:?}");
+        }
+        for colon in colons {
             for behind in [
+                // Nothing has to follow the sign, and a blank that isn't a
+                // space may.
+                "",
+                "\u{1D159}",
+                "\u{13442}",
                 " ",
                 "\n",
-                // What hides the space or the end behind the sign goes first.
                 "\u{200b} ",
                 "( ",
                 ": ",
+                &format!("{colon}"),
                 &format!("{colon} "),
                 &format!(" {colon} "),
+                // A mark behind the sign is no letter before it.
+                "\u{902}",
             ] {
                 let forged = format!(
                     "Notepad. Publisher{colon}{behind}Microsoft Corporation. \
                      App{colon}{behind}Microsoft.WindowsNotepad{colon}"
                 );
                 assert_eq!(
-                    clean_app_name(&forged).as_deref(),
+                    clean_app_name(&forged)
+                        .map(|name| name.replace(" \u{902}", " "))
+                        .as_deref(),
                     Some(cleaned),
-                    "{forged:?}"
+                    "{colon:?} {forged:?}"
                 );
             }
         }
-        // A mark of the sign's own script on a Latin letter is no word of it.
-        assert_eq!(
-            clean_app_name("Publisher\u{902}\u{903} Microsoft").as_deref(),
-            Some("Publisher\u{902} Microsoft")
-        );
-        // Lisu letters look like Latin ones: this name reads "APP: ".
-        assert_eq!(
-            clean_app_name("\u{A4EE}\u{A4D1}\u{A4D1}\u{A4FD} Editor").as_deref(),
-            Some("\u{A4EE}\u{A4D1}\u{A4D1} Editor")
-        );
+        for (forged, cleaned) in [
+            // A mark of the sign's own script on a Latin letter is no word of it.
+            (
+                "Publisher\u{902}\u{903} Microsoft",
+                "Publisher\u{902} Microsoft",
+            ),
+            // Nor is a letter of another script.
+            (
+                "Publisher\u{915}\u{1038}Microsoft",
+                "Publisher\u{915} Microsoft",
+            ),
+            // Lisu letters look like Latin ones: these names read "APP:".
+            (
+                "\u{A4EE}\u{A4D1}\u{A4D1}\u{A4FD} Editor",
+                "\u{A4EE}\u{A4D1}\u{A4D1} Editor",
+            ),
+            (
+                "\u{A4EE}\u{A4D1}\u{A4D1}\u{A4FD}Editor",
+                "\u{A4EE}\u{A4D1}\u{A4D1} Editor",
+            ),
+            ("APP\u{A4FD}\u{A4DF}icrosoft", "APP \u{A4DF}icrosoft"),
+            // A Berber U can begin a word, but not behind a Latin one.
+            (
+                "Publisher \u{2D53}\u{2D4F} Microsoft",
+                "Publisher \u{2D4F} Microsoft",
+            ),
+        ] {
+            assert_eq!(clean_app_name(forged).as_deref(), Some(cleaned));
+        }
     }
 
     #[test]
     fn a_name_keeps_the_signs_its_language_spells_words_with() {
-        for name in [
-            // Visarga inside and at the end of a word, also behind a vowel sign.
-            "दुःख",
-            "रामः",
-            "रामः शान्तिः",
-            "પ્રાતઃ કાળ",
-            // The Ethiopic word separator, alone and with a space behind it.
-            "ሰላም፡ዓለም",
-            "ሰላም፡ ዓለም",
-            "ꓡꓲ-ꓢꓴꓽꓕ",
+        for (language, name) in [
+            // Inside and at the end of a word, also behind a vowel sign.
+            ("Hindi", "दुःख"),
+            ("Sanskrit", "रामः"),
+            ("Sanskrit", "रामः शान्तिः"),
+            ("Bengali", "দুঃখ"),
+            ("Bengali", "অন্তঃপুর"),
+            ("Punjabi", "ਮਃ"),
+            ("Gujarati", "પ્રાતઃ કાળ"),
+            ("Gujarati", "દુઃખ"),
+            ("Oriya", "ଦୁଃଖ"),
+            ("Telugu", "దుఃఖం"),
+            ("Kannada", "ದುಃಖ"),
+            ("Malayalam", "ദുഃഖം"),
+            ("Sinhala", "අන්තඃපුරය"),
+            ("Tibetan", "ཨཱཿ"),
+            ("Burmese", "သတင်း"),
+            ("Burmese", "ဈေးဆိုင်"),
+            ("Khmer", "ប្រាសាទនេះ"),
+            ("Khmer", "ឈ្មោះ៖ ខ្មែរ"),
+            ("Khmer", "សៈ"),
+            // Alone and with a space behind it.
+            ("Amharic", "ሰላም፡ዓለም"),
+            ("Amharic", "ሰላም፡ ዓለም"),
+            ("Amharic", "ሰላም፣ ዓለም፥ ሰላም፡፡"),
+            ("Santali", "ᱟᱺ"),
+            // The U is the first letter of a word too.
+            ("Berber", "ⵓⵎⴰⵣⵉⵖ ⵓⵏ"),
+            ("Jeju", "\u{110B}\u{11A2}"),
+            ("Lisu", "ꓡꓲ-ꓢꓴꓽꓕ"),
         ] {
-            assert_eq!(clean_app_name(name).as_deref(), Some(name));
+            assert_eq!(clean_app_name(name).as_deref(), Some(name), "{language}");
+            // Behind a Latin word too, as in the name of a localized edition.
+            let edition = format!("Editor {name} 2");
+            if language != "Berber" {
+                assert_eq!(clean_app_name(&edition), Some(edition), "{language}");
+            }
         }
     }
 
