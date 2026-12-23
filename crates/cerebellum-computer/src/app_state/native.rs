@@ -148,6 +148,7 @@ fn convert_state(state: AxAppState) -> RawAppState {
             elements: state.limits_hit.elements,
             depth: state.limits_hit.depth,
             time: state.limits_hit.time,
+            focus: state.limits_hit.focus,
         },
     }
 }

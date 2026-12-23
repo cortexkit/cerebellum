@@ -612,7 +612,9 @@ fn flagged_focus(
             return Err(FocusRefusal::Secure);
         }
     }
-    if flagged.is_empty() && !read.is_complete() {
+    // An element that hides behind an unanswered question can be a password
+    // field that has the focus.
+    if flagged.is_empty() && (!read.is_complete() || read.limits_hit.focus) {
         return Err(FocusRefusal::Unreadable);
     }
     Ok(match flagged.len() {

@@ -63,6 +63,7 @@ extern "C" {
     ) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetType(value: CfTypeRef) -> u32;
+    fn AXValueGetValue(value: CfTypeRef, value_type: u32, out: *mut c_void) -> bool;
 }
 
 extern "C" {
@@ -169,6 +170,10 @@ pub struct AxStateLimitsHit {
     pub elements: Option<usize>,
     pub depth: Option<usize>,
     pub time: bool,
+    /// The application gave no answer about whether some element has the
+    /// focus, or about which elements there are. So an element that has the
+    /// focus can be missing here or look as if it hadn't.
+    pub focus: bool,
 }
 
 /// Why an application could not be read at all.
@@ -263,6 +268,22 @@ fn is_error_marker(value: &CFType) -> bool {
     }
     // SAFETY: the type check establishes this is an AXValue.
     unsafe { AXValueGetType((value as *const CFType).cast()) == AX_VALUE_ERROR_TYPE }
+}
+
+/// The error that stands in a multiple-attribute reply for a failed read.
+fn marked_error(value: &CFType) -> Option<i32> {
+    let mut code = 0i32;
+    // SAFETY: the marker check establishes this is an AXValue that holds an
+    // AXError, which is a 32-bit integer, and `code` is writable storage for it.
+    (is_error_marker(value)
+        && unsafe {
+            AXValueGetValue(
+                (value as *const CFType).cast(),
+                AX_VALUE_ERROR_TYPE,
+                (&mut code as *mut i32).cast(),
+            )
+        })
+    .then_some(code)
 }
 
 struct Reader {
@@ -390,6 +411,9 @@ impl Reader {
                 .map(CFBoolean::as_bool)
         };
 
+        self.limits_hit.focus |=
+            values.get(8).as_deref().and_then(marked_error) == Some(AX_ERROR_CANNOT_COMPLETE);
+
         let value = match value_at(5) {
             None => AxStateValue::Absent,
             Some(value) => {
@@ -451,8 +475,9 @@ impl Reader {
             return ElementRead::Read(Box::new(read));
         }
         let name = CFString::from_static_str("AXChildren");
-        let count = attribute_value_count(&read.element, &name).unwrap_or_else(|_| {
+        let count = attribute_value_count(&read.element, &name).unwrap_or_else(|code| {
             self.limits_hit.time |= self.remaining_seconds().is_none();
+            self.limits_hit.focus |= code == AX_ERROR_CANNOT_COMPLETE;
             0
         });
         // Read only the count for a closed menu, unless the caller requested
@@ -485,8 +510,9 @@ impl Reader {
         let children = collect_element_list(requested, |limit| {
             copy_attribute_prefix(&read.element, &name, limit)
         })
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|code| {
             self.limits_hit.time |= self.remaining_seconds().is_none();
+            self.limits_hit.focus |= code == AX_ERROR_CANNOT_COMPLETE;
             Vec::new()
         });
         for child in children {
@@ -751,16 +777,15 @@ pub fn read_app_state_with_menus(
         Err(code) => return Err(AxAppStateError::Unreadable { ax_error: code }),
     };
     // The reader's hashed visit set deduplicates roots and descendants together.
-    tops.extend(
-        read_root_list(
-            &application,
-            "AXWindows",
-            bounds.max_elements,
-            deadline,
-            &mut limits_hit,
-        )
-        .unwrap_or_default(),
+    let windows = read_root_list(
+        &application,
+        "AXWindows",
+        bounds.max_elements,
+        deadline,
+        &mut limits_hit,
     );
+    limits_hit.focus |= matches!(windows, Err(AX_ERROR_CANNOT_COMPLETE));
+    tops.extend(windows.unwrap_or_default());
     let focused = set_timeout_until(&application, deadline)
         .then(|| copy_attribute(&application, "AXFocusedUIElement"))
         .and_then(Result::ok)
@@ -902,6 +927,27 @@ mod tests {
         assert_eq!(element_visibility(Some(true), false), (false, true));
         assert_eq!(element_visibility(None, false), (false, false));
         assert_eq!(element_visibility(None, true), (false, true));
+    }
+
+    /// A focus that got no answer must not read like an element that has none.
+    #[test]
+    fn a_failed_read_inside_a_reply_keeps_its_error() {
+        extern "C" {
+            fn AXValueCreate(value_type: u32, value: *const c_void) -> CfTypeRef;
+        }
+        for code in [AX_ERROR_CANNOT_COMPLETE, -25_212] {
+            // SAFETY: the value type says that the pointer names an AXError, and
+            // Create returns one owned reference.
+            let marker = unsafe {
+                owned(AXValueCreate(
+                    AX_VALUE_ERROR_TYPE,
+                    std::ptr::from_ref(&code).cast(),
+                ))
+            }
+            .unwrap();
+            assert_eq!(marked_error(&marker), Some(code));
+        }
+        assert_eq!(marked_error(CFBoolean::new(false)), None);
     }
 
     #[test]
