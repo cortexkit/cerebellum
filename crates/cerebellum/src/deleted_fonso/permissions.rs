@@ -49,9 +49,9 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
         .revoke_timed_takeover_for_agent(agent);
 
     let abilities = match off_worker(|| remove_abilities(planes, agent, counts)) {
-        Ok(drain) => {
+        Ok((drain, complete)) => {
             settle(drain).await;
-            true
+            complete
         }
         Err(_) => false,
     };
@@ -76,25 +76,31 @@ async fn settle(drain: Option<Drain>) {
     }
 }
 
+/// The emails to wait for, and whether the markers of the abilities that were
+/// withdrawn with a package went as well.
 fn remove_abilities(
     planes: &Planes,
     agent: &str,
     counts: &mut Counts,
-) -> Result<Option<Drain>, StoreError> {
+) -> Result<(Option<Drain>, bool), StoreError> {
     let management = &planes.management;
     let Some(store) = &management.ability_grants else {
-        return Ok(None);
+        return Ok((None, true));
     };
     let catalog = reconcile::installations(planes)?;
     let _commit = catalog.map(Reconciler::serving).transpose()?;
     let (changes, drain) =
         store.remove_agent(agent, || management.email_rules.handoffs.for_agent(agent))?;
     counts.add("ability_grants", changes.len());
-    if let Some(catalog) = catalog {
-        catalog.agent_removed(agent, changes.iter().map(|change| change.ability.as_str()))?;
-    }
+    // A marker that stays is found again at the next attempt. The rows are gone
+    // by then, so what became of them is said now.
+    let markers_removed = catalog.is_none_or(|catalog| {
+        catalog
+            .agent_removed(agent, changes.iter().map(|change| change.ability.as_str()))
+            .is_ok()
+    });
     for change in changes {
         planes.calls.events.ability_access_changed(change);
     }
-    Ok(Some(drain))
+    Ok((Some(drain), markers_removed))
 }
