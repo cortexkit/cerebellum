@@ -89,10 +89,8 @@ pub(super) fn text(reply: &Desc) -> Option<String> {
     reply.get(DIRECT).ok()?.as_text()
 }
 
-#[cfg(all(test, feature = "desk-probe"))]
-pub(super) use recorded::end;
 #[cfg(feature = "desk-probe")]
-pub(super) use recorded::record_end;
+pub(super) use recorded::{end, record_end};
 #[cfg(feature = "desk-probe")]
 pub use recorded::{take_recorded_ends, RecordedEnd};
 

@@ -1,0 +1,676 @@
+//! The parts of the run that are about the two commands: what each asks
+//! Photoshop, and what must come back.
+
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use cerebellum_macos::photoshop::{
+    DeskInput, DeskScript, ExportFormat, Reason, RecordedEnd, RequestTime,
+};
+use cerebellum_macos::process_window_counts;
+use serde_json::json;
+
+use crate::{
+    documents::{
+        changed_files, write_all, Shown, ARTBOARDS, MULTICHANNEL, SAME_NAME, SLICES, TRANSPARENT,
+        UNSAVED, WRITTEN,
+    },
+    own::State,
+    report::{describe_end, has_number, number, Ends},
+    run::{end_run, stop, Check, Known, Outcome, READ_TIME},
+};
+
+/// Photoshop's numbers that the reply table gives a meaning.
+const NO_SUCH_OBJECT: i32 = -1728;
+const NO_USER_INTERACTION: i32 = -1713;
+
+const EXPORT_TIME: Duration = Duration::from_secs(60);
+/// The script that keeps Photoshop busy takes 20 seconds.
+const BUSY_SCRIPT_TIME: Duration = Duration::from_secs(40);
+/// How long the person has to open a dialog, and to close it again.
+const DIALOG_TIME: Duration = Duration::from_secs(60);
+
+fn read_time() -> RequestTime {
+    RequestTime::until(Instant::now() + 2 * READ_TIME)
+}
+
+impl Check {
+    pub fn none_open(&mut self) -> Outcome {
+        let (numbers, ends) = self.ask("the numbers of no document", |app| {
+            app.document_numbers(read_time(), || true)
+        })?;
+        if numbers.as_ref().is_ok_and(|numbers| !numbers.is_empty()) {
+            return Ok(self.report.not_measured(
+                "the answers without an open document",
+                "the person has a document open",
+            )?);
+        }
+        self.row(
+            numbers == Ok(Vec::new()),
+            "without a document, the list is empty or refused with -1728",
+            &ends,
+        )?;
+        let (current, ends) = self.ask("no current document", |app| {
+            app.current_document(read_time(), || true)
+        })?;
+        self.row(
+            current == Ok(None) && has_number(&ends, NO_SUCH_OBJECT),
+            "without a document, the current one is refused with -1728",
+            &ends,
+        )?;
+        let called = self.call("documents, none open", "documents", json!({}))?;
+        Ok(self.report.check(
+            called.answer["result"] == json!({"documents": [], "more": false}),
+            "no open document is an empty list",
+        )?)
+    }
+
+    /// Without knowing what was there before, nothing can be put back, so
+    /// nothing is opened either.
+    fn remember_open(&mut self) -> Outcome {
+        let (numbers, _) = self.ask("the numbers before", |app| {
+            app.document_numbers(read_time(), || true)
+        })?;
+        let (front, _) = self.ask("the front document before", |app| {
+            app.current_document(read_time(), || true)
+        })?;
+        let (Ok(numbers), Ok(front)) = (numbers, front) else {
+            return end_run("Photoshop doesn't say which documents are open");
+        };
+        self.report
+            .note(&format!("{} documents were open before", numbers.len()))?;
+        self.open_before = Some(numbers);
+        self.own.remember_front(front);
+        Ok(())
+    }
+
+    fn documents_folder(&self) -> PathBuf {
+        self.scratch.join("documents")
+    }
+
+    pub fn documents(&mut self) -> Outcome {
+        self.remember_open()?;
+        write_all(&self.documents_folder())?;
+        let mut failed = Vec::new();
+        for written in WRITTEN {
+            self.go_on()?;
+            let file = format!("{}/{}", written.folder, written.name);
+            let (own, mut sender) = self.own();
+            match own.open(&mut sender, &file) {
+                Ok(id) => self.known.push(Known {
+                    id,
+                    name: written.name,
+                    file: Some(written),
+                }),
+                Err(why) => failed.push(format!("{file}: {why}")),
+            }
+            unless_many_failed(&failed)?;
+        }
+        for (name, parts, least) in [
+            (UNSAVED, "", 0),
+            (ARTBOARDS, "artboards", 2),
+            (SLICES, "slices", 1),
+        ] {
+            self.go_on()?;
+            let (own, mut sender) = self.own();
+            match own.make(&mut sender, name) {
+                Ok((id, count)) => {
+                    self.known.push(Known {
+                        id,
+                        name,
+                        file: None,
+                    });
+                    let expected = format!("{name} has at least {least} {parts}");
+                    if count < 0 {
+                        self.report
+                            .not_measured(&expected, "Photoshop doesn't say how many")?;
+                    } else if least > 0 {
+                        let seen = count.to_string();
+                        self.report.row(count >= least, &expected, &seen)?;
+                    }
+                }
+                Err(why) => failed.push(format!("{name}: {why}")),
+            }
+            unless_many_failed(&failed)?;
+        }
+        let all = WRITTEN.len() + 3;
+        self.report.row(
+            failed.is_empty(),
+            &format!("{all} test documents open without a dialog"),
+            &format!("{} are open. {}", self.known.len(), failed.join("; ")),
+        )?;
+        Ok(())
+    }
+
+    /// The check's documents that the command lists, each with whether it is in
+    /// front. Those of the person are counted, but their names go nowhere.
+    fn list(&mut self) -> Outcome<(Vec<(Known, bool)>, Ends)> {
+        let called = self.call("documents", "documents", json!({}))?;
+        let Some(listed) = called.answer["result"]["documents"].as_array() else {
+            return stop(format!("the documents can't be listed: {}", called.seen()));
+        };
+        let mut own = Vec::new();
+        for known in &self.known {
+            let mut found = listed.iter().filter(|one| one["id"] == known.id);
+            if let (Some(one), None) = (found.next(), found.next()) {
+                let right_name = one["name"].as_str() == Some(known.name);
+                self.report
+                    .check(right_name, &format!("{} has its own name", known.name))?;
+                own.push((*known, one["front"] == true));
+            }
+        }
+        self.report.note(&format!(
+            "{} documents are listed, {} of them for this check; more: {}",
+            listed.len(),
+            own.len(),
+            called.answer["result"]["more"]
+        ))?;
+        Ok((own, called.ends))
+    }
+
+    pub fn state(&mut self) -> Outcome<State> {
+        self.go_on()?;
+        let (own, mut sender) = self.own();
+        own.state(&mut sender).or_else(|why| {
+            stop(format!(
+                "Photoshop doesn't tell the documents' state: {why}"
+            ))
+        })
+    }
+
+    pub fn exports(&mut self) -> Outcome {
+        let before = self.state()?;
+        let (open, ends) = self.list()?;
+        let numbers = ends
+            .iter()
+            .find(|(request, _)| *request == "document numbers");
+        self.row(
+            open.len() > 1
+                && numbers.is_some_and(|(_, end)| {
+                    matches!(end, RecordedEnd::Result(shape) if shape.starts_with("list of "))
+                }),
+            "the numbers of all documents are one list",
+            &numbers.cloned().into_iter().collect(),
+        )?;
+        self.report.check(
+            open.len() == self.known.len(),
+            "the command lists every test document once",
+        )?;
+
+        let mut same = Vec::new();
+        for (document, _) in &open {
+            for format in ["png", "jpeg"] {
+                let right = self.export_one(document, format)?;
+                if document.name == SAME_NAME && format == "png" {
+                    same.push(right);
+                }
+            }
+        }
+        self.row_same_name(&same)?;
+        let saved = self.saved.take();
+        self.row(
+            saved.is_some(),
+            "Photoshop accepts a file URL as the place for the picture",
+            &saved.unwrap_or_default(),
+        )?;
+        self.not_open(&open)?;
+
+        let same = self.state()?.own == before.own;
+        let known_history = before.own.iter().all(|document| document.history >= 0);
+        let expected = "no test document is changed, has new history or lost the front";
+        if known_history {
+            let seen = if same { "all the same" } else { "not the same" };
+            self.report.row(same, expected, seen)?;
+        } else {
+            self.report
+                .not_measured(expected, "Photoshop doesn't tell a document's history")?;
+        }
+        self.report.look(format!(
+            "are the pictures in {} right, also their transparency and colours?",
+            self.scratch.join("home/Pictures/Alfonso").display()
+        ));
+        Ok(())
+    }
+
+    /// Export a document without giving a name. True for a PNG that shows the
+    /// file the check wrote.
+    fn export_one(&mut self, document: &Known, format: &str) -> Outcome<bool> {
+        let name = document.name;
+        let what = format!("export {name} as {format}");
+        let input = json!({"document": document.id, "format": format});
+        let called = self.call(&what, "export", input)?;
+        let outcome = called.outcome();
+        if name == SLICES {
+            self.report.row(
+                outcome == "export_several_files",
+                &format!("{what}: a document with slices is refused"),
+                &called.seen(),
+            )?;
+            return Ok(false);
+        }
+        if name == MULTICHANNEL && outcome != "ok" {
+            let export = called.ends.last();
+            self.row(
+                outcome == "photoshop_failed"
+                    && export.is_some_and(|(_, end)| matches!(end, RecordedEnd::ReplyError(_))),
+                "a mode that save for web doesn't take is an error with a number",
+                &called.ends,
+            )?;
+            return Ok(false);
+        }
+        if outcome != "ok" {
+            self.report.row(
+                false,
+                &format!("{what}: a picture is saved"),
+                &called.seen(),
+            )?;
+            return Ok(false);
+        }
+        self.report
+            .check(true, &format!("{what}: a picture is saved"))?;
+        if self.saved.is_none() {
+            self.saved = Some(called.ends.clone());
+        }
+        let result = &called.answer["result"];
+        let Some(file) = result["file"].as_str() else {
+            self.report
+                .check(false, &format!("{what}: the answer names the file"))?;
+            return Ok(false);
+        };
+        self.report.note(&format!(
+            "  {} by {} pixels, {} bytes: {file}",
+            result["width"], result["height"], result["bytes"]
+        ))?;
+        if format == "jpeg" {
+            if let Some(own) = document.file {
+                let right_size = result["width"] == own.width && result["height"] == own.height;
+                self.report
+                    .check(right_size, &format!("{what}: the size is right"))?;
+            }
+            return Ok(false);
+        }
+        let shown = match Shown::read(Path::new(file)) {
+            Ok(shown) => shown,
+            Err(why) => {
+                self.report.check(false, &format!("{what}: {why}"))?;
+                return Ok(false);
+            }
+        };
+        // Not judged: the person's settings decide whether a document made in
+        // Photoshop has a profile, and the check's own files have none.
+        let profile = if shown.has_profile { "a" } else { "no" };
+        self.report
+            .note(&format!("  the PNG has {profile} colour profile"))?;
+        let Some(own) = document.file else {
+            return Ok(false);
+        };
+        let right = shown.is_of(own);
+        self.report.check(
+            right,
+            &format!("{what}: size, fields and transparency are right"),
+        )?;
+        Ok(right)
+    }
+
+    /// Both documents with the same name must give their own picture.
+    fn row_same_name(&mut self, right: &[bool]) -> Outcome {
+        Ok(self.report.row(
+            right == [true, true],
+            "two documents with the same name give their own pictures",
+            &format!(
+                "{} of 2 right",
+                right.iter().filter(|right| **right).count()
+            ),
+        )?)
+    }
+
+    fn not_open(&mut self, open: &[(Known, bool)]) -> Outcome {
+        let free = open.iter().map(|(open, _)| open.id).max().unwrap_or(0) + 1_000;
+        // Without a name, the first request reads the document's own. With
+        // one, the first request is the export itself.
+        for (request, input) in [
+            ("document name", json!({"document": free, "format": "png"})),
+            (
+                "export",
+                json!({"document": free, "format": "png", "name": "desk-not-open"}),
+            ),
+        ] {
+            let called = self.call(
+                &format!("a number that isn't open, {request}"),
+                "export",
+                input,
+            )?;
+            self.report.check(
+                called.outcome() == "document_not_open",
+                "a document that isn't open is refused as that",
+            )?;
+            self.row(
+                called.ends.len() == 1 && has_number(&called.ends, NO_SUCH_OBJECT),
+                &format!("-1728 means that no document has this number ({request})"),
+                &called.ends,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Export both documents that share a name, with each of them in front.
+    pub fn front(&mut self) -> Outcome {
+        let (before, _) = self.list()?;
+        let ids = |open: &[(Known, bool)]| -> Vec<i32> {
+            let mut ids: Vec<_> = open.iter().map(|(open, _)| open.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let known = self.known.iter();
+        let same: Vec<_> = known
+            .filter(|known| known.name == SAME_NAME)
+            .copied()
+            .collect();
+        if same.len() != 2 {
+            return stop(format!("both documents called {SAME_NAME} must be open"));
+        }
+        for (wanted, which) in same.iter().zip(["first", "second"]) {
+            self.go_on()?;
+            let (own, mut sender) = self.own();
+            own.to_front(&mut sender, wanted.id).or_else(stop)?;
+            let (open, _) = self.list()?;
+            let front: Vec<_> = open.iter().filter(|(_, front)| *front).collect();
+            let right = matches!(front[..], [(front, _)] if front.id == wanted.id);
+            self.report.row(
+                right,
+                &format!("the list says that the {which} {SAME_NAME} is in front"),
+                if right { "it does" } else { "it doesn't" },
+            )?;
+            self.report.check(
+                ids(&open) == ids(&before),
+                "every document kept its number while another one came to the front",
+            )?;
+            let mut right = Vec::new();
+            for document in &same {
+                right.push(self.export_one(document, "png")?);
+            }
+            self.row_same_name(&right)?;
+        }
+        Ok(())
+    }
+
+    /// Requests while a script of the check keeps Photoshop busy.
+    pub fn script(&mut self) -> Outcome {
+        let document = self.id_of(TRANSPARENT)?;
+        self.go_on()?;
+        let (app, folder) = (self.app, self.documents_folder());
+        let began = Instant::now();
+        let busy = std::thread::spawn(move || {
+            let input = DeskInput {
+                folder: &folder,
+                made: &[],
+                about: "",
+            };
+            app.run_desk_script(DeskScript::Busy, input, BUSY_SCRIPT_TIME)
+        });
+        // Long enough for the script to begin first.
+        std::thread::sleep(Duration::from_millis(500));
+        let asked = self.ask_while_busy(document);
+        // Also after a failure, so that the next part doesn't meet the script.
+        let script = busy.join();
+        asked?;
+        let seen = match &script {
+            Ok(Ok(answer)) => describe_end(&answer.end),
+            Ok(Err(reason)) => format!("{reason:?}"),
+            Err(_) => "nothing".to_owned(),
+        };
+        let took = began.elapsed().as_secs_f32();
+        Ok(self.report.row(
+            matches!(&script, Ok(Ok(answer)) if matches!(answer.end, RecordedEnd::Result(_))),
+            "the script answers when it is over, after 20 s",
+            &format!("{seen} at most {took:.0} s after it began"),
+        )?)
+    }
+
+    fn ask_while_busy(&mut self, document: i32) -> Outcome {
+        let listed = self.call("documents during a script", "documents", json!({}))?;
+        self.report.row(
+            listed.outcome() == "photoshop_busy",
+            "during a script, the list is refused as busy",
+            &listed.seen(),
+        )?;
+        let unnamed = json!({"document": document, "format": "png"});
+        let unnamed = self.call("export during a script", "export", unnamed)?;
+        self.report.row(
+            unnamed.outcome() == "photoshop_busy",
+            "during a script, an export that has to read the name is refused as busy",
+            &unnamed.seen(),
+        )?;
+        let named = json!({"document": document, "format": "png", "name": "desk-busy"});
+        let named = self.call("export with a name during a script", "export", named)?;
+        Ok(self.report.row(
+            named.outcome() == "ok",
+            "an export with a name waits for the script, and then saves",
+            &named.seen(),
+        )?)
+    }
+
+    pub fn read_only(&mut self) -> Outcome {
+        let document = self.id_of(TRANSPARENT)?;
+        let folder = self.new_folder(&self.scratch, "read-only")?;
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500))?;
+        let exported = self.export_into(document, "a read-only folder", &folder);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700))?;
+        exported
+    }
+
+    pub fn full_disk(&mut self) -> Outcome {
+        let disk = self.scratch.join("full");
+        // Filling anything but the small disk image would fill the person's disk.
+        let own_disk = fs::symlink_metadata(&disk).is_ok_and(|full| {
+            full.is_dir()
+                && fs::metadata(&self.scratch).is_ok_and(|scratch| scratch.dev() != full.dev())
+        });
+        if !own_disk {
+            return Ok(self.report.not_measured(
+                "a full disk is an error with a number of its own",
+                "the small disk image couldn't be made",
+            )?);
+        }
+        let document = self.id_of(TRANSPARENT)?;
+        let full = self.new_folder(&disk, "export")?;
+        if !fill(&disk.join("filler"))? {
+            return stop("the disk image is too large to fill");
+        }
+        self.export_into(document, "a full disk", &full)
+    }
+
+    fn new_folder(&self, parent: &Path, name: &str) -> Outcome<PathBuf> {
+        let folder = parent.join(format!("{name}-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&folder)?;
+        Ok(folder)
+    }
+
+    /// Only the adapter, because a command always makes its own folder.
+    fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
+        let (result, ends) = self.ask(&format!("export into {place}"), |app| {
+            app.export(
+                document,
+                ExportFormat::Png,
+                folder,
+                RequestTime::until(Instant::now() + EXPORT_TIME),
+                || true,
+            )
+        })?;
+        let seen = ends.last().and_then(|(_, end)| number(end));
+        self.row(
+            seen.is_some() && result.is_err_and(|error| error.reason == Reason::Failed(seen)),
+            &format!("{place} is an error with a number of its own"),
+            &ends,
+        )
+    }
+
+    pub fn id_of(&self, name: &str) -> Outcome<i32> {
+        match self.known.iter().find(|known| known.name == name) {
+            Some(known) => Ok(known.id),
+            None => stop(format!("{name} isn't open")),
+        }
+    }
+
+    /// A step of its own: a person opens a dialog in Photoshop during it.
+    pub fn dialog(&mut self) -> Outcome {
+        self.require_permission()?;
+        self.remember_open()?;
+        write_all(&self.documents_folder())?;
+        let file = format!("one/{TRANSPARENT}");
+        let (own, mut sender) = self.own();
+        let document = own.open(&mut sender, &file).or_else(stop)?;
+        // The document's own window may need a moment.
+        std::thread::sleep(Duration::from_secs(1));
+        let windows = self.windows();
+        // The script that started the check then asks the person for a dialog.
+        fs::write(self.scratch.join("ready"), "")?;
+        if !self.wait_until(|now| now > windows)? {
+            return Ok(self.report.not_measured(
+                "the answers while a dialog is open",
+                "no dialog was opened within a minute",
+            )?);
+        }
+        let listed = self.call("documents during a dialog", "documents", json!({}))?;
+        self.report.row(
+            ["ok", "photoshop_busy"].contains(&listed.outcome()),
+            "during a dialog, the list is answered or refused as busy",
+            &listed.seen(),
+        )?;
+        let export = json!({"document": document, "format": "png", "name": "desk-busy"});
+        let export = self.call("export during a dialog", "export", export)?;
+        self.report.row(
+            export.outcome() == "photoshop_busy",
+            "during a dialog, an export is refused as busy",
+            &export.seen(),
+        )?;
+        let mut ends = listed.ends;
+        ends.extend(export.ends);
+        self.row(
+            has_number(&ends, NO_USER_INTERACTION),
+            "-1713 means that Photoshop waits for the person",
+            &ends,
+        )?;
+        self.report.check(
+            self.windows() > windows,
+            "the dialog is still there afterwards",
+        )?;
+        fs::write(self.scratch.join("dialog-over"), "")?;
+        // Nothing can be closed before the dialog is gone.
+        self.wait_until(|now| now <= windows)?;
+        Ok(())
+    }
+
+    /// How many windows Photoshop shows, dialogs and panels included.
+    fn windows(&self) -> usize {
+        u32::try_from(self.app.pid())
+            .ok()
+            .and_then(|pid| process_window_counts(pid).on_screen_windows)
+            .unwrap_or(0)
+    }
+
+    /// Wait for a number of windows that stays for two seconds. An open menu is a
+    /// window too, but a person doesn't keep one open for long.
+    fn wait_until(&self, wanted: impl Fn(usize) -> bool) -> Outcome<bool> {
+        let deadline = Instant::now() + DIALOG_TIME;
+        let mut since = None;
+        while Instant::now() < deadline {
+            self.go_on()?;
+            if wanted(self.windows()) {
+                let since = *since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(2) {
+                    return Ok(true);
+                }
+            } else {
+                since = None;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(false)
+    }
+
+    /// Close the documents of the check and compare the others with before.
+    pub fn remove_documents(&mut self) -> io::Result<()> {
+        let (own, mut sender) = self.own();
+        let Some(closed) = own.close_all(&mut sender) else {
+            return self.report.note("nothing was opened, so nothing is closed");
+        };
+        let seen = match closed.left {
+            Some(left) => format!("{} closed, {left} still open", closed.closed),
+            None => "Photoshop doesn't answer. If it shows a dialog, cancel it. The test \
+                     documents then close by themselves, or close them without saving"
+                .to_owned(),
+        };
+        self.report.row(
+            closed.left == Some(0),
+            "every document of the check is closed without saving",
+            &seen,
+        )?;
+        if closed.left.is_none() {
+            return Ok(());
+        }
+        self.report.row(
+            closed.front_restored,
+            "the document that was in front is in front again",
+            if closed.front_restored {
+                "it is"
+            } else {
+                "it isn't"
+            },
+        )?;
+        // Not through `ask`, which ends after a Ctrl-C.
+        let after = self.app.document_numbers(read_time(), || true);
+        if let (Some(before), Ok(after)) = (&self.open_before, &after) {
+            self.report.row(
+                before == after,
+                "exactly the documents from before are open",
+                &format!("{} before, {} after", before.len(), after.len()),
+            )?;
+        }
+        let changed = changed_files(&self.documents_folder());
+        self.report.check(
+            changed.is_empty(),
+            &format!("the documents' files are unchanged {}", changed.join(", ")),
+        )
+    }
+}
+
+/// Two documents that don't open mean that no more will, for example because a
+/// dialog is open. Each try can take half a minute.
+fn unless_many_failed(failed: &[String]) -> Outcome {
+    if failed.len() > 1 {
+        return end_run(format!("test documents don't open: {}", failed.join("; ")));
+    }
+    Ok(())
+}
+
+/// Write until nothing more fits, but at most 32 MiB. True if the disk is full.
+fn fill(filler: &Path) -> io::Result<bool> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(filler)?;
+    let mut written = 0;
+    // Smaller and smaller, so that no gap is left for a small picture.
+    for size in [64 * 1024, 4 * 1024, 512] {
+        let block = vec![1; size];
+        loop {
+            if written >= 32 * 1024 * 1024 {
+                return Ok(false);
+            }
+            match file.write_all(&block).and_then(|()| file.sync_data()) {
+                Ok(()) => written += size,
+                Err(error) if error.kind() == io::ErrorKind::StorageFull => break,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(true)
+}

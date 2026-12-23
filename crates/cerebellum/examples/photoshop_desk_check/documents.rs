@@ -65,7 +65,7 @@ pub const WRITTEN: &[Written] = &[
 
 pub const MULTICHANNEL: &str = "desk-multichannel.psd";
 
-/// The person makes these in Photoshop and doesn't save them.
+/// Photoshop makes these, and they are never saved.
 pub const UNSAVED: &str = "desk-unsaved";
 pub const ARTBOARDS: &str = "desk-artboards";
 pub const SLICES: &str = "desk-slices";

@@ -3,6 +3,8 @@
 //! time limit. The caller owns consent, the folder and what is done with the
 //! file. The codes come from `dictionary.md` beside this file.
 
+#[cfg(feature = "desk-probe")]
+mod desk;
 mod replies;
 mod requests;
 
@@ -15,6 +17,8 @@ use crate::apple_events::native::{Desc, SendError, Ticks};
 #[cfg(feature = "desk-probe")]
 pub use crate::apple_events::send_without_question_for_attended_check;
 use crate::apple_events::{automation, ProcessError, RunningProcess};
+#[cfg(feature = "desk-probe")]
+pub use desk::{bundle_identifier, DeskAction, DeskAnswer, DeskInput, DeskScript};
 #[cfg(feature = "desk-probe")]
 pub use replies::{take_recorded_ends, RecordedEnd};
 use requests::Request;

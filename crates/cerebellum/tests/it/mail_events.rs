@@ -24,6 +24,10 @@ const NATIVE: &str = "crates/cerebellum-macos/src/apple_events/native.rs";
 const SWITCH: &str = "crates/cerebellum-macos/src/apple_events/mod.rs";
 const SEAM: &str = "crates/cerebellum-macos/src/apple_mail/mod.rs";
 const PHOTOSHOP: &str = "crates/cerebellum-macos/src/photoshop";
+/// What only a build with the feature `desk-probe` has: the scripts and Actions
+/// that the attended check runs.
+const PHOTOSHOP_DESK: &str = "crates/cerebellum-macos/src/photoshop/desk.rs";
+const PHOTOSHOP_TESTS: &str = "crates/cerebellum-macos/src/photoshop/tests.rs";
 const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
@@ -62,7 +66,7 @@ const SCANNED: &[&str] = &["crates", "scripts", "extension", "abilities"];
 
 /// The exact uses of those names, with how often each file has one. Apart from
 /// the shared adapter code and the notes on Photoshop's dictionary, these are
-/// examples a person starts by hand that no build ships.
+/// desk programs a person starts by hand and code that only they are built with.
 const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
     (
         NATIVE,
@@ -93,6 +97,30 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
         "do action",
         1,
         "the list of commands that are never sent",
+    ),
+    (
+        PHOTOSHOP_DESK,
+        "DjxM",
+        1,
+        "runs one of the fixed scripts of the attended check, only with the feature `desk-probe`",
+    ),
+    (
+        PHOTOSHOP_DESK,
+        "DoAc\"",
+        1,
+        "runs one of Adobe's own Actions for the attended check, only with the feature `desk-probe`",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DjxM",
+        1,
+        "reads that event without sending it",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DoAc\"",
+        1,
+        "reads that event without sending it",
     ),
     (
         "crates/cerebellum-macos/examples/observed_stage_cost.rs",
@@ -262,19 +290,15 @@ fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
     sources.retain(|file| is_rust(file) && !file.ends_with("tests.rs"));
     sources.sort();
     let names: Vec<_> = sources.iter().map(|file| relative(file)).collect();
-    let [adapter, replies, requests] = &names[..] else {
+    let [desk, adapter, replies, requests] = &names[..] else {
         panic!("a new Photoshop source file needs the checks below: {names:?}");
     };
+    // The next test is about that file.
+    assert_eq!(desk, PHOTOSHOP_DESK);
 
     // `code` blanks text, so the codes come from the source as written.
     let source = std::fs::read_to_string(workspace().join(requests)).expect("read source");
-    let codes: Vec<_> = source
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .flat_map(|line| line.split("b\"").skip(1))
-        .map(|rest| &rest[..4])
-        .collect();
-    assert_eq!(codes, PHOTOSHOP_CODES);
+    assert_eq!(event_codes(&source), PHOTOSHOP_CODES);
     let built = code(requests);
     assert_eq!(built.matches("Desc::event(").count(), 1);
     // The only outside value is the private folder's path. No request has text.
@@ -302,6 +326,225 @@ fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
     ]
     .map(|step| exchange.find(step).expect(step));
     assert!(order.is_sorted(), "{order:?}");
+}
+
+/// Every four-letter code in a source file, in its order.
+fn event_codes(source: &str) -> Vec<&str> {
+    source
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| line.split("b\"").skip(1))
+        .map(|rest| &rest[..4])
+        .collect()
+}
+
+/// The scripts of the attended check, each with what no other script may have.
+const DESK_SCRIPTS: &[(&str, &[&str])] = &[
+    ("actions.js", &["executeActionGet"]),
+    ("busy.js", &[]),
+    ("close.js", &["close"]),
+    ("common.js", &[]),
+    ("count-actions.js", &[]),
+    ("find-actions.js", &[]),
+    ("front.js", &[]),
+    (
+        "make.js",
+        &["close", "add", "executeAction", "executeActionGet"],
+    ),
+    ("open.js", &["open", "File"]),
+    ("state.js", &[]),
+];
+
+/// Words that do something, or show something, in Photoshop's scripting. A
+/// script may have one only if [`DESK_SCRIPTS`] says so.
+const DOING: &[&str] = &[
+    "add",
+    "alert",
+    "beep",
+    "bringToFront",
+    "BridgeTalk",
+    "close",
+    "confirm",
+    "createFolder",
+    "doAction",
+    "doJavaScript",
+    "duplicate",
+    "eval",
+    "evalFile",
+    "executeAction",
+    "executeActionGet",
+    "exportDocument",
+    "File",
+    "flatten",
+    "Folder",
+    "Function",
+    "load",
+    "makeFrontmost",
+    "open",
+    "openDialog",
+    "preferences",
+    "print",
+    "prompt",
+    "purge",
+    "quit",
+    "refresh",
+    "remove",
+    "runMenuItem",
+    "save",
+    "saveAs",
+    "saveDialog",
+    "selectDialog",
+    "Socket",
+    "system",
+    "toolSupportsBrushes",
+    "Window",
+    "write",
+];
+
+/// Words that Photoshop's old scripting language doesn't have.
+const TOO_NEW: &[&str] = &[
+    "=>",
+    "`",
+    "...",
+    "?.",
+    "??",
+    "let ",
+    "const ",
+    "class ",
+    "JSON",
+    ".map(",
+    ".forEach(",
+    ".filter(",
+    ".includes(",
+    ".trim(",
+    ".keys(",
+    ".startsWith(",
+];
+
+/// A normal build neither has the scripts nor can run one: the file with their
+/// events is there only with the feature `desk-probe`, and so are its names.
+#[test]
+fn photoshop_runs_a_script_or_an_action_only_in_a_desk_build() {
+    let read = |path: &str| std::fs::read_to_string(workspace().join(path)).expect("read source");
+    let adapter = read("crates/cerebellum-macos/src/photoshop/mod.rs");
+    let gate = "#[cfg(feature = \"desk-probe\")]";
+    let named: Vec<_> = adapter
+        .lines()
+        .zip(adapter.lines().skip(1))
+        .filter(|(_, line)| line.trim() != gate)
+        .filter(|(_, line)| {
+            line.split(|letter: char| !letter.is_alphanumeric())
+                .any(|word| word == "desk")
+        })
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (gate, "mod desk;"),
+            (
+                gate,
+                "pub use desk::{bundle_identifier, DeskAction, DeskAnswer, DeskInput, DeskScript};"
+            ),
+        ]
+    );
+    for other in ["replies.rs", "requests.rs"] {
+        assert!(!read(&format!("{PHOTOSHOP}/{other}")).contains("desk::"));
+    }
+    // The example is built only with the feature too.
+    let manifest = read("crates/cerebellum/Cargo.toml");
+    assert!(manifest.contains(
+        "path = \"examples/photoshop_desk_check.rs\"\nrequired-features = [\"desk-probe\"]"
+    ));
+
+    // Two kinds of event, one place that builds and one that sends them.
+    let desk = read(PHOTOSHOP_DESK);
+    assert_eq!(
+        event_codes(&desk),
+        ["misc", "DjxM", "JArg", "misc", "DoAc", "from", "utxt"]
+    );
+    let built = code(PHOTOSHOP_DESK);
+    assert_eq!(built.matches("Desc::event(").count(), 1);
+    assert_eq!(built.matches(".send(ticks,").count(), 1);
+    assert_eq!(built.matches("checked_exchange(").count(), 1);
+
+    // The texts are files of the source tree, chosen by the program. None comes
+    // from an argument, a file or the environment while it runs.
+    let mut scripts: Vec<_> = std::fs::read_dir(workspace().join(PHOTOSHOP).join("desk"))
+        .expect("list scripts")
+        .map(|entry| entry.expect("a script").file_name().into_string().unwrap())
+        .collect();
+    scripts.sort();
+    let known: Vec<_> = DESK_SCRIPTS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(scripts, known);
+    for name in &known {
+        assert!(desk.contains(&format!("\"desk/{name}\"")), "{name}");
+    }
+    assert_eq!(
+        built
+            .matches("text_event(pid, RUN_SCRIPT, script.text())")
+            .count(),
+        1
+    );
+    assert_eq!(built.matches("RUN_SCRIPT").count(), 2);
+    for reads in ["std::env", "std::fs", "read_to_string", "format!"] {
+        assert!(!built.contains(reads), "{reads}");
+    }
+}
+
+#[test]
+fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
+    for (name, allowed) in DESK_SCRIPTS {
+        let path = workspace().join(PHOTOSHOP).join("desk").join(name);
+        let script = std::fs::read_to_string(path).expect("read script");
+        let lines: Vec<_> = script
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            // The patterns that recognise the steps of an Action name such words.
+            .filter(|line| !(*name == "find-actions.js" && line.contains("(/^(")))
+            .collect();
+        let script = lines.join("\n");
+        let words: Vec<_> = script
+            .split(|letter: char| !letter.is_ascii_alphanumeric() && letter != '_')
+            .collect();
+        for word in DOING {
+            let used = words.iter().filter(|found| *found == word).count();
+            assert_eq!(used > 0, allowed.contains(word), "{name}: {word}");
+        }
+        for new in TOO_NEW {
+            assert!(!script.contains(new), "{name}: {new}");
+        }
+        // Never keep a change, and never show a dialog.
+        assert_eq!(
+            words.iter().filter(|word| **word == "close").count(),
+            script
+                .matches(".close(SaveOptions.DONOTSAVECHANGES)")
+                .count(),
+            "{name}"
+        );
+        assert_eq!(
+            words.iter().filter(|word| **word == "DialogModes").count(),
+            script.matches("DialogModes.NO").count(),
+            "{name}"
+        );
+        let sets_dialogs = script.matches("app.displayDialogs = ").count();
+        if *name == "common.js" {
+            assert_eq!(sets_dialogs, 2);
+            let tried = script.find("try {\n        if (!/^").unwrap();
+            let off = script.find("app.displayDialogs = DialogModes.NO;").unwrap();
+            let back = script
+                .find("finally {\n        app.displayDialogs = dialogs;")
+                .unwrap();
+            assert!(off < tried && tried < back);
+        } else {
+            assert_eq!(sets_dialogs, 0, "{name}");
+            // A file of helpers has no answer of its own.
+            let answers = usize::from(*name != "actions.js");
+            assert_eq!(
+                script.matches("return answer(function () {").count(),
+                answers
+            );
+        }
+    }
 }
 
 /// How often each file has one of [`OTHER_ROUTES`], inside longer names, macros
