@@ -133,6 +133,19 @@ async fn a_release_waits_until_the_person_can_have_been_idle_long_enough() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_unlock_reported_during_the_wait_for_the_person_is_looked_at_now() {
+    let script = Script::new([PersonActive(Duration::from_millis(1_000)), Ended]);
+    script.book();
+    let task = tokio::spawn(script.keys.clone().release_whenever_woken());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    script.keys.waker()();
+    script.settle().await;
+    assert_eq!(script.asked(), [0, 20]);
+    assert!(script.held.is_clear());
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_call_that_waits_too_long_for_the_person_leaves_the_key_booked() {
     let second = Duration::from_millis(1_000);
     let script = Script::new([

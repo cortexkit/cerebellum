@@ -65,6 +65,7 @@ if [[ $ID == ubuntu ]]; then
   trap 'rm -rf -- "$frame_fixture"' EXIT
   export CK_FRAME_MASK_FIXTURE="$frame_fixture/frames.json"
   node --test "$(dirname "$0")/frame-privacy.mjs"
+  node --test "$(dirname "$0")/press-reply.mjs"
   cargo test --locked -p cerebellum --lib \
     user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region -- --exact
   cargo test --locked -p cerebellum --lib \

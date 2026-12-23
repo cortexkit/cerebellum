@@ -149,7 +149,7 @@ impl Adapter for Native {
         &mut self,
         time: &mut Window,
         target: &mut Self::Message,
-    ) -> Result<String, MailError> {
+    ) -> Result<Option<String>, MailError> {
         let process = self.process(time)?;
         time.native(|window| process.message_signature_name(target, window))
     }

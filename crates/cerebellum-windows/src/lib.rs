@@ -137,7 +137,7 @@ mod raw_input;
 #[cfg(windows)]
 pub use raw_input::{
     last_raw_input_tick, performance_counter, performance_frequency, raw_input_key_down,
-    DesktopNotice, RawInputKeys, RawInputReadings, RawInputSink,
+    raw_input_unlock_without_press, DesktopNotice, RawInputKeys, RawInputReadings, RawInputSink,
 };
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]

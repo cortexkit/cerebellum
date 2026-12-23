@@ -206,6 +206,7 @@ fn dispatch_synthetic_to_pid_paced(
         .map_err(|_| {
             DriverError::InvalidRequest("process generation evidence is not a kernel start time")
         })?;
+    keys.read_apple_menu(request.target.pid, transport);
     let steps = match keys.chord_steps(None) {
         Some(steps) => steps.map_err(DriverError::SyntheticDispatchFailed)?,
         None => super::macos_synthetic::synthetic_event_steps(&request.action)?,
@@ -4128,10 +4129,11 @@ mod cached_element_tests {
             }
 
             // Combination: one down/up pair with the keycode and the modifier.
+            // Return has the same position in every layout, so none is read.
             let mut transport = RecordingTransport::succeeding(2);
             dispatch(
                 SyntheticAction::key_combination(
-                    SyntheticKey::K,
+                    SyntheticKey::Return,
                     SyntheticKeyModifiers {
                         command: true,
                         ..SyntheticKeyModifiers::NONE
@@ -4144,7 +4146,7 @@ mod cached_element_tests {
             for event in &transport.posted {
                 assert_eq!(
                     CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode,),
-                    0x28
+                    0x24
                 );
                 assert!(CGEvent::flags(Some(event)).contains(CGEventFlags::MaskCommand));
             }

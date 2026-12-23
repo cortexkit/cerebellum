@@ -152,6 +152,8 @@ mod login_fill_consent;
 pub mod login_import;
 mod mail_address;
 mod mail_handoffs;
+#[allow(dead_code, reason = "the Mail commands run on macOS and in tests")]
+mod mail_leftovers;
 pub mod management;
 mod management_bounds;
 pub mod manifest;
@@ -169,7 +171,7 @@ mod permission_setup;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub use computer_capability::keyboard_layout::{
-    keyboard_layout_entry, keyboard_layout_from_copy, keyboard_layout_reader,
+    keyboard_layout_entry, keyboard_layout_reader, keyboard_layouts_from_copy,
 };
 #[cfg(target_os = "macos")]
 #[doc(hidden)]

@@ -17,7 +17,7 @@ use std::{env, io::Write};
 #[cfg(not(test))]
 mod message;
 #[cfg(not(test))]
-pub use message::{CommandMessage, Email};
+pub use message::{temporary_signatures, CommandMessage, Email, SignatureNamed};
 
 #[cfg(test)]
 use self::tests::{draft_probe, env, owner, scratch_root, send_probe};

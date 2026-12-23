@@ -1,8 +1,8 @@
 use super::*;
 use crate::dispatch::{
-    BracketPlan, BracketReport, BracketStop, FrontingBracketHost, HardwareInputSnapshot,
-    HeartbeatObservation, HeartbeatProbe, ObservedUnit, RestoreStatus, SeizeWatcher,
-    SourcedInputEvent, UnitPosted, UserIdleEstimator,
+    BracketIdle, BracketPlan, BracketReport, BracketStop, FrontingBracketHost,
+    HardwareInputSnapshot, HeartbeatObservation, HeartbeatProbe, MarkerTailEvidence, ObservedUnit,
+    RestoreStatus, SeizeWatcher, SourcedInputEvent, UnitPosted, UserIdleEstimator,
 };
 use crate::platform::process_event::{
     HeldStateDisposition, ProcessEventRefusal, SequencePostFailure,
@@ -31,6 +31,16 @@ pub(super) trait Observer: Send + Sync {
     fn probe(&self) -> HeartbeatProbe;
     fn echo(&self, probe: HeartbeatProbe, watcher: &mut SeizeWatcher) -> HeartbeatObservation;
     fn snapshot(&self) -> Option<HardwareInputSnapshot>;
+    /// The idle history of the plane, in which a finished read records its
+    /// marker.
+    fn idle_history(&self) -> Option<&UserIdleHistory> {
+        None
+    }
+    /// What this observer can say about input its marker may hide. The
+    /// sequence is over by then.
+    fn marker_tail_evidence(&self) -> Option<MarkerTailEvidence> {
+        None
+    }
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     fn desk_consumed(&self, _phase: &'static str) {}
     fn may_front(&self) -> bool {
@@ -272,6 +282,14 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
         self.observer.snapshot()
     }
+    fn marker_tail_evidence(&mut self, tap: &Self::Tap) -> Option<MarkerTailEvidence> {
+        // A piece of text or a shortcut is newer than the marker. The observer
+        // cleared the idle history when it sent it.
+        self.unit
+            .is_none()
+            .then(|| tap.marker_tail_evidence())
+            .flatten()
+    }
     fn measured_restore_latency_ms(&mut self) -> Option<u64> {
         // Leave room for the exact-window recheck and the one restore write.
         // This is a reserve for admission, not a native latency measurement.
@@ -446,9 +464,17 @@ fn run<D: Desktop>(
             }
         }
     });
-    let outcome = run_hooked_fronted(
+    // The observer read the idle time once, before the first piece. The pieces
+    // share it, and none of them leaves anything for the next.
+    let observer = Arc::clone(&host.observer);
+    let mut pieces_idle = UserIdleEstimator::new();
+    let idle = match observer.idle_history() {
+        Some(history) if host.unit.is_none() => BracketIdle::Shared(history),
+        _ => BracketIdle::from(&mut pieces_idle),
+    };
+    let outcome = run_hooked_fronted_with_idle(
         &mut host,
-        &mut UserIdleEstimator::new(),
+        idle,
         plan,
         cancelled,
         hooks,
@@ -529,6 +555,7 @@ pub(in crate::platform::windows) fn run_native(
     seize_latency: u32,
     hooks: &mut dyn FrontedDispatchHooks,
     cancelled: &dyn Fn() -> bool,
+    user_idle: &UserIdleHistory,
     work: NativeWork<'_>,
 ) -> Result<BracketReport, DriverError> {
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -614,13 +641,14 @@ pub(in crate::platform::windows) fn run_native(
         previous,
         check_limit: Duration::from_millis(bound),
     });
-    let Some(observer) = NativeObserver::start(target.pid, || {
+    let floor = || {
         !cancelled()
             && desk.safe()
             && desk.target_ready(&binding)
             && desk.previous.safe_integrity()
             && desk.previous.is_foreground(desk.check_deadline())
-    }) else {
+    };
+    let Some(observer) = NativeObserver::start(target.pid, floor, user_idle) else {
         return refuse(hooks, BracketStop::ObserverUnavailable);
     };
     if observer.held() {

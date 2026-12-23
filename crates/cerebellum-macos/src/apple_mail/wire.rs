@@ -231,6 +231,15 @@ pub(super) fn texts_of_every(reply: Result<Desc, MailError>) -> Result<Vec<Strin
     }
 }
 
+/// A text, or `Some(None)` for a value that says there is nothing: AppleScript's
+/// `missing value` or an empty descriptor. `None` is an answer of another kind.
+pub(super) fn text_or_nothing(desc: &Desc) -> Option<Option<String>> {
+    if desc.kind() == NULL || desc.as_code(TYPE) == Some(code(b"msng")) {
+        return Some(None);
+    }
+    desc.as_text().map(Some)
+}
+
 pub(super) fn text_list(desc: &Desc) -> Option<Vec<String>> {
     desc.items()?.map(|entry| entry?.as_text()).collect()
 }

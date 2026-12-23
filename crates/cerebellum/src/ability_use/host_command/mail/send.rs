@@ -193,13 +193,15 @@ fn rule_refusal(reason: RuleRefusal) -> Refusal {
 }
 
 fn reserve<A: Adapter>(recipients: usize) -> Duration {
-    // Sender, subject and one per recipient. Both read-backs and the account
-    // read before the commit may use their full event budgets.
+    // Sender, subject and one per recipient. Both read-backs, the last look at
+    // the message's signature and the account read before the commit may use
+    // their full event budgets.
     let fields = A::EVENT_TIMEOUT * (2 + recipients as u32);
     A::MAKE_TIMEOUT
         + fields.min(FIELDS_TIMEOUT)
         + TEXT_TIMEOUT
         + A::READ_BACK_TIMEOUT * 2
+        + A::EVENT_TIMEOUT // the message's signature
         + A::ACCOUNTS_TIMEOUT
         + A::EVENT_TIMEOUT // the Save before the commit
         + Work::<A>::COMMIT_RESERVE
@@ -223,7 +225,8 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
     let context = Arc::new(context);
     let services = context.send.as_ref().expect("send services");
     let prepare_context = Arc::clone(&context);
-    let mut work = Work::new(adapter, draft, Command::Send, deadline);
+    let temporary = Arc::clone(&context.temporary);
+    let mut work = Work::new(adapter, draft, Command::Send, deadline, temporary);
     let Ok((work, sender)) = spawn_blocking(move || {
         let sender = work.resolve_sender(&prepare_context);
         (work, sender)
@@ -422,7 +425,7 @@ impl<A: Adapter> Work<A> {
         marked_rules: &MarkedRules,
         services: &Services,
     ) -> Outcome {
-        if let Err(refusal) = self.read_back(sender) {
+        if let Err(refusal) = self.check_before_commit(sender) {
             return self.give_up(refusal);
         }
         let cutoff = self.commit_cutoff();

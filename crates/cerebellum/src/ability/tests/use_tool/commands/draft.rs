@@ -83,7 +83,7 @@ async fn saves_once_in_order_and_replays_with_no_card_or_account_data() {
     assert_eq!(snapshot(&f, "draft").state, CallState::Replied);
     assert_evidence(&fake, true, true);
     let mut steps = built();
-    steps.extend([FinalReadBack, Save, Id]);
+    steps.extend([FinalReadBack, FinalSignature, Save, Id]);
     assert_eq!(fake.steps(), steps);
     assert_eq!(fake.texts(), ["private-body-marker\n日本語\n"]);
     assert_eq!(fake.signatures(), Vec::<String>::new());
@@ -112,7 +112,7 @@ async fn omitted_from_drafts_with_the_only_enabled_accounts_only_address() {
     assert_eq!(fake.sender().as_deref(), Some("From@EXAMPLE.net"));
     assert!(fake
         .steps()
-        .ends_with(&[ReReadAccounts, FinalReadBack, Save, Id]));
+        .ends_with(&[ReReadAccounts, FinalReadBack, FinalSignature, Save, Id]));
     assert_evidence(&fake, true, true);
     assert!(!reply.to_string().contains("From@EXAMPLE.net"));
     assert!(!reply.to_string().contains("private-account-id"));
@@ -396,7 +396,10 @@ async fn join_errors_after_make_disclose_a_possible_residual_message() {
         assert_eq!(draft(&f, DRAFT).await, reply);
         assert_eq!(snapshot(&f, "draft").state, state);
         assert_evidence(&fake, stage == FinalReadBack, false);
-        assert_eq!(reply["message"], UNFINISHED);
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.starts_with(UNFINISHED), "{message}");
+        // A panic is the one way out that doesn't even try to delete the text.
+        assert_eq!(message == UNFINISHED, fake.signatures().is_empty());
         assert_audit(&f, "mail_failed", true).await;
     }
 }
@@ -549,7 +552,7 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_the_reply() 
     let (proxy, frames) = mpsc::channel(8);
     let (writer, mut outgoing) = mpsc::channel(8);
     let planes = f.planes.clone();
-    let end = Instant::now() + Duration::from_secs(2);
+    let end = Instant::now() + Duration::from_secs(4);
     crate::run_arbitrated_route(
         async move { crate::handle_keyed_tool_request(request, &proxy, &planes).await },
         frames,

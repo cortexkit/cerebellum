@@ -561,7 +561,10 @@ fn windows_pointer_refusal(refusal: &DispatchError) -> Value {
     let (outcome, observation) = if failure.reason == "state_changed_by_person" {
         (
             "user_seized_control",
-            "The person's input was not delivered. ",
+            // Of a touch, the app got everything. Of the mouse and keyboard,
+            // our hooks kept back what came before the action stopped.
+            "The person used the mouse, the keyboard or the screen, so the action was stopped. \
+             What they did with the mouse or keyboard just then may not have been delivered. ",
         )
     } else {
         ("dispatch_failed", "")
@@ -1962,7 +1965,9 @@ mod tests {
                 "state_changed_by_person",
                 "user_seized_control",
                 HeldStateDisposition::Released { posts_returned: 1 },
-                "the automation-held button was released",
+                "the screen, so the action was stopped. What they did with the mouse or keyboard \
+                 just then may not have been delivered. Windows stopped posting after 2 accepted \
+                 pointer posts; the automation-held button was released. Read state",
             ),
             (
                 "observer_lost",

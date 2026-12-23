@@ -20,6 +20,8 @@ mod observer;
 mod pieces;
 mod takeover;
 pub use background::{BackgroundForeground, BackgroundRestore};
+/// How long the person has been idle, across the sequences of one plane.
+pub type UserIdleHistory = Arc<std::sync::Mutex<crate::dispatch::UserIdleEstimator>>;
 use bracket::Observer;
 pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;
@@ -61,8 +63,11 @@ impl Drop for ForegroundLane {
 
 fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
-    let now = crate::fronting_clock::now();
-    now.saturating_duration_since(*START.get_or_init(|| now))
+    // Every test shares this start, so none may set it from a clock that it
+    // has moved ahead.
+    let start = *START.get_or_init(Instant::now);
+    crate::fronting_clock::now()
+        .saturating_duration_since(start)
         .as_millis() as u64
 }
 

@@ -362,11 +362,33 @@ impl MailProcess {
         .map(drop)
     }
 
+    /// The name of the message's signature, or `None` when it has none. Mail
+    /// may answer the question about a signature that isn't there with an empty
+    /// value, or say that it can't find the object. It says the same when the
+    /// message is gone, so the message's id is asked for then.
     pub fn message_signature_name(
         &self,
         message: &mut OutgoingMessage,
         window: &mut EventWindow,
-    ) -> Result<String, MailError> {
+    ) -> Result<Option<String>, MailError> {
+        if message.gone {
+            return Err(MailError::ObjectGone);
+        }
+        let mut reads = EventWindow::new(window.deadline, window.remaining().min(EVENT_TIMEOUT));
+        let mut result = self.read_signature_name(message, &mut reads);
+        if result == Err(MailError::ObjectGone) {
+            message.gone = false;
+            result = self.read_id(message, &mut reads).map(|_| None);
+        }
+        window.spent += reads.spent;
+        result
+    }
+
+    fn read_signature_name(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+    ) -> Result<Option<String>, MailError> {
         let reply = self.message_exchange(
             message,
             window,
@@ -377,7 +399,7 @@ impl MailProcess {
             },
             || Ok(|| Ok(())),
         )?;
-        direct(&reply)?.as_text().ok_or(MailError::BadReply)
+        wire::text_or_nothing(&direct(&reply)?).ok_or(MailError::BadReply)
     }
 
     /// One event that names no outgoing message.

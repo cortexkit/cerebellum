@@ -77,8 +77,25 @@ pub(super) trait SessionKeys {
     fn person_holds(&self, key: u8) -> bool;
     /// How long ago anyone last used the keyboard, the mouse or the screen.
     fn idle(&self) -> IdleReading;
+    /// The number of the session's last unlock, or `None` if someone pressed a
+    /// key since, or if that can't be told.
+    fn unlock_without_press(&self) -> Option<u64>;
     /// Let some time pass. False once the time for this check is over.
     fn wait(&self) -> bool;
+}
+
+/// The last unlock after which a booked key was looked at.
+pub(super) struct UnlockLooks(AtomicU64);
+
+impl UnlockLooks {
+    pub(super) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Whether this is the first look after `unlock`. Unlocks count from 1.
+    fn first(&self, unlock: u64) -> bool {
+        self.0.swap(unlock, AcqRel) != unlock
+    }
 }
 
 /// Wait until Windows counts every key in `keys` as up, sending `release` for
@@ -123,8 +140,14 @@ pub(super) fn release_until_up(
 /// goes up when they let go of it, and releasing it under their hand would turn
 /// their Ctrl+C into a typed `c`. Any other key is released once they have been
 /// idle for as long as every key we press waits for.
+///
+/// The first look after an unlock doesn't wait. The person has just typed
+/// their password or PIN, or none, so they can hardly be holding a shortcut's
+/// key, and everything they type next would become a shortcut. Once they have
+/// pressed a key on their desktop, the wait applies again.
 pub(super) fn release_late(
     session: &impl SessionKeys,
+    looks: &UnlockLooks,
     keys: &[u8],
     release: impl FnMut(u8) -> bool,
 ) -> BookedRelease {
@@ -143,14 +166,20 @@ pub(super) fn release_late(
     if ours.is_empty() {
         return BookedRelease::Ended;
     }
-    match session.idle() {
-        IdleReading::Milliseconds(idle) if idle >= OBSERVED_DISPATCH_IDLE_MS => {}
-        IdleReading::Milliseconds(idle) => {
-            return BookedRelease::PersonActive(Duration::from_millis(
-                OBSERVED_DISPATCH_IDLE_MS - idle,
-            ));
+    // Read after the keys: a key pressed since then has ended the exception.
+    let just_unlocked = session
+        .unlock_without_press()
+        .is_some_and(|unlock| looks.first(unlock));
+    if !just_unlocked {
+        match session.idle() {
+            IdleReading::Milliseconds(idle) if idle >= OBSERVED_DISPATCH_IDLE_MS => {}
+            IdleReading::Milliseconds(idle) => {
+                return BookedRelease::PersonActive(Duration::from_millis(
+                    OBSERVED_DISPATCH_IDLE_MS - idle,
+                ));
+            }
+            IdleReading::Unreadable(_) => return BookedRelease::Unconfirmed,
         }
-        IdleReading::Unreadable(_) => return BookedRelease::Unconfirmed,
     }
     match release_until_up(session, &ours, release) {
         Some(_) => BookedRelease::Ended,
@@ -230,6 +259,8 @@ mod tests {
         rounds: Cell<u32>,
         person: Vec<u8>,
         idle: IdleReading,
+        unlock: Option<u64>,
+        looks: UnlockLooks,
     }
 
     impl Keyboard {
@@ -240,6 +271,8 @@ mod tests {
                 rounds: Cell::new(5),
                 person: Vec::new(),
                 idle: IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS),
+                unlock: None,
+                looks: UnlockLooks::new(),
             }
         }
 
@@ -262,6 +295,9 @@ mod tests {
         }
         fn idle(&self) -> IdleReading {
             self.idle
+        }
+        fn unlock_without_press(&self) -> Option<u64> {
+            self.unlock
         }
         fn wait(&self) -> bool {
             self.rounds.set(self.rounds.get() - 1);
@@ -325,7 +361,7 @@ mod tests {
     /// Try to end a booking of Alt+F4 and return the releases it sent.
     fn late(keyboard: &Keyboard) -> (BookedRelease, Vec<u8>) {
         let mut sent = Vec::new();
-        let ended = release_late(keyboard, &[ALT, F4], |key| {
+        let ended = release_late(keyboard, &keyboard.looks, &[ALT, F4], |key| {
             sent.push(key);
             keyboard.lift(key);
             true
@@ -353,6 +389,42 @@ mod tests {
         // Not knowing how long they have been idle is no permission.
         busy.idle = IdleReading::Unreadable(crate::platform::IdleUnreadable::TableUnavailable);
         assert_eq!(late(&busy), (BookedRelease::Unconfirmed, vec![]));
+    }
+
+    #[test]
+    fn windows_first_look_after_an_unlock_releases_the_key_without_a_wait() {
+        let busy = IdleReading::Milliseconds(0);
+        let wait = BookedRelease::PersonActive(Duration::from_millis(1_000));
+        let mut keyboard = Keyboard::new(&[ALT], 0);
+        keyboard.idle = busy;
+        keyboard.unlock = Some(1);
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![ALT]));
+        // Only the first look: a key that is down again waits.
+        keyboard.down.borrow_mut().push(ALT);
+        assert_eq!(late(&keyboard), (wait, vec![]));
+        // The next unlock has a first look of its own.
+        keyboard.unlock = Some(2);
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![ALT]));
+        // Someone pressed a key since the unlock, or that can't be told.
+        let mut keyboard = Keyboard::new(&[ALT], 0);
+        keyboard.idle = busy;
+        assert_eq!(late(&keyboard), (wait, vec![]));
+        // The person holds the key: an unlock doesn't take it from them.
+        keyboard.unlock = Some(1);
+        keyboard.person = vec![ALT];
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![]));
+    }
+
+    #[test]
+    fn windows_look_at_the_lock_screen_is_not_the_first_look_after_the_unlock() {
+        // The person's desktop isn't back yet at the first two looks.
+        let mut keyboard = Keyboard::new(&[ALT], 2);
+        keyboard.idle = IdleReading::Milliseconds(0);
+        keyboard.unlock = Some(1);
+        for _ in 0..2 {
+            assert_eq!(late(&keyboard), (BookedRelease::Unconfirmed, vec![]));
+        }
+        assert_eq!(late(&keyboard), (BookedRelease::Ended, vec![ALT]));
     }
 
     #[test]
@@ -396,17 +468,30 @@ mod tests {
             fn idle(&self) -> IdleReading {
                 IdleReading::Milliseconds(OBSERVED_DISPATCH_IDLE_MS)
             }
+            fn unlock_without_press(&self) -> Option<u64> {
+                Some(1)
+            }
             fn wait(&self) -> bool {
                 false
             }
         }
         assert_eq!(
-            release_late(&Switching(Cell::new(true)), &[ALT], |_| true),
+            release_late(
+                &Switching(Cell::new(true)),
+                &UnlockLooks::new(),
+                &[ALT],
+                |_| true
+            ),
             BookedRelease::Unconfirmed
         );
         // Windows takes the release, but another program keeps the key down.
         assert_eq!(
-            release_late(&Keyboard::new(&[ALT], 0), &[ALT], |_| true),
+            release_late(
+                &Keyboard::new(&[ALT], 0),
+                &UnlockLooks::new(),
+                &[ALT],
+                |_| true
+            ),
             BookedRelease::Unconfirmed
         );
     }

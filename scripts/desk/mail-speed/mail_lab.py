@@ -2131,7 +2131,7 @@ def product_left(folder):
 
 def product_table(folder):
     """The first screen of the report: one line for each email and draft."""
-    columns = "%-24s %-7s %-12s %-12s %s"
+    columns = "%-24s %-7s %-12s %-12s %-10s %-5s %s"
     rows, right = [], 0
     for cases, box in ((PRODUCT_CASES, "sent"), (PRODUCT_DRAFTS, "drafts")):
         mails = product_mails(folder, box)
@@ -2147,8 +2147,17 @@ def product_table(folder):
                 problems, cells = ["nothing arrived" if seen else "not run"], ["-", "-"]
             if seen and seen["why"]:
                 problems.append("the command: " + seen["why"])
+            signature = (seen or {}).get("signature", "-")
+            if signature.startswith("OTHER: "):
+                problems.append("the message named the signature " + signature[len("OTHER: ") :])
+                signature = "OTHER"
+            left_over = (seen or {}).get("left")
+            if left_over:
+                problems.append("a temporary signature was left")
+            left_over = {None: "?" if seen else "-", 0: "no"}.get(left_over, "YES")
             right += not problems
             verdict = "no" if problems else "yes"
+            cells = (*cells, signature, left_over)
             rows.append((columns % (case, verdict, *cells, "; ".join(problems))).rstrip())
     left = _read_json(os.path.join(folder, "product-left.json"), None)
     if left is None:
@@ -2160,11 +2169,13 @@ def product_table(folder):
         "%d of %d texts arrived as normal text and unchanged." % (right, len(rows)),
         drafts,
         "",
-        columns % ("text", "right", "plain part", "HTML part", "what is wrong"),
+        columns % ("text", "right", "plain part", "HTML part", "signature", "left", "what is wrong"),
         *rows,
         "",
         "The parts show how many lines are there as normal text. Names ending in -draft were",
         "saved and not sent. Mail leaves the plain part of a draft empty.",
+        "signature: what the message named after ours was deleted: none, temporary (still ours)",
+        "or OTHER. left: whether a temporary signature was in Mail's list when the case ended.",
     ]
 
 

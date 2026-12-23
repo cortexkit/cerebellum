@@ -329,6 +329,93 @@ fn picture(
     })
 }
 
+/// Read a window's picture with the production observer on a desk whose
+/// last-input time our marker moves. `during` runs while the target is in front.
+fn read_picture(
+    last_input: &Arc<std::sync::atomic::AtomicU32>,
+    idle: &UserIdleHistory,
+    during: impl FnOnce(&NativeObserver),
+) -> BracketReport {
+    let desk = Arc::new(Desk {
+        screen: Mutex::new(Screen::default()),
+        // The production observer's clock, as on a real desk. Otherwise its
+        // coverage would seem to begin after the sequence did.
+        start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
+    });
+    let observer = NativeObserver::on_desk_for_test(last_input, idle);
+    let mut during = Some(during);
+    run(
+        Arc::clone(&desk),
+        || Ok(TARGET),
+        Some(observer.clone()),
+        BracketPlan {
+            target_pid: desk.pid(&TARGET),
+            units: 1,
+            maximum_interval_ms: 300,
+            maximum_seize_detection_latency_ms: 50,
+        },
+        &mut Hooks::default(),
+        &|| false,
+        Work::Read(&mut |_| {
+            desk.pause(20);
+            during.take().expect("only one picture")(&observer);
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn windows_own_marker_is_not_the_persons_input_for_the_next_action() {
+    use crate::dispatch::idle_gate;
+    use std::sync::atomic::AtomicU32;
+
+    let pause = |ms| assert!(crate::fronting_clock::advance(Duration::from_millis(ms)));
+    for touch_after_marker in [None, Some(60)] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            // Nobody has used this desk for two seconds.
+            let last_input = Arc::new(AtomicU32::new(super::super::now_ms() as u32));
+            let idle = UserIdleHistory::default();
+            pause(2_000);
+            let report = read_picture(&last_input, &idle, |_| {
+                if let Some(after) = touch_after_marker {
+                    // No hook sees it. The last-input time does.
+                    pause(after);
+                    last_input.store(super::super::now_ms() as u32, Ordering::Release);
+                }
+            });
+            assert_eq!((report.units_posted, &report.stop), (1, &None));
+            // The pointer action right after it asks a new observer.
+            let next = NativeObserver::on_desk_for_test(&last_input, &idle);
+            assert_eq!(
+                idle_gate(next.idle()).is_ok(),
+                touch_after_marker.is_none(),
+                "touch {touch_after_marker:?}: {:?}",
+                next.idle()
+            );
+            // It sends its own marker, and records nothing for it.
+            next.probe();
+            let after = NativeObserver::on_desk_for_test(&last_input, &idle);
+            assert!(idle_gate(after.idle()).is_err(), "{:?}", after.idle());
+        });
+    }
+}
+
+#[test]
+fn windows_person_who_types_after_the_restore_is_heard_and_not_held_up() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = NativeObserver::on_desk_for_test(&Arc::default(), &Default::default());
+        assert!(
+            observer.person_types_for_test(),
+            "input is kept from the target while it is in front"
+        );
+        let observer = NativeObserver::on_desk_for_test(&Arc::default(), &Default::default());
+        assert!(observer.marker_tail_evidence().is_some());
+        assert!(!observer.person_types_for_test());
+        assert!(observer.person());
+        assert!(!observer.marker_tail_evidence().unwrap().observer_live);
+    });
+}
+
 #[test]
 fn observer_absence_refuses_before_desktop_reads_or_writes() {
     let (report, desk) = picture(Screen::default(), None, |_| panic!("read without observer"));

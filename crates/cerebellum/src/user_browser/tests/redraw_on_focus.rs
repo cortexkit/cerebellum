@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod entries;
+
 type View = Arc<dyn Fn(u64) -> Page + Send + Sync>;
 
 /// The focus and hold of the scripted extension, and what the page does with it.
@@ -642,17 +644,14 @@ async fn a_missing_node_names_chromes_command_and_message_without_page_text() {
     for (message, shown) in [
         ("No node with given id found", "No node with given id found"),
         (
-            "'DOM.scrollIntoViewIfNeeded' wasn't found",
-            "'DOM.scrollIntoViewIfNeeded' wasn't found",
+            "'DOM.getContentQuads' wasn't found",
+            "'DOM.getContentQuads' wasn't found",
         ),
         (
             "Cannot access contents of url \"https://mail.example/private\"",
-            "Cannot access contents of url \"…\"",
+            "error -32000",
         ),
-        (
-            "Failed at https://mail.example/private now",
-            "Failed at [address] now",
-        ),
+        ("Failed at https://mail.example/private now", "error -32000"),
     ] {
         let page = Devices::open(|_| table(0, &devices(), None)).await;
         page.state().fail_method = Some(("DOM.getContentQuads", -32000, message.into()));
@@ -699,6 +698,69 @@ async fn a_key_press_follows_the_row_too() {
         .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
         .find_map(|command| command["params"]["focusBackendNodeId"].as_u64());
     assert_eq!(bound, Some(2004));
+}
+
+/// Press Enter on `name` of a page that shows `before`, and `after` from the
+/// moment it gets focus.
+async fn enter(name: &str, before: Page, after: Page) -> (Devices, Value) {
+    let views = Mutex::new([Some(before), Some(after)]);
+    let page =
+        Devices::open(move |count| views.lock().unwrap()[count as usize].take().unwrap()).await;
+    let args = json!({"browser":"user","action":"press_key","tab":page.tab,
+        "snapshot_id":page.snapshot["snapshot_id"],
+        "ref":reference(&page.snapshot, name),"key":"enter"});
+    let (reply, _) = page.fixture.call(1, args, "allow_30m").await;
+    (page, reply)
+}
+
+#[tokio::test]
+async fn enter_opens_only_the_address_the_link_had() {
+    let link = |generation, href: &str| {
+        let mut stop = row("MacBook", "Stop");
+        (stop.role, stop.tag) = ("link", "a");
+        stop.attributes = json!(["href", href]);
+        table(generation, &[stop], None)
+    };
+    // The page replaces the link, or only changes its address.
+    for generation in [1, 0] {
+        let (_, reply) = enter(
+            "Stop",
+            link(0, "/devices/1"),
+            link(generation, "/devices/1"),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        let (page, reply) = enter(
+            "Stop",
+            link(0, "/devices/1"),
+            link(generation, "/devices/2/delete"),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "refused", "{reply}");
+        assert_eq!(reply["input_dispatched"], false, "{reply}");
+        assert!(page.state().inputs.is_empty());
+        let says = if generation == 1 {
+            "the new one does something else"
+        } else {
+            "Enter would now open another address"
+        };
+        assert!(reply["remedy"].as_str().unwrap().contains(says), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn enter_in_a_field_sends_its_form_only_to_the_address_it_had() {
+    let form = |action: &str| {
+        let mut page = table(0, &[note("MacBook")], None);
+        let nodes = page.dom["nodes"].as_array_mut().unwrap();
+        let form = nodes.iter_mut().find(|node| node["localName"] == "form");
+        form.unwrap()["attributes"] = json!(["method", "post", "action", action]);
+        page
+    };
+    let (page, reply) = enter("Note", form("/devices"), form("/devices/delete")).await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(page.state().inputs.is_empty());
 }
 
 #[test]

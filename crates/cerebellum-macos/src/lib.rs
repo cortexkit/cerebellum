@@ -269,14 +269,14 @@ pub use accessibility::{
 pub use ax_actions::enable_manual_accessibility;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use ax_actions::{
-    application_is_hidden, cancel_element, cursor_caret_frame, cursor_element_frame,
-    cursor_element_label, cursor_element_window, cursor_focused_window, element_at_position,
-    element_enabled, element_facts, element_first_child, element_parent, element_selected,
-    element_selected_range, element_text_value, element_window_number, focused_element,
-    focused_window, menu_item_shortcut, prepare_frontmost, press_element, request_frontmost,
-    request_frontmost_while, select_element_range, show_element_menu, window_minimized,
-    window_root_number_until, write_element_text, AxElementActionError, AxElementFacts, AxHitScope,
-    AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
+    apple_menu_shortcuts, application_is_hidden, cancel_element, cursor_caret_frame,
+    cursor_element_frame, cursor_element_label, cursor_element_window, cursor_focused_window,
+    element_at_position, element_enabled, element_facts, element_first_child, element_parent,
+    element_selected, element_selected_range, element_text_value, element_window_number,
+    focused_element, focused_window, menu_item_shortcut, prepare_frontmost, press_element,
+    request_frontmost, request_frontmost_while, select_element_range, show_element_menu,
+    window_minimized, window_root_number_until, write_element_text, AxElementActionError,
+    AxElementFacts, AxHitScope, AxMenuShortcut, AxTextAttribute, PreparedFrontmost,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use manual_accessibility::prepare_manual_accessibility;
@@ -319,8 +319,8 @@ pub use input::{
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use keyboard_layout::{
-    keyboard_layout_characters, keyboard_layout_identifier, on_screen_window_layers,
-    LAYOUT_KEY_CODES, LAYOUT_STATES,
+    enabled_keyboard_layout_characters, input_source_follows_document, keyboard_layout_characters,
+    keyboard_layout_identifier, on_screen_window_layers, LAYOUT_KEY_CODES, LAYOUT_STATES,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use keyboard_layout::{keyboard_layout_is_enabled_for_probe, select_keyboard_layout_for_probe};

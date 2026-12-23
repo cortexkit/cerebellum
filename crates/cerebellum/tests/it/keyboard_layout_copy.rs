@@ -1,11 +1,11 @@
-//! The keyboard layout, read through a copy of the real module binary from a
+//! The keyboard layouts, read through a copy of the real module binary from a
 //! worker thread of a process without a window, as a running module reads it.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use cerebellum::keyboard_layout_from_copy;
-use cerebellum_computer::platform::key_layout::{key_code_to_send, KeyRefusal, KeyboardLayout};
+use cerebellum::keyboard_layouts_from_copy;
+use cerebellum_computer::platform::key_layout::{key_code_to_send, KeyRefusal, KeyboardLayouts};
 use cerebellum_computer::platform::{SyntheticKey, SyntheticKeyModifiers};
 
 const COMMAND: SyntheticKeyModifiers = SyntheticKeyModifiers {
@@ -17,11 +17,11 @@ const COMMAND_SHIFT: SyntheticKeyModifiers = SyntheticKeyModifiers {
     ..COMMAND
 };
 
-fn read(identifier: Option<&str>) -> KeyboardLayout {
+fn read(identifier: Option<&str>) -> KeyboardLayouts {
     let binary = Path::new(env!("CARGO_BIN_EXE_ck-cerebellum"));
     let identity = cerebellum_macos::installed_image_identity(binary).expect("the built binary");
     let started = Instant::now();
-    let layout = keyboard_layout_from_copy(
+    let layout = keyboard_layouts_from_copy(
         binary,
         &identity,
         identifier,
@@ -43,7 +43,10 @@ fn command_a_is_found_in_the_layouts_that_macos_ships() {
         ("DVORAK-QWERTYCMD", 0x00, 0x0c),
         ("Russian", 0x00, 0x0c),
     ] {
-        let layout = read(Some(&format!("com.apple.keylayout.{name}")));
+        let menu = read(Some(&format!("com.apple.keylayout.{name}")));
+        // The layouts of this computer's own input menu are in the answer too.
+        // Here only the requested one counts.
+        let layout = KeyboardLayouts::new(menu.current().clone(), Vec::new(), None).unwrap();
         let sent =
             |key, position, modifiers| key_code_to_send(Some(&layout), key, modifiers, position);
         assert_eq!(sent(SyntheticKey::A, 0x00, COMMAND), Ok(a), "{name}");
@@ -65,6 +68,34 @@ fn command_a_is_found_in_the_layouts_that_macos_ships() {
     }
 }
 
+/// With a layout in use that isn't in the input menu, the copy still answers for
+/// the menu's layouts: the French A is the key of the Q in a QWERTY one.
+#[test]
+fn a_key_is_checked_in_the_layouts_of_this_computers_input_menu() {
+    const Q: u16 = 0x0c;
+    let person = read(None);
+    let sent = |layouts, modifiers| {
+        key_code_to_send(Some(layouts), SyntheticKey::Q, modifiers, Q).ok() == Some(Q)
+    };
+    let own = KeyboardLayouts::new(person.current().clone(), Vec::new(), None).unwrap();
+    if !sent(&own, COMMAND) {
+        println!("SKIPPED: the layout in use has no Q where a QWERTY one has it");
+        return;
+    }
+    let french = read(Some("com.apple.keylayout.French"));
+    assert!(
+        matches!(
+            key_code_to_send(Some(&french), SyntheticKey::A, COMMAND_SHIFT, 0x00),
+            Err(KeyRefusal::Blocked(blocked)) if blocked.reason == "logout"
+        ),
+        "the French A is Log Out in the layout of the person's menu"
+    );
+    println!(
+        "macOS follows a document's input source: {:?}",
+        cerebellum_macos::input_source_follows_document()
+    );
+}
+
 /// The setting that names the layout is read in this process, for each
 /// shortcut, so it has to name the layout that macOS uses now.
 #[test]
@@ -80,7 +111,7 @@ fn the_identifier_read_in_this_process_names_the_current_layout() {
 
     let binary = Path::new(env!("CARGO_BIN_EXE_ck-cerebellum"));
     let identity = cerebellum_macos::installed_image_identity(binary).expect("the built binary");
-    let unknown = keyboard_layout_from_copy(
+    let unknown = keyboard_layouts_from_copy(
         binary,
         &identity,
         Some("com.example.no-such-layout"),

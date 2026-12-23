@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use super::display_name::NamedInstance;
 use super::passive_permissions::{read_setup_permissions, setup_attribution_matches};
 pub use super::passive_permissions::{SetupPermission, SetupPermissionStatus};
 #[cfg(test)]
@@ -244,17 +245,34 @@ pub fn application_name(pid: u32, timeout: Duration) -> Option<String> {
     )
 }
 
-/// The names of those of these applications that run in exactly one instance,
-/// from one reading of what runs now. It lists no windows, so it stays fast for
-/// many applications.
-pub fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, String> {
+/// Those of these applications that run in exactly one instance, from one
+/// reading of what runs now: the process, and the name it gives itself. Both the
+/// identity and the name are what the process claims, so check its signature
+/// before showing the name for that identity. It lists no windows, so it stays
+/// fast for many applications.
+pub fn running_names(identities: &BTreeSet<String>) -> BTreeMap<String, (ProcessGrant, String)> {
     let running = cerebellum_macos::workspace_running_applications().unwrap_or_default();
-    super::display_name::names_of_single_instances(
+    super::display_name::single_instances(
         identities,
-        running
-            .into_iter()
-            .map(|app| (app.bundle_identifier, app.name)),
+        running.into_iter().map(|app| {
+            let instance = NamedInstance {
+                pid: app.pid,
+                name: app.name,
+            };
+            (app.bundle_identifier, instance)
+        }),
     )
+    .into_iter()
+    .filter_map(|(identity, instance)| {
+        let generation = cerebellum_macos::process_start_time_micros(instance.pid)?;
+        let process = ProcessGrant {
+            pid: instance.pid,
+            bundle_identity: identity.clone(),
+            process_generation_evidence: generation.to_string(),
+        };
+        Some((identity, (process, instance.name)))
+    })
+    .collect()
 }
 
 /// The name the window server lists for the application owning `pid`'s windows,

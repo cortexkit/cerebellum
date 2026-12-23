@@ -18,6 +18,7 @@
   "email-rules": 1,
   "launch-attestation": 6,
   "launch-recovery-clear": 1,
+  "mail-temporary-signature": 1,
   "open-app-launch-history": 1,
   "private-content-marks": 4,
   "profile-custody-lock": 2,

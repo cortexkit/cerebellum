@@ -1,11 +1,13 @@
 //! What a sequence leaves in the idle history when the observer's marker is
 //! the only event it posted into the session.
 //!
-//! macOS counts that marker in its hardware idle time. Without a carry the
+//! macOS and Windows count that marker in their idle time. Without a carry the
 //! next idle gate would read the marker's age and take our own event for the
-//! person's. A pointer sequence records its own carry, from its last pointer
-//! event. This one serves every other sequence: a fronted read, keystrokes
-//! that go to one process, a needs-front press and a one-way front.
+//! person's. On macOS a pointer sequence records its own carry, from its last
+//! pointer event. This one serves every other sequence: a fronted read,
+//! keystrokes that go to one process, a needs-front press and a one-way front.
+//! On Windows it serves the fronted read, the only sequence there that posts
+//! nothing but the marker. Typing and pointer actions leave no carry.
 //!
 //! The next gate believes a carry over a raw idle time that is up to
 //! [`HID_IDLE_TABLE_LAG_MS`] younger than the marker, so a carry could hide a
@@ -19,6 +21,11 @@
 //! - the hardware table's own time since the last key press, button press or
 //!   scroll. Event taps receive no keys while an application has secure
 //!   keyboard entry on, and the marker, a pointer move, is not in this time.
+//!
+//! Windows has no such table. Its last-input time counts every device, touch
+//! and pen included, and our marker too. The Windows observer therefore follows
+//! that time through the whole sequence and answers for the last point only if
+//! nothing but the marker moved it.
 //!
 //! Anything else clears the carry, and the next gate reads the raw idle time.
 
@@ -41,7 +48,9 @@ pub struct MarkerTailEvidence {
     /// is never enabled again, so an enabled one has had no gap.
     pub observer_live: bool,
     /// Time since the last key press, button press or scroll in the hardware
-    /// table, whoever caused it.
+    /// table, whoever caused it. On Windows, time since the last input of any
+    /// kind that wasn't the marker, and 0 if there may have been some since
+    /// the idle reading.
     pub deliberate_idle: IdleReading,
 }
 
