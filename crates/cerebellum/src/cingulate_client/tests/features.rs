@@ -19,6 +19,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
         "secret-use-only",
         "picks-only",
         "presence-only",
+        "option-presence-only",
         "preview-only",
         "preview-once-only",
         "other-module",
@@ -62,6 +63,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
+                        "option-presence/v1".into(),
                         "answer-uptime/v1".into(),
                     ],
                     "answer-uptime-only" => vec!["answer-uptime/v1".into()],
@@ -70,6 +72,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     "secret-use-only" => vec!["secret-use-approval/v1".into()],
                     "picks-only" => vec!["consent-card-picks/v1".into()],
                     "presence-only" => vec!["card-presence/v1".into()],
+                    "option-presence-only" => vec!["option-presence/v1".into()],
                     "preview-only" => vec!["transient-preview/v1".into()],
                     "preview-once-only" => vec!["transient-preview-once/v1".into()],
                     "unknown" => vec![
@@ -78,6 +81,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v10".into(),
                         "consent-card-picks/v10".into(),
                         "card-presence/v10".into(),
+                        "option-presence/v10".into(),
                         "transient-preview-once/v10".into(),
                         "answer-uptime/v10".into(),
                         "answer-uptime/v1-extra".into(),
@@ -90,6 +94,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                         "secret-use-approval/v1".into(),
                         "consent-card-picks/v1".into(),
                         "card-presence/v1".into(),
+                        "option-presence/v1".into(),
                         "transient-preview-once/v1".into(),
                         "answer-uptime/v1".into(),
                     ],
@@ -141,6 +146,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     secret_use_approval: true,
                     card_picks: true,
                     card_presence: true,
+                    option_presence: true,
                     transient_preview_once: false,
                     deny_revoke_check: false,
                     answer_uptime: true,
@@ -164,6 +170,10 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                 }),
                 "presence-only" => Some(CingulateFeatures {
                     card_presence: true,
+                    ..Default::default()
+                }),
+                "option-presence-only" => Some(CingulateFeatures {
+                    option_presence: true,
                     ..Default::default()
                 }),
                 "preview-once-only" => Some(CingulateFeatures {
@@ -315,6 +325,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            option_presence: false,
             transient_preview_once: false,
             deny_revoke_check: false,
             answer_uptime: false,
@@ -334,6 +345,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             secret_use_approval: false,
             card_picks: false,
             card_presence: false,
+            option_presence: false,
             transient_preview_once: false,
             deny_revoke_check: false,
             answer_uptime: false,

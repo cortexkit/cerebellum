@@ -3,7 +3,7 @@
 //! Approvals keeps that text in memory only, and takes an answer that allows
 //! something only from a device that has just opened the text of this card and
 //! returns the challenge it got with it. The host checks that the answer
-//! belongs to the card it filed and is one of the choices on it.
+//! belongs to the card it filed and satisfies the chosen option's requirements.
 
 use std::time::Duration;
 
@@ -112,28 +112,44 @@ pub(crate) fn file(
 struct Expected {
     requester_ref: Value,
     digest: Option<String>,
-    allows: Vec<String>,
+    grants: Vec<Grant>,
     declines: Vec<String>,
+}
+
+struct Grant {
+    id: String,
+    require_presence: bool,
 }
 
 impl Expected {
     fn of(filing: &Filing) -> Self {
         let params = &filing.params;
-        let choices = |effect: &str| {
+        let choices = |effect: &'static str| {
             let options = params["options"].as_array().into_iter().flatten();
-            options
-                .filter(|option| option["effect"] == effect)
-                .filter_map(|option| option["id"].as_str().map(str::to_owned))
-                .collect()
+            options.filter_map(move |option| {
+                let id = option["id"].as_str()?;
+                (option["effect"] == effect).then_some((id, option))
+            })
         };
         Self {
             requester_ref: params["requester_ref"].clone(),
             digest: filing
                 .check_digest
                 .then(|| digest(&params["transient_preview"])),
-            allows: choices("grant"),
-            declines: choices("decline"),
+            grants: choices("grant")
+                .map(|(id, option)| Grant {
+                    id: id.to_owned(),
+                    require_presence: option["require_presence"] == true,
+                })
+                .collect(),
+            declines: choices("decline").map(|(id, _)| id.to_owned()).collect(),
         }
+    }
+
+    fn allows(&self, choice: &str, record: &Value) -> bool {
+        self.grants.iter().any(|grant| {
+            grant.id == choice && (!grant.require_presence || record["presence"] == "verified")
+        })
     }
 
     fn is_answer_to(&self, record: &Record, id: &str) -> bool {
@@ -201,7 +217,7 @@ async fn wait(
                 }
                 continue;
             }
-            (CardState::Answered, Some(choice)) if expected.allows.contains(&choice) => {
+            (CardState::Answered, Some(choice)) if expected.allows(&choice, &record.raw) => {
                 let (accepted, applied) = oneshot::channel();
                 // Only the invocation that owns the matching open review can
                 // turn this answer into approval. No other consumer sees it.

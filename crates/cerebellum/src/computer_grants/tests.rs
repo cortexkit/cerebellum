@@ -217,6 +217,7 @@ impl CingulateRoute for ServiceRoute {
             card_picks: lock(&self.0.state).card_picks,
             card_presence: false,
             transient_preview_once: false,
+            option_presence: false,
             deny_revoke_check: false,
             answer_uptime: true,
         })

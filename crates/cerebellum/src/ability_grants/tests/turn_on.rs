@@ -87,6 +87,7 @@ fn cingulate() -> Arc<ScriptedCingulate> {
         single_use: false,
         secret_use_approval: false,
         transient_preview_once: false,
+        option_presence: false,
         deny_revoke_check: false,
     }));
     service
