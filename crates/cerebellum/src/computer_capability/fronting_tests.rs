@@ -463,6 +463,7 @@ mod focus_in_front;
 mod menu_commands;
 mod screen_lock;
 mod second_front;
+mod typed_text;
 mod unrecorded_press;
 
 const TARGET: u32 = 4242;
@@ -478,6 +479,7 @@ struct ScreenState {
     /// Lock it as soon as an application is brought forward.
     lock_on_front: bool,
     pointer: pointer_tests::Script,
+    typing: typed_text::Script,
     now: u64,
     idle_ms: u64,
     observer: bool,
@@ -593,6 +595,7 @@ impl Screen {
                 lock_after_readings: None,
                 lock_on_front: false,
                 pointer: pointer_tests::Script::default(),
+                typing: typed_text::Script::default(),
                 now: 0,
                 idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
                 observer: true,
@@ -1087,6 +1090,7 @@ pub(crate) struct FakeDriver {
     screen: Screen,
     hooks: Option<Box<dyn FrontedDispatchHooks>>,
     pointer_guard: Option<cerebellum_computer::platform::GlobalPointerGuard>,
+    typed_text_guard: Option<Box<dyn cerebellum_computer::platform::TypedTextGuard>>,
 }
 
 impl PlatformDriver for FakeDriver {
@@ -1116,10 +1120,13 @@ impl PlatformDriver for FakeDriver {
     }
     fn dispatch_per_pid(
         &mut self,
-        _request: SyntheticDispatchRequest,
-        _cancelled: &dyn Fn() -> bool,
+        request: SyntheticDispatchRequest,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
         self.screen.state().log.push("post".into());
+        if let Some(mut guard) = self.typed_text_guard.take() {
+            return typed_text::post(&self.screen, &request.action, guard.as_mut(), cancelled);
+        }
         Ok(DispatchResult {
             accepted_by_platform: true,
             effect_status: EffectStatus::EffectIndeterminate,
@@ -1291,6 +1298,13 @@ impl PlatformDriver for FakeDriver {
         self.hooks = Some(hooks);
         true
     }
+    fn accept_typed_text_guard(
+        &mut self,
+        guard: Box<dyn cerebellum_computer::platform::TypedTextGuard>,
+    ) -> bool {
+        self.typed_text_guard = Some(guard);
+        true
+    }
     fn query_focus(
         &mut self,
         _request: FocusQueryRequest,
@@ -1423,6 +1437,7 @@ fn rig_admitting(
             screen: driver_screen.clone(),
             hooks: None,
             pointer_guard: None,
+            typed_text_guard: None,
         },
     )
     .with_permission_liveness(support::live_permissions())
@@ -1914,6 +1929,7 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
                     screen: driver_screen.clone(),
                     hooks: None,
                     pointer_guard: None,
+                    typed_text_guard: None,
                 }))
             },
         )

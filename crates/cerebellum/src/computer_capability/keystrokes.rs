@@ -519,6 +519,36 @@ impl FocusRefusal {
     }
 }
 
+/// Where a text stopped, in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TypedPart {
+    pub(crate) typed: usize,
+    pub(crate) total: usize,
+}
+
+impl FocusRefusal {
+    /// [`Self::reply`] for an action of which `part` had been posted before the
+    /// focus refused the rest.
+    pub(crate) fn reply_after(self, part: TypedPart) -> Value {
+        let mut reply = self.reply();
+        let TypedPart { typed, total } = part;
+        if typed > 0 {
+            reply["remedy"] = json!(match self {
+                Self::Secure => format!(
+                    "the focus moved to a secure text field after {typed} of {total} characters, \
+                     and the rest was not typed. Ask the person to type it themselves"
+                ),
+                Self::Unreadable => format!(
+                    "the application's focused element could not be read after {typed} of {total} \
+                     characters, so a secure field could not be ruled out, and the rest was not \
+                     typed. Read the state before going on"
+                ),
+            });
+        }
+        reply
+    }
+}
+
 /// Whether a keystroke action must pass the secure-field focus check before
 /// it is posted. Only a single navigation key with no modifier can skip it
 /// (Shift is allowed with Tab alone, for Shift+Tab): Escape, the four arrows,
@@ -596,7 +626,7 @@ pub(crate) fn check_focus_within(
 
 /// The target's focused element, when it is not a secure field. `bounds` hold
 /// the read of the whole application, which only some applications need.
-fn ordinary_focus(
+pub(super) fn ordinary_focus(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
     bounds: ReadBounds,

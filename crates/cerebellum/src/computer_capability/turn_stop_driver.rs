@@ -48,6 +48,12 @@ impl PlatformDriver for Driver {
             .is_some_and(|driver| driver.accept_fronted_dispatch_hooks(hooks))
     }
 
+    fn accept_typed_text_guard(&mut self, guard: Box<dyn TypedTextGuard>) -> bool {
+        self.fronted
+            .as_mut()
+            .is_some_and(|driver| driver.accept_typed_text_guard(guard))
+    }
+
     fn dispatch_fronted(
         &mut self,
         request: FrontedDispatchRequest,
@@ -82,6 +88,9 @@ impl PlatformDriver for Driver {
         request: SyntheticDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
+        if let Some(driver) = &mut self.fronted {
+            return driver.dispatch_per_pid(request, cancelled);
+        }
         let sequence = &self.sequence;
         use process_event::{post_guarded_event_sequence, SyntheticStep, SyntheticStepRole};
         let roles = match &request.action {

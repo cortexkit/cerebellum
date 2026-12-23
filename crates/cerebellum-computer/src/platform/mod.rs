@@ -1930,6 +1930,11 @@ pub trait PlatformDriver {
         drop(hooks);
         false
     }
+    /// Ask `guard` between the characters of the next text posted to a process.
+    /// `false`, the default, when this driver doesn't ask.
+    fn accept_typed_text_guard(&mut self, _guard: Box<dyn TypedTextGuard>) -> bool {
+        false
+    }
     fn query_focus(&mut self, request: FocusQueryRequest) -> Result<FocusQueryResult, DriverError>;
     fn fronting_snapshot(&mut self, target: &ProcessGrant)
         -> Result<FrontingSnapshot, DriverError>;

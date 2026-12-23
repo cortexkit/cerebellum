@@ -62,6 +62,9 @@ async fn a_focus_that_moves_as_the_app_comes_forward_refuses_like_one_before_the
 
 /// The first front finds no measured restore, so it only measures one. The
 /// focus is ordinary until the second front brings the application forward.
+///
+/// This covers the bracket and the hooks, which get their check here. That a
+/// call gives it to them is shown by the test above.
 #[tokio::test]
 async fn a_focus_that_moves_behind_the_second_front_refuses() {
     use cerebellum_computer::dispatch::{BracketPlan, BracketStop};
@@ -159,16 +162,24 @@ async fn an_ordinary_focus_is_read_once_in_front_and_gets_the_shortcut() {
 }
 
 /// In foreground mode the application stays in front, and the text goes out
-/// once the badge has arrived. The password field can come up in between.
+/// once the badge has arrived. The password field can come up in between, after
+/// the focus was read for the first time in front.
 #[tokio::test]
 async fn text_is_not_typed_into_a_password_field_that_came_up_behind_the_front() {
     for moves in [false, true] {
         let rig = mail_rig(AppUse::Foreground).await;
         let (desk, screen) = (rig.desk.clone(), rig.screen.clone());
-        rig.desk.state().on_focus_read = Some(support::DeskHook(Arc::new(move || {
-            if moves && screen.frontmost() == Some(TARGET) {
+        // In front the focus is read once to record what our own front changed,
+        // then to check it. It moves right behind that check.
+        let mut reads = 0;
+        let moving = StdMutex::new(move || {
+            reads += usize::from(screen.frontmost() == Some(TARGET));
+            if moves && reads == 2 {
                 desk.state().focus = DeskFocus::Element(PASSWORD);
             }
+        });
+        rig.desk.state().on_focus_read = Some(support::DeskHook(Arc::new(move || {
+            moving.lock().unwrap()()
         })));
         let reply = rig
             .call(
