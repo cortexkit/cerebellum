@@ -424,6 +424,42 @@ fn report_end(reply: &Value) -> Option<&str> {
     Some(&text[start..])
 }
 
+/// The ids a report names as removed.
+fn removed_ids(reply: &Value) -> Vec<&str> {
+    reply["state_text"]
+        .as_str()
+        .into_iter()
+        .flat_map(str::lines)
+        .find_map(|line| line.strip_prefix("Removed element IDs: "))
+        .into_iter()
+        .flat_map(|ids| ids.split(", "))
+        .collect()
+}
+
+/// The line that shows element `id` in an outline, without its indentation.
+fn element_line<'a>(outline: &'a str, id: &str) -> Option<&'a str> {
+    outline.lines().map(str::trim_start).find(|line| {
+        line.strip_prefix(id)
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+/// One look of the wait after the press, with what differed from the read
+/// before the press. The text is the scratch document's own.
+fn look_record(look: &cerebellum::desk_probe::MenuLook, pressed: Instant) -> Value {
+    json!({
+        "at_ms": millis(look.began.saturating_duration_since(pressed)),
+        "took_ms": millis(look.took),
+        "differs": look.differs, "same_as_look_before": look.same_as_before,
+        "ended_wait": look.ended, "elements": look.lines, "menu_open": look.menu_open,
+        "item_before": look.item_before, "item_now": look.item_line,
+        "differences": look.differences.iter().map(|difference| json!({
+            "id": difference.id, "before": difference.before, "now": difference.now,
+            "in_menu": difference.menu, "refusing": difference.refusing,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 /// Whether a report tells the agent to read again: the application was still
 /// changing, or the read after the press did not show what the press changed.
 fn says_more_may_follow(reply: &Value) -> bool {
@@ -466,6 +502,7 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         return 2;
     }
     let _ = cerebellum::desk_probe::take_fronting_timings();
+    cerebellum::desk_probe::begin_menu_looks();
     let pressed = tokio::time::Instant::now();
     let press = call(
         "computer.press_element",
@@ -473,6 +510,13 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     )
     .await;
     let press_call_ms = millis(pressed.elapsed());
+    for (index, look) in cerebellum::desk_probe::take_menu_looks().iter().enumerate() {
+        println!(
+            "RECORD fronted_press look {} {}",
+            index + 1,
+            look_record(look, pressed.into_std())
+        );
+    }
     let first_seen = ruler_first_seen(pressed, &press, &safe_to_start, &call).await;
     tokio::time::sleep(QUIET).await;
     let front = take_timing(pid);
@@ -483,6 +527,27 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
         return 2;
     }
     let after = call("computer.read_state", json!({"target": TARGET})).await;
+    // An id that is back here was gone only while the application was in
+    // front, so the front removed it and not the command.
+    for id in removed_ids(&press) {
+        println!(
+            "RECORD fronted_press removed {}",
+            json!({
+                "id": id,
+                "line_before_press": read_state_outline(&before).and_then(|text| element_line(text, id)),
+                "line_after_return": read_state_outline(&after).and_then(|text| element_line(text, id)),
+            })
+        );
+    }
+    let item_after = read_ruler_menu(&safe_to_start, &call).await;
+    println!(
+        "RECORD fronted_press item {}",
+        json!({
+            "pressed_id": id,
+            "id_after_return": item_after.as_ref().map(|(id, _)| id),
+            "title_after_return": item_after.as_ref().map(|(_, shown)| if *shown { "Hide Ruler" } else { "Show Ruler" }),
+        })
+    );
     let front_ms = front.as_ref().and_then(|timing| timing.confirmed_front_ms);
     let full_effect = whole_read(&after) && ruler_element(&after).is_some();
     let ruler_in_report = ruler_element(&press).is_some();
@@ -780,6 +845,17 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[test]
+    fn removed_ids_are_looked_up_as_whole_ids() {
+        let reply = json!({"state_text":
+            "Done: the app changed (see below).\nRemoved element IDs: uv5, uv372\nfocused: uv3"});
+        assert_eq!(removed_ids(&reply), ["uv5", "uv372"]);
+        assert!(removed_ids(&json!({"state_text": "+ uv5 ruler"})).is_empty());
+        let outline = "uv1 window\n  uv53 group\n    uv5 scroll bar\n";
+        assert_eq!(element_line(outline, "uv5"), Some("uv5 scroll bar"));
+        assert_eq!(element_line(outline, "uv372"), None);
     }
 
     #[test]
