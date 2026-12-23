@@ -166,6 +166,14 @@ async fn a_second_call_makes_its_message_only_when_the_first_ones_text_is_gone()
         assert_eq!(fake.signatures().len(), 1);
         let steps = fake.steps();
         let mut second = begin(&f, action, 8).await;
+        // The first call stands still, so the next step is the second one's.
+        tokio::time::timeout(HANG_GUARD, async {
+            while fake.steps().len() == steps.len() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         // Long enough for a call that doesn't wait to go on.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(fake.steps(), [&steps[..], &[Accounts]].concat());
