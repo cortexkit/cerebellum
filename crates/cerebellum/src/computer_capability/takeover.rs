@@ -585,6 +585,7 @@ fn windows_pointer_refusal(refusal: &DispatchError) -> Value {
     else {
         return refusal_reply(refusal);
     };
+    #[cfg(windows)]
     if failure.reason == cerebellum_computer::platform::windows::WHEEL_RECIPIENT_FOREIGN {
         return json!({
             "outcome": "dispatch_failed",
@@ -2066,6 +2067,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_scroll_over_another_programs_part_says_it_cannot_work_there() {
         use cerebellum_computer::platform::process_event::{PostCallFailure, ProcessEventRefusal};
