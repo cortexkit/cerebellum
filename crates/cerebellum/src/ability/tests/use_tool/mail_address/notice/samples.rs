@@ -14,7 +14,7 @@ impl Rig {
         let (ty, reply) = send_bytes(&self.f, FLOW, body).await;
         assert_eq!(ty, FrameType::Response, "{name}");
         sample(&format!("check.{name}.reply"), &reply);
-        serde_json::from_slice::<Value>(&reply).unwrap()["structuredContent"].take()
+        serde_json::from_slice(&reply).unwrap()
     }
 }
 
@@ -24,7 +24,6 @@ async fn an_automations_checks_match_the_recorded_samples() {
         return;
     };
     let clock = rig.set_mail_notice_clock(NINE_MS);
-    rig.declare_flow_reader();
     // Mail that came one minute after the check before.
     let receive = |numbers: Vec<u64>| {
         let since = clock.fetch_add(FIVE_MINUTES_MS, Ordering::Relaxed);
