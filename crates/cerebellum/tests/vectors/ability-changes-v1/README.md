@@ -2,12 +2,14 @@
 
 Requests and replies of `ability_access.list`, `ability_access.grant`,
 `permissions.list` and `permissions.revoke` on a computer where a Fonso can be
-allowed to change items in Calendar, Contacts and Reminders. They are recorded
-from Cerebellum's real handlers against isolated test stores. No Calendar,
-Contacts or Reminders data is involved.
+allowed to change items in Calendar, Contacts and Reminders, the approval cards
+for such changes and the replies to the Fonso. They are recorded from
+Cerebellum's real handlers against isolated test stores. No Calendar, Contacts
+or Reminders data is involved; every item in the samples is made up.
 
 Each file is an array of samples. `case` says what the sample shows; it is not
-sent. `request` and `reply` are the frame bodies. A `confirmation` is the text
+sent. In the settings and Permissions files, `request` and `reply` are the frame
+bodies. A `confirmation` is the text
 the person was asked to confirm before the reply. A save without it asked
 nobody: it was refused before the question, or it only takes something away. All
 text for people is provisional.
@@ -59,12 +61,43 @@ with its account.
 - If nothing could be saved durably, the reply is the error
   `permissions_unavailable`.
 
+## `change-cards.json`
+
+`consent.request`, the call that files an approval card with Approvals, complete
+as it is sent. Two members differ from one card to the next, so the samples use
+fixed values: `requester_ref` is a random id, and `expires_in_ms` is the time
+left for the answer.
+
+- `transient_preview.text` is the complete text of the change. Only it may hold
+  anything from the person's items. Approvals keeps it in memory only. All other
+  members are stored and are fixed for one kind of change.
+- `once` allows this one change. `always` is offered only when a standing
+  approval may cover the change: never for a deletion, an event with invitees or
+  a contact in more than one group, and not in a place whose name and account
+  also belong to another place.
+- An event with invitees can only be edited or deleted. A Fonso can't invite
+  anybody, so a new event never has invitees.
+- The last sample is close to the limit of 81,920 bytes for the text. A longer
+  text is refused before anybody is asked.
+
+## `change-replies.json`
+
+What the Fonso gets. `request` holds the arguments of the ability call, and
+`reply` is the frame body.
+
+- A reply with `outcome` is a refusal: nothing was changed.
+- `uncertain` means that the change may have been saved.
+- A standing approval is saved only after its change was made. In the second and
+  third sample the change was made, but the approval wasn't saved, or that isn't
+  confirmed. The `message` says so.
+
 ## Recording
 
 Record in a macOS build with both `CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION`
 and `CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION` set, because only that
 build lists the change operations. Point `CEREBELLUM_ORGANIZER_RECORDING_OUTPUT`
-at an existing directory (absolute path) and run:
+at an existing directory (absolute path) and run these tests. The cards name a
+computer called "Studio" in London, whichever machine records or compares them.
 
 ```sh
 cargo test --locked -p cerebellum --lib match_the_recorded_samples

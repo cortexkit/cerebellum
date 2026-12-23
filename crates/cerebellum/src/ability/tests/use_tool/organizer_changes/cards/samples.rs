@@ -135,7 +135,8 @@ fn create_event() -> Sample {
         inspected: inspection(
             places,
             "Family",
-            json!({"kind": "create", "destination": "events"}),
+            json!({"kind": "create", "destination": {"events": {
+                "recurring": "no", "role": "organizer", "invitees": "no"}}}),
         ),
         saved: saved("event-2"),
         choices: ALWAYS_TOO,
