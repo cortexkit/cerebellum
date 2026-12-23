@@ -1,6 +1,6 @@
 //! The real stores behind [`ChangeStore`].
 
-use cerebellum_macos::ability_store::{ContactItem, FrameworkError, SaveError};
+use cerebellum_macos::ability_store::{FrameworkError, SaveError};
 
 use super::{
     super::{
@@ -11,7 +11,7 @@ use super::{
     },
     Change, ChangeStore, Write,
 };
-use crate::system_zone;
+use crate::{framework::ContactItem, system_zone};
 
 /// Marks these saves in the Contacts change history.
 const TRANSACTION_AUTHOR: &str = "ck-cerebellum-pim";

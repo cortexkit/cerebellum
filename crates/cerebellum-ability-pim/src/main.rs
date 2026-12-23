@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(refuse_test_support)]
+compile_error!("test-support serves synthetic stores and must not be used in a release build");
+
 use std::process::ExitCode;
 
 #[cfg(not(target_os = "macos"))]
