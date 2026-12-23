@@ -15,6 +15,12 @@ fn main() -> ExitCode {
     use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
 
     std::panic::set_hook(Box::new(|_| {}));
+    // After Ctrl-C the desk driver still asks this process to remove the test
+    // items, which only this process knows.
+    #[cfg(feature = "desk-probe")]
+    if cerebellum_macos::start_own_process_group().is_err() {
+        return ExitCode::from(2);
+    }
     // The launcher gives the helper an empty environment, so choose the
     // no-write test mode at build time and never enable it in installed builds.
     let profile =
