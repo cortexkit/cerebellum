@@ -431,7 +431,7 @@ impl Check {
         Ok(set.is_ok())
     }
 
-    fn require_no_windows(&mut self) -> Outcome {
+    pub fn require_no_windows(&mut self) -> Outcome {
         if self.show_no_windows()? {
             return Ok(());
         }

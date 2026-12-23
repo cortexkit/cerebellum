@@ -387,10 +387,7 @@ impl Check {
             "an export turns dialogs off and puts the setting back",
             &format!("{after:?}; {}", called.seen()),
         )?;
-        if self.show_no_windows()? {
-            return Ok(());
-        }
-        end_run("Photoshop doesn't let the check turn its dialogs off")
+        self.require_no_windows()
     }
 
     /// Export both documents that share a name, with each of them in front.
@@ -501,27 +498,18 @@ impl Check {
     /// comes without a window is fine.
     pub fn other_mode(&mut self) -> Outcome {
         let document = self.id_of(MULTICHANNEL)?;
-        for format in ["png", "jpeg"] {
-            let input = json!({"document": document, "format": format});
-            let called = self.call(
-                &format!("export {MULTICHANNEL} as {format}"),
-                "export",
-                input,
-            )?;
-            let mut exports = called
-                .ends
-                .iter()
-                .filter(|(request, _)| *request == "export");
-            let answered = exports.next().is_some_and(|(_, end)| {
-                matches!(end, RecordedEnd::ReplyError(_) | RecordedEnd::Result(_))
-            });
+        let folder = self.new_folder(&self.scratch, "other-mode")?;
+        for (format, called) in [
+            (ExportFormat::Png, "png"),
+            (ExportFormat::Jpeg { quality: 80 }, "jpeg"),
+        ] {
+            let what = format!("{MULTICHANNEL} as {called}");
+            let (answered, ends) = self.export_directly(document, format, &what, &folder)?;
+            let size = fs::metadata(folder.join(format.file_name())).map_or(0, |file| file.len());
             self.report.row(
-                answered
-                    && called.answer["message"]
-                        .as_str()
-                        .is_none_or(|text| !text.contains("another document than before")),
-                &format!("a multichannel document gets an answer without a window ({format})"),
-                &called.seen(),
+                answered,
+                &format!("a multichannel document gets an answer without a window ({called})"),
+                &format!("{}; a file of {size} bytes", describe(&ends)),
             )?;
             if !answered {
                 return Ok(());
@@ -599,24 +587,34 @@ impl Check {
         Ok(folder)
     }
 
-    /// Only the adapter, because a command always makes its own folder.
-    fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
+    /// Only the adapter, with a short time limit and a folder of the check. A
+    /// command always makes its own folder. The first answer is whether Photoshop
+    /// answered at all.
+    fn export_directly(
+        &mut self,
+        document: i32,
+        format: ExportFormat,
+        what: &str,
+        folder: &Path,
+    ) -> Outcome<(bool, Ends)> {
         self.go_on()?;
         let (own, mut sender) = self.own();
         own.to_front(&mut sender, document).or_else(stop)?;
-        let (result, ends) = self.ask(&format!("export into {place}"), |app| {
-            app.export(
-                document,
-                ExportFormat::Png,
-                folder,
-                RequestTime::until(Instant::now() + UNTRIED_TIME),
-                || true,
-            )
+        let time = RequestTime::until(Instant::now() + UNTRIED_TIME);
+        let (result, ends) = self.ask(&format!("export {what}"), |app| {
+            app.export(document, format, folder, time, || true)
         })?;
-        let whole = Shown::read(&folder.join(ExportFormat::Png.file_name())).is_ok();
+        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
+        Ok((answered, ends))
+    }
+
+    fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
+        let png = ExportFormat::Png;
+        let what = format!("into {place}");
+        let (answered, ends) = self.export_directly(document, png, &what, folder)?;
         // An answer without an error is fine as long as there is no whole picture.
         // The command looks at the file and refuses it then.
-        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
+        let whole = Shown::read(&folder.join(png.file_name())).is_ok();
         let seen = if whole {
             "a whole picture"
         } else {
