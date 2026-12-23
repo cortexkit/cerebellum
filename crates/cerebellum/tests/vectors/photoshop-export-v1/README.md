@@ -16,7 +16,7 @@ owner has approved it.
 | `documents.json` | A `documents` call and its reply. `front` marks the current document. `more` says whether more than 50 documents are open. |
 | `export.json` | Two `export` calls: a PNG named after its document, and a JPEG with a quality and a name of its own. |
 | `uncertain.json` | The reply when the export is lost after it has committed. The picture may exist, so the caller has to look before exporting again. |
-| `refusals.json` | Each refusal of `documents` and `export`. `photoshop_failed` appears with and without an error number, which is Photoshop's or macOS's. `cancelled`, `withdrawn` and `internal_error` are codes that other abilities answer with too, and have no message. `ability_input_invalid` appears once, for a refused `name`. |
+| `refusals.json` | Each refusal of `documents` and `export`. `photoshop_failed` and `export_invalid` appear with and without an error number, which is Photoshop's or macOS's. The `expired` export with a longer message is one after which Photoshop shows another document than before. `cancelled`, `withdrawn` and `internal_error` are codes that other abilities answer with too, and have no message. `ability_input_invalid` appears once, for a refused `name`. |
 
 An agent can also read answers that don't come from this ability, so they have
 no sample here. A call that is stopped or runs out of its own time after the

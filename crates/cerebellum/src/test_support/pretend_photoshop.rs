@@ -1,6 +1,12 @@
 //! A Photoshop that exists only in this process. It keeps the promises of the
 //! real adapter: it asks before each request and gives up at the request's time
 //! limit. No Apple Event is sent, and no program is looked for or started.
+//!
+//! It answers as Photoshop 2026 did in the attended run of 23 December 2026
+//! (`crates/cerebellum-macos/src/photoshop/dictionary.md`). Two things weren't
+//! measured and are assumed: with `never`, a document that isn't open is refused
+//! as the current one like an Action that doesn't exist, and an export of a
+//! document that isn't open is refused in the same way.
 #![cfg_attr(
     not(test),
     allow(dead_code, reason = "the library's own tests use more of it")
@@ -24,7 +30,8 @@ use super::HANG_GUARD;
 use crate::{
     ability_use::host_command::{Outcome, TestAdapter},
     photoshop_export::command::{
-        self, Automation, Ended, Moment, Photoshop, RequestError, RequestTime, Surroundings, Why,
+        self, Automation, Dialogs, Ended, Moment, Photoshop, RequestError, RequestTime,
+        Surroundings, Why,
     },
 };
 
@@ -46,18 +53,28 @@ pub(crate) enum Sent {
     Current,
     Name(i32),
     Export(i32, PhotoshopFormat),
+    Dialogs,
+    SetDialogs(Dialogs),
+    SetCurrent(i32),
 }
-use Sent::{Current, Export, Name, Numbers};
+use Sent::{Current, Export, Name, Numbers, SetCurrent, SetDialogs};
 
 /// What the pretend app does with a request it got.
 pub(crate) enum Act {
     Answer,
     Fail(Why, Ended),
-    /// Never answer, so that the adapter gives up at the time limit.
+    /// Never answer, so that the adapter gives up at the time limit. The request
+    /// is lost.
     Hang,
+    /// A window of Photoshop opens first. Until it is closed, nothing is
+    /// answered. Then every request that has come meanwhile is carried out, also
+    /// one whose sender has given up.
+    Window,
 }
 
 type Hook = Arc<dyn Fn(Sent) -> Act + Send + Sync>;
+/// A request that waits until the window is closed.
+type Waiting = Box<dyn FnOnce(&App) + Send>;
 pub(crate) type Spoil = fn(&Path);
 
 pub(crate) struct App {
@@ -79,6 +96,11 @@ pub(crate) struct App {
     /// Changes the private folder once the picture is in it.
     pub(crate) spoil: Mutex<Option<Spoil>>,
     pub(crate) act: Mutex<Option<Hook>>,
+    pub(crate) dialogs: Mutex<Dialogs>,
+    /// Photoshop is the application in front.
+    pub(crate) in_front: AtomicBool,
+    /// The requests that wait, while a window is open.
+    window: Mutex<Option<Vec<Waiting>>>,
 }
 
 impl App {
@@ -104,7 +126,57 @@ impl App {
     }
 
     pub(crate) fn close(&self, document: i32) {
-        self.open.lock().unwrap().retain(|(id, _)| *id != document);
+        let mut open = self.open.lock().unwrap();
+        open.retain(|(id, _)| *id != document);
+        let mut front = self.front.lock().unwrap();
+        if *front == Some(document) {
+            *front = open.first().map(|(id, _)| *id);
+        }
+    }
+
+    pub(crate) fn front(&self) -> Option<i32> {
+        *self.front.lock().unwrap()
+    }
+
+    /// The person clicks another document.
+    pub(crate) fn click_on(&self, document: i32) {
+        *self.front.lock().unwrap() = Some(document);
+    }
+
+    pub(crate) fn dialogs(&self) -> Dialogs {
+        *self.dialogs.lock().unwrap()
+    }
+
+    pub(crate) fn window_is_open(&self) -> bool {
+        self.window.lock().unwrap().is_some()
+    }
+
+    fn open_window(&self) {
+        self.window.lock().unwrap().get_or_insert_default();
+    }
+
+    /// The person closes the window, and Photoshop does what it was asked
+    /// meanwhile. True if there was a window.
+    pub(crate) fn close_window(&self) -> bool {
+        let Some(waiting) = self.window.lock().unwrap().take() else {
+            return false;
+        };
+        for request in waiting {
+            self.carry_out(request);
+        }
+        true
+    }
+
+    /// Do it now, or once the window that is open is closed.
+    fn carry_out(&self, request: Waiting) {
+        let mut window = self.window.lock().unwrap();
+        match &mut *window {
+            Some(waiting) => waiting.push(request),
+            None => {
+                drop(window);
+                request(self);
+            }
+        }
     }
 
     fn name(&self, document: i32) -> Option<String> {
@@ -114,6 +186,9 @@ impl App {
     }
 }
 
+/// The answer about a document that isn't open.
+const NOT_AVAILABLE: Why = Why::NotAvailable(8800);
+
 fn failed(why: Why, ended: Ended) -> RequestError {
     RequestError { why, ended }
 }
@@ -122,13 +197,15 @@ fn failed(why: Why, ended: Ended) -> RequestError {
 struct Copy(Arc<App>);
 
 impl Copy {
-    fn exchange<T>(
+    /// `answer` is what Photoshop does and says, once no window is open.
+    fn exchange<T: Send + 'static>(
         &self,
         request: Sent,
         time: RequestTime,
         before: impl FnOnce() -> bool,
-        answer: impl FnOnce(&App) -> Option<T>,
+        answer: impl FnOnce(&App) -> Result<T, Why> + Send + 'static,
     ) -> Result<T, RequestError> {
+        let changes = matches!(request, Export(..) | SetDialogs(_) | SetCurrent(_));
         let app = &self.0;
         if app.gone.load(Ordering::SeqCst) {
             return Err(failed(Why::Restarted, Ended::NotSent));
@@ -140,7 +217,7 @@ impl Copy {
         let read_limit = *app.read_limit.lock().unwrap();
         let (end, late) = if time.person_may_be_asked {
             (time.deadline - app.last_look, Why::Expired)
-        } else if !matches!(request, Export(..)) && now + read_limit < time.deadline {
+        } else if !changes && now + read_limit < time.deadline {
             (now + read_limit, Why::Busy)
         } else {
             (time.deadline, Why::Expired)
@@ -154,10 +231,33 @@ impl Copy {
         match act {
             Act::Fail(why, ended) => return Err(failed(why, ended)),
             Act::Hang => std::thread::sleep(end.saturating_duration_since(Clock::now())),
-            Act::Answer if Clock::now() < end => {
-                return answer(app).ok_or(failed(Why::DocumentNotOpen, Ended::Replied));
+            Act::Answer | Act::Window if Clock::now() < end => {
+                if matches!(act, Act::Window) {
+                    app.open_window();
+                }
+                let (reply, replied) = blocking::channel();
+                app.carry_out(Box::new(move |app| {
+                    let answer = answer(app);
+                    // Unless it may never show one, Photoshop tells the person
+                    // about an error, and the sender only afterwards.
+                    if changes
+                        && matches!(answer, Err(Why::NotAvailable(_)))
+                        && app.dialogs() != Dialogs::Never
+                    {
+                        app.open_window();
+                        app.carry_out(Box::new(move |_| {
+                            let _ = reply.send(Err(Why::WindowClosed));
+                        }));
+                    } else {
+                        let _ = reply.send(answer);
+                    }
+                }));
+                let left = end.saturating_duration_since(Clock::now());
+                if let Ok(answer) = replied.recv_timeout(left) {
+                    return answer.map_err(|why| failed(why, Ended::Replied));
+                }
             }
-            Act::Answer => {}
+            Act::Answer | Act::Window => {}
         }
         let why = if app.gone.load(Ordering::SeqCst) {
             Why::Restarted
@@ -187,7 +287,7 @@ impl Photoshop for Copy {
         before: impl FnOnce() -> bool,
     ) -> Result<Vec<i32>, RequestError> {
         self.exchange(Numbers, time, before, |app| {
-            Some(app.open.lock().unwrap().iter().map(|(id, _)| *id).collect())
+            Ok(app.open.lock().unwrap().iter().map(|(id, _)| *id).collect())
         })
     }
 
@@ -196,9 +296,7 @@ impl Photoshop for Copy {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<Option<i32>, RequestError> {
-        self.exchange(Current, time, before, |app| {
-            Some(*app.front.lock().unwrap())
-        })
+        self.exchange(Current, time, before, |app| Ok(app.front()))
     }
 
     fn document_name(
@@ -207,7 +305,9 @@ impl Photoshop for Copy {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<String, RequestError> {
-        self.exchange(Name(document), time, before, |app| app.name(document))
+        self.exchange(Name(document), time, before, move |app| {
+            app.name(document).ok_or(NOT_AVAILABLE)
+        })
     }
 
     fn export(
@@ -218,6 +318,7 @@ impl Photoshop for Copy {
         time: RequestTime,
         before: impl FnOnce() -> bool,
     ) -> Result<(), RequestError> {
+        let into = folder.to_owned();
         self.exchange(
             Export(document, format),
             time,
@@ -225,22 +326,63 @@ impl Photoshop for Copy {
                 self.0.folders.lock().unwrap().push(folder.to_owned());
                 before()
             },
-            |app| {
-                app.name(document)?;
-                match format {
-                    PhotoshopFormat::Png => {
-                        std::fs::write(folder.join("export.png"), &app.picture).unwrap();
-                    }
-                    PhotoshopFormat::Jpeg { .. } => {
-                        std::fs::write(folder.join("export.jpg"), JPEG).unwrap();
-                    }
+            move |app| {
+                if app.name(document).is_none() {
+                    return Err(NOT_AVAILABLE);
+                }
+                if app.front() != Some(document) {
+                    return Err(Why::NotInFront);
+                }
+                let (file, picture) = match format {
+                    PhotoshopFormat::Png => ("export.png", &app.picture[..]),
+                    PhotoshopFormat::Jpeg { .. } => ("export.jpg", &JPEG[..]),
+                };
+                if std::fs::write(into.join(file), picture).is_err() {
+                    return Err(Why::NoFolder(-120));
                 }
                 if let Some(spoil) = *app.spoil.lock().unwrap() {
-                    spoil(folder);
+                    spoil(&into);
                 }
-                Some(())
+                Ok(())
             },
         )
+    }
+
+    fn dialogs(
+        &self,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<Dialogs, RequestError> {
+        self.exchange(Sent::Dialogs, time, before, |app| Ok(app.dialogs()))
+    }
+
+    fn set_dialogs(
+        &self,
+        dialogs: Dialogs,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), RequestError> {
+        self.exchange(SetDialogs(dialogs), time, before, move |app| {
+            *app.dialogs.lock().unwrap() = dialogs;
+            Ok(())
+        })
+    }
+
+    fn set_current_document(
+        &self,
+        document: i32,
+        time: RequestTime,
+        before: impl FnOnce() -> bool,
+    ) -> Result<(), RequestError> {
+        self.exchange(SetCurrent(document), time, before, move |app| {
+            app.name(document).ok_or(NOT_AVAILABLE)?;
+            app.click_on(document);
+            Ok(())
+        })
+    }
+
+    fn is_in_front(&self) -> bool {
+        self.0.in_front.load(Ordering::SeqCst)
     }
 }
 
@@ -286,6 +428,9 @@ impl Stage {
             folders: Mutex::default(),
             spoil: Mutex::default(),
             act: Mutex::default(),
+            dialogs: Mutex::new(Dialogs::Errors),
+            in_front: AtomicBool::new(false),
+            window: Mutex::default(),
         });
         Self {
             app,
@@ -306,6 +451,7 @@ impl Stage {
             temporary: self.person.join("temporary"),
             home: self.person.join("home"),
             turn: self.turn.clone(),
+            dialogs_before: Default::default(),
             time: PLENTY,
             watch: Some(Arc::new(move |moment| {
                 let look = watch.lock().unwrap().clone();

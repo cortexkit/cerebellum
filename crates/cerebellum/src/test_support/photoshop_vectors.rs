@@ -185,14 +185,14 @@ mod host {
 
     #[cfg(photoshop_export_reviewed)]
     mod refused {
-        use std::{fs, path::Path, time::Duration};
+        use std::{fs, path::Path, sync::atomic::Ordering, time::Duration};
 
         use serde_json::{json, Value};
 
         use super::*;
         use crate::{
             photoshop_export::command::{Automation, Ended, Moment, Why},
-            test_support::pretend_photoshop::{Act, App},
+            test_support::pretend_photoshop::{Act, App, Sent},
         };
 
         impl Fixture {
@@ -229,6 +229,20 @@ mod host {
                 *self.app().spoil.lock().unwrap() = Some(spoil);
             }
 
+            /// Photoshop shows the second document.
+            fn another_in_front(&self) {
+                let app = self.app();
+                let second = app.open.lock().unwrap()[1].0;
+                app.click_on(second);
+            }
+
+            fn fail_the_export(&self, why: Why) {
+                self.app().on_request(move |sent| match sent {
+                    Sent::Export(..) => Act::Fail(why, Ended::Replied),
+                    _ => Act::Answer,
+                });
+            }
+
             /// Fail every request with an answer from Photoshop.
             fn refuse(&self, why: Why) {
                 self.app()
@@ -240,6 +254,33 @@ mod host {
             let call = planes.cancellations.get((CHANNEL, EPOCH, CORR));
             call.unwrap().cancel();
         }
+
+        /// The refusals that are about the document in front inside Photoshop.
+        const FRONT: [(&str, fn(&Fixture)); 6] = [
+            ("photoshop_in_use", |f| {
+                f.another_in_front();
+                f.app().in_front.store(true, Ordering::SeqCst);
+            }),
+            ("document_not_in_front", |f| {
+                f.fail_the_export(Why::NotInFront);
+            }),
+            ("photoshop_window_closed", |f| {
+                f.fail_the_export(Why::WindowClosed);
+            }),
+            ("photoshop_failed", |f| {
+                f.fail_the_export(Why::NotAvailable(8800));
+            }),
+            ("export_invalid", |f| f.fail_the_export(Why::NoFolder(-120))),
+            // Photoshop shows a window after the document has changed.
+            ("expired", |f| {
+                f.another_in_front();
+                f.stage.give(Duration::from_secs(1));
+                f.app().on_request(|sent| match sent {
+                    Sent::Export(..) => Act::Window,
+                    _ => Act::Answer,
+                });
+            }),
+        ];
 
         /// One call that is refused with `outcome`.
         pub struct Refused {
@@ -303,6 +344,9 @@ mod host {
                         Act::Answer
                     });
                 });
+            }
+            for (outcome, prepare) in FRONT {
+                add("export", &export, outcome, prepare);
             }
             let not_open = json!({"document": closed, "format": "png"});
             add("export", &not_open, "document_not_open", |_| {});

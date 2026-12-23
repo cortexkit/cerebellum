@@ -4,10 +4,10 @@
 use super::*;
 use crate::{
     journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, RETENTION},
-    photoshop_export::command::{self, Automation, Ended, Moment, Why},
+    photoshop_export::command::{self, Automation, Dialogs, Ended, Moment, Why},
     test_support::pretend_photoshop::{
         entries, Act,
-        Sent::{Current, Export, Name, Numbers},
+        Sent::{self, Current, Export, Name, Numbers, SetCurrent, SetDialogs},
         Spoil, Stage, PLENTY,
     },
     TerminalCause,
@@ -20,8 +20,22 @@ use std::{
     time::{Duration, Instant as Clock, SystemTime},
 };
 
+mod front;
+
 const PNG: PhotoshopFormat = PhotoshopFormat::Png;
 const OPERATIONS: [&str; 2] = ["documents", "export"];
+/// An export as a PNG without a name of its own, of a document that is in front
+/// already. The last request puts the setting back.
+const ONE_EXPORT: [Sent; 7] = [
+    Numbers,
+    Current,
+    Name(1),
+    Sent::Dialogs,
+    SetDialogs(Dialogs::Never),
+    Export(1, PNG),
+    PUT_BACK,
+];
+const PUT_BACK: Sent = SetDialogs(Dialogs::Errors);
 
 /// A Mac with a pretend Photoshop, for an agent that may use it.
 struct Desk {
@@ -87,6 +101,9 @@ fn refused(action: &str, code: &str) -> Value {
         ("document_not_open", "export") => {
             "That document isn't open anymore. List the documents again."
         }
+        ("photoshop_in_use", "export") => "The person is working in another document in Photoshop. Try again when Photoshop isn't in front, or ask them to bring this document to the front.",
+        ("document_not_in_front", "export") => "Another document came to the front in Photoshop during the export. No picture was saved. Try again when the person isn't using Photoshop.",
+        ("photoshop_window_closed", "export") => "Photoshop stopped the export; a window of it may have been closed. No picture was saved. Look at Photoshop, then try again once.",
         ("photoshop_busy", _) => {
             "Photoshop is busy. It may be showing a dialog. Look at it, then try again."
         }
@@ -102,7 +119,7 @@ fn refused(action: &str, code: &str) -> Value {
         ("export_invalid", "export") => {
             "Photoshop didn't produce a usable picture. No picture was saved. Try again once, then tell the person."
         }
-        ("photoshop_failed", "export") => "Photoshop couldn't export this document. Look at Photoshop for a message, then try again.",
+        ("photoshop_failed", "export") => "Photoshop couldn't export this document. No picture was saved. Try again once, then tell the person.",
         ("photoshop_failed", "documents") => "Photoshop couldn't list its open documents. Look at Photoshop for a message, then try again.",
         ("export_names_taken", "export") => {
             "Pictures › Alfonso already has too many pictures with this name. Choose another name."
@@ -351,18 +368,38 @@ async fn at_most_fifty_documents_are_listed_and_a_closed_one_is_not_replaced() {
         json!({"id": 2, "name": "the second", "front": false})
     );
     assert!(documents.iter().all(|document| document["front"] == false));
-    let names: Vec<_> = (1..=50).map(Name).collect();
+    // Only the list tells that the first one was closed.
+    let names: Vec<_> = [Name(1), Numbers]
+        .into_iter()
+        .chain((2..=50).map(Name))
+        .collect();
     assert_eq!(desk.app.sent()[2..], names);
 }
 
 #[tokio::test]
 async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file() {
+    const OF_ANOTHER: &[Sent] = &[
+        Numbers,
+        Current,
+        Sent::Dialogs,
+        SetDialogs(Dialogs::Never),
+        SetCurrent(5),
+        Current,
+        Export(5, PNG),
+        Current,
+        Numbers,
+        SetCurrent(4),
+        Current,
+        PUT_BACK,
+    ];
+    let mut named = OF_ANOTHER.to_vec();
+    named.insert(2, Name(5));
     let desk = desk(&[(4, "cover.psd"), (5, "cover.psd")]);
     let app = Arc::downgrade(&desk.app);
     desk.app.on_request(move |sent| {
         // The person switches to the other document in the middle.
         if sent == Name(5) {
-            *app.upgrade().unwrap().front.lock().unwrap() = Some(4);
+            app.upgrade().unwrap().click_on(4);
         }
         Act::Answer
     });
@@ -380,7 +417,7 @@ async fn an_export_names_its_document_by_number_and_answers_with_the_saved_file(
     }
     assert_eq!(
         desk.app.sent(),
-        [Name(5), Export(5, PNG), Export(5, PNG)],
+        [&named, OF_ANOTHER].concat(),
         "the name is read only if none is given"
     );
     assert_eq!(desk.pictures(), ["a.b.png", "cover.png"]);
@@ -401,7 +438,9 @@ async fn a_document_that_closes_during_an_export_is_reported() {
             desk.call("export", input("export")).await,
             refused("export", "document_not_open")
         );
-        assert_eq!(desk.app.sent().last(), Some(&close_at));
+        // Only the list tells that it was closed.
+        assert_eq!(desk.app.sent().last(), Some(&Numbers));
+        assert_eq!(desk.app.dialogs(), Dialogs::Errors);
         assert!(desk.private_folders().is_empty());
         assert!(!desk.alfonso().exists());
     }
@@ -411,7 +450,7 @@ async fn a_document_that_closes_during_an_export_is_reported() {
 async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
     let all = [
         ("documents", vec![Numbers, Current, Name(1), Name(2)]),
-        ("export", vec![Name(1), Export(1, PNG)]),
+        ("export", ONE_EXPORT[..6].to_vec()),
     ];
     for (action, requests) in all {
         for (at, last) in requests.iter().enumerate() {
@@ -443,7 +482,11 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
                 let _outgoing = desk.start(7, action).await;
                 let case = format!("{action}, {cause} at {last:?}");
                 assert_eq!(desk.outcomes(1).await, [outcome], "{case}");
-                assert_eq!(desk.app.sent(), requests[..=at], "{case}");
+                let mut expected = requests[..=at].to_vec();
+                if expected.contains(&SetDialogs(Dialogs::Never)) {
+                    expected.push(PUT_BACK);
+                }
+                assert_eq!(desk.app.sent(), expected, "{case}");
                 assert!(!desk.alfonso().exists(), "{case}");
                 assert!(desk.private_folders().is_empty(), "{case}");
             }
@@ -453,7 +496,7 @@ async fn nothing_more_is_sent_or_written_once_the_call_may_not_go_on() {
 
 #[tokio::test]
 async fn every_request_shares_the_one_time_of_its_call() {
-    for (action, requests) in [("documents", 3), ("export", 2)] {
+    for (action, requests) in [("documents", 3), ("export", 7)] {
         let desk = desk(&[(1, "cover.psd")]);
         let began = Clock::now();
         desk.call(action, input(action)).await;
@@ -462,7 +505,8 @@ async fn every_request_shares_the_one_time_of_its_call() {
         let deadline = sent[0].1.deadline;
         assert!(deadline > began && deadline <= Clock::now() + PLENTY);
         for (request, time) in &*sent {
-            assert_eq!(time.deadline, deadline, "{request:?}");
+            // Putting something back doesn't depend on the time of the call.
+            assert!(time.deadline == deadline || *request == PUT_BACK);
             assert!(!time.person_may_be_asked, "{request:?}");
         }
     }
@@ -475,14 +519,19 @@ async fn a_hanging_read_means_busy_and_the_end_of_the_whole_time_expired() {
         ("documents", Numbers),
         ("documents", Current),
         ("documents", Name(1)),
+        ("export", Numbers),
+        ("export", Current),
         ("export", Name(1)),
+        ("export", Sent::Dialogs),
+        ("export", SetDialogs(Dialogs::Never)),
         ("export", Export(1, PNG)),
     ] {
         for (read_limit, time, outcome) in [
             (short, PLENTY, "photoshop_busy"),
             (PLENTY, Duration::from_secs(1), "expired"),
         ] {
-            if (request, outcome) == (Export(1, PNG), "photoshop_busy") {
+            let reads = !matches!(request, Export(..) | SetDialogs(_));
+            if !reads && outcome == "photoshop_busy" {
                 continue; // Only reads have a limit of their own.
             }
             let desk = desk(&[(1, "cover.psd")]);
@@ -791,7 +840,7 @@ async fn a_second_export_waits_and_nothing_else_does() {
         receive(&mut third).await.1,
         refused("export", "export_waiting")
     );
-    let one = [Name(1), Export(1, PNG)];
+    let (one, put_back) = ONE_EXPORT.split_at(6);
     assert_eq!(desk.app.sent(), one);
     assert_eq!(desk.app.state_reads(), 1);
 
@@ -809,7 +858,10 @@ async fn a_second_export_waits_and_nothing_else_does() {
     for (outgoing, name) in [(&mut first, "cover.png"), (&mut second, "cover 2.png")] {
         assert_eq!(receive(outgoing).await.1["result"], desk.saved(name));
     }
-    assert_eq!(desk.app.sent(), [&one[..], &listed, &one].concat());
+    assert_eq!(
+        desk.app.sent(),
+        [one, &listed, put_back, &ONE_EXPORT].concat()
+    );
     let folders = desk.app.folders.lock().unwrap();
     assert_ne!(folders[0], folders[1]);
 }
@@ -839,7 +891,7 @@ async fn an_export_that_ends_while_it_waits_asks_nothing() {
         assert_eq!(desk.outcomes(1).await, outcomes[..1], "{cause}");
         drop(release);
         assert_eq!(desk.outcomes(2).await, outcomes, "{cause}");
-        assert_eq!(desk.app.sent(), [Name(1), Export(1, PNG)], "{cause}");
+        assert_eq!(desk.app.sent(), ONE_EXPORT, "{cause}");
         assert_eq!(desk.app.state_reads(), 1, "{cause}");
     }
 }
@@ -1130,7 +1182,7 @@ async fn a_lost_worker_leaves_no_mark_or_an_uncertain_answer() {
 async fn after_a_lost_worker_photoshop_is_asked_nothing_more() {
     let desk = desk(&[(1, "cover.psd")]);
     let (wait, held) = blocking::channel::<()>();
-    let (asked, name_asked) = blocking::channel();
+    let (asked, first_asked) = blocking::channel();
     let held = Mutex::new(held);
     desk.app.on_request(move |_| {
         let _ = asked.send(());
@@ -1138,13 +1190,13 @@ async fn after_a_lost_worker_photoshop_is_asked_nothing_more() {
         Act::Answer
     });
     let mut outgoing = desk.start(7, "export").await;
-    reached(name_asked).await;
+    reached(first_asked).await;
     desk.lose_worker.notify_one();
     let reply = receive(&mut outgoing).await.1;
     assert_eq!(reply, json!({"outcome": "internal_error"}));
     drop(wait);
     desk.file_work_ended().await;
-    assert_eq!(desk.app.sent(), [Name(1)]);
+    assert_eq!(desk.app.sent(), [Numbers]);
 }
 
 #[tokio::test]
