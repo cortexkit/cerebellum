@@ -36,7 +36,7 @@ fn a_chrome_invocation_does_not_print_version_text() {
         "CARGO_BIN_EXE_ck-cerebellum-native-host"
     )))
     .args([
-        "chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/",
+        "chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/",
         "--version",
     ])
     .output()

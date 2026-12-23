@@ -75,6 +75,27 @@ fn only_the_exact_form_binds_an_optimised_build() {
     }
 }
 
+/// release-build.sh without the lines of the keys that these tests bind. A
+/// release branch already has some of them.
+///
+/// So no test here judges the real key lines. build.rs compares the real script
+/// with the reviewed commit and stops the build if anything else changed.
+fn unbound_script() -> String {
+    let keys = [
+        READERS,
+        picture_text_review::BINDING,
+        MAIL.binding,
+        PHOTOSHOP.binding,
+    ]
+    .map(|binding| binding.key);
+    let bound = |line: &&str| {
+        keys.iter()
+            .any(|key| line.starts_with(&format!("export {key}=")))
+    };
+    let lines = RELEASE_SCRIPT.split_inclusive('\n');
+    lines.filter(|line| !bound(line)).collect()
+}
+
 /// `script` with a line for `binding` directly below its anchor.
 fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str) -> String {
     let anchor = format!("{}\n", binding.anchor);
@@ -85,6 +106,7 @@ fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str
 
 #[test]
 fn the_release_script_may_gain_only_the_line_below_the_anchor() {
+    let script = unbound_script();
     for key in APP_COMMAND_KEYS {
         let CommandsKey {
             binding,
@@ -92,19 +114,19 @@ fn the_release_script_may_gain_only_the_line_below_the_anchor() {
             ..
         } = key;
         let revision = reviewed(&key);
-        let check = |current: &str| binding.script_matches_review(RELEASE_SCRIPT, current);
-        let with_key = bound(RELEASE_SCRIPT, &binding, &revision);
-        assert_eq!(check(RELEASE_SCRIPT), Ok(()));
+        let check = |current: &str| binding.script_matches_review(&script, current);
+        let with_key = bound(&script, &binding, &revision);
+        assert_eq!(check(&script), Ok(()));
         assert_eq!(check(&with_key), Ok(()));
         let line = format!("export {}={revision}", binding.key);
         for changed in [
             format!("{with_key}echo unreviewed\n"),
-            format!("{RELEASE_SCRIPT}{line}\n"),
+            format!("{script}{line}\n"),
             with_key.replace(&line, &format!("{line}; echo unreviewed")),
             with_key.replace(&line, &format!("{line}\n{line}")),
             with_key.replace(&line, &format!("export {}={test_value}", binding.key)),
             with_key.replace(&line, &format!("export {}=\"{revision}\"", binding.key)),
-            RELEASE_SCRIPT.replace(binding.anchor, "# another anchor"),
+            script.replace(binding.anchor, "# another anchor"),
         ] {
             assert!(check(&changed).is_err());
         }
@@ -123,9 +145,10 @@ fn keys_bound_together_do_not_make_each_other_stale() {
         (MAIL.binding, mail.as_str()),
         (PHOTOSHOP.binding, photoshop.as_str()),
     ];
+    let unbound = unbound_script();
     let script = all
         .iter()
-        .fold(RELEASE_SCRIPT.to_owned(), |script, (binding, revision)| {
+        .fold(unbound.clone(), |script, (binding, revision)| {
             bound(&script, binding, revision)
         });
     let without = |set_aside: &dyn Fn(&str) -> bool| {
@@ -140,21 +163,18 @@ fn keys_bound_together_do_not_make_each_other_stale() {
         // The commands were reviewed before the other keys were bound.
         let binding = key.binding;
         let alone = without(&|other| other != binding.key);
-        assert_eq!(
-            binding.script_matches_review(RELEASE_SCRIPT, &alone),
-            Ok(())
-        );
+        assert_eq!(binding.script_matches_review(&unbound, &alone), Ok(()));
 
         // Only the line this build is bound with is set aside, only in its place.
         let other = format!("{}7654321", binding.name);
         assert_eq!(binding.without_bound_line(&script, &other).unwrap(), script);
         let revision = reviewed(&key);
-        let moved = format!("{RELEASE_SCRIPT}export {}={revision}\n", binding.key);
+        let moved = format!("{unbound}export {}={revision}\n", binding.key);
         assert_eq!(
             binding.without_bound_line(&moved, &revision).unwrap(),
             moved
         );
-        let tampered = bound(RELEASE_SCRIPT, &binding, "$(echo unreviewed)");
+        let tampered = bound(&unbound, &binding, "$(echo unreviewed)");
         let kept = binding.without_bound_line(&tampered, "$(echo unreviewed)");
         assert_eq!(kept.unwrap(), tampered);
     }
@@ -162,7 +182,7 @@ fn keys_bound_together_do_not_make_each_other_stale() {
     // lines of the app commands set aside.
     let pair = without(&|key| APP_COMMAND_KEYS.iter().any(|own| own.binding.key == key));
     assert_eq!(
-        picture_text_review::paired_script_matches_review(RELEASE_SCRIPT, &pair, readers, picture),
+        picture_text_review::paired_script_matches_review(&unbound, &pair, readers, picture),
         Ok(())
     );
 }

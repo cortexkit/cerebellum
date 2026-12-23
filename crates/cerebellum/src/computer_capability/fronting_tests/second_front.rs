@@ -9,6 +9,7 @@ fn allow(hooks: &CellHooks, rig_lock: &FrontingLock, approved: bool) -> Arc<Atom
     let count = Arc::clone(&asked);
     hooks.allow_second_front(super::super::fronting::SecondFront::retaking(
         rig_lock.clone(),
+        Arc::default(),
         move || {
             count.fetch_add(1, Ordering::SeqCst);
             approved
@@ -98,6 +99,126 @@ async fn a_lock_another_call_took_or_an_ended_approval_refuses_and_keeps_nothing
     // A caller that never offered one gets none.
     let (mut hooks, _) = measured(&screen, &lock, true).await;
     assert!(!hooks.prepare_second_front());
+}
+
+/// Another call can take the lock between the two fronts and leave a key down.
+#[tokio::test]
+async fn a_key_that_may_be_down_refuses_the_second_front() {
+    use super::super::held_input::{HeldInput, HeldPress};
+    let action = cerebellum_computer::platform::SyntheticAction::key_combination(
+        cerebellum_computer::platform::SyntheticKey::C,
+        cerebellum_computer::platform::SyntheticKeyModifiers::NONE,
+    );
+    for held_state in [
+        HeldStateDisposition::NoneHeld,
+        HeldStateDisposition::Unknown,
+    ] {
+        let lock = FrontingLock::isolated();
+        let screen = Screen::new(&mail_desk());
+        let (mut hooks, _) = measured(&screen, &lock, true).await;
+        let held = Arc::new(HeldInput::default());
+        hooks.allow_second_front(super::super::fronting::SecondFront::retaking(
+            lock.clone(),
+            Arc::clone(&held),
+            || true,
+        ));
+        let released = held_state == HeldStateDisposition::NoneHeld;
+        let press = HeldPress::per_process(&support::grant(), &action).unwrap();
+        held.begin_send(press, None).settle(held_state, |_| false);
+        assert_eq!(hooks.prepare_second_front(), released);
+        assert_eq!(lock.held(), released);
+    }
+}
+
+/// A password manager moves the focus into its password field as it comes
+/// forward for the first time.
+#[tokio::test]
+async fn a_password_field_focused_by_the_first_front_refuses_the_second() {
+    const FIELD: u64 = 20;
+    for (role, allowed) in [("AXTextField", true), ("AXSecureTextField", false)] {
+        let lock = FrontingLock::isolated();
+        let desk = mail_desk().with_element(
+            FIELD,
+            support::DeskElement {
+                facts: support::facts(role, &[]),
+                ..support::DeskElement::default()
+            },
+        );
+        let screen = Screen::new(&desk);
+        let (mut hooks, _) = measured(&screen, &lock, true).await;
+        hooks.allow_second_front(
+            super::super::fronting::SecondFront::retaking(lock.clone(), Arc::default(), || true)
+                .unless_focus_is_secure(
+                    Arc::new(desk.clone()),
+                    support::grant(),
+                    super::super::quarantine::CallWork::current(),
+                ),
+        );
+        desk.state().focus = support::DeskFocus::Element(FIELD);
+        assert_eq!(hooks.prepare_second_front(), allowed, "{role}");
+        assert_eq!(lock.held(), allowed, "{role}");
+    }
+}
+
+/// An application that hangs between the two fronts answers no accessibility
+/// message, so each one takes as long as macOS lets it wait.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_app_that_hangs_between_the_fronts_costs_the_calls_own_time_only() {
+    use cerebellum_computer::app_state::source::{
+        AppStateReadError, ElementActionError, ElementHandle, RawAppState, ReadBounds,
+    };
+    use cerebellum_macos::ax_budget;
+
+    /// Writes down how long macOS would wait for each answer, and gives none.
+    #[derive(Default)]
+    struct Hung(StdMutex<Vec<Duration>>);
+    impl Hung {
+        fn wait(&self) {
+            let wait = ax_budget::messaging_timeout(Duration::from_secs(6));
+            self.0.lock().unwrap().push(wait);
+        }
+    }
+    impl AppStateSource for Hung {
+        fn focused_element(
+            &self,
+            _: &ProcessGrant,
+        ) -> Result<Option<ElementHandle>, ElementActionError> {
+            self.wait();
+            Err(ElementActionError::Failed)
+        }
+        fn read_app_state(
+            &self,
+            _: &ProcessGrant,
+            _: ReadBounds,
+        ) -> Result<RawAppState, AppStateReadError> {
+            panic!("nothing more is asked once the focus is unreadable")
+        }
+    }
+
+    // The call's time is over, so macOS may wait only for the shortest time
+    // that it can be given.
+    let work = super::super::quarantine::CallWork::new(None, Duration::ZERO, None, None);
+    let lock = FrontingLock::isolated();
+    let (mut hooks, _) = measured(&Screen::new(&mail_desk()), &lock, true).await;
+    let hung = Arc::new(Hung::default());
+    hooks.allow_second_front(
+        super::super::fronting::SecondFront::retaking(lock.clone(), Arc::default(), || {
+            panic!("an unreadable focus is not approved")
+        })
+        .unless_focus_is_secure(hung.clone(), support::grant(), work),
+    );
+    assert!(!hooks.prepare_second_front());
+    assert_eq!(
+        *hung.0.lock().unwrap(),
+        [ax_budget::MINIMUM_MESSAGING_TIMEOUT]
+    );
+    assert!(!lock.held(), "other calls can bring an app to the front");
+    assert_eq!(
+        ax_budget::remaining(),
+        None,
+        "the limit ends with the check"
+    );
 }
 
 /// An activation the first front never saw land can still arrive: its late

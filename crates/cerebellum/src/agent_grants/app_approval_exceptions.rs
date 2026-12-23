@@ -119,6 +119,33 @@ impl AppApprovalExceptions {
         }
     }
 
+    pub(super) fn agents(&self) -> Vec<String> {
+        self.state.as_ref().map_or_else(
+            |_| Vec::new(),
+            |state| {
+                state
+                    .exceptions
+                    .iter()
+                    .map(|row| row.agent_id.clone())
+                    .collect()
+            },
+        )
+    }
+
+    /// Remove all exceptions of an agent that no longer exists. Returns how
+    /// many there were.
+    pub(super) fn remove_agent(&mut self, agent_id: &str) -> Result<usize, AgentGrantStoreError> {
+        let current = &self.state.as_ref().map_err(Clone::clone)?.exceptions;
+        let before = current.len();
+        let mut next = current.clone();
+        next.retain(|row| row.agent_id != agent_id);
+        let removed = before - next.len();
+        if removed > 0 {
+            self.save(next)?;
+        }
+        Ok(removed)
+    }
+
     fn save(&mut self, exceptions: Vec<Exception>) -> Result<(), AgentGrantStoreError> {
         let next = State {
             version: APP_APPROVAL_EXCEPTIONS_FORMAT.version,

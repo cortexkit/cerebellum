@@ -184,7 +184,7 @@ impl MailProcess {
         // SAFETY: the buffer is a live rusage_info_v0, which this flavor writes.
         let status = unsafe {
             libc::proc_pid_rusage(
-                self.0.pid(),
+                self.process.pid(),
                 libc::RUSAGE_INFO_V0,
                 std::ptr::from_mut(&mut usage).cast(),
             )
@@ -201,7 +201,7 @@ impl MailProcess {
     }
 
     pub fn ask(&self, question: Question<'_>, timeout: Duration) -> Answer {
-        let event = question_event(self.0.pid(), question);
+        let event = question_event(self.process.pid(), question);
         let (elapsed, reply) = self.timed(event, timeout);
         let value = reply.and_then(|reply| direct(&reply));
         Answer {
@@ -215,7 +215,7 @@ impl MailProcess {
     /// ends before it answers, so the caller checks whether the process is gone.
     pub fn ask_to_quit(&self, timeout: Duration) -> Result<(), MailError> {
         self.timed(
-            Desc::event(self.0.pid(), code(b"aevt"), code(b"quit")),
+            Desc::event(self.process.pid(), code(b"aevt"), code(b"quit")),
             timeout,
         )
         .1

@@ -47,15 +47,16 @@ pub fn send_without_question_for_attended_check(on: bool) {
     WITHOUT_QUESTION.store(on, Ordering::Release);
 }
 
-/// What the send mode gets on top: while events may not make macOS ask, its
-/// flag for that (`kAEDoNotPromptForUserConsent`), otherwise nothing.
+/// Whether a request to Photoshop may make macOS ask the person. Only the
+/// attended check ever turns that off.
 #[cfg(feature = "desk-probe")]
-fn no_question_mode() -> i32 {
-    if WITHOUT_QUESTION.load(Ordering::Acquire) {
-        0x0002_0000
-    } else {
-        0
-    }
+pub(crate) fn may_ask() -> bool {
+    !WITHOUT_QUESTION.load(Ordering::Acquire)
+}
+
+#[cfg(not(feature = "desk-probe"))]
+pub(crate) const fn may_ask() -> bool {
+    true
 }
 
 fn open_events() {

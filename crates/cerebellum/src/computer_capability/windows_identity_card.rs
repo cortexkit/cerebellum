@@ -14,7 +14,7 @@
 use crate::computer_grants::AppProvenance;
 use cerebellum_ability::label::{
     app_name_or_identity, clean_app_description, clean_app_name, cut_label, is_colon, is_word_sign,
-    replace_word_signs, MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
+    replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::Principal;
 use sha2::{Digest, Sha256};
@@ -28,7 +28,8 @@ const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
 /// `text` as the publisher or the app of a card in at most `max` bytes, or
 /// `None` when it shows nothing. It loses every colon but a drive letter's, so
 /// that it can't read like a further fact, and the "…" that marks a shortened
-/// fact. A sign that looks like a colon stays where it only spells a word. A
+/// fact. A sign that looks like a colon stays where it only spells a word, and a
+/// combining mark only on a letter, a digit or a symbol. A
 /// shortened fact names a digest of the whole, so another fact with the same
 /// beginning and end never looks the same.
 fn fact(text: &str, max: usize) -> Option<String> {
@@ -41,7 +42,7 @@ fn fact(text: &str, max: usize) -> Option<String> {
         }
     }
     let line = clean_app_description(&kept)?;
-    let line = clean_app_description(&replace_word_signs(&line, ""))?;
+    let line = clean_app_description(&without_stray_marks(&replace_word_signs(&line, "")))?;
     if line.len() <= max {
         return Some(line);
     }
@@ -310,8 +311,16 @@ mod tests {
         }
     }
 
-    const COLONS: [&str; 7] = [
-        ":", "\u{A789}", "\u{FF1A}", "\u{2236}", "\u{A4FD}", "\u{903}", "\u{1361}",
+    /// The last one is a space with a dot below and a dot above.
+    const COLONS: [&str; 8] = [
+        ":",
+        "\u{A789}",
+        "\u{FF1A}",
+        "\u{2236}",
+        "\u{A4FD}",
+        "\u{903}",
+        "\u{1361}",
+        " \u{323}\u{307}",
     ];
 
     fn program_shown(principal: &Principal, path: &str, files_can_change: bool) -> [String; 2] {
@@ -370,7 +379,7 @@ mod tests {
             sha256: [7; 32],
             image_name: "रामः.exe".into(),
         };
-        let path = r"C:\रामः शान्तिः\रामः.exe";
+        let path = r"C:\रामः शान्तिः Café\रामः.exe";
         assert_eq!(program_shown(&unsigned, path, false), ["unknown", path]);
     }
 

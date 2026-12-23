@@ -53,9 +53,9 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const CEREBELLUM_REQUIREMENT: &str = "identifier \"ck-cerebellum\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\"";
 pub const HOST_REQUIREMENT: &str = "identifier \"ck-cerebellum-native-host\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\"";
 pub const NATIVE_HOST_NAME: &str = "com.cortexkit.cerebellum";
-pub const EXTENSION_ID: &str = "bfmlflnlaflnibiellpjjifdbcifciei";
-pub const EXTENSION_ORIGIN: &str = "chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/";
-pub const EXTENSION_PUBLIC_KEY_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyHcwdQ6UQq9vCfCvfUtsoBzv2Nc6Tc0KX7tLbunrVjVO14a70w3gn2gn4ovsxPCO2QijT+7zRr+M/2EAPytHJOZPrqYlRsLJjKP4LqE9NXRI/nVnrZaDmDnqn29JBjnXRGNQ8fl0IXb3QKqOwrUh92w0TK8ZCMaOOHNv6o7ctl3HNor8iKnFR/v+YRTsaCXwzeYkcSN/LL4o4LJVFwAdM5iv2tfJDq3n1DAlHDNZVzsFDPFmLpiOfMphNIQpBopX8ZEH6RjQ4llYakTiYX/UlGX2eZe20e6lCbCt12s7arMA22OMYViKnrVTkMG27vAJRuRydze5SAUydLg3ngycqwIDAQAB";
+pub const EXTENSION_ID: &str = "ffbopfgglnaaeofdlccenjbaclhhfemi";
+pub const EXTENSION_ORIGIN: &str = "chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/";
+pub const EXTENSION_PUBLIC_KEY_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn46+VT7sr+Y5pFiDBTnj6Kb0b2dGXR/p/n9dBCuLgg8TW1ezJEIXS6P7I4b0R4249cR2VXkTqdW55fnQkrlu8JJ6qD0XZolo9T96nXwKS32QqwHoseOHy2cjDgiwgUEDA/LocFAdYX0ZuiXUFQ5vT19Ys2tGx1O6nk6r8zgTVOmPt7yFm7w7r6PzgV1vjBFGBzCJZMT//dpnr8d8b5HVWM6mVZKjYHDu8VcRQSugbH04MYc0UemDtTD1/87yoQFnOdYxF8NnGo2tdkXSVzTVtxFvROwsgJo3frT7dmkUxXGB2MmsGLiE8mCzrv5A36iILHUQKGqa9YXyuMJW2CyVwwIDAQAB";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

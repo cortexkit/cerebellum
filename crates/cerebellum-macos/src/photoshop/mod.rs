@@ -16,7 +16,7 @@ pub use crate::apple_events::automation::AutomationState;
 use crate::apple_events::native::{Desc, SendError, Ticks};
 #[cfg(feature = "desk-probe")]
 pub use crate::apple_events::send_without_question_for_attended_check;
-use crate::apple_events::{automation, ProcessError, RunningProcess};
+use crate::apple_events::{automation, may_ask, ProcessError, RunningProcess};
 #[cfg(feature = "desk-probe")]
 pub use desk::{bundle_identifier, DeskAction, DeskAnswer, DeskInput, DeskScript};
 #[cfg(feature = "desk-probe")]
@@ -328,7 +328,7 @@ fn send<T>(
         .map_err(|_| PhotoshopError::not_sent(Reason::Failed(None)))?;
     let ticks = Ticks::within(limit.saturating_duration_since(Instant::now()))
         .ok_or(PhotoshopError::not_sent(Reason::Expired))?;
-    let sent = event.send(ticks, || Ok::<(), SendError>(()));
+    let sent = event.send(ticks, may_ask(), || Ok::<(), SendError>(()));
     #[cfg(feature = "desk-probe")]
     replies::record_end(request, sent.as_ref().map_err(|error| *error));
     let reply = sent.map_err(replies::send_error)?;

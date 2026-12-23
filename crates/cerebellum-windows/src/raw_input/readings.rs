@@ -4,7 +4,7 @@
 //! that turns these readings into "the person touched something" or "coverage
 //! has a hole" happens on the caller's side, when an action asks.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
@@ -105,6 +105,8 @@ pub(super) struct Atomics {
     /// The number of the last unlock while no key press has followed it, else
     /// 0. A gap in which a press could have been missed counts as one.
     unlock_without_press: AtomicU64,
+    /// Whether untagged input pressed a key after the last lock was reported.
+    untagged_press_since_lock: AtomicBool,
     last_untagged: AtomicU64,
     /// One more than the `GetTickCount` value, so that 0 means "never".
     last_untagged_ms: AtomicU64,
@@ -130,6 +132,7 @@ impl Atomics {
         Self {
             untagged_down: [const { AtomicU64::new(0) }; 4],
             unlock_without_press: AtomicU64::new(0),
+            untagged_press_since_lock: AtomicBool::new(false),
             last_untagged: AtomicU64::new(0),
             last_untagged_ms: AtomicU64::new(0),
             echo_marker: AtomicU32::new(0),
@@ -164,6 +167,7 @@ impl Atomics {
         ] {
             counter.store(0, Release);
         }
+        self.untagged_press_since_lock.store(false, Release);
         self.echo_marker.store(0, Release);
         self.forget_untagged_keys();
     }
@@ -181,6 +185,11 @@ impl Atomics {
             word.fetch_and(!bit, AcqRel);
         } else {
             word.fetch_or(bit, AcqRel);
+            // Not for our own press. The person can lock the screen in the
+            // middle of our shortcut, and the lock can be reported before the
+            // packet of our press arrives. That key is the very one to release
+            // right after the unlock.
+            self.untagged_press_since_lock.store(true, Release);
         }
     }
 
@@ -233,13 +242,25 @@ impl Atomics {
         self.desktop_switches.fetch_add(1, Release);
     }
 
+    /// The person's desktop can be back before Windows reports the unlock. Keys
+    /// typed on the lock screen never arrive here, so an untagged press since
+    /// the lock was already made on that desktop, and the unlock counts as
+    /// followed by a press.
     pub(super) fn record_session_change(&self, code: usize) {
         let unlock = match code {
             WTS_SESSION_LOCK => {
                 self.session_locks.fetch_add(1, Release);
+                self.untagged_press_since_lock.store(false, Release);
                 0
             }
-            WTS_SESSION_UNLOCK => self.session_unlocks.fetch_add(1, Release) + 1,
+            WTS_SESSION_UNLOCK => {
+                let number = self.session_unlocks.fetch_add(1, Release) + 1;
+                if self.untagged_press_since_lock.load(Acquire) {
+                    0
+                } else {
+                    number
+                }
+            }
             _ => 0,
         };
         self.unlock_without_press.store(unlock, Release);
@@ -458,6 +479,47 @@ mod tests {
             ends(&atomics);
             assert_eq!(atomics.unlock_without_press(), None);
         }
+    }
+
+    #[test]
+    fn raw_input_counts_a_key_press_before_the_unlock_is_reported_as_one_after_it() {
+        const LEFT_CTRL: u8 = 0xA2;
+        let atomics = Atomics::new();
+        let lock_and_unlock = |between: &dyn Fn()| {
+            atomics.record_session_change(WTS_SESSION_LOCK);
+            between();
+            atomics.record_session_change(WTS_SESSION_UNLOCK);
+            atomics.unlock_without_press()
+        };
+        let key = |packet, up| atomics.record_key(packet, LEFT_CTRL, up);
+        // The person's desktop is back, and they press Ctrl to copy something.
+        assert_eq!(lock_and_unlock(&|| key(Packet::Untagged, false)), None);
+        // They may have let go of it again, and other reports may come between.
+        assert_eq!(
+            lock_and_unlock(&|| {
+                key(Packet::Untagged, false);
+                key(Packet::Untagged, true);
+                atomics.record_desktop_switch();
+                atomics.record_session_change(0x5);
+            }),
+            None
+        );
+        // A press from before the lock says nothing about the unlock after it.
+        key(Packet::Untagged, false);
+        assert_eq!(lock_and_unlock(&|| {}), Some(3));
+        // Neither does a release, nor our own press that arrives late.
+        assert_eq!(
+            lock_and_unlock(&|| {
+                key(Packet::Untagged, true);
+                key(Packet::Ours, false);
+            }),
+            Some(4)
+        );
+        // A new watch starts without the old one's press.
+        key(Packet::Untagged, false);
+        atomics.reset();
+        atomics.record_session_change(WTS_SESSION_UNLOCK);
+        assert_eq!(atomics.unlock_without_press(), Some(1));
     }
 
     #[test]

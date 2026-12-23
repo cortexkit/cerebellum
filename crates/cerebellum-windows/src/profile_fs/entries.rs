@@ -68,7 +68,7 @@ impl StagedFile<'_> {
     }
 
     pub fn publish(mut self) -> io::Result<()> {
-        rename_into(&self.file, self.directory, self.name)?;
+        rename_into(&self.file, self.directory, self.name, true)?;
         self.published = true;
         Ok(())
     }
@@ -135,7 +135,7 @@ impl HeldRoot {
 
     /// Rename within this directory, moving a link itself rather than its target.
     pub fn rename_file_no_follow(&self, name: &OsStr, target: &OsStr) -> io::Result<()> {
-        rename_into(&self.open_for_delete(name)?, self.file(), target)
+        rename_into(&self.open_for_delete(name)?, self.file(), target, true)
     }
 
     /// Open an ordinary file for appending without following links. An absent
@@ -264,7 +264,7 @@ pub fn replace_file_no_follow(
     let result = file
         .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .and_then(|()| rename_into(&file, held.file(), name));
+        .and_then(|()| rename_into(&file, held.file(), name, true));
     if result.is_err() {
         let _ = dispose(&file);
     }
@@ -318,7 +318,12 @@ fn private_temporary_name(name: &OsStr) -> io::Result<OsString> {
     Ok(temporary)
 }
 
-fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
+pub(super) fn rename_into(
+    file: &File,
+    directory: &File,
+    name: &OsStr,
+    replace: bool,
+) -> io::Result<()> {
     // Call the NT service, not SetFileInformationByHandle(FileRenameInfo):
     // that Win32 wrapper accepts only a full destination path and fails with
     // ERROR_INVALID_PARAMETER when RootDirectory is set. The kernel's
@@ -345,7 +350,7 @@ fn rename_into(file: &File, directory: &File, name: &OsStr) -> io::Result<()> {
     let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
     // The buffer is large enough for the header and the name copied after it.
     unsafe {
-        (*info).Anonymous.ReplaceIfExists = true;
+        (*info).Anonymous.ReplaceIfExists = replace;
         (*info).RootDirectory = directory.as_raw_handle();
         (*info).FileNameLength =
             u32::try_from(name_bytes).map_err(|_| io::ErrorKind::InvalidInput)?;

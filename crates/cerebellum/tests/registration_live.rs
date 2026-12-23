@@ -504,17 +504,11 @@ impl Fixture {
             json!({"program":program, "env":launcher_env, "reserved":true})
         };
         modules.insert("cerebellum".into(), cerebellum);
-        // Head routes carry the agent's project as admission facts, which the
-        // daemon accepts only from the configured carrier.
+        // Only the modules, as on a computer that was just set up. Whatever a
+        // head needs beyond that would have to be written for every person.
         fs::write(
             &daemon_path,
-            serde_json::to_vec(&json!({
-                "version":1,
-                "admission_facts_carrier_module_id":OWNER,
-                "admission_facts_targets":["cerebellum"],
-                "modules":modules,
-            }))
-            .unwrap(),
+            serde_json::to_vec(&json!({"version":1, "modules":modules})).unwrap(),
         )
         .unwrap();
         fs::create_dir_all(data.join("cortexkit")).unwrap();
@@ -526,7 +520,6 @@ impl Fixture {
             .with_terminal_journal_path(run.join("terminals.jsonl"))
             .with_live_children_record(run.join("live-children.json"))
             .with_machine_id_path(data.join("cortexkit/machine-id"))
-            .with_scope_authority_owners(vec![OWNER.into()])
             .with_config_store_root(data.join("cortexkit/config-store"))
             .unwrap();
         let daemon = tokio::spawn(subc_daemon::bootstrap::run_with_config(daemon_config));
@@ -727,10 +720,7 @@ impl Fixture {
                     launch_nonce: self.owner_nonce.clone(),
                 }),
                 consumer_capabilities: Some(vec!["elicitation".into()]),
-                admission_facts: Some(json!({
-                    "agentProjectId": AGENT,
-                    "sessionKind": "primary",
-                })),
+                admission_facts: None,
                 scope: Some(ScopeSelector::new(reserved(OWNER), SCOPE_REF, Some(1))),
             },
         )

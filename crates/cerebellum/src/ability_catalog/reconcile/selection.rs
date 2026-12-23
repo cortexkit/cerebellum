@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use cerebellum_ability::{package::builtin_manifest, TOKENS};
 use serde_json::{json, Value};
@@ -227,6 +230,41 @@ impl Reconciler {
             self.report(Kind::Clear, agent, name, &entry.incarnation);
         }
         self.clear_markers(agent, [name])
+    }
+
+    /// The agents that a "withdrawn" marker names.
+    pub(crate) fn agents_with_markers(&self) -> Result<BTreeSet<String>, StoreError> {
+        Ok(self
+            .records
+            .withdrawn()
+            .map_err(StoreError::Read)?
+            .into_iter()
+            .map(|pair| pair.agent_id)
+            .collect())
+    }
+
+    /// The rows of an agent that no longer exists were removed: report it as
+    /// [`Self::revoked`] does for one ability, and drop all its markers. The
+    /// caller holds the commit lock.
+    pub(crate) fn agent_removed<'n>(
+        &self,
+        agent: &str,
+        names: impl IntoIterator<Item = &'n str>,
+    ) -> Result<(), StoreError> {
+        let applied = self.applied_snapshot();
+        for name in names {
+            if let Some(entry) = applied.packages.get(name) {
+                self.report(Kind::Clear, agent, name, &entry.incarnation);
+            }
+        }
+        let markers = self.records.withdrawn().map_err(StoreError::Read)?;
+        self.clear_markers(
+            agent,
+            markers
+                .iter()
+                .filter(|pair| pair.agent_id == agent)
+                .map(|pair| pair.ability.as_str()),
+        )
     }
 
     fn report(&self, kind: Kind, agent: &str, name: &str, incarnation: &str) {

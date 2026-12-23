@@ -30,7 +30,7 @@ Other modules it works with:
 
 ### Let a Fonso browse in its own browser
 
-1. In Settings, choose **Automatic** under **Fonso browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
+1. Install Google Chrome Stable if it isn't already installed. Setup has turned the Fonso's browser on. If you turned it off, choose **Automatic** under **Fonso browser** in Settings and restart Browser and Computer Use.
 2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
@@ -54,13 +54,15 @@ If you click or type in a shared tab, your Fonso must read the page again before
 
 ### Install the Alfonso extension
 
-The Alfonso extension works with Google Chrome only. It isn't in the Chrome Web Store yet, so you load it as an unpacked extension. Each release for a platform where "Your Chrome" is available (see the platform table below) includes it as `ck-cerebellum-extension-<platform>.zip`.
+The Alfonso extension works with Google Chrome only, on the platforms where "Your Chrome" is available (see the platform table below). It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: `cerebellum-extension` in CortexKit's data folder, which is `~/.local/share/cortexkit` on macOS.
 
-1. Unzip the extension into a folder you will keep.
-2. Register the connection between Chrome and CortexKit by running `ck-cerebellum-native-host --register` (see Commands).
-3. Open `chrome://extensions` in Chrome.
-4. Turn on **Developer mode**, click **Load unpacked**, and choose the folder from step 1. Chrome lists the extension as **Alfonso**.
-5. After installing a newer copy, click the extension's reload button on the same page.
+1. Open `chrome://extensions` in Chrome.
+2. Turn on **Developer mode**, click **Load unpacked**, and choose the folder `~/.local/share/cortexkit/cerebellum-extension`. In the macOS file dialog, press Command-Shift-G to type the path, because the folder is hidden. Chrome lists the extension as **Alfonso**.
+3. If you installed Chrome after CortexKit, register the connection between the two once: run `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register` in a terminal.
+
+After an update of Browser and Computer Use, click the extension's reload button on the same page.
+
+If you didn't install with `ck setup`, unzip `ck-cerebellum-extension-<platform>.zip` from the release into a folder you will keep, choose that folder in step 2, and always do step 3.
 
 Chrome 137 and later ignores the `--load-extension` command-line switch, so don't use it to install the extension.
 
@@ -144,7 +146,6 @@ Where the platforms differ:
 - **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows Fonso browser is enabled. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Mail commands on macOS** (setting up sending accounts, creating drafts and sending email) require Mail to be open. Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or `ck-cerebellum`, turn it on.
 - **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only; Calendar and Reminders need macOS 14 or later. Two small helper programs do the reading, `ck-cerebellum-pim` for the first three and `ck-cerebellum-fda` for Messages and Mail. They must sit beside `ck-cerebellum`, where the installer puts them. Give **Full Disk Access** (System Settings > Privacy & Security) only to `ck-cerebellum-fda`, not to `ck-cerebellum` or `ck-cerebellum-pim`. If you build from source, the readers stay off: only a release that passed their security review contains them.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
@@ -176,10 +177,12 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
+- **Approval cards you haven't answered yet**, with the site or app each one is about.
 - **Installed abilities**, and working records without any content: which calls were answered (48 hours), rows waiting to be shown in the conversation (at most a day; each names the action, and the site or app), and how long apps took to start and to return to the front.
+- **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals, the notes about private content and the records of answered calls. They leave out browser profiles.
+CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 
@@ -203,7 +206,9 @@ Automations run with nobody there to answer a card, so a flow can use only appro
 No approval allows these:
 
 - **Key combinations that end or lock your session.**
-  - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added. Also Control-F2 and Control-F8, with any other modifier keys, because they put the keyboard into the menus. What counts is the letter your keyboard layout types, so this also holds on a French keyboard, for example. If the layout can't be read, every letter with the modifier keys of the first four is refused.
+  - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added. Also Control-F2 and Control-F8, with any other modifier keys, because they put the keyboard into the menus. What counts is what a key types, not where it is. This is checked in every keyboard layout in your input menu. If you use an input method such as Pinyin, its layouts are checked too.
+  - macOS, shortcuts that could turn into another one: macOS can switch the keyboard layout by itself when an app comes to the front. While that is turned on, a shortcut is refused if its key means a different shortcut in another of these layouts. If a layout can't be read, every shortcut with a letter, a number or a sign is refused.
+  - macOS, shortcuts you gave to a command in the Apple menu, such as Sleep. If an app doesn't make its Apple menu readable in time, this can't be checked, and the shortcut is sent.
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
@@ -231,6 +236,8 @@ Browser and Computer Use checks the current user's Windows registration. It requ
 Refusals include `package_not_store_signed`, `package_status_bad`, `package_external_location` (also for a program outside the registered install folder) and `package_files_writable` (a declared mutable folder, as in some Store games). Before each action, the package, application and publisher must still match the approval. A Store update that preserves that identity does not require a new approval.
 
 Protected targets include the Start menu, taskbar, lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog and AccountsControl), Windows Hello enrollment, SmartScreen's app-reputation prompt, family safety controls, the assigned-access lock screen, Take a Test, Windows Security on Windows 10 and 11, Search and the touch keyboard host. Approval does not override these exclusions.
+
+**A power cut on Windows.** Windows doesn't confirm that a new folder has reached the disk. If the power fails within seconds of your very first approval, that approval can be gone afterwards, and you're asked again.
 
 **Keyboard and mouse input on Windows.** If another program intercepts a key press or mouse action first, Browser and Computer Use may not see it. That input cannot be relied on to stop a Fonso’s action.
 
@@ -357,8 +364,6 @@ On Windows builds that record a completed security review for the Fonso browser,
 - "Couldn't tell whether a Chrome window started for your Fonsos is still in use."
 
 On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven days when Browser and Computer Use started and found that other accounts on this computer could change your saved permissions, for example after a backup was restored. It closes the folder or file at that start and keeps your permissions. Look through them, because another account may have changed them.
-
-On macOS, `ck doctor` tells you when the text of an email that a Fonso wrote may be left in Mail's list of signatures. The Mail commands put the text there for a moment. If Mail quits just then, it can stay. The next Mail command removes it, and so does a restart of Browser and Computer Use with `ck module restart cerebellum` while Mail is open. You can also delete it in Mail's settings under Signatures: its name begins with "Alfonso temporary text". The message goes away once Browser and Computer Use has asked Mail and found none.
 
 `ck doctor` also checks that its program is installed and that it runs healthy.
 

@@ -6,6 +6,7 @@
 //! temporary website permissions: they live only in memory.
 
 pub(crate) mod browser_answer;
+mod deleted;
 mod enforcement;
 mod legacy;
 mod publication;
@@ -291,6 +292,10 @@ pub struct AgentGrants {
     changed: tokio::sync::watch::Sender<u64>,
     active: Mutex<Vec<std::sync::Weak<crate::grant_enforcement::CallGrants>>>,
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
+    /// The files from before `agent-grants.json`, beside it.
+    legacy: Option<LegacyGrantStores>,
+    /// Agents that no longer exist. Taken after `state`; no row is added for them.
+    ended: Mutex<BTreeSet<String>>,
 }
 
 type LiveGrant = (AgentGrant, Option<Arc<WebsiteDeadline>>);
@@ -321,6 +326,8 @@ impl AgentGrants {
             changed: tokio::sync::watch::channel(0).0,
             active: Mutex::new(Vec::new()),
             revoke_drain: Default::default(),
+            legacy: None,
+            ended: Mutex::default(),
         }
     }
 
@@ -339,6 +346,7 @@ impl AgentGrants {
         let exceptions = AppApprovalExceptions::beside_grants(storage.path());
         let mut grants = Self::open(Arc::new(storage), &legacy, machine_uuid);
         grants.app_approval_exceptions = Mutex::new(exceptions);
+        grants.legacy = Some(legacy);
         grants
     }
 
@@ -623,6 +631,11 @@ impl AgentGrants {
         deadline: Option<&WebsiteDeadline>,
         waiting: &[std::sync::Weak<ClassificationUpgrade>],
     ) -> Result<(), AgentGrantStoreError> {
+        if self.adds_ended_agent(state, &next) {
+            return Err(AgentGrantStoreError::WriteFailed {
+                detail: "the grant names a Fonso that no longer exists".into(),
+            });
+        }
         // Wall time never prunes this computer's temporary website rows. One
         // whose elapsed lease has ended grants nothing but stays in memory as
         // the exact row for replacement and replay checks until it is replaced

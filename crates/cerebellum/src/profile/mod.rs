@@ -4981,6 +4981,7 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
+pub(crate) mod deleted;
 #[cfg(test)]
 mod tests;
 #[cfg(all(windows, windows_agent_browser_reviewed))]

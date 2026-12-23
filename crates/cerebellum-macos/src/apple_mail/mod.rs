@@ -97,7 +97,10 @@ pub struct ReadBack {
 
 /// A process generation, selected and authenticated without opening or activating Mail.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct MailProcess(RunningProcess);
+pub struct MailProcess {
+    process: RunningProcess,
+    may_ask: bool,
+}
 
 /// A Make reply's root outgoing-message specifier by unique id. Only `make` can
 /// produce this handle; a caller cannot construct a target from an arbitrary id.
@@ -109,11 +112,20 @@ pub struct OutgoingMessage {
 
 impl MailProcess {
     pub fn running(deadline: Instant) -> Result<Self, MailError> {
-        Ok(Self(RunningProcess::verified(
-            BUNDLE,
-            REQUIREMENT,
-            deadline,
-        )?))
+        Ok(Self {
+            process: RunningProcess::verified(BUNDLE, REQUIREMENT, deadline)?,
+            may_ask: true,
+        })
+    }
+
+    /// The same process for work that the person isn't waiting for. When macOS
+    /// would have to ask them whether this program may control Mail, it refuses
+    /// the event instead.
+    pub fn never_asking(self) -> Self {
+        Self {
+            may_ask: false,
+            ..self
+        }
     }
 
     /// There is no message-free default-sender property in Mail's dictionary.
@@ -167,7 +179,7 @@ impl MailProcess {
         container: impl FnOnce() -> Result<Desc, i32>,
         field: Code,
     ) -> Result<Desc, MailError> {
-        let event = (|| wire::read(self.0.pid(), wire::property(container()?, field)?))();
+        let event = (|| wire::read(self.process.pid(), wire::property(container()?, field)?))();
         let reply = self.exchange(window, EVENT_TIMEOUT, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
@@ -176,9 +188,13 @@ impl MailProcess {
     /// lost or invalid Make reply yields no handle, but Mail may have made the
     /// message, and it saves every open message as a draft within 30 seconds.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
-        let reply = self.exchange(window, MAKE_TIMEOUT, true, wire::make(self.0.pid()), || {
-            Ok(|| Ok(()))
-        })?;
+        let reply = self.exchange(
+            window,
+            MAKE_TIMEOUT,
+            true,
+            wire::make(self.process.pid()),
+            || Ok(|| Ok(())),
+        )?;
         let id = wire::made_message(&reply).ok_or(MailError::BadReply)?;
         Ok(OutgoingMessage {
             process: *self,
@@ -216,7 +232,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::set_text(self.0.pid(), id, field, value),
+            |id| wire::set_text(self.process.pid(), id, field, value),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -232,7 +248,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::add_to(self.0.pid(), id, address),
+            |id| wire::add_to(self.process.pid(), id, address),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -242,7 +258,7 @@ impl MailProcess {
     pub fn signature_names(&self, window: &mut EventWindow) -> Result<Vec<String>, MailError> {
         let names = (|| {
             let every = wire::all(wire::root()?, wire::SIGNATURE)?;
-            wire::read(self.0.pid(), wire::property(every, wire::NAME)?)
+            wire::read(self.process.pid(), wire::property(every, wire::NAME)?)
         })();
         wire::texts_of_every(self.plain_exchange(window, names))
     }
@@ -255,8 +271,11 @@ impl MailProcess {
         name: &str,
         content: &str,
     ) -> Result<(), MailError> {
-        self.plain_exchange(window, wire::make_signature(self.0.pid(), name, content))
-            .map(drop)
+        self.plain_exchange(
+            window,
+            wire::make_signature(self.process.pid(), name, content),
+        )
+        .map(drop)
     }
 
     pub fn signature_content(
@@ -266,7 +285,7 @@ impl MailProcess {
     ) -> Result<String, MailError> {
         let content = (|| {
             wire::read(
-                self.0.pid(),
+                self.process.pid(),
                 wire::property(wire::signature(name)?, wire::CONTENT)?,
             )
         })();
@@ -275,7 +294,7 @@ impl MailProcess {
     }
 
     pub fn delete_signature(&self, window: &mut EventWindow, name: &str) -> Result<(), MailError> {
-        self.plain_exchange(window, wire::delete_signature(self.0.pid(), name))
+        self.plain_exchange(window, wire::delete_signature(self.process.pid(), name))
             .map(drop)
     }
 
@@ -291,7 +310,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::set_message_signature(self.0.pid(), id, name),
+            |id| wire::set_message_signature(self.process.pid(), id, name),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -330,7 +349,7 @@ impl MailProcess {
             EVENT_TIMEOUT,
             |id| {
                 let signature = wire::property(wire::message(id)?, wire::MESSAGE_SIGNATURE)?;
-                wire::read(self.0.pid(), wire::property(signature, wire::NAME)?)
+                wire::read(self.process.pid(), wire::property(signature, wire::NAME)?)
             },
             || Ok(|| Ok(())),
         )?;
@@ -371,7 +390,10 @@ impl MailProcess {
             EVENT_TIMEOUT,
             |id| {
                 let recipients = wire::all(wire::message(id)?, wire::TO)?;
-                wire::read(self.0.pid(), wire::property(recipients, wire::ADDRESS)?)
+                wire::read(
+                    self.process.pid(),
+                    wire::property(recipients, wire::ADDRESS)?,
+                )
             },
             || Ok(|| Ok(())),
         )?;
@@ -402,7 +424,12 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::read_text(self.0.pid(), wire::property(wire::message(id)?, field)?),
+            |id| {
+                wire::read_text(
+                    self.process.pid(),
+                    wire::property(wire::message(id)?, field)?,
+                )
+            },
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_text().ok_or(MailError::BadReply)
@@ -418,7 +445,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::count(self.0.pid(), wire::message(id)?, class),
+            |id| wire::count(self.process.pid(), wire::message(id)?, class),
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?
@@ -439,7 +466,7 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::command(self.0.pid(), id, wire::SAVE),
+            |id| wire::command(self.process.pid(), id, wire::SAVE),
             || Ok(|| Ok(())),
         )
         .map(drop)
@@ -459,7 +486,7 @@ impl MailProcess {
             message,
             window,
             SAVE_TIMEOUT,
-            |id| wire::command(self.0.pid(), id, wire::SAVE),
+            |id| wire::command(self.process.pid(), id, wire::SAVE),
             || Ok(on_issue),
         )
         .map(drop)
@@ -480,7 +507,7 @@ impl MailProcess {
             message,
             window,
             SEND_TIMEOUT,
-            |id| wire::command(self.0.pid(), id, wire::SEND),
+            |id| wire::command(self.process.pid(), id, wire::SEND),
             prepare,
         )?;
         Ok(wire::send_confirmed(&reply))
@@ -495,7 +522,12 @@ impl MailProcess {
             message,
             window,
             EVENT_TIMEOUT,
-            |id| wire::read(self.0.pid(), wire::property(wire::message(id)?, wire::ID)?),
+            |id| {
+                wire::read(
+                    self.process.pid(),
+                    wire::property(wire::message(id)?, wire::ID)?,
+                )
+            },
             || Ok(|| Ok(())),
         )?;
         direct(&reply)?.as_i32().ok_or(MailError::BadReply)
@@ -534,14 +566,14 @@ impl MailProcess {
         if window.available_at(Instant::now()).is_zero() {
             return Err(MailError::Expired);
         }
-        self.0.same_process()?;
+        self.process.same_process()?;
         let started = Instant::now();
         let available = window.available_at(started);
         if needs_full_timeout && available <= timeout {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
-        let reply = event.send(ticks, prepare()?);
+        let reply = event.send(ticks, self.may_ask, prepare()?);
         window.charge(started.elapsed());
         let reply = reply?;
         wire::reply_status(&reply)?;

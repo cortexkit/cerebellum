@@ -19,6 +19,7 @@ use super::{
     checked_exchange, replies, Ended, PhotoshopError, PhotoshopProcess, Reason, RecordedEnd,
     RequestTime,
 };
+use crate::apple_events::may_ask;
 use crate::apple_events::native::{code, Code, Desc, SendError, Ticks, DIRECT};
 
 const RUN_SCRIPT: (Code, Code) = (code(b"misc"), code(b"DjxM"));
@@ -165,7 +166,7 @@ impl PhotoshopProcess {
                     .map_err(|number| PhotoshopError::not_sent(Reason::Failed(Some(number))))?;
                 let ticks = Ticks::within(limit.saturating_duration_since(Instant::now()))
                     .ok_or(PhotoshopError::not_sent(Reason::Expired))?;
-                let sent = event.send(ticks, || Ok::<(), SendError>(()));
+                let sent = event.send(ticks, may_ask(), || Ok::<(), SendError>(()));
                 let text = match &sent {
                     Ok(reply) if with_text => replies::text(reply),
                     _ => None,

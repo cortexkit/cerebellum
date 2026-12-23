@@ -52,13 +52,22 @@ fn event_count(fixture: &test_support::Fixture, event: &str) -> usize {
         .count()
 }
 
-fn refusal(stage: &str) -> Value {
-    json!({
+/// The capture's reply to a launch refused at `stage`.
+fn refusal(stage: &str, reason: Option<&str>, message: &str, remedy: &str) -> Value {
+    let mut reply = json!({
         "outcome": "capture_launch_failed",
         "stage": stage,
-        "remedy": "fix the browser launch named by stage, then retry",
-    })
+        "message": message,
+        "remedy": remedy,
+    });
+    if let Some(reason) = reason {
+        reply["reason"] = json!(reason);
+    }
+    reply
 }
+
+const UNCLEAN: &str =
+    "The browser didn't start, and it couldn't be confirmed that everything of it was cleaned up.";
 
 async fn request(
     plane: &Planes,
@@ -228,7 +237,20 @@ async fn one_service_rediscovers_through_each_entry_without_disturbing_an_attach
                     .await;
                     let expected_reply = expected.as_ref().map_or_else(
                         || json!({"outcome": "cancelled"}),
-                        |failure| refusal(failure["outcome"].as_str().unwrap()),
+                        |failure| match failure["reason_code"].as_str() {
+                            None => refusal(
+                                "executable_missing",
+                                None,
+                                "Google Chrome wasn't found on this computer, so no browser was started.",
+                                "Tell the person, so they can install Google Chrome. Capture again only after that.",
+                            ),
+                            reason => refusal(
+                                "identity_unverifiable",
+                                reason,
+                                "Google Chrome on this computer couldn't be verified, so it wasn't used.",
+                                "Tell the person to check the Chrome installation. Capture again only after that.",
+                            ),
+                        },
                     );
                     assert_eq!(capture.reply, expected_reply);
                     assert_eq!(capture.journal.deletion_succeeded, Some(true));
@@ -478,7 +500,15 @@ async fn capture_passes_the_current_invocation_into_the_blocking_launch() {
         run_approved_for_launch_test(&plane.capture, &facts, || false).await
     })
     .await;
-    assert_eq!(reply.reply, refusal("launch_cancelled"));
+    assert_eq!(
+        reply.reply,
+        refusal(
+            "launch_cancelled",
+            None,
+            "The capture was stopped while the browser was starting.",
+            "Capture again only if it's still needed.",
+        )
+    );
     assert_eq!(reply.journal.outcome, "refused:capture_launch_failed");
     assert_eq!(reply.journal.deletion_succeeded, Some(true));
     assert_eq!(effects.resolves.load(SeqCst), 1);
@@ -534,7 +564,15 @@ async fn check_capture_backup_expiry(before_query: bool) {
     let fixture = test_support::fixture();
     let plane = capture_plane_with_timing(hooks, &fixture, short_launch_timing());
     let capture = run_approved_for_launch_test(&plane.capture, &accepted(), || false).await;
-    assert_eq!(capture.reply, refusal("identity_unverifiable"));
+    assert_eq!(
+        capture.reply,
+        refusal(
+            "identity_unverifiable",
+            Some("deadline_expired"),
+            "The browser didn't start in time.",
+            "Capture once more. If that fails too, stop and tell the person.",
+        )
+    );
     assert_eq!(capture.journal.outcome, "refused:capture_launch_failed");
     assert_eq!(capture.journal.deletion_succeeded, Some(true));
     assert_eq!(effects.resolves.load(SeqCst), 1);
@@ -591,9 +629,9 @@ impl CaptureLauncher for ScratchLauncher {
         _: &dyn Fn() -> bool,
     ) -> Result<Box<dyn CaptureBrowser>, (CaptureLaunchRefusal, CaptureScratch)> {
         self.cancelled.store(true, SeqCst);
-        let stage = CaptureLaunchRefusal {
-            stage: "reap".into(),
-        };
+        let stage = CaptureLaunchRefusal::from_launch(
+            &json!({"outcome": "cleanup_failure", "stage": "reap"}),
+        );
         match self.case {
             CleanupCase::SafeRefusal => Err((stage, CaptureScratch::Dispose)),
             CleanupCase::UnprovenRefusal => Err((stage, CaptureScratch::Retain)),
@@ -635,13 +673,25 @@ async fn capture_disposal_depends_on_proof_not_stage_or_cancellation() {
         assert_eq!(fixture.fs.profile_delete_attempts.load(SeqCst), deletes);
         assert_eq!(event_count(&fixture, "profile_created"), 1);
         if deletes == 1 {
-            assert_eq!(reply.reply, refusal(expected_stage));
-        } else {
-            let remedy = "the capture directory could not be proved safe to remove; leave it in place and ask an operator to check the browser launch";
             assert_eq!(
                 reply.reply,
-                json!({"outcome": "capture_launch_failed", "stage": expected_stage, "remedy": remedy})
+                refusal(
+                    expected_stage,
+                    None,
+                    UNCLEAN,
+                    "Tell the person that the browser may still be running. Capture again only after they have checked.",
+                )
             );
+        } else {
+            let remedy = "the capture directory could not be proved safe to remove; leave it in place and ask an operator to check the browser launch";
+            // Of these, only the refused launch says what happened.
+            let expected = match case {
+                CleanupCase::UnprovenRefusal => refusal(expected_stage, None, UNCLEAN, remedy),
+                _ => {
+                    json!({"outcome": "capture_launch_failed", "stage": expected_stage, "remedy": remedy})
+                }
+            };
+            assert_eq!(reply.reply, expected);
             // Whether the browser is gone cannot be read, so the next
             // capture's cleanup keeps the directory and refuses.
             *fixture.evidence.profile_use.lock().unwrap() = None;

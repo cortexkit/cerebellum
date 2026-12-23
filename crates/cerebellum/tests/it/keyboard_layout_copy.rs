@@ -21,15 +21,26 @@ fn read(identifier: Option<&str>) -> KeyboardLayouts {
     let binary = Path::new(env!("CARGO_BIN_EXE_ck-cerebellum"));
     let identity = cerebellum_macos::installed_image_identity(binary).expect("the built binary");
     let started = Instant::now();
+    // The guardian's part lasts until it has exited, and the copy runs from
+    // shortly before that. So a slow exit makes the answer look quick.
+    let mut parts = Vec::new();
+    let mut last = started;
     let layout = keyboard_layouts_from_copy(
         binary,
         &identity,
         identifier,
         started + Duration::from_secs(30),
-    )
-    .unwrap_or_else(|| panic!("the copy answers for {identifier:?}"));
-    println!("layout read {identifier:?} took {:?}", started.elapsed());
-    layout
+        &mut |part| {
+            let now = Instant::now();
+            parts.push((part, now - last));
+            last = now;
+        },
+    );
+    println!(
+        "layout read {identifier:?} took {:?}: {parts:?}",
+        started.elapsed()
+    );
+    layout.unwrap_or_else(|| panic!("the copy answers for {identifier:?}"))
 }
 
 #[test]
@@ -116,6 +127,7 @@ fn the_identifier_read_in_this_process_names_the_current_layout() {
         &identity,
         Some("com.example.no-such-layout"),
         Instant::now() + Duration::from_secs(30),
+        &mut |_| {},
     );
     assert_eq!(unknown, None);
 }

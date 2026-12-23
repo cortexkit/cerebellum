@@ -29,7 +29,7 @@ try {
             $manifest.description -cne 'CortexKit Chrome bridge' -or
             $manifest.type -cne 'stdio' -or
             $manifest.allowed_origins.Count -ne 1 -or
-            $manifest.allowed_origins[0] -cne 'chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/') {
+            $manifest.allowed_origins[0] -cne 'chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/') {
             throw 'Unexpected native host manifest contents'
         }
         if ($manifest.path.StartsWith('\\?\') -or (Get-Item -LiteralPath $manifest.path).FullName -ne $exe.FullName) {

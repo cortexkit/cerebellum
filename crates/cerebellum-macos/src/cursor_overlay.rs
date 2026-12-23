@@ -122,7 +122,8 @@ pub struct OverlayAccent {
 /// picture to take off the screen now because that agent is done, or the
 /// window under one agent's picture having moved.
 pub enum OverlayMessage {
-    /// A no-drawing barrier acknowledged after AppKit initialization.
+    /// A no-drawing barrier acknowledged once a [`Self::PointerWindow`] can be
+    /// answered in its short time.
     Ready {
         reply: std::sync::mpsc::SyncSender<()>,
     },
@@ -1374,6 +1375,9 @@ fn run_cursor_loop(
             for _ in 0..MESSAGE_BUDGET {
                 match events.messages.try_recv() {
                     Ok(OverlayMessage::Ready { reply }) => {
+                        // The first of these in a process takes much longer than
+                        // any later one, so it happens while there is time.
+                        let _ = crate::pointer_window_at(0.0, 0.0);
                         let _ = reply.try_send(());
                     }
                     Ok(OverlayMessage::PointerWindow { point, reply }) => {

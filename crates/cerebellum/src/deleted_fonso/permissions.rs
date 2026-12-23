@@ -1,0 +1,100 @@
+//! Remove what a person allowed or refused a Fonso, store by store, in the way
+//! that a person's removal does it.
+
+use std::collections::BTreeSet;
+
+use super::Counts;
+use crate::{
+    ability_catalog::reconcile::{self, Reconciler},
+    ability_grants::StoreError,
+    journal::off_worker,
+    mail_handoffs::Drain,
+    Planes,
+};
+
+pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
+    let management = &planes.management;
+    let mut known = off_worker(|| {
+        let mut known = management.agent_grants().agents_with_rows();
+        if let Some(Ok(agents)) = management
+            .ability_grants
+            .as_ref()
+            .map(|store| store.agents_with_rows())
+        {
+            known.extend(agents);
+        }
+        if let Ok(Some(catalog)) = reconcile::installations(planes) {
+            known.extend(catalog.agents_with_markers().unwrap_or_default());
+        }
+        known
+    });
+    known.extend(
+        management
+            .email_rules
+            .agents_with_rules()
+            .await
+            .unwrap_or_default(),
+    );
+    known
+}
+
+/// Whether every row is durably gone. One store that fails doesn't keep the
+/// others from being cleared.
+pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) -> bool {
+    let management = &planes.management;
+    let grants = off_worker(|| management.agent_grants().remove_agent(agent, counts)).is_ok();
+    #[cfg(takeover_timed_approval_reviewed)]
+    management
+        .computer_grants()
+        .revoke_timed_takeover_for_agent(agent);
+
+    let abilities = match off_worker(|| remove_abilities(planes, agent, counts)) {
+        Ok(drain) => {
+            settle(drain).await;
+            true
+        }
+        Err(_) => false,
+    };
+    let rules = match management.email_rules.remove_agent(agent).await {
+        Ok((removed, drain)) => {
+            counts.add("email_rules", removed);
+            settle(Some(drain)).await;
+            true
+        }
+        Err(_) => false,
+    };
+    // Perhaps no later call removes the text of an earlier email.
+    management.email_rules.leftovers.try_now();
+    grants && abilities && rules
+}
+
+/// An email or draft that was already handed to Apple Mail can't be taken back.
+/// Wait for it as long as a person's removal does.
+async fn settle(drain: Option<Drain>) {
+    if let Some(drain) = drain {
+        let _ = drain.wait().await;
+    }
+}
+
+fn remove_abilities(
+    planes: &Planes,
+    agent: &str,
+    counts: &mut Counts,
+) -> Result<Option<Drain>, StoreError> {
+    let management = &planes.management;
+    let Some(store) = &management.ability_grants else {
+        return Ok(None);
+    };
+    let catalog = reconcile::installations(planes)?;
+    let _commit = catalog.map(Reconciler::serving).transpose()?;
+    let (changes, drain) =
+        store.remove_agent(agent, || management.email_rules.handoffs.for_agent(agent))?;
+    counts.add("ability_grants", changes.len());
+    if let Some(catalog) = catalog {
+        catalog.agent_removed(agent, changes.iter().map(|change| change.ability.as_str()))?;
+    }
+    for change in changes {
+        planes.calls.events.ability_access_changed(change);
+    }
+    Ok(Some(drain))
+}

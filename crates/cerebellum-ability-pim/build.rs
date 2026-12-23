@@ -18,14 +18,12 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let plist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
         // libc requests libiconv even though this helper uses none of its
-        // symbols. Drop unused libraries, but keep the frameworks whose
-        // classes we look up at runtime, without direct linker references.
+        // symbols, so drop unused libraries. cerebellum-macos refers to a
+        // symbol of each framework whose classes are only looked up at
+        // runtime, and that keeps them. Naming them here as well is no help:
+        // Xcode 26's linker drops them all the same.
         for arg in [
             "-dead_strip_dylibs",
-            "-needed_framework",
-            "EventKit",
-            "-needed_framework",
-            "Foundation",
             "-sectcreate",
             "__TEXT",
             "__info_plist",

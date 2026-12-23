@@ -8,6 +8,13 @@ const PID: i32 = 172;
 const FIRST: i32 = 13;
 const SECOND: i32 = 59;
 
+fn mail_process(pid: i32, started: u64) -> MailProcess {
+    MailProcess {
+        process: RunningProcess::fixture(BUNDLE, pid, started),
+        may_ask: true,
+    }
+}
+
 fn assert_event(event: &Desc, class: &[u8; 4], kind: &[u8; 4]) {
     for (attr, expected) in [(b"evcl", class), (b"evid", kind)] {
         assert_eq!(
@@ -556,7 +563,7 @@ fn a_filter_can_name_the_recipients_and_be_counted() {
 #[cfg(feature = "desk-probe")]
 #[test]
 fn processor_time_grows_with_work_and_is_unknown_without_a_process() {
-    let process = |pid| MailProcess(RunningProcess::fixture(BUNDLE, pid, 0));
+    let process = |pid| mail_process(pid, 0);
     let own = process(std::process::id() as i32);
     let before = own.processor_time().unwrap();
     let started = Instant::now();
@@ -972,9 +979,9 @@ fn timeouts_round_down_to_whole_ticks() {
 #[test]
 fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     // Stale or closed handles and an exhausted window need no process lookup or event.
-    let mail = MailProcess(RunningProcess::fixture(BUNDLE, PID, 12));
+    let mail = mail_process(PID, 12);
     let mut stale = OutgoingMessage {
-        process: MailProcess(RunningProcess::fixture(BUNDLE, PID, 11)),
+        process: mail_process(PID, 11),
         id: FIRST,
         gone: false,
     };
@@ -1023,7 +1030,17 @@ fn a_test_build_cannot_open_mail_events_or_issue_one() {
     let hook = || -> Result<(), MailError> { panic!("a closed event reached its issue hook") };
     let ticks = Ticks::within(Duration::from_secs(1)).unwrap();
     assert!(matches!(
-        event.send(ticks, hook),
+        event.send(ticks, true, hook),
         Err(MailError::EventsClosed)
     ));
+}
+
+#[test]
+fn only_work_that_nobody_waits_for_forbids_macos_to_ask_the_person() {
+    // The values of kAEWaitReply, kAENeverInteract, kAEDontReconnect and
+    // kAEDontRecord, and of kAEDoNotPromptForUserConsent.
+    assert_eq!(native::send_mode(true), 0x1093);
+    assert_eq!(native::send_mode(false), 0x2_1093);
+    let mail = mail_process(PID, 12);
+    assert!(!mail.never_asking().may_ask);
 }

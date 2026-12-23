@@ -81,7 +81,7 @@ def run(chrome):
                 while True:
                     targets = cdp.call("Target.getTargets")["targetInfos"]
                     worker = next((t for t in targets if t["type"] == "service_worker"
-                                   and t["url"].startswith("chrome-extension://bfmlflnlaflnibiellpjjifdbcifciei/")), None)
+                                   and t["url"].startswith("chrome-extension://ffbopfgglnaaeofdlccenjbaclhhfemi/")), None)
                     if worker:
                         break
                     if time.monotonic() > deadline:
