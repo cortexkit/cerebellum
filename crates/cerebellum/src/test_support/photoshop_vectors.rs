@@ -35,7 +35,6 @@ mod host {
     use std::{path::Path, sync::Arc};
 
     use cerebellum_ability::package::{parse_builtin, PHOTOSHOP_EXPORT};
-    use serde_json::json;
     use subc_protocol::{
         peer::OperatorApp,
         scope::{ScopeAttributes, ScopeKind, ScopeStamp},
@@ -188,7 +187,7 @@ mod host {
     mod refused {
         use std::{fs, path::Path, time::Duration};
 
-        use serde_json::Value;
+        use serde_json::{json, Value};
 
         use super::*;
         use crate::{
