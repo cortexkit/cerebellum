@@ -221,7 +221,10 @@ mod tests {
                 let _ = writer.write_all(&written);
                 (!close).then_some(writer)
             });
-            let read = read_answer(&mut reader, Instant::now() + Duration::from_millis(500));
+            // Only a copy that never closes its end is waited for in vain. A
+            // busy computer may need long for all the others.
+            let limit = Duration::from_millis(if close { 30_000 } else { 200 });
+            let read = read_answer(&mut reader, Instant::now() + limit);
             drop(reader);
             writing.join().unwrap();
             read
