@@ -130,7 +130,8 @@ pub struct MacOs26PlatformDriver {
     /// Measured on the VM: user_idle == hid_idle on every second action.
     user_idle: Arc<Mutex<UserIdleEstimator>>,
     /// Set for one admitted fronted dispatch or read with a restore obligation.
-    fronted_hooks: FrontedHookSlot,
+    fronted_hooks: CallSlot<dyn FrontedDispatchHooks>,
+    typed_text_guard: CallSlot<dyn TypedTextGuard>,
     /// Without one, every shortcut that a layout could turn into a refused one
     /// is refused, and the others go to their US positions.
     keyboard_layout_reader: Option<KeyboardLayoutReader>,
@@ -185,7 +186,7 @@ fn dispatch_synthetic_to_pid(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DispatchResult, DriverError> {
     let keys = Keys::new(&request.action, None)?;
-    dispatch_synthetic_to_pid_paced(request, keys, transport, Duration::ZERO, cancelled)
+    dispatch_synthetic_to_pid_paced(request, keys, transport, Duration::ZERO, None, cancelled)
 }
 
 fn dispatch_synthetic_to_pid_paced(
@@ -193,6 +194,7 @@ fn dispatch_synthetic_to_pid_paced(
     mut keys: Keys,
     transport: &mut impl PerProcessEventTransport<Event = cerebellum_macos::OwnedCgEvent>,
     character_interval: Duration,
+    guard: Option<&mut dyn TypedTextGuard>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<DispatchResult, DriverError> {
     // The grant records the kernel start time of the process it was made
@@ -215,13 +217,15 @@ fn dispatch_synthetic_to_pid_paced(
         pid: request.target.pid,
         start_time_micros,
     };
-    let interval = if matches!(request.action, SyntheticAction::TypeText { .. }) {
-        character_interval
-    } else {
-        Duration::ZERO
+    let pacing = match &request.action {
+        SyntheticAction::TypeText { text } => TextPacing {
+            interval: character_interval,
+            guard: guard.map(|guard| (text.chars().collect(), guard)),
+        },
+        _ => Duration::ZERO.into(),
     };
     let report = super::process_event::post_action_sequence(
-        target, steps, interval, keys.menus, transport, cancelled,
+        target, steps, pacing, keys.menus, transport, cancelled,
     )
     .map_err(DriverError::SyntheticDispatchFailed)?;
     Ok(DispatchResult {
@@ -1116,22 +1120,21 @@ impl FrontingSession for MacFrontingSession {
     }
 }
 
-/// Hooks handed to the driver for its next fronted dispatch or read. A clone
-/// of the driver starts without them: they own one call's restore
+/// What one call handed the driver for its next dispatch or read. A clone of the
+/// driver starts without it: fronting hooks, for one, own the call's restore
 /// obligation, which no copy may run twice.
-#[derive(Default)]
-struct FrontedHookSlot(Option<Box<dyn FrontedDispatchHooks>>);
+struct CallSlot<T: ?Sized>(Option<Box<T>>);
 
-impl Clone for FrontedHookSlot {
+impl<T: ?Sized> Clone for CallSlot<T> {
     fn clone(&self) -> Self {
         Self(None)
     }
 }
 
-impl std::fmt::Debug for FrontedHookSlot {
+impl<T: ?Sized> std::fmt::Debug for CallSlot<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
-            .debug_tuple("FrontedHookSlot")
+            .debug_tuple("CallSlot")
             .field(&self.0.is_some())
             .finish()
     }
@@ -1760,7 +1763,8 @@ impl MacOs26PlatformDriver {
             global_scroll_guard: None,
             input_route_evidence: Default::default(),
             user_idle: Arc::new(Mutex::new(UserIdleEstimator::new())),
-            fronted_hooks: FrontedHookSlot::default(),
+            fronted_hooks: CallSlot(None),
+            typed_text_guard: CallSlot(None),
             keyboard_layout_reader: None,
         }
     }
@@ -2127,11 +2131,13 @@ impl PlatformDriver for MacOs26PlatformDriver {
             MacOsPerProcessEventTransport::new(WINDOW_LIST_READ_TIMEOUT)
         };
         let keys = Keys::new(&request.action, self.keyboard_layout_reader.as_ref())?;
+        let mut guard = self.typed_text_guard.0.take();
         let result = dispatch_synthetic_to_pid_paced(
             &request,
             keys,
             &mut transport,
             character_interval,
+            guard.as_mut().map(|guard| guard.as_mut() as _),
             cancelled,
         );
         self.input_route_evidence = transport.evidence;
@@ -2488,6 +2494,10 @@ impl PlatformDriver for MacOs26PlatformDriver {
     }
     fn accept_fronted_dispatch_hooks(&mut self, hooks: Box<dyn FrontedDispatchHooks>) -> bool {
         self.fronted_hooks.0 = Some(hooks);
+        true
+    }
+    fn accept_typed_text_guard(&mut self, guard: Box<dyn TypedTextGuard>) -> bool {
+        self.typed_text_guard.0 = Some(guard);
         true
     }
     fn query_focus(&mut self, request: FocusQueryRequest) -> Result<FocusQueryResult, DriverError> {
@@ -4054,6 +4064,60 @@ mod cached_element_tests {
                 transport,
                 &super::super::process_event::never_cancelled,
             )
+        }
+
+        /// The events are the ones a real call posts; only their delivery is
+        /// recorded instead.
+        #[test]
+        fn the_guard_is_asked_between_the_characters_and_can_stop_the_text() {
+            #[derive(Default)]
+            struct StopsAfterTab(Vec<(char, usize)>);
+            impl TypedTextGuard for StopsAfterTab {
+                fn before_next(
+                    &mut self,
+                    previous: char,
+                    typed: usize,
+                    _: &dyn Fn() -> bool,
+                ) -> Result<(), &'static str> {
+                    self.0.push((previous, typed));
+                    if previous == '\t' {
+                        return Err("secure_field_focused");
+                    }
+                    Ok(())
+                }
+            }
+            let _source = cerebellum_macos::detached_event_source_for_test();
+            let request = request(SyntheticAction::type_text("🦀\tSECRET"));
+            let mut guard = StopsAfterTab::default();
+            let mut transport = RecordingTransport::succeeding(4);
+            let stopped = dispatch_synthetic_to_pid_paced(
+                &request,
+                Keys::new(&request.action, None).unwrap(),
+                &mut transport,
+                Duration::ZERO,
+                Some(&mut guard),
+                &super::super::process_event::never_cancelled,
+            );
+            assert_eq!(
+                stopped,
+                Err(DriverError::SyntheticDispatchFailed(SequencePostFailure {
+                    posts_returned: 4,
+                    refusal: ProcessEventRefusal::WindowServerUnreadable {
+                        reason: "secure_field_focused".into()
+                    },
+                    held_state: HeldStateDisposition::NoneHeld,
+                }))
+            );
+            assert_eq!(guard.0, [('🦀', 1), ('\t', 2)]);
+            assert_eq!(transport.posted.len(), 4);
+
+            let mut driver = MacOs26PlatformDriver::default();
+            assert!(driver.accept_typed_text_guard(Box::<StopsAfterTab>::default()));
+            assert!(driver.typed_text_guard.0.is_some());
+            assert!(
+                driver.clone().typed_text_guard.0.is_none(),
+                "a guard belongs to one call"
+            );
         }
 
         #[test]

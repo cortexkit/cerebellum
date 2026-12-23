@@ -210,6 +210,7 @@ pub(crate) use permissions::live_for_test;
 pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call};
 mod takeover;
 mod target_resolution;
+mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};
 
 use crate::computer_grants::{ConsentContext, ConsentRefusal};
@@ -2191,6 +2192,21 @@ where
         #[cfg(target_os = "linux")]
         let reports_stopped_typing = reports_stopped_typing && self.linux_session.is_none();
 
+        // Text goes to whatever has the focus, and a Tab or a line break in it
+        // can move the focus to a password field. Only macOS posts it to the
+        // process; the drivers of Windows and Linux desktops check for themselves.
+        let typed_focus = typed_text
+            .as_ref()
+            .filter(|_| !cfg!(windows) && check_focus && bracket_bound.is_none())
+            .map(|text| typed_focus::TypedFocus {
+                source: self.app_state_source.clone(),
+                grant: grant.clone(),
+                field: focus.as_ref().map(|focus| focus.handle.clone()),
+                total: text.chars().count(),
+                stop: Default::default(),
+            });
+        let focus_stop = typed_focus.as_ref().map(|focus| focus.stop.clone());
+
         // Posting is synchronous and may take seconds. Keep the frame reader
         // runnable even on a single-thread runtime so Cancel can set the signal.
         let make_driver = self.make_synthetic_driver.clone();
@@ -2230,6 +2246,9 @@ where
                 // fronted dispatch, so nothing is fronted without the hooks.
                 driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks));
             }
+            if let Some(guard) = typed_focus {
+                driver.accept_typed_text_guard(Box::new(guard));
+            }
             let mut dispatcher = Dispatcher::new(driver, &cancelled).with_typing_interval(
                 std::time::Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
             );
@@ -2253,8 +2272,16 @@ where
             #[cfg(not(target_os = "linux"))]
             let dispatched = dispatcher.dispatch(&mut token, identity, request);
             own_input.end_posting(posting);
-            if let (true, Err(DispatchError::Cancelled { posts_returned, .. }), Some(terminal)) =
-                (reports_stopped_typing, &dispatched, &dispatch_work.terminal)
+            // The time of a call can end while the focus is looked for, which then
+            // reads as a focus that can't be read.
+            if let (
+                true,
+                Err(
+                    DispatchError::Cancelled { posts_returned, .. }
+                    | DispatchError::SyntheticSequenceFailed { posts_returned, .. },
+                ),
+                Some(terminal),
+            ) = (reports_stopped_typing, &dispatched, &dispatch_work.terminal)
             {
                 terminal.report_stopped_typing(*posts_returned);
             }
@@ -2342,9 +2369,19 @@ where
                 let focus_refusal = chord_hooks
                     .as_ref()
                     .and_then(fronting::CellHooks::focus_refusal);
-                let mut refused = match focus_refusal {
-                    Some(focus) => focus.reply(),
-                    None => self.keyboard_dispatch_reply(
+                let stopped_text = focus_stop.and_then(|stop| *stop.lock().unwrap());
+                let mut refused = match (focus_refusal, stopped_text) {
+                    (Some(focus), _) => focus.reply(),
+                    (None, Some((focus, part))) => {
+                        let mut reply = focus.reply_after(part);
+                        if let DispatchError::SyntheticSequenceFailed { posts_returned, .. } =
+                            &refusal
+                        {
+                            reply["posts_returned"] = json!(posts_returned);
+                        }
+                        reply
+                    }
+                    (None, None) => self.keyboard_dispatch_reply(
                         &refusal,
                         bracket.as_ref(),
                         chord_names.as_deref(),
