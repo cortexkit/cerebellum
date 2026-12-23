@@ -37,6 +37,9 @@ pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
 pub use bracket::desk_lose_coverage_on_next_read;
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 pub(super) use bracket::{native_preflight, PreflightRefusal};
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use pieces::desk_leave_down;
 
 pub fn background_restore_admitted(
     inputs: &ImmutableReleaseInputs,

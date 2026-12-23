@@ -362,6 +362,23 @@ pub(in crate::platform::windows) fn release_booked(action: &SyntheticAction) -> 
     release_late(&session, &LOOKS, &keys, |key| post_release(&releases, key))
 }
 
+/// Press the keys of a shortcut and don't release them, as a call does that
+/// ends between the two. The desk check uses it to see the clean-up work.
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub fn desk_leave_down(action: &SyntheticAction) -> bool {
+    let SyntheticAction::KeyCombination { key, modifiers } = action else {
+        return false;
+    };
+    let downs: Vec<RawInputPost> = chord_events(*key, *modifiers)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|event| matches!(event, RawInputPost::VirtualKey { up: false, .. }))
+        .collect();
+    !downs.is_empty()
+        && post_own(|| post_input(process_input_tag() as usize, &downs)) == downs.len()
+}
+
 fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {
     input_focus(
         target.pid(),

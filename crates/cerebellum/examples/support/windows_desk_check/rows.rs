@@ -58,7 +58,7 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
             )?;
         }
     }
-    withheld(run, &probe).await
+    input_rows::check(run, &probe).await
 }
 
 fn system_program(relative: &str) -> Result<PathBuf> {
@@ -1354,26 +1354,6 @@ async fn fronting(
         }
         run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
         run.trace_lines()?;
-    }
-    Ok(())
-}
-
-async fn withheld(run: &mut Run, probe: &Probe) -> Result<()> {
-    for (row, name) in [
-        ("I", "computer.type"),
-        ("I", "computer.keys"),
-        ("T", "computer.takeover_move"),
-        ("T", "computer.takeover_click"),
-        ("T", "computer.takeover_drag"),
-        ("T", "computer.takeover_scroll"),
-    ] {
-        let reply = probe.call(run, row, name, json!({}), false).await?;
-        run.row(
-            row,
-            "Windows native advertisement",
-            reply["code"] == cerebellum::CapabilityWithheld::NotAdmitted.reason_code(),
-            format_args!("capability={name} exact_probe_reply={reply}"),
-        )?;
     }
     Ok(())
 }
