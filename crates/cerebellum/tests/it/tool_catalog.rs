@@ -10,7 +10,7 @@
     )
 )]
 
-use crate::support::HANG_GUARD;
+use crate::support::{new_mail_tool, HANG_GUARD};
 use cerebellum::{BrowserConfig, JournalPersistence, Planes};
 use cerebellum_core::health::HealthState;
 use cortexkit_role_tool_provider::call::{SchemaPin, VersionedSchemaPin};
@@ -311,6 +311,12 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
             assert!(matches!(reply.views[&pin], ViewEntry::Unknown));
             continue;
         }
+        // Only automations call the tool for new mail. Its calls never appear in
+        // a chat, so nothing would ever draw a view of one.
+        if new_mail_tool() == Some(tool.name.as_str()) {
+            assert!(matches!(reply.views[&pin], ViewEntry::Unknown));
+            continue;
+        }
         let ViewEntry::Manifest(view) = &reply.views[&pin] else {
             panic!("catalog pin has no view: {pin}");
         };
@@ -400,7 +406,7 @@ async fn catalog_matches_hello_and_digest_is_stable() {
             matches!(
                 tool["name"].as_str(),
                 Some("browser_use" | "computer_use" | "ability_use")
-            )
+            ) || new_mail_tool().is_some_and(|name| tool["name"] == name)
         })
         .collect();
     assert_eq!(flat.len(), full.tools.len());
@@ -421,16 +427,20 @@ async fn catalog_matches_hello_and_digest_is_stable() {
             schema_digest(&tool.input_schema).unwrap()
         );
         assert_eq!(tool.semantics, 1);
-        let max_ms = match tool.name.as_str() {
-            "computer_use" => cerebellum::budgets::COMPUTER_REPLY_MAX_MS,
-            "browser_use" | "ability_use" => cerebellum::budgets::BROWSER_REPLY_MAX_MS,
+        let every_mode = json!(["classic", "codemode", "flow"]);
+        let (max_ms, modes) = match tool.name.as_str() {
+            "computer_use" => (cerebellum::budgets::COMPUTER_REPLY_MAX_MS, every_mode),
+            "browser_use" | "ability_use" => {
+                (cerebellum::budgets::BROWSER_REPLY_MAX_MS, every_mode)
+            }
+            name if new_mail_tool() == Some(name) => (
+                cerebellum::budgets::MAIL_ADDRESS_NEW_REPLY_MAX_MS,
+                json!(["flow"]),
+            ),
             _ => panic!("unexpected catalog tool: {}", tool.name),
         };
         assert_eq!(tool.reply.as_ref().unwrap().max_ms, max_ms);
-        assert_eq!(
-            serde_json::to_value(&tool.modes).unwrap(),
-            json!(["classic", "codemode", "flow"])
-        );
+        assert_eq!(serde_json::to_value(&tool.modes).unwrap(), modes);
         // The wire name is pinned literally: a tool-result/v1 reader renders
         // content parts only for a tool whose catalog entry carries exactly
         // this string.
@@ -475,9 +485,11 @@ async fn catalog_direct_selects_only_model_tools_and_digests_the_result() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     #[cfg(any(target_os = "macos", windows))]
-    assert_eq!(names, ["computer_use", "browser_use", "ability_use"]);
+    let expected = ["computer_use", "browser_use", "ability_use"];
     #[cfg(not(any(target_os = "macos", windows)))]
-    assert_eq!(names, ["browser_use", "ability_use"]);
+    let expected = ["browser_use", "ability_use"];
+    let expected: Vec<_> = expected.into_iter().chain(new_mail_tool()).collect();
+    assert_eq!(names, expected);
     for tool in entries {
         assert_eq!(
             tool["version"],
@@ -571,6 +583,7 @@ fn expected_tool_version(name: &str) -> ToolVersion {
     match name {
         "browser_use" => ToolVersion::new(1, 6, 0),
         "computer_use" | "ability_use" => ToolVersion::new(1, 0, 0),
+        name if new_mail_tool() == Some(name) => ToolVersion::new(1, 0, 0),
         _ => panic!("unexpected catalog tool: {name}"),
     }
 }
