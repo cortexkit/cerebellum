@@ -264,6 +264,10 @@ const TEXTS: &[(&str, &str)] = &[
     ("dispatch_stopped", "The action was stopped before it finished. Call read_state to see what the app shows before you try again."),
     ("audit_unavailable", "The action couldn't be recorded, so it was stopped. Call read_state to see what the app shows. If this happens again, tell the person."),
 
+    // Mail to one address.
+    ("mail_address_off", "The person turned Mail to one address off for this Fonso, so nothing was checked. Stop here."),
+    ("mail_not_found", "This message is no longer there, or it isn't for the address the person chose. List the messages again and use an id from that list."),
+
     // Faults of this tool.
     ("journal_unavailable", "This tool couldn't write its record of actions, so the call was stopped. Take a snapshot to see what the page shows. If this happens again, tell the person."),
     ("call_record_unavailable", MODULE_FAULT),
@@ -340,6 +344,11 @@ pub(crate) fn text(object: &Map<String, Value>) -> Option<String> {
     // Abilities word their own refusals, and act on neither a page nor an app.
     if outcome.is_some_and(|outcome| outcome.starts_with("ability_")) {
         return None;
+    }
+    // Mail to one address has a sentence for each reason in the reply itself.
+    // Its reasons, such as `timeout`, are too general for the table.
+    if outcome == Some("mail_unavailable") {
+        return of(object, "message").map(str::to_owned);
     }
     let reasons = [
         of(object, "reason"),

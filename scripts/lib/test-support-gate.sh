@@ -37,8 +37,9 @@ run_test_support_checks() {
   # phase log under the gate's target directory so the gate cleans up both.
   run_cerebellum_build_script_tests "$root" "$(dirname "$log")" || return $?
   # The capture subscriber is process-wide. The scan runs in its own binary
-  # and uses the review key reserved for tests, not the operator's key.
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci run_teed "$log" \
+  # and uses the review keys reserved for tests, not the operator's keys.
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
+    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci run_teed "$log" \
     "$root/scripts/lib/gate-cargo-test.sh" \
     --locked -p cerebellum --features test-support --test mail_privacy -- "$@" || return $?
   # With the Mail fixtures enabled the standalone signing test must still build
