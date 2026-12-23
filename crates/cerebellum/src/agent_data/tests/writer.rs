@@ -396,6 +396,9 @@ async fn activation_is_atomic_for_two_agents_and_before_rename_failure_reopens_t
     let mut receiver = durable_planes(&home, &door);
     let marks = home.0.join("private-content/marks.json");
     receiver.private_content = Arc::new(PrivateContent::open_at(marks.clone(), now));
+    receiver
+        .private_content
+        .set_write_deadline(crate::test_support::HANG_GUARD);
     assert!(
         receiver
             .private_content
@@ -517,6 +520,9 @@ async fn activation_is_atomic_for_two_agents_and_before_rename_failure_reopens_t
     drop(receiver);
     let mut reopened = durable_planes(&home, &door);
     reopened.private_content = Arc::new(PrivateContent::open_at(marks, now + 24 * 60 * 60 * 1000));
+    reopened
+        .private_content
+        .set_write_deadline(crate::test_support::HANG_GUARD);
     reopened
         .agent_data
         .publish_view_at_start(&reopened.private_content);
