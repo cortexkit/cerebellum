@@ -286,13 +286,6 @@ struct Claimed {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CdpError {
-    code: i64,
-    message: String,
-}
-
-#[derive(Deserialize)]
 #[serde(untagged)]
 enum CommandResult {
     Result(Success),
@@ -1482,9 +1475,11 @@ fn decode_invocation(
         return Err(reply);
     }
     if outcome.terminal == Terminal::Completed {
-        let mut result = outcome
-            .result
-            .ok_or_else(|| protocol_error("reply", None))?;
+        let mut result = outcome.result.ok_or_else(|| {
+            let mut reply = protocol_error("reply", None);
+            reply["input_dispatched"] = json!(outcome.input_dispatched);
+            reply
+        })?;
         // Check the revision before any decoding, so an extension speaking
         // another contract is named as such rather than surfacing as
         // whichever field it happens to lack. Remove it here so the per-action
@@ -1671,14 +1666,12 @@ async fn plan(
                 None => reply,
             }
         })?;
-    // The extension prepares and sends native selection in one step. If the
-    // step fails, only its final reply can confirm that no input was sent.
-    let mut dispatched = input_acknowledged != Some(false)
-        && methods
-            .iter()
-            .any(|method| method == input::NATIVE_SELECT_METHOD);
+    // Only the extension's final reply can confirm that no input was sent.
+    // Without that, a plan with input may have reached the page.
+    let unproven = input_acknowledged != Some(false);
+    let maybe_sent = unproven && input_commands.contains(&true);
     let reply: PlanReply =
-        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, dispatched))?;
+        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, maybe_sent))?;
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
@@ -1686,9 +1679,10 @@ async fn plan(
     if reply.results.len() > count {
         return Err(prior_input(
             protocol_field_error("cdp_reply", "results"),
-            dispatched,
+            maybe_sent,
         ));
     }
+    let mut dispatched = false;
     for (index, result) in reply.results.into_iter().enumerate() {
         match result {
             CommandResult::Result(success) => {
@@ -1696,6 +1690,10 @@ async fn plan(
                 results.push(success.result);
             }
             CommandResult::Error(failure) => {
+                // Chrome can answer with an error although the page already got
+                // the input, for example when the tab closes in between.
+                dispatched |=
+                    unproven && input_commands[index] && !failure.error.is_about_a_missing_node();
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
                 refusal["input_dispatched"] = json!(dispatched);
@@ -1704,6 +1702,7 @@ async fn plan(
             }
         }
     }
+    dispatched |= maybe_sent && results.len() != count;
     if reply.tab != tab
         || reply.connection_epoch != connection
         || bridge.connected_epoch() != Some(connection)
@@ -1758,84 +1757,7 @@ fn scope_commands(frame: &FrameDocument, mut commands: Vec<Value>) -> Vec<Value>
     commands
 }
 
-/// Longest Chrome error message relayed in a `cdp_error` refusal.
-const MAX_CDP_ERROR_MESSAGE_CHARS: usize = 200;
-
 pub(crate) const CDP_ERROR_REMEDY: &str = "Take a fresh snapshot, then try again. If Chrome rejects it again, don't keep repeating it: try another way, or tell the person.";
-
-/// The detail for a command the extension sent on its own, such as one that
-/// sets up the navigation guard, from what the refusal says about it.
-fn command_error(error: &Value) -> Option<Value> {
-    let method = error["method"].as_str().filter(|method| {
-        method.len() <= 64
-            && method
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
-    })?;
-    Some(cdp_error_detail(
-        method,
-        CdpError {
-            code: error["code"].as_i64()?,
-            message: error["message"].as_str()?.to_owned(),
-        },
-    ))
-}
-
-/// Take addresses and quoted text out of a Chrome message. Chrome quotes its
-/// own command and parameter names too, and those stay.
-fn withhold_page_text(message: &str) -> String {
-    let mut clean = String::new();
-    let mut rest = message;
-    while let Some(start) = rest.find(['"', '\'']) {
-        let quote = &rest[start..=start];
-        let (before, quoted) = (&rest[..start], &rest[start + 1..]);
-        clean.push_str(before);
-        clean.push_str(quote);
-        rest = quoted;
-        // An apostrophe inside a word, as in "wasn't", quotes nothing.
-        if quote == "'" && before.ends_with(char::is_alphanumeric) {
-            continue;
-        }
-        if let Some(end) = quoted.find(quote) {
-            let own = quoted[..end]
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.');
-            clean.push_str(if own { &quoted[..end] } else { "…" });
-            clean.push_str(quote);
-            rest = &quoted[end + 1..];
-        }
-    }
-    clean.push_str(rest);
-    clean
-        .split(' ')
-        .map(|word| {
-            if word.contains("://") || word.starts_with("www.") {
-                "[address]"
-            } else {
-                word
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Which plan command Chrome rejected, with Chrome's own error code and
-/// message, so a refused plan says what failed. CDP error messages are fixed
-/// protocol strings such as "DOM agent hasn't been enabled" and carry no page
-/// content; Chrome's optional `data` field is never relayed. A message that
-/// does not look like such a string (too long, or containing control
-/// characters) is replaced rather than passed through. The detail is part of
-/// the reply only: the journal records the outcome, not this detail.
-fn cdp_error_detail(method: &str, error: CdpError) -> Value {
-    let message = if error.message.chars().count() <= MAX_CDP_ERROR_MESSAGE_CHARS
-        && !error.message.chars().any(char::is_control)
-    {
-        withhold_page_text(&error.message)
-    } else {
-        "Chrome debugger command failed".into()
-    };
-    json!({"method":method, "code":error.code, "message":message})
-}
 
 /// The flattened DOM read used to classify and re-verify input targets.
 /// Chrome refuses `DOM.getFlattenedDocument` with "DOM agent hasn't been
@@ -4525,9 +4447,10 @@ async fn verify_input(
     snapshot: &Snapshot,
     frame: &FrameDocument,
     identity: &BackendNodeIdentity,
-    expected: &mut NonTypeClassificationRecord,
+    expected: (&mut NonTypeClassificationRecord, &input::Destinations),
     check: InputCheck,
 ) -> Result<(), Value> {
+    let (expected, destinations) = expected;
     let dispatched = !matches!(check, InputCheck::PreDispatch);
     let observed = input_document(context, tab, snapshot, dispatched).await?;
     if let Some(reason) = observed.unreadable_frames.get(&frame.frame_id) {
@@ -4588,6 +4511,15 @@ async fn verify_input(
         let mut reply = classification_changed(expected, &record, check);
         reply["input_dispatched"] = json!(dispatched);
         return Err(reply);
+    }
+    // Enter must still open the address that was read when the call began. For
+    // a click, `verify_click_position` checks that.
+    if context.key.is_some()
+        && input::destinations(context, dom, &record, &frame.url) != *destinations
+    {
+        let mut reply = refusal("classification_changed");
+        reply["remedy"] = json!("Enter would now open another address than before, so it wasn't pressed. Take a new snapshot before you choose what to open.");
+        return Err(prior_input(reply, dispatched));
     }
     if context.action == "type" {
         if let Some(reply) = type_field_refusal(&record) {
@@ -4719,6 +4651,8 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 
 mod agent_enforcement;
 mod argument_text;
+mod chrome_errors;
+use chrome_errors::{cdp_error_detail, command_error, CdpError};
 mod document_peers;
 use document_peers::PeerScope;
 mod error_page;

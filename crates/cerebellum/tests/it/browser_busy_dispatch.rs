@@ -680,7 +680,10 @@ async fn busy_text_overlay_refuses_and_journals_exact_outcome_without_page_text(
     let refused = click_text(&plane, &route, &snapshot).await;
     assert_eq!(refused["outcome"], "element_intercepted", "{refused}");
     assert_eq!(refused["detail"]["hit_inside_target"], false);
-    assert_eq!(refused["detail"]["hit_name"], PRIVATE_NAME);
+    assert!(
+        !refused.to_string().contains(PRIVATE_NAME),
+        "the refusal speaks as this tool, so it holds no page text: {refused}"
+    );
     assert_eq!(
         commands
             .lock()

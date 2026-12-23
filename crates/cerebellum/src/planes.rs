@@ -423,7 +423,7 @@ impl Planes {
                 // One idle estimator for the plane's lifetime: it exists to
                 // remember the previous sequence's posts, which a per-dispatch
                 // driver cannot do.
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 let user_idle = Arc::new(std::sync::Mutex::new(
                     cerebellum_computer::dispatch::UserIdleEstimator::new(),
                 ));
@@ -454,6 +454,8 @@ impl Planes {
                                     computer_capability::keyboard_layout::keyboard_layout_reader(),
                                 )
                                 .with_shared_user_idle(user_idle.clone());
+                            #[cfg(windows)]
+                            let driver = driver.with_shared_user_idle(user_idle.clone());
                             driver
                         },
                     )

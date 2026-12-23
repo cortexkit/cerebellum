@@ -1,4 +1,4 @@
-//! Reads what the keys type in the person's keyboard layout, by asking a
+//! Reads what the keys type in the person's keyboard layouts, by asking a
 //! short-lived copy of this program.
 //!
 //! macOS allows its layout functions only on a process's main thread, and in
@@ -9,28 +9,37 @@
 
 use std::{
     ffi::OsString,
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
     path::Path,
     process::{self, ExitCode},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use cerebellum_computer::platform::key_layout::KeyboardLayout;
+use cerebellum_computer::platform::key_layout::{KeyboardLayout, KeyboardLayouts};
 use cerebellum_computer::platform::macos::KeyboardLayoutReader;
 use cerebellum_macos::{executed_image_identity, installed_image_identity, ExecutedImageIdentity};
 
 const ARG: &str = "--keyboard-layout-copy";
 
-/// The copy's side: print one layout and end. `None` when the arguments ask
+/// The copy's side: print the layouts and end. `None` when the arguments ask
 /// for something else. Internal, not a management operation or a tool.
 pub fn keyboard_layout_entry(args: &[OsString]) -> Option<ExitCode> {
     entry(
         args,
         |identifier| {
-            KeyboardLayout::from_characters(cerebellum_macos::keyboard_layout_characters(
-                identifier,
-            )?)
+            let current = cerebellum_macos::keyboard_layout_characters(identifier)?;
+            let enabled =
+                cerebellum_macos::enabled_keyboard_layout_characters(KeyboardLayouts::MAXIMUM)?;
+            KeyboardLayouts::new(
+                KeyboardLayout::from_characters(current)?,
+                enabled
+                    .into_iter()
+                    .map(KeyboardLayout::from_characters)
+                    .collect::<Option<_>>()?,
+                cerebellum_macos::input_source_follows_document(),
+            )
         },
         io::stdout().lock(),
     )
@@ -38,7 +47,7 @@ pub fn keyboard_layout_entry(args: &[OsString]) -> Option<ExitCode> {
 
 fn entry(
     args: &[OsString],
-    read: impl FnOnce(Option<&str>) -> Option<KeyboardLayout>,
+    read: impl FnOnce(Option<&str>) -> Option<KeyboardLayouts>,
     mut output: impl Write,
 ) -> Option<ExitCode> {
     let named = |arg: &OsString| {
@@ -52,9 +61,9 @@ fn entry(
     if args.len() != 1 {
         return Some(ExitCode::from(2));
     }
-    let printed = read(identifier.as_deref()).is_some_and(|layout| {
+    let printed = read(identifier.as_deref()).is_some_and(|layouts| {
         output
-            .write_all(&layout.encode())
+            .write_all(&layouts.encode())
             .and_then(|()| output.flush())
             .is_ok()
     });
@@ -79,20 +88,20 @@ pub fn keyboard_layout_reader() -> KeyboardLayoutReader {
         if installed_image_identity(&executable).as_ref() != Some(&running) {
             return None;
         }
-        keyboard_layout_from_copy(&executable, &running, identifier, deadline)
+        keyboard_layouts_from_copy(&executable, &running, identifier, deadline)
     }))
 }
 
-/// Start `executable` if it still is `expected`, and read the layout it prints.
+/// Start `executable` if it still is `expected`, and read the layouts it prints.
 #[doc(hidden)]
-pub fn keyboard_layout_from_copy(
+pub fn keyboard_layouts_from_copy(
     executable: &Path,
     expected: &ExecutedImageIdentity,
     identifier: Option<&str>,
     deadline: Instant,
-) -> Option<KeyboardLayout> {
+) -> Option<KeyboardLayouts> {
     let argument = identifier.map_or_else(|| ARG.into(), |name| format!("{ARG}={name}").into());
-    let (child, output) =
+    let (child, mut output) =
         cerebellum_macos::spawn_barred_stdout_until(executable, argument, deadline).ok()?;
     // The file can be replaced after it was compared. The copy runs its first
     // instruction only after this comparison.
@@ -104,26 +113,58 @@ pub fn keyboard_layout_from_copy(
         return None;
     }
     let mut child = child.release().ok()?;
+    let answer = read_answer(&mut output, deadline)?;
     let remaining = deadline.checked_duration_since(Instant::now())?;
-    // The answer fits into the stream's buffer, so the copy never waits for a
-    // reader before it ends.
     if !child.watch_exit().ok()?.wait(remaining).ok()? || child.try_wait_status() != Some(0) {
         return None;
     }
-    let mut bytes = Vec::new();
-    output
-        .take(KeyboardLayout::ENCODED_LENGTH as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    KeyboardLayout::decode(&bytes)
+    // The copy has ended, so whatever it wrote after its answer is here now.
+    output.set_nonblocking(true).ok()?;
+    let ended = match output.read(&mut [0]) {
+        Ok(length) => length == 0,
+        Err(error) => error.kind() == ErrorKind::WouldBlock,
+    };
+    ended.then(|| KeyboardLayouts::decode(&answer)).flatten()
+}
+
+/// Read as many bytes as the beginning of the answer announces, and no more
+/// than the largest one has. The copy may still be writing: an answer with
+/// several layouts is longer than the stream's buffer.
+fn read_answer(output: &mut UnixStream, deadline: Instant) -> Option<Vec<u8>> {
+    output.set_nonblocking(false).ok()?;
+    let mut fill = |mut free: &mut [u8]| {
+        while !free.is_empty() {
+            let left = deadline.checked_duration_since(Instant::now())?;
+            // Zero would mean no limit.
+            output
+                .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()?;
+            match output.read(free) {
+                Ok(0) => return None,
+                Ok(length) => free = &mut free[length..],
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        Some(())
+    };
+    let mut answer = vec![0; KeyboardLayouts::START_LENGTH];
+    fill(&mut answer)?;
+    answer.resize(KeyboardLayouts::encoded_length(&answer)?, 0);
+    fill(&mut answer[KeyboardLayouts::START_LENGTH..])?;
+    Some(answer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn some_layout() -> KeyboardLayout {
-        KeyboardLayout::from_characters((0..16 * 128).collect()).unwrap()
+    fn layout(first: u16) -> KeyboardLayout {
+        KeyboardLayout::from_characters((first..first + 16 * 128).collect()).unwrap()
+    }
+
+    fn some_layouts() -> KeyboardLayouts {
+        KeyboardLayouts::new(layout(1), vec![layout(0), layout(1)], Some(false)).unwrap()
     }
 
     #[test]
@@ -140,12 +181,12 @@ mod tests {
                 &[argument.into()],
                 |identifier| {
                     assert_eq!(identifier, expected);
-                    Some(some_layout())
+                    Some(some_layouts())
                 },
                 &mut output,
             );
             assert_eq!(exit, Some(ExitCode::SUCCESS));
-            assert_eq!(KeyboardLayout::decode(&output), Some(some_layout()));
+            assert_eq!(KeyboardLayouts::decode(&output), Some(some_layouts()));
         }
 
         let mut output = Vec::new();
@@ -167,5 +208,33 @@ mod tests {
             assert_eq!(entry(&other, |_| unreachable!(), &mut output), None);
         }
         assert!(output.is_empty());
+    }
+
+    /// An answer longer than the stream's buffer arrives while the copy still
+    /// writes it, and one that never ends or never comes stops at the deadline.
+    #[test]
+    fn an_answer_is_read_as_far_as_it_announces() {
+        let largest: Vec<_> = (0..16).map(layout).collect();
+        let layouts = KeyboardLayouts::new(layout(3), largest, None).unwrap();
+        let answer = |written: Vec<u8>, close: bool| {
+            let (mut reader, mut writer) = UnixStream::pair().unwrap();
+            let writing = std::thread::spawn(move || {
+                let _ = writer.write_all(&written);
+                (!close).then_some(writer)
+            });
+            let read = read_answer(&mut reader, Instant::now() + Duration::from_millis(500));
+            drop(reader);
+            writing.join().unwrap();
+            read
+        };
+        let bytes = layouts.encode();
+        assert_eq!(answer(bytes.clone(), true), Some(bytes.clone()));
+        let longer = [bytes.clone(), vec![0; 100_000]].concat();
+        assert_eq!(answer(longer, true), Some(bytes.clone()));
+        let cut = bytes[..bytes.len() - 1].to_vec();
+        assert_eq!(answer(cut.clone(), true), None);
+        assert_eq!(answer(cut, false), None);
+        assert_eq!(answer(Vec::new(), false), None);
+        assert_eq!(answer(vec![b'x'; 200_000], true), None);
     }
 }

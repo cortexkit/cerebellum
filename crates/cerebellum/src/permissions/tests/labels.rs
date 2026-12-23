@@ -106,7 +106,10 @@ async fn provider_app_labels_use_display_names_or_the_stored_public_app_identity
     )]);
     let (_, reply) = call(&planes, aggregator(), LIST, json!({})).await;
     assert_eq!(reply["grants"][0]["subject_label"], "TextEdit");
-    assert_eq!(reply["grants"][0]["scope_label"], "the app TextEdit");
+    assert_eq!(
+        reply["grants"][0]["scope_label"],
+        "the app com.apple.TextEdit"
+    );
 
     for app in ["com.example.Stopped", "example-editor"] {
         let (mut planes, store, _, _) = fixture(vec![row(

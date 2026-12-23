@@ -14,6 +14,7 @@
 use super::render::is_session_ending_title_for;
 use super::source::{AppStateSource, ElementFacts, ElementHandle};
 use crate::platform::blocked_chord::{blocked_chord, BlockedChord, BlockedChordPlatform};
+use crate::platform::key_layout::{characters_sent, key_character, KeyboardLayouts};
 use crate::platform::{SyntheticKey, SyntheticKeyModifiers};
 
 /// Far deeper than real menus. It bounds the reads of a malformed tree.
@@ -213,6 +214,40 @@ const MENU_KEYS: &[MenuKey] = &[
 ];
 
 impl MenuShortcut {
+    /// Whether an application would take this key for the item's shortcut.
+    /// `key_code` is the key that is sent for `key`, and a character counts in
+    /// each of the `layouts`. `false` for an item without a shortcut and for one
+    /// that can't be read.
+    pub fn is_sent_by(
+        &self,
+        key: SyntheticKey,
+        modifiers: SyntheticKeyModifiers,
+        key_code: u16,
+        layouts: Option<&KeyboardLayouts>,
+    ) -> bool {
+        let Some(own) = self.modifier_keys() else {
+            return false;
+        };
+        if key_character(key).is_none() {
+            // macOS gives such an item its hardware key code.
+            return own == modifiers
+                && (self.key() == Some(key) || self.virtual_key == Some(key_code.into()));
+        }
+        // Only the character names such a key; see [`Self::key`].
+        let character = self
+            .character
+            .as_deref()
+            .and_then(|text| text.chars().next());
+        character.is_some_and(|character| {
+            // A sign that is typed with Shift may be named without it.
+            let shift = own.shift || modifiers.shift && !character.is_alphanumeric();
+            SyntheticKeyModifiers { shift, ..own } == modifiers
+                && character.to_lowercase().any(|character| {
+                    characters_sent(layouts, key, modifiers, key_code).contains(&character)
+                })
+        })
+    }
+
     /// The shortcut's modifiers. macOS sets the fourth bit when Command is
     /// *not* part of the shortcut, so zero means Command alone.
     fn modifier_keys(&self) -> Option<SyntheticKeyModifiers> {
@@ -265,6 +300,7 @@ impl MenuShortcut {
 mod tests {
     use super::*;
     use crate::platform::blocked_chord::{BlockedKey, BLOCKED_CHORDS};
+    use crate::platform::key_layout::KeyboardLayout;
 
     fn modifier_bits(modifiers: SyntheticKeyModifiers) -> i64 {
         i64::from(modifiers.shift)
@@ -353,6 +389,120 @@ mod tests {
             MenuShortcut::default(),
         ] {
             assert_eq!(ordinary.blocked(), None, "{ordinary:?}");
+        }
+    }
+
+    fn held(command: bool, shift: bool, option: bool) -> SyntheticKeyModifiers {
+        SyntheticKeyModifiers {
+            command,
+            shift,
+            option,
+            ..SyntheticKeyModifiers::NONE
+        }
+    }
+
+    fn named_by(character: &str, modifiers: SyntheticKeyModifiers) -> MenuShortcut {
+        MenuShortcut {
+            character: Some(character.into()),
+            modifiers: Some(modifier_bits(modifiers)),
+            ..MenuShortcut::default()
+        }
+    }
+
+    /// One layout per pair of a key code and the character it types, whatever
+    /// is held.
+    fn layouts(keys: &[(usize, char)]) -> KeyboardLayouts {
+        let layouts: Vec<_> = keys
+            .iter()
+            .map(|(key_code, typed)| {
+                let mut characters = vec![0; 16 * 128];
+                for state in 0..16 {
+                    characters[state * 128 + key_code] = *typed as u16;
+                }
+                KeyboardLayout::from_characters(characters).unwrap()
+            })
+            .collect();
+        KeyboardLayouts::new(layouts[0].clone(), layouts, Some(false)).unwrap()
+    }
+
+    /// A person can give Lock Screen Command-L, which is an ordinary shortcut in
+    /// every other respect.
+    #[test]
+    fn an_assigned_shortcut_is_recognised_by_its_character_in_every_layout() {
+        let lock = named_by("L", held(true, false, false));
+        let us = layouts(&[(0x25, 'l')]);
+        let sent = |item: &MenuShortcut, key, modifiers, layouts: &KeyboardLayouts| {
+            item.is_sent_by(key, modifiers, 0x25, Some(layouts))
+        };
+        assert!(sent(&lock, SyntheticKey::L, held(true, false, false), &us));
+        for other in [
+            held(true, true, false),
+            held(true, false, true),
+            held(false, false, false),
+        ] {
+            assert!(!sent(&lock, SyntheticKey::L, other, &us), "{other:?}");
+        }
+        // In the second layout of the menu the key of N types the L.
+        let both = layouts(&[(0x25, 'n'), (0x25, 'l')]);
+        assert!(sent(
+            &lock,
+            SyntheticKey::N,
+            held(true, false, false),
+            &both
+        ));
+        let neither = layouts(&[(0x25, 'n'), (0x25, 'm')]);
+        assert!(!sent(
+            &lock,
+            SyntheticKey::N,
+            held(true, false, false),
+            &neither
+        ));
+    }
+
+    #[test]
+    fn a_sign_and_a_named_key_are_recognised_as_a_menu_names_them() {
+        // A question mark is Shift and the slash.
+        let help = named_by("?", held(true, false, false));
+        let us = layouts(&[(0x2c, '?')]);
+        assert!(help.is_sent_by(
+            SyntheticKey::Slash,
+            held(true, true, false),
+            0x2c,
+            Some(&us)
+        ));
+        let command = held(true, false, false);
+        for (key, code) in [
+            (SyntheticKey::F12, 0x6f),
+            (SyntheticKey::F2, 0x78),
+            (SyntheticKey::Return, 0x24),
+            (SyntheticKey::Space, 0x31),
+        ] {
+            let item = MenuShortcut {
+                virtual_key: Some(code.into()),
+                modifiers: Some(modifier_bits(command)),
+                ..MenuShortcut::default()
+            };
+            assert!(item.is_sent_by(key, command, code, None), "{item:?}");
+            assert!(!item.is_sent_by(key, held(false, false, true), code, None));
+            assert!(!item.is_sent_by(SyntheticKey::F19, command, 0x50, None));
+        }
+    }
+
+    /// An item without a shortcut can have zero as its key code, which is also
+    /// the code of the A key. It must not block Command-A.
+    #[test]
+    fn an_item_without_a_shortcut_blocks_nothing() {
+        let us = layouts(&[(0x00, 'a')]);
+        for item in [
+            MenuShortcut::default(),
+            MenuShortcut {
+                character: Some(String::new()),
+                virtual_key: Some(0),
+                glyph: Some(0),
+                modifiers: Some(0),
+            },
+        ] {
+            assert!(!item.is_sent_by(SyntheticKey::A, held(true, false, false), 0x00, Some(&us)));
         }
     }
 }

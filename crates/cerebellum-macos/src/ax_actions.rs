@@ -585,6 +585,34 @@ pub fn menu_item_shortcut(element: &AxRetainedElement) -> Option<AxMenuShortcut>
     })
 }
 
+/// The keyboard shortcuts of the items directly in the application's Apple menu,
+/// the first menu of its menu bar. Those that were read by `deadline`, so none
+/// when the application has no menu bar or doesn't answer. This is a read: no
+/// menu opens, and nothing in the application is prepared or changed.
+pub fn apple_menu_shortcuts(pid: u32, deadline: Instant) -> Vec<AxMenuShortcut> {
+    /// More items than the Apple menu has, with the ones that Option reveals.
+    const MAXIMUM_ITEMS: usize = 64;
+    let _bound = crate::ax_budget::bound_messages_until(deadline);
+    let items = || {
+        require_trust().ok()?;
+        let application = application(pid).ok()?;
+        let bar = copy(application.as_ptr(), "AXMenuBar").ok()??;
+        let bar = is_ax_element(&bar).then_some(AxRetainedElement(bar))?;
+        let title = element_first_child(&bar).ok()??;
+        let menu = element_first_child(&title).ok()??;
+        bound_messages(menu.as_ptr());
+        let children = CFString::from_static_str("AXChildren");
+        let items = copy_attribute_prefix(&menu, &children, MAXIMUM_ITEMS).ok()?;
+        Some(elements_of(items, MAXIMUM_ITEMS))
+    };
+    items()
+        .unwrap_or_default()
+        .iter()
+        .take_while(|_| Instant::now() < deadline)
+        .filter_map(menu_item_shortcut)
+        .collect()
+}
+
 /// The window's live `AXMinimized`. `None` when it cannot be read or is not
 /// a Boolean, which a caller must treat as unknown: not known to be
 /// minimized. This is a read: nothing in the application is prepared or

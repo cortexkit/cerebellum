@@ -25,11 +25,15 @@ pub(crate) enum Step {
     /// Read the name of the message's signature.
     NameSignature,
     DeleteSignature,
+    /// List the signatures again after a deletion.
+    ListAgain,
     ReadBack,
     ReReadAccounts,
     /// The Save of a message that is about to be sent.
     SaveBeforeSend,
     FinalReadBack,
+    /// Read the name of the message's signature after its deletion.
+    FinalSignature,
     Save,
     Send,
     Id,
@@ -37,13 +41,14 @@ pub(crate) enum Step {
 
 /// Put the text in, when no old signature is there.
 #[cfg(test)]
-pub(crate) const TEXT: [Step; 6] = [
+pub(crate) const TEXT: [Step; 7] = [
     ListSignatures,
     MakeSignature,
     ReadSignature,
     SetSignature,
     NameSignature,
     DeleteSignature,
+    ListAgain,
 ];
 
 impl Step {
@@ -58,6 +63,7 @@ impl Step {
                 | MakeSignature
                 | ReadSignature
                 | DeleteSignature
+                | ListAgain
         )
     }
 }
@@ -88,6 +94,8 @@ pub(crate) enum Change {
     SecondSpace,
     /// The message has another signature.
     OtherSignature,
+    /// The message names no signature.
+    NoSignature,
     Subject,
     SenderDisplayName,
     LostReply,
@@ -162,11 +170,7 @@ impl Fake {
                 context.test_checks = fake.checks.clone();
             }
             setup(&mut context);
-            let driver = Driver {
-                fake: fake.clone(),
-                passes: 0,
-                accounts: 0,
-            };
+            let driver = Driver::new(&fake);
             match args {
                 CommandArgs::MailCreateDraft(draft) => {
                     Box::pin(create_draft(context, draft, driver))
@@ -174,6 +178,13 @@ impl Fake {
                 CommandArgs::MailSend(draft) => Box::pin(send::run(context, draft, driver)),
             }
         })
+    }
+
+    /// Removes temporary signatures outside a call, as the module does.
+    #[cfg(test)]
+    pub(crate) fn remover(&self) -> crate::mail_leftovers::Remover {
+        let fake = self.clone();
+        Arc::new(move |leftovers| removal::remove_leftovers(&mut Driver::new(&fake), leftovers))
     }
 
     pub(crate) fn events(&self) -> Vec<(Step, Option<usize>)> {
@@ -224,14 +235,11 @@ async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(2);
     let mut work = Work::new(
-        Driver {
-            fake: Fake::default(),
-            passes: 0,
-            accounts: 0,
-        },
+        Driver::new(&Fake::default()),
         draft,
         Command::CreateDraft,
         deadline,
+        Arc::new(Temporary::new(Arc::default())),
     );
     let reserve = Driver::COMMIT_TIMEOUT + Duration::from_millis(400);
     assert_eq!(work.commit_cutoff(), deadline - reserve);
@@ -276,15 +284,27 @@ struct Driver {
     fake: Fake,
     passes: usize,
     accounts: usize,
+    lists: usize,
+    names: usize,
 }
 
 struct Message {
     id: usize,
-    signature: String,
+    signature: Option<String>,
     data: super::ReadBack,
 }
 
 impl Driver {
+    fn new(fake: &Fake) -> Self {
+        Self {
+            fake: fake.clone(),
+            passes: 0,
+            accounts: 0,
+            lists: 0,
+            names: 0,
+        }
+    }
+
     fn event(
         &self,
         step: Step,
@@ -398,7 +418,7 @@ impl Adapter for Driver {
         failure(self.event(Make, time, None)?)?;
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
-            signature: String::new(),
+            signature: None,
             data: super::ReadBack {
                 sender: String::new(),
                 to: Vec::new(),
@@ -436,7 +456,13 @@ impl Adapter for Driver {
     }
 
     fn signature_names(&mut self, time: &mut Window) -> Result<Vec<String>, MailError> {
-        failure(self.event(ListSignatures, time, None)?)?;
+        let step = if self.lists == 0 {
+            ListSignatures
+        } else {
+            ListAgain
+        };
+        self.lists += 1;
+        failure(self.event(step, time, None)?)?;
         let signatures = self.fake.signatures.lock().unwrap();
         Ok(signatures.iter().map(|(name, _)| name.clone()).collect())
     }
@@ -491,7 +517,7 @@ impl Adapter for Driver {
         if done(change) {
             let text = self.stored_text(name)?;
             self.fake.texts.lock().unwrap().push(text);
-            target.signature = name.into();
+            target.signature = Some(name.into());
         }
         failure(change)
     }
@@ -500,13 +526,20 @@ impl Adapter for Driver {
         &mut self,
         time: &mut Window,
         target: &mut Message,
-    ) -> Result<String, MailError> {
-        let change = self.event(NameSignature, time, Some(target.id))?;
+    ) -> Result<Option<String>, MailError> {
+        let step = if self.names == 0 {
+            NameSignature
+        } else {
+            FinalSignature
+        };
+        self.names += 1;
+        let change = self.event(step, time, Some(target.id))?;
         failure(change)?;
-        if matches!(change, Some(Change::OtherSignature)) {
-            return Ok("Work".into());
-        }
-        Ok(target.signature.clone())
+        Ok(match change {
+            Some(Change::OtherSignature) => Some("Work".into()),
+            Some(Change::NoSignature) => None,
+            _ => target.signature.clone(),
+        })
     }
 
     fn save_before_send(

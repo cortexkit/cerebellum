@@ -142,11 +142,13 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
     reply: &mut Value,
     hooks: Option<&super::fronting::CellHooks>,
     bracket: Option<&BracketReport>,
+    shortcut: bool,
     typed_text: Option<String>,
 ) -> Option<String> {
     if D::uses_windows_input_bracket()
         && apply_windows_input_result(
             reply,
+            shortcut,
             hooks.and_then(super::fronting::CellHooks::input_progress),
             bracket,
         )
@@ -157,9 +159,39 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
     }
 }
 
+/// What the person used when their own input stopped ours.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy)]
+enum PersonUsed {
+    /// Our hooks saw it, and kept it from the app.
+    KeyboardOrMouse,
+    /// No hook sees a touch. The app got it.
+    Screen,
+}
+
+/// The remedy of an input action that the person's own input stopped. `sent`,
+/// the remedy so far, comes first: it says that some input may have arrived.
+#[cfg(any(windows, test))]
+fn person_stop_remedy(sent: Option<&str>, used: PersonUsed, shortcut: bool) -> String {
+    let (what, lost) = match used {
+        PersonUsed::KeyboardOrMouse => (
+            "keyboard or mouse",
+            " What they pressed or moved just then was not delivered.",
+        ),
+        PersonUsed::Screen => ("screen", ""),
+    };
+    let stopped = if shortcut { "the shortcut" } else { "typing" };
+    let sent = sent.map(|sent| format!("{sent} ")).unwrap_or_default();
+    format!(
+        "{sent}The person used the {what}, so {stopped} stopped.{lost} Call read_state before \
+         you go on."
+    )
+}
+
 #[cfg(windows)]
 fn apply_windows_input_result(
     reply: &mut Value,
+    shortcut: bool,
     progress: Option<cerebellum_computer::platform::WindowsInputProgress>,
     bracket: Option<&BracketReport>,
 ) -> bool {
@@ -194,7 +226,16 @@ fn apply_windows_input_result(
             },
         });
     }
+    let used = if progress.is_some_and(|progress| progress.person_input_swallowed) {
+        Some(PersonUsed::KeyboardOrMouse)
+    } else {
+        (reply["reason"] == "person_active").then_some(PersonUsed::Screen)
+    };
+    let person_stop = used.map(|used| person_stop_remedy(reply["remedy"].as_str(), used, shortcut));
     let Some(progress) = progress else {
+        if let Some(remedy) = person_stop {
+            reply["remedy"] = json!(remedy);
+        }
         return false;
     };
     if reply["outcome"] == "delivery_unconfirmed"
@@ -214,17 +255,14 @@ fn apply_windows_input_result(
             " Piece {piece} may have been partly delivered; do not replay it."
         ));
     }
-    if progress.person_input_swallowed {
-        summary.push_str(" A person's input event stopped the sequence and was not delivered.");
-        if reply["outcome"] != "restore_failed" {
-            reply["outcome"] = json!("state_changed_by_person");
-        }
+    if progress.person_input_swallowed && reply["outcome"] != "restore_failed" {
+        reply["outcome"] = json!("state_changed_by_person");
     }
-    if let Some(remedy) = reply["remedy"].as_str() {
-        summary.push(' ');
-        summary.push_str(remedy);
-    }
-    reply["remedy"] = json!(summary);
+    reply["remedy"] = json!(match (person_stop, reply["remedy"].as_str()) {
+        (Some(stop), _) => format!("{stop} {summary}"),
+        (None, Some(remedy)) => format!("{summary} {remedy}"),
+        (None, None) => summary,
+    });
     // Only the bracket's in-front caret check is consumption evidence. A
     // later read from the background cannot upgrade a Windows input result.
     true
@@ -294,7 +332,12 @@ mod windows_result_tests {
                 "effect_indeterminate",
                 None,
             );
-            assert!(apply_windows_input_result(&mut reply, Some(progress), None));
+            assert!(apply_windows_input_result(
+                &mut reply,
+                false,
+                Some(progress),
+                None
+            ));
             assert_eq!(reply["outcome"], outcome);
             assert_eq!(
                 reply["effect_status"],
@@ -307,6 +350,56 @@ mod windows_result_tests {
             validate_capability_result(capability, &super::super::synthetic_wire_envelope(reply))
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn windows_touch_that_stops_typing_is_named_behind_what_was_sent() {
+        let stopped = |posts_returned, uncertain| {
+            let failure = cerebellum_computer::platform::process_event::SequencePostFailure {
+                posts_returned,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: "person_active".into(),
+                },
+                held_state: HeldStateDisposition::NoneHeld,
+            };
+            let bracket = BracketReport {
+                previous_frontmost: Some(100),
+                chunks: 1,
+                units_posted: 0,
+                posts_returned,
+                generation_verifications: 0,
+                longest_fronted_interval_ms: 40,
+                slowest_unit_ms: 0,
+                slowest_restore_ms: 20,
+                restore: RestoreStatus::Restored,
+                stop: Some(BracketStop::PostFailed(failure.clone())),
+                waiting_out_slow_post: false,
+                waiting_out_slow_restore: false,
+                restore_calibrated: false,
+                restore_started_by_cutoff: false,
+            };
+            let refusal = DispatchError::SyntheticSequenceFailed {
+                posts_returned,
+                refusal: failure.refusal,
+                held_state: failure.held_state,
+            };
+            let mut reply = dispatch_refusal_reply(&refusal, Some(&bracket));
+            let progress = WindowsInputProgress {
+                uncertain,
+                ..Default::default()
+            };
+            apply_windows_input_result(&mut reply, false, Some(progress), Some(&bracket));
+            assert_eq!(reply["outcome"], "state_changed_by_person");
+            assert_eq!(reply["reason"], "person_active");
+            reply["remedy"].as_str().unwrap().to_owned()
+        };
+        assert!(stopped(0, None).starts_with(
+            "The person used the screen, so typing stopped. Call read_state before you go on."
+        ));
+        assert!(stopped(2, Some(1)).starts_with(&format!(
+            "{INPUT_MAY_HAVE_REACHED} The person used the screen, so typing stopped. Call \
+             read_state before you go on."
+        )));
     }
 }
 
@@ -803,9 +896,9 @@ pub(crate) fn dispatch_refusal_reply(
     reply
 }
 
-/// The reply for a key that was not sent because a menu is
-/// open, or because of what it types in the keyboard layout in use. `None` for
-/// every other refusal. The macOS driver names these causes in the reason of
+/// The reply for a key that was not sent because a menu is open, or because of
+/// what it types in one of the person's keyboard layouts. `None` for every
+/// other refusal. The macOS driver names these causes in the reason of
 /// `WindowServerUnreadable`, as the drivers of the other platforms do.
 pub(crate) fn key_refusal(
     refusal: &DispatchError,
@@ -813,7 +906,10 @@ pub(crate) fn key_refusal(
     chord: Option<&str>,
 ) -> Option<Value> {
     use cerebellum_computer::platform::blocked_chord::{BlockedChordPlatform, BLOCKED_CHORDS};
-    use cerebellum_computer::platform::{key_layout::LAYOUT_UNREADABLE, open_menu::MENU_OPEN};
+    use cerebellum_computer::platform::key_layout::{
+        APPLE_MENU_COMMAND, LAYOUT_MAY_SWITCH, LAYOUT_UNREADABLE,
+    };
+    use cerebellum_computer::platform::open_menu::MENU_OPEN;
     let DispatchError::SyntheticSequenceFailed {
         posts_returned,
         refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
@@ -840,16 +936,22 @@ pub(crate) fn key_refusal(
         }));
     }
     let remedy = if reason == LAYOUT_UNREADABLE {
-        "the keyboard layout could not be read, so it is not known which letter this shortcut \
-         would be. One letter ends the session with these modifiers, so nothing was sent. Press \
-         the equivalent menu item with press_element"
+        "the keyboard layout could not be read, so it is not known which shortcut this would be, \
+         and nothing was sent. Press the equivalent menu item with press_element"
+    } else if reason == LAYOUT_MAY_SWITCH {
+        "the computer switches keyboard layouts by itself, so this shortcut could be read as \
+         another one, and nothing was sent. Press the menu command instead, with press_element"
+    } else if reason == APPLE_MENU_COMMAND {
+        "on this computer the shortcut belongs to a command of the Apple menu, such as Lock Screen \
+         or Log Out, which no grant admits, so nothing was sent. Press the application's own menu \
+         command with press_element, or ask the person to do it"
     } else if BLOCKED_CHORDS
         .iter()
         .any(|blocked| blocked.platform == BlockedChordPlatform::MacOs && blocked.reason == reason)
     {
-        "in the keyboard layout in use, the key for this shortcut is also the key of one that \
-         ends the session, which no grant admits, so nothing was sent. Press the equivalent menu \
-         item with press_element"
+        "in one of this computer's keyboard layouts, the key for this shortcut is also the key of \
+         one that ends the session, which no grant admits, so nothing was sent. Press the \
+         equivalent menu item with press_element"
     } else {
         return None;
     };
@@ -1015,6 +1117,26 @@ mod pacing_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_by_the_person_says_what_happened_and_then_what_to_do() {
+        assert_eq!(
+            person_stop_remedy(None, PersonUsed::Screen, false),
+            "The person used the screen, so typing stopped. Call read_state before you go on."
+        );
+        assert_eq!(
+            person_stop_remedy(Some(INPUT_MAY_HAVE_REACHED), PersonUsed::Screen, true),
+            format!(
+                "{INPUT_MAY_HAVE_REACHED} The person used the screen, so the shortcut stopped. \
+                 Call read_state before you go on."
+            )
+        );
+        assert_eq!(
+            person_stop_remedy(None, PersonUsed::KeyboardOrMouse, false),
+            "The person used the keyboard or mouse, so typing stopped. What they pressed or \
+             moved just then was not delivered. Call read_state before you go on."
+        );
+    }
 
     #[test]
     fn reversed_typed_text_is_diagnosed_but_never_confirmed() {
@@ -1355,6 +1477,14 @@ mod tests {
         for (reason, said) in [
             ("logout", "also the key of one that ends the session"),
             ("keyboard_layout_unreadable", "layout could not be read"),
+            (
+                "apple_menu_command",
+                "belongs to a command of the Apple menu",
+            ),
+            (
+                "keyboard_layout_may_switch",
+                "switches keyboard layouts by itself",
+            ),
         ] {
             let refusal = stopped_by(reason, 0);
             let reply = key_refusal(&refusal, None, Some("command+shift+a")).unwrap();

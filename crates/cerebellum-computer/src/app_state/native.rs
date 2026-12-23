@@ -128,6 +128,17 @@ fn convert(element: AxStateElement) -> RawElement {
     }
 }
 
+impl From<cerebellum_macos::AxMenuShortcut> for super::menu::MenuShortcut {
+    fn from(shortcut: cerebellum_macos::AxMenuShortcut) -> Self {
+        Self {
+            character: shortcut.character,
+            virtual_key: shortcut.virtual_key,
+            glyph: shortcut.glyph,
+            modifiers: shortcut.modifiers,
+        }
+    }
+}
+
 fn convert_state(state: AxAppState) -> RawAppState {
     RawAppState {
         roots: state.roots.into_iter().map(convert).collect(),
@@ -359,13 +370,7 @@ impl AppStateSource for MacAppStateSource {
     }
 
     fn menu_shortcut(&self, item: &ElementHandle) -> Option<super::menu::MenuShortcut> {
-        let shortcut = cerebellum_macos::menu_item_shortcut(retained(item).ok()?)?;
-        Some(super::menu::MenuShortcut {
-            character: shortcut.character,
-            virtual_key: shortcut.virtual_key,
-            glyph: shortcut.glyph,
-            modifiers: shortcut.modifiers,
-        })
+        cerebellum_macos::menu_item_shortcut(retained(item).ok()?).map(Into::into)
     }
 
     fn menu_is_open(&self, title: &ElementHandle) -> Option<bool> {

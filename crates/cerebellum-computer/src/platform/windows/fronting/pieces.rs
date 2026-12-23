@@ -11,13 +11,15 @@ use crate::platform::process_event::{
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
 use crate::platform::windows::held_keys::{
-    held_after_batch, release_late, release_until_up, SessionKeys,
+    held_after_batch, release_late, release_until_up, SessionKeys, UnlockLooks,
 };
 use crate::platform::windows::person_input::{
     note_unseen_input, post_own, process_input_tag, PUMP_LAG,
 };
 use crate::platform::{BookedRelease, DriverError, IdleReading};
-use cerebellum_windows::{async_key_down, post_input, raw_input_key_down, RawInputPost};
+use cerebellum_windows::{
+    async_key_down, post_input, raw_input_key_down, raw_input_unlock_without_press, RawInputPost,
+};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -298,6 +300,9 @@ impl SessionKeys for SessionKeyboard {
     fn idle(&self) -> IdleReading {
         super::observer::input_idle()
     }
+    fn unlock_without_press(&self) -> Option<u64> {
+        raw_input_unlock_without_press()
+    }
     fn wait(&self) -> bool {
         std::thread::sleep(Duration::from_millis(1));
         Instant::now() < self.end
@@ -344,6 +349,7 @@ pub(in crate::platform::windows) fn release_held(
 /// End the booking of the keys `action` may have left down, any time after the
 /// call that pressed them.
 pub(in crate::platform::windows) fn release_booked(action: &SyntheticAction) -> BookedRelease {
+    static LOOKS: UnlockLooks = UnlockLooks::new();
     let Ok(releases) = paired_releases(action) else {
         return BookedRelease::Unconfirmed;
     };
@@ -353,7 +359,7 @@ pub(in crate::platform::windows) fn release_booked(action: &SyntheticAction) -> 
     let session = SessionKeyboard {
         end: Instant::now() + RELEASE_WAIT,
     };
-    release_late(&session, &keys, |key| post_release(&releases, key))
+    release_late(&session, &LOOKS, &keys, |key| post_release(&releases, key))
 }
 
 fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {

@@ -610,7 +610,9 @@ class ProductTest(unittest.TestCase):
             for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
                 box = "drafts" if case.endswith("-draft") else "sent"
                 pathlib.Path(folder, box, case + ".eml").write_bytes(product_mail(case))
-                pathlib.Path(folder, "seen-%s.json" % case).write_text('{"why": ""}')
+                pathlib.Path(folder, "seen-%s.json" % case).write_text(
+                    '{"why": "", "signature": "none", "left": 0}'
+                )
             table = mail_lab.product_table(folder)
             self.assertEqual(table[0], "20 of 20 texts arrived as normal text and unchanged.")
             self.assertIn("not looked", table[1])
@@ -621,10 +623,16 @@ class ProductTest(unittest.TestCase):
             seen.write_text('{"why": "save: mail_failed"}')
             pathlib.Path(folder, "seen-new-tab-draft.json").unlink()
             pathlib.Path(folder, "drafts", "new-tab-draft.eml").unlink()
+            pathlib.Path(folder, "seen-new-link.json").write_text(
+                '{"why": "", "signature": "OTHER: Work", "left": 0}'
+            )
+            pathlib.Path(folder, "seen-new-spaces.json").write_text(
+                '{"why": "", "signature": "temporary", "left": 1}'
+            )
             left = pathlib.Path(folder, "product-left.json")
             left.write_text(json.dumps(["Invoice for new-euro"]))
             table = mail_lab.product_table(folder)
-            self.assertEqual(table[0], "16 of 20 texts arrived as normal text and unchanged.")
+            self.assertEqual(table[0], "14 of 20 texts arrived as normal text and unchanged.")
             self.assertTrue(table[1].endswith("the last one: 1\n  Invoice for new-euro"))
             rows = {line.split()[0]: line for line in table if line.startswith("new-")}
             self.assertEqual(len(rows), 20)
@@ -632,6 +640,9 @@ class ProductTest(unittest.TestCase):
             self.assertIn("not run", rows["new-tab-draft"])
             self.assertIn("2 emails arrived", rows["new-euro"])
             self.assertIn("the command: save: mail_failed", rows["new-emoji-draft"])
+            self.assertRegex(rows["new-link"], r" OTHER +no +the message named the signature Work$")
+            self.assertRegex(rows["new-spaces"], r" temporary +YES +a temporary signature was left$")
+            self.assertRegex(rows["new-emoji-draft"], r" - +\? ")
 
 
 class GeneratorTest(unittest.TestCase):

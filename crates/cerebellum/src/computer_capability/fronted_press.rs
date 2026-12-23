@@ -247,6 +247,12 @@ where
     ) -> Option<cerebellum_computer::dispatch::HardwareInputSnapshot> {
         self.session.as_mut().hardware_input_snapshot()
     }
+    fn marker_tail_evidence(
+        &mut self,
+        _tap: &(),
+    ) -> Option<cerebellum_computer::dispatch::MarkerTailEvidence> {
+        self.session.as_mut().marker_tail_evidence()
+    }
 }
 
 impl<R, T, S> FrontingPressHost for FrontedPressHost<'_, R, T, S>
