@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::ability_use::host_command::mail::tests::{
-    cancel_only_invocation_after_mark, check_single_mark, Change, Fake, Step, Step::*,
+    cancel_only_invocation_after_mark, check_single_mark, Change, Fake, Step, Step::*, TEXT,
 };
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -36,6 +36,24 @@ async fn assert_audit(f: &Fixture, outcome: &str, residual: bool) {
     }
 }
 
+const UNFINISHED: &str =
+    "The draft wasn't finished. An incomplete one may be in Drafts in Apple Mail.";
+
+/// The reply when the call gave up after Make.
+fn left(mut reply: Value) -> Value {
+    reply["residual_message"] = json!(true);
+    reply["message"] = json!(UNFINISHED);
+    reply
+}
+
+/// All steps until the draft is complete, for a message to two recipients.
+fn built() -> Vec<Step> {
+    let mut steps = vec![Accounts, Make, SetSender, SetSubject, AddTo, AddTo];
+    steps.extend(TEXT);
+    steps.extend([ReadBack, ReReadAccounts]);
+    steps
+}
+
 fn assert_evidence(fake: &Fake, marked: bool, issued: bool) {
     let terminal = fake.terminal();
     assert_eq!(terminal.gate_dispatched.load(Ordering::SeqCst), marked);
@@ -64,26 +82,13 @@ async fn saves_once_in_order_and_replays_with_no_card_or_account_data() {
     assert_eq!(wire_call(&f, request).await.1, reply);
     assert_eq!(snapshot(&f, "draft").state, CallState::Replied);
     assert_evidence(&fake, true, true);
-    assert_eq!(
-        fake.steps(),
-        [
-            Accounts,
-            Make,
-            SetSender,
-            SetSubject,
-            SetContent,
-            AddTo,
-            AddTo,
-            Signature,
-            ReadBack,
-            ReReadAccounts,
-            FinalReadBack,
-            Save,
-            Id
-        ]
-    );
+    let mut steps = built();
+    steps.extend([FinalReadBack, Save, Id]);
+    assert_eq!(fake.steps(), steps);
+    assert_eq!(fake.texts(), ["private-body-marker\n日本語\n"]);
+    assert_eq!(fake.signatures(), Vec::<String>::new());
     for (event, target) in fake.events() {
-        let expected = (!matches!(event, Accounts | Make | ReReadAccounts)).then_some(0);
+        let expected = event.names_the_message().then_some(0);
         assert_eq!(target, expected, "{event:?}");
     }
     no_card_or_read(&f);
@@ -143,14 +148,11 @@ async fn omitted_from_refuses_an_alias_added_before_save() {
     let f = setup(&fake);
     assert_eq!(
         draft(&f, INPUT).await,
-        json!({"outcome":"sender_unresolved"})
+        left(json!({"outcome":"sender_unresolved"}))
     );
     let steps = fake.steps();
     assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
-    assert!(
-        steps.ends_with(&[ReadBack, ReReadAccounts, Delete]),
-        "{steps:?}"
-    );
+    assert!(steps.ends_with(&[ReadBack, ReReadAccounts]), "{steps:?}");
     assert_evidence(&fake, false, false);
 }
 
@@ -173,19 +175,7 @@ async fn explicit_sender_only_accepts_a_unique_eligible_enabled_address() {
             DRAFT.into(),
             Some(Change::AliasMoved),
             "sender_unresolved",
-            vec![
-                Accounts,
-                Make,
-                SetSender,
-                SetSubject,
-                SetContent,
-                AddTo,
-                AddTo,
-                Signature,
-                ReadBack,
-                ReReadAccounts,
-                Delete,
-            ],
+            built(),
         ),
     ] {
         let mut fake = Fake::default();
@@ -208,7 +198,7 @@ async fn explicit_sender_only_accepts_a_unique_eligible_enabled_address() {
 }
 
 #[tokio::test]
-async fn compares_all_fields_at_both_read_backs_and_deletes_on_mismatch() {
+async fn compares_all_fields_at_both_read_backs_and_stops_on_a_mismatch() {
     for (change, cause) in [
         (Change::Sender, "sender"),
         (Change::ExtraTo, "recipients"),
@@ -216,8 +206,7 @@ async fn compares_all_fields_at_both_read_backs_and_deletes_on_mismatch() {
         (Change::Cc, "cc_bcc"),
         (Change::Bcc, "cc_bcc"),
         (Change::Attachment, "content"),
-        (Change::AppendSignature, "content"),
-        (Change::Newlines, "content"),
+        (Change::Content, "content"),
         (Change::Subject, "subject"),
     ] {
         for (stage, state) in [
@@ -228,12 +217,11 @@ async fn compares_all_fields_at_both_read_backs_and_deletes_on_mismatch() {
             let f = setup(&fake);
             assert_eq!(
                 draft(&f, DRAFT).await,
-                json!({"outcome":"content_mismatch","cause":cause})
+                left(json!({"outcome":"content_mismatch","cause":cause}))
             );
             assert_eq!(snapshot(&f, "draft").state, state);
             assert_evidence(&fake, stage == FinalReadBack, false);
-            assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
-            assert!(!fake.steps().contains(&Save));
+            assert_eq!(fake.events().last(), Some(&(stage, Some(0))));
         }
     }
 }
@@ -274,30 +262,25 @@ async fn grant_loss_through_final_read_back_prevents_save() {
         );
         assert_evidence(&fake, marked, false);
         assert!(!fake.steps().iter().any(|s| matches!(s, Save | Id | Send)));
-        assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
-        assert_audit(&f, "withdrawn", false).await;
+        assert_audit(&f, "withdrawn", true).await;
     }
 }
 
 #[tokio::test]
 async fn failures_respect_the_issue_boundary_and_known_message_target() {
-    for (stage, change, outcome, state, deleted, residual, issued) in [
+    for (stage, change, outcome, state, issued) in [
         (
             Accounts,
             Change::NotRunning,
             "mail_not_running",
             CallState::Refused,
             false,
-            false,
-            false,
         ),
         (
             Accounts,
             Change::LostReply,
             "mail_failed",
             CallState::Refused,
-            false,
-            false,
             false,
         ),
         (
@@ -306,8 +289,6 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             "automation_permission_required",
             CallState::Refused,
             false,
-            false,
-            false,
         ),
         (
             Make,
@@ -315,8 +296,6 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             "automation_permission_required",
             CallState::Refused,
             false,
-            true,
-            false,
         ),
         (
             Make,
@@ -324,16 +303,12 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             "mail_failed",
             CallState::Refused,
             false,
-            true,
-            false,
         ),
         (
-            SetContent,
+            SetSignature,
             Change::ObjectGone,
             "mail_failed",
             CallState::Refused,
-            false,
-            true,
             false,
         ),
         (
@@ -341,8 +316,6 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             Change::LostReply,
             "mail_failed",
             CallState::Refused,
-            true,
-            false,
             false,
         ),
         (
@@ -350,8 +323,6 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             Change::ObjectGone,
             "mail_failed",
             CallState::Refused,
-            true,
-            false,
             false,
         ),
         (
@@ -359,8 +330,6 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             Change::Build,
             "mail_failed",
             CallState::Unknown,
-            true,
-            false,
             false,
         ),
         (
@@ -369,16 +338,12 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             "mail_identity_refused",
             CallState::Unknown,
             false,
-            true,
-            false,
         ),
         (
             Save,
             Change::Permission,
             "uncertain",
             CallState::Unknown,
-            false,
-            false,
             true,
         ),
         (
@@ -386,11 +351,11 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             Change::Permission,
             "uncertain",
             CallState::Unknown,
-            false,
-            false,
             true,
         ),
     ] {
+        // Every refusal after Make says that a draft may be left.
+        let residual = stage != Accounts && !issued;
         let fake = fake_at(stage, change);
         let f = setup(&fake);
         let reply = draft(&f, DRAFT).await;
@@ -405,9 +370,13 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
             reply.get("residual_message").and_then(Value::as_bool),
             residual.then_some(true)
         );
+        assert_eq!(
+            reply["message"] == UNFINISHED,
+            residual,
+            "{stage:?}: {reply}"
+        );
         assert_eq!(snapshot(&f, "draft").state, state);
         assert_evidence(&fake, matches!(stage, Save | Id), issued);
-        assert_eq!(fake.steps().contains(&Delete), deleted, "{stage:?}");
         assert_eq!(fake.steps().contains(&Save), issued, "{stage:?}");
         assert_audit(&f, outcome, residual).await;
     }
@@ -416,7 +385,7 @@ async fn failures_respect_the_issue_boundary_and_known_message_target() {
 #[tokio::test]
 async fn join_errors_after_make_disclose_a_possible_residual_message() {
     for (stage, state) in [
-        (SetContent, CallState::Refused),
+        (SetSignature, CallState::Refused),
         (FinalReadBack, CallState::Unknown),
     ] {
         let fake = fake_at(stage, Change::Panic);
@@ -427,45 +396,40 @@ async fn join_errors_after_make_disclose_a_possible_residual_message() {
         assert_eq!(draft(&f, DRAFT).await, reply);
         assert_eq!(snapshot(&f, "draft").state, state);
         assert_evidence(&fake, stage == FinalReadBack, false);
-        assert!(!fake.steps().contains(&Delete));
+        assert_eq!(reply["message"], UNFINISHED);
         assert_audit(&f, "mail_failed", true).await;
     }
 }
 
 #[tokio::test]
-async fn spending_adapter_budget_preserves_the_delete_window() {
-    for (stage, deleted) in [
-        (Accounts, false),
-        (SetContent, true),
-        (ReadBack, true),
-        (ReReadAccounts, true),
+async fn a_spent_budget_ends_the_call_and_the_signature_is_still_deleted() {
+    for stage in [
+        Accounts,
+        SetSubject,
+        MakeSignature,
+        ReadSignature,
+        SetSignature,
+        NameSignature,
+        ReadBack,
+        ReReadAccounts,
     ] {
         let fake = fake_at(stage, Change::SpendBudget);
         let f = setup(&fake);
         let reply = draft(&f, DRAFT).await;
-        assert_eq!(reply["outcome"], "expired", "{stage:?}: {reply}");
-        assert_eq!(fake.steps().contains(&Make), deleted);
-        assert_eq!(fake.steps().contains(&Delete), deleted);
-        assert!(!fake.steps().contains(&Save));
-        assert!(reply.get("residual_message").is_none());
-        assert_evidence(&fake, false, false);
+        let made = stage != Accounts;
+        // The last event of the text may use up its time without harm: only
+        // the deletion follows, and that has its own.
+        if stage == NameSignature {
+            assert_eq!(reply["result"]["status"], "created", "{reply}");
+        } else {
+            assert_eq!(reply["outcome"], "expired", "{stage:?}: {reply}");
+            assert_eq!(reply["residual_message"] == true, made, "{stage:?}");
+            assert!(!fake.steps().contains(&Save));
+            assert_evidence(&fake, false, false);
+        }
+        assert_eq!(fake.steps().contains(&Make), made);
+        assert_eq!(fake.signatures(), Vec::<String>::new(), "{stage:?}");
     }
-}
-
-#[tokio::test]
-async fn construction_spending_preserves_the_delete_start_margin() {
-    let fake = fake_at(SetContent, Change::Spend(Duration::from_millis(19_000)));
-    let f = setup(&fake);
-    let reply = draft(&f, DRAFT).await;
-    assert_eq!(reply["outcome"], "expired", "{reply}");
-    assert_eq!(
-        fake.delete_budget(),
-        Some(Duration::from_millis(1_000)),
-        "construction consumed time reserved for Delete and its blocking-task start"
-    );
-    assert!(fake.delete_time_remaining().unwrap() >= Duration::from_millis(1_000));
-    assert!(!fake.steps().contains(&Save));
-    assert_evidence(&fake, false, false);
 }
 
 #[tokio::test]
@@ -487,7 +451,6 @@ async fn cancellation_of_the_invocation_after_mark_is_not_grant_loss() {
     assert_eq!(draft(&f, DRAFT).await["result"]["status"], "created");
     assert_eq!(snapshot(&f, "draft").state, CallState::Replied);
     assert!(fake.steps().contains(&Save));
-    assert!(!fake.steps().contains(&Delete));
     assert_audit(&f, "created", false).await;
 }
 
@@ -552,13 +515,13 @@ async fn desk_refusal_without_an_outer_stop_delivers_one_cancelled_terminal() {
     assert_eq!(record.state, CallState::Refused);
     assert_eq!(record.refusal_reason.as_deref(), Some("cancelled"));
     assert!(!fake.steps().contains(&Save));
-    assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
+    assert_eq!(fake.steps(), built());
     assert_evidence(&fake, false, false);
-    assert_audit(&f, "cancelled", false).await;
+    assert_audit(&f, "cancelled", true).await;
 }
 
 #[tokio::test]
-async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_cleanup() {
+async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_the_reply() {
     let mut fake = Fake::default();
     let (release, stalled) = std::sync::mpsc::channel();
     let stalled = Mutex::new(stalled);
@@ -601,13 +564,7 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_cleanup() {
     .await;
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "expired");
     assert_eq!(snapshot(&f, "draft").state, CallState::Refused);
-    assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
-    let remaining = fake.delete_time_remaining().expect("delete started");
-    assert!(
-        remaining >= Duration::from_millis(600),
-        "only {remaining:?} remained when Delete started"
-    );
-    assert!(!fake.steps().contains(&Save));
+    assert_eq!(fake.steps(), built());
     release.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, late)
         .await
@@ -615,7 +572,7 @@ async fn a_grant_read_stalling_past_the_cutoff_cannot_mark_or_delay_cleanup() {
         .unwrap()
         .expect("the grant read must stay stalled until released");
     assert_evidence(&fake, false, false);
-    assert_audit(&f, "expired", false).await;
+    assert_audit(&f, "expired", true).await;
 }
 
 #[tokio::test]
@@ -673,9 +630,8 @@ async fn route_closed_drops_a_keyed_result_before_and_after_the_mark() {
         while let Ok(frame) = outgoing.try_recv() {
             assert_ne!((frame.header.channel, frame.header.corr), (CHANNEL, 7));
         }
-        assert_eq!(fake.steps().contains(&Delete), step == ReadBack);
         assert_eq!(fake.steps().contains(&Save), step == FinalReadBack);
-        assert_audit(&f, outcome, false).await;
+        assert_audit(&f, outcome, step == ReadBack).await;
         f.head();
         assert_eq!(
             wire_call(&f, request).await.1["code"],

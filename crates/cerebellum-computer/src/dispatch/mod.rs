@@ -396,7 +396,18 @@ pub enum DispatchError {
     EffectObservationUnavailable,
     BackgroundUnsupportedTarget,
     Platform,
-    AuditUnavailable,
+    /// The journal failed. When it failed after input was sent, this replaces
+    /// what the sequence reported, so it carries the one part of that report
+    /// that someone still has to act on.
+    AuditUnavailable {
+        /// What the input sent before the failure left held.
+        ///
+        /// In memory only: the module acts on it, and neither the journal nor
+        /// a reply shows it. An error that was read back says nothing about
+        /// the keys, so it counts as unknown.
+        #[serde(skip, default = "unknown_held_state")]
+        held_state: HeldStateDisposition,
+    },
     /// The call reached its terminal decision (deadline, cancel, closed
     /// route or drain) before this action could start, so nothing was sent.
     DispatchStopped,
@@ -465,7 +476,7 @@ mod reason_code_tests {
             DispatchError::EffectObservationUnavailable,
             DispatchError::BackgroundUnsupportedTarget,
             DispatchError::Platform,
-            DispatchError::AuditUnavailable,
+            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
             DispatchError::DispatchStopped,
         ];
 
@@ -491,7 +502,29 @@ mod reason_code_tests {
     }
 }
 
+const fn unknown_held_state() -> HeldStateDisposition {
+    HeldStateDisposition::Unknown
+}
+
 impl DispatchError {
+    /// The journal failed while nothing was held: before anything was sent, or
+    /// after a sequence that sent every release with its press.
+    pub const AUDIT_UNAVAILABLE_NONE_HELD: Self = Self::AuditUnavailable {
+        held_state: HeldStateDisposition::NoneHeld,
+    };
+
+    /// What this error says about keys and buttons its input left held.
+    pub const fn held_state(&self) -> HeldStateDisposition {
+        match self {
+            Self::Cancelled { held_state, .. }
+            | Self::SyntheticSequenceFailed { held_state, .. }
+            | Self::AuditUnavailable { held_state } => *held_state,
+            // Every other error stopped before a press, or between sequences
+            // that had each sent their releases.
+            _ => HeldStateDisposition::NoneHeld,
+        }
+    }
+
     pub const fn reason_code(&self) -> &'static str {
         match self {
             Self::InvalidRequest => "invalid_request",
@@ -529,7 +562,7 @@ impl DispatchError {
             Self::EffectObservationUnavailable => "observation_primitive_unavailable",
             Self::BackgroundUnsupportedTarget => "background_unsupported_target",
             Self::Platform => "platform_error",
-            Self::AuditUnavailable => "audit_unavailable",
+            Self::AuditUnavailable { .. } => "audit_unavailable",
             Self::DispatchStopped => "dispatch_stopped",
         }
     }
@@ -593,7 +626,7 @@ where
     }
     token
         .reserve_ahead(identity, actuation_descriptor(request)?)
-        .map_err(|_| DispatchError::AuditUnavailable)
+        .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
 }
 
 pub struct Dispatcher<'a, D> {
@@ -691,7 +724,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             let descriptor = Self::actuation_descriptor(&request)?;
             let handle = audit
                 .reserve_actuation(journal_identity, descriptor.clone())
-                .map_err(|_| DispatchError::AuditUnavailable)?;
+                .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
             Some(ActuationAuditState::reserved(handle, descriptor))
         };
 
@@ -703,7 +736,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             {
                 if audit.finalize_no_action(state.handle, refusal).is_err() {
                     state.transition_failed = true;
-                    return Err(DispatchError::AuditUnavailable);
+                    return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                 }
                 state.finalized = true;
             }
@@ -889,12 +922,12 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         containment: &ContainmentFinalization,
     ) -> Result<(), DispatchError> {
         if containment.delivery_primitive != delivery_primitive {
-            return Err(DispatchError::AuditUnavailable);
+            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
         }
         if delivery_primitive == DeliveryPrimitive::SemanticAccessibility
             && containment.rung() != Some(FinalizedContainmentRung::SemanticElement)
         {
-            return Err(DispatchError::AuditUnavailable);
+            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
         }
         Ok(())
     }
@@ -918,10 +951,10 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         let descriptor = Self::actuation_descriptor(request)?;
         let handle = audit
             .reserve_actuation(journal_identity, descriptor)
-            .map_err(|_| DispatchError::AuditUnavailable)?;
+            .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
         audit
             .finalize_no_action(handle, refusal)
-            .map_err(|_| DispatchError::AuditUnavailable)?;
+            .map_err(|_| DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
         Ok(())
     }
 
@@ -1124,7 +1157,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 };
                 let state = audit_state
                     .as_deref_mut()
-                    .ok_or(DispatchError::AuditUnavailable)?;
+                    .ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
                 Self::commit_audit_intent(audit, state, &intent)?;
                 // Audit contention or persistence can outlast the gate check
                 // that admitted the intent, before any platform work ran.
@@ -1229,7 +1262,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 }
                 let state = audit_state
                     .as_deref_mut()
-                    .ok_or(DispatchError::AuditUnavailable)?;
+                    .ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
                 Self::commit_audit_intent(audit, state, &intent)?;
                 if let Some(plan) = request.fronting_bracket {
                     let result = self.deliver_fronted(audit, state, request, synthetic, plan)?;
@@ -1313,7 +1346,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
                 {
                     return Err(DispatchError::AttendanceUnavailable);
                 }
-                let state = audit_state.ok_or(DispatchError::AuditUnavailable)?;
+                let state = audit_state.ok_or(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)?;
                 Self::commit_audit_intent(audit, state, &intent)?;
                 let cancelled = self.cancelled;
                 let stopped = || cancelled() || audit.mutation_stopped();
@@ -1574,7 +1607,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         intent: &ActuationIntent,
     ) -> Result<(), DispatchError> {
         if state.token.is_some() || state.finalized || state.transition_failed {
-            return Err(DispatchError::AuditUnavailable);
+            return Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
         }
         // The computer gate point. The call may have been stopped while this
         // worker was busy; from then on no intent is committed and nothing is
@@ -1589,7 +1622,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             }
             Err(_) => {
                 state.transition_failed = true;
-                Err(DispatchError::AuditUnavailable)
+                Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
             }
         }
     }
@@ -1600,7 +1633,18 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
         state: &mut ActuationAuditState,
         outcome: &ActuationOutcome,
     ) -> Result<(), DispatchError> {
-        let token = state.token.ok_or(DispatchError::AuditUnavailable)?;
+        // The caller returns this error instead of the sequence's own result.
+        let not_recorded = DispatchError::AuditUnavailable {
+            held_state: match outcome {
+                ActuationOutcome::Cancelled { held_state, .. } => *held_state,
+                ActuationOutcome::Refused { refusal, .. }
+                | ActuationOutcome::NoAction { refusal } => refusal.held_state(),
+                ActuationOutcome::HandlerReturned { .. } => HeldStateDisposition::NoneHeld,
+            },
+        };
+        let Some(token) = state.token else {
+            return Err(not_recorded);
+        };
         let routes = self.driver.take_input_route_evidence();
         match audit.finalize_outcome(token, outcome, &routes) {
             Ok(_) => {
@@ -1609,7 +1653,7 @@ impl<D: PlatformDriver> Dispatcher<'_, D> {
             }
             Err(_) => {
                 state.transition_failed = true;
-                Err(DispatchError::AuditUnavailable)
+                Err(not_recorded)
             }
         }
     }
@@ -1762,7 +1806,7 @@ mod delivery_containment_validation_tests {
                 DeliveryPrimitive::SemanticAccessibility,
                 &mismatched,
             ),
-            Err(DispatchError::AuditUnavailable),
+            Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD),
             "a semantic delivery reporting a non-semantic rung must refuse rather than record it"
         );
     }

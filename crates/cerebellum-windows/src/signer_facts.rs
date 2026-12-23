@@ -33,14 +33,14 @@ use windows_sys::Win32::{
 
 mod catalog_bytes;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignerFields {
     pub common_name: String,
     pub organization: String,
     pub root_der: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthenticodeFacts {
     Signer(SignerFields),
     EmbeddedAbsent,

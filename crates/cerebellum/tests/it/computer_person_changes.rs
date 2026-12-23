@@ -610,6 +610,25 @@ async fn the_person_typing_in_another_application_does_not_refuse() {
     assert_eq!(rig.presses(), vec![SEND]);
 }
 
+/// Outside Windows, a background application's missing focus reading does not
+/// refuse a press: the element itself is still found again and checked.
+#[cfg(not(windows))]
+#[tokio::test]
+async fn a_background_application_whose_focus_is_unreadable_is_still_pressed() {
+    let rig = rig().await;
+    let send = rig.read().await;
+    {
+        let mut state = rig.desk.state();
+        state.frontmost = Some(grant().pid + 1);
+        state.focus = DeskFocus::Unreadable;
+    }
+
+    let reply = rig.press(&send).await;
+
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(rig.presses(), vec![SEND]);
+}
+
 #[tokio::test]
 async fn a_press_with_nothing_changed_since_the_read_is_allowed() {
     let rig = rig().await;

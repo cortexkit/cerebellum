@@ -187,6 +187,9 @@ pub(crate) async fn raise(
     device_check: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
     session.check_device_presence(device_check)?;
+    // A caller that suspends on the card is held on it instead (see
+    // `DeskSession::hold_for_program`).
+    let detached = detached && !crate::codemode::accepts_held();
     let serialization = desk.settlement_lock(live.session());
     let _settlement = if crate::codemode::accepts_held() {
         Some(serialization.lock().await)
@@ -263,13 +266,13 @@ pub(crate) async fn raise(
             .cloned();
         if let Some(completion) = completion.filter(|_| may_join) {
             management.rekey_consent(kind, &question.ask_id, None);
-            crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
+            session.hold_for_program(&card.elicitation_id, kind).await?;
             return Ok((card.elicitation_id, completion));
         }
         #[cfg(windows)]
         if saved_rebind {
             if may_join {
-                crate::codemode::prepare_consent(&card.elicitation_id, kind).await?;
+                session.hold_for_program(&card.elicitation_id, kind).await?;
                 return Ok((card.elicitation_id, Completion::new()));
             }
             // A card with no usable preview cannot approve this request.
@@ -310,7 +313,7 @@ pub(crate) async fn raise(
         Request::Ordinary(card) if detached => session.raise_detached(card, &subject).await,
         Request::Ordinary(card) => session.raise(card, &subject).await,
     }?;
-    crate::codemode::prepare_consent(&ask_id, kind).await?;
+    session.hold_for_program(&ask_id, kind).await?;
     #[cfg(windows)]
     if saved_rebind {
         // The returned id and the preview must both survive before reporting

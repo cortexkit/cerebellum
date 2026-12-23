@@ -104,6 +104,7 @@ impl LaunchInventory {
             team_id: None,
             designated_requirement: signed.then(|| fresh.principal.to_string()),
             apple_anchored: false,
+            publisher: fresh.principal.signer_name(),
         })
     }
 }

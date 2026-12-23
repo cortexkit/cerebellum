@@ -1,6 +1,6 @@
 //! Admission for a suspended create request. Native resume is a separate step.
 
-use super::LaunchPermit;
+use super::{resume_admitted, LaunchPermit};
 use crate::{
     grant_enforcement::{LaunchGrantWitness, LaunchProof},
     CancelHandle, TerminalArbiter,
@@ -332,26 +332,19 @@ impl ResumeAuthority {
         let mut last_check = Ok(());
         // Runs after the terminal mutex, the last step that can wait. The
         // grant stores stay locked only until the latch has started.
-        let mut admit = || match self.attempt.final_admission(Some(&proof), self.deadline) {
+        let admit = || match self.attempt.final_admission(Some(&proof), self.deadline) {
             Ok((held, _)) => Some(held),
             Err(error) => {
                 last_check = Err(error);
                 None
             }
         };
-        let result = if let Some((terminal, permit)) = &self.attempt.terminal {
-            terminal.resume_at_boundary(*permit, admit, native)
-        } else {
-            let held = admit();
-            if held.is_some() && self.attempt.latch.start() {
-                drop(held);
-                let result = native();
-                self.attempt.latch.complete();
-                Some(result)
-            } else {
-                None
-            }
-        };
+        let result = resume_admitted(
+            self.attempt.terminal.as_ref(),
+            &self.attempt.latch,
+            admit,
+            native,
+        );
         last_check?;
         result.ok_or(CreateError::Stopped)
     }

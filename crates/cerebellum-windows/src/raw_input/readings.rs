@@ -33,6 +33,9 @@ pub struct RawInputReadings {
     /// The tick of the newest keyboard or mouse packet that did not carry the
     /// private tag and was not the pending heartbeat's echo.
     pub last_untagged_tick: Option<u64>,
+    /// `GetTickCount` when the pump received that packet. Windows reports the
+    /// time of the last input on this clock, so the two can be compared.
+    pub last_untagged_ms: Option<u32>,
     /// `WM_INPUT` packets whose contents could not be read.
     pub read_failures: u64,
     pub desktop_switches: u64,
@@ -73,8 +76,35 @@ pub(super) fn sort_packet(extra: u32, marker_release: bool, private: u32, active
     }
 }
 
+/// `RAWKEYBOARD` flags: the key went up, and its scan code has the E0 prefix.
+pub(super) const RI_KEY_BREAK: u16 = 1;
+const RI_KEY_E0: u16 = 2;
+const RIGHT_SHIFT_SCAN: u16 = 0x36;
+
+/// The virtual key that `GetAsyncKeyState` reports for a raw keyboard packet.
+/// Raw Input names Shift, Ctrl and Alt without their side. Only the scan code
+/// tells it.
+pub(super) fn sided_key(key: u16, scan: u16, flags: u16) -> u8 {
+    let right = flags & RI_KEY_E0 != 0;
+    match (key, right) {
+        (0x10, _) if scan == RIGHT_SHIFT_SCAN => 0xA1,
+        (0x10, _) => 0xA0,
+        (0x11, false) => 0xA2,
+        (0x11, true) => 0xA3,
+        (0x12, false) => 0xA4,
+        (0x12, true) => 0xA5,
+        // Every virtual key fits in a byte. 0 names no key.
+        _ => u8::try_from(key).unwrap_or(0),
+    }
+}
+
 pub(super) struct Atomics {
+    /// The keys that untagged input holds down, one bit per virtual key. It
+    /// says which keys are down now and keeps no record of what was typed.
+    untagged_down: [AtomicU64; 4],
     last_untagged: AtomicU64,
+    /// One more than the `GetTickCount` value, so that 0 means "never".
+    last_untagged_ms: AtomicU64,
     echo_marker: AtomicU32,
     echo_tick: AtomicU64,
     read_failures: AtomicU64,
@@ -95,7 +125,9 @@ pub(super) static READINGS: Atomics = Atomics::new();
 impl Atomics {
     pub(super) const fn new() -> Self {
         Self {
+            untagged_down: [const { AtomicU64::new(0) }; 4],
             last_untagged: AtomicU64::new(0),
+            last_untagged_ms: AtomicU64::new(0),
             echo_marker: AtomicU32::new(0),
             echo_tick: AtomicU64::new(0),
             read_failures: AtomicU64::new(0),
@@ -113,6 +145,7 @@ impl Atomics {
     pub(super) fn reset(&self) {
         for counter in [
             &self.last_untagged,
+            &self.last_untagged_ms,
             &self.echo_tick,
             &self.read_failures,
             &self.desktop_switches,
@@ -127,19 +160,51 @@ impl Atomics {
             counter.store(0, Release);
         }
         self.echo_marker.store(0, Release);
+        self.forget_untagged_keys();
     }
 
-    /// Record one sorted packet received at `tick`.
-    pub(super) fn record(&self, packet: Packet, tick: u64) {
+    /// Record that `packet`'s input moved `key`.
+    pub(super) fn record_key(&self, packet: Packet, key: u8, up: bool) {
+        if packet != Packet::Untagged {
+            return;
+        }
+        let (word, bit) = (&self.untagged_down[usize::from(key / 64)], 1 << (key % 64));
+        if up {
+            word.fetch_and(!bit, AcqRel);
+        } else {
+            word.fetch_or(bit, AcqRel);
+        }
+    }
+
+    pub(super) fn untagged_key_down(&self, key: u8) -> bool {
+        self.untagged_down[usize::from(key / 64)].load(Acquire) & (1 << (key % 64)) != 0
+    }
+
+    /// The release of a key can be among packets that never arrive here, and
+    /// the key would then read as down for ever. A key that is still down
+    /// shows again with its next repeat.
+    fn forget_untagged_keys(&self) {
+        for word in &self.untagged_down {
+            word.store(0, Release);
+        }
+    }
+
+    /// Record one sorted packet received at `tick`, which is `ms` on the
+    /// `GetTickCount` clock.
+    pub(super) fn record(&self, packet: Packet, tick: u64, ms: u32) {
         match packet {
             Packet::Echo(marker) => self.store_echo(marker, tick),
-            // 0 means "never", so a tick of 0 is recorded one tick later.
-            Packet::Untagged => self.last_untagged.store(tick.max(1), Release),
+            Packet::Untagged => {
+                // 0 means "never", so a tick of 0 is recorded one tick later.
+                self.last_untagged.store(tick.max(1), Release);
+                self.last_untagged_ms.store(u64::from(ms) + 1, Release);
+            }
             Packet::Ours => {}
         }
     }
 
     pub(super) fn record_read_failure(&self) {
+        self.forget_untagged_keys();
         self.read_failures.fetch_add(1, Release);
     }
 
@@ -148,6 +213,7 @@ impl Atomics {
     }
 
     pub(super) fn record_desktop_switch(&self) {
+        self.forget_untagged_keys();
         self.desktop_switches.fetch_add(1, Release);
     }
 
@@ -157,6 +223,7 @@ impl Atomics {
             WTS_SESSION_UNLOCK => self.session_unlocks.fetch_add(1, Release),
             _ => 0,
         };
+        self.forget_untagged_keys();
         self.session_changes.fetch_add(1, Release);
     }
 
@@ -171,6 +238,7 @@ impl Atomics {
             }
             Some(_) => return,
         };
+        self.forget_untagged_keys();
         counter.fetch_add(1, Release);
     }
 
@@ -197,6 +265,11 @@ impl Atomics {
         (before == marker && after == marker).then_some(tick)
     }
 
+    pub(super) fn last_untagged_ms(&self) -> Option<u32> {
+        let stored = self.last_untagged_ms.load(Acquire).checked_sub(1)?;
+        u32::try_from(stored).ok()
+    }
+
     pub(super) fn snapshot(&self) -> RawInputReadings {
         let read = |counter: &AtomicU64| counter.load(Acquire);
         // Load the counters before the input tick. A caller that compares
@@ -204,6 +277,7 @@ impl Atomics {
         // that arrived before a counter it already saw.
         let mut readings = RawInputReadings {
             last_untagged_tick: None,
+            last_untagged_ms: self.last_untagged_ms(),
             read_failures: read(&self.read_failures),
             desktop_switches: read(&self.desktop_switches),
             session_changes: read(&self.session_changes),
@@ -248,9 +322,9 @@ mod tests {
     fn raw_input_echo_tick_pairs_only_with_the_marker_written_alongside_it() {
         let atomics = Atomics::new();
         assert_eq!(atomics.echo_tick(0), None);
-        atomics.record(Packet::Echo(5), 100);
+        atomics.record(Packet::Echo(5), 100, 1);
         assert_eq!(atomics.echo_tick(5), Some(100));
-        atomics.record(Packet::Echo(6), 200);
+        atomics.record(Packet::Echo(6), 200, 2);
         assert_eq!(atomics.echo_tick(5), None);
         assert_eq!(atomics.echo_tick(6), Some(200));
         // A writer interrupted between its stores leaves no marker to match.
@@ -264,12 +338,14 @@ mod tests {
     fn raw_input_readings_keep_untagged_ticks_and_count_every_gap_signal() {
         let atomics = Atomics::new();
         assert_eq!(atomics.snapshot(), RawInputReadings::default());
-        atomics.record(Packet::Ours, 10);
+        atomics.record(Packet::Ours, 10, 1);
         assert_eq!(atomics.snapshot().last_untagged_tick, None);
-        atomics.record(Packet::Untagged, 0);
+        assert_eq!(atomics.last_untagged_ms(), None);
+        atomics.record(Packet::Untagged, 0, 0);
         assert_eq!(atomics.snapshot().last_untagged_tick, Some(1));
-        atomics.record(Packet::Untagged, 20);
-        atomics.record(Packet::Echo(9), 30);
+        assert_eq!(atomics.last_untagged_ms(), Some(0));
+        atomics.record(Packet::Untagged, 20, u32::MAX);
+        atomics.record(Packet::Echo(9), 30, 3);
         atomics.record_read_failure();
         atomics.record_desktop_switch();
         atomics.record_session_change(WTS_SESSION_LOCK);
@@ -285,6 +361,7 @@ mod tests {
             atomics.snapshot(),
             RawInputReadings {
                 last_untagged_tick: Some(20),
+                last_untagged_ms: Some(u32::MAX),
                 read_failures: 1,
                 desktop_switches: 1,
                 session_changes: 3,
@@ -299,5 +376,53 @@ mod tests {
         atomics.reset();
         assert_eq!(atomics.snapshot(), RawInputReadings::default());
         assert_eq!(atomics.echo_tick(9), None);
+    }
+    #[test]
+    fn raw_input_keeps_which_keys_the_person_holds_until_a_packet_may_be_missing() {
+        const LEFT_CTRL: u8 = 0xA2;
+        let atomics = Atomics::new();
+        atomics.record_key(Packet::Ours, LEFT_CTRL, false);
+        assert!(!atomics.untagged_key_down(LEFT_CTRL), "our own press");
+        atomics.record_key(Packet::Untagged, LEFT_CTRL, false);
+        atomics.record_key(Packet::Ours, LEFT_CTRL, true);
+        assert!(atomics.untagged_key_down(LEFT_CTRL));
+        assert!(!atomics.untagged_key_down(0xA3));
+        atomics.record_key(Packet::Untagged, LEFT_CTRL, true);
+        assert!(!atomics.untagged_key_down(LEFT_CTRL));
+
+        for gap in [
+            Atomics::record_read_failure as fn(&Atomics),
+            Atomics::record_desktop_switch,
+            |atomics| atomics.record_session_change(WTS_SESSION_LOCK),
+            |atomics| atomics.record_foreground(None),
+            Atomics::reset,
+        ] {
+            atomics.record_key(Packet::Untagged, 0xFF, false);
+            assert!(atomics.untagged_key_down(0xFF));
+            gap(&atomics);
+            assert!(!atomics.untagged_key_down(0xFF));
+        }
+        // An ordinary window in front hides nothing.
+        atomics.record_key(Packet::Untagged, LEFT_CTRL, false);
+        atomics.record_foreground(Some((false, MEDIUM_INTEGRITY_RID)));
+        assert!(atomics.untagged_key_down(LEFT_CTRL));
+    }
+
+    #[test]
+    fn raw_input_modifiers_get_the_side_that_windows_reports_for_them() {
+        for (key, scan, flags, sided) in [
+            (0x10, 0x2A, 0, 0xA0),
+            (0x10, 0x36, RI_KEY_BREAK, 0xA1),
+            (0x11, 0x1D, 0, 0xA2),
+            (0x11, 0x1D, RI_KEY_E0, 0xA3),
+            (0x12, 0x38, 0, 0xA4),
+            (0x12, 0x38, RI_KEY_E0 | RI_KEY_BREAK, 0xA5),
+            // An injected packet may name the side itself.
+            (0xA2, 0, 0, 0xA2),
+            (0x43, 0x2E, 0, 0x43),
+            (0x143, 0, 0, 0),
+        ] {
+            assert_eq!(sided_key(key, scan, flags), sided);
+        }
     }
 }

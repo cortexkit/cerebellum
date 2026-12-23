@@ -8,10 +8,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Mutex, MutexGuard, PoisonError,
-    },
+    sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -27,20 +24,17 @@ use tokio::{
 };
 
 use super::{Backend, Error, Feature, Permission, Reply, RequestId};
+use crate::scope_watch::{CorrelationRange, Correlations};
 
 /// The daemon answers from memory. Tool replies never wait for this.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Correlation ids decide who gets a channel-0 answer. Claims count up from
-/// 1 << 48 and the settings session takes everything from 1 << 56 to 1 << 63.
-const FIRST_SETUP_CORR: u64 = 1 << 52;
 
 pub(super) struct DaemonBackend {
     /// Weak, so that a guide request can't keep a closing connection open.
     writer: mpsc::WeakSender<Frame>,
     version: u8,
     advertised: Vec<String>,
-    next_corr: AtomicU64,
+    correlations: Correlations,
     /// Answers are kept as frames, not parsed values, because the strict
     /// decoders must see a repeated key to refuse it.
     pending: Mutex<HashMap<u64, oneshot::Sender<Frame>>>,
@@ -65,7 +59,7 @@ impl DaemonBackend {
             writer: writer.downgrade(),
             version: ack.negotiated_ver,
             advertised: ack.subc_ops.clone(),
-            next_corr: AtomicU64::new(FIRST_SETUP_CORR),
+            correlations: Correlations::new(CorrelationRange::PermissionSetup),
             pending: Mutex::default(),
         };
         backend
@@ -91,7 +85,7 @@ impl DaemonBackend {
         }
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         let body = serde_json::to_vec(&request).map_err(|_| Error::NotSent)?;
-        let corr = self.next_corr.fetch_add(1, Ordering::Relaxed);
+        let corr = self.correlations.allocate().ok_or(Error::NotSent)?;
         let frame = Frame::build_with_version(
             self.version,
             FrameType::Request,

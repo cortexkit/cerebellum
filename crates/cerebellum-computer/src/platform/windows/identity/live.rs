@@ -5,8 +5,8 @@ use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, direct_child_window_owners, file_change_time,
     file_identity, lock_image_file, retain_image_process, retain_process_handle_for_image,
     window_identity_facts, window_owner, window_routing_facts, AuthenticodeFacts, ChildWindowOwner,
-    FileIdentity, ImageMappingReading, LockedImageFile, ProcessStartTime, RetainedProcessHandle,
-    SignerFields, WindowIdentityFacts, WindowRoutingFacts,
+    FileIdentity, ImageMappingReading, ImageNamespace, LockedImageFile, ProcessStartTime,
+    RetainedProcessHandle, SignerFields, WindowIdentityFacts, WindowRoutingFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -21,8 +21,10 @@ const MAX_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const IDENTITY_BOUND: Duration = Duration::from_secs(2);
 
 mod console_logon;
+mod image;
 mod package;
 use super::bounded::{Worker, WorkerError};
+use super::held_logon::{HeldLogon, Recheck};
 use super::packaged::{self, PackageRefusal};
 use console_logon::ConsoleLogon;
 pub(in crate::platform::windows) use package::reprove as reprove_package;
@@ -33,12 +35,27 @@ pub(in crate::platform::windows) use package::reprove as reprove_package;
 fn owner_identity(
     limited: &RetainedProcessHandle,
     deadline: Instant,
-    classic: impl FnOnce() -> Result<LiveIdentity, IdentityError>,
+    logon: &mut HeldLogon<ConsoleLogon>,
+    classic: impl FnOnce(&mut HeldLogon<ConsoleLogon>) -> Result<LiveIdentity, IdentityError>,
 ) -> Result<LiveIdentity, IdentityError> {
-    match package::read(limited, deadline)? {
+    match package::read(limited, deadline, logon)? {
         Some(identity) => Ok(identity),
-        None => classic(),
+        None => classic(logon),
     }
+}
+
+/// [`owner_identity`] for a caller that reads this one process only.
+fn single_owner_identity(
+    limited: &RetainedProcessHandle,
+    deadline: Instant,
+    classic: impl FnOnce(&mut HeldLogon<ConsoleLogon>) -> Result<LiveIdentity, IdentityError>,
+) -> Result<LiveIdentity, IdentityError> {
+    owner_identity(
+        limited,
+        deadline,
+        &mut HeldLogon::new(Recheck::EachProgram),
+        classic,
+    )
 }
 
 // Verify the signature on the held catalog bytes and require the held image's
@@ -114,7 +131,9 @@ fn remaining(deadline: Instant) -> Result<Duration, IdentityError> {
 }
 
 /// Reads whole identities. Signature checks, the package service and filesystem
-/// opens can hang, so these reads never run on their caller's thread.
+/// opens can hang, so these reads never run on their caller's thread. Several
+/// parts of one call read identities at the same moment, so a caller waits its
+/// turn.
 static IDENTITY_WORKER: Worker = Worker::new();
 
 fn within_deadline<T: Send + 'static>(
@@ -146,7 +165,9 @@ pub(in crate::platform::windows) fn retained_identity(
     within_deadline(deadline, move || {
         let limited = retain_limited(process.pid())?;
         check_process_object(&limited, &process)?;
-        let identity = owner_identity(&limited, deadline, || read_identity(&process, deadline))?;
+        let identity = single_owner_identity(&limited, deadline, |logon| {
+            read_identity(&process, deadline, logon)
+        })?;
         Ok((process, identity))
     })
 }
@@ -158,7 +179,9 @@ pub(in crate::platform::windows) fn retained_launch_identity(
     deadline: Instant,
 ) -> Result<LiveIdentity, IdentityError> {
     within_deadline(deadline, move || {
-        owner_identity(&process, deadline, || read_identity(&process, deadline))
+        single_owner_identity(&process, deadline, |logon| {
+            read_identity(&process, deadline, logon)
+        })
     })
 }
 
@@ -187,8 +210,8 @@ pub fn live_identity_for_desk_probe(
 
 fn read_live_identity(pid: u32, deadline: Instant) -> Result<LiveIdentity, IdentityError> {
     let limited = retain_limited(pid)?;
-    owner_identity(&limited, deadline, || {
-        read_classic_identity(&limited, pid, deadline)
+    single_owner_identity(&limited, deadline, |logon| {
+        read_classic_identity(&limited, pid, deadline, logon)
     })
 }
 
@@ -214,12 +237,13 @@ fn read_classic_identity(
     limited: &RetainedProcessHandle,
     pid: u32,
     deadline: Instant,
+    logon: &mut HeldLogon<ConsoleLogon>,
 ) -> Result<LiveIdentity, IdentityError> {
     remaining(deadline)?;
     let process = desk_step!("identity.OpenProcess(mapping)", retain_image_process(pid))
         .map_err(|_| IdentityError::ReadingUnavailable)?;
     check_process_object(limited, &process)?;
-    read_identity(&process, deadline)
+    read_identity(&process, deadline, logon)
 }
 
 fn current_generation(process: &RetainedProcessHandle) -> Result<u64, IdentityError> {
@@ -262,6 +286,7 @@ fn mapped_id(
 fn read_identity(
     process: &RetainedProcessHandle,
     deadline: Instant,
+    logon: &mut HeldLogon<ConsoleLogon>,
 ) -> Result<LiveIdentity, IdentityError> {
     remaining(deadline)?;
     let generation = desk_step!("identity.initial_generation", current_generation(process))?;
@@ -283,17 +308,19 @@ fn read_identity(
         return Err(IdentityError::Shell);
     }
 
-    let mut image = read_image(&file, deadline).map_err(|error| match error {
-        IdentityError::ImageHashDeadline => IdentityError::Deadline,
-        other => other,
-    })?;
     // Package metadata alone does not bind the AUMID to a sealed executable.
-    let (principal, session_writable) = file_principal(
+    let image::RunningProgram {
+        principal,
+        version,
+        session_writable,
+    } = image::read_running(
+        process.pid(),
+        generation,
+        file_id,
         &file,
         &image_name,
-        &image,
         deadline,
-        super::APP_IDENTITY_REVIEW.is_some(),
+        logon,
     )?;
     remaining(deadline)?;
     if desk_step!("identity.recheck_mapped_file", mapped_id(process, &file))? != file_id {
@@ -304,16 +331,12 @@ fn read_identity(
         desk_note!("identity.recheck_generation", "creation time changed");
         return Err(IdentityError::ProcessChanged);
     }
-    let display_name = image
-        .version
-        .description
-        .take()
-        .unwrap_or_else(|| image_name.clone());
+    let display_name = version.description.unwrap_or_else(|| image_name.clone());
     Ok(LiveIdentity {
         principal,
         image_path,
         image_name,
-        original_filename: image.version.original_filename,
+        original_filename: version.original_filename,
         display_name,
         generation,
         session_writable,
@@ -321,6 +344,7 @@ fn read_identity(
     })
 }
 
+#[derive(Clone)]
 struct ReadImage {
     sha256: [u8; 32],
     version: super::version::VersionFacts,
@@ -346,15 +370,6 @@ impl ImageStamp {
     }
 }
 
-fn read_image(file: &LockedImageFile, deadline: Instant) -> Result<ReadImage, IdentityError> {
-    read_image_with(
-        file,
-        &mut ImageHash::default(),
-        || Instant::now() < deadline,
-        ImageStamp::read,
-    )
-}
-
 fn read_image_with(
     file: &LockedImageFile,
     hash: &mut ImageHash,
@@ -374,13 +389,7 @@ fn read_image_with(
         read_image_version(&mut reader, metadata.len as usize)
             .map_err(|()| IdentityError::ReadingUnavailable)
     )?;
-    if version
-        .original_filename
-        .as_deref()
-        .is_some_and(shell_image)
-    {
-        return Err(IdentityError::Shell);
-    }
+    refuse_shell_program(&version)?;
     let sha256 = desk_step!(
         "image.hash",
         hash.advance(reader, metadata.len, &mut has_time)
@@ -395,6 +404,18 @@ fn read_image_with(
     }
     check_hash_deadline(&mut has_time)?;
     Ok(ReadImage { sha256, version })
+}
+
+/// A shell program stays blocked under another file name.
+fn refuse_shell_program(version: &super::version::VersionFacts) -> Result<(), IdentityError> {
+    if version
+        .original_filename
+        .as_deref()
+        .is_some_and(shell_image)
+    {
+        return Err(IdentityError::Shell);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -601,36 +622,53 @@ fn signer_facts_with_logon(
         "signer.executable_namespace_writable",
         logon.executable_namespace_writable(&namespace, allow_writable)
     )?;
-    remaining(deadline)?;
+    let facts = read_signature(
+        &namespace,
+        |catalog| logon.require_catalog_namespace(catalog),
+        || remaining(deadline).map(drop),
+    )?;
+    Ok((facts, session_writable))
+}
+
+/// The signature of a program, from the file itself or from the system's
+/// catalogs. `None` when neither holds one. A catalog counts only where
+/// `require_protected` accepts its folder. `has_time` is asked before each
+/// reading of the file.
+fn read_signature(
+    namespace: &ImageNamespace<'_>,
+    require_protected: impl Fn(&ImageNamespace<'_>) -> Result<(), IdentityError>,
+    has_time: impl Fn() -> Result<(), IdentityError>,
+) -> Result<Option<AuthenticodeFacts>, IdentityError> {
+    has_time()?;
     let embedded = read_fact(desk_step!(
         "signer.image.embedded_facts",
         namespace.embedded_facts()
     ))?;
     if !matches!(embedded, AuthenticodeFacts::EmbeddedAbsent) {
-        return Ok((Some(embedded), session_writable));
+        return Ok(Some(embedded));
     }
-    remaining(deadline)?;
+    has_time()?;
     let matches = read_fact(desk_step!(
         "signer.image.catalog_matches",
         namespace.catalog_matches()
     ))?;
     let signer = read_catalog_signer(&matches, |member| {
-        remaining(deadline)?;
+        has_time()?;
         let catalog = read_fact(desk_step!(
             "signer.catalog_namespace",
             member.catalog_namespace()
         ))?;
         desk_step!(
             "signer.require_catalog_namespace",
-            logon.require_catalog_namespace(&catalog)
+            require_protected(&catalog)
         )?;
-        remaining(deadline)?;
+        has_time()?;
         read_fact(desk_step!(
             "signer.image.catalog_facts",
             namespace.catalog_facts(member, &catalog)
         ))
     })?;
-    Ok((signer.map(AuthenticodeFacts::Signer), session_writable))
+    Ok(signer.map(AuthenticodeFacts::Signer))
 }
 
 pub(in crate::platform::windows) fn installed_file_principal(
@@ -910,6 +948,12 @@ fn read_inventory(
         return Err(IdentityError::ReadingUnavailable);
     }
     let mut inventory = IdentityInventory::default();
+    let mut logon = HeldLogon::new(if listing.is_some() {
+        // A list that runs out of time keeps the apps it has read by then.
+        Recheck::EachProgram
+    } else {
+        Recheck::AtEnd
+    });
     let mut windows = BTreeMap::<u32, Vec<WindowIdentityFacts>>::new();
     let numbers = read_fact(desk_step!(
         "running.EnumDesktopWindows",
@@ -1000,9 +1044,9 @@ fn read_inventory(
         );
         let identity = match desk_step!(
             "running.read_identity",
-            owner_identity(&process, deadline, || read_classic_identity(
-                &process, pid, deadline
-            ))
+            owner_identity(&process, deadline, &mut logon, |logon| {
+                read_classic_identity(&process, pid, deadline, logon)
+            })
         ) {
             Ok(identity) => identity,
             Err(IdentityError::Package { refusal, claimed }) => {
@@ -1078,6 +1122,10 @@ fn read_inventory(
             }
         }
     }
+    desk_step!(
+        "running.console_logon_recheck",
+        logon.finish(ConsoleLogon::recheck)
+    )?;
     remaining(deadline)?;
     Ok(inventory)
 }
@@ -1200,6 +1248,15 @@ pub(in crate::platform::windows) use tests::ImageFixture;
 mod tests {
     use super::*;
     use std::io::Write;
+
+    fn read_image(file: &LockedImageFile, deadline: Instant) -> Result<ReadImage, IdentityError> {
+        read_image_with(
+            file,
+            &mut ImageHash::default(),
+            || Instant::now() < deadline,
+            ImageStamp::read,
+        )
+    }
 
     pub(in crate::platform::windows) struct ImageFixture(pub PathBuf);
 

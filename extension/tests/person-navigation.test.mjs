@@ -127,6 +127,23 @@ test("a page the person opened by clicking on the landing page counts", async ()
   }
 });
 
+test("Back or the address bar counts even if the site only swaps its view", async () => {
+  for (const event of ["onHistoryStateUpdated", "onReferenceFragmentUpdated"]) {
+    const afterChange = (transitionQualifiers, frameId = 0) => clickThenRead(async (page, f) => {
+      await page.open(B, byClick);
+      f.chrome.webNavigation[event].emit({ tabId: 2, frameId, url: `${B}#view`, documentId: `document ${B}`,
+        timeStamp: Date.now(), transitionType: "link", transitionQualifiers });
+    });
+    for (const qualifiers of [["forward_back"], ["from_address_bar"], ["client_redirect", "forward_back"]]) {
+      assert.deepEqual(await afterChange(qualifiers), { counted: 1, cause: "navigation.main" }, `${event} ${qualifiers}`);
+    }
+    // The page's own pushState, a link to an anchor, and a child frame's history.
+    for (const [qualifiers, frameId] of [[[], 0], [["client_redirect"], 0], [["forward_back"], 7]]) {
+      assert.deepEqual(await afterChange(qualifiers, frameId), { counted: 0, cause: undefined }, `${event} ${qualifiers} ${frameId}`);
+    }
+  }
+});
+
 test("a script navigation counts if nothing watched the landing page for a while", async () => {
   assert.deepEqual(await clickThenRead(async (page, f) => {
     const inject = f.chrome.scripting.executeScript;

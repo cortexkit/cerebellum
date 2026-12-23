@@ -37,7 +37,7 @@ pub(crate) const ORGANIZER_READ_ONLY: &str =
 pub(super) const NO_CHATS: &str = "No chats yet.";
 /// Shown on the settings page below an address that matches no contact, so a
 /// sender whose address is a name can't be taken for a contact.
-pub(super) const NOT_IN_CONTACTS: &str = "Not in Contacts";
+pub(super) const NO_MATCHING_CONTACT: &str = "No matching contact";
 /// The option covering every chat, as the Messages helper labels it.
 const ALL_CHATS: &str = "All chats";
 

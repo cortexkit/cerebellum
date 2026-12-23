@@ -23,7 +23,7 @@ impl PeerScope {
         let mut reply = refusal("landing_site_not_authorized");
         match self {
             Self::Unknown => {
-                reply["remedy"] = json!("The connected address is unknown. Ask the person to reload the CortexKit Chrome extension and then reload the page, or ask them to approve the site itself.");
+                reply["remedy"] = json!("The connected address is unknown. Ask the person to reload the Alfonso extension in Chrome and then reload the page, or ask them to approve the site itself.");
             }
             Self::NonPublic => {
                 reply["remedy"] = json!("All public sites does not cover this document. Ask the person to approve the site itself.");

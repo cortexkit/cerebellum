@@ -64,6 +64,7 @@ struct Shared {
     route_evidence: cerebellum_computer::platform::input_route::InputRouteEvidence,
     image_frontmost: Arc<std::sync::atomic::AtomicU32>,
     image_front_requests: Vec<u32>,
+    menu_open: bool,
 }
 
 impl Shared {
@@ -93,6 +94,7 @@ impl Shared {
             route_evidence: Default::default(),
             image_frontmost: Arc::new(std::sync::atomic::AtomicU32::new(OTHER_APPLICATION_PID)),
             image_front_requests: Vec::new(),
+            menu_open: false,
         }))
     }
 }
@@ -374,6 +376,10 @@ impl PlatformDriver for SyntheticDriver {
     /// replies asserted here carry no unknown-lock disclosure.
     fn session_locked(&self) -> Option<bool> {
         Some(false)
+    }
+
+    fn menu_is_open(&self, _pid: u32) -> bool {
+        self.0.lock().unwrap().menu_open
     }
 
     fn observe_input(
@@ -913,7 +919,7 @@ fn the_session_floor_holds_every_chord_this_test_names() {
         SyntheticKeyModifiers,
         SyntheticKey,
         &str,
-    ); 11] = [
+    ); 13] = [
         (
             BlockedChordPlatform::MacOs,
             mods(true, true, false, false, false),
@@ -955,6 +961,18 @@ fn the_session_floor_holds_every_chord_this_test_names() {
             mods(true, false, true, true, false),
             SyntheticKey::Backspace,
             "empty_trash",
+        ),
+        (
+            BlockedChordPlatform::MacOs,
+            mods(false, true, false, false, false),
+            SyntheticKey::F2,
+            "menu_focus",
+        ),
+        (
+            BlockedChordPlatform::MacOs,
+            mods(false, true, false, false, false),
+            SyntheticKey::F8,
+            "menu_focus",
         ),
         (
             BlockedChordPlatform::Windows,
@@ -1973,6 +1991,58 @@ async fn background_modifier_chords_refuse_without_takeover_and_post_nothing() {
         carrier.questions().is_empty(),
         "refusal must not silently request takeover"
     );
+}
+
+/// An open menu stops every kind of keyboard action before the application is
+/// brought forward or its focus read, with and without a takeover grant, and a
+/// person's approval of the application changes nothing about it.
+#[tokio::test]
+async fn an_open_menu_refuses_every_key_but_escape_before_anything_is_fronted() {
+    let clock = FakeClock::new();
+    for frontmost in [true, false] {
+        let shared = Shared::handle();
+        shared.lock().unwrap().menu_open = true;
+        let desk = if frontmost {
+            focused_text_desk()
+        } else {
+            background_chord_without_semantic_selection()
+        };
+        // Which element has focus can't be read here, as in an open menu.
+        desk.state().focus = DeskFocus::Unreadable;
+        let plane = plane_on(&shared, &desk, true);
+        let management = granted_management().await;
+        grant_takeover(&management).await;
+        for (name, arguments) in [
+            ("computer.keys", keys_request(&["left_arrow"])),
+            ("computer.keys", keys_request(&["return"])),
+            ("computer.keys", keys_request(&["a"])),
+            ("computer.keys", keys_request(&["command", "a"])),
+            ("computer.keys", keys_request(&["command", "k"])),
+            ("computer.type", type_request()),
+        ] {
+            let reply = with_terminal(
+                name,
+                serve(&plane, name, arguments.clone(), &management, &clock),
+            )
+            .await;
+            assert_eq!(reply["outcome"], "dispatch_failed", "{arguments}: {reply}");
+            assert_eq!(reply["reason"], "menu_open", "{arguments}: {reply}");
+            assert_not_dispatched(&reply);
+            assert_eq!(reply["fronting"], Value::Null, "{arguments}: {reply}");
+            assert_eq!(dispatched_calls(&shared), [], "{arguments}");
+        }
+        let escape = serve(
+            &plane,
+            "computer.keys",
+            keys_request(&["escape"]),
+            &management,
+            &clock,
+        )
+        .await;
+        assert_eq!(escape["outcome"], "delivery_unconfirmed", "{escape}");
+        assert_eq!(dispatched_calls(&shared).len(), 1);
+        assert!(plane.result_schema_findings().is_empty());
+    }
 }
 
 async fn grant_takeover(management: &Arc<ManagementPlane>) {

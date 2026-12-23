@@ -199,3 +199,30 @@ fn takeover_refuses_the_keyboard_only_probe_before_any_payload() {
         "only the two harmless liveness probes were attempted"
     );
 }
+
+#[test]
+fn takeover_refuses_a_held_button_as_soon_as_the_observer_runs() {
+    let posted = Arc::new(AtomicUsize::new(0));
+    let mut watcher = SeizeWatcher::new(50);
+    let refused = start_observer(&mut watcher, || {
+        Some(NativeObserver::held_button_for_test(Arc::clone(&posted)))
+    });
+    let Err(DriverError::ObservedDispatchAborted(abort)) = refused else {
+        panic!("a button the person holds must stop the takeover before it reads the target");
+    };
+    assert_eq!(abort.reason, AbortReason::UserSeizedControl);
+    assert_eq!(posted.load(Ordering::Relaxed), 0);
+
+    let mut watcher = SeizeWatcher::new(50);
+    let Err(DriverError::ObservedDispatchAborted(abort)) = start_observer(&mut watcher, || None)
+    else {
+        panic!("a takeover needs its observer");
+    };
+    assert_eq!(abort.reason, AbortReason::ObserverUnavailable);
+
+    let mut watcher = SeizeWatcher::new(50);
+    assert!(start_observer(&mut watcher, || {
+        Some(NativeObserver::keyboard_only_probe_for_test(posted))
+    })
+    .is_ok());
+}

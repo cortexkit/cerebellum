@@ -19,6 +19,7 @@ mod inner;
 
 pub(crate) use plane::CommitRefusals;
 pub(super) use plane::{plane_consent_context, PlaneCall, PlaneDispatch, SeamOutcome};
+pub(crate) use reply::guest_text;
 pub(super) use reply::{grant_required, refusal, Failure, Progress};
 
 #[cfg(all(test, ability_package_host_reviewed, not(feature = "test-support")))]

@@ -9,8 +9,8 @@
 
 use super::console_logon::ConsoleLogon;
 use super::{
-    current_generation, image_name, remaining, IdentityError, LiveIdentity, PackagePublisher,
-    HELD_CATALOG_PROVEN,
+    current_generation, image_name, remaining, HeldLogon, IdentityError, LiveIdentity,
+    PackagePublisher, Recheck, HELD_CATALOG_PROVEN,
 };
 use crate::platform::windows::identity::bounded::{
     frame_host, reprove_until, runs_frame_host_until, RecordReads, Worker,
@@ -33,6 +33,7 @@ use std::time::Instant;
 pub(super) fn read(
     limited: &RetainedProcessHandle,
     deadline: Instant,
+    logon: &mut HeldLogon<ConsoleLogon>,
 ) -> Result<Option<LiveIdentity>, IdentityError> {
     let packaged = desk_step!("package.GetPackageFullName", limited.package_full_name())
         .map_err(|_| IdentityError::ReadingUnavailable)?
@@ -51,6 +52,7 @@ pub(super) fn read(
     let mut reads = LiveReads {
         limited,
         deadline,
+        logon,
         handle: None,
     };
     let result = verify_package(&mut reads);
@@ -103,8 +105,8 @@ const RECORDS: RecordReads = RecordReads {
 /// Reads for an action's proofs only: of its packaged program, and of the
 /// frame host around a packaged app's window. A list of the running apps that
 /// is being read at the same moment occupies another worker, so it can't make
-/// an approved action fail.
-static ACTION_WORKER: Worker = Worker::new();
+/// an approved action wait.
+static ACTION_WORKER: Worker = Worker::refusing_behind_abandoned();
 
 /// Prove a packaged process again on the handle an action is about to use. The
 /// caller keeps that handle until the action is done. A process without a
@@ -113,7 +115,8 @@ static ACTION_WORKER: Worker = Worker::new();
 /// Returns by `deadline` even when the package service or a file open hangs. A
 /// reading left behind holds no handle of the process, and its result is
 /// dropped. While it hangs, every further proof of a packaged app or of its
-/// frame is refused.
+/// frame is refused at once; behind a reading that is still in time, a proof
+/// waits.
 pub(in crate::platform::windows) fn reprove(
     process: &RetainedProcessHandle,
     deadline: Instant,
@@ -124,6 +127,7 @@ pub(in crate::platform::windows) fn reprove(
             &mut LiveReads {
                 limited: process,
                 deadline,
+                logon: &mut HeldLogon::new(Recheck::EachProgram),
                 handle: None,
             },
             RECORDS,
@@ -161,7 +165,8 @@ fn frame_host_names(process: &RetainedProcessHandle) -> Option<(String, String)>
 /// A reading that fails proves nothing and answers no.
 ///
 /// Returns by `deadline` even when a file open hangs, under the same rules as
-/// [`reprove`]: running out of time, or finding the worker occupied, is a no.
+/// [`reprove`]: running out of time, or finding the worker held by a reading
+/// that ran out of time, is a no.
 pub(super) fn runs_system_frame_host(process: &RetainedProcessHandle, deadline: Instant) -> bool {
     frame_host_names(process).is_some_and(|(start, system32)| {
         runs_frame_host_until(start, system32, RECORDS, &ACTION_WORKER, deadline)
@@ -242,6 +247,7 @@ fn read_registration(full_name: &str) -> Result<Registration, PackageCheckError>
 struct LiveReads<'a> {
     limited: &'a RetainedProcessHandle,
     deadline: Instant,
+    logon: &'a mut HeldLogon<ConsoleLogon>,
     handle: Option<HandlePackage>,
 }
 
@@ -316,12 +322,19 @@ impl PackageReads for LiveReads<'_> {
 
     fn console_logon(&mut self) -> Result<(), PackageCheckError> {
         time_left(self.deadline)?;
-        let logon = desk_step!(
-            "package.ConsoleLogon::read",
-            ConsoleLogon::read(self.deadline, HELD_CATALOG_PROVEN)
+        let deadline = self.deadline;
+        desk_step!(
+            "package.console_logon",
+            self.logon
+                .get(|| ConsoleLogon::read(deadline, HELD_CATALOG_PROVEN))
+                .map(drop)
         )
         .map_err(check_error)?;
-        desk_step!("package.ConsoleLogon::recheck", logon.recheck()).map_err(check_error)
+        desk_step!(
+            "package.console_logon_recheck",
+            self.logon.after_program(ConsoleLogon::recheck)
+        )
+        .map_err(check_error)
     }
 }
 
@@ -340,7 +353,11 @@ pub(super) fn trace_window_owners(numbers: &[u32], deadline: Instant) {
         match window_owner(number) {
             Ok((pid, _)) if seen.insert(pid) => match retain_process_handle_for_image(pid) {
                 Ok(process) => {
-                    let _ = read(&process, deadline);
+                    let _ = read(
+                        &process,
+                        deadline,
+                        &mut HeldLogon::new(Recheck::EachProgram),
+                    );
                 }
                 Err(error) => desk_note!(
                     "running.package_owner",

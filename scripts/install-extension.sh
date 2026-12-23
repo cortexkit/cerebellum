@@ -44,7 +44,7 @@ fi
 source_dir="$(cd -- "$source_dir" && pwd -P)"
 for required in manifest.json revision.mjs native.mjs service-worker.mjs; do
   if [[ ! -f "$source_dir/$required" ]]; then
-    printf 'refused: %s has no %s, so it is not a CortexKit extension directory. Nothing was written.\n' "$source_dir" "$required" >&2
+    printf 'refused: %s has no %s, so it is not an Alfonso extension directory. Nothing was written.\n' "$source_dir" "$required" >&2
     exit 1
   fi
 done
@@ -111,6 +111,6 @@ if ! mv "$staging" "$dest"; then
   exit 1
 fi
 
-printf 'Installed CortexKit extension %s (contract revision %s) into %s.\n' "$version" "$revision" "$dest"
+printf 'Installed the Alfonso extension %s (contract revision %s) into %s.\n' "$version" "$revision" "$dest"
 printf 'Ask the person to reload it in chrome://extensions (Load unpacked from this directory the first time).\n'
 finished=1

@@ -181,7 +181,7 @@ async fn full_size_once_card_waits_over_adapter_budget_then_sends_exact_preview_
     assert_eq!(reply["result"]["status"], "sent", "{reply}");
     assert_eq!(send(&f, &input).await, reply);
     assert_eq!(fake.steps().iter().filter(|&&s| s == AddTo).count(), 50);
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
     evidence(&fake, true, true);
     assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
     assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
@@ -212,9 +212,10 @@ async fn old_route_or_insufficient_budget_cannot_file_a_card() {
 
 #[tokio::test]
 async fn the_filing_reserve_counts_each_recipient_event() {
-    // Both calls have plenty of wall time. Spending eight seconds in a read
-    // leaves budget for a two-recipient send, but not for 50 recipient writes.
-    let read = Change::Spend(Duration::from_secs(8));
+    // Both calls have plenty of wall time. Spending this much in a read leaves
+    // budget for a two-recipient send, but not for 50 recipient writes. Those
+    // share a limit, so the two reserves are only one second apart.
+    let read = Change::Spend(Duration::from_millis(10_900));
     let fake = fake_at(Accounts, read);
     let f = rig_for(&fake, true);
     let (waiting, approval) = scripted_file(&f);
@@ -225,7 +226,7 @@ async fn the_filing_reserve_counts_each_recipient_event() {
         .send(requester_approve(&card, "local-desktop.json"))
         .unwrap();
     assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
 
     let fake = fake_at(Accounts, read);
     let f = rig_for(&fake, true);
@@ -400,7 +401,7 @@ async fn after_approval_rule_changes_preserve_the_decision_but_live_blocks_preve
         );
         assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
         assert_eq!(f.service.methods(), [REQUEST, AWAIT]);
-        writes(&fake, usize::from(issued), usize::from(!issued));
+        writes(&fake, usize::from(issued));
         evidence(&fake, issued || stage == FinalReadBack, issued);
         assert_audit(&f, outcome, card["requester_ref"].as_str()).await;
     }

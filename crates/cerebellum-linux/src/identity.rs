@@ -69,21 +69,6 @@ impl VerifiedApp {
     pub fn generation_evidence(&self) -> String {
         generation_evidence(self.generation, self.exe_device, self.exe_inode)
     }
-
-    pub fn display_name(&self, registered_name: Option<&str>) -> String {
-        let name = registered_name.map(str::to_owned).unwrap_or_else(|| {
-            self.path
-                .file_name()
-                .unwrap_or(self.path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        });
-        if self.subject.starts_with("sha256:") {
-            format!("{name} ({}; no supported package manager has a verified record of this image; permission is tied to its image digest)", self.path.display())
-        } else {
-            name
-        }
-    }
 }
 
 pub fn is_subject(target: &str) -> bool {

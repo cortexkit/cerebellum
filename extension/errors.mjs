@@ -1,8 +1,10 @@
 export class Refusal extends Error {
-  constructor(reason, remedy = "read again", detail = {}) {
+  // Give a remedy only when it says more than the reason alone. For every other
+  // refusal, cerebellum has one sentence per reason in its own table.
+  constructor(reason, remedy, detail = {}) {
     super(reason);
     this.reason = reason;
-    this.detail = { ...(remedy === null ? {} : { remedy }), ...detail };
+    this.detail = { ...(remedy ? { remedy } : {}), ...detail };
   }
 }
 

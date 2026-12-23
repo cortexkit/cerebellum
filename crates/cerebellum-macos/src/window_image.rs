@@ -908,6 +908,28 @@ pub(super) fn visibility_displays() -> Option<Vec<crate::window_visibility::Rect
     )
 }
 
+/// Count only this process's on-screen window-server entries, without capture,
+/// ScreenCaptureKit enumeration, or any permission-requesting API.
+#[cfg(feature = "desk-probe")]
+pub fn pointer_probe_own_window_count() -> Option<usize> {
+    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
+    // SAFETY: CoreGraphics documents this array as string-keyed dictionaries.
+    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
+    let own_pid = f64::from(std::process::id());
+    Some(
+        (0..windows.len())
+            .filter(|index| {
+                windows
+                    .get(*index)
+                    .and_then(|window| window.get(&CFString::from_static_str("kCGWindowOwnerPID")))
+                    .and_then(|value| value.downcast::<CFNumber>().ok())
+                    .and_then(|value| value.as_f64())
+                    == Some(own_pid)
+            })
+            .count(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,26 +1026,4 @@ mod tests {
         assert!(encode_scaled_jpeg(&[0; 12], 2, 2, 1, 1).is_err());
         assert!(encode_scaled_jpeg(&[0; 16], 2, 2, 0, 1).is_err());
     }
-}
-
-/// Count only this process's on-screen window-server entries, without capture,
-/// ScreenCaptureKit enumeration, or any permission-requesting API.
-#[cfg(feature = "desk-probe")]
-pub fn pointer_probe_own_window_count() -> Option<usize> {
-    let windows = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
-    // SAFETY: CoreGraphics documents this array as string-keyed dictionaries.
-    let windows: &CFArray<CFDictionary<CFString, CFType>> = unsafe { windows.cast_unchecked() };
-    let own_pid = f64::from(std::process::id());
-    Some(
-        (0..windows.len())
-            .filter(|index| {
-                windows
-                    .get(*index)
-                    .and_then(|window| window.get(&CFString::from_static_str("kCGWindowOwnerPID")))
-                    .and_then(|value| value.downcast::<CFNumber>().ok())
-                    .and_then(|value| value.as_f64())
-                    == Some(own_pid)
-            })
-            .count(),
-    )
 }

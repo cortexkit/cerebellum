@@ -102,6 +102,16 @@ impl ProductionLaunchService {
         let ready = match result {
             Ok(ready) => ready,
             Err(error) => {
+                use crate::browser_launch::diagnostics::Stage;
+                let stage = if refusal.get().is_some()
+                    && matches!(
+                        error,
+                        AttestedReadinessError::AttestedLaunch(AttestedLaunchError::SpawnFailed)
+                    ) {
+                    Stage::BEFORE_SPAWN
+                } else {
+                    Stage::from(&error)
+                };
                 let cancelled = matches!(
                     error,
                     AttestedReadinessError::Readiness(LaunchReadinessError::Cancelled)
@@ -124,14 +134,14 @@ impl ProductionLaunchService {
                     journal
                         .finish_windows_failed_launch(&holder, attempt)
                         .map_err(|_| {
-                            if image.automatic.is_some() {
+                            stage.refusal(if image.automatic.is_some() {
                                 json!({"outcome": "cleanup_failure", "stage": "record_terminalization"})
                             } else {
                                 internal_failure_reply("journal_finalization")
-                            }
+                            })
                         })?;
                 }
-                return Err(if cancelled {
+                return Err(stage.refusal(if cancelled {
                     rollback_failure.map_or_else(
                         || Refusal::Cancelled.as_json(),
                         |stage| json!({"outcome": "cleanup_failure", "stage": stage.as_str()}),
@@ -140,7 +150,7 @@ impl ProductionLaunchService {
                     automatic_launch_refusal(error, refusal.get())
                 } else {
                     map_readiness_error(error)
-                });
+                }));
             }
         };
         let Some(commitment) =

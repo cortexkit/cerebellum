@@ -156,3 +156,49 @@ fn windows_image_mapping_observes_an_in_place_write_to_a_running_image() {
     assert_eq!(mapping, ImageMappingReading::SameFile(identity));
     println!("same-object append permitted; class 44 after append: {mapping:?}");
 }
+
+#[test]
+fn windows_the_change_number_tells_a_write_whose_times_were_set_back() {
+    use cerebellum_windows::{file_change_number, file_change_time, set_file_times};
+    use std::os::windows::fs::MetadataExt;
+
+    let (fixture, original) = running_image();
+    // Overwriting needs more access than appending, and the reviewed hosts
+    // refuse it for a running image. Write to a copy that nothing maps.
+    let running = fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0x7)
+        .open(&original);
+    println!("open a running image to overwrite it: {running:?}");
+    drop(running);
+    let copy = fixture.dir.join("copy.exe");
+    fs::copy(&original, &copy).unwrap();
+    let facts = || {
+        let locked = lock_image_file(&copy).unwrap();
+        let file = locked.read_only_handle();
+        let metadata = file.metadata().unwrap();
+        (
+            (
+                metadata.len(),
+                metadata.last_write_time(),
+                file_change_time(file).unwrap(),
+            ),
+            file_change_number(file).unwrap(),
+        )
+    };
+    let (stamp, number) = facts();
+    if number == 0 {
+        println!("not measured: this volume keeps no change journal");
+        return;
+    }
+    assert_eq!(facts(), (stamp, number), "reading the file changed it");
+
+    let mut file = fs::OpenOptions::new().write(true).open(&copy).unwrap();
+    file.write_all(b"MZ").unwrap();
+    file.sync_all().unwrap();
+    set_file_times(&file, stamp.1 as i64, stamp.2).unwrap();
+    drop(file);
+    let (after, new_number) = facts();
+    assert_eq!(after, stamp, "the stamp alone shows the write");
+    assert_ne!(new_number, number, "the write left no change number");
+}

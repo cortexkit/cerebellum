@@ -84,6 +84,12 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         // refused by name instead of falling through to the misleading
         // "--subc is required" error.
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        #[cfg(target_os = "macos")]
+        if let Some(exit) =
+            cerebellum::preflight_entry(&args).or_else(|| cerebellum::keyboard_layout_entry(&args))
+        {
+            return Ok(exit);
+        }
         let routed_to_doctor = args.first().is_some_and(|arg| arg == "doctor");
         if !routed_to_doctor {
             if args.iter().any(|arg| arg == "--help" || arg == "-h") {

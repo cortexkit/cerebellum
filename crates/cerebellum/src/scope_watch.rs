@@ -90,10 +90,13 @@ const BROKER_RESYNC_FINAL_PROBE: Duration = Duration::from_millis(50);
 pub const MAX_CONTROL_REQUESTS_IN_FLIGHT: usize = 64;
 
 /// Module-originated channel-0 correlations are partitioned by request family.
-/// Each discriminant starts a range and ends the preceding one.
+/// Each discriminant starts a range and ends the preceding one. An answer is
+/// matched to its request by number alone, so two families must never share one.
 #[repr(u64)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CorrelationRange {
+    /// Requests that open or close the permission guide.
+    PermissionSetup = 1 << 36,
     Scope = 1 << 40,
     Claim = 1 << 48,
     Launch = 1 << 52,
@@ -104,6 +107,7 @@ pub(crate) enum CorrelationRange {
 impl CorrelationRange {
     const fn last(self) -> u64 {
         match self {
+            Self::PermissionSetup => Self::Scope as u64 - 1,
             Self::Scope => Self::Claim as u64 - 1,
             Self::Claim => Self::Launch as u64 - 1,
             Self::Launch => Self::Config as u64 - 1,
@@ -1184,6 +1188,7 @@ mod tests {
     #[test]
     fn correlation_boundary_preserves_all_first_values() {
         for (range, first) in [
+            (CorrelationRange::PermissionSetup, 1 << 36),
             (CorrelationRange::Scope, 1 << 40),
             (CorrelationRange::Claim, 1 << 48),
             (CorrelationRange::Launch, 1 << 52),
@@ -1193,6 +1198,25 @@ mod tests {
             let correlations = Correlations::new(range);
             assert_eq!(correlations.allocate(), Some(first));
             assert_eq!(correlations.allocate(), Some(first + 1));
+        }
+    }
+
+    #[test]
+    fn no_two_correlation_ranges_overlap() {
+        use CorrelationRange::{Claim, Config, Launch, Operator, PermissionSetup, Scope};
+        let all = [PermissionSetup, Scope, Claim, Launch, Config, Operator];
+        for (index, range) in all.into_iter().enumerate() {
+            // A new range does not compile here until it is added to `all`.
+            match range {
+                PermissionSetup | Scope | Claim | Launch | Config | Operator => {}
+            }
+            assert!(range as u64 <= range.last(), "{range:?} is empty");
+            for other in &all[index + 1..] {
+                assert!(
+                    range.last() < *other as u64 || other.last() < range as u64,
+                    "{range:?} and {other:?} share numbers"
+                );
+            }
         }
     }
 

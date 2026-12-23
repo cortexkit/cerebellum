@@ -1845,7 +1845,7 @@ impl CaptureModule {
                     if (call.cancelled)() {
                         return record.ended("cancelled", None);
                     }
-                    return record.refused("capture_consent_not_given", json!({"reason":"question_withdrawn", "remedy":"retry this call to ask again"}));
+                    return record.refused("capture_consent_not_given", json!({"reason":"question_withdrawn", "remedy":"The question to the person was taken back before they answered, so nothing was done. Call again to ask once more."}));
                 }
                 if answer.taken_approval {
                     *taken = Some(answer.clone());

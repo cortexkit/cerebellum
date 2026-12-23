@@ -186,6 +186,8 @@ impl Storage {
             Self::Unavailable => return Err(Error::Unavailable.into()),
             Self::Filesystem { path, floor, .. } => (path, floor),
         };
+        crate::permission_files::check(path).map_err(|_| Error::Unavailable)?;
+        crate::permission_files::check(&pending_path(path)).map_err(|_| Error::Unavailable)?;
         if !present {
             // Until the empty store is durable, a missing file still means
             // fresh state. After the floor is raised it means data was lost.
@@ -229,19 +231,19 @@ fn pending_path(path: &Path) -> PathBuf {
 }
 
 fn has_file(path: &Path) -> Result<bool, Error> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Ok(_) => Err(Error::Unavailable),
+    match crate::permission_files::open(path) {
+        Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(_) => Err(Error::Unavailable),
     }
 }
 
 fn read_document(path: &Path) -> Result<Option<Vec<Rule>>, Error> {
-    if !has_file(path)? {
-        return Ok(None);
-    }
-    let bytes = fs::read(path).map_err(|_| Error::Unavailable)?;
+    let bytes = match crate::permission_files::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(Error::Unavailable),
+    };
     let document: Document<Vec<Rule>> =
         serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
     let mut ids = HashSet::new();
@@ -281,6 +283,7 @@ fn restore(
 }
 
 fn publish(path: &Path, rules: &[Rule], boundary: Boundary) -> Result<(), ReplaceError> {
+    crate::permission_files::check(path).map_err(ReplaceError::BeforeRename)?;
     check_fault(path, boundary, Stage::Before).map_err(ReplaceError::BeforeRename)?;
     let bytes = serde_json::to_vec_pretty(&Document {
         version: FORMAT.version,
@@ -291,6 +294,7 @@ fn publish(path: &Path, rules: &[Rule], boundary: Boundary) -> Result<(), Replac
 }
 
 fn clear_pending(path: &Path, boundary: Boundary) -> io::Result<()> {
+    crate::permission_files::check(path)?;
     check_fault(path, boundary, Stage::Before)?;
     #[cfg(not(windows))]
     fs::remove_file(path)?;

@@ -820,10 +820,14 @@ async fn close_and_goodbye_release_without_closing_any_person_tab() {
             "allow_30m",
         )
         .await;
-    fixture.planes.user_browser.goodbye(Route {
+    let route = Route {
         channel: 1,
         epoch: 1,
-    });
+    };
+    fixture
+        .planes
+        .user_browser
+        .goodbye(route, ClaimRelease::RouteClosed);
     assert!(fixture
         .planes
         .user_browser

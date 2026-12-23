@@ -111,10 +111,14 @@ fn ordinary_review_keeps_the_installed_digest_and_name_rules() {
     namespace["namespace"] = json!("demo_drafts");
     refused_value(&namespace, "", MemberUnknown);
     let reserved = "@cortexkit/ability-mail-drafts";
-    for name in BUILTIN_NAMES {
+    let address = "@cortexkit/ability-mail-address";
+    for name in BUILTIN_NAMES.into_iter().chain([address]) {
         ordinary["name"] = json!(name);
         refused_value(&ordinary, "/name", BuiltinName);
+        let bytes = serde_json::to_vec(&ordinary).unwrap();
+        refused(load_bytes(&bytes, MODULE.into()), "/name", BuiltinName);
     }
+    ordinary["name"] = json!(reserved);
     let bytes = serde_json::to_vec(&ordinary).unwrap();
     let temp = TestDir::new();
     refused(load_bytes(&bytes, MODULE.into()), "/name", BuiltinName);

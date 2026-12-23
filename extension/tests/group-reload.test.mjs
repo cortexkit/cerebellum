@@ -53,7 +53,7 @@ test("a toolbar click after a reload takes the tab back instead of splitting the
   await turn();
   assert.equal(f.chrome.tabData.get(2).groupId, -1);
   assert.equal(f.chrome.tabData.get(30).groupId, 7);
-  assert.equal(worker.tabs.group.id, 7);
+  assert.equal(worker.tabs.groups.latest().id, 7);
   assert.deepEqual([...worker.tabs.tabs.keys()], [30]);
   assert.deepEqual(groupChanges(f.chrome), [["ungroup", 2]]);
   worker.bridge.drop();
@@ -63,9 +63,9 @@ test("a toolbar click after a reload takes the tab back instead of splitting the
 test("a tab taken back before a reload stays taken back", async () => {
   const f = await setup();
   await f.tabs.join(1, "handed");
-  assert.deepEqual(f.chrome.localStore.agentGroupRecord.members, [2, 1]);
+  assert.deepEqual(f.chrome.localStore.agentGroupRecord.groups[0].members, [2, 1]);
   assert.equal(await f.tabs.toggle(1), false);
-  assert.deepEqual(f.chrome.localStore.agentGroupRecord.members, [2]);
+  assert.deepEqual(f.chrome.localStore.agentGroupRecord.groups[0].members, [2]);
   const reloaded = await reload(f.chrome);
   assert.equal((await reloaded.status()).length, 1);
   assert.deepEqual([...reloaded.tabs.tabs.keys()], [2]);
@@ -78,7 +78,7 @@ test("a group the person titled Agent is not adopted without a matching record",
     chrome.tabData.get(1).groupId = 9;
     if (record) chrome.localStore.agentGroupRecord = record;
     const reloaded = await reload(chrome);
-    assert.equal(reloaded.tabs.group, null);
+    assert.equal(reloaded.tabs.groups.latest(), null);
     assert.deepEqual(await reloaded.status(), []);
     assert.equal(chrome.localStore.agentGroupRecord, undefined, "a record that does not match is deleted");
     assert.deepEqual(groupChanges(chrome), [], "the person's group is left alone");
@@ -89,7 +89,7 @@ test("a group the person titled Agent is not adopted without a matching record",
     const f = await setup();
     Object.assign(f.chrome.groups.get(7), change);
     const reloaded = await reload(f.chrome);
-    assert.equal(reloaded.tabs.group, null);
+    assert.equal(reloaded.tabs.groups.latest(), null);
     assert.equal(f.chrome.localStore.agentGroupRecord, undefined);
   }
 });
@@ -103,7 +103,7 @@ test("after a browser start the stored group record adopts nothing", async () =>
   early.chrome.runtime.onStartup.emit();
   await first.tabs.ready;
   await turn();
-  assert.equal(first.tabs.group, null);
+  assert.equal(first.tabs.groups.latest(), null);
   assert.equal(first.tabs.tabs.size, 0);
   assert.equal(early.chrome.localStore.agentGroupRecord, undefined);
   assert.deepEqual(groupChanges(early.chrome), []);
@@ -120,7 +120,7 @@ test("after a browser start the stored group record adopts nothing", async () =>
   late.chrome.runtime.onStartup.emit();
   await turn();
   await turn();
-  assert.equal(second.tabs.group, null);
+  assert.equal(second.tabs.groups.latest(), null);
   assert.equal(second.tabs.tabs.size, 0);
   assert.equal(late.chrome.localStore.agentGroupRecord, undefined);
   assert.deepEqual(groupChanges(late.chrome), [], "the group itself is never changed");

@@ -81,7 +81,7 @@ test("a failed cleanup release still detaches and reports unconfirmed input", as
     if (args[2].type === "mousePressed") f.epochs.bump(2);
     return result;
   };
-  await assert.rejects(f.run(f.input(epoch)), { reason: "input_release_unconfirmed", detail: { remedy: "read again", input_dispatched: true } });
+  await assert.rejects(f.run(f.input(epoch)), { reason: "input_release_unconfirmed", detail: { input_dispatched: true } });
   assert.equal(f.agent.active.size, 0);
   assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 2);
 });
@@ -164,6 +164,44 @@ test("status checks each tab's membership once and still withholds other routes'
   assert.deepEqual(status.tabs.map(tab => tab.tab), [f.record.handle, handles[4], handles[5]]);
   assert.equal(status.tabs.some(tab => tab.tab === handles[3]), false);
   assert.equal(status.tabs.some(tab => "tabId" in tab), false, "Chrome tab ids stay inside the extension");
+});
+
+test("status names only the host of each tab's page", async () => {
+  const f = await setup();
+  const addresses = {
+    3: "https://person:secret@github.com/private/repo?q=token#part",
+    4: "http://localhost:3000/admin",
+    5: "about:blank",
+    6: "chrome://settings/passwords",
+    7: "file:///Users/person/tax.pdf",
+    8: "https://bücher.example:443/",
+  };
+  const handles = {};
+  for (const [id, url] of Object.entries(addresses)) {
+    f.chrome.tabData.set(+id, { id: +id, windowId: 3, groupId: -1, active: false, url, title: "Private title" });
+    handles[id] = (await f.tabs.join(+id, "handed")).handle;
+  }
+  const opened = await f.run({ version: 2, action: "open_tab", url: "https://docs.example:8443/start" });
+  const { tabs } = await f.run({ version: 2, action: "status" });
+  const site = handle => tabs.find(tab => tab.tab === handle).site;
+  assert.deepEqual(Object.keys(addresses).map(id => site(handles[id])), ["github.com", "localhost:3000", null, null, null, "xn--bcher-kva.example"]);
+  assert.equal(site(opened.tab), "docs.example:8443");
+  assert.doesNotMatch(JSON.stringify(tabs), /person|secret|private|token|part|admin|passwords|tax|title|start|\//i);
+});
+
+test("status leaves the site out when Chrome withholds the address", async () => {
+  const f = await setup();
+  // The person closed this site to the extension, so tabs.get gives no address
+  // although the frame list names a web page.
+  assert.equal((await f.chrome.webNavigation.getAllFrames({ tabId: 2 }))[0].url, "https://example.com/");
+  const row = { tab: f.record.handle, claimed: true, handed: true, interaction_epoch: 0 };
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [row]);
+  const frames = f.chrome.webNavigation.getAllFrames;
+  f.chrome.webNavigation.getAllFrames = async () => { throw new Error("No tab with id: 2."); };
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [row]);
+  f.chrome.webNavigation.getAllFrames = frames;
+  f.chrome.tabData.get(2).url = "https://example.com/";
+  assert.deepEqual((await f.run({ version: 2, action: "status" })).tabs, [{ ...row, site: "example.com" }]);
 });
 
 test("group withdrawal after a press sends only its matching cleanup release", async () => {
@@ -267,7 +305,7 @@ test("disconnect keeps handed tabs grouped and unclaimed for reconnect", async (
   assert.equal(f.agent.claims.size, 0);
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.tabs.tabs.get(2)?.kind, "handed");
-  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.group.id);
+  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
   f.agent.connect(51);
   const status = await f.run({ version: 2, action: "status" });
   assert.deepEqual(status.tabs, [{ tab: handle, claimed: false, handed: true, interaction_epoch: 0 }]);
@@ -280,7 +318,7 @@ test("disconnect keeps handed tabs grouped and unclaimed for reconnect", async (
   assert.equal(f.agent.claims.has(2), false);
 });
 
-test("goodbye keeps handed tabs grouped and lets a new route claim them", async () => {
+test("goodbye keeps handed tabs grouped for a new route and takes out the tabs it opened", async () => {
   const f = await setup();
   const handle = f.record.handle;
   const opened = await f.run({ version: 2, action: "open_tab" });
@@ -295,9 +333,9 @@ test("goodbye keeps handed tabs grouped and lets a new route claim them", async 
   assert.equal(f.agent.claims.size, 0);
   assert.equal(f.tabs.tabs.get(2)?.handle, handle);
   assert.equal(f.tabs.tabs.get(2)?.kind, "handed");
-  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.group.id);
-  assert.equal(f.chrome.tabData.get(openedId).groupId, f.tabs.group.id);
-  assert.notEqual(f.tabs.tabs.get(openedId)?.handle, opened.tab);
+  assert.equal(f.chrome.tabData.get(2).groupId, f.tabs.groups.latest().id);
+  assert.equal(f.chrome.tabData.get(openedId).groupId, -1);
+  assert.equal(f.tabs.tabs.has(openedId), false);
   const other = { channel: 9, epoch: 4 };
   assert.deepEqual((await f.run({ version: 2, action: "status" }, other)).tabs,
     [{ tab: handle, claimed: false, handed: true, interaction_epoch: 0 }]);
@@ -380,14 +418,14 @@ test("a cancelled in-flight press has only a matching cleanup release", async ()
   assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, 2);
 });
 
-test("close leaves every tab alive and returns handed tabs", async () => {
+test("close leaves every tab alive and takes handed and opened tabs out of the group", async () => {
   const f = await setup();
   const opened = await f.run({ version: 2, action: "open_tab" });
   await f.run({ version: 2, action: "close" });
   assert.equal(f.chrome.tabData.has(1), true);
   assert.equal(f.chrome.tabData.has(2), true);
   assert.equal(f.chrome.tabData.get(2).groupId, -1);
-  assert.equal([...f.chrome.tabData.values()].find(tab => tab.id >= 10).groupId, 7);
+  assert.equal([...f.chrome.tabData.values()].find(tab => tab.id >= 10).groupId, -1);
   await assert.rejects(f.tabs.resolve(opened.tab), { reason: "unknown_tab" });
 });
 

@@ -428,7 +428,7 @@ echo "assesses each file on its own first exec, so warm the PLACED copy on the"
 echo "deploy path: a multi-second first exec inside a supervisor health window"
 echo "reads as a failed start."
 echo
-echo "Then install the Chrome extension staged with this build, so the copy Chrome"
+echo "Then install the Alfonso extension staged with this build, so the copy Chrome"
 echo "runs speaks the same contract, and ask the person to reload it in"
 echo "chrome://extensions:"
 echo "    scripts/install-extension.sh $STAGE/extension"

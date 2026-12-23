@@ -1,3 +1,5 @@
+use cerebellum_computer::capture::CaptureBackend;
+use cerebellum_computer::platform::PlatformDriver;
 use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::Value;
 
@@ -11,7 +13,14 @@ use cerebellum_computer::dispatch::{WaitEvidence, WaitOutcome, WaitResult};
 #[cfg(windows)]
 use cerebellum_computer::platform::AccessibilityReadbackAttribute;
 
-impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B, R, T, S, D> {
+impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
+where
+    B: CaptureBackend + Send + 'static,
+    R: Redactor + Send + 'static,
+    T: SeverityTaxonomy + Send + 'static,
+    S: JournalStorage + Send + 'static,
+    D: PlatformDriver + 'static,
+{
     pub(super) async fn unqueued_platform_precheck(
         &self,
         capability: Servable,
@@ -51,6 +60,11 @@ impl<B, R: Redactor, T: SeverityTaxonomy, S: JournalStorage, D> ComputerPlane<B,
         let parsed = parse_wait_request(arguments).ok()?;
         if parsed.predicate.readback_attribute() != AccessibilityReadbackAttribute::Value {
             return None;
+        }
+        // This answer comes before the call's own lock check, so it asks first:
+        // a locked screen is the reason to give, as for every other call.
+        if self.session_locked() == Some(true) {
+            return Some(super::screen_locked_reply());
         }
         Some(wait_wire_reply(WaitResult {
             outcome: WaitOutcome::Indeterminate,

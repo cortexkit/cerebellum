@@ -45,6 +45,9 @@ pub(super) fn execute(
     epoch: u64,
     plan: &Value,
 ) -> Result<(Value, bool), String> {
+    if let Some(answer) = redraw_on_focus::before(state, epoch, plan) {
+        return answer;
+    }
     let navigates = has_step(plan, |step| step["method"] == "Page.navigate");
     if navigates && state.error_page.is_some() {
         // No observer can answer on an error page, so a plan that names a
@@ -69,6 +72,7 @@ pub(super) fn execute(
         }
     }
     let (mut reply, input) = super::execute(state, route, epoch, plan)?;
+    redraw_on_focus::after(state, plan);
     if let Some(FailedLoad { cause, url }) = &state.error_page {
         if plan["action"] == "cdp" {
             reply["observer_available"] = json!(false);

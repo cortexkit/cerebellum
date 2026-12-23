@@ -136,7 +136,8 @@ mod program_names;
 mod raw_input;
 #[cfg(windows)]
 pub use raw_input::{
-    performance_counter, performance_frequency, RawInputKeys, RawInputReadings, RawInputSink,
+    last_raw_input_tick, performance_counter, performance_frequency, raw_input_key_down,
+    DesktopNotice, RawInputKeys, RawInputReadings, RawInputSink,
 };
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
@@ -210,8 +211,10 @@ pub use devtools_pipe::{
 };
 #[cfg(windows)]
 pub use dll_search::search_dlls_in_system32_only;
+#[cfg(all(windows, debug_assertions))]
+pub use file_identity::set_file_times;
 #[cfg(windows)]
-pub use file_identity::{file_change_time, file_identity, FileIdentity};
+pub use file_identity::{file_change_number, file_change_time, file_identity, FileIdentity};
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
 #[cfg(all(windows, debug_assertions))]

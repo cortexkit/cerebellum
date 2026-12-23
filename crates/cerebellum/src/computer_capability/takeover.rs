@@ -30,6 +30,10 @@
 
 use std::sync::Arc;
 
+use cerebellum_computer::app_state::pointer_sensitivity::{
+    pointed_element_sensitivity, pointer_target_sensitivity, PointerTargetRefusal,
+    FORBIDDEN_MENU_COMMAND_STEP,
+};
 use cerebellum_computer::app_state::session::RegisteredImage;
 use cerebellum_computer::app_state::source::{AppStateSource, HitScope};
 use cerebellum_computer::audit::ComputerCapability;
@@ -242,6 +246,18 @@ fn nothing_identifiable_at_point() -> Value {
         "remedy": "no application could be identified under that point, so nothing was \
                    posted; read the state again and choose a point inside a window",
     })
+}
+
+/// The refusal for a point on a menu command that is never pressed. The
+/// published result schema of the takeover actions has no `blocked_menu_item`
+/// outcome, and a reply outside its schema is withheld. So the outcome is
+/// `target_not_frontmost`, and `blocked_menu_item`, which a press on the
+/// element answers as its outcome, is the reason.
+fn forbidden_menu_command(title: Option<&str>) -> Value {
+    let mut refusal = super::element_actions::blocked_menu_item_reply(title);
+    refusal["reason"] = refusal["outcome"].take();
+    refusal["outcome"] = json!("target_not_frontmost");
+    refusal
 }
 
 fn out_of_bounds(image: &RegisteredImage) -> Value {
@@ -461,7 +477,7 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
             "reason": "target_focus_mismatch",
             "remedy": NOT_FRONTMOST_REMEDY,
         }),
-        DispatchError::AuditUnavailable => json!({
+        DispatchError::AuditUnavailable { .. } => json!({
             "outcome": "audit_unavailable",
             "remedy": "the action's journal record could not be written; read the state to \
                        see whether anything happened before acting again",
@@ -512,13 +528,13 @@ fn linux_pointer_refusal(refusal: &DispatchError) -> Value {
             "effect_status": "effect_indeterminate",
             "posts_returned": posts_returned,
             "detail": {"reason": pointer::UNVERIFIABLE, "dispatched": true, "step": "release", "held_state": held_state},
-            "remedy": with_held_warning("read the state before retrying"),
+            "remedy": with_held_warning("It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first."),
         }),
         pointer::NOT_FRONTMOST => return refusal_reply(&DispatchError::TargetFocusMismatch),
-        pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Read state before retrying."),
-        "user_idle_below_threshold" => ("not_idle", "Wait until the person has stepped away before retrying."),
-        "human_or_ambiguous_input" => ("user_seized_control", "The person or another input source took the seat. Ask before trying again."),
-        _ => ("dispatch_failed", "The pointer sequence stopped. Read state before retrying."),
+        pointer::UNVERIFIABLE => ("dispatch_failed", "The pointer recipient or button state could not be verified. Call read_state before you try again."),
+        "user_idle_below_threshold" => ("not_idle", "The person is using the computer, so nothing was done. Wait until they have stepped away, or ask them."),
+        "human_or_ambiguous_input" => ("user_seized_control", "The person, or another program, used the mouse or keyboard, so the action was stopped. Ask them before you try again."),
+        _ => ("dispatch_failed", "The pointer action stopped before it finished. Call read_state before you try again."),
     };
     json!({"outcome": outcome, "reason": reason, "posts_returned": posts_returned,
         "detail": {"held_state": held_state}, "remedy": with_held_warning(remedy)})
@@ -707,7 +723,10 @@ where
             .require_takeover_dispatch_for_process(
                 request.action_scope(),
                 &target,
-                management.application_name(&target),
+                crate::computer_grants::TimedApp {
+                    name: management.application_name(&target),
+                    code: self.app_code(management, &target),
+                },
                 &consent,
                 &cancel,
                 clock,
@@ -805,6 +824,19 @@ where
         };
         self.operator_app_refused(grantee, claimed).await;
         refusal
+    }
+
+    #[cfg(takeover_timed_approval_reviewed)]
+    fn app_code(
+        &self,
+        management: &ManagementPlane,
+        target: &ProcessGrant,
+    ) -> Arc<dyn crate::computer_grants::AppCode> {
+        #[cfg(target_os = "linux")]
+        if let Some(session) = self.linux_session.as_ref() {
+            return session.driver().app_code(target);
+        }
+        management.target_resolver().app_code(target)
     }
 
     fn pointer_guard(
@@ -952,7 +984,7 @@ where
                         .await.unwrap_or(Err("scroll placement worker failed")).map_err(|step| json!({
                             "outcome": "target_not_frontmost",
                             "reason": "point_in_another_window",
-                            "remedy": format!("{step}; nothing was posted. Put the pointer over the named app's window before retrying"),
+                            "remedy": format!("{step}; nothing was sent. Move the pointer over a window of the app you named, then try again"),
                         }))?;
                     return Ok((
                         grant,
@@ -984,7 +1016,7 @@ where
                         .map_err(|_| json!({
                             "outcome": "target_not_frontmost",
                             "reason": "point_in_another_window",
-                            "remedy": "the real pointer is over another application's window, or its recipient could not be confirmed; nothing was posted. Put the pointer over the named app's window before retrying"
+                            "remedy": "the real pointer is over another application's window, or its recipient could not be confirmed; nothing was sent. Move the pointer over a window of the app you named, then try again"
                         }))?;
                 }
                 return Ok((
@@ -1037,21 +1069,27 @@ where
             let check_grant = grant.clone();
             let check_points = desktop_points.clone();
             let window = window_number.unwrap();
-            if !tokio::task::spawn_blocking(move || {
-                check_points.iter().all(|point| {
-                    cerebellum_computer::app_state::pointer_sensitivity::pointer_target_safe(
+            let work = super::quarantine::CallWork::current();
+            tokio::task::spawn_blocking(move || {
+                let _ax = work.bound_ax();
+                check_points.iter().try_for_each(|point| {
+                    pointer_target_sensitivity(
                         source.as_ref(),
                         &check_grant,
                         (point.x, point.y),
                         window,
+                        None,
                     )
                 })
             })
             .await
-            .unwrap_or(false)
-            {
-                return Err(nothing_identifiable_at_point());
-            }
+            .unwrap_or(Err(PointerTargetRefusal::Unsafe))
+            .map_err(|refusal| match refusal {
+                PointerTargetRefusal::ForbiddenMenuCommand { title } => {
+                    forbidden_menu_command(title.as_deref())
+                }
+                PointerTargetRefusal::Unsafe => nothing_identifiable_at_point(),
+            })?;
             let action = match request {
                 TakeoverRequest::Click { .. } => SyntheticAction::ClickPointer {
                     point: desktop_points[0],
@@ -1068,7 +1106,9 @@ where
         let hit_image = image.clone();
         let hit_points = desktop_points.clone();
         let lookup = self.operator_lookup(management, caller);
+        let work = super::quarantine::CallWork::current();
         let placed = tokio::task::spawn_blocking(move || {
+            let _ax = work.bound_ax();
             // The real pointer reaches whichever window is on top at a point,
             // which may be another window than the image shows, of this
             // application or another. Every point must land on the imaged
@@ -1079,7 +1119,27 @@ where
                     .iter()
                     .all(|point| source.topmost_window_at((point.x, point.y)) == window_number);
             on_imaged_window.then(|| {
-                hit_points
+                // Only on macOS is a menu command known by its place or its
+                // shortcut. Elsewhere the element isn't read again here.
+                let forbidden = window_number
+                    .filter(|_| source.has_macos_menu_bar())
+                    .and_then(|window| {
+                        hit_points.iter().find_map(|point| {
+                            match pointed_element_sensitivity(
+                                source.as_ref(),
+                                &image_grant(&hit_image),
+                                (point.x, point.y),
+                                window,
+                                None,
+                            ) {
+                                Err(PointerTargetRefusal::ForbiddenMenuCommand { title }) => {
+                                    Some(forbidden_menu_command(title.as_deref()))
+                                }
+                                _ => None,
+                            }
+                        })
+                    });
+                let owners = hit_points
                     .iter()
                     .map(|point| {
                         // The pointer lands in whichever application is
@@ -1103,25 +1163,30 @@ where
                             }
                         })
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (owners, forbidden)
             })
         })
         .await;
-        let owners = match placed {
-            Ok(Some(owners)) => owners,
+        let (owners, forbidden) = match placed {
+            Ok(Some(placed)) => placed,
             Ok(None) => {
                 return Err(super::element_actions::point_in_another_window_reply(
                     &management.application_name(&image_grant(&image)),
                     "nothing was posted",
                 ))
             }
-            Err(_) => vec![Err(nothing_identifiable_at_point())],
+            Err(_) => (vec![Err(nothing_identifiable_at_point())], None),
         };
         let mut owners = owners.into_iter();
         let target = owners
             .next()
             .unwrap_or_else(|| Err(nothing_identifiable_at_point()))?;
         require_app_grant(management, &self.process_executable, caller, &target)?;
+        // After the grant check, because the refusal quotes the item's title.
+        if let Some(refusal) = forbidden {
+            return Err(refusal);
+        }
 
         match request {
             TakeoverRequest::Drag { .. } => {
@@ -1176,7 +1241,7 @@ where
         use cerebellum_computer::platform::linux::pointer::UNVERIFIABLE;
         let unverifiable = || {
             json!({"outcome":"dispatch_failed", "reason":UNVERIFIABLE,
-            "remedy":"Read state again before retrying. Nothing was posted."})
+            "remedy":"Nothing was sent. Call read_state, then try again with its new ids."})
         };
         let (target, action, window) = match request {
             TakeoverRequest::Scroll {
@@ -1276,7 +1341,7 @@ where
             return json!({
                 "outcome": "dispatch_failed",
                 "reason": "no_dispatch_row",
-                "remedy": "this build has no dispatch row for the action; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             });
         };
         let at_ms = clock.now().as_nanos() / 1_000_000;
@@ -1335,7 +1400,7 @@ where
         let Some((mut audit, request)) =
             audit_thread::reserve_actuation(audit, identity.clone(), request, work.clone()).await
         else {
-            return refusal_reply(&DispatchError::AuditUnavailable);
+            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
         };
         let mode =
             super::app_use::call_mode().unwrap_or(cerebellum_core::config::AppUse::Background);
@@ -1352,7 +1417,7 @@ where
                         DispatchError::SyntheticUnavailable
                     };
                     if audit.release_unused(&refusal).is_err() {
-                        return refusal_reply(&DispatchError::AuditUnavailable);
+                        return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                     }
                     return refusal_reply(&refusal);
                 }
@@ -1375,7 +1440,7 @@ where
                     _ => DispatchError::SyntheticUnavailable,
                 };
                 if audit.release_unused(&reason).is_err() {
-                    return refusal_reply(&DispatchError::AuditUnavailable);
+                    return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                 }
                 super::fronting::not_fronted_reply(super::fronting::Fronting::stopped(
                     mode,
@@ -1457,7 +1522,7 @@ where
                             .release_unused(&DispatchError::DispatchStopped)
                             .is_err()
                         {
-                            return refusal_reply(&DispatchError::AuditUnavailable);
+                            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
                         }
                         return super::held_input::held_input_unconfirmed_reply("takeover");
                     }
@@ -1543,7 +1608,7 @@ where
                     .release_unused(&DispatchError::SyntheticUnavailable)
                     .is_err()
                 {
-                    Err(DispatchError::AuditUnavailable)
+                    Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                 } else {
                     Err(DispatchError::SyntheticUnavailable)
                 };
@@ -1562,7 +1627,7 @@ where
                         .release_unused(&DispatchError::SyntheticUnavailable)
                         .is_err()
                     {
-                        Err(DispatchError::AuditUnavailable)
+                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                     } else {
                         Err(DispatchError::SyntheticUnavailable)
                     };
@@ -1593,7 +1658,7 @@ where
                         None,
                     );
                     return if audit.release_unused(&refusal).is_err() {
-                        Err(DispatchError::AuditUnavailable)
+                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
                     } else {
                         Err(refusal)
                     };
@@ -1630,6 +1695,19 @@ where
             }
             let end = hooks.end();
             let mut fronting = super::fronting::chord_fronting(mode, &end);
+            // The placement allowed the point, and a menu command that is never
+            // pressed was there by the time of the first post.
+            if end
+                .report
+                .as_ref()
+                .is_some_and(|report| report.posts_returned == 0)
+                && *pointer_failure
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    == Some(FORBIDDEN_MENU_COMMAND_STEP)
+            {
+                reply = forbidden_menu_command(None);
+            }
             if let Some(report) = &end.report {
                 if report.posts_returned == 0
                     && matches!(
@@ -1814,7 +1892,7 @@ mod tests {
             DispatchError::IdentityVerificationUnavailable,
             DispatchError::EffectObservationUnavailable,
             DispatchError::Platform,
-            DispatchError::AuditUnavailable,
+            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
         ];
         for error in &errors {
             let reply = refusal_reply(error);
@@ -1848,17 +1926,17 @@ mod tests {
             (
                 HeldStateDisposition::Unknown,
                 "unknown",
-                "A button may still be held. read the state before retrying",
+                "A button may still be held. It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
             (
                 HeldStateDisposition::Released { posts_returned: 1 },
                 "released",
-                "read the state before retrying",
+                "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
             (
                 HeldStateDisposition::NoneHeld,
                 "none_held",
-                "read the state before retrying",
+                "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
             ),
         ] {
             let reply = linux_pointer_refusal(&DispatchError::SyntheticSequenceFailed {

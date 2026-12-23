@@ -1,4 +1,5 @@
 mod agent_cursor_source;
+mod app_commands_review;
 mod b1_s2_connector_evidence;
 mod b1_s2_custody;
 mod b1_s3_browser;
@@ -29,6 +30,8 @@ mod crash_report_health;
 mod disclaimed_binary_paths;
 mod image_resolve_v2;
 mod insulated_health;
+#[cfg(target_os = "macos")]
+mod keyboard_layout_copy;
 #[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
 mod late_results;
 mod launch_outcome_vocabulary;
@@ -44,6 +47,7 @@ mod private_data_write_scan;
 mod profile_root_rebind;
 mod readers_review_binding;
 mod readers_review_inventory;
+mod refusal_texts;
 mod session_caller_admission;
 mod support;
 mod tests_never_headed;

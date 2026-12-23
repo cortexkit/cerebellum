@@ -64,12 +64,12 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
                 prompts.handoff = None;
                 json!({"browser":"user","tab":tab,"outcome":"resumed","handoff":"closed_by_caller","input_dispatched":false})
             } else {
-                json!({"browser":"user","tab":tab,"outcome":"no_handoff","remedy":"call present","input_dispatched":false})
+                json!({"browser":"user","tab":tab,"outcome":"no_handoff","remedy":"No tab is with the person now, so there is nothing to resume. Go on, or call present to bring a tab to them.","input_dispatched":false})
             });
         }
         if prompts.active().is_some() {
             return Ok(
-                json!({"browser":"user","tab":tab,"outcome":"handoff_open","remedy":"call resume","input_dispatched":false}),
+                json!({"browser":"user","tab":tab,"outcome":"handoff_open","remedy":"The person already has this tab after an earlier present. Wait until they are done, then call resume.","input_dispatched":false}),
             );
         }
     }
@@ -122,7 +122,7 @@ pub(super) async fn control(context: &Context<'_>, tab: &str) -> Result<Value, V
         if reply["reason"] == "present_failed" {
             reply["outcome"] = json!("present_failed");
             if reply["input_dispatched"] != false {
-                reply["remedy"] = json!("call resume");
+                reply["remedy"] = json!("The tab may already be in front of the person. Don't call present again. Ask them, then call resume.");
             }
         }
         reply
@@ -181,7 +181,7 @@ fn handoff_refusal(tab: &str, expires_in_ms: u64, observation: Option<Value>) ->
     if let Some(needs_person) = observation {
         add(&mut reply, needs_person);
     } else {
-        reply["remedy"] = json!("resume, then retry the browser action");
+        reply["remedy"] = json!("The person is using this tab after you called present. Wait until they are done, then call resume before you act on it.");
     }
     reply
 }
@@ -289,8 +289,25 @@ impl Page {
             {
                 continue;
             }
-            page.signed_in |= reference.raw_role.as_deref().is_some_and(control_role)
-                && reference.raw_name.as_deref().is_some_and(sign_out);
+            let control = reference
+                .raw_name
+                .as_deref()
+                .filter(|_| reference.raw_role.as_deref().is_some_and(control_role));
+            page.signed_in |= control.is_some_and(sign_out);
+            // A page can wait for a passkey alone and show no field at all.
+            if control.is_some_and(|name| passkey_way_in(&control_label(name))) {
+                let disabled = capture
+                    .facts
+                    .get(&reference.captured.reference)
+                    .is_some_and(|facts| facts.states.iter().any(|state| state == "disabled"));
+                if disabled {
+                    // A page may disable the button while Chrome asks for the
+                    // passkey. That is no request, but doesn't end one either.
+                    page.complete = false;
+                } else {
+                    page.prompt = true;
+                }
+            }
             if let Ok(record) = &reference.classification {
                 page.prompt |= record.is_credential_field()
                     || record
@@ -371,22 +388,115 @@ fn sign_out(name: &str) -> bool {
     )
 }
 
+/// A control's name in lower case, with single spaces in place of hyphens.
+fn control_label(name: &str) -> String {
+    let name = name.to_lowercase().replace('-', " ");
+    let label = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    label.replace("pass key", "passkey")
+}
+
+/// Whether a control with this label asks for a passkey or a security key to
+/// get in. The whole label has to match: pages that manage passkeys name them
+/// too, and have nothing to ask of the person.
+fn passkey_way_in(label: &str) -> bool {
+    [
+        "use ",
+        "sign in with ",
+        "log in with ",
+        "continue with ",
+        "verify with ",
+    ]
+    .iter()
+    .filter_map(|ask| label.strip_prefix(ask))
+    .any(|key| {
+        let key = ["a ", "your "]
+            .iter()
+            .find_map(|article| key.strip_prefix(article))
+            .unwrap_or(key);
+        matches!(key, "passkey" | "security key")
+    })
+}
+
 pub(super) fn sign_in_control(role_name: &(String, String)) -> bool {
     let (role, name) = role_name;
     if !control_role(role) {
         return false;
     }
-    let name = name.trim().to_ascii_lowercase().replace('-', " ");
-    let label = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    matches!(
-        label.as_str(),
-        "sign in" | "log in" | "login" | "passkey" | "use a passkey" | "use passkey"
-    ) || ["sign in with ", "log in with ", "continue with "]
-        .iter()
-        .any(|prefix| {
-            label.strip_prefix(prefix).is_some_and(|rest| {
-                *prefix != "continue with "
-                    || matches!(rest, "passkey" | "a passkey" | "your passkey")
-            })
-        })
+    let label = control_label(name);
+    passkey_way_in(&label)
+        || matches!(label.as_str(), "sign in" | "log in" | "login" | "passkey")
+        || label.starts_with("sign in with ")
+        || label.starts_with("log in with ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_request_for_a_passkey_or_security_key_is_a_way_in() {
+        for name in [
+            "Use passkey",
+            "Use a passkey",
+            "Use your passkey",
+            "Sign in with a passkey",
+            "Sign-in with a passkey",
+            "Log in with your passkey",
+            "Continue with passkey",
+            "Verify with your passkey",
+            "Use security key",
+            "Use a security key",
+            "USE A SECURITY-KEY",
+            "Use pass-key",
+            "  use\u{a0}your\n passkey ",
+        ] {
+            assert!(passkey_way_in(&control_label(name)), "{name}");
+            for role in ["button", "link", "menuitem"] {
+                assert!(
+                    sign_in_control(&(role.into(), name.into())),
+                    "{role} {name}"
+                );
+            }
+            assert!(!sign_in_control(&("heading".into(), name.into())), "{name}");
+        }
+        for name in [
+            "",
+            "Passkey",
+            "Passkeys",
+            "Use passkeys",
+            "Add a passkey",
+            "Add passkey",
+            "Create a passkey",
+            "Register a passkey",
+            "Register",
+            "Register new security key",
+            "Delete passkey",
+            "Remove your passkey",
+            "Rename passkey",
+            "Manage passkeys",
+            "Learn more about passkeys",
+            "Use a passkey to sign in faster next time",
+            "Don't use a passkey",
+            "Sign in",
+            "Sign in with Google",
+            "Continue with Google",
+            "Use your password",
+        ] {
+            assert!(!passkey_way_in(&control_label(name)), "{name}");
+        }
+        // These don't say that a page waits for the person, but a click on
+        // them that changes nothing can still have opened Chrome's own dialog.
+        for name in [
+            "Sign in",
+            "Log-in",
+            "Login",
+            "Passkey",
+            "Sign in with Google",
+        ] {
+            assert!(sign_in_control(&("button".into(), name.into())), "{name}");
+        }
+        for name in ["Continue with Google", "Passkeys", "Add a passkey"] {
+            assert!(!sign_in_control(&("button".into(), name.into())), "{name}");
+        }
+    }
 }

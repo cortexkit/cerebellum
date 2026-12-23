@@ -72,7 +72,11 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
         json!({"app": "com.example.Editor", "takeover": "mouse", "duration_ms": 1_800_000})
     );
     assert_eq!(
-        card["facts"][0],
+        publisher_and_app(&card),
+        ["Fixture Publisher", "com.example.Editor"]
+    );
+    assert_eq!(
+        card["facts"][2],
         json!({
             "label": "Covers",
             "value": "This covers the use of your mouse in Example Editor for the next 30 minutes. Example Editor may come to the front during that time."

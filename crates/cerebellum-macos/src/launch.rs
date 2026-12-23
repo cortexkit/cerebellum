@@ -1002,11 +1002,39 @@ pub fn spawn_barred_socket(
     Ok((child, launcher))
 }
 
+/// Start disclaimed and suspended with a private stdout and no inherited
+/// environment or other streams. Verify the mapped image before release.
+pub fn spawn_barred_stdout_until(
+    executable: &Path,
+    argument: OsString,
+    deadline: Instant,
+) -> Result<(BarredChild, std::os::unix::net::UnixStream), SpawnError> {
+    let (reader, writer) =
+        std::os::unix::net::UnixStream::pair().map_err(|error| SpawnError::Pipe(error.kind()))?;
+    reader
+        .set_nonblocking(true)
+        .map_err(|error| SpawnError::Pipe(error.kind()))?;
+    let child = spawn_barred_impl(
+        executable,
+        &[argument],
+        &[],
+        writer.as_raw_fd(),
+        writer.as_raw_fd(),
+        SpawnBarrier {
+            disclaim: true,
+            channel: ChannelMode::Stdout,
+            deadline: Some(deadline),
+        },
+    )?;
+    Ok((child, reader))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ChannelMode {
     Cdp,
     Stdin,
     Socket,
+    Stdout,
 }
 
 struct SpawnBarrier {
@@ -1033,7 +1061,8 @@ fn spawn_barred_impl(
     }
     if cdp_command_read_fd < 0
         || cdp_response_write_fd < 0
-        || (cdp_command_read_fd == cdp_response_write_fd && channel != ChannelMode::Socket)
+        || (cdp_command_read_fd == cdp_response_write_fd
+            && !matches!(channel, ChannelMode::Socket | ChannelMode::Stdout))
     {
         return Err(SpawnError::InvalidDescriptor);
     }
@@ -1229,13 +1258,22 @@ pub fn executed_image_identity(pid: u32) -> Result<ExecutedImageIdentity, ImageI
         return Err(ImageIdentityError::InvalidCode(validity));
     }
 
+    // SAFETY: this is the live, dynamically validated code object above.
+    let identity = unsafe { image_signing_information(code) };
+    unsafe { CFRelease(code) };
+    identity
+}
+
+/// `code` must be a live, validated Security framework code object.
+pub(super) unsafe fn image_signing_information(
+    code: *const c_void,
+) -> Result<ExecutedImageIdentity, ImageIdentityError> {
     let mut information = std::ptr::null();
-    // SAFETY: code was validated and the output slot receives a retained
-    // dictionary. Generic identifier and unique hash are available at this flag.
+    // SAFETY: callers hold the live, validated code object for this call. The
+    // output slot receives a retained dictionary with its identifier and hash.
     let status = unsafe {
         SecCodeCopySigningInformation(code, SEC_CS_SIGNING_INFORMATION, &mut information)
     };
-    unsafe { CFRelease(code) };
     if status != 0 || information.is_null() {
         return Err(ImageIdentityError::SigningInformation(status));
     }
@@ -1336,17 +1374,18 @@ fn prepare_spawn(
     let mut actions: PosixSpawnFileActions = std::ptr::null_mut();
     let mut attributes: PosixSpawnAttr = std::ptr::null_mut();
     let mut status = unsafe { posix_spawn_file_actions_init(&mut actions) };
-    if status == 0 && channel != ChannelMode::Stdin {
+    if status == 0 && matches!(channel, ChannelMode::Cdp | ChannelMode::Socket) {
         status = unsafe { posix_spawn_file_actions_adddup2(&mut actions, command_source, 3) };
     }
-    if status == 0 && channel != ChannelMode::Socket {
+    if status == 0 && matches!(channel, ChannelMode::Cdp | ChannelMode::Stdin) {
         status = unsafe { posix_spawn_file_actions_adddup2(&mut actions, response_source, 4) };
     }
     // Standard descriptors are opened fresh on /dev/null in the child rather
     // than inherited, so nothing the browser prints reaches this process's own
     // streams. Descriptors a file action opens survive CLOEXEC_DEFAULT.
     for (fd, flags) in [(0, O_RDONLY), (1, O_WRONLY), (2, O_WRONLY)] {
-        if fd == 0 && channel == ChannelMode::Stdin {
+        if (fd == 0 && channel == ChannelMode::Stdin) || (fd == 1 && channel == ChannelMode::Stdout)
+        {
             continue;
         }
         if status == 0 {
@@ -1358,10 +1397,14 @@ fn prepare_spawn(
     if status == 0 && channel == ChannelMode::Stdin {
         status = unsafe { posix_spawn_file_actions_adddup2(&mut actions, command_source, 0) };
     }
+    if status == 0 && channel == ChannelMode::Stdout {
+        status = unsafe { posix_spawn_file_actions_adddup2(&mut actions, response_source, 1) };
+    }
     let inherited: &[RawFd] = match channel {
         ChannelMode::Cdp => &[3, 4],
         ChannelMode::Stdin => &[0, 4],
         ChannelMode::Socket => &[3],
+        ChannelMode::Stdout => &[1],
     };
     for &fd in inherited {
         if status == 0 {
@@ -3201,11 +3244,7 @@ mod tests {
         ]
         .concat();
         let validation_pattern = ["SecCodeCheck", "Validity(code, 0, std::ptr::null())"].concat();
-        let identity_pattern = [
-            "SecCodeCopySigning",
-            "Information(code, SEC_CS_SIGNING_INFORMATION",
-        ]
-        .concat();
+        let identity_pattern = ["image_signing_", "information(code)"].concat();
         let lookup = source
             .find(&lookup_pattern)
             .expect("running-guest lookup call");

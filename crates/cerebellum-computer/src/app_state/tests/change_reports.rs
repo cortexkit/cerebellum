@@ -154,6 +154,103 @@ fn collapsed_menu_reads_preserve_ids_and_do_not_invent_removals() {
     assert!(report.text.contains("Synthetic Window command 0"));
 }
 
+/// The Window menu open, and optionally a new element in the window.
+fn with_open_menu(raw: &RawAppState, ruler: bool) -> RawAppState {
+    let mut raw = raw.clone();
+    raw.roots[0].children[2].selected = true;
+    raw.roots[0].children[2].children[0].menu_visible = true;
+    if ruler {
+        raw.roots[1]
+            .children
+            .push(RawElement::fixture(700_000, "AXRuler"));
+    }
+    raw
+}
+
+/// The menu that holds the pressed item is open in the read, but the report is
+/// about the window.
+#[test]
+fn the_menu_of_a_pressed_item_is_not_an_opened_menu() {
+    let sessions = AppStateSessions::with_run_tag("kq");
+    let closed = pane(0, false);
+    let before = read(&sessions, &closed);
+    let item = id_of(&before, "Synthetic Window command 0");
+    let press = sessions
+        .menu_press(CONVERSATION, &grant(), &item)
+        .expect("a menu item");
+    let opened = with_open_menu(&closed, true);
+    let after = sessions.observe_menu_press(CONVERSATION, &grant(), &opened, &press, None, true);
+    let report = render_change_report(&HEADER, &after, &StateRequest::default());
+    assert_eq!(report.kind, "diff", "{}", report.text);
+    assert_eq!(report.text.lines().count(), 1, "{}", report.text);
+    assert!(report.text.ends_with(" ruler\n"), "{}", report.text);
+    assert_eq!(
+        read(&sessions, &{
+            let mut raw = with_open_menu(&closed, true);
+            raw.roots[0] = closed.roots[0].clone();
+            raw
+        })
+        .diff,
+        StateDiff::default(),
+        "the menu's closing is no news"
+    );
+}
+
+#[test]
+fn a_menu_title_and_a_pop_up_button_have_no_menu_to_leave_out() {
+    let sessions = AppStateSessions::with_run_tag("kq");
+    let mut raw = pane(0, false);
+    raw.roots[1].children.push(
+        RawElement::fixture(700_000, "AXPopUpButton")
+            .titled("Size")
+            .with_children(vec![RawElement::fixture(700_001, "AXMenu").with_children(
+                vec![RawElement::fixture(700_002, "AXMenuItem").titled("Large")],
+            )]),
+    );
+    let before = read(&sessions, &raw);
+    for opener in ["Window", "Size"] {
+        let id = id_of(&before, opener);
+        assert!(sessions.menu_press(CONVERSATION, &grant(), &id).is_none());
+    }
+    let mut opened = raw.clone();
+    opened.roots[1].children[2].children[0].menu_visible = true;
+    for (opened, item) in [
+        (with_open_menu(&raw, false), "Synthetic Window command 0"),
+        (opened, "Large"),
+    ] {
+        let after = read(&sessions, &opened);
+        let report = render_change_report(&HEADER, &after, &StateRequest::default());
+        assert!(report.text.starts_with("Opened menu:\n"), "{}", report.text);
+        assert!(report.text.contains(item), "{}", report.text);
+        read(&sessions, &raw);
+    }
+}
+
+/// A batch reports from its first press to its last, without the menus of any
+/// item it pressed on the way.
+#[test]
+fn a_batch_report_leaves_out_the_menus_of_its_presses() {
+    let sessions = AppStateSessions::with_run_tag("kq");
+    let closed = pane(0, false);
+    read(&sessions, &closed);
+    // The agent opened the menu before the batch.
+    let opened = read(&sessions, &with_open_menu(&closed, false));
+    let item = id_of(&opened, "Synthetic Window command 0");
+    let before = sessions
+        .latest_before_batch(CONVERSATION, &grant())
+        .unwrap();
+    let press = sessions.menu_press(CONVERSATION, &grant(), &item).unwrap();
+    let mut done = with_open_menu(&closed, true);
+    done.roots[0] = closed.roots[0].clone();
+    sessions.observe_menu_press(CONVERSATION, &grant(), &done, &press, None, true);
+    // A later press of the batch, on something outside a menu.
+    let after = read(&sessions, &done);
+    let combined = sessions.changes_since(CONVERSATION, &grant(), &before, after);
+    assert_eq!(combined.diff.added.len(), 1, "{:?}", combined.diff);
+    assert_eq!(combined.diff.changed.len(), 0, "{:?}", combined.diff);
+    assert_eq!(combined.diff.removed.len(), 0, "{:?}", combined.diff);
+}
+
 #[test]
 fn unchanged_ids_are_not_added_when_a_parent_returns() {
     let sessions = AppStateSessions::with_run_tag("kq");

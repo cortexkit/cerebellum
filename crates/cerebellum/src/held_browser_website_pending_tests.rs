@@ -233,6 +233,9 @@ async fn a_waiting_website_card_tells_the_agent_only_the_request_and_the_next_st
         if matches!(surface, Surface::InCall) {
             // The call waits on the card, which is still open when it stops.
             consent.raises(id).unanswered(id);
+        } else if held_kind.is_some() {
+            // The program resumes on the answer, so its card stays attached.
+            consent.raises(id);
         } else {
             detach(&consent, id);
         }

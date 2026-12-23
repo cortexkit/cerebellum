@@ -441,6 +441,8 @@ impl KeyboardEvent {
 #[derive(Default)]
 pub struct Effects {
     pub posts: AtomicUsize,
+    /// Do what an action asks for, but answer that it failed.
+    pub answers_failure: AtomicBool,
     pub polls: AtomicUsize,
     pub polled: tokio::sync::Notify,
     pub root_name_reads: AtomicUsize,
@@ -1099,7 +1101,7 @@ impl Action {
         }
         self.0.posts.fetch_add(1, Ordering::SeqCst);
         self.0.ready.store(true, Ordering::SeqCst);
-        true
+        !self.0.answers_failure.load(Ordering::SeqCst)
     }
 }
 
@@ -1109,7 +1111,7 @@ impl Editable {
     fn set_text_contents(&self, contents: &str) -> bool {
         self.0.posts.fetch_add(1, Ordering::SeqCst);
         *self.0.text.lock().unwrap() = contents.into();
-        true
+        !self.0.answers_failure.load(Ordering::SeqCst)
     }
 }
 

@@ -31,11 +31,31 @@ cargo build --locked -p cerebellum-macos --features desk-probe --example disclai
 
 umask 077
 mkdir -m 700 "$out"
-mkdir "$out/examples"
+cover_app=examples/DeskCover.app
+mkdir -p "$out/$cover_app/Contents/MacOS"
 cp "$CARGO_TARGET_DIR/debug/ck-cerebellum" "$out/"
-for executable in app_use_desk_probe disclaim_launch desk_cover_window; do
+for executable in app_use_desk_probe disclaim_launch; do
     cp "$CARGO_TARGET_DIR/debug/examples/$executable" "$out/examples/"
 done
+# The cover is an application bundle, because macOS brings only applications
+# started with `open` to the front for a remote shell.
+cp "$CARGO_TARGET_DIR/debug/examples/desk_cover_window" "$out/$cover_app/Contents/MacOS/"
+cat > "$out/$cover_app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>desk_cover_window</string>
+    <key>CFBundleIdentifier</key>
+    <string>ckdev-cerebellum-desk-cover</string>
+    <key>CFBundleName</key>
+    <string>Desk Cover</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+</dict>
+</plist>
+PLIST
 cp scripts/desk/run-unattended-desk-check.sh "$out/"
 cd -- "$out"
 
@@ -45,12 +65,13 @@ cd -- "$out"
 for executable in ck-cerebellum examples/app_use_desk_probe; do
     codesign --force --sign "$identity" --identifier ckdev-cerebellum-desk-probe "$executable"
 done
-for executable in examples/disclaim_launch examples/desk_cover_window; do
+for executable in examples/disclaim_launch "$cover_app"; do
     codesign --force --sign "$identity" "$executable"
 done
-for executable in ck-cerebellum examples/app_use_desk_probe examples/disclaim_launch examples/desk_cover_window; do
+for executable in ck-cerebellum examples/app_use_desk_probe examples/disclaim_launch "$cover_app"; do
     codesign --verify --strict "$executable"
 done
 shasum -a 256 ck-cerebellum examples/app_use_desk_probe examples/disclaim_launch \
-    examples/desk_cover_window run-unattended-desk-check.sh > SHA256SUMS
+    "$cover_app/Contents/MacOS/desk_cover_window" "$cover_app/Contents/Info.plist" \
+    run-unattended-desk-check.sh > SHA256SUMS
 printf 'Signed bundle: %s\n' "$out"

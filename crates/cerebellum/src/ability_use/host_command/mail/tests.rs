@@ -16,16 +16,50 @@ pub(crate) enum Step {
     Make,
     SetSender,
     SetSubject,
-    SetContent,
     AddTo,
-    Signature,
+    ListSignatures,
+    MakeSignature,
+    ReadSignature,
+    /// Give the message the signature.
+    SetSignature,
+    /// Read the name of the message's signature.
+    NameSignature,
+    DeleteSignature,
     ReadBack,
     ReReadAccounts,
+    /// The Save of a message that is about to be sent.
+    SaveBeforeSend,
     FinalReadBack,
     Save,
     Send,
     Id,
-    Delete,
+}
+
+/// Put the text in, when no old signature is there.
+#[cfg(test)]
+pub(crate) const TEXT: [Step; 6] = [
+    ListSignatures,
+    MakeSignature,
+    ReadSignature,
+    SetSignature,
+    NameSignature,
+    DeleteSignature,
+];
+
+impl Step {
+    /// Whether the event names the outgoing message.
+    pub(crate) fn names_the_message(self) -> bool {
+        !matches!(
+            self,
+            Accounts
+                | Make
+                | ReReadAccounts
+                | ListSignatures
+                | MakeSignature
+                | ReadSignature
+                | DeleteSignature
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -39,13 +73,21 @@ pub(crate) enum Change {
     AliasMoved,
     DisableAccount,
     EnableSecondAccount,
-    AppendSignature,
+    /// Something is in the message's content, which must stay empty.
+    Content,
     ExtraTo,
     ReorderTo,
     Cc,
     Bcc,
     Attachment,
-    Newlines,
+    /// The signature holds another text than the one that was set.
+    OtherText,
+    /// The signature's text comes back without the space that Mail adds.
+    NoAddedSpace,
+    /// The signature's text comes back with a second space.
+    SecondSpace,
+    /// The message has another signature.
+    OtherSignature,
     Subject,
     SenderDisplayName,
     LostReply,
@@ -68,8 +110,11 @@ type Events = Vec<(Step, Option<usize>)>;
 #[derive(Clone, Default)]
 pub(crate) struct Fake {
     events: Arc<Mutex<Events>>,
-    delete_time_remaining: Arc<Mutex<Option<Duration>>>,
-    delete_budget: Arc<Mutex<Option<Duration>>>,
+    /// The person's signatures in Mail, each with its name and text.
+    signatures: Arc<Mutex<Vec<(String, String)>>>,
+    /// What each message got as its text.
+    texts: Arc<Mutex<Vec<String>>>,
+    text_lock: Arc<Mutex<()>>,
     contexts: Arc<Mutex<Vec<Arc<crate::TerminalArbiter>>>>,
     ids: Arc<AtomicUsize>,
     single_address: bool,
@@ -140,13 +185,25 @@ impl Fake {
     }
 
     #[cfg(test)]
-    pub(crate) fn delete_time_remaining(&self) -> Option<Duration> {
-        *self.delete_time_remaining.lock().unwrap()
+    pub(crate) fn add_signature(&self, name: &str) {
+        let signature = (name.to_owned(), "a signature's text".to_owned());
+        self.signatures.lock().unwrap().push(signature);
     }
 
     #[cfg(test)]
-    pub(crate) fn delete_budget(&self) -> Option<Duration> {
-        *self.delete_budget.lock().unwrap()
+    pub(crate) fn signatures(&self) -> Vec<String> {
+        let signatures = self.signatures.lock().unwrap();
+        signatures.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_signatures(&self) {
+        self.signatures.lock().unwrap().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.texts.lock().unwrap().clone()
     }
 
     #[cfg(test)]
@@ -156,7 +213,7 @@ impl Fake {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cleanup_cutoff_reserves_delete_time_and_start_margin() {
+async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
     let CommandArgs::MailCreateDraft(draft) = cerebellum_ability::app_command::decode(
         cerebellum_ability::app_command::AppCommand::MailCreateDraft,
         br#"{"to":["test@example.com"],"subject":"Draft","body":"Body"}"#,
@@ -173,13 +230,14 @@ async fn cleanup_cutoff_reserves_delete_time_and_start_margin() {
             accounts: 0,
         },
         draft,
+        Command::CreateDraft,
         deadline,
     );
-    let reserve = Driver::DELETE_TIMEOUT + Duration::from_millis(400);
-    assert_eq!(work.cutoff_for_cleanup(), deadline - reserve);
+    let reserve = Driver::COMMIT_TIMEOUT + Duration::from_millis(400);
+    assert_eq!(work.commit_cutoff(), deadline - reserve);
 
     work.budget.remaining = reserve - Duration::from_millis(1);
-    assert_eq!(work.cutoff_for_cleanup(), now);
+    assert_eq!(work.commit_cutoff(), now);
 }
 
 #[cfg(test)]
@@ -222,6 +280,7 @@ struct Driver {
 
 struct Message {
     id: usize,
+    signature: String,
     data: super::ReadBack,
 }
 
@@ -246,6 +305,16 @@ impl Driver {
     }
 }
 
+impl Driver {
+    fn stored_text(&self, name: &str) -> Result<String, MailError> {
+        let signatures = self.fake.signatures.lock().unwrap();
+        let found = signatures.iter().find(|(other, _)| other == name);
+        found
+            .map(|(_, text)| text.clone())
+            .ok_or(MailError::ObjectGone)
+    }
+}
+
 fn failure(change: Option<Change>) -> Result<(), MailError> {
     match change {
         Some(Change::LostReply | Change::TimedOut) => Err(MailError::Failed),
@@ -259,6 +328,12 @@ fn failure(change: Option<Change>) -> Result<(), MailError> {
     }
 }
 
+/// Whether Mail carried the event out. It does so even when its answer was
+/// lost or came too late.
+fn done(change: Option<Change>) -> bool {
+    matches!(change, Some(Change::LostReply | Change::TimedOut)) || failure(change).is_ok()
+}
+
 fn end(handoff: super::Token, change: Option<Change>) {
     if matches!(change, Some(Change::TimedOut)) {
         handoff.timed_out();
@@ -268,11 +343,14 @@ fn end(handoff: super::Token, change: Option<Change>) {
 impl Adapter for Driver {
     type Message = Message;
     const MAKE_TIMEOUT: Duration = Duration::from_millis(600);
-    const DELETE_TIMEOUT: Duration = Duration::from_millis(600);
-    const SET_TIMEOUT: Duration = Duration::from_millis(150);
-    const READ_BACK_TIMEOUT: Duration = Duration::from_millis(1_500);
-    const ACCOUNTS_TIMEOUT: Duration = Duration::from_millis(2_000);
-    const SEND_TIMEOUT: Duration = Duration::from_millis(600);
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
+    const READ_BACK_TIMEOUT: Duration = Duration::from_secs(3);
+    const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
+    const COMMIT_TIMEOUT: Duration = Duration::from_millis(600);
+
+    fn text_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.fake.text_lock)
+    }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let step = if self.accounts == 0 {
@@ -320,6 +398,7 @@ impl Adapter for Driver {
         failure(self.event(Make, time, None)?)?;
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
+            signature: String::new(),
             data: super::ReadBack {
                 sender: String::new(),
                 to: Vec::new(),
@@ -348,17 +427,94 @@ impl Adapter for Driver {
                 target.data.subject = value.into();
                 SetSubject
             }
-            Set::Content(value) => {
-                target.data.content = value.into();
-                SetContent
-            }
             Set::Recipient(value) => {
                 target.data.to.push(value.into());
                 AddTo
             }
-            Set::SignatureNone => Signature,
         };
         failure(self.event(step, time, Some(target.id))?)
+    }
+
+    fn signature_names(&mut self, time: &mut Window) -> Result<Vec<String>, MailError> {
+        failure(self.event(ListSignatures, time, None)?)?;
+        let signatures = self.fake.signatures.lock().unwrap();
+        Ok(signatures.iter().map(|(name, _)| name.clone()).collect())
+    }
+
+    fn make_signature(
+        &mut self,
+        time: &mut Window,
+        name: &str,
+        text: &str,
+    ) -> Result<(), MailError> {
+        let change = self.event(MakeSignature, time, None)?;
+        if done(change) {
+            let signature = (name.to_owned(), text.to_owned());
+            self.fake.signatures.lock().unwrap().push(signature);
+        }
+        failure(change)
+    }
+
+    fn signature_text(&mut self, time: &mut Window, name: &str) -> Result<String, MailError> {
+        let change = self.event(ReadSignature, time, None)?;
+        failure(change)?;
+        let mut text = self.stored_text(name)?;
+        if !text.ends_with('\n') && !matches!(change, Some(Change::NoAddedSpace)) {
+            text.push(' ');
+        }
+        match change {
+            Some(Change::OtherText) => text = text.replace('\n', " "),
+            Some(Change::SecondSpace) => text.push(' '),
+            _ => {}
+        }
+        Ok(text)
+    }
+
+    fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError> {
+        failure(self.event(DeleteSignature, time, None)?)?;
+        let mut signatures = self.fake.signatures.lock().unwrap();
+        let before = signatures.len();
+        signatures.retain(|(other, _)| other != name);
+        if signatures.len() == before {
+            return Err(MailError::ObjectGone);
+        }
+        Ok(())
+    }
+
+    fn set_message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+        name: &str,
+    ) -> Result<(), MailError> {
+        let change = self.event(SetSignature, time, Some(target.id))?;
+        if done(change) {
+            let text = self.stored_text(name)?;
+            self.fake.texts.lock().unwrap().push(text);
+            target.signature = name.into();
+        }
+        failure(change)
+    }
+
+    fn message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<String, MailError> {
+        let change = self.event(NameSignature, time, Some(target.id))?;
+        failure(change)?;
+        if matches!(change, Some(Change::OtherSignature)) {
+            return Ok("Work".into());
+        }
+        Ok(target.signature.clone())
+    }
+
+    fn save_before_send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Message,
+    ) -> Result<(), MailError> {
+        failure(self.event(SaveBeforeSend, time, Some(target.id))?)
     }
 
     fn read_back(
@@ -386,13 +542,12 @@ impl Adapter for Driver {
         };
         match change {
             Some(Change::Sender) => read.sender = "someone@example.net".into(),
-            Some(Change::AppendSignature) => read.content.push_str("\nSignature"),
+            Some(Change::Content) => read.content.push('x'),
             Some(Change::ExtraTo) => read.to.push("extra@example.net".into()),
             Some(Change::ReorderTo) => read.to.reverse(),
             Some(Change::Cc) => read.cc_count = 1,
             Some(Change::Bcc) => read.bcc_count = 1,
             Some(Change::Attachment) => read.attachment_count = 1,
-            Some(Change::Newlines) => read.content = read.content.replace('\n', "\r"),
             Some(Change::Subject) => read.subject.push('!'),
             Some(Change::SenderDisplayName) => read.sender = "Name <From@EXAMPLE.NET>".into(),
             _ => {}
@@ -465,12 +620,5 @@ impl Adapter for Driver {
         end(handoff, change);
         failure(change)?;
         Ok(!matches!(change, Some(Change::Unconfirmed)))
-    }
-
-    fn delete(&mut self, time: &mut Window, target: &mut Message) -> Result<(), MailError> {
-        *self.fake.delete_time_remaining.lock().unwrap() =
-            Some(time.deadline.saturating_duration_since(Instant::now()));
-        *self.fake.delete_budget.lock().unwrap() = Some(time.budget);
-        failure(self.event(Delete, time, Some(target.id))?)
     }
 }

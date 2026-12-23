@@ -5,23 +5,34 @@ own browser by default. Use `browser: "user"` to work in your signed-in Google
 Chrome.
 
 You need a Browser and Computer Use build that supports **Your Chrome**, its
-matching extension and a [registered native host](module/cerebellum.md#install-the-chrome-extension).
+matching extension and a [registered native host](module/cerebellum.md#install-the-alfonso-extension).
 On Windows the build must also support the Fonso's own browser. You do not
 need to start the Fonso's own browser to hand over a tab.
 
 ## Hand over a tab and take it back
 
-Hand over a tab with the extension or move it into the **Agent** group.
-Tabs outside that group are not visible to the Fonso. You can take a tab
-back at any time by moving it out of the group.
+Hand over a tab with the Alfonso extension or move it into a **Fonso** group the
+extension made. Each Chrome window gets its own Fonso group when you first
+hand over a tab there, and handing over a tab never moves it to another window.
+A group you made and named "Fonso" yourself doesn't count. Tabs outside the
+extension's groups are not visible to the Fonso. You can take a tab back at any
+time by moving it out of the group.
+
+You can move a whole Fonso group to another window; its tabs stay handed over,
+and the Fonso keeps working in them. If you instead drag a single tab to another
+window, Chrome takes it out of its group on the way, so dropping it in the Fonso
+group there hands it over anew, and the Fonso must claim it again.
 
 The Fonso calls `status` with `browser: "user"` to find the short `tab`
 handle, such as `t-bak3f9q2`, then uses `claim_tab` before working in that
-tab. If the tab is missing, the Fonso should ask you to hand it over, not
-guess the handle or use Chrome's numeric tab ID. After an extension reload
-or Chrome restart, the Fonso needs a new handle from `status` and must claim
-the tab again. The Fonso and its programs share the claim. Ending a program
-does not release it.
+tab. `status` also names the site each tab is on, such as `github.com`, never the
+rest of its address. A Fonso should ask you before it claims a tab on a site it
+wasn't working on. If the tab is missing, the Fonso should ask you to hand it
+over, not guess the handle or use Chrome's numeric tab ID. After an extension reload
+or update, your tabs stay in their group, but each gets a new handle: the Fonso
+needs it from `status` and must claim the tab again. After a Chrome restart you
+hand the tab over again. The Fonso and its programs share the claim. Ending a
+program does not release it.
 
 - `release_tab` takes the exact handle of a tab you handed over and the
   Fonso claimed. It moves only that tab out of the group and leaves it open.
@@ -29,10 +40,14 @@ does not release it.
   `{"browser":"user","action":"release_tab","tab":"t-bak3f9q2"}`.
   If Chrome doesn't confirm the return, check `status` before doing anything
   else. Don't repeat the command or use `close` as a fallback.
-- `open_tab` creates a background tab for the Fonso. It stays in the group
-  when the Fonso gives up its claim. `release_tab` does not apply to it.
+- `open_tab` creates a background tab for the Fonso, in the group of the tab it
+  is opened from, or else of the tab the Fonso used last. `release_tab` does not
+  apply to it. It leaves the group, and stays open, when the Fonso uses `close`
+  or its session ends.
 - `close` with `browser: "user"` gives up all of the Fonso's claims in
-  this session. It returns the tabs you handed over without closing them.
+  this session. It takes the tabs you handed over and the tabs it opened out of
+  the group without closing them. If the session ends without `close`, the tabs
+  you handed over stay in the group for the next Fonso.
 
 Neither return action changes site permissions. In the Fonso's own browser
 (`browser: "own"`), `close` ends the named browser session instead.
@@ -83,7 +98,7 @@ If the guard still blocks an approved site, the Fonso can ask you to open the
 page and hand over the tab instead of requesting the same grant. For example,
 Chrome's rule size limit makes the public-sites rules conservatively block DNS
 labels of 32 or more characters, unless a domain or exact origin grant covers
-the destination. Already-open tabs are excluded unless they are in the Agent
+the destination. Already-open tabs are excluded unless they are in a Fonso
 group or were opened by the handed tab or one of its popups. During that brief
 window, a new tab you open from any of those hosts can be affected too. The popup rules stay
 armed after the debugger detaches, for about five seconds from the Fonso's
@@ -95,7 +110,7 @@ or extension caused a blocked-client error. The session rules still apply.
 The guard does not cover popup requests for which Chrome reports no matching
 initiator. For example, an activated sandboxed frame with an opaque origin can
 escape the host match if its sandbox allows popups. The handed tab's opener, if
-outside the Agent group, may be excluded. There is also a brief setup gap for a
+outside the Fonso groups, may be excluded. There is also a brief setup gap for a
 frame that commits a different host after the frame inventory is read and before
 debugger interception is active. The guard does not cover prerendering, fetch,
 XHR, beacons, or images. On cancellation the guard
@@ -107,7 +122,7 @@ address, the request can still reach it (including through DNS rebinding).
 The connected-address check for all-public-sites access refuses reads or input
 after the document loads; it cannot protect the request itself.
 
-If Chrome prompts after you update the extension, open **`chrome://extensions`**
+If Chrome prompts after you update the Alfonso extension, open **`chrome://extensions`**
 and accept the permission once. Chrome needs it to block unapproved requests
 from popups during a Fonso's action.
 An embedded frame needs its own site's permission for reading or input. Reads
@@ -140,7 +155,9 @@ confirmed. This happens, for example, when the page replaces an embedded frame
 during the click. The reply then says `outcome_unknown`, and the action must not
 simply be repeated. Browser and Computer Use reads the page once and adds it to
 that reply, so the Fonso can see what the page shows now. The page is read right
-after the action, at most two seconds later, so it may not show the effect yet. An
+after the action, at most two seconds later, so it may not show the effect yet. If
+the click or key loaded another page, it first waits up to two seconds until that
+page can be watched for your input, and then reports an ordinary result. An
 unchanged page doesn't prove that nothing happened, and a page can say anything
 about itself. The outcome stays `outcome_unknown`. If the page doesn't show what
 happened, the Fonso must not repeat the action; it reads the page again.
@@ -171,12 +188,13 @@ looks unchanged there is no reason to repeat the action either.
 
 ## Sign-in and confirmation
 
-When a handed tab's page displays a credential prompt, reads and action replies
-can include `needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when
-the site shows evidence of an existing sign-in. The Fonso should tell you and
-bring the tab to you with `{"browser":"user","action":"present","tab":"…"}`. It
-should not fill the form in or navigate away. Chrome is only brought to the front
-for this handoff when the Fonso calls `present` explicitly.
+When a handed tab's page displays a credential prompt, or a button or link that
+asks for a passkey or security key, reads and action replies can include
+`needs_person: {kind, site}`. `kind` is `sign_in`, or `confirm` when the site
+shows evidence of an existing sign-in. The Fonso should tell you and bring the
+tab to you with `{"browser":"user","action":"present","tab":"…"}`. It should not
+fill the form in or navigate away. Chrome is only brought to the front for this
+handoff when the Fonso calls `present` explicitly.
 
 While you have the tab, the Fonso can read it but its page actions refuse with
 `human_in_control`. The handoff ends when a read or action sees the prompt is
@@ -224,22 +242,24 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 2. Run `scripts/install-native-host.sh` with the absolute path to the signed host.
    It writes only Chrome's native-host manifest, under
    `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/`.
-3. Install the extension with `scripts/install-extension.sh`. It copies this
+3. Install the Alfonso extension with `scripts/install-extension.sh`. It copies this
    repository's `extension/` (without its tests) to
    `~/.local/share/cortexkit/cerebellum-extension`, replacing any earlier copy
    as a whole. When placing a staged cerebellum build, install the extension
    staged beside it instead, as `scripts/stage.sh` prints.
 4. Open **`chrome://extensions`** in your normal Google Chrome.
 5. Turn **Developer mode** on, click **Load unpacked**, and select
-   `~/.local/share/cortexkit/cerebellum-extension`. Do not regenerate its
+   `~/.local/share/cortexkit/cerebellum-extension`. Chrome lists the extension
+   as **Alfonso**. Do not regenerate its
    manifest key: the key pins the extension id accepted by the native host.
    After each later install, click the extension's reload button there.
 6. Start your configured cerebellum instance. The extension connects its native
    host automatically; use its toolbar button to hand over a tab when desired.
 
-`status` reports the extension revision Chrome is running. An older extension
-can support some actions but not others. For example, returning a single tab
-requires revision 36, while input and navigation require revision 37. If an
+`status` reports the revision of the Alfonso extension Chrome is running. An older
+extension can support some actions but not others. For example, returning a single tab
+requires revision 36, while input and navigation require revision 38. From revision 39,
+a click or typing also works on a page that reloads its data whenever it gets focus. If an
 action reports `extension_outdated` or `extension_newer`, install the extension
 that came with this build and reload it in `chrome://extensions`.
 

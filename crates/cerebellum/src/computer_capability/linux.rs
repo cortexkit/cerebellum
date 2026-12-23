@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerebellum_ability::label::{
-    app_description_or_identity, app_name_or_identity, clean_app_name,
-};
+use cerebellum_ability::label::{app_name_or_identity, clean_app_name};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
 use cerebellum_computer::audit::ComputerCapability;
@@ -617,9 +615,7 @@ impl LinuxSession {
                 )
                 .map_err(semantic_read_refusal)?;
                 let proof = app.proof.as_ref().expect("a semantic grant has a proof");
-                // Cut the name before facts about the program are joined to it.
-                let name = clean_app_name(&app.name);
-                return Ok(((**grant).clone(), proof.display_name(name.as_deref())));
+                return Ok(((**grant).clone(), describe_app(proof, Some(&app.name))));
             }
             if let Some(reason) = matches.iter().find_map(|app| app.proof.as_ref().err()) {
                 return Err(semantic_read_refusal(reason.reason()));
@@ -687,7 +683,7 @@ impl LinuxSession {
             None => {
                 let source = Source(self.clone());
                 let selected = grant.clone();
-                traced_blocking(move || source.bound_display_name(&selected))
+                traced_blocking(move || source.bound_display_name(&selected, describe_app))
                     .await
                     .unwrap_or(Err("backend_unavailable"))
                     .map_err(|reason| AppRefusal::Resolution(semantic_read_refusal(reason)))?
@@ -696,7 +692,7 @@ impl LinuxSession {
         let driver = self.driver();
         let need = GrantNeed::App {
             bundle_identity: grant.bundle_identity.clone(),
-            display_name: app_description_or_identity(&display_name, &grant.bundle_identity),
+            display_name: app_name_or_identity(&display_name, &grant.bundle_identity),
             code: driver.app_code(&grant),
         };
         let admission = management
@@ -1528,6 +1524,48 @@ fn trace_atspi_daemon(enabled: bool, message: std::fmt::Arguments<'_>) {
     }
 }
 
+/// What the person sees a proven program called: the name it registered, or
+/// its file name. What is known about the program stands apart on the card,
+/// see [`provenance`].
+fn describe_app(app: &VerifiedApp, registered: Option<&str>) -> String {
+    let file_name = || {
+        app.path
+            .file_name()
+            .and_then(|name| clean_app_name(&name.to_string_lossy()))
+    };
+    registered
+        .and_then(clean_app_name)
+        .or_else(file_name)
+        .unwrap_or_else(|| app_name_or_identity(&app.subject, ""))
+}
+
+/// Who published a proven program, for its card. Only the package manager's
+/// record can say so. A program without a verified record is shown by its path,
+/// because the digest in its subject tells a person nothing.
+pub(crate) fn provenance(
+    subject: &str,
+    path: Option<&std::path::Path>,
+) -> crate::computer_grants::AppProvenance {
+    let package = cerebellum_linux::identity::is_package_subject(subject)
+        .then(|| subject.split_once(':'))
+        .flatten()
+        .map(|(manager, name)| {
+            let kind = match manager {
+                "dpkg" => "deb",
+                "rpm" => "RPM",
+                _ => "Snap",
+            };
+            format!("the installed {kind} package {name}")
+        });
+    crate::computer_grants::AppProvenance {
+        identifier: match &package {
+            Some(_) => None,
+            None => path.map(|path| path.to_string_lossy().into_owned()),
+        },
+        publisher: package,
+    }
+}
+
 fn is_accessibility_daemon(proof: &VerifiedApp) -> bool {
     matches!(
         proof.path.file_name().and_then(|name| name.to_str()),
@@ -1552,6 +1590,10 @@ impl AppCode for LaunchPackageCode {
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(self.0 == requirement)
+    }
+
+    fn provenance(&self) -> crate::computer_grants::AppProvenance {
+        provenance(&self.0, None)
     }
 }
 
@@ -1666,7 +1708,7 @@ where
             Err(refusal) => return AppRefusal::Consent(refusal).reply(&subject),
         };
         if !grants.holds(&context.consent.caller, &need) {
-            return json!({"outcome":"consent_unavailable", "remedy":"the application grant is no longer held; retry to request approval"});
+            return json!({"outcome":"consent_unavailable", "remedy":"The person's permission for this app ended before the action, so nothing was done. Call again to ask them once more."});
         }
         if context.cancel.is_cancelled() {
             return launch_failure("cancelled");
@@ -1806,10 +1848,10 @@ fn launch_settle_reply(settle: semantic::launch::Settle) -> Value {
                 DesktopExit::Signal(signal) => json!({"signal":signal}),
             };
             json!({"outcome":"launch_failed", "reason":"launch_child_exited", "detail":detail,
-                "remedy":"the launched process exited; its activation effect is unknown. Check list_apps before retrying."})
+                "remedy":"The app's process ended right after it started. It may have handed over to a running copy. Call list_apps before you open it again."})
         }
         Settle::Unknown => json!({"outcome":"launch_failed", "reason":"launch_status_unknown",
-            "remedy":"the launched process could not be observed; check list_apps before retrying"}),
+            "remedy":"It isn't known whether the app started. Call list_apps before you open it again."}),
     }
 }
 
@@ -1822,7 +1864,7 @@ pub(super) fn semantic_read_refusal(reason: &'static str) -> Value {
         "operator_app_blocked" => json!({"outcome": "authorization_denied", "reason": reason,
             "remedy": "choose a different application"}),
         _ => json!({"outcome": "targets_unreadable", "reason": reason,
-            "remedy": "read the application again after the desktop and accessibility tree are available"}),
+            "remedy": "The apps on this desktop can't be read now. Wait a moment, then call read_state once more. If that fails too, tell the person."}),
     }
 }
 
@@ -1834,16 +1876,16 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
         }
         "secure_field_focused" => json!({
             "outcome": "secure_field_refused", "reason": reason,
-            "remedy": "use a readable non-sensitive element or ask the person to act directly"}),
+            "remedy": "This field may hold a secret, such as a password, so it can't be used. Ask the person to fill it in themselves."}),
         // The focus check itself failed: nothing says a secure field is there,
         // only that one could not be ruled out, so the remedy is a new read.
         "focus_unreadable" => json!({
             "outcome": "secure_field_refused", "reason": reason,
-            "remedy": "read the application again before retrying, or use a readable non-sensitive element"}),
+            "remedy": "It couldn't be checked whether this field holds a secret, so nothing was done. Call read_state, then use the element's new id. If it's refused again, ask the person to do this step."}),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
-            "remedy": "edit this web field directly; this semantic action does not send keystrokes"}),
+            "remedy": "This field belongs to a web page and can only be typed into. Call press_element on the field to place the caret, then use type."}),
         _ => json!({"outcome": "stale_element", "reason": reason,
-            "remedy": "read the application's state again before retrying"}),
+            "remedy": "The app changed after your last read, so this element id doesn't work any more. Call read_state and use a new id."}),
     }
 }
 
@@ -1869,8 +1911,13 @@ where
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
         let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
+        let lock_work = work.clone();
         token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-            let mut poller = PlatformPredicatePoller::new(session.driver(), grant.clone());
+            let mut poller = PlatformPredicatePoller::new(
+                session.driver(),
+                grant.clone(),
+                Box::new(move || lock_work.screen_locked()),
+            );
             wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
                 cancel.is_cancelled()
             })
@@ -1881,10 +1928,7 @@ where
         Ok(Ok(result)) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
-                    if matches!(
-                        reason.as_str(),
-                        "stale_reference" | "no_supported_session" | "screen_locked"
-                    ) =>
+                    if matches!(reason.as_str(), "stale_reference" | "no_supported_session") =>
                 {
                     Some(reason.clone())
                 }
@@ -2831,7 +2875,17 @@ impl PlatformDriver for LinuxDriver {
         &mut self,
         request: AccessibilityElementReadRequest,
     ) -> Result<AccessibilityElementReadResult, DriverError> {
-        self.source().scoped_read(request)
+        let source = self.source();
+        source.scoped_read(request).map_err(|error| {
+            // A read that finished checked the session before and after
+            // itself. One that failed part-way, such as at its deadline, may
+            // have failed because the screen locked, so ask before its own
+            // error is given as the reason.
+            match semantic::Session::current(&*self.session) {
+                Err("screen_locked") => DriverError::StartupRefused("screen_locked"),
+                _ => error,
+            }
+        })
     }
 
     fn resolve_element(
@@ -3139,6 +3193,49 @@ mod tests {
     use cerebellum_computer::platform::vocabulary::validate_capability_result;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subc_protocol::{Frame, FrameType};
+
+    #[test]
+    fn a_program_is_shown_by_its_name_alone_and_its_record_apart() {
+        let app = |subject: &str, file: &str| VerifiedApp {
+            generation: ProcessGeneration {
+                pid: 1,
+                boot_id: Default::default(),
+                start_ticks: 1,
+            },
+            exe_device: 1,
+            exe_inode: 1,
+            path: format!("/opt/{file}").into(),
+            subject: subject.into(),
+        };
+        let cut = format!("{}…", "x".repeat(117));
+        let long = "x".repeat(300);
+        let shown =
+            |app: &VerifiedApp| provenance(&app.subject, Some(&app.path)).shown(&app.subject);
+        let unverified = app("sha256:00", "editor");
+        assert_eq!(describe_app(&unverified, Some(&long)), cut);
+        assert_eq!(
+            describe_app(&unverified, Some("Files (dpkg:nautilus)")),
+            "Files dpkg nautilus"
+        );
+        assert_eq!(shown(&unverified), ["unknown", "/opt/editor"]);
+        for (subject, publisher) in [
+            ("dpkg:editor", "the installed deb package editor"),
+            ("rpm:editor", "the installed RPM package editor"),
+            ("snap:editor", "the installed Snap package editor"),
+        ] {
+            let packaged = app(subject, "editor");
+            assert_eq!(describe_app(&packaged, Some(&long)), cut);
+            assert_eq!(shown(&packaged), [publisher, subject]);
+        }
+        // The file name stands in for a name that shows nothing, and is cut too.
+        for registered in [None, Some("\u{200b}")] {
+            assert_eq!(
+                describe_app(&app("dpkg:editor", &long), registered),
+                cut,
+                "{registered:?}"
+            );
+        }
+    }
 
     #[test]
     fn linux_identity_reader_binds_exactly_with_k1() {

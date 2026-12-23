@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(super) fn wait_wire_reply(result: WaitResult) -> Value {
     let outcome = match result.outcome {
+        WaitOutcome::ScreenLocked => return super::screen_lock::wait_reply(result.attempts),
         WaitOutcome::Settled => "predicate_satisfied",
         WaitOutcome::TimedOut => "timeout",
         WaitOutcome::Indeterminate => "indeterminate",

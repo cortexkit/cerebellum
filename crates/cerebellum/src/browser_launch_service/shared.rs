@@ -170,3 +170,8 @@ pub(crate) fn map_readiness_error(error: AttestedReadinessError) -> Value {
         }),
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn diagnose_readiness_error(error: AttestedReadinessError) -> Value {
+    crate::browser_launch::diagnostics::Stage::from(&error).refusal(map_readiness_error(error))
+}

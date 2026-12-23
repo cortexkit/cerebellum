@@ -18,23 +18,24 @@ pub(super) enum Problem {
 }
 
 impl Problem {
+    /// The end of "It couldn't be confirmed that the person left the page
+    /// alone since your last read: …".
     pub(super) fn explanation(self) -> &'static str {
         match self {
-            Self::BaselineChanged => "The observer no longer matches the saved read.",
-            Self::DocumentChanged => "The tab's frame documents changed during observation.",
-            Self::FrameListUnavailable => "Chrome did not supply a usable frame list.",
-            Self::HistoryGap => "The observer could not account for all recorded input.",
-            Self::HostAccessUnavailable => "The extension could not access a live frame.",
-            Self::NoReceiver => "Chrome found no interaction observer in a live frame.",
-            Self::ObserverReplaced => {
-                "The observer instance changed instead of continuing the saved observation."
+            Self::BaselineChanged | Self::ObserverReplaced => {
+                "the page started a new record of the person's input"
             }
-            Self::PortClosed => "The observer's message port closed before it answered.",
-            Self::SampleFailed => "Chrome could not sample a live frame's interaction observer.",
-            Self::SampleTimeout => {
-                "A live frame's interaction observer did not answer before the deadline."
+            Self::DocumentChanged => "part of the page loaded again meanwhile",
+            Self::FrameListUnavailable => "Chrome didn't list the parts of the page",
+            Self::HistoryGap => "some input on the page couldn't be accounted for",
+            Self::HostAccessUnavailable => {
+                "the Alfonso extension has no access to part of the page"
             }
-            Self::Unknown => "The extension did not confirm continuous interaction observation.",
+            Self::NoReceiver => "the Alfonso extension isn't running in part of the page",
+            Self::PortClosed => "part of the page closed before it answered",
+            Self::SampleFailed => "part of the page couldn't be checked",
+            Self::SampleTimeout => "part of the page didn't answer in time",
+            Self::Unknown => "the Alfonso extension gave no known cause",
         }
     }
 }
@@ -42,7 +43,7 @@ impl Problem {
 pub(super) fn unavailable(problem: Option<Problem>) -> Value {
     let mut reply = refusal("observer_unavailable");
     let why = problem.unwrap_or(Problem::Unknown).explanation();
-    reply["remedy"] = json!(format!("{why} Take a fresh read before sending input. If the observer still cannot answer, check the extension's site access or reload the page."));
+    reply["remedy"] = json!(format!("It couldn't be confirmed that the person left the page alone since your last read: {why}. Take a new snapshot before you act. If this keeps happening, ask the person to reload the page and to check in chrome://extensions that the Alfonso extension may use this site."));
     reply
 }
 
