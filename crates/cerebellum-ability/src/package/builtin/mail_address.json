@@ -135,6 +135,29 @@
           }
         }
       }
+    },
+    {
+      "name": "messages.reply",
+      "title": "Reply to a message",
+      "summary": "Asks the person to approve a reply to one message, then sends it with Mail.",
+      "acts": true,
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "text"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 1024, "x-maxUtf8Bytes": 1024},
+          "text": {"type": "string", "minLength": 1, "x-maxUtf8Bytes": 65536}
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {
+          "status": {"type": "string", "enum": ["sent", "uncertain"]}
+        }
+      }
     }
   ]
 }

@@ -24,6 +24,38 @@ pub struct MailDraft {
 }
 
 impl MailDraft {
+    /// An email that isn't decoded from one request, such as a reply. The same
+    /// rules decide what it may hold.
+    pub fn new(
+        from: Option<&str>,
+        to: &[&str],
+        subject: &str,
+        body: &str,
+    ) -> Result<Self, DraftError> {
+        if !(1..=MAX_RECIPIENTS).contains(&to.len()) {
+            return Err(refuse("/to", CountOutOfRange));
+        }
+        let mut seen = HashSet::with_capacity(to.len());
+        for (index, recipient) in to.iter().enumerate() {
+            let (local, domain) = address_parts(recipient)
+                .ok_or_else(|| refuse(format!("/to/{index}"), AddressInvalid))?;
+            if !seen.insert((local, domain.to_ascii_lowercase())) {
+                return Err(refuse(format!("/to/{index}"), NotUnique));
+            }
+        }
+        check_text(subject, TextField::Subject).map_err(|reason| refuse("/subject", reason))?;
+        check_body(body).map_err(|reason| refuse("/body", reason))?;
+        if from.is_some_and(|address| address_parts(address).is_none()) {
+            return Err(refuse("/from", FromInvalid));
+        }
+        Ok(Self {
+            from: from.map(str::to_owned),
+            to: to.iter().map(|address| (*address).to_owned()).collect(),
+            subject: subject.to_owned(),
+            body: body.to_owned(),
+        })
+    }
+
     pub fn from(&self) -> Option<&str> {
         self.from.as_deref()
     }
@@ -69,9 +101,7 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
             .ok_or_else(|| refuse(format!("/to/{index}"), WrongType))
     });
     // Check every type before checking values, even when the recipient count is too high.
-    recipients
-        .clone()
-        .try_for_each(|recipient| recipient.map(drop))?;
+    let to = recipients.collect::<Result<Vec<_>, _>>()?;
     let subject = object["subject"]
         .as_str()
         .ok_or_else(|| refuse("/subject", WrongType))?;
@@ -83,31 +113,12 @@ pub(super) fn decode(raw: &[u8]) -> Result<MailDraft, DraftError> {
         .map(|value| value.as_str().ok_or_else(|| refuse("/from", WrongType)))
         .transpose()?;
 
-    if !(1..=MAX_RECIPIENTS).contains(&to.len()) {
-        return Err(refuse("/to", CountOutOfRange));
-    }
-    let mut seen = HashSet::with_capacity(to.len());
-    let mut addresses = Vec::with_capacity(to.len());
-    for (index, recipient) in recipients.enumerate() {
-        let recipient = recipient?;
-        let (local, domain) = address_parts(recipient)
-            .ok_or_else(|| refuse(format!("/to/{index}"), AddressInvalid))?;
-        if !seen.insert((local, domain.to_ascii_lowercase())) {
-            return Err(refuse(format!("/to/{index}"), NotUnique));
-        }
-        addresses.push(recipient.to_owned());
-    }
-    check_text(subject, TextField::Subject)?;
-    check_text(body, TextField::Body)?;
-    if from.is_some_and(|address| address_parts(address).is_none()) {
-        return Err(refuse("/from", FromInvalid));
-    }
-    Ok(MailDraft {
-        from: from.map(str::to_owned),
-        to: addresses,
-        subject: subject.to_owned(),
-        body: body.to_owned(),
-    })
+    MailDraft::new(from, &to, subject, body)
+}
+
+/// Check the text of an email, whichever request member it came in.
+pub fn check_body(text: &str) -> Result<(), DraftReason> {
+    check_text(text, TextField::Body)
 }
 
 /// Split a bare address only if it matches the command decoder's grammar.
@@ -154,13 +165,13 @@ enum TextField {
     Body,
 }
 
-fn check_text(text: &str, field: TextField) -> Result<(), DraftError> {
-    let (pointer, length, max) = match field {
-        TextField::Subject => ("/subject", text.chars().count(), MAX_SUBJECT_SCALARS),
-        TextField::Body => ("/body", text.len(), MAX_BODY_BYTES),
+fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
+    let (length, max) = match field {
+        TextField::Subject => (text.chars().count(), MAX_SUBJECT_SCALARS),
+        TextField::Body => (text.len(), MAX_BODY_BYTES),
     };
     if !(1..=max).contains(&length) {
-        return Err(refuse(pointer, LengthOutOfRange));
+        return Err(LengthOutOfRange);
     }
     let body = matches!(field, TextField::Body);
     if text.chars().any(|c| {
@@ -170,10 +181,10 @@ fn check_text(text: &str, field: TextField) -> Result<(), DraftError> {
             refused_in_subject(c)
         }
     }) {
-        return Err(refuse(pointer, TextControl));
+        return Err(TextControl);
     }
     if text.chars().all(|c| c.is_whitespace() || is_joiner(c)) {
-        return Err(refuse(pointer, Blank));
+        return Err(Blank);
     }
     Ok(())
 }

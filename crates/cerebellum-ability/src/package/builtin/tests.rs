@@ -210,7 +210,7 @@ fn included_manifests_parse_with_pinned_package_digests() {
 }
 
 #[test]
-fn mail_address_is_a_host_read_and_only_its_compiled_manifest_may_declare_the_reach() {
+fn mail_address_reads_and_replies_and_only_its_compiled_manifest_may_declare_the_reach() {
     let builtin = HOST_BUILTINS
         .iter()
         .find(|row| row.name == MAIL_ADDRESS)
@@ -228,17 +228,38 @@ fn mail_address_is_a_host_read_and_only_its_compiled_manifest_may_declare_the_re
     assert!(package.commands().is_empty());
     assert!(package.module_bytes().is_none());
     let operations = manifest["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 2);
-    for (operation, name) in operations.iter().zip(["messages.list", "messages.get"]) {
-        assert_eq!(operation["name"], name);
-        assert_eq!(operation["acts"], false);
-    }
+    let operations: Vec<_> = operations
+        .iter()
+        .map(|operation| {
+            (
+                operation["name"].as_str().unwrap(),
+                operation["acts"] == true,
+            )
+        })
+        .collect();
+    assert_eq!(
+        operations,
+        [
+            ("messages.list", false),
+            ("messages.get", false),
+            ("messages.reply", true),
+        ]
+    );
     check_guide(
         builtin.guide.as_bytes(),
         package.namespace(),
-        ["messages.list", "messages.get"],
+        operations.iter().map(|(name, _)| *name),
     )
     .unwrap();
+    // The Fonso decides nothing about a reply but its text.
+    let reply = package.operation_schemas("messages.reply").unwrap().input();
+    let input = json!({"id": "an id", "text": "Thank you."});
+    assert!(reply.validate(&input, None).is_ok());
+    for other in ["to", "from", "subject", "cc", "bcc", "attachments"] {
+        let mut more = input.clone();
+        more[other] = json!("ada@example.com");
+        assert!(reply.validate(&more, None).is_err(), "{other}");
+    }
 
     let expected = PackageError {
         field: "/reach/mail_address".into(),
@@ -290,6 +311,23 @@ fn mail_address_texts_use_the_words_the_person_knows() {
         texts::NOT_RUNNING,
         texts::NOT_PERMITTED,
         texts::TIMEOUT,
+        texts::REPLY_TITLE,
+        texts::REPLY_PROMPT,
+        texts::REPLY_SEND,
+        texts::REPLY_DECLINE,
+        texts::REPLY_NOTE,
+        texts::NOTE_UNCHECKED,
+        texts::NOTE_NOT_PROVEN,
+        texts::NOTE_AUTOMATIC,
+        texts::NOTE_ANSWERED,
+        texts::REPLY_ORIGINAL,
+        texts::REPLY_ORIGINAL_BELOW,
+        texts::RECIPIENT_UNCLEAR,
+        texts::RECIPIENT_UNSUPPORTED,
+        texts::SENDER_UNAVAILABLE,
+        texts::ORIGINAL_CHANGED,
+        texts::REPLY_NOT_NOTED,
+        texts::DRAFT_MAY_BE_LEFT,
     ]);
     for text in said {
         for word in text.split(|c: char| !c.is_alphanumeric()) {

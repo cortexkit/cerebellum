@@ -10,6 +10,8 @@ use cerebellum::test_support::mail_privacy::address::{
 const TYPED: &str = "typed-text-marker";
 const READ_KEY: &str = "reader-read-key";
 const CHECK_KEY: &str = "reader-check-key";
+const REPLY_KEY: &str = "reader-reply-key";
+const DECLINED_KEY: &str = "reader-declined-key";
 const LATE_CONTROL: &str = "mail-address-trace-control";
 
 /// Sends one request and returns its reply. A confirmation asked for on the way
@@ -70,8 +72,37 @@ fn text(value: &Value) -> String {
     value.as_str().expect("text").to_owned()
 }
 
+/// One reply, up to the person's answer. Returns the card and what the Fonso
+/// gets.
+async fn reply(f: &Fixture, id: &str, key: &str, choice: &str) -> (Value, Value) {
+    let filed = json!({"elicitation_id": "el_1"});
+    f.service.then(REQUEST, Reply::Result(filed));
+    let (called, waiting) = oneshot::channel();
+    let (answer, reply) = oneshot::channel();
+    f.service
+        .then(wire::CONSENT_AWAIT, Reply::Controlled { called, reply });
+    let input = json!({"id": id, "text": "private-reply-marker"});
+    let person = async {
+        waiting.await.unwrap();
+        let mut calls = f.service.calls().into_iter().rev();
+        let (_, card) = calls.find(|(method, _)| method == REQUEST).unwrap();
+        let answered = json!({
+            "elicitation_id": "el_1", "state": "answered", "answered_choice_id": choice,
+            "requester_ref": card["requester_ref"],
+        });
+        answer.send(answered).unwrap();
+        card
+    };
+    let ((ty, given), card) = tokio::join!(read(f, "messages.reply", input, Some(key)), person);
+    assert_eq!(ty, FrameType::Response, "{given}");
+    (card, given)
+}
+
 pub(super) async fn scan(log: &Log) {
-    let Some(f) = Fixture::new() else { return };
+    let folder = cortexkit_test_support::ScratchDir::new("mail-address-markers");
+    let Some(f) = Fixture::new(folder.join("journal").join("email-rules.json")) else {
+        return;
+    };
     let named = |agent: &str| json!({"agent_id": agent, "ability": MAIL_ADDRESS});
     let mut refusals = Vec::new();
 
@@ -108,7 +139,18 @@ pub(super) async fn scan(log: &Log) {
     let (_, listed) = read(&f, "messages.list", json!({"limit": 1}), Some(READ_KEY)).await;
     let id = text(&listed["result"]["items"][0]["id"]);
     let (_, full) = read(&f, "messages.get", json!({"id": id}), None).await;
-    let shown = [&listed, &full, &two].map(Value::to_string).concat();
+    // It answers one: sent, the lost reply again, and one the person declines.
+    let (mut card, sent) = reply(&f, &id, REPLY_KEY, "approve").await;
+    assert_eq!(sent["result"]["status"], "sent", "{sent}");
+    let input = json!({"id": id, "text": "private-reply-marker"});
+    let (_, again) = read(&f, "messages.reply", input, Some(REPLY_KEY)).await;
+    assert_eq!(again, sent);
+    let (_, declined) = reply(&f, &id, DECLINED_KEY, "deny").await;
+    assert_eq!(declined["outcome"], "declined");
+    refusals.extend([sent, declined]);
+    let shown = [&listed, &full, &two, &card].map(Value::to_string).concat();
+    assert!(card["transient_preview"]["text"].take().is_string());
+    refusals.push(card);
     for marker in MARKERS.iter().filter(|marker| {
         // Neither the next address, the account nor a Message-ID is ever shown.
         ![OTHER_ADDRESS, "private-inbox-account", "private-message-id"].contains(marker)
@@ -122,6 +164,9 @@ pub(super) async fn scan(log: &Log) {
     ] {
         refusals.push(read(&f, action, input, None).await.1);
     }
+    let input = json!({"id": id, "text": TYPED, "to": [TYPED]});
+    let refused = read(&f, "messages.reply", input, Some("reader-typed-key")).await;
+    refusals.push(refused.1);
     let (ty, gone) = read(&f, "messages.list", json!({"limit": 1}), Some(READ_KEY)).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(gone["code"], "call_result_not_retained");
@@ -151,11 +196,13 @@ pub(super) async fn scan(log: &Log) {
     assert!(String::from_utf8_lossy(&logs).contains(LATE_CONTROL));
     let journal = f.planes.browser.journal_export_for_test().await;
     let calls = f.call_file.contents().unwrap();
+    let replies = std::fs::read(folder.join("journal").join("mail-replies.json")).unwrap();
     check_journal(&journal);
     let records = String::from_utf8(calls.clone()).unwrap();
     for identity in [
         READ_KEY,
         CHECK_KEY,
+        REPLY_KEY,
         "reserved:prefrontal",
         "reserved:basal",
         HEAD_SCOPE,
@@ -175,9 +222,10 @@ pub(super) async fn scan(log: &Log) {
     for (surface, bytes) in [
         ("journal", journal.into_bytes()),
         ("call records", calls),
+        ("reply store", replies),
         ("tracing output", logs),
         (
-            "refusals and what Agent Coordination reads",
+            "refusals, results of replies, the card without its preview and what Agent Coordination reads",
             serde_json::to_vec(&refusals).unwrap(),
         ),
     ] {
@@ -189,8 +237,11 @@ pub(super) async fn scan(log: &Log) {
 
 /// Each line about the ability says how one call ended and nothing else.
 fn check_journal(journal: &str) {
-    const SAID: [&str; 10] = [
+    const SAID: [&str; 13] = [
         "ability",
+        // Which note the card for a reply had.
+        "card_note",
+        "command",
         "count",
         "duration_ms",
         "event",
@@ -200,6 +251,8 @@ fn check_journal(journal: &str) {
         "outcome",
         // Which build of the ability ran, the same for every Fonso.
         "package_digest",
+        // The card's random name.
+        "review_id",
         "version",
     ];
     let mut ended = Vec::new();
@@ -229,9 +282,12 @@ fn check_journal(journal: &str) {
             "check: ability_args_invalid",
             "messages.list: ok",
             "messages.get: ok",
+            "messages.reply: sent",
+            "messages.reply: declined",
             "messages.get: mail_not_found",
             "messages.get: ability_input_invalid",
             "messages.list: ability_args_invalid",
+            "messages.reply: ability_input_invalid",
             "check: ok 0",
             "check: mail_unavailable",
             "messages.list: mail_unavailable",

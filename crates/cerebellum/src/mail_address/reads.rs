@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use super::{
     cursor::GrantDigest,
     list::list,
-    visible::{read, ReadError, Visible},
-    Details, FullMail, MailWorker, SourceError, State, PAGE_SIZE, SCAN_LIMIT,
+    visible::{self, read, ReadError, Visible},
+    Details, FullMail, MailWorker, Original, SourceError, State, PAGE_SIZE, SCAN_LIMIT,
 };
 
 /// How long one question to Mail may take, waiting for the worker included.
@@ -138,6 +138,16 @@ impl Reader<'_> {
             }
         }
         Self::ready(state)
+    }
+
+    /// The mail with this id, with what a reply needs of it.
+    #[cfg_attr(
+        not(mail_address_reviewed),
+        allow(dead_code, reason = "only a build with the review key can reply")
+    )]
+    pub(crate) async fn original(&self, id: &str) -> Result<Original, ReadError> {
+        self.check_state_or_ask().await?;
+        visible::original(self.worker, self.address, id, self.next_question()).await
     }
 
     fn ready(state: State) -> Result<(), SourceError> {

@@ -48,6 +48,8 @@ pub(crate) enum Fact {
     /// The text as Mail shows it.
     Content,
     Headers,
+    /// Whether Mail knows of an answer to it.
+    WasRepliedTo,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,4 +116,14 @@ pub(crate) trait RawMail: Send + Sync + 'static {
         fact: Fact,
         limit: Duration,
     ) -> Result<Value, EventError>;
+    /// The name of the server that the account gets its mail from. None if its
+    /// settings name none.
+    fn server(
+        &self,
+        mail: Self::Process,
+        account: &str,
+        limit: Duration,
+    ) -> Result<Option<String>, EventError>;
+    /// Whether Mail puts the original below a reply, by the person's setting.
+    fn quotes_original(&self, mail: Self::Process, limit: Duration) -> Result<bool, EventError>;
 }

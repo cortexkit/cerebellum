@@ -32,7 +32,8 @@ pub const READ_BACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// a few milliseconds, but slowly on a busy computer, and a call that stops
 /// after Make leaves a draft behind.
 pub const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
-/// Make took 0.5 to 1.3 s in a running Mail and 3.1 s in one just started.
+/// Make took 0.5 to 1.3 s in a running Mail and 3.1 s in one just started. A
+/// reply took up to 1.6 s in a running one.
 pub const MAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For the Save and Send that carry out what the person allowed. They stay
 /// short, because a withdrawal of the permission waits for them.
@@ -126,7 +127,9 @@ pub struct ReadBack {
     pub bcc_count: u32,
     pub attachment_count: u32,
     pub subject: String,
-    pub content: String,
+    /// None for a reply. Mail can show the quoted original there, so it proves
+    /// nothing about the text, and it can be very long.
+    pub content: Option<String>,
 }
 
 /// A process generation, selected and authenticated without opening or activating Mail.
@@ -136,11 +139,13 @@ pub struct MailProcess {
     started: u64,
 }
 
-/// A Make reply's root outgoing-message specifier by unique id. Only `make` can
-/// produce this handle; a caller cannot construct a target from an arbitrary id.
+/// The root outgoing-message specifier by unique id that Mail answered with.
+/// Only `make` and `reply` can produce this handle; a caller cannot construct a
+/// target from an arbitrary id, such as that of a message the person is writing.
 pub struct OutgoingMessage {
     process: MailProcess,
     id: i32,
+    is_reply: bool,
     gone: bool,
 }
 
@@ -241,13 +246,32 @@ impl MailProcess {
     /// lost or invalid Make reply yields no handle, but Mail may have made the
     /// message, and it saves every open message as a draft within 30 seconds.
     pub fn make(&self, window: &mut EventWindow) -> Result<OutgoingMessage, MailError> {
-        let reply = self.exchange(window, MAKE_TIMEOUT, true, wire::make(self.pid), || {
-            Ok(|| Ok(()))
-        })?;
+        self.make_with(window, wire::make(self.pid), false)
+    }
+
+    /// Issue a Reply to the sender of the received mail with this number, with
+    /// no window for it. Everything said at [`Self::make`] holds here too. Mail
+    /// sets the recipient, a sender and a subject of its own.
+    pub fn reply(
+        &self,
+        window: &mut EventWindow,
+        original: i32,
+    ) -> Result<OutgoingMessage, MailError> {
+        self.make_with(window, inbox::reply_event(self.pid, original), true)
+    }
+
+    fn make_with(
+        &self,
+        window: &mut EventWindow,
+        event: Result<Desc, i32>,
+        is_reply: bool,
+    ) -> Result<OutgoingMessage, MailError> {
+        let reply = self.exchange(window, MAKE_TIMEOUT, true, event, || Ok(|| Ok(())))?;
         let id = wire::made_message(&reply).ok_or(MailError::BadReply)?;
         Ok(OutgoingMessage {
             process: *self,
             id,
+            is_reply,
             gone: false,
         })
     }
@@ -446,7 +470,11 @@ impl MailProcess {
         let bcc_count = self.element_count(message, window, wire::BCC)?;
         let attachment_count = self.element_count(message, window, wire::ATTACHMENT)?;
         let subject = self.message_text(message, window, wire::SUBJECT)?;
-        let content = self.message_text(message, window, wire::CONTENT)?;
+        let content = if message.is_reply {
+            None
+        } else {
+            Some(self.message_text(message, window, wire::CONTENT)?)
+        };
         Ok(ReadBack {
             sender,
             to,

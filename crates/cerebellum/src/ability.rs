@@ -34,9 +34,7 @@ mod outlook;
 mod serving;
 use serving::{ReadOperation, ReadReply, ReadRequest, ReadResult, ScopeChoice};
 
-#[cfg(test)]
-pub(crate) use cerebellum_ability::package::MAIL_ADDRESS;
-pub(crate) use cerebellum_ability::package::MAIL_DRAFTS;
+pub(crate) use cerebellum_ability::package::{MAIL_ADDRESS, MAIL_DRAFTS};
 
 pub(crate) const fn app_commands_reviewed(platform: Platform) -> bool {
     cfg!(app_commands_reviewed) && matches!(platform, Platform::MacOs)

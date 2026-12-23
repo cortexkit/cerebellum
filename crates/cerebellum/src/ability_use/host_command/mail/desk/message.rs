@@ -63,6 +63,11 @@ impl Adapter for Logged {
         self.log("make", time, |mail, time| mail.make(time))
     }
 
+    #[cfg(mail_address_reviewed)]
+    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError> {
+        self.log("reply", time, |mail, time| mail.reply(time, original))
+    }
+
     fn set(
         &mut self,
         time: &mut Window,

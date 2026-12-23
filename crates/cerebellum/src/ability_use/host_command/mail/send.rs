@@ -1,6 +1,11 @@
-//! Authorize one Mail send before constructing or committing the message.
+//! Authorize one email before constructing or committing the message, and send
+//! it. New emails and replies both go this way.
 
 mod card;
+
+pub(super) use card::Card;
+#[cfg(mail_address_reviewed)]
+pub(super) use card::Note;
 
 use std::{
     sync::{Arc, OnceLock},
@@ -22,8 +27,11 @@ use crate::{
 };
 
 use super::{
-    authority::AuthorizedCommit, text::TEXT_TIMEOUT, Adapter, Command, Context, MailDraft,
-    MailError, Outcome, Refusal, Sender, Work, FIELDS_TIMEOUT,
+    authority::AuthorizedCommit,
+    kind::{Kind, Request},
+    text::TEXT_TIMEOUT,
+    Adapter, Command, Context, MailDraft, MailError, Outcome, Refusal, Sender, Work,
+    FIELDS_TIMEOUT,
 };
 
 pub(in super::super) struct Services {
@@ -32,6 +40,8 @@ pub(in super::super) struct Services {
     live: Option<Arc<LiveCall>>,
     agent: String,
     pub(in super::super) review_id: Arc<OnceLock<String>>,
+    /// Which note the filed card had, for the journal.
+    pub(in super::super) card_note: Arc<OnceLock<&'static str>>,
 }
 
 impl Services {
@@ -51,7 +61,15 @@ impl Services {
                 .expect("host command resolved for an admitted agent")
                 .to_owned(),
             review_id: Arc::default(),
+            card_note: Arc::default(),
         }
+    }
+
+    /// Whether the person can be asked in this call. Nobody is there to answer
+    /// an automation's card.
+    #[cfg(mail_address_reviewed)]
+    pub(super) fn can_ask(&self) -> bool {
+        self.live.is_some()
     }
 
     async fn computer(&self) -> Option<ComputerId> {
@@ -87,28 +105,28 @@ impl Services {
         Ok((rules, current_self))
     }
 
-    async fn evaluate(
+    async fn evaluate<K: Kind>(
         &self,
         draft: &MailDraft,
         sender: &Sender,
         cutoff: Instant,
     ) -> Result<Evaluation, Refusal> {
-        self.management
-            .email_rules
-            .evaluate(
-                self.scope(sender, draft),
-                || self.computer(),
-                &self.management.agent_grants().revoke_drain,
-                cutoff,
-            )
+        let rules = &self.management.email_rules;
+        let scope = self.scope(sender, draft);
+        let drain = &self.management.agent_grants().revoke_drain;
+        rules
+            .evaluate_with(scope, || self.computer(), drain, cutoff, K::ALLOWS_COUNT)
             .await
             .map_err(rule_refusal)
     }
 
     async fn approve(
         &self,
-        draft: &MailDraft,
-        sender: &Sender,
+        Shown {
+            draft,
+            sender,
+            card,
+        }: Shown<'_>,
         evaluation: &mut Evaluation,
         context: &Context,
         stop: &mut oneshot::Receiver<()>,
@@ -132,8 +150,12 @@ impl Services {
             _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
             opened = card::open(&self.desk, live) => opened?,
         };
+        if let Some(note) = card.note {
+            let _ = self.card_note.set(note.code);
+        }
         let (decision, expires) = card::file(
             route,
+            card,
             card::Preview {
                 review_id: review.id().to_owned(),
                 text: preview,
@@ -149,6 +171,13 @@ impl Services {
         let _ = registered.send(());
         Ok(())
     }
+}
+
+/// What the person decides about.
+struct Shown<'a> {
+    draft: &'a MailDraft,
+    sender: &'a Sender,
+    card: Card,
 }
 
 async fn wait_for_decision(
@@ -192,7 +221,7 @@ fn rule_refusal(reason: RuleRefusal) -> Refusal {
     })
 }
 
-fn reserve<A: Adapter>(recipients: usize) -> Duration {
+fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
     // Sender, subject and one per recipient. Both read-backs, the last look at
     // the message's signature and the account read before the commit may use
     // their full event budgets.
@@ -204,10 +233,25 @@ fn reserve<A: Adapter>(recipients: usize) -> Duration {
         + A::EVENT_TIMEOUT // the message's signature
         + A::ACCOUNTS_TIMEOUT
         + A::EVENT_TIMEOUT // the Save before the commit
-        + Work::<A>::COMMIT_RESERVE
+        + Work::<A, K>::COMMIT_RESERVE
 }
 
-pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter: A) -> Outcome {
+pub(super) async fn run<R: Request, A: Adapter>(
+    context: Context,
+    request: R,
+    adapter: A,
+) -> Outcome {
+    match prepare_and_send(context, request, adapter).await {
+        Outcome::MailRefused(refusal) => Outcome::MailRefused(R::Kind::refused(refusal)),
+        outcome => outcome,
+    }
+}
+
+async fn prepare_and_send<R: Request, A: Adapter>(
+    context: Context,
+    request: R,
+    adapter: A,
+) -> Outcome {
     let (Some(_), Some(deadline)) = (context.send.as_ref(), context.deadline) else {
         return Outcome::Refused("internal_error");
     };
@@ -224,9 +268,18 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
     }
     let context = Arc::new(context);
     let services = context.send.as_ref().expect("send services");
+    let prepared = tokio::select! {
+        biased;
+        _ = &mut stop => Err(stopped(&context)),
+        prepared = request.prepare(&context) => prepared,
+    };
+    let (draft, kind) = match prepared {
+        Ok(prepared) => prepared,
+        Err(refusal) => return Outcome::MailRefused(refusal),
+    };
     let prepare_context = Arc::clone(&context);
     let temporary = Arc::clone(&context.temporary);
-    let mut work = Work::new(adapter, draft, Command::Send, deadline, temporary);
+    let mut work = Work::of_kind(kind, adapter, draft, Command::Send, deadline, temporary);
     let Ok((work, sender)) = spawn_blocking(move || {
         let sender = work.resolve_sender(&prepare_context);
         (work, sender)
@@ -242,7 +295,7 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
     let evaluated = tokio::select! {
         biased;
         _ = &mut stop => Err(stopped(&context)),
-        evaluated = services.evaluate(&work.draft, &sender, work.commit_cutoff()) => evaluated,
+        evaluated = services.evaluate::<R::Kind>(&work.draft, &sender, work.commit_cutoff()) => evaluated,
     };
     let mut evaluation = match evaluated {
         Ok(evaluation) if matches!(evaluation.path, Path::Blocked) => {
@@ -251,13 +304,26 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
         Ok(evaluation) => evaluation,
         Err(refusal) => return Outcome::MailRefused(refusal),
     };
-    let reserve = reserve::<A>(work.draft.to().len());
-    let filing_deadline =
-        (!work.budget.available(reserve).is_zero()).then(|| work.budget.cutoff(reserve));
+    let added = if R::Kind::ADDS_RECIPIENTS {
+        work.draft.to().len()
+    } else {
+        0
+    };
+    let reserve = reserve::<A, R::Kind>(added);
+    // Looking again at what the email depends on takes time of its own, twice.
+    let filing_deadline = (!work.budget.available(reserve).is_zero())
+        .then(|| {
+            let looks = R::Kind::LOOK_AGAIN_TIMEOUT * 2;
+            work.budget.cutoff(reserve).checked_sub(looks)
+        })
+        .flatten();
     let outcome = match services
         .approve(
-            &work.draft,
-            &sender,
+            Shown {
+                draft: &work.draft,
+                sender: &sender,
+                card: work.kind.card(),
+            },
             &mut evaluation,
             &context,
             &mut stop,
@@ -279,20 +345,29 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
 #[cfg(all(test, target_os = "macos"))]
 #[test]
 fn production_event_reserve_leaves_budget_for_a_full_size_review() {
-    use super::{native::Native, ADAPTER_BUDGET};
+    use super::{native::Native, NewEmail, ADAPTER_BUDGET};
     // The account read before filing and every event after approval must fit
     // in the budget.
-    assert!(Native::ACCOUNTS_TIMEOUT + reserve::<Native>(50) < ADAPTER_BUDGET);
+    assert!(Native::ACCOUNTS_TIMEOUT + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
 }
 
-async fn construct_and_send<A: Adapter>(
+async fn construct_and_send<A: Adapter, K: Kind>(
     context: &Arc<Context>,
     services: &Services,
-    mut work: Work<A>,
+    mut work: Work<A, K>,
     sender: Sender,
     evaluation: &Evaluation,
     stop: &mut oneshot::Receiver<()>,
 ) -> Outcome {
+    let cutoff = work.commit_cutoff();
+    let looked = tokio::select! {
+        biased;
+        _ = &mut *stop => Err(stopped(context)),
+        looked = work.kind.look_again(cutoff) => looked,
+    };
+    if let Err(refusal) = looked {
+        return work.give_up(refusal);
+    }
     let prepare_context = Arc::clone(context);
     let (mut work, sender, accounts) = match spawn_blocking(move || {
         let accounts = prepare_context
@@ -357,6 +432,7 @@ async fn construct_and_send<A: Adapter>(
         _ = stop => Err(stopped(context)),
         marked = async {
             saved?;
+            work.kind.look_again(cutoff).await?;
             let (rules, current_self) = services.lock_rules(context, cutoff).await?;
             rules.authorize_issue(
                 services.scope(&sender, &work.draft),
@@ -404,7 +480,7 @@ async fn construct_and_send<A: Adapter>(
     }
 }
 
-impl<A: Adapter> Work<A> {
+impl<A: Adapter, K: Kind> Work<A, K> {
     fn save_before_send(&mut self, context: &Context) -> Result<(), Refusal> {
         context.check_before_write()?;
         self.issue_save_before_send()
@@ -453,6 +529,15 @@ impl<A: Adapter> Work<A> {
             Ok(authorized) => authorized,
             Err(refusal) => return self.give_up(refusal),
         };
+        // The rules stay locked meanwhile, and the grant is checked once more
+        // at the issue.
+        if let Err(refusal) = self.kind.note_leaving() {
+            return self.give_up(refusal);
+        }
+        if Instant::now() >= cutoff {
+            self.kind.never_left();
+            return self.give_up(Refusal::new("expired"));
+        }
         let drain = &services.management.agent_grants().revoke_drain;
         let mut issued = false;
         let target = self.message.as_mut().expect("constructed message");
@@ -481,6 +566,7 @@ impl<A: Adapter> Work<A> {
         });
         if !issued {
             let error = result.err().unwrap_or(MailError::Failed);
+            self.kind.never_left();
             return self.give_up(error.refusal());
         }
         match result {

@@ -57,6 +57,8 @@ enum Event {
     Numbers(String),
     Dates(String),
     Fact(u64, Fact),
+    Server(String),
+    Quotes,
 }
 
 type Hook = Box<dyn FnMut(&Event, &mut Mail) -> Option<EventError> + Send>;
@@ -220,8 +222,25 @@ impl RawMail for Fake {
                 Fact::Source => Value::Text(mail.source.map(str::to_owned)),
                 Fact::Content => Value::Text(mail.content.map(str::to_owned)),
                 Fact::Headers => some_text(mail.headers),
+                Fact::WasRepliedTo => Value::Flag(true),
             })
         })
+    }
+
+    fn server(
+        &self,
+        mail: u32,
+        account: &str,
+        limit: Duration,
+    ) -> Result<Option<String>, EventError> {
+        self.ask(mail, limit, Event::Server(account.into()), |mail| {
+            let listed = mail.accounts.contains(&account);
+            listed.then(|| Some(format!("imap.{account}.example.com")))
+        })
+    }
+
+    fn quotes_original(&self, mail: u32, limit: Duration) -> Result<bool, EventError> {
+        self.ask(mail, limit, Event::Quotes, |_| Some(false))
     }
 }
 
@@ -794,4 +813,65 @@ fn a_sender_is_split_at_its_last_bracket() {
         assert_eq!(address_found.address, address, "{text}");
     }
     assert!(sender("  ".into()).is_none());
+}
+
+#[test]
+fn an_original_comes_with_its_headers_its_server_and_what_mail_does_with_a_quote() {
+    let mut mail = letter("a", 1, 10);
+    mail.message_id = "<1@example.com>";
+    mail.headers = "From: Ada <ada@example.com>";
+    let mut rig = rig(vec![mail, letter("b", 2, 20)]);
+    let by_number = |number| Lookup::Number {
+        account: "a".into(),
+        number,
+    };
+    let original = rig.source.original(by_number(1), soon()).unwrap().unwrap();
+    assert_eq!(
+        original.mail.key.message_id.as_deref(),
+        Some("<1@example.com>")
+    );
+    assert_eq!(original.mail.key.received_second, 10);
+    assert_eq!(original.mail.to[0].address, ADDRESS);
+    assert_eq!(original.sender.as_deref(), Some("Ada <ada@example.com>"));
+    assert_eq!(original.subject.as_deref(), Some("Hello"));
+    let headers = original.headers.as_deref();
+    assert_eq!(headers, Some("From: Ada <ada@example.com>"));
+    assert_eq!(original.replied_to, Some(true));
+    assert_eq!(original.server.as_deref(), Some("imap.a.example.com"));
+    assert!(!original.quoted);
+
+    // Nothing of the text is read, and nothing of a mail that isn't listed.
+    let events = rig.events();
+    let text = [Fact::Content, Fact::Source, Fact::Size];
+    let read = |fact: &Fact| events.contains(&Event::Fact(1, *fact));
+    assert!(!text.iter().any(read));
+    assert!(rig.source.original(by_number(2), soon()).unwrap().is_none());
+    assert_eq!(rig.lists(), [Event::Inboxes, numbered("a"), Event::Inboxes]);
+}
+
+#[test]
+fn an_original_with_facts_that_mail_does_not_tell_can_still_be_answered() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    let lookup = || Lookup::Number {
+        account: "a".into(),
+        number: 1,
+    };
+    rig.hook(|event, _| match event {
+        Event::Fact(1, Fact::Headers) | Event::Quotes => Some(EventError::Unreadable),
+        Event::Fact(1, Fact::WasRepliedTo) | Event::Server(_) => Some(EventError::Gone),
+        _ => None,
+    });
+    let original = rig.source.original(lookup(), soon()).unwrap().unwrap();
+    assert_eq!(original.headers, None);
+    assert_eq!(original.replied_to, None);
+    assert_eq!(original.server, None);
+    assert!(original.quoted, "rather told than not told");
+
+    // Without its sender the mail counts as unreadable, and a Mail that stops
+    // answering fails the question.
+    rig.hook(|event, _| (*event == Event::Fact(1, Fact::Sender)).then_some(EventError::Unreadable));
+    assert!(rig.source.original(lookup(), soon()).unwrap().is_none());
+    rig.hook(|event, _| matches!(event, Event::Server(_)).then_some(EventError::TimedOut));
+    let error = rig.source.original(lookup(), soon()).err();
+    assert_eq!(error, Some(SourceError::OsStatus(-1712)));
 }

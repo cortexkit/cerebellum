@@ -58,6 +58,38 @@ included. If that isn't enough, it answers `mail_unavailable` with the reason
 `timeout`. The row's `reply.max_ms` is far longer because it also covers a full
 disk queue and a blocked connection.
 
+## The operation `messages.reply`
+
+`reply.request` is the request behind every reply below: an `ability_use` call
+with a `call_key`, which each new reply needs. The same key again gets the first
+answer and never sends a second email.
+
+| File | What it shows |
+| --- | --- |
+| `reply.sent` | The person approved it, and Mail took it. |
+| `reply.uncertain` | Mail got the reply but didn't say whether it sent it. Don't send it again. |
+| `reply.recipient-unclear` | The email doesn't name one clear sender. Nobody was asked. |
+| `reply.recipient-unsupported` | The same outcome for a clear sender whose address has characters that no email can be sent to from here. Only `message` differs. |
+| `reply.sender-unavailable` | No enabled account in Mail lists the saved address. Nobody was asked. |
+| `reply.sender-unavailable.draft` | Mail didn't take the address as the sender, which shows only after the person approved the reply. `residual_message` and the end of `message` say that a draft may be left. Any refusal after Mail began the reply has them. |
+| `reply.original-changed` | The email changed or was moved while the person looked at the card. |
+
+A reply can also get the refusals of `send` in Mail Drafts (`declined`,
+`expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,
+`mail_failed`, `content_mismatch`, `automation_permission_required`) and those of
+`messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
+operations give them.
+
+`reply.card` and `reply.card.not-proven` are the requests to Approvals for the
+card, `consent.request` with its `params`. The preview is the complete email as
+it goes out. `facts` is there only if there is something to say: at most one
+`Note`, always first, and `Original email` if Mail's setting adds the original
+below a reply. The other notes are "This email couldn't be checked.", "This
+looks like an automatic email." and "This email was already answered." No answer
+saves a rule. `requester_ref`, a new random name for each card, and
+`expires_in_ms`, at most 30 minutes and never longer than the call, are replaced
+by fixed values.
+
 ## Checking and recording
 
 The recording tests need a build with the ability's release key; any value will

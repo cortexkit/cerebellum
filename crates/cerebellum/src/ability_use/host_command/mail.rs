@@ -8,12 +8,15 @@
 mod authority;
 #[cfg(any(all(feature = "desk-probe", target_os = "macos"), all(test, unix)))]
 pub mod desk;
+mod kind;
 #[cfg(target_os = "macos")]
 mod native;
-#[cfg(all(app_commands_reviewed, any(test, target_os = "macos")))]
+#[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
 mod removal;
+#[cfg(mail_address_reviewed)]
+mod reply;
 mod send;
-#[cfg(any(app_commands_test_support, all(test, app_commands_reviewed)))]
+#[cfg(any(app_commands_test_support, all(test, mail_reviewed)))]
 pub(crate) mod tests;
 mod text;
 
@@ -22,7 +25,10 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_ability::app_command::{address_eq, address_parts, MailDraft};
+use cerebellum_ability::{
+    app_command::{address_eq, address_parts, MailDraft},
+    package::mail_address_texts::DRAFT_MAY_BE_LEFT,
+};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -31,8 +37,11 @@ use crate::{mail_handoffs::Token, mail_leftovers::Expected};
 use super::{Context, Outcome};
 pub(super) use authority::Bind;
 pub(super) use authority::Commit;
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(all(test, mail_reviewed))]
 pub(crate) use authority::TestChecks;
+use kind::{Kind, NewEmail};
+#[cfg(mail_address_reviewed)]
+pub(crate) use reply::ReplyRequest;
 pub(super) use send::Services as SendServices;
 pub(super) use text::Temporary;
 
@@ -89,6 +98,9 @@ pub(crate) struct Refusal {
     /// The note about the temporary signature couldn't be written, so the
     /// command made nothing in Mail.
     note_not_written: bool,
+    reason: Option<&'static str>,
+    /// What the Fonso is told, if this kind of email has its own words for it.
+    told: Option<&'static str>,
 }
 
 impl Refusal {
@@ -99,6 +111,8 @@ impl Refusal {
             cause: None,
             from: None,
             note_not_written: false,
+            reason: None,
+            told: None,
         }
     }
 
@@ -130,12 +144,20 @@ impl Refusal {
         if let Some(from) = &self.from {
             reply["from"] = json!(from);
         }
+        if let Some(reason) = self.reason {
+            reply["reason"] = json!(reason);
+        }
         if matches!(self.code, "consent_unavailable" | "rules_unavailable") {
             reply["retryable"] = json!(true);
         }
         if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
-            reply["message"] = json!(command.left_behind());
+            reply["message"] = match self.told {
+                Some(told) => json!(format!("{told} {DRAFT_MAY_BE_LEFT}")),
+                None => json!(command.left_behind()),
+            };
+        } else if let Some(told) = self.told {
+            reply["message"] = json!(told);
         } else if self.note_not_written {
             reply["message"] = json!(NOTE_NOT_WRITTEN);
         } else if self.code == "mail_failed" {
@@ -269,7 +291,8 @@ struct ReadBack {
     bcc_count: u32,
     attachment_count: u32,
     subject: String,
-    content: String,
+    /// None for a reply: Mail can show the quoted original there.
+    content: Option<String>,
 }
 
 impl ReadBack {
@@ -288,7 +311,12 @@ impl ReadBack {
             "cc_bcc"
         } else if self.subject != draft.subject() {
             "subject"
-        } else if self.attachment_count != 0 || !self.content.is_empty() {
+        } else if self.attachment_count != 0
+            || self
+                .content
+                .as_ref()
+                .is_some_and(|content| !content.is_empty())
+        {
             // The text is in the message's signature, which isn't part of its
             // content. Anything in the content came from somewhere else.
             "content"
@@ -334,6 +362,10 @@ trait Adapter: Send + 'static {
     fn text_lock(&self) -> Arc<Mutex<()>>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
+    /// Make the reply to the received mail that Mail gave this number. Mail sets
+    /// its recipient, and a sender and a subject of its own.
+    #[cfg(mail_address_reviewed)]
+    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError>;
     fn set(
         &mut self,
         time: &mut Window,
@@ -448,7 +480,8 @@ impl Budget {
     }
 }
 
-struct Work<A: Adapter> {
+struct Work<A: Adapter, K = NewEmail> {
+    kind: K,
     adapter: A,
     budget: Budget,
     draft: MailDraft,
@@ -469,7 +502,21 @@ impl<A: Adapter> Work<A> {
         deadline: Instant,
         temporary: Arc<Temporary>,
     ) -> Self {
+        Self::of_kind(NewEmail, adapter, draft, command, deadline, temporary)
+    }
+}
+
+impl<A: Adapter, K: Kind> Work<A, K> {
+    fn of_kind(
+        kind: K,
+        adapter: A,
+        draft: MailDraft,
+        command: Command,
+        deadline: Instant,
+        temporary: Arc<Temporary>,
+    ) -> Self {
         Self {
+            kind,
             adapter,
             budget: Budget {
                 deadline,
@@ -520,21 +567,24 @@ impl<A: Adapter> Work<A> {
         if self.budget.available(Self::COMMIT_RESERVE) <= A::MAKE_TIMEOUT {
             return Err(Refusal::new("expired"));
         }
-        let made = self.budget.event(|time| self.adapter.make(time));
+        let made = self
+            .budget
+            .event(|time| self.kind.make(&mut self.adapter, time));
         self.make_issued = made
             .as_ref()
             .err()
             .is_none_or(|error| error.may_have_issued());
         self.message = Some(made.map_err(MailError::refusal)?);
+        let recipients = K::ADDS_RECIPIENTS.then(|| self.draft.to());
         let fields = [
             Set::Sender(&sender.address),
             Set::Subject(self.draft.subject()),
         ]
         .into_iter()
         .chain(
-            self.draft
-                .to()
-                .iter()
+            recipients
+                .into_iter()
+                .flatten()
                 .map(|address| Set::Recipient(address)),
         );
         let mut left = FIELDS_TIMEOUT;
@@ -705,9 +755,14 @@ pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
     send::run(context, draft, native::Native::default()).await
 }
 
+#[cfg(all(target_os = "macos", mail_address_reviewed))]
+pub(super) async fn native_reply(context: Context, request: ReplyRequest) -> Outcome {
+    send::run(context, request, native::Native::default()).await
+}
+
 /// Remove what an earlier run of the module left in Mail's list of signatures,
 /// and have it done after calls and withdrawals from now on.
-#[cfg(all(target_os = "macos", app_commands_reviewed, not(test)))]
+#[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
 pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
     let leftovers = &planes.management.email_rules.leftovers;
     leftovers.connect(Arc::new(|leftovers| {

@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 
 use crate::{
-    app_command::{decode, AppCommand, CommandArgs, DraftReason, DraftReason::*, MailDraft},
+    app_command::{
+        check_body, decode, AppCommand, CommandArgs, DraftReason, DraftReason::*, MailDraft,
+    },
     package::review_manifest,
 };
 
@@ -357,4 +359,44 @@ fn pins_draft_reason_spellings() {
     ] {
         assert_eq!(reason.as_str(), word);
     }
+}
+
+#[test]
+fn an_email_put_together_here_follows_the_rules_of_a_decoded_one() {
+    let new = |from, to: &[&str], subject, body| MailDraft::new(from, to, subject, body);
+    let ada = "ada@example.com";
+    let draft = new(Some(ada), &["bob@example.com"], "Re: s", "b\n").unwrap();
+    assert_eq!(draft.from(), Some(ada));
+    assert_eq!(draft.to(), ["bob@example.com"]);
+    assert_eq!((draft.subject(), draft.body()), ("Re: s", "b\n"));
+
+    let long = "x".repeat(201);
+    for (from, to, subject, body, field, reason) in [
+        (
+            ada,
+            "o'brien@example.com",
+            "s",
+            "b",
+            "/to/0",
+            AddressInvalid,
+        ),
+        (
+            ada,
+            "\"a b\"@example.com",
+            "s",
+            "b",
+            "/to/0",
+            AddressInvalid,
+        ),
+        (ada, ada, long.as_str(), "b", "/subject", LengthOutOfRange),
+        (ada, ada, "s\nBcc: x", "b", "/subject", TextControl),
+        (ada, ada, "s", " \n", "/body", Blank),
+        (ada, ada, "s", "b\0", "/body", TextControl),
+        ("Ada <ada@example.com>", ada, "s", "b", "/from", FromInvalid),
+    ] {
+        let error = new(Some(from), &[to], subject, body).err().unwrap();
+        assert_eq!((error.field.as_str(), error.reason), (field, reason));
+    }
+    assert_eq!(check_body("Line\n\tand another"), Ok(()));
+    assert_eq!(check_body(""), Err(LengthOutOfRange));
 }

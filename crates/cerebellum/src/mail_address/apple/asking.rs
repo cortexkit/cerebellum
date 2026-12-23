@@ -105,6 +105,25 @@ impl<R: RawMail> Asking<'_, R> {
         dates.map_err(|error| whole(error, limit))
     }
 
+    /// None if Mail doesn't say.
+    pub(super) fn server(&self, account: &str) -> Result<Option<String>, SourceError> {
+        let limit = self.time(MAIL_LIMIT, MAIL_LEAST)?;
+        match self.raw.server(self.mail, account, limit) {
+            Err(EventError::Gone | EventError::Unreadable) => Ok(None),
+            server => server.map_err(whole),
+        }
+    }
+
+    /// True as well if Mail doesn't say: the person is rather told of an
+    /// original that then doesn't go along than not told of one that does.
+    pub(super) fn quotes_original(&self) -> Result<bool, SourceError> {
+        let limit = self.time(MAIL_LIMIT, MAIL_LEAST)?;
+        match self.raw.quotes_original(self.mail, limit) {
+            Err(EventError::Gone | EventError::Unreadable) => Ok(true),
+            quotes => quotes.map_err(whole),
+        }
+    }
+
     /// Reads the facts of several mails, in their order. A mail is None if it
     /// is gone or one of its facts can't be read. The answer ends in front of
     /// the first mail there was no time for.

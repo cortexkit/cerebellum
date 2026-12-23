@@ -176,10 +176,11 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
+- **Which emails your Fonsos answered** at the address you gave them, so that the card for a second answer can say so. Each entry is a time and a code that can't be turned back into the email: no address, subject or text. At most 5,000 entries are kept.
 - **Installed abilities**, and working records without any content: which calls were answered (48 hours), rows waiting to be shown in the conversation (at most a day; each names the action, and the site or app), and how long apps took to start and to return to the front.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals, the notes about private content and the records of answered calls. They leave out browser profiles.
+CortexKit's backups include the audit journals, your approvals, the notes about private content, the list of answered emails and the records of answered calls. They leave out browser profiles.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 

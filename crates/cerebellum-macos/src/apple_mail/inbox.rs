@@ -1,15 +1,24 @@
-//! Events that read received mail. None of them changes anything in Mail or
-//! makes macOS ask for the permission to control it.
+//! Events about received mail. Those that read change nothing in Mail and don't
+//! make macOS ask for the permission to control it. The reply to a mail is only
+//! built here; `MailProcess::reply` sends it.
 
 use std::time::{Duration, Instant};
 
-use super::native::{self, code, Code, Desc, Prompt, INTEGER};
+use super::native::{self, code, Code, Desc, Prompt, DIRECT, INTEGER};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
 
 const ATTACHMENT: Code = code(b"attc");
 const READ: Code = code(b"isrd");
 const SIZE: Code = code(b"msze");
 const SOURCE: Code = code(b"raso");
+const WAS_REPLIED_TO: Code = code(b"isrp");
+/// The name of the server that an account gets its mail from.
+const SERVER_NAME: Code = code(b"host");
+/// Mail's setting for the original below a reply.
+const QUOTES_ORIGINAL: Code = code(b"inom");
+const REPLY: (Code, Code) = (code(b"emal"), code(b"rpms"));
+const REPLY_WINDOW: Code = code(b"ropw");
+const REPLY_TO_ALL: Code = code(b"rpal");
 /// More than any text that is asked for. A longer one can't be read.
 const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -29,6 +38,8 @@ pub enum ReceivedField {
     Source,
     Content,
     Headers,
+    /// Whether Mail knows of an answer to it.
+    WasRepliedTo,
 }
 
 /// A text is None where Mail answers with a missing value.
@@ -105,6 +116,23 @@ impl MailProcess {
         value(&reply, field).ok_or(MailError::BadReply)
     }
 
+    /// The server name in the settings of the account with this id.
+    pub fn account_server(
+        &self,
+        account: &str,
+        limit: Duration,
+    ) -> Result<Option<String>, MailError> {
+        let reply = self.read_received(server_event(self.pid, account), limit)?;
+        text(&reply).ok_or(MailError::BadReply)
+    }
+
+    /// Whether Mail puts the original below a reply. It is a setting of the
+    /// person's and holds for every reply.
+    pub fn quotes_original(&self, limit: Duration) -> Result<bool, MailError> {
+        let reply = self.read_received(quotes_event(self.pid), limit)?;
+        reply.as_bool().ok_or(MailError::BadReply)
+    }
+
     fn read_received(&self, event: Result<Desc, i32>, limit: Duration) -> Result<Desc, MailError> {
         let mut window = EventWindow::new(Instant::now() + limit, limit);
         let reply = self.exchange_with(&mut window, limit, false, Prompt::Never, event, || {
@@ -134,6 +162,27 @@ pub(super) fn every_event(pid: i32, place: i32, property: Code) -> Result<Desc, 
     wire::read(pid, wire::property(mails, property)?)
 }
 
+pub(super) fn server_event(pid: i32, account: &str) -> Result<Desc, i32> {
+    wire::read(pid, wire::property(wire::account(account)?, SERVER_NAME)?)
+}
+
+pub(super) fn quotes_event(pid: i32) -> Result<Desc, i32> {
+    wire::read(pid, wire::property(wire::root()?, QUOTES_ORIGINAL)?)
+}
+
+/// The mail is looked for in the unified inbox: its number is unique in Mail,
+/// while an account's place can change.
+pub(super) fn reply_event(pid: i32, original: i32) -> Result<Desc, i32> {
+    let number = Desc::data(INTEGER, &original.to_ne_bytes())?;
+    let mail = Desc::object(wire::MESSAGE, unified()?, wire::ID, number)?;
+    let (class, event) = REPLY;
+    let mut reply = Desc::event(pid, class, event)?;
+    reply.put(DIRECT, &mail)?;
+    reply.put(REPLY_WINDOW, &Desc::boolean(false)?)?;
+    reply.put(REPLY_TO_ALL, &Desc::boolean(false)?)?;
+    Ok(reply)
+}
+
 pub(super) fn received_event(
     pid: i32,
     place: i32,
@@ -159,6 +208,7 @@ pub(super) fn received_event(
         Source => (mail, SOURCE),
         Content => (mail, wire::CONTENT),
         Headers => (mail, wire::HEADERS),
+        WasRepliedTo => (mail, WAS_REPLIED_TO),
     };
     let subject = wire::property(subject, property)?;
     // Without the asked-for type, Mail may answer with styled text.
@@ -173,7 +223,7 @@ pub(super) fn value(reply: &Desc, field: ReceivedField) -> Option<ReceivedValue>
     use ReceivedField::*;
 
     Some(match field {
-        Junk | Read => ReceivedValue::Flag(reply.as_bool()?),
+        Junk | Read | WasRepliedTo => ReceivedValue::Flag(reply.as_bool()?),
         Size => ReceivedValue::Number(reply.as_i32()?.into()),
         MessageId | Sender | Subject | Source | Content | Headers => {
             ReceivedValue::Text(text(reply)?)

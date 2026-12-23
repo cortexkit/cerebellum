@@ -96,6 +96,14 @@ impl Adapter for Native {
         time.native(|window| process.make(window))
     }
 
+    #[cfg(mail_address_reviewed)]
+    fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError> {
+        // Mail's own numbers fit, so no mail has one that doesn't.
+        let original = original.try_into().map_err(|_| MailError::BuildFailed)?;
+        let process = self.process(time)?;
+        time.native(|window| process.reply(window, original))
+    }
+
     fn set(
         &mut self,
         time: &mut Window,

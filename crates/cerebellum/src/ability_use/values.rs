@@ -50,9 +50,55 @@ impl<'a> Arguments<'a> {
 
 pub(super) enum PreparedInput<'a> {
     Native(StoreCall<'a>),
-    Packaged { input: Value, module: &'a [u8] },
+    Packaged {
+        input: Value,
+        module: &'a [u8],
+    },
     HostCommand(&'a CheckedCommand, CommandArgs),
     MailAddress(reads::Request),
+    #[cfg(mail_address_reviewed)]
+    MailReply {
+        id: String,
+        text: String,
+    },
+}
+
+/// The one operation of Mail to one address that acts.
+pub(super) const REPLY: &str = "messages.reply";
+
+fn draft_invalid(error: DraftError) -> Failure {
+    Failure::Reply(json!({
+        "outcome": "ability_input_invalid",
+        "detail": {"field": error.field, "reason_code": error.reason.as_str()},
+    }))
+}
+
+/// The input of a reply. `input` was read from `original`, which must not name
+/// anything twice.
+pub(super) fn prepare_reply<'a>(
+    package: &'a Package,
+    operation: &'a Value,
+    input: &Value,
+    original: &[u8],
+    key: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<PreparedInput<'a>, Failure> {
+    check_deadline(deadline)?;
+    if key.is_none() {
+        return Err(refusal("call_key_required"));
+    }
+    raw::unique_all_levels(original).map_err(draft_invalid)?;
+    let prepared = prepare(package, operation, input, deadline)?;
+    #[cfg(mail_address_reviewed)]
+    if let PreparedInput::MailReply { text, .. } = &prepared {
+        app_command::check_body(text).map_err(|reason| {
+            draft_invalid(DraftError {
+                field: "/text".into(),
+                reason,
+            })
+        })?;
+    }
+    Ok(prepared)
 }
 
 pub(super) fn prepare_host_command<'a>(
@@ -61,12 +107,7 @@ pub(super) fn prepare_host_command<'a>(
     key: Option<&str>,
     deadline: Option<Instant>,
 ) -> Result<PreparedInput<'a>, Failure> {
-    let invalid = |error: DraftError| {
-        Failure::Reply(json!({
-            "outcome": "ability_input_invalid",
-            "detail": {"field": error.field, "reason_code": error.reason.as_str()},
-        }))
-    };
+    let invalid = draft_invalid;
     check_deadline(deadline)?;
     if command.command() == AppCommand::MailSend && key.is_none() {
         return Err(refusal("call_key_required"));
@@ -127,10 +168,7 @@ pub(super) fn prepare<'a>(
         }
     } else if package.manifest()["reach"]["mail_address"] == true {
         let input = prepare_packaged(declaration, input).map_err(invalid)?;
-        PreparedInput::MailAddress(
-            reads::Request::from_checked(action, &input)
-                .ok_or_else(|| refusal("internal_error"))?,
-        )
+        prepare_mail_address(action, &input).ok_or_else(|| refusal("internal_error"))?
     } else {
         let token = package.manifest()["reach"]["stores"][0]
             .as_str()
@@ -142,6 +180,18 @@ pub(super) fn prepare<'a>(
     };
     check_deadline(deadline)?;
     Ok(prepared)
+}
+
+fn prepare_mail_address<'a>(action: &str, input: &Value) -> Option<PreparedInput<'a>> {
+    #[cfg(mail_address_reviewed)]
+    if action == REPLY {
+        let text = |member: &str| Some(input[member].as_str()?.to_owned());
+        return Some(PreparedInput::MailReply {
+            id: text("id")?,
+            text: text("text")?,
+        });
+    }
+    reads::Request::from_checked(action, input).map(PreparedInput::MailAddress)
 }
 
 pub(super) fn prepare_packaged(

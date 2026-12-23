@@ -21,6 +21,7 @@ pub(crate) enum Question {
     Page,
     Details,
     One,
+    Original,
 }
 
 struct Hold {
@@ -41,6 +42,10 @@ pub(crate) struct Message {
     pub inbox: bool,
     pub readable: bool,
     pub position_readable: bool,
+    pub headers: Option<String>,
+    pub replied_to: Option<bool>,
+    /// The server name of the mail's account.
+    pub server: Option<String>,
 }
 
 impl Message {
@@ -77,6 +82,9 @@ impl Message {
             inbox: true,
             readable: true,
             position_readable: true,
+            headers: Some("From: sender@example.com\n".into()),
+            replied_to: Some(false),
+            server: Some("imap.example.com".into()),
         }
     }
 
@@ -96,6 +104,8 @@ struct Data {
     questions: Vec<Question>,
     fail_page_at: Option<(String, SourceError)>,
     page_accounts: Vec<String>,
+    quoted: bool,
+    fail_original: Option<SourceError>,
 }
 
 #[derive(Clone)]
@@ -110,11 +120,28 @@ impl FakeMail {
             questions: vec![],
             fail_page_at: None,
             page_accounts: vec![],
+            quoted: false,
+            fail_original: None,
         })))
     }
 
     pub(crate) fn replace(&self, messages: Vec<Message>) {
         self.0.lock().unwrap().messages = messages;
+    }
+
+    /// Change the first mail.
+    pub(crate) fn change(&self, change: impl FnOnce(&mut Message)) {
+        change(&mut self.0.lock().unwrap().messages[0]);
+    }
+
+    /// From now on no original can be read for a reply.
+    pub(crate) fn fail_original(&self, error: SourceError) {
+        self.0.lock().unwrap().fail_original = Some(error);
+    }
+
+    /// Mail's setting for the original below a reply.
+    pub(crate) fn set_quoted(&self, quoted: bool) {
+        self.0.lock().unwrap().quoted = quoted;
     }
 
     pub(crate) fn set_state(&self, state: State) {
@@ -147,6 +174,34 @@ impl FakeMail {
             started: observed,
             release,
         }
+    }
+
+    /// The readable mail in the inbox that the lookup names, if it is the only
+    /// one.
+    fn found(&self, lookup: &Lookup) -> Option<Message> {
+        let data = self.0.lock().unwrap();
+        let mut matches = data.messages.iter().filter(|message| {
+            let key = message.key();
+            message.inbox
+                && match lookup {
+                    Lookup::Number { account, number } => {
+                        &key.account == account && &key.number == number
+                    }
+                    Lookup::MessageId {
+                        account,
+                        message_id,
+                        received_second,
+                    } => {
+                        &key.account == account
+                            && key.message_id.as_ref() == Some(message_id)
+                            && &key.received_second == received_second
+                    }
+                }
+        });
+        matches
+            .next()
+            .filter(|m| m.readable && matches.next().is_none())
+            .cloned()
     }
 
     fn asked(&self, question: Question, deadline: Instant) {
@@ -299,28 +354,38 @@ impl MailSource for FakeMail {
 
     fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError> {
         self.asked(Question::One, deadline);
-        let data = self.0.lock().unwrap();
-        let mut matches = data.messages.iter().filter(|message| {
-            let key = message.key();
-            message.inbox
-                && match &lookup {
-                    Lookup::Number { account, number } => {
-                        &key.account == account && &key.number == number
-                    }
-                    Lookup::MessageId {
-                        account,
-                        message_id,
-                        received_second,
-                    } => {
-                        &key.account == account
-                            && key.message_id.as_ref() == Some(message_id)
-                            && &key.received_second == received_second
-                    }
-                }
-        });
-        Ok(matches
-            .next()
-            .filter(|m| m.readable && matches.next().is_none())
-            .map(|m| m.full.clone()))
+        Ok(self.found(&lookup).map(|message| message.full))
+    }
+
+    fn original(
+        &mut self,
+        lookup: Lookup,
+        deadline: Instant,
+    ) -> Result<Option<Original>, SourceError> {
+        self.asked(Question::Original, deadline);
+        let (quoted, failure) = {
+            let data = self.0.lock().unwrap();
+            (data.quoted, data.fail_original)
+        };
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Ok(self.found(&lookup).map(|message| {
+            let details = message.full.details;
+            // As Mail shows a sender.
+            let sender = details.from.map(|from| match from.name {
+                Some(name) => format!("{name} <{}>", from.address),
+                None => from.address,
+            });
+            Original {
+                mail: details.mail,
+                sender,
+                subject: details.subject,
+                headers: message.headers,
+                replied_to: message.replied_to,
+                server: message.server,
+                quoted,
+            }
+        }))
     }
 }

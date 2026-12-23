@@ -120,7 +120,7 @@ impl Commit {
         }
         let before = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, mail_reviewed))]
             if let Some(hook) = &before.test_checks.read_grant {
                 hook();
             }
@@ -144,10 +144,10 @@ impl Commit {
             return Err(Refusal::new("cancelled"));
         }
         let terminal = Arc::clone(&context.terminal);
-        #[cfg(all(test, app_commands_reviewed))]
+        #[cfg(all(test, mail_reviewed))]
         let before_mark_check = context.test_checks.before_mark_check.clone();
         let checked = bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, mail_reviewed))]
             if let Some(hook) = before_mark_check {
                 hook();
             }
@@ -155,7 +155,7 @@ impl Commit {
             Ok(terminal.check_mutation(cutoff))
         })
         .await?;
-        #[cfg(all(test, app_commands_reviewed))]
+        #[cfg(all(test, mail_reviewed))]
         if let Some(hook) = &context.test_checks.after_mark_check {
             hook();
         }
@@ -179,7 +179,7 @@ impl MarkedCommit {
     ) -> Result<AuthorizedCommit, Refusal> {
         let context = Arc::clone(context);
         bounded_read(cutoff, move || {
-            #[cfg(all(test, app_commands_reviewed))]
+            #[cfg(all(test, mail_reviewed))]
             if let Some(hook) = &context.test_checks.after_mark {
                 hook();
             }
@@ -217,10 +217,9 @@ impl IssueCommit {
             .with_checked_grant(|agent| {
                 check_cutoff(cutoff)?;
                 self.0.terminal.witness.mark_committed();
-                Ok(self
-                    .0
-                    .handoffs
-                    .register(agent, self.0.handoff.clone(), send))
+                let signal = self.0.handoff.clone();
+                let handoffs = &self.0.handoffs;
+                Ok(handoffs.register_for(self.0.guard.ability(), agent, signal, send))
             })
             .map_err(|_| Refusal::new("withdrawn"))?
     }
@@ -264,7 +263,7 @@ async fn bounded_read<T: Send + 'static>(
     }
 }
 
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(all(test, mail_reviewed))]
 #[derive(Clone, Default)]
 pub(crate) struct TestChecks {
     pub(crate) read_grant: Option<Arc<dyn Fn() + Send + Sync>>,

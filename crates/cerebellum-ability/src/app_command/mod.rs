@@ -4,7 +4,7 @@ mod draft;
 mod draft_error;
 pub mod raw;
 
-pub use draft::{address_eq, address_parts, valid_domain, MailDraft};
+pub use draft::{address_eq, address_parts, check_body, valid_domain, MailDraft};
 pub(crate) use draft::{refused_in_subject, MAX_SUBJECT_SCALARS};
 pub use draft_error::{DraftError, DraftReason};
 

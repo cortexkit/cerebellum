@@ -211,7 +211,7 @@ impl Participant {
     /// Keep counting an admitted call whose native work can outlive its reply.
     /// Take this while the call still has its own hold: it isn't checked
     /// against the released agents again.
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn extend_call(&self, facts: &AcceptedBindFacts) -> released::Hold {
         self.released.extend(released::call_agents(facts))
     }

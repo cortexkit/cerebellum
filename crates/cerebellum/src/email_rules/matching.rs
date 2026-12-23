@@ -26,7 +26,7 @@ pub(crate) struct SendHandoff {
 }
 
 impl SendHandoff {
-    #[cfg(all(test, app_commands_reviewed))]
+    #[cfg(all(test, mail_reviewed))]
     pub(crate) fn for_test(rule: &Rule, allows: &[&str]) -> Self {
         Self {
             computer: rule.computer.clone(),
@@ -186,15 +186,35 @@ impl Store {
         self.state.lock().await.reviews.len()
     }
 
-    /// Evaluate rules and register an uncovered review in the same lock hold.
-    /// A matching allow can wait once for revocations from other devices to
-    /// be applied. Release the lock so the revoke consumer can remove rows.
+    #[cfg(test)]
     pub(crate) async fn evaluate<F, Fut>(
         &self,
         scope: SendScope<'_>,
         read_self: F,
         drain: &FirstDrain,
         cutoff: Instant,
+    ) -> Result<Evaluation, Refusal>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Option<ComputerId>>,
+    {
+        self.evaluate_with(scope, read_self, drain, cutoff, true)
+            .await
+    }
+
+    /// Evaluate rules and register an uncovered review in the same lock hold.
+    /// A matching allow can wait once for revocations from other devices to
+    /// be applied. Release the lock so the revoke consumer can remove rows.
+    ///
+    /// `allows_count` is false for an email that the person has to see in any
+    /// case. A Block still refuses it, but no Allow covers it.
+    pub(crate) async fn evaluate_with<F, Fut>(
+        &self,
+        scope: SendScope<'_>,
+        read_self: F,
+        drain: &FirstDrain,
+        cutoff: Instant,
+        allows_count: bool,
     ) -> Result<Evaluation, Refusal>
     where
         F: Fn() -> Fut,
@@ -226,7 +246,7 @@ impl Store {
                     }
                     Err(other) => return Err(other),
                 };
-                let path = if allows.is_empty() {
+                let path = if allows.is_empty() || !allows_count {
                     Some(Path::Review(state.open_review(scope, &computer)?))
                 } else if drain.ready() {
                     Some(Path::Covered(allows))
