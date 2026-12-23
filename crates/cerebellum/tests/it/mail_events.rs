@@ -3,7 +3,7 @@
 //! Apple Events are closed in every process until its program opens them, and
 //! a build that contains tests can't open them for the module. These scans keep
 //! it that way: one place sends events and one reads Automation permission, both
-//! check first, and only the module's production entry and the two attended desk
+//! check first, and only the module's production entry and the three attended desk
 //! programs open them. Every other known way to script an application is refused
 //! by name, outside an exact list. They read source, so they run on every host.
 
@@ -29,6 +29,7 @@ const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
 const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
+const PHOTOSHOP_CHECK: &str = "crates/cerebellum/examples/photoshop_desk_check/run.rs";
 
 /// These tests call the module's opener to show that it does nothing.
 const OPENER_TESTS: &[&str] = &[
@@ -375,8 +376,19 @@ fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
 
     assert_eq!(
         users("open_events_for_attended_check"),
-        [SWITCH, SEAM, INBOX_PROBE, DESK_CHECK]
+        [SWITCH, SEAM, INBOX_PROBE, PHOTOSHOP_CHECK, DESK_CHECK]
     );
+    // The Photoshop check looks for the approval before it does anything else.
+    let check = code(PHOTOSHOP_CHECK);
+    let entry = function_body(&check, "pub fn run()");
+    let approved = entry
+        .find("if !mail_desk::attended_run_ready()")
+        .expect("the approval check");
+    let performed = entry.find("perform(").expect("the step");
+    assert!(approved < performed);
+    assert_eq!(check.matches("perform(").count(), 2);
+    let start = function_body(&check, "fn start(scratch: PathBuf,");
+    assert!(start.contains("open_events_for_attended_check();"));
     // The speed probe reads whatever account Mail has, so it must refuse the
     // operator's own computer, and a run nobody approved, before it can send
     // anything.

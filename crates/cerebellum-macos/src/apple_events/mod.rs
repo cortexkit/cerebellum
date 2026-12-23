@@ -26,14 +26,36 @@ pub fn open_events_for_module() {
     }
 }
 
-/// Open Apple Events for an attended desk program: the Mail draft check or the
-/// probe that measures the inbox and replies. Both are Cargo examples and so
-/// are built with the test features. Their callers have checked that the person
-/// approved the run, and the measuring probe also that it runs in a virtual
-/// machine.
+/// Open Apple Events for an attended desk program: the Mail draft check, the
+/// probe that measures the inbox and replies, or the Photoshop check. They are
+/// Cargo examples and so are built with the test features. Their callers have
+/// checked that the person approved the run, and the measuring probe also that
+/// it runs in a virtual machine.
 #[cfg(feature = "desk-probe")]
 pub fn open_events_for_attended_check() {
     open_events();
+}
+
+#[cfg(feature = "desk-probe")]
+static WITHOUT_QUESTION: AtomicBool = AtomicBool::new(false);
+
+/// While this is on, an event that would make macOS ask the person fails with
+/// macOS's number for that instead (`errAEEventWouldRequireUserConsent`). Only
+/// an attended check needs it, to see that number.
+#[cfg(feature = "desk-probe")]
+pub fn send_without_question_for_attended_check(on: bool) {
+    WITHOUT_QUESTION.store(on, Ordering::Release);
+}
+
+/// What the send mode gets on top: while events may not make macOS ask, its
+/// flag for that (`kAEDoNotPromptForUserConsent`), otherwise nothing.
+#[cfg(feature = "desk-probe")]
+fn no_question_mode() -> i32 {
+    if WITHOUT_QUESTION.load(Ordering::Acquire) {
+        0x0002_0000
+    } else {
+        0
+    }
 }
 
 fn open_events() {

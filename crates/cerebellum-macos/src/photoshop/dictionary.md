@@ -63,7 +63,8 @@ includes `display dialogs` (`AUiL`) and `ruler units` (`Pr25`).
 
 ## Not known yet
 
-Each of these is an assumption until the attended run has confirmed it:
+Each of these is an assumption until the attended run has confirmed it. The
+program for that run is `crates/cerebellum/examples/photoshop_desk_check.rs`:
 
 - the descriptor type Photoshop accepts for `in` (a file URL, `furl`, is the
   first choice);

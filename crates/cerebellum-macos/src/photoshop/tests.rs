@@ -225,6 +225,34 @@ fn error_numbers_have_fixed_reasons_and_unknown_ones_keep_their_number() {
     );
 }
 
+#[cfg(feature = "desk-probe")]
+#[test]
+fn a_recorded_end_has_numbers_and_types_but_never_text() {
+    use replies::end;
+    let text = || Desc::text("text from Photoshop").unwrap();
+    for (error, body, expected) in [
+        (Some(-1713), Some(text()), RecordedEnd::ReplyError(-1713)),
+        (None, Some(text()), RecordedEnd::Result("utf8".into())),
+        (None, None, RecordedEnd::Result("no result (-1701)".into())),
+        (
+            None,
+            list(&[integer(9), text(), integer(2)]),
+            RecordedEnd::Result("list of 3 (long, utf8)".into()),
+        ),
+    ] {
+        assert_eq!(end(Ok(&reply(error, body))), expected);
+    }
+    let not_a_reply = RecordedEnd::Result("not a readable reply".into());
+    assert_eq!(end(Ok(&integer(0))), not_a_reply);
+    for (error, expected) in [
+        (SendError::Closed, RecordedEnd::Closed),
+        (SendError::TimedOut, RecordedEnd::TimedOut),
+        (SendError::Status(-1744), RecordedEnd::SendError(-1744)),
+    ] {
+        assert_eq!(end(Err(error)), expected);
+    }
+}
+
 #[test]
 fn no_open_document_is_an_empty_result_but_other_errors_stay() {
     let answer = |number| replies::answer(&reply(Some(number), None), replies::numbers);

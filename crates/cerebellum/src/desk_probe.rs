@@ -17,6 +17,8 @@ use crate::{CancelHandle, HealthState, JournalPersistence, Planes, TerminalArbit
 
 #[cfg(target_os = "linux")]
 mod linux_abilities;
+#[cfg(target_os = "macos")]
+pub use crate::photoshop_export::desk as photoshop_desk;
 #[cfg(target_os = "linux")]
 pub use linux_abilities::linux_ability_scope_refusal;
 
