@@ -17,6 +17,7 @@
 mod meter;
 mod readings;
 
+use crate::message_pump::{self, Stop};
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 pub use meter::{SampledPacket, SinkMeterReading, SinkSample};
 use readings::{sided_key, sort_packet, READINGS, RI_KEY_BREAK};
@@ -32,11 +33,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use windows_sys::core::w;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
+    Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     System::{
         LibraryLoader::GetModuleHandleW,
         RemoteDesktop::{WTSRegisterSessionNotification, WTSUnRegisterSessionNotification},
-        Threading::{CreateEventW, SetEvent, INFINITE},
     },
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
@@ -46,11 +46,10 @@ use windows_sys::Win32::{
             RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
         },
         WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetWindowThreadProcessId, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
-            UnregisterClassW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE,
-            MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WM_INPUT,
-            WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+            CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowThreadProcessId,
+            RegisterClassW, UnregisterClassW, EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND,
+            HWND_MESSAGE, WINEVENT_OUTOFCONTEXT, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+            WM_WTSSESSION_CHANGE, WNDCLASSW,
         },
     },
 };
@@ -202,12 +201,7 @@ impl RawInputSink {
         // The previous sink's pump has exited (it released REGISTERED), so no
         // thread writes these while they are cleared.
         READINGS.reset();
-        // SAFETY: Null attributes and name create a private event owned by the sink.
-        let event = unsafe { CreateEventW(null(), 1, 0, null()) } as usize;
-        if event == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let stop = Arc::new(Stop(event));
+        let stop = Stop::new()?;
         let stopping = Arc::clone(&stop);
         let (ready, started) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
@@ -227,7 +221,7 @@ impl RawInputSink {
                 match Registration::start() {
                     Ok(_registration) => {
                         if ready.send(Ok(())).is_ok() {
-                            pump(stopping.handle());
+                            message_pump::run(&stopping);
                         }
                     }
                     Err(error) => {
@@ -403,27 +397,6 @@ fn devices(window: HWND, flags: u32) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
-    }
-}
-
-fn pump(stop: HANDLE) {
-    let mut message = MSG::default();
-    loop {
-        // SAFETY: The pointer refers to one event retained until this pump has joined.
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(1, &stop, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready != WAIT_OBJECT_0 + 1 {
-            break;
-        }
-        // SAFETY: The writable buffer receives a message from this thread's queue.
-        if unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            if message.message == WM_QUIT {
-                break;
-            }
-            // SAFETY: Dispatch the unmodified queued message.
-            unsafe { DispatchMessageW(&message) };
-        }
     }
 }
 
@@ -604,24 +577,9 @@ fn read(handle: HRAWINPUT, keys: MarkerKeys) -> Option<PacketFacts> {
 
 impl Drop for RawInputSink {
     fn drop(&mut self) {
-        // SAFETY: Both owners keep the event open. Do not join a stalled Windows
-        // registration; a late pump sees the signal before reading its queue.
-        unsafe { SetEvent(self.stop.handle()) };
-    }
-}
-
-struct Stop(usize);
-
-impl Stop {
-    fn handle(&self) -> HANDLE {
-        self.0 as HANDLE
-    }
-}
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        // SAFETY: Neither the owner nor the pump can use the event after the last reference.
-        unsafe { CloseHandle(self.handle()) };
+        // Do not join a stalled Windows registration; a late pump sees the
+        // signal before reading its queue.
+        self.stop.set();
     }
 }
 
