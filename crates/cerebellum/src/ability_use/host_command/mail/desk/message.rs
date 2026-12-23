@@ -12,17 +12,49 @@ use super::super::{native::Native, *};
 /// A call of an agent has longer. The programs do checks of their own in between.
 const CALL: Duration = Duration::from_secs(5 * 60);
 
+/// Gets the number of a finished outgoing message right before it is sent. After
+/// an error the message isn't sent.
+pub type BeforeSend = Box<dyn FnMut(i32) -> Result<(), String> + Send>;
+
+/// Outlives the adapter, which the command uses up.
+#[derive(Default)]
+#[cfg_attr(
+    not(mail_address_reviewed),
+    allow(dead_code, reason = "only a reply needs more than the events")
+)]
+pub(super) struct Seen {
+    pub(super) events: Vec<String>,
+    /// How long all events took together.
+    pub(super) time: Duration,
+    /// How many files the message had when it was read back last.
+    pub(super) files: Option<u32>,
+}
+
 /// The commands' adapter, with a line for each event: its name, what came of it
 /// and how long it took. It holds no text and no address.
 #[derive(Default)]
-struct Logged {
+pub(super) struct Logged {
     native: Native,
-    events: Vec<String>,
+    seen: Arc<Mutex<Seen>>,
+    before_send: Option<BeforeSend>,
     /// What the message named as its signature after ours was deleted.
     signature: Option<Option<String>>,
 }
 
 impl Logged {
+    #[cfg(mail_address_reviewed)]
+    pub(super) fn watched(seen: Arc<Mutex<Seen>>, before_send: BeforeSend) -> Self {
+        Self {
+            seen,
+            before_send: Some(before_send),
+            ..Self::default()
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
     fn log<T>(
         &mut self,
         name: &str,
@@ -37,8 +69,11 @@ impl Logged {
                 format!("FAILED: {}", detail.unwrap_or_else(|| format!("{error:?}")))
             }
         };
+        let mut seen = self.seen();
+        seen.time += time.spent;
         let spent = time.spent.as_millis();
-        self.events.push(format!("{name}: {shown}, {spent} ms"));
+        seen.events.push(format!("{name}: {shown}, {spent} ms"));
+        drop(seen);
         result
     }
 }
@@ -140,9 +175,24 @@ impl Adapter for Logged {
         time: &mut Window,
         target: &mut Self::Message,
     ) -> Result<ReadBack, MailError> {
-        self.log("read the message back", time, |mail, time| {
+        let read = self.log("read the message back", time, |mail, time| {
             mail.read_back(time, target)
-        })
+        })?;
+        let content = read.content.as_ref();
+        let content = content.map_or("not looked at".to_owned(), |text| {
+            format!("{} characters", text.chars().count())
+        });
+        let mut seen = self.seen();
+        seen.files = Some(read.attachment_count);
+        seen.events.push(format!(
+            "  it has {} To, {} Cc, {} Bcc, {} files; content: {content}",
+            read.to.len(),
+            read.cc_count,
+            read.bcc_count,
+            read.attachment_count
+        ));
+        drop(seen);
+        Ok(read)
     }
 
     fn save_before_send(
@@ -170,6 +220,13 @@ impl Adapter for Logged {
         target: &mut Self::Message,
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError> {
+        if let Some(check) = &mut self.before_send {
+            if let Err(why) = check(target.id_for_probe()) {
+                let line = format!("NOT SENT, the attended program refused: {why}");
+                self.seen().events.push(line);
+                return Err(MailError::IssueRefused("refused_by_the_attended_program"));
+            }
+        }
         self.log("send", time, |mail, time| mail.send(time, target, prepare))
     }
 
@@ -333,7 +390,7 @@ impl CommandMessage {
 
     /// A line for each event since the last call.
     pub fn events(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.work.adapter.events)
+        std::mem::take(&mut self.work.adapter.seen().events)
     }
 }
 

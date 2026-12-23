@@ -423,7 +423,7 @@ impl Probe {
     }
 
     /// All facts are read again here, directly before the sending.
-    fn permit(&self, message: i32, end: Instant) -> Result<Permit, String> {
+    pub fn permit(&self, message: i32, end: Instant) -> Result<Permit, String> {
         let read = |field| self.known(Reading::Outgoing(message, field), end);
         let envelope = Envelope {
             sender: read(OutgoingField::Sender),
