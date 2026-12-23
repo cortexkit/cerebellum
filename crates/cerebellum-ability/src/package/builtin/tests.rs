@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{builtin_guide, builtin_manifest};
+use super::{builtin_guide, builtin_manifest, mail_address_texts as texts};
 use crate::{
     package::{
         builtin_names, check_guide, codemode_operation_name, load_bytes, parse_builtin,
@@ -264,6 +264,51 @@ fn mail_address_is_a_host_read_and_only_its_compiled_manifest_may_declare_the_re
                 reason: PackageReason::MemberUnknown,
             }
         );
+    }
+}
+
+#[test]
+fn mail_address_texts_use_the_words_the_person_knows() {
+    let builtin = HOST_BUILTINS
+        .iter()
+        .find(|row| row.name == MAIL_ADDRESS)
+        .unwrap();
+    assert!(builtin.guide.contains("Provisional wording"));
+    assert!(builtin.guide.len() <= 4096, "{} bytes", builtin.guide.len());
+
+    let manifest: Value = serde_json::from_slice(builtin.manifest).unwrap();
+    let mut said = vec![manifest["title"].as_str().unwrap(), builtin.guide];
+    for operation in manifest["operations"].as_array().unwrap() {
+        said.extend(["title", "summary"].map(|member| operation[member].as_str().unwrap()));
+    }
+    said.extend([
+        texts::LABEL,
+        texts::ITEM_NOUN,
+        texts::HINT,
+        texts::INVALID,
+        texts::NEW_MAIL_TOOL,
+        texts::NOT_RUNNING,
+        texts::NOT_PERMITTED,
+        texts::TIMEOUT,
+    ]);
+    for text in said {
+        for word in text.split(|c: char| !c.is_alphanumeric()) {
+            let word = word.to_lowercase();
+            assert!(
+                ![
+                    "agent",
+                    "agents",
+                    "assistant",
+                    "device",
+                    "mac",
+                    "machine",
+                    "session",
+                    "user",
+                ]
+                .contains(&word.as_str()),
+                "{word:?} in {text:?}"
+            );
+        }
     }
 }
 

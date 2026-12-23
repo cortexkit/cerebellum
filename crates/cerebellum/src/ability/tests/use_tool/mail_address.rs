@@ -27,6 +27,7 @@ use cerebellum_ability::{
 };
 use subc_protocol::call_mode::CallMode;
 
+mod guide;
 mod notice;
 
 const ADDRESS: &str = "invoices@example.com";

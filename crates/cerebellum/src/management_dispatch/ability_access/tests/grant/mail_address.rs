@@ -9,6 +9,8 @@ use crate::test_support::HANG_GUARD;
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
 use std::time::Instant;
 
+mod samples;
+
 const ADDRESS: &str = "O'Neil+Team@Example.com";
 const CASE_CHANGED: &str = "o'neil+team@example.COM";
 const OTHER: &str = "deleted-fonso";

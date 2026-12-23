@@ -2,6 +2,8 @@ use crate::Token;
 
 #[path = "builtin/host.rs"]
 pub(super) mod host;
+#[path = "builtin/mail_address_texts.rs"]
+pub mod mail_address_texts;
 
 /// The compiled-in package manifest for a personal-store reader.
 pub fn builtin_manifest(token: Token) -> &'static [u8] {

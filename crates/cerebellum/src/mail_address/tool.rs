@@ -8,7 +8,10 @@
 
 use std::sync::Arc;
 
-use cerebellum_ability::{package::MAIL_ADDRESS, tokens::Platform};
+use cerebellum_ability::{
+    package::{mail_address_texts::NEW_MAIL_TOOL, MAIL_ADDRESS},
+    tokens::Platform,
+};
 use serde_json::{json, Value};
 use subc_protocol::{
     call_mode::CallMode,
@@ -35,7 +38,7 @@ use super::{
     cursor::GrantDigest,
     notice::{self, NewMail},
     reads::{Limits, Reader},
-    wording, SourceError,
+    SourceError,
 };
 
 pub(crate) const NAME: &str = "mail_address_new";
@@ -54,7 +57,7 @@ pub(crate) fn served(platform: Platform) -> bool {
 pub(crate) fn definition() -> Tool {
     Tool {
         name: NAME.into(),
-        description: Some(wording::NEW_MAIL_TOOL.into()),
+        description: Some(NEW_MAIL_TOOL.into()),
         execution_mode: ExecutionMode::Pure,
         schema: json!({
             "type": "object",

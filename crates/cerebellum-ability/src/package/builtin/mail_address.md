@@ -47,11 +47,17 @@ Return only what you need from the program.
 
 ## Errors
 
+A failed call throws; `e.code` says why. `mail_unavailable` has one of three
+reasons.
+
 - `ability_grant_required` or `ability_off`: ask the person to turn on Mail
   to one address in your settings.
+- `ability_args_invalid`: fix the input. If you sent a cursor, start the list
+  again without it; a cursor ends when the person changes the address.
 - `mail_not_found`: the message is no longer available to you.
-- `mail_unavailable` with `not_running`: ask the person to open Mail on this
-  computer.
-- `mail_unavailable` with `not_permitted`: macOS hasn't allowed Alfonso to
-  control Mail; ask the person to check this computer's Automation settings.
+- `mail_unavailable` with `not_running`: Mail is closed. Ask the person to open
+  it on this computer.
+- `mail_unavailable` with `not_permitted`: macOS hasn't asked the person yet
+  whether Alfonso may control Mail, or the person refused. Ask them to look in
+  System Settings on this computer, under Privacy & Security, Automation.
 - `mail_unavailable` with `timeout`: Mail didn't answer in time; try again.

@@ -22,7 +22,7 @@ const RECORDINGS: &str = "apple-mail-v1";
 #[cfg(test)]
 const EMAIL_SCOPE: &str = "permissions-email-scope-v1";
 
-fn vectors(set: &str) -> PathBuf {
+pub(super) fn vectors(set: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/vectors")
         .join(set)
@@ -51,7 +51,7 @@ pub fn excludes(surface: &str, bytes: &[u8], markers: &[&str]) {
 }
 
 #[cfg(test)]
-fn check_sums(set: &str, pin: Option<&str>) {
+pub(super) fn check_sums(set: &str, pin: Option<&str>) {
     let dir = vectors(set);
     let manifest = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     if let Some(expected) = pin {

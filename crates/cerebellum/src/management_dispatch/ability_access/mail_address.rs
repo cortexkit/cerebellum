@@ -4,16 +4,16 @@ use std::time::{Duration, Instant};
 
 use cerebellum_ability::{
     mail_address::{valid_mail_address, MAX_MAIL_ADDRESS_BYTES},
-    package::{Package, MAIL_ADDRESS},
+    package::{
+        mail_address_texts::{HINT, INVALID, ITEM_NOUN, LABEL},
+        Package, MAIL_ADDRESS,
+    },
 };
 use serde_json::{json, Value};
 
 use super::{invalid, AbilityVersion, GrantRow};
 use crate::ability_grants::{card_text, AbilityGrants, Picks, StoreError};
-use crate::mail_address::{
-    wording::{HINT, INVALID, ITEM_NOUN, LABEL},
-    Unavailable,
-};
+use crate::mail_address::Unavailable;
 use crate::Planes;
 
 const KEY: &str = "address";

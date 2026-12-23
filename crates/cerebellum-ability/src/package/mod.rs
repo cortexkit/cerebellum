@@ -20,6 +20,7 @@ use builtin::host::HostReach;
 pub use builtin::{
     builtin_guide, builtin_mail_drafts_manifest, builtin_manifest,
     host::{HostBuiltin, HOST_BUILTINS, MAIL_ADDRESS, MAIL_DRAFTS},
+    mail_address_texts,
 };
 pub use guide::{
     check_guide, codemode_operation_name, valid_namespace, GuideProblem, MAX_NAMESPACE_BYTES,
