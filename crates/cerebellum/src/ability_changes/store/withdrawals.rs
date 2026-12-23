@@ -11,7 +11,8 @@
 //! itself, [`Drain::wait`], needs no lock.
 
 use std::{
-    sync::{Arc, Mutex, PoisonError, Weak},
+    collections::HashSet,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -51,18 +52,22 @@ struct Entry {
     agent_id: String,
     ability: StoredAbility,
     generation: GrantGeneration,
-    /// The id and version of the standing rule that allows the change. `None`
-    /// for a change the person is asked about.
-    rule: Mutex<Option<(String, u64)>>,
+    /// The standing rule that allows the change. `None` for a change the person
+    /// is asked about.
+    rule: Mutex<Option<ReliedOn>>,
     stage: watch::Sender<Stage>,
 }
 
+struct ReliedOn {
+    rule: Rule,
+    /// A withdrawal removed the rule after the change was handed over.
+    /// Permissions then lists it from here until the change has ended.
+    removed: bool,
+}
+
 impl Entry {
-    fn rule(&self) -> Option<(String, u64)> {
-        self.rule
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    fn relied_on(&self) -> MutexGuard<'_, Option<ReliedOn>> {
+        self.rule.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn covered_by(&self, scope: Scope<'_>) -> bool {
@@ -70,7 +75,10 @@ impl Entry {
             // An older generation counts too: a change handed over before
             // changes were turned off and on again may still be running.
             Scope::Pairs(pairs) => pairs.contains(&(self.agent_id.as_str(), self.ability)),
-            Scope::Rule(id) => self.rule().is_some_and(|(relied_on, _)| relied_on == id),
+            Scope::Rule(id) => self
+                .relied_on()
+                .as_ref()
+                .is_some_and(|relied_on| relied_on.rule.id == id),
             Scope::All => true,
         }
     }
@@ -100,7 +108,13 @@ pub(super) enum Scope<'a> {
 /// Every unfinished change of this process. Each is held by its [`Attempt`] or
 /// [`ChangeHandoff`], so one that was dropped is no longer found here.
 #[derive(Default)]
-pub(super) struct Registry(Mutex<Vec<Weak<Entry>>>);
+pub(super) struct Registry {
+    entries: Mutex<Vec<Weak<Entry>>>,
+    /// Ids of the rules this process removed while a change they allowed was
+    /// running. That removal may not have been confirmed, so the revoke feed is
+    /// told about it later. Rule ids are never reused.
+    removed_while_running: Mutex<HashSet<String>>,
+}
 
 impl Registry {
     fn begin(
@@ -116,7 +130,7 @@ impl Registry {
             rule: Mutex::default(),
             stage: watch::channel(Stage::Waiting).0,
         });
-        let mut entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         entries.retain(|entry| entry.strong_count() != 0);
         entries.push(Arc::downgrade(&entry));
         Attempt(entry)
@@ -125,7 +139,7 @@ impl Registry {
     /// Refuse the waiting attempts the withdrawal covers and capture the
     /// changes already handed over. The caller holds the store lock.
     pub(super) fn withdraw(&self, scope: Scope<'_>, drain: &mut Drain) {
-        let entries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         for entry in entries.iter().filter_map(Weak::upgrade) {
             if !entry.covered_by(scope) {
                 continue;
@@ -143,6 +157,38 @@ impl Registry {
                 drain.0.push(entry);
             }
         }
+    }
+
+    /// Note that the rules which the changes captured after `mark` rely on are
+    /// removed.
+    pub(super) fn rules_removed(&self, drain: &Drain, mark: usize) {
+        let mut removed = self
+            .removed_while_running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for entry in &drain.0[mark..] {
+            if let Some(relied_on) = &mut *entry.relied_on() {
+                relied_on.removed = true;
+                removed.insert(relied_on.rule.id.clone());
+            }
+        }
+    }
+
+    /// The removed rules that a running change still relies on, each once.
+    fn removed_rules(&self) -> Vec<Rule> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rules: Vec<Rule> = Vec::new();
+        for entry in entries.iter().filter_map(Weak::upgrade) {
+            if *entry.stage.borrow() != Stage::HandedOver {
+                continue;
+            }
+            if let Some(relied_on) = entry.relied_on().as_ref().filter(|rule| rule.removed) {
+                if rules.iter().all(|rule| rule.id != relied_on.rule.id) {
+                    rules.push(relied_on.rule.clone());
+                }
+            }
+        }
+        rules
     }
 }
 
@@ -215,6 +261,12 @@ pub(crate) enum Settlement {
 pub(crate) struct Drain(Vec<Arc<Entry>>);
 
 impl Drain {
+    /// Where the changes captured from now on begin, for
+    /// [`Registry::rules_removed`].
+    pub(super) fn mark(&self) -> usize {
+        self.0.len()
+    }
+
     /// Wait once for all of them. Call this after every write of the save,
     /// with no lock held.
     ///
@@ -250,11 +302,10 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
     /// Note that this rule, one of the grant's `live_rules`, allows the change
     /// without asking. Removing the rule then withdraws the attempt.
     pub(crate) fn rely_on_rule(&self, attempt: &Attempt, rule: &Rule) {
-        *attempt
-            .0
-            .rule
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some((rule.id.clone(), rule.rule_version));
+        *attempt.0.relied_on() = Some(ReliedOn {
+            rule: rule.clone(),
+            removed: false,
+        });
     }
 
     /// Whether the change may still go ahead. `grant` is the row now in the
@@ -277,13 +328,14 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         if live != Some(entry.generation) {
             return Err(AttemptRefusal::Withdrawn);
         }
-        let Some((id, version)) = entry.rule() else {
+        let relied_on = entry.relied_on();
+        let Some(ReliedOn { rule: allowed, .. }) = &*relied_on else {
             return Ok(());
         };
         let rules = &self.image().ok_or(AttemptRefusal::Unavailable)?.rules;
         let live = rules.iter().any(|rule| {
-            rule.id == id
-                && rule.rule_version == version
+            rule.id == allowed.id
+                && rule.rule_version == allowed.rule_version
                 && rule.key.generation == entry.generation.0
         });
         live.then_some(()).ok_or(AttemptRefusal::Withdrawn)
@@ -300,6 +352,23 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         self.recheck_attempt(&attempt, grant)?;
         attempt.0.stage.send_replace(Stage::HandedOver);
         Ok(ChangeHandoff(attempt.0))
+    }
+
+    /// The rules that Permissions still lists although they are removed and
+    /// allow nothing: a change they allowed is still running. They are kept only
+    /// in memory, because no call is left after a restart.
+    pub(crate) fn removed_rules(&self) -> Vec<Rule> {
+        self.registry.removed_rules()
+    }
+
+    /// Whether this process removed the rule while a change it allowed was
+    /// running.
+    pub(crate) fn removed_while_running(&self, id: &str) -> bool {
+        self.registry
+            .removed_while_running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 
     /// Release the lock and return the changes that the withdrawals made under

@@ -184,7 +184,10 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         }
         let (registry, drain) = (self.registry, &mut self.drain);
         let withdraw_all = || {
+            let mark = drain.mark();
             registry.withdraw(withdrawals::Scope::All, drain);
+            // A failed emptying is tried again by the next load.
+            registry.rules_removed(drain, mark);
             withdraw_all();
         };
         let result = self.storage.empty(withdraw_all).map(|_| ());

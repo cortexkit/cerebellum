@@ -14,6 +14,8 @@ use cerebellum_ability::{
 };
 
 use super::{LinuxIdentity, MacosIdentity, WindowsIdentity};
+#[cfg(any(test, organizer_changes_reviewed))]
+use crate::ability_changes::image::StoredOperation;
 use crate::{
     ability_catalog::wording::{acts_sentence, audit_sentence},
     computer_capability::cursor::agent_names::Names,
@@ -172,6 +174,35 @@ pub(crate) const ALL_CHANGES_OFF: &str =
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) const SAVE_UNCONFIRMED: &str =
     "This computer couldn't confirm the change. Check the Fonso's access before trying again.";
+
+/// How Permissions names a standing approval for changes: the action alone, and
+/// the action with its place and account. This wording is not final.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) fn standing_rule_labels(
+    operation: StoredOperation,
+    place: &str,
+    account: &str,
+) -> (&'static str, String) {
+    use StoredOperation::*;
+    // A contacts place can be a group or a whole account, so it gets no noun.
+    let (action, kind) = match operation {
+        RemindersComplete => ("Mark reminders as done", "the list "),
+        RemindersReopen => ("Mark reminders as not done", "the list "),
+        RemindersCreate => ("Create reminders", "the list "),
+        RemindersEdit => ("Edit reminders", "the list "),
+        RemindersDelete => ("Delete reminders", "the list "),
+        EventsCreate => ("Create events", "the calendar "),
+        EventsEdit => ("Edit events", "the calendar "),
+        EventsDelete => ("Delete events", "the calendar "),
+        ContactsCreate => ("Create contacts", ""),
+        ContactsEdit => ("Edit contacts", ""),
+        ContactsDelete => ("Delete contacts", ""),
+    };
+    // Names come from the person's data, so they lose line breaks here.
+    let place = clean_label(place).unwrap_or_else(|| "Untitled".into());
+    let account = clean_label(account).map_or_else(String::new, |account| format!(" ({account})"));
+    (action, format!("{action} in {kind}“{place}”{account}"))
+}
 
 pub fn prompt(publisher_scope: &str, version: &str, acts: bool) -> Vec<String> {
     let mut lines = vec![format!("{publisher_scope} · version {version}")];

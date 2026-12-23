@@ -7,7 +7,7 @@ use super::organizer_saves::{
 };
 use super::*;
 use crate::ability_changes::{
-    image::{Labels, StoredAbility},
+    image::{Labels, Rule, StoredAbility},
     store::withdrawals::{Attempt, ChangeHandoff},
     Phase, SaveError, Step,
 };
@@ -18,15 +18,15 @@ use cerebellum_ability::changes::{
     Ability, Operation,
 };
 
-const CALENDAR_ON: &str = "Turn on Calendar (read and change) for this Fonso";
-const CALENDAR_OFF: &str = "Turn on Calendar (read only) for this Fonso";
+pub(super) const CALENDAR_ON: &str = "Turn on Calendar (read and change) for this Fonso";
+pub(super) const CALENDAR_OFF: &str = "Turn on Calendar (read only) for this Fonso";
 const BOTH_ON: &str =
     "Turn on Calendar (read and change) and Reminders (read and change) for this Fonso";
 const NOTICE: &str = crate::ability_grants::card_text::ALL_CHANGES_OFF;
 
 impl Rig {
     /// Save a standing rule for editing events in the calendar "live".
-    fn save_calendar_rule(&self) {
+    pub(super) fn save_calendar_rule(&self) -> Rule {
         let grant = self.row(CALENDAR).unwrap();
         let mut changes = self.changes.load(|| true).unwrap();
         let key = RuleKey::new(
@@ -45,12 +45,11 @@ impl Rig {
             account: "An account".into(),
         };
         let absent = SaveExpectation::Absent;
-        assert!(changes
-            .save_rule(&grant, "machine", &key, absent, labels, 10)
-            .is_ok());
+        let saved = changes.save_rule(&grant, "machine", &key, absent, labels, 10);
+        saved.ok().unwrap()
     }
 
-    fn calendar_rules(&self) -> Result<usize, SaveError> {
+    pub(super) fn calendar_rules(&self) -> Result<usize, SaveError> {
         let grant = self.row(CALENDAR).unwrap();
         let changes = self.changes.load(|| true).unwrap();
         let rules = changes.live_rules(&grant, "machine");
@@ -59,12 +58,12 @@ impl Rig {
 
     /// Whether a change would find that changes are on, that they are off, or
     /// that the store can't say, which refuses it with `changes_unavailable`.
-    fn on(&self, grant: &GrantRow) -> Result<bool, SaveError> {
+    pub(super) fn on(&self, grant: &GrantRow) -> Result<bool, SaveError> {
         let changes = self.changes.load(|| true).unwrap();
         changes.live_opt_in(grant).map(|live| live.is_some())
     }
 
-    fn calendar_on(&self) -> Result<bool, SaveError> {
+    pub(super) fn calendar_on(&self) -> Result<bool, SaveError> {
         self.on(&self.row(CALENDAR).unwrap())
     }
 
@@ -76,9 +75,17 @@ impl Rig {
     }
 
     fn hand_over(&self, ability: &str) -> ChangeHandoff {
+        self.hand_over_under(ability, None)
+    }
+
+    /// Hand over a change that `rule` allows, or one the person approved.
+    pub(super) fn hand_over_under(&self, ability: &str, rule: Option<&Rule>) -> ChangeHandoff {
         let attempt = self.begin_attempt(ability);
         let grant = self.row(ability);
         let changes = self.changes.load(|| true).unwrap();
+        if let Some(rule) = rule {
+            changes.rely_on_rule(&attempt, rule);
+        }
         changes.hand_over(attempt, grant.as_ref()).ok().unwrap()
     }
 
@@ -95,7 +102,7 @@ impl Rig {
     }
 }
 
-async fn is_withdrawn(attempt: &Attempt) -> bool {
+pub(super) async fn is_withdrawn(attempt: &Attempt) -> bool {
     tokio::time::timeout(Duration::ZERO, attempt.withdrawn())
         .await
         .is_ok()

@@ -62,7 +62,11 @@ pub(super) fn saved_grant(agent: &str, ability: &str, places: &[&str]) -> GrantR
 /// A computer that supports changes, with these grants saved. Changes are on
 /// for the ones marked true.
 pub(super) fn rig(grants: &[(&str, &[&str], bool)]) -> Rig {
-    let mut f = fixture();
+    rig_on(fixture(), Platform::Linux, grants)
+}
+
+/// The [`rig`] on another fixture, whose platform is `platform`.
+pub(super) fn rig_on(mut f: Fixture, platform: Platform, grants: &[(&str, &[&str], bool)]) -> Rig {
     let rows: Vec<_> = grants
         .iter()
         .map(|(ability, places, _)| saved_grant(AGENT, ability, places))
@@ -79,9 +83,8 @@ pub(super) fn rig(grants: &[(&str, &[&str], bool)]) -> Rig {
         .unwrap()
         .enable_grants(&on, 10)
         .unwrap();
-    let store =
-        AbilityGrants::at_data_home_on(f.home.path(), Some("machine".into()), Platform::Linux)
-            .with_organizer_changes(Some(changes.clone()));
+    let store = AbilityGrants::at_data_home_on(f.home.path(), Some("machine".into()), platform)
+        .with_organizer_changes(Some(changes.clone()));
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .ability_grants = Some(Arc::new(store));

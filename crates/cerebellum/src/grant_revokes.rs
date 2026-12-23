@@ -19,7 +19,7 @@ use crate::{
 mod transport;
 #[cfg(not(test))]
 pub(crate) use transport::start;
-#[cfg(all(test, app_commands_reviewed))]
+#[cfg(test)]
 pub(crate) mod mail_test_feed;
 #[cfg(test)]
 pub(crate) mod tests;
