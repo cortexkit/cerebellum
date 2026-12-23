@@ -1883,7 +1883,7 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
             "outcome": "secure_field_refused", "reason": reason,
             "remedy": "It couldn't be checked whether this field holds a secret, so nothing was done. Call read_state, then use the element's new id. If it's refused again, ask the person to do this step."}),
         "web_content_needs_type" => json!({"outcome": "web_content_needs_type", "reason": reason,
-            "remedy": "This field belongs to a web page and can only be typed into. Use type with this element instead of write_text."}),
+            "remedy": "This field belongs to a web page and can only be typed into. Call press_element on the field to place the caret, then use type."}),
         _ => json!({"outcome": "stale_element", "reason": reason,
             "remedy": "The app changed after your last read, so this element id doesn't work any more. Call read_state and use a new id."}),
     }
