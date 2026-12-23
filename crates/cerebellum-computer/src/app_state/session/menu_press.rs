@@ -10,7 +10,13 @@
 //! changed: its title, its value or its check mark, but not whether it is
 //! highlighted or enabled, which only follows its menu. And the submenu that a
 //! press on the item opened.
+//!
+//! The other menus of the menu bar are not what the wait is for either. An
+//! application rebuilds some of them by itself, TextEdit its Help menu whenever
+//! it comes to the front. What really changed in them is reported only when
+//! there is nothing else to report.
 
+use super::bar_menus::BarMenus;
 use super::*;
 
 /// Whether a role is a menu, a menu's title or an item of a menu. A Linux
@@ -54,14 +60,19 @@ pub struct MenuPress {
     top: u64,
     /// [`menu_item_line`] of the item before the press.
     pub line: String,
+    /// The menu bar before the press.
+    bar: BarMenus,
 }
 
 /// One read after a press on a menu item, seen without the item's menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuPressRead {
-    /// Something outside the menu differs from the baseline.
+    /// Something outside every menu of the menu bar, and outside the pressed
+    /// item's menu, differs from the baseline.
     pub differs: bool,
-    /// Every element outside the menu with its line, in reading order.
+    /// Something in another menu of the menu bar differs from the baseline.
+    pub menus_differ: bool,
+    /// Every element that `differs` is about with its line, in reading order.
     pub lines: Vec<(u64, String)>,
     /// [`menu_item_line`] of the pressed item, when the read reached it.
     pub item_line: Option<String>,
@@ -69,7 +80,7 @@ pub struct MenuPressRead {
     pub open: bool,
     /// The submenu that belongs to the pressed item is open.
     pub submenu_open: bool,
-    /// Every element that made `differs` true.
+    /// Every element that made `differs` or `menus_differ` true.
     #[cfg(feature = "desk-probe")]
     pub differences: Vec<BesideDifference>,
 }
@@ -99,11 +110,22 @@ struct Look<'a> {
     press: &'a MenuPress,
     seen: HashSet<u64>,
     closed_menus: HashSet<u64>,
+    has_menu_bar: bool,
     read: MenuPressRead,
 }
 
+/// Which part of the application a look is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// What the look is about.
+    Beside,
+    /// The menu bar, except for the pressed item's menu.
+    MenuBar,
+    PressedMenu,
+}
+
 impl Look<'_> {
-    fn node(&mut self, element: &RawElement, mut in_menu: bool) {
+    fn node(&mut self, element: &RawElement, mut part: Part) {
         let number = self.session.find(&element.handle);
         if let Some(number) = number {
             self.seen.insert(number);
@@ -116,21 +138,36 @@ impl Look<'_> {
             for child in &element.children {
                 let opened = is_open_menu(child);
                 self.read.submenu_open |= opened;
-                self.node(child, !opened);
+                self.node(
+                    child,
+                    if opened {
+                        Part::Beside
+                    } else {
+                        Part::PressedMenu
+                    },
+                );
             }
             return;
         }
+        if part == Part::Beside && element_role(element) == "AXMenuBar" {
+            self.has_menu_bar = true;
+            part = Part::MenuBar;
+        }
         if number == Some(self.press.top) {
-            in_menu = true;
+            part = Part::PressedMenu;
             self.read.open |= shows_open_menu(element) || element.children.iter().any(is_open_menu);
         }
-        if !in_menu {
+        if part != Part::PressedMenu {
             let signature = element_signature(element);
             let differs = number.is_none_or(|number| {
                 let entry = &self.session.entries[&number];
                 !entry.in_baseline || entry.differs_from(element, &signature)
             });
-            self.read.differs |= differs;
+            if part == Part::MenuBar {
+                self.read.menus_differ |= differs;
+            } else {
+                self.read.differs |= differs;
+            }
             #[cfg(feature = "desk-probe")]
             if differs {
                 let entry = number.map(|number| &self.session.entries[&number]);
@@ -146,12 +183,14 @@ impl Look<'_> {
                     refusing: entry.is_some_and(|entry| entry.refusing),
                 });
             }
-            self.read
-                .lines
-                .push((element.handle.identity_hash(), signature));
+            if part == Part::Beside {
+                self.read
+                    .lines
+                    .push((element.handle.identity_hash(), signature));
+            }
         }
         for child in &element.children {
-            self.node(child, in_menu);
+            self.node(child, part);
         }
     }
 }
@@ -207,21 +246,19 @@ impl AppStateSessions {
     ) -> Option<MenuPress> {
         let (_, item) = parse_element_id(element_id)?;
         let state = self.lock();
-        let entry = state
-            .sessions
-            .get(&SessionKey::new(conversation_key, target))?
-            .entries
-            .get(&item)?;
+        let key = SessionKey::new(conversation_key, target);
+        let entry = state.sessions.get(&key)?.entries.get(&item)?;
         Some(MenuPress {
             item,
             top: entry.menu_top?,
             line: entry.menu_line.clone()?,
+            bar: BarMenus::of(&state.sessions[&key]),
         })
     }
 
     /// Compare a read with the baseline without moving it, as
     /// [`Self::differs_from_baseline`] does, but without the pressed item's
-    /// menu.
+    /// menu and with the rest of the menu bar apart.
     pub fn look_beside_menu(
         &self,
         conversation_key: &str,
@@ -232,6 +269,7 @@ impl AppStateSessions {
         let state = self.lock();
         let nothing = MenuPressRead {
             differs: true,
+            menus_differ: false,
             lines: Vec::new(),
             item_line: None,
             open: false,
@@ -252,17 +290,19 @@ impl AppStateSessions {
             press,
             seen: HashSet::new(),
             closed_menus: HashSet::new(),
+            has_menu_bar: false,
             read: MenuPressRead {
                 differs: false,
                 ..nothing
             },
         };
         for root in &read.roots {
-            look.node(root, false);
+            look.node(root, Part::Beside);
         }
         let Look {
             seen,
             closed_menus,
+            has_menu_bar,
             read: mut beside,
             ..
         } = look;
@@ -277,8 +317,21 @@ impl AppStateSessions {
                     .iter()
                     .any(|menu| closed_menus.contains(menu))
         };
+        // A menu bar that comes or goes as a whole is no matter of its menus.
+        let had_menu_bar = session
+            .entries
+            .values()
+            .any(|entry| entry.in_baseline && entry.is_menu_bar());
+        beside.differs |= has_menu_bar && !had_menu_bar;
         if read.is_complete() {
-            beside.differs |= session.entries.values().any(|entry| gone(&entry));
+            beside.differs |= had_menu_bar && !has_menu_bar;
+            for entry in session.entries.values().filter(gone) {
+                if entry.bar_place.is_some() {
+                    beside.menus_differ = true;
+                } else {
+                    beside.differs = true;
+                }
+            }
             #[cfg(feature = "desk-probe")]
             beside
                 .differences
@@ -303,6 +356,10 @@ impl AppStateSessions {
     /// Make a read after a press on a menu item the baseline, and report what
     /// changed apart from the item's menu. `item_line` is what the item says
     /// now, where that could be read.
+    ///
+    /// What changed in the other menus of the menu bar since `press` was taken
+    /// is reported only when nothing else changed, and a menu that was only
+    /// rebuilt never is. The baseline has all of it either way.
     ///
     /// `closes` says that the menu is closed once the press is over, even if
     /// this read still shows it open: the baseline then has it closed. A menu
@@ -385,6 +442,17 @@ impl AppStateSessions {
         {
             observed.focused_element_id = None;
         }
+        let item_changed = item_line.is_some_and(|line| line != press.line);
+        session.pressed_item_changed |= item_changed;
+        report_menus_last(
+            &mut observed,
+            session,
+            &self.run_tag,
+            &press.bar,
+            |entry| entry.number == press.top || entry.menu_top == Some(press.top),
+            &press.bar.titles([press.top]),
+            item_changed,
+        );
         observed.replacement = before
             .is_some_and(|before| mostly_replaced(&before.roots, &observed.roots, &observed.diff));
         session.latest = Some(SessionRead {
@@ -406,6 +474,8 @@ impl AppStateSessions {
             .sessions
             .get_mut(&SessionKey::new(conversation_key, target))?;
         session.pressed_menus.clear();
+        session.pressed_item_changed = false;
+        session.batch_menus = BarMenus::of(session);
         session.latest.clone()
     }
 
@@ -419,18 +489,108 @@ impl AppStateSessions {
         before: &SessionRead,
         after: SessionRead,
     ) -> SessionRead {
-        let menus = self
-            .lock()
+        let state = self.lock();
+        let Some(session) = state
             .sessions
             .get(&SessionKey::new(conversation_key, target))
-            .map(|session| {
-                session
-                    .pressed_menus
-                    .iter()
-                    .map(|number| session_element_id(&self.run_tag, *number))
-                    .collect()
-            })
-            .unwrap_or_default();
-        after.compared_with(before, &menus)
+        else {
+            return after.compared_with(before, &HashSet::new());
+        };
+        let menus = session
+            .pressed_menus
+            .iter()
+            .map(|number| session_element_id(&self.run_tag, *number))
+            .collect();
+        let mut after = after.compared_with(before, &menus);
+        if !session.pressed_menus.is_empty() {
+            report_menus_last(
+                &mut after,
+                session,
+                &self.run_tag,
+                &session.batch_menus,
+                |entry| {
+                    entry
+                        .menu_top
+                        .is_some_and(|top| session.pressed_menus.contains(&top))
+                },
+                &session
+                    .batch_menus
+                    .titles(session.pressed_menus.iter().copied()),
+                session.pressed_item_changed,
+            );
+        }
+        after
     }
+}
+
+/// Take the menu bar out of a report. What changed in it since `before` is put
+/// back only when the report has nothing else, `item_changed` included, which
+/// says that a pressed item says something else than before.
+///
+/// An element that `keep` names, or that is in one of the pressed menus with
+/// the titles `apart`, was already decided on: what is still in the report
+/// belongs there.
+fn report_menus_last(
+    report: &mut SessionRead,
+    session: &Session,
+    run_tag: &str,
+    before: &BarMenus,
+    keep: impl Fn(&Entry) -> bool,
+    apart: &HashSet<String>,
+    item_changed: bool,
+) {
+    let now = BarMenus::of(session);
+    // A menu bar that comes or goes as a whole is reported like any element.
+    let same_bar = before.has_bar() == now.has_bar();
+    let diff = &mut report.diff;
+    for ids in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
+        ids.retain(|id| {
+            let Some((_, number)) = parse_element_id(id) else {
+                return true;
+            };
+            match session.entries.get(&number) {
+                Some(entry) if entry.bar_place.is_some() => {
+                    keep(entry) || entry.is_menu_bar() && !same_bar
+                }
+                // One that is long gone from the session.
+                None => !before.holds(number),
+                Some(_) => true,
+            }
+        });
+    }
+    if item_changed || *diff != StateDiff::default() {
+        return;
+    }
+    let ids = |numbers: Vec<u64>| {
+        numbers
+            .into_iter()
+            .map(|number| session_element_id(run_tag, number))
+            .collect()
+    };
+    let changes = before.changes(&now, apart);
+    *diff = StateDiff {
+        changed: ids(changes.changed),
+        added: ids(changes.added),
+        removed: ids(changes.removed),
+    };
+    // A closed menu shows no items, so an item in one could not be named. A
+    // menu that is itself in `changed` would then read as opened by the press.
+    let items = diff.added.iter().chain(&diff.changed).cloned().collect();
+    open_above(&mut report.roots, &items, &diff.changed);
+}
+
+/// Show the menus above the elements `items` as open, except those in `not`.
+/// Returns whether any of `items` is in `nodes`.
+fn open_above(nodes: &mut [ObservedNode], items: &HashSet<String>, not: &[String]) -> bool {
+    let mut any = false;
+    for node in nodes {
+        let below = open_above(&mut node.children, items, not);
+        node.menu_open |= below && node.element_id.as_ref().is_none_or(|id| !not.contains(id));
+        any |= below
+            || node
+                .element_id
+                .as_ref()
+                .is_some_and(|id| items.contains(id));
+    }
+    any
 }

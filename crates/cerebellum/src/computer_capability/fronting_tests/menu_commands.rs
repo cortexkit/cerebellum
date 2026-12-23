@@ -363,3 +363,241 @@ async fn a_forbidden_command_is_refused_without_opening_its_menu_or_fronting() {
     assert_eq!(rig.desk.state().presses, [EDIT, SELECT_ALL]);
     assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
 }
+
+const HELP_MENU: u64 = 121;
+const HELP_ITEM: u64 = 122;
+
+/// The Help menu of [`menu_desk`], as an application that rebuilds it at every
+/// front has it before and after.
+fn help_menu(rebuilt: bool) -> RawElement {
+    let menu = if rebuilt {
+        let mut menu = RawElement::fixture(131, "AXMenu");
+        menu.closed_menu_children = 2;
+        menu
+    } else {
+        RawElement::fixture(HELP_MENU, "AXMenu").with_children(vec![RawElement::fixture(
+            HELP_ITEM,
+            "AXMenuItem",
+        )
+        .titled("Editor Help")])
+    };
+    RawElement::fixture(120, "AXMenuBarItem")
+        .titled("Help")
+        .with_children(vec![menu])
+}
+
+/// Changes the application before a whole read, given how many whole reads the
+/// person's application has been back in front for, this one included.
+type EachRead = Arc<dyn Fn(usize, &mut support::DeskState) + Send + Sync>;
+
+/// A rig whose application has a Help menu, the id of its Select All command
+/// and the id of the Help menu's item. `each_read` runs before every whole read
+/// that follows the press on the command.
+async fn help_rig(
+    each_read: impl Fn(usize, &mut support::DeskState) + Send + Sync + 'static,
+) -> (Rig, String, String) {
+    fn arm(desk: &support::Desk, each_read: EachRead, since_return: usize) {
+        let next = desk.clone();
+        desk.state().on_app_read = Some(support::DeskHook(Arc::new(move || {
+            let mut since_return = since_return;
+            {
+                let mut state = next.state();
+                if state.presses.contains(&SELECT_ALL) {
+                    since_return += usize::from(state.frontmost == Some(PREVIOUS));
+                    each_read(since_return, &mut state);
+                }
+            }
+            arm(&next, each_read.clone(), since_return);
+        })));
+    }
+    let desk = menu_desk();
+    desk.state().roots[1].children.push(help_menu(false));
+    let rig = rig(AppUse::Background, desk).await;
+    let ids = ids(&rig, &["Select All", "Editor Help"]).await;
+    arm(&rig.desk, Arc::new(each_read), 0);
+    (rig, ids[0].clone(), ids[1].clone())
+}
+
+fn set_help(state: &mut support::DeskState, menu: RawElement) {
+    *state.roots[1].children.last_mut().unwrap() = menu;
+}
+
+fn show_ruler(state: &mut support::DeskState) {
+    let window = &mut state.roots[0].children;
+    if window
+        .iter()
+        .all(|child| child.role.as_deref() != Some("AXRuler"))
+    {
+        window.push(RawElement::fixture(20, "AXRuler"));
+    }
+}
+
+/// The application rebuilds its Help menu as it comes to the front, and the
+/// command's effect shows only after the person's application is back, while
+/// the person types in it.
+#[tokio::test]
+async fn an_effect_after_the_return_is_reported_and_a_rebuilt_menu_is_not() {
+    let (rig, command, old_help) = help_rig(|since_return, state| {
+        set_help(state, help_menu(true));
+        if since_return > 0 {
+            state.input.push((0, std::time::Instant::now()));
+        }
+        if since_return > 2 {
+            show_ruler(state);
+        }
+    })
+    .await;
+    let reply = press(&rig, json!({"element_id": command})).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    assert!(reply.get("fronting_bound_exceeded").is_none(), "{reply}");
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains(" ruler\n"), "{reply}");
+    assert!(!text.contains("Removed element IDs"), "{reply}");
+    assert!(!text.contains("menu"), "{reply}");
+    assert!(!text.contains("came to the front"), "{reply}");
+    assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
+
+    // What the reply left out is in the baseline all the same.
+    let gone = press(&rig, json!({"element_id": old_help})).await;
+    assert_eq!(gone["outcome"], "stale_element", "{gone}");
+    let next = press(&rig, json!({"element_id": command})).await;
+    let text = next["state_text"].as_str().unwrap();
+    assert!(text.contains("No change seen"), "{next}");
+}
+
+#[tokio::test]
+async fn a_batch_leaves_out_a_rebuilt_menu_too() {
+    let (rig, command, _) = help_rig(|since_return, state| {
+        set_help(state, help_menu(true));
+        if since_return > 2 {
+            show_ruler(state);
+        }
+    })
+    .await;
+    let reply = press(&rig, json!({"element_ids": [command]})).await;
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains(" ruler\n"), "{reply}");
+    assert!(!text.contains("menu"), "{reply}");
+    assert!(!text.contains("Removed element IDs"), "{reply}");
+}
+
+#[tokio::test]
+async fn a_rebuilt_menu_alone_is_no_change_seen_yet() {
+    let (rig, command, _) = help_rig(|_, state| set_help(state, help_menu(true))).await;
+    for arguments in [
+        json!({"element_id": command}),
+        json!({"element_ids": [command]}),
+    ] {
+        let reply = press(&rig, arguments).await;
+        let text = reply["state_text"].as_str().unwrap();
+        // The second press starts from the rebuilt menu.
+        assert!(
+            text.contains("No change confirmed yet") || text.contains("No change seen"),
+            "{reply}"
+        );
+        assert!(!text.contains("Removed element IDs"), "{reply}");
+        assert!(!text.contains("menu bar item"), "{reply}");
+    }
+}
+
+/// The new title can be read only while the application is in front.
+#[tokio::test]
+async fn a_command_that_changes_its_own_title_is_reported_by_that() {
+    let (rig, command, _) = help_rig(|since_return, state| {
+        set_help(state, help_menu(true));
+        let menu = &mut state.roots[1].children[1].children[0];
+        if since_return > 0 {
+            menu.children.clear();
+            menu.closed_menu_children = 3;
+        } else {
+            menu.children[0].title = Some("Select None".into());
+        }
+    })
+    .await;
+    let reply = press(&rig, json!({"element_id": command})).await;
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(
+        text.contains("The pressed element's own state changed"),
+        "{reply}"
+    );
+    assert!(!text.contains("Help"), "{reply}");
+    assert!(!text.contains("Removed element IDs"), "{reply}");
+}
+
+/// Nothing outside the menus changes, so the item of the other menu is what
+/// there is to say, although its menu is closed.
+#[tokio::test]
+async fn a_command_that_changes_an_item_of_another_menu_is_reported_by_that() {
+    for batch in [false, true] {
+        let (rig, command, _) = help_rig(|_, state| {
+            state.roots[1].children[2].children[0].children[0].title = Some("Editor Guide".into());
+        })
+        .await;
+        let reply = press(
+            &rig,
+            if batch {
+                json!({"element_ids": [command]})
+            } else {
+                json!({"element_id": command})
+            },
+        )
+        .await;
+        let text = reply["state_text"].as_str().unwrap();
+        assert!(text.contains(" Editor Guide\n"), "{reply}");
+        assert!(!text.contains("still changing"), "{reply}");
+        assert!(!text.contains("Opened menu"), "{reply}");
+    }
+}
+
+/// The person brings the target forward and clicks in it while the wait goes
+/// on. The wait ends without reporting that, and the next action notices it.
+#[tokio::test]
+async fn the_person_in_the_target_after_the_return_ends_the_wait() {
+    let (rig, command, _) = help_rig(|since_return, state| {
+        set_help(state, help_menu(true));
+        if since_return == 1 {
+            state.input.push((0, std::time::Instant::now()));
+            state.frontmost = Some(TARGET);
+            show_ruler(state);
+        }
+    })
+    .await;
+    let reply = press(&rig, json!({"element_id": command})).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains("No change confirmed yet"), "{reply}");
+    let next = press(&rig, json!({"element_id": command})).await;
+    assert_eq!(next["outcome"], "state_changed_by_person", "{next}");
+}
+
+#[tokio::test]
+async fn a_cancel_after_the_return_ends_the_wait() {
+    let cancel = crate::CancelHandle::pending();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (rig, command, _) = help_rig({
+        let (cancel, reads) = (cancel.clone(), reads.clone());
+        move |since_return, _| {
+            reads.store(since_return, std::sync::atomic::Ordering::SeqCst);
+            if since_return == 1 {
+                cancel.cancel();
+            }
+        }
+    })
+    .await;
+    let reply = crate::CALL_TERMINAL
+        .scope(
+            under_terminal(),
+            rig.serve(
+                "computer.press_element",
+                json!({"element_id": command}),
+                cancel,
+            ),
+        )
+        .await;
+    assert_eq!(
+        reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "{reply}"
+    );
+}

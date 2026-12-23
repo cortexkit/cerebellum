@@ -4,23 +4,41 @@
 //! Pages built with a component framework often create new nodes when they load
 //! their data again. The new button looks the same and does the same, but it is
 //! another node. The action moves to it only if it is certainly the same
-//! control: the same document, role and full name, the same place among the
-//! same labels, the same identifying attributes on it and around it, no second
-//! candidate and no neighbour that reads the same, before or after, and the
-//! same effect in a fresh classification. Anything else is refused before any
-//! input. Some frameworks give new ids at every redraw. Then there is no
-//! second try, because no click is better than one on another entry.
+//! control: the same document, role, full name and attributes, the same effect
+//! in a fresh classification, and the same page around it. For a control in an
+//! entry of a list, only the other entries may have changed, and its own may
+//! have moved. For any other control, the whole main part of the page must say
+//! the same, in the same order. Values that the page hides count too, since
+//! they often say which entry a button is for; they are only compared. If a
+//! second control reads the same in an entry that reads the same, nothing is
+//! chosen, before or after. Anything else is refused before any input. Some
+//! frameworks give new ids at every redraw, and some pages show the time. Then
+//! there is no second try, because no click is better than one on another entry.
 
 use super::*;
 use crate::browser::keys::Key;
 use crate::browser::navigation::new_tab_link_from_capture;
+use sha2::{Digest, Sha256};
 
-/// Elements that stand for one item of a list, so their own text says which.
-const ITEM_TAGS: [&str; 3] = ["tr", "li", "article"];
-const ITEM_ROLES: [&str; 5] = ["row", "listitem", "treeitem", "option", "article"];
-/// Elements whose text describes a control outside any item.
-const SECTION_TAGS: [&str; 6] = ["form", "dialog", "section", "fieldset", "main", "body"];
-const SECTION_ROLES: [&str; 4] = ["dialog", "alertdialog", "form", "region"];
+/// Elements that stand for one entry of a list.
+const ENTRY_TAGS: [&str; 3] = ["tr", "li", "article"];
+const ENTRY_ROLES: [&str; 5] = ["row", "listitem", "treeitem", "option", "article"];
+/// The part of a page that a control belongs to.
+const MAIN_TAGS: [&str; 3] = ["dialog", "main", "body"];
+const MAIN_ROLES: [&str; 3] = ["dialog", "alertdialog", "main"];
+/// Attributes that a page changes when it gets focus, or that only name other
+/// elements by ids that may be made up again.
+const LOOKS: [&str; 9] = [
+    "class",
+    "style",
+    "tabindex",
+    "aria-activedescendant",
+    "aria-controls",
+    "aria-describedby",
+    "aria-details",
+    "aria-labelledby",
+    "aria-owns",
+];
 
 /// A flattened document as a tree.
 struct Tree<'a> {
@@ -111,230 +129,239 @@ impl<'a> Tree<'a> {
                 .any(|(name, value)| name == "role" && roles.contains(&value))
     }
 
-    /// Everything a person or the page itself tells this part apart by, except
-    /// the control `without`.
-    fn labels(&self, id: u64, without: u64) -> Vec<String> {
-        let mut labels: Vec<String> = self
-            .attributes(id)
-            .filter(|(name, _)| {
-                name.starts_with("data-") && (name.ends_with("id") || name.ends_with("key"))
-            })
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        let mut open = vec![id];
-        while let Some(id) = open.pop() {
-            let Some(node) = self.nodes.get(&id).filter(|_| id != without) else {
-                continue;
-            };
-            if node["nodeType"] == 3 {
-                let text = node["nodeValue"].as_str().unwrap_or_default();
-                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !text.is_empty() {
-                    labels.push(text);
-                }
-                continue;
-            }
-            if matches!(self.name(id), "script" | "style" | "template") {
-                continue;
-            }
-            labels.extend(
-                self.attributes(id)
-                    .filter(|(name, value)| {
-                        matches!(*name, "aria-label" | "alt" | "title" | "href")
-                            && !value.trim().is_empty()
-                    })
-                    .map(|(name, value)| format!("{name}={value}")),
-            );
-            open.extend(self.children.get(&id).into_iter().flatten().rev());
-        }
-        labels
-    }
-
-    /// The attributes a page tells its elements apart by. `class` and `style`
-    /// are left out, because pages change them when they get focus.
-    fn marks(&self, id: u64) -> Vec<(String, String)> {
+    /// The attributes a page tells an element apart by, in a fixed order.
+    fn marks(&self, id: u64, which: fn(&str) -> bool) -> Vec<(&'a str, &'a str)> {
         let mut marks: Vec<_> = self
             .attributes(id)
-            .filter(|(name, _)| {
-                matches!(*name, "id" | "name" | "value") || name.starts_with("data-")
-            })
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .filter(|(name, _)| which(name))
             .collect();
         marks.sort_unstable();
         marks
     }
 
-    /// The words a person reads in this part, in order.
-    fn words(&self, id: u64) -> impl Iterator<Item = &'a str> + '_ {
+    /// Every text in this part of the page, and every attribute of its elements
+    /// that `which` picks. `skip` leaves out whole elements inside it.
+    fn says(
+        &self,
+        id: u64,
+        which: fn(&Self, u64, &str, &str) -> bool,
+        skip: fn(&Self, u64) -> bool,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
         let mut open = vec![id];
         std::iter::from_fn(move || {
-            let id = open.pop()?;
-            let Some(node) = self.nodes.get(&id).copied() else {
+            let next = open.pop()?;
+            let Some(node) = self.nodes.get(&next).copied() else {
                 return Some(Vec::new());
             };
             if node["nodeType"] == 3 {
                 let text = node["nodeValue"].as_str().unwrap_or_default();
-                return Some(text.split_whitespace().collect());
+                return Some(text.split_whitespace().map(|word| ("", word)).collect());
             }
-            if matches!(self.name(id), "script" | "style" | "template") {
+            if matches!(self.name(next), "script" | "style" | "template")
+                || next != id && skip(self, next)
+            {
                 return Some(Vec::new());
             }
-            open.extend(self.children.get(&id).into_iter().flatten().rev());
-            let input = self.name(id) == "input";
+            open.extend(self.children.get(&next).into_iter().flatten().rev());
             Some(
-                self.attributes(id)
-                    .filter(|(name, _)| {
-                        matches!(*name, "aria-label" | "alt" | "title")
-                            || input && matches!(*name, "value" | "placeholder")
+                self.attributes(next)
+                    .filter(|(name, value)| which(self, next, name, value))
+                    .flat_map(|(name, value)| {
+                        std::iter::once((name, ""))
+                            .chain(value.split_whitespace().map(move |word| (name, word)))
                     })
-                    .flat_map(|(_, value)| value.split_whitespace())
                     .collect::<Vec<_>>(),
             )
         })
         .flatten()
     }
 
-    fn contains(&self, id: u64, tag: &str) -> bool {
-        let mut open = vec![id];
-        while let Some(id) = open.pop() {
-            if self.name(id) == tag {
-                return true;
-            }
-            open.extend(self.children.get(&id).into_iter().flatten());
-        }
-        false
+    /// What a person reads in this part, without what the page hides in it.
+    fn reads(&self, id: u64) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        let read = |tree: &Self, id, name: &str, value: &str| {
+            let shown = matches!(name, "aria-label" | "alt" | "title")
+                || matches!(name, "value" | "placeholder")
+                    && tree.name(id) == "input"
+                    && !tree.attributes(id).any(|(name, value)| {
+                        name == "type" && value.eq_ignore_ascii_case("hidden")
+                    });
+            shown && !value.trim().is_empty()
+        };
+        self.says(id, read, |_, _| false)
     }
 
-    /// Whether an element beside `id` reads the same and also holds a `tag`.
-    fn has_twin(&self, id: u64, tag: &str) -> bool {
-        self.parents
-            .get(&id)
-            .and_then(|parent| self.children.get(parent))
-            .into_iter()
-            .flatten()
+    /// Everything this part says, to a person or only to the page itself, and
+    /// what is chosen in it, because a button can act on that.
+    fn holds(
+        &self,
+        id: u64,
+        skip: fn(&Self, u64) -> bool,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        let held = |_: &Self, _, name: &str, _: &str| {
+            matches!(
+                name,
+                "aria-label"
+                    | "alt"
+                    | "title"
+                    | "value"
+                    | "placeholder"
+                    | "href"
+                    | "action"
+                    | "formaction"
+                    | "checked"
+                    | "selected"
+                    | "aria-checked"
+                    | "aria-current"
+                    | "aria-pressed"
+                    | "aria-selected"
+            ) || names_an_entry(name)
+        };
+        self.says(id, held, skip)
+    }
+
+    fn is_entry(&self, id: u64) -> bool {
+        self.is_one_of(id, &ENTRY_TAGS, &ENTRY_ROLES)
+    }
+
+    /// The way from this node up to its document.
+    fn path(&self, id: u64) -> Option<Vec<u64>> {
+        let mut path = vec![id];
+        while let Some(parent) = self.parents.get(path.last()?) {
+            if path.len() > 256 || !self.nodes.contains_key(parent) {
+                return None;
+            }
+            path.push(*parent);
+        }
+        Some(path)
+    }
+
+    /// Where on `path` the main part of the page around its end starts.
+    fn main_part(&self, path: &[u64]) -> usize {
+        (1..path.len())
+            .find(|level| self.is_one_of(path[*level], &MAIN_TAGS, &MAIN_ROLES))
+            .unwrap_or(path.len() - 1)
+    }
+
+    /// Where on `path` the outermost entry in that part starts. One that holds
+    /// nothing but the control itself doesn't say which entry it is.
+    fn entry(&self, path: &[u64]) -> Option<usize> {
+        let everything = |id| self.holds(id, |_, _| false);
+        let own = everything(path[0]).count();
+        (1..self.main_part(path))
+            .rev()
+            .find(|level| self.is_entry(path[*level]))
+            .filter(|level| everything(path[*level]).nth(own).is_some())
+    }
+
+    /// Whether another control reads the same, and so does the entry it is in or
+    /// the part of the page that it doesn't share with this one.
+    fn has_twin(&self, path: &[u64]) -> bool {
+        let same = |one: u64, other: u64| one != other && self.reads(one).eq(self.reads(other));
+        let entry = self.entry(path);
+        self.nodes
+            .keys()
+            .filter(|id| self.name(**id) == self.name(path[0]) && same(path[0], **id))
+            .filter_map(|id| self.path(*id))
             .any(|other| {
-                *other != id && self.words(*other).eq(self.words(id)) && self.contains(*other, tag)
+                let shared = path
+                    .iter()
+                    .rev()
+                    .zip(other.iter().rev())
+                    .take_while(|(one, other)| one == other)
+                    .count();
+                // One control can stand inside another one.
+                let (Some(own), Some(theirs)) = (
+                    path.len().checked_sub(shared + 1),
+                    other.len().checked_sub(shared + 1),
+                ) else {
+                    return true;
+                };
+                same(path[own], other[theirs])
+                    || entry
+                        .zip(self.entry(&other))
+                        .is_some_and(|(own, theirs)| same(path[own], other[theirs]))
             })
     }
 }
 
-/// One element on the way from the control up to its document.
-#[derive(Debug, PartialEq, Eq)]
-struct Step {
-    name: String,
-    index: usize,
-    item: bool,
+/// Whether an attribute's name says that its value belongs to one entry. Plain
+/// ids count only on the way up from a control: elsewhere they are too often
+/// made up again at a redraw.
+fn names_an_entry(name: &str) -> bool {
+    name.starts_with("data-") && (name.ends_with("id") || name.ends_with("key"))
 }
 
+/// Where a control is, and all that the page says about it there. Two equal ones
+/// are the same control to a person and to the page.
 #[derive(Debug, PartialEq, Eq)]
 struct Place {
-    steps: Vec<Step>,
-    /// The labels of each item around the control, innermost first, or of the
-    /// section around it if it is in none.
-    labels: Vec<Vec<String>>,
-    /// The marks of the control and of each element around it, up to the
-    /// nearest item with a label of its own, or else up to the document.
+    /// The name of each element on the way up to the document, and which of the
+    /// children with that name it is. An entry may have moved, so it has none.
+    path: Vec<(String, Option<usize>)>,
+    /// The attributes of the same elements.
     marks: Vec<Vec<(String, String)>>,
-    /// Another entry reads the same, so only its position tells them apart,
-    /// and that can change.
-    ambiguous: bool,
+    /// The digest of the main part of the page, without the entries around the
+    /// control's own one if it is in an entry. It keeps nothing of what stands
+    /// there.
+    holds: [u8; 32],
 }
 
 impl Place {
-    fn steps(tree: &Tree<'_>, target: u64) -> Option<Vec<(u64, Step)>> {
-        let mut steps = Vec::new();
-        let mut id = target;
-        loop {
-            if steps.len() > 256 || !tree.nodes.contains_key(&id) {
-                return None;
-            }
-            let name = tree.name(id).to_owned();
-            let parent = tree.parents.get(&id).copied();
-            let index = tree.indexes.get(&id).copied().unwrap_or_default();
-            let item = id != target && tree.is_one_of(id, &ITEM_TAGS, &ITEM_ROLES);
-            steps.push((id, Step { name, index, item }));
-            match parent {
-                Some(parent) => id = parent,
-                None => return Some(steps),
-            }
-        }
-    }
-
+    /// `None` also if a second control can't be told from this one.
     fn of(tree: &Tree<'_>, target: u64) -> Option<Self> {
-        let steps = Self::steps(tree, target)?;
-        Some(Self::labelled(tree, target, steps))
-    }
-
-    fn labelled(tree: &Tree<'_>, target: u64, steps: Vec<(u64, Step)>) -> Self {
-        let mut labels = Vec::new();
-        let mut section = None;
-        let mut marks = Vec::new();
-        let mut ambiguous = false;
-        let mut named = Vec::with_capacity(steps.len());
-        for (id, mut step) in steps {
-            if labels.is_empty() {
-                marks.push(tree.marks(id));
-                ambiguous |= tree.has_twin(id, tree.name(target));
-            }
-            if step.item {
-                let own = tree.labels(id, target);
-                // An item without a label is known only by its position.
-                step.item = !own.is_empty();
-                if step.item {
-                    labels.push(own);
-                }
-            } else if section.is_none() && tree.is_one_of(id, &SECTION_TAGS, &SECTION_ROLES) {
-                section = Some(id);
-            }
-            named.push(step);
+        let path = tree.path(target)?;
+        if tree.has_twin(&path) {
+            return None;
         }
-        if labels.is_empty() {
-            labels.extend(section.map(|id| tree.labels(id, target)));
-        }
-        Self {
-            steps: named,
-            labels,
-            marks,
-            ambiguous,
-        }
-    }
-
-    /// The nodes of `tree` in this place. Items may have changed their order,
-    /// because their labels identify them; nothing else may have moved.
-    fn occupants(&self, tree: &Tree<'_>) -> Vec<u64> {
-        let same_step = |own: &Step, other: &Step| {
-            own.name == other.name
-                && if own.item {
-                    other.item
-                } else {
-                    own.index == other.index
-                }
+        let entry = tree.entry(&path);
+        let main = path[tree.main_part(&path)];
+        let parts = match entry {
+            Some(level) => [
+                Some(tree.holds(path[level], |_, _| false)),
+                Some(tree.holds(main, Tree::is_entry)),
+            ],
+            None => [Some(tree.holds(main, |_, _| false)), None],
         };
-        tree.nodes
-            .keys()
-            .copied()
-            .filter(|id| tree.name(*id) == self.steps[0].name)
-            .filter_map(|id| Some((id, Self::steps(tree, id)?)))
-            .filter(|(_, steps)| {
-                steps.len() == self.steps.len()
-                    && self
-                        .steps
-                        .iter()
-                        .zip(steps)
-                        .all(|(own, (_, other))| same_step(own, other))
-            })
-            .filter(|(id, _)| {
-                Self::of(tree, *id).is_some_and(|other| {
-                    self.labels == other.labels
-                        && self
-                            .steps
-                            .iter()
-                            .zip(&other.steps)
-                            .all(|(own, other)| own.item == other.item)
-                })
-            })
-            .map(|(id, _)| id)
+        let mut digest = Sha256::new();
+        for part in parts.into_iter().flatten() {
+            for (name, word) in part {
+                for text in [name, word] {
+                    digest.update((text.len() as u64).to_be_bytes());
+                    digest.update(text);
+                }
+            }
+            digest.update(u64::MAX.to_be_bytes());
+        }
+        let marks = path.iter().enumerate().map(|(level, id)| {
+            tree.marks(
+                *id,
+                if level == 0 {
+                    |name| !LOOKS.contains(&name)
+                } else if entry.is_none_or(|entry| level <= entry) {
+                    |name| matches!(name, "id" | "name" | "value") || name.starts_with("data-")
+                } else {
+                    |name| name == "id" || names_an_entry(name)
+                },
+            )
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect()
+        });
+        Some(Self {
+            marks: marks.collect(),
+            holds: digest.finalize().into(),
+            path: path
+                .iter()
+                .enumerate()
+                .map(|(level, id)| {
+                    let index = tree.indexes.get(id).copied().unwrap_or_default();
+                    (
+                        tree.name(*id).to_owned(),
+                        (entry != Some(level)).then_some(index),
+                    )
+                })
+                .collect(),
+        })
     }
 }
 
@@ -357,12 +384,9 @@ impl Original {
         role_name: Option<(String, String)>,
         destinations: input::Destinations,
     ) -> Self {
-        // Two items with the same labels can't be told apart later, even if
-        // only one of them is left then.
-        let place = Tree::new(dom).and_then(|tree| {
-            let place = Place::of(&tree, tree.find(backend)?)?;
-            (!place.ambiguous && place.occupants(&tree).len() == 1).then_some(place)
-        });
+        // Two controls that can't be told apart now can't be later either, even
+        // if only one of them is left then.
+        let place = Tree::new(dom).and_then(|tree| Place::of(&tree, tree.find(backend)?));
         Self {
             backend,
             frame: frame.clone(),
@@ -488,32 +512,46 @@ async fn search(
     ) else {
         return Ok(Search::Different);
     };
-    let occupants = place.occupants(&tree);
-    let mut same = occupants
+    let same_name: Vec<_> = tree
+        .nodes
         .iter()
-        .filter_map(|id| Some((*id, tree.nodes[id]["backendNodeId"].as_u64()?)))
-        .filter(|(_, backend)| typing::role_name(named, *backend).as_ref() == Some(role_name));
-    let Some((found, backend)) = same.next() else {
-        return Ok(if occupants.is_empty() {
-            Search::Gone
-        } else {
-            Search::Different
-        });
-    };
-    let new_place = Place::of(&tree, found);
-    if same.next().is_some()
-        || occupants.len() > 1
-        || new_place.as_ref().is_none_or(|new| new.ambiguous)
-    {
-        return Ok(Search::Several);
-    }
-    if new_place.is_none_or(|new| new.marks != place.marks) {
-        return Ok(Search::Different);
-    }
+        .filter(|(id, _)| tree.name(**id) == place.path[0].0)
+        .filter_map(|(id, node)| Some((*id, node["backendNodeId"].as_u64()?)))
+        .filter(|(_, backend)| typing::role_name(named, *backend).as_ref() == Some(role_name))
+        .collect();
+    let document = capture.results.last();
+    let effect = |backend| replacement(context, tab, snapshot, original, document, backend);
+    let found = same_name
+        .iter()
+        .find(|(id, _)| Place::of(&tree, *id).as_ref() == Some(place));
+    Ok(match (found, same_name.as_slice()) {
+        (Some((_, backend)), _) => {
+            effect(*backend)?.map_or(Search::OtherEffect, |found| Search::New(Box::new(found)))
+        }
+        (None, []) => Search::Gone,
+        (None, [(_, backend)]) => match effect(*backend) {
+            Ok(None) => Search::OtherEffect,
+            _ => Search::Different,
+        },
+        _ => Search::Several,
+    })
+}
+
+/// The element `backend` to act on, or `None` if that would do something else
+/// than the first one.
+fn replacement(
+    context: &Context<'_>,
+    tab: &str,
+    snapshot: &Snapshot,
+    original: &Original,
+    document: Option<&Value>,
+    backend: u64,
+) -> Result<Option<Replacement>, Value> {
+    let frame = &original.frame;
     let identity = BackendNodeIdentity::new(tab, &frame.frame_id, backend)
         .map_err(|_| refusal("classification_unavailable"))?;
-    let (_, record) = classify_frame_capture(
-        capture.results.last(),
+    let (dom, record) = classify_frame_capture(
+        document,
         &identity,
         frame,
         snapshot.interaction,
@@ -529,7 +567,7 @@ async fn search(
             .key
             .is_none_or(|key| key.field_refusal(&record).is_none());
     if !same_control {
-        return Ok(Search::OtherEffect);
+        return Ok(None);
     }
     let label = matches!(
         record.effective_input_type.as_deref(),
@@ -537,11 +575,11 @@ async fn search(
     )
     .then(|| crate::browser::navigation::checkable_label_from_capture(dom, backend))
     .flatten();
-    Ok(Search::New(Box::new(Replacement {
+    Ok(Some(Replacement {
         identity,
         classification: record,
         label,
-    })))
+    }))
 }
 
 /// Whether `reply` is a refusal that a replaced node can explain. Nothing was

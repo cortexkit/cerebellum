@@ -845,6 +845,7 @@ where
                 }
             };
             let FrontedPressHost {
+                session,
                 mut journals,
                 mut menu_journals,
                 decided,
@@ -853,8 +854,54 @@ where
                 never_read,
                 press_replies,
                 mut observed,
+                person_input_in_settle,
                 ..
             } = host;
+            // It watches the person's input, which is theirs again.
+            drop(session);
+            let returned = decided.is_some_and(|decided| {
+                decided.front_requested && decided.restore == RestoreStatus::Restored
+            });
+            if let Some(last) = report
+                .steps_pressed
+                .checked_sub(1)
+                .filter(|_| returned && !person_input_in_settle)
+            {
+                let open_wait = match &mut observed[last] {
+                    Some(settled) => settled.open_wait.take(),
+                    // An application that answers slowly, so that no whole
+                    // read fitted into the time in front.
+                    None => super::menu_settle::OpenWait::new(
+                        &sessions,
+                        &conversation_key,
+                        &grant,
+                        &steps[last].element_id,
+                    ),
+                };
+                if let Some(open_wait) = open_wait {
+                    // Leave time to write this call's journal rows afterwards.
+                    let call_ends =
+                        work.dispatch_deadline() - Duration::from_millis(crate::budgets::STORE_MS);
+                    let settled = super::menu_settle::go_on_after_return(
+                        source.as_ref(),
+                        &sessions,
+                        &conversation_key,
+                        &grant,
+                        call_ends,
+                        expand_menus,
+                        &|| cancel.is_cancelled() || work.must_end(),
+                        PressedElement {
+                            element_id: &steps[last].element_id,
+                            handle: &steps[last].handle,
+                        },
+                        open_wait,
+                        &mut journals[last].effects,
+                    );
+                    if settled.is_some() {
+                        observed[last] = settled;
+                    }
+                }
+            }
             if never_read
                 && report.stop
                     == Some(PressRunStop::NotFronted(

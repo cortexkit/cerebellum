@@ -565,10 +565,31 @@ async fn helper_query_failures_name_the_step_in_the_takeover_refusal() {
     }
 }
 
+const POINTER_ACTIONS: [&str; 4] = [
+    "takeover_move",
+    "takeover_click",
+    "takeover_drag",
+    "takeover_scroll",
+];
+
+/// Arguments for `action` that can't be placed. A scroll goes to the real
+/// pointer, which the caller has to take away.
+fn unplaceable(action: &str, image_id: &str) -> Value {
+    let image_id = format!("missing-{image_id}");
+    match action {
+        "takeover_move" => json!({"image_id":image_id,"to":{"x":10,"y":20}}),
+        "takeover_click" => json!({"image_id":image_id,"x":10,"y":20}),
+        "takeover_drag" => {
+            json!({"image_id":image_id,"from":{"x":10,"y":20},"to":{"x":20,"y":30}})
+        }
+        _ => json!({"target":support::TARGET_BUNDLE_ID,"axis":"vertical","amount_lines":2}),
+    }
+}
+
 #[tokio::test]
-async fn move_and_scroll_prewarm_before_placement_with_only_the_existing_call_budget() {
+async fn every_pointer_action_prewarms_before_placement_with_only_the_existing_call_budget() {
     for admitted in [false, true] {
-        for action in ["takeover_move", "takeover_scroll"] {
+        for action in POINTER_ACTIONS {
             let (mut rig, image_id) = fixture().await;
             rig.plane = Arc::new(
                 Arc::try_unwrap(rig.plane)
@@ -579,11 +600,7 @@ async fn move_and_scroll_prewarm_before_placement_with_only_the_existing_call_bu
             // Force placement to refuse. Preparation must precede even this
             // first placement, not just dispatch after a successful placement.
             rig.desk.state().real_cursor = None;
-            let arguments = if action == "takeover_move" {
-                json!({"image_id":format!("missing-{image_id}"),"to":{"x":10,"y":20}})
-            } else {
-                json!({"target":support::TARGET_BUNDLE_ID,"axis":"vertical","amount_lines":2})
-            };
+            let arguments = unplaceable(action, &image_id);
             let end = tokio::time::Instant::now() + Duration::from_millis(100);
             let _ = crate::call_context::CALL_DEADLINE
                 .scope(
@@ -603,7 +620,7 @@ async fn move_and_scroll_prewarm_before_placement_with_only_the_existing_call_bu
             assert!(rig.screen.log().is_empty());
         }
     }
-    for action in ["takeover_move", "takeover_scroll"] {
+    for action in POINTER_ACTIONS {
         stalled_prewarm_reaches_placement(action).await;
     }
 }
@@ -622,11 +639,7 @@ async fn stalled_prewarm_reaches_placement(action: &'static str) {
         // cannot leave a blocking worker alive after the test ends.
         let _ = released.lock().unwrap().recv();
     })));
-    let arguments = if action == "takeover_move" {
-        json!({"image_id":format!("missing-{image_id}"),"to":{"x":10,"y":20}})
-    } else {
-        json!({"target":support::TARGET_BUNDLE_ID,"axis":"vertical","amount_lines":2})
-    };
+    let arguments = unplaceable(action, &image_id);
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
     let before = std::time::Instant::now();
     let worker_rig = rig.clone();
@@ -660,10 +673,10 @@ async fn stalled_prewarm_reaches_placement(action: &'static str) {
         tokio::time::Instant::now() < end,
         "preparation must leave call time for placement"
     );
-    let expected = if action == "takeover_move" {
-        "image_reference_unknown"
-    } else {
+    let expected = if action == "takeover_scroll" {
         "target_not_frontmost"
+    } else {
+        "image_reference_unknown"
     };
     assert_eq!(
         reply["outcome"], expected,
