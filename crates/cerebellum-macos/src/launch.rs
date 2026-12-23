@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 
 pub use crate::barred_cleanup::ProcessControlError;
 use crate::barred_cleanup::{
-    command_barred_target, kill_and_reap_unguarded_target, Clock, GuardedCalls, GuardianCommand,
-    TargetCalls,
+    command_barred_target, command_barred_target_until, kill_and_reap_unguarded_target, Clock,
+    GuardedCalls, GuardianCommand, TargetCalls,
 };
 use crate::child_status::{
     exclusively, signal_exact_generation, wait_for_status, DeliberateWaitCalls, ExactSignalCalls,
@@ -409,10 +409,23 @@ impl BarredChild {
     /// If the guardian misses its deadline, the launcher attempts to stop
     /// both children. The guardian may already have resumed the target. A
     /// timeout never yields a released child or proves both were reaped.
-    pub fn release(mut self) -> Result<ReleasedChild, ProcessControlError> {
+    pub fn release(self) -> Result<ReleasedChild, ProcessControlError> {
+        self.release_by(|calls| command_barred_target(calls, GuardianCommand::Release))
+    }
+
+    /// [`Self::release`] for a caller that has until `end` only: a guardian
+    /// that doesn't answer costs no more than that.
+    pub fn release_until(self, end: Instant) -> Result<ReleasedChild, ProcessControlError> {
+        self.release_by(|calls| command_barred_target_until(calls, GuardianCommand::Release, end))
+    }
+
+    fn release_by(
+        mut self,
+        command: impl FnOnce(&mut KernelGuardedCalls) -> Result<(), ProcessControlError>,
+    ) -> Result<ReleasedChild, ProcessControlError> {
         verify_generation(self.generation)?;
         let generation = self.generation;
-        let result = command_barred_target(&mut self.guarded_calls(), GuardianCommand::Release);
+        let result = command(&mut self.guarded_calls());
         std::mem::forget(self);
         result.map(|()| ReleasedChild {
             generation,

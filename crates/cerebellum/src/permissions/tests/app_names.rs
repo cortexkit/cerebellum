@@ -5,7 +5,7 @@
 use super::*;
 use crate::management::RunningName;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
+use std::sync::{atomic::AtomicBool, Mutex};
 
 const TEXT_EDIT: &str = "com.apple.TextEdit";
 const PREVIEW: &str = "com.apple.Preview";
@@ -22,6 +22,8 @@ struct Program {
     checks: AtomicU64,
     /// A check waits until the other end is dropped.
     stalled: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
+    /// The next check panics.
+    panics: AtomicBool,
 }
 
 fn program(signer: &'static str) -> Arc<Program> {
@@ -29,6 +31,7 @@ fn program(signer: &'static str) -> Arc<Program> {
         signer,
         checks: AtomicU64::new(0),
         stalled: None,
+        panics: AtomicBool::new(false),
     })
 }
 
@@ -41,6 +44,9 @@ impl AppCode for Code {
         self.0.checks.fetch_add(1, Ordering::SeqCst);
         if let Some(stalled) = &self.0.stalled {
             let _ = stalled.lock().unwrap().recv();
+        }
+        if self.0.panics.swap(false, Ordering::SeqCst) {
+            panic!("the scripted check of a signature panics");
         }
         Ok(requirement == self.0.signer)
     }
@@ -172,6 +178,7 @@ async fn a_signature_check_that_does_not_finish_costs_a_name_and_not_the_list() 
         signer: "fixture signer",
         checks: AtomicU64::new(0),
         stalled: Some(Mutex::new(stalled)),
+        panics: AtomicBool::new(false),
     });
     let programs = vec![
         (PREVIEW, "Preview", program("fixture signer")),
@@ -193,6 +200,7 @@ async fn a_check_that_hangs_gets_no_second_one_beside_it() {
         signer: "fixture signer",
         checks: AtomicU64::new(0),
         stalled: Some(Mutex::new(stalled)),
+        panics: AtomicBool::new(false),
     });
     let programs = vec![
         (PREVIEW, "Preview", program("fixture signer")),
@@ -217,4 +225,26 @@ async fn a_check_that_hangs_gets_no_second_one_beside_it() {
     })
     .await
     .expect("a finished check lets the next one start");
+}
+
+/// The list ends when the thread that checks has gone, and by then the next one
+/// may check again, however the thread ended.
+#[tokio::test]
+async fn a_check_that_panics_costs_its_own_list_the_name_and_not_the_next_one() {
+    let text_edit = program("fixture signer");
+    let programs = vec![
+        (PREVIEW, "Preview", program("fixture signer")),
+        (TEXT_EDIT, "TextEdit", text_edit.clone()),
+    ];
+    let (planes, running) = planes_with(corpus_rows(), programs);
+    for _ in 0..3 {
+        text_edit.panics.store(true, Ordering::SeqCst);
+        let labels = listed(&planes).await;
+        assert_eq!(labels["grt_05"], shown("Preview", PREVIEW));
+        assert_eq!(labels["grt_01"], shown(TEXT_EDIT, TEXT_EDIT));
+
+        let labels = listed(&planes).await;
+        assert_eq!(labels["grt_01"], shown("TextEdit", TEXT_EDIT));
+    }
+    assert_eq!(running.readings.load(Ordering::SeqCst), 6);
 }

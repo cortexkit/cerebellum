@@ -951,16 +951,22 @@ impl SecondFront {
 
     /// Ask again whether the target's focus is on a password field. An
     /// application can move it there as it comes forward the first time, as a
-    /// password manager does.
+    /// password manager does. An application that stops answering costs no more
+    /// than the time `work` has left, and its focus counts as unreadable.
     pub(crate) fn unless_focus_is_secure(
         mut self,
         source: Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
         grant: ProcessGrant,
+        work: super::quarantine::CallWork,
     ) -> Self {
         let mut approved = self.approved;
         // The approval comes last, because reading the focus can take a while.
         self.approved = Box::new(move || {
-            super::keystrokes::read_target_focus(source.as_ref(), &grant).is_ok() && approved()
+            let focus = {
+                let _ax = work.bound_ax();
+                super::keystrokes::read_target_focus(source.as_ref(), &grant)
+            };
+            focus.is_ok() && approved()
         });
         self
     }
