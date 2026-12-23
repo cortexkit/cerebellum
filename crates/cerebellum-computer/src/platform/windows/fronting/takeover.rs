@@ -531,6 +531,7 @@ pub(in crate::platform::windows) fn dispatch_takeover(
     window: Option<u32>,
     scroll_guard: Option<GlobalScrollGuard>,
     cancelled: &dyn Fn() -> bool,
+    user_idle: &UserIdleHistory,
 ) -> Result<DispatchResult, DriverError> {
     if !request.action_is_admitted() {
         return Err(DriverError::InvalidRequest(
@@ -589,7 +590,9 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ));
     }
     let mut watcher = SeizeWatcher::new(request.maximum_seize_detection_latency_ms);
-    let observer = start_observer(&mut watcher, || NativeObserver::start(target.pid, floor))?;
+    let observer = start_observer(&mut watcher, || {
+        NativeObserver::start(target.pid, floor, user_idle)
+    })?;
     observer.track_route(foreground.number);
     let mut native = Native {
         target,

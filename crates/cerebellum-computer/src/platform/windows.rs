@@ -14,6 +14,9 @@ pub mod fronting;
 #[path = "windows/fronting/held_keys.rs"]
 mod held_keys;
 pub mod identity;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/input_trail.rs"]
+pub(crate) mod input_trail;
 #[cfg(windows)]
 pub mod launch;
 mod launch_queue;
@@ -853,6 +856,10 @@ pub struct WindowsPlatformDriver {
     scroll_guard: Option<GlobalScrollGuard>,
     #[cfg(windows)]
     pointer_window: Option<u32>,
+    /// Shared by every driver the plane builds. Each action gets a new driver,
+    /// and only this remembers that the last input was our own marker.
+    #[cfg(windows)]
+    user_idle: fronting::UserIdleHistory,
     #[cfg(all(windows, feature = "test-support"))]
     pointer_fixture: Option<PointerDispatchFixture>,
 }
@@ -868,6 +875,8 @@ impl Default for WindowsPlatformDriver {
             scroll_guard: None,
             #[cfg(windows)]
             pointer_window: None,
+            #[cfg(windows)]
+            user_idle: Default::default(),
             #[cfg(all(windows, feature = "test-support"))]
             pointer_fixture: None,
         }
@@ -889,6 +898,15 @@ impl WindowsPlatformDriver {
             + 'static,
     ) -> Self {
         self.pointer_fixture = Some(PointerDispatchFixture(std::sync::Arc::new(dispatch)));
+        self
+    }
+
+    /// Share one idle history across drivers. The plane's driver factory calls
+    /// this with a single `Arc`, so that every action knows the marker that an
+    /// earlier one sent.
+    #[cfg(windows)]
+    pub fn with_shared_user_idle(mut self, user_idle: fronting::UserIdleHistory) -> Self {
+        self.user_idle = user_idle;
         self
     }
 
@@ -1025,6 +1043,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             request.maximum_seize_detection_latency_ms,
             hooks.as_mut(),
             cancelled,
+            &self.user_idle,
             fronting::NativeWork::Dispatch(&request.synthetic.action),
         )
     }
@@ -1051,6 +1070,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             50,
             hooks.as_mut(),
             cancelled,
+            &self.user_idle,
             fronting::NativeWork::Read(read),
         )
     }
@@ -1287,6 +1307,7 @@ impl PlatformDriver for WindowsPlatformDriver {
             self.pointer_window.take(),
             self.scroll_guard.take(),
             cancelled,
+            &self.user_idle,
         )
     }
 
