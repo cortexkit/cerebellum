@@ -68,3 +68,39 @@ async fn a_change_that_the_helper_already_has_is_waited_for_and_adds_no_standing
         rig.assert_refused("1", "writes_not_allowed").await;
     }
 }
+
+/// The approval allows nothing any more. Permissions still names it, because a
+/// change that it allowed can still be saved.
+#[tokio::test]
+async fn permissions_lists_a_removed_approval_until_its_running_change_has_ended() {
+    for deleted in [false, true] {
+        let rig = ready().await;
+        let rule = rig.save_complete_rule();
+        let listed = async || {
+            let params = json!({"agent_id": AGENT});
+            rig.operate(PERMISSIONS, "permissions.list", params, false)
+                .await
+        };
+        let before = listed().await;
+        assert_eq!(before["grants"][0]["id"], json!(rule.id), "{before}");
+        let HeldApply { arrived, release } = rig.hold_apply();
+        let withdraw = async {
+            arrived.await.unwrap();
+            // Both end while the change is still held.
+            if deleted {
+                remove_for_test(&rig.planes, AGENT).await;
+            } else {
+                let params = json!({"agent_id": AGENT, "ability": REMINDERS});
+                let method = "ability_access.revoke";
+                let reply = rig.operate(SETTINGS, method, params, false).await;
+                assert_eq!(reply, unconfirmed_withdrawal());
+            }
+            assert!(rig.rules().is_empty());
+            assert_eq!(listed().await, before, "deleted: {deleted}");
+            release.send(()).unwrap();
+        };
+        let (reply, ()) = join!(rig.complete("1"), withdraw);
+        assert_eq!(reply["result"]["status"], "done", "{reply}");
+        assert_eq!(listed().await, json!({"grants": []}), "deleted: {deleted}");
+    }
+}
