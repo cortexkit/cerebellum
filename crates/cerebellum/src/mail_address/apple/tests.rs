@@ -166,7 +166,7 @@ impl RawMail for Fake {
         }
     }
 
-    fn worker_threads(&self, mail: u32) -> Option<Threads> {
+    fn worker_threads(&self, mail: u32, _: Instant) -> Option<Threads> {
         let threads = &self.mail.lock().unwrap().threads;
         threads.iter().find(|it| it.0 == mail).map(|it| it.1)
     }

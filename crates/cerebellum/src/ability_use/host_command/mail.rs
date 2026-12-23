@@ -425,7 +425,8 @@ trait Adapter: Send + 'static {
     /// removed outside a call. Everything that uses the same Mail shares it.
     fn text_lock(&self) -> Arc<Mutex<()>>;
     /// Of the Mail process that this adapter talks to. This sends Mail nothing.
-    /// `None` when it can't be read. `deadline` is for finding the process.
+    /// `None` when it can't be read. `deadline` is for finding the process and
+    /// for asking again when the kernel refuses.
     fn worker_threads(&mut self, deadline: Instant) -> Option<Threads>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;

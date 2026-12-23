@@ -447,9 +447,7 @@ impl Probe {
     /// Whether a step that makes this many messages keeps Mail far enough from
     /// the number after which it answers no program any more.
     fn check_room(&mut self, more: u32) -> Outcome<()> {
-        let Some(made) = mail_desk::made_by_programs(&self.process) else {
-            return failed("macOS doesn't tell how many messages programs made in Mail");
-        };
+        let made = self.made()?;
         if has_room(made.messages, more) {
             return Ok(());
         }
@@ -461,7 +459,7 @@ impl Probe {
     }
 
     fn used_up(&self) -> bool {
-        mail_desk::made_by_programs(&self.process).is_some_and(|made| made.used_up)
+        mail_desk::made_by_programs(&self.process).is_ok_and(|made| made.used_up)
     }
 
     /// Refuse to go on when macOS holds the events back to ask for permission, or

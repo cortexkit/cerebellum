@@ -18,7 +18,7 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2_foundation::{NSArray, NSString};
 
-pub use crate::worker_threads::WorkerThreads;
+pub use crate::worker_threads::{WorkerThreads, LONGEST_READING};
 pub use inbox::{ReceivedField, ReceivedValue};
 use native::{Code, Desc, Ticks, DIRECT};
 
@@ -195,8 +195,10 @@ impl MailProcess {
 
     /// Reads the worker threads of this process, and of no other that is Mail
     /// now. This sends Mail nothing, so it also works while Mail answers nobody.
-    pub fn worker_threads(&self) -> Option<WorkerThreads> {
-        crate::worker_threads::worker_threads(self.pid as u32, self.started)
+    /// Blocks while the kernel refuses, until `deadline` and for
+    /// [`LONGEST_READING`] at most.
+    pub fn worker_threads(&self, deadline: Instant) -> Option<WorkerThreads> {
+        crate::worker_threads::worker_threads(self.pid as u32, self.started, deadline)
     }
 
     fn same_process(&self) -> Result<(), MailError> {

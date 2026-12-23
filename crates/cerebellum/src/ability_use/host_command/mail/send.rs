@@ -24,7 +24,7 @@ use crate::{
         },
         ComputerId, Store,
     },
-    mail_threads::BETWEEN_READINGS,
+    mail_threads::LONGEST_CHECK,
     management::ManagementPlane,
 };
 
@@ -276,7 +276,7 @@ fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
     // the last look at the message's signature and the account read before the
     // commit may use their full event budgets.
     let fields = A::EVENT_TIMEOUT * (2 + recipients as u32);
-    BETWEEN_READINGS // of Mail's worker threads
+    LONGEST_CHECK // of Mail's worker threads
         + CLEAN_UP_TIMEOUT
         + A::MAKE_TIMEOUT
         + fields.min(FIELDS_TIMEOUT)
@@ -420,7 +420,7 @@ fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     use super::{native::Native, NewEmail, ADAPTER_BUDGET};
     // The look at Mail's worker threads and the account read before filing, and
     // everything after approval, must fit in the budget.
-    let before = BETWEEN_READINGS + Native::ACCOUNTS_TIMEOUT;
+    let before = LONGEST_CHECK + Native::ACCOUNTS_TIMEOUT;
     assert!(before + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
     assert!(before + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
 }

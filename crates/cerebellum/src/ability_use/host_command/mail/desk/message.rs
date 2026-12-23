@@ -270,13 +270,20 @@ pub struct Made {
     pub used_up: bool,
 }
 
-/// `None` if macOS doesn't tell. This sends Mail nothing. It reads twice and takes
-/// the lower number, because Mail's own work raises it for a moment.
-pub fn made_by_programs(mail: &MailProcess) -> Option<Made> {
-    let first = Threads::from(mail.worker_threads()?);
+/// If macOS doesn't tell, the error is how long this tried to get the reading that
+/// is missing. This sends Mail nothing. It reads twice and takes the lower number,
+/// because Mail's own work raises it for a moment.
+pub fn made_by_programs(mail: &MailProcess) -> Result<Made, Duration> {
+    let read = || {
+        let started = std::time::Instant::now();
+        // Longer than a reading ever tries.
+        let read = mail.worker_threads(started + Duration::from_secs(1));
+        read.map(Threads::from).ok_or_else(|| started.elapsed())
+    };
+    let first = read()?;
     std::thread::sleep(BETWEEN_READINGS);
-    let second = Threads::from(mail.worker_threads()?);
-    Some(Made {
+    let second = read()?;
+    Ok(Made {
         messages: first.blocked.min(second.blocked),
         used_up: first.used_up() && second.used_up(),
     })

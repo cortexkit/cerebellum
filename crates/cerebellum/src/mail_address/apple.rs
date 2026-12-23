@@ -144,7 +144,10 @@ impl<R: RawMail> AppleMail<R> {
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<T, SourceError>,
     ) -> Result<T, SourceError> {
         let raw = Arc::clone(&self.raw);
-        let used_up = |mail: R::Process| raw.worker_threads(mail).is_some_and(Threads::used_up);
+        let used_up = |mail: R::Process| {
+            let read = raw.worker_threads(mail, deadline);
+            read.is_some_and(Threads::used_up)
+        };
         if self.pause.holds(Instant::now()) {
             // It was only slow when the pause began, but may not be any more.
             // The pause ends then: Mail works on nothing that it could be left

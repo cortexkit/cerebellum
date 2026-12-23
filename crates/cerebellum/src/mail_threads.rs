@@ -22,6 +22,21 @@ pub(crate) const RESTART_NEEDED: &str = "mail_restart_needed";
 )]
 pub(crate) const BETWEEN_READINGS: Duration = Duration::from_millis(300);
 
+/// The kernel refuses a reading now and then, and then it is asked again for
+/// this long at most.
+const LONGEST_READING: Duration = Duration::from_millis(50);
+#[cfg(target_os = "macos")]
+const _: () =
+    assert!(LONGEST_READING.as_nanos() == cerebellum_macos::apple_mail::LONGEST_READING.as_nanos());
+
+/// Two readings and the time between them.
+#[cfg_attr(
+    not(any(mail_command_worker, all(test, mail_reviewed))),
+    allow(dead_code, reason = "only the Mail commands make messages")
+)]
+pub(crate) const LONGEST_CHECK: Duration =
+    BETWEEN_READINGS.saturating_add(LONGEST_READING.saturating_mul(2));
+
 /// One reading of Mail's worker threads. Where it can't be read there is none,
 /// and then nothing is refused because of it: a macOS that stops telling the
 /// number must not switch Mail off.

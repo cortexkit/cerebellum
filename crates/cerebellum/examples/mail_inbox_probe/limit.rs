@@ -95,7 +95,12 @@ impl Probe {
 
     pub fn made(&self) -> Outcome<Made> {
         let made = made_by_programs(&self.process);
-        made.map_or_else(|| failed("macOS doesn't tell Mail's worker threads"), Ok)
+        made.or_else(|tried| {
+            failed(format!(
+                "macOS didn't tell Mail's worker threads in {} ms of trying",
+                tried.as_millis()
+            ))
+        })
     }
 
     /// Make one message to throw away. False if Mail gave no answer.
