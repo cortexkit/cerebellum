@@ -1,5 +1,6 @@
 #[cfg(any(test, organizer_changes_reviewed))]
 mod organizer;
+mod withdrawal;
 
 use super::{
     catalog_refusal, invalid, pick_refusal, refusal, resolve_local, resolve_named, GrantItem,
@@ -9,7 +10,7 @@ use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, Selec
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
-    turn_on::{map_picks, AbilityVersion},
+    turn_on::{map_picks, AbilityVersion, Settlement},
     AbilityGrants, AccessState, CommittedChange, GrantCommit, GrantRow, Picks, Snapshot, Stamp,
     StoreError,
 };
@@ -47,24 +48,16 @@ struct Checked {
     /// Whether the Fonso can make changes afterwards, where the confirmation
     /// has to say so.
     changes: Option<bool>,
+    /// Whether the save only takes something away or changes nothing: the saved
+    /// grant already allows every pick, and changes aren't turned on. Like
+    /// turning the ability off, it needs no confirmation.
+    pure_withdrawal: bool,
     /// Set for an ability whose items this computer can change.
     #[cfg(any(test, organizer_changes_reviewed))]
     organizer: Option<organizer::Organizer>,
 }
 
 impl Checked {
-    /// Whether the save only takes something away: it turns changes off or drops
-    /// picks. The picks were then checked against the saved grant alone. Like
-    /// turning the ability off, it needs no confirmation.
-    fn pure_withdrawal(&self) -> bool {
-        #[cfg(any(test, organizer_changes_reviewed))]
-        return self
-            .organizer
-            .is_some_and(|organizer| organizer.item.pure_withdrawal);
-        #[cfg(not(any(test, organizer_changes_reviewed)))]
-        false
-    }
-
     /// Whether the save withdraws the changes and standing approvals of every
     /// Fonso, because the saved ones can't be read.
     fn withdraws_all_changes(&self) -> bool {
@@ -197,20 +190,33 @@ impl Call<'_> {
             .confirmation_states_changes(&version.ability)
             .then_some(request.changes == Some(true));
         #[cfg(any(test, organizer_changes_reviewed))]
-        let organizer = match self.organizer(store, &version, saved.as_ref(), request)? {
-            // A live read would wait behind a running change, which must not
-            // hold up turning changes off.
-            Some((organizer, Some(picks))) => {
-                return Ok(Checked {
-                    version,
-                    picks,
-                    saved,
-                    changes,
-                    organizer: Some(organizer),
-                });
-            }
-            captured => captured.map(|(organizer, _)| organizer),
+        let organizer = self.organizer(store, &version, saved.as_ref(), request)?;
+        let checked = |picks, saved, pure_withdrawal| Checked {
+            version: version.clone(),
+            picks,
+            saved,
+            changes,
+            pure_withdrawal,
+            #[cfg(any(test, organizer_changes_reviewed))]
+            organizer,
         };
+        // A grant that allows less than this version needs, or was given for
+        // another reach, can't show that the save gives nothing.
+        let allowed = super::covering(saved.as_ref(), &version)
+            .filter(|row| row.reach_digest == version.reach_digest);
+        #[cfg(any(test, organizer_changes_reviewed))]
+        let allowed =
+            allowed.filter(|_| organizer.is_none_or(|organizer| organizer.gives_nothing()));
+        if let Some(row) = allowed {
+            // Without a live read, a place that is gone can't block dropping
+            // it, and turning changes off doesn't wait behind a running change.
+            let platform = self.planes.management.abilities.platform;
+            match withdrawal::withdrawn_picks(row, platform, &request.picks) {
+                Ok(Some(picks)) => return Ok(checked(picks, saved, true)),
+                Ok(None) => {}
+                Err(error) => return Err(Some(invalid_picks(error))),
+            }
+        }
         let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
@@ -224,18 +230,14 @@ impl Call<'_> {
             Err(error) => return Err(pick_refusal(error)),
         };
         match map_picks(&offer, &request.picks) {
-            Ok(picks) => Ok(Checked {
-                version,
-                picks,
-                saved,
-                changes,
-                #[cfg(any(test, organizer_changes_reviewed))]
-                organizer,
-            }),
-            Err(error) => Err(Some(invalid(
-                "picks",
-                error.reason().expect("pick refusal"),
-            ))),
+            Ok(picks) => {
+                // Only a grant of a whole store still allows them here: it
+                // doesn't name the places in it, so the live choices had to say
+                // which ones were picked.
+                let pure_withdrawal = allowed.is_some_and(|row| picks.within(&row.picks));
+                Ok(checked(picks, saved, pure_withdrawal))
+            }
+            Err(error) => Err(Some(invalid_picks(error))),
         }
     }
 
@@ -309,9 +311,9 @@ impl Call<'_> {
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
         }
-        if checked.pure_withdrawal() {
-            // The commit locks still compare the saved grant these picks were
-            // checked against.
+        if checked.pure_withdrawal {
+            // The saved grant allows these picks, and the commit still compares
+            // that grant under its locks. The live choices don't matter.
             return Ok(current);
         }
         let offer = match self.choices(&current, saved.as_ref()).await {
@@ -482,7 +484,7 @@ impl Call<'_> {
             agent_id,
             abilities: &[&ability],
         };
-        if !checked.pure_withdrawal() {
+        if !checked.pure_withdrawal {
             if let Err(reply) = self.confirm(subject, &[checked.listed(package)]).await {
                 return Ok(reply);
             }
@@ -538,7 +540,7 @@ impl Call<'_> {
             agent_id,
             abilities: &abilities,
         };
-        if !checked.iter().all(|item| item.checked.pure_withdrawal()) {
+        if !checked.iter().all(|item| item.checked.pure_withdrawal) {
             if let Err(reply) = self.confirm(subject, &listed).await {
                 return Ok(reply);
             }
@@ -686,6 +688,11 @@ impl Call<'_> {
         self.planes.calls.events.ability_access_batch(&saved.rows);
         Ok(Ok(saved))
     }
+}
+
+/// The refusal of picks that can't be used.
+fn invalid_picks(error: Settlement) -> Value {
+    invalid("picks", error.reason().expect("pick refusal"))
 }
 
 fn grant_row(agent_id: &str, version: AbilityVersion, picks: Picks) -> GrantRow {

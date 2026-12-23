@@ -23,6 +23,15 @@ pub fn same_pick(a: &str, b: &str) -> bool {
     address(a).is_some_and(|a| address(b) == Some(a))
 }
 
+/// The spelling a new pick of the same address is saved in. An id that isn't
+/// an address pick stays as it is.
+pub fn canonical_pick(id: &str) -> String {
+    id.strip_prefix(PICK_PREFIX).map_or_else(
+        || id.to_owned(),
+        |address| format!("{PICK_PREFIX}{}", Address::parse(address).canonical()),
+    )
+}
+
 /// Characters that only lay out a phone number.
 fn is_separator(c: char) -> bool {
     matches!(

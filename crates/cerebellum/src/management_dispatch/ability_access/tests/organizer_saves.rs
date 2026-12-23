@@ -176,7 +176,7 @@ async fn refused(r: &Rig, params: Value) -> Value {
 
 /// Confirm a request, running `meanwhile` while the person is asked.
 pub(super) async fn confirmed(
-    r: &Rig,
+    r: &Fixture,
     params: &Value,
     summary: &str,
     meanwhile: impl FnOnce(),
@@ -190,22 +190,24 @@ pub(super) async fn confirmed(
 }
 
 /// Send a save that may ask nobody: a confirmation in place of the reply fails.
-pub(super) async fn unasked(r: &Rig, params: &Value) -> Value {
+pub(super) async fn unasked(r: &Fixture, params: &Value) -> Value {
     let (writer, mut outgoing) = mpsc::channel(8);
     start(r, &writer, 7, params).await;
     reply(&mut outgoing, 7).await
 }
 
-/// Like [`unasked`], running `meanwhile` between the check and the commit.
-async fn unasked_while<T>(
-    r: &mut Rig,
-    params: &Value,
-    meanwhile: impl FnOnce(&Rig) -> T,
-) -> (Value, T) {
+/// Stops a save just before its commit.
+pub(super) struct CommitHold {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+/// Make every later save stop before its commit.
+pub(super) fn hold_commit(f: &mut Fixture) -> CommitHold {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let hold = (entered.clone(), release.clone());
-    Arc::get_mut(&mut r.f.planes.management)
+    Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .ability_access_fixture
         .before_grant_commit = Some(Arc::new(move || {
@@ -215,6 +217,16 @@ async fn unasked_while<T>(
             release.notified().await;
         })
     }));
+    CommitHold { entered, release }
+}
+
+/// Like [`unasked`], running `meanwhile` between the check and the commit.
+pub(super) async fn unasked_while<T>(
+    r: &Fixture,
+    CommitHold { entered, release }: CommitHold,
+    params: &Value,
+    meanwhile: impl FnOnce() -> T,
+) -> (Value, T) {
     let (writer, mut outgoing) = mpsc::channel(8);
     start(r, &writer, 7, params).await;
     tokio::select! {
@@ -228,14 +240,14 @@ async fn unasked_while<T>(
             panic!("the save never reached its commit");
         }
     }
-    let result = meanwhile(r);
+    let result = meanwhile();
     release.notify_one();
     (reply(&mut outgoing, 7).await, result)
 }
 
 /// What the commit was handed for each item: the ability, its places, the
-/// wanted changes, whether it is a pure withdrawal and the captured generation.
-type Handed = (String, Vec<String>, Option<(bool, bool, Option<u64>)>);
+/// wanted changes and the captured generation.
+type Handed = (String, Vec<String>, Option<(bool, Option<u64>)>);
 
 fn handed(items: &[SaveItem]) -> Vec<Handed> {
     items
@@ -245,7 +257,7 @@ fn handed(items: &[SaveItem]) -> Vec<Handed> {
             let places = item.row.picks.stores.values().flatten().cloned().collect();
             let organizer = item.organizer.map(|organizer| {
                 let generation = organizer.generation.map(|generation| generation.0);
-                (organizer.changes, organizer.pure_withdrawal, generation)
+                (organizer.changes, generation)
             });
             (item.row.ability.clone(), places, organizer)
         })
@@ -371,11 +383,7 @@ async fn a_client_that_does_not_know_changes_cannot_save_over_them() {
     assert_eq!(state, StoreState::Fresh);
     assert_eq!(
         handed(&items),
-        [(
-            CALENDAR.into(),
-            vec!["other".into()],
-            Some((false, false, None))
-        )]
+        [(CALENDAR.into(), vec!["other".into()], Some((false, None)))]
     );
 }
 
@@ -406,13 +414,9 @@ async fn a_confirmed_save_reaches_the_commit_once_with_its_captured_facts() {
             (
                 CALENDAR.into(),
                 vec!["other".into()],
-                Some((true, true, generation))
+                Some((true, generation))
             ),
-            (
-                REMINDERS.into(),
-                vec!["live".into()],
-                Some((true, false, None))
-            ),
+            (REMINDERS.into(), vec!["live".into()], Some((true, None))),
         ]
     );
     assert_eq!([items[0].stamp, items[1].stamp], stamps);
@@ -428,7 +432,7 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
     for difference in ["unsupported", "supported", "stamp", "generation", "state"] {
         for in_batch in [false, true] {
             let r = rig(if difference == "generation" {
-                &[(CALENDAR, &["live"], true)]
+                &[(CALENDAR, &["other"], true)]
             } else {
                 &[]
             });
@@ -541,15 +545,12 @@ async fn a_pure_withdrawal_asks_nobody_and_never_reads_the_live_places() {
         assert_eq!(row.picks.stores[Token::Calendar.as_str()], places);
         let (_, items) = r.reached().pop().expect("the save reaches the commit");
         assert_eq!(items.len(), abilities.len());
-        assert!(items
-            .iter()
-            .all(|item| item.organizer.unwrap().pure_withdrawal));
         assert_eq!(
             handed(&items[..1])[0],
             (
                 CALENDAR.into(),
                 places.into_iter().map(String::from).collect(),
-                Some((changes, true, generation))
+                Some((changes, generation))
             )
         );
         assert_eq!(r.reads(), reads);
@@ -596,7 +597,8 @@ async fn a_pure_withdrawal_whose_grant_or_store_changed_saves_nothing() {
             } else {
                 single(off)
             };
-            let (reply, files) = unasked_while(&mut r, &params, |r| {
+            let hold = hold_commit(&mut r.f);
+            let (reply, files) = unasked_while(&r, hold, &params, || {
                 match difference {
                     "removed" => {
                         r.store().revoke(AGENT, CALENDAR).unwrap();
@@ -609,7 +611,6 @@ async fn a_pure_withdrawal_whose_grant_or_store_changed_saves_nothing() {
                             stamp: before.stamp,
                             organizer: Some(OrganizerItem {
                                 changes: true,
-                                pure_withdrawal: false,
                                 generation,
                             }),
                         };
@@ -698,16 +699,26 @@ async fn every_save_that_is_not_only_withdrawals_still_asks() {
         assert!(reply["result"].is_object(), "{reply}");
     }
 
-    // An ability without the choice asks even when it only drops a pick.
+    // An ability that can't change anything asks only when it gets something.
     let r = rig(&[]);
     let offered = json!({"agent_id": AGENT, "ability": NOTES});
     let offer = call(&r.planes, CHOICES, offered).await;
-    for picked in [json!(["0", "1"]), json!(["0"])] {
+    for (picked, asks) in [
+        (json!(["0"]), true),
+        (json!(["0", "1"]), true),
+        (json!(["1"]), false),
+        (json!(["1"]), false),
+        (json!(["0"]), true),
+    ] {
         let notes = single(json!({
             "ability": NOTES, "picks": {"apps": picked},
             "reach_digest": offer["result"]["reach_digest"],
         }));
-        let reply = confirmed(&r, &notes, "Turn on Notes for this Fonso", || ()).await;
+        let reply = if asks {
+            confirmed(&r, &notes, "Turn on Notes for this Fonso", || ()).await
+        } else {
+            unasked(&r, &notes).await
+        };
         assert_eq!(reply, json!({"result": {"state": "granted"}}));
     }
 }
@@ -751,13 +762,14 @@ async fn read_started(r: &Rig, before: usize) {
 
 #[tokio::test]
 async fn a_save_waiting_for_a_running_change_has_withdrawn_nothing() {
-    let r = rig(&[(CALENDAR, &["live"], true), (REMINDERS, &["live"], false)]);
+    // Calendar's saved place is gone, so reading it live would refuse the save.
+    let r = rig(&[(CALENDAR, &["gone"], true), (REMINDERS, &["live"], false)]);
     let files = r.both_files();
     let attempt = r.begin_attempt(CALENDAR);
     // Turning Calendar's changes off needs no live place, but the new place in
     // Reminders does, and the two are saved together.
     let params = batch(&[
-        item(CALENDAR, &["live"], Some(false)),
+        item(CALENDAR, &["gone"], Some(false)),
         item(REMINDERS, &["other"], None),
     ]);
     let (writer, mut outgoing) = mpsc::channel(8);
@@ -785,12 +797,6 @@ async fn a_save_waiting_for_a_running_change_has_withdrawn_nothing() {
         reply(&mut outgoing, 7).await,
         saved_items(&[(CALENDAR, Some(false)), (REMINDERS, Some(false))])
     );
-    let (_, items) = r.reached().pop().unwrap();
-    let withdrawals: Vec<_> = items
-        .iter()
-        .map(|item| item.organizer.unwrap().pure_withdrawal)
-        .collect();
-    assert_eq!(withdrawals, [true, false]);
     let withdrawn = tokio::time::timeout(Duration::ZERO, attempt.withdrawn());
     assert!(withdrawn.await.is_ok());
 }
@@ -882,7 +888,7 @@ async fn a_save_without_these_abilities_never_uses_the_change_store() {
         json!({"result": {"state": "granted"}})
     );
     assert_eq!(
-        confirmed(&r, &batch(&[notes]), summary, || ()).await,
+        unasked(&r, &batch(&[notes])).await,
         json!({"result": {"items": [{"ability": NOTES, "state": "granted"}]}})
     );
     assert!(r.reached().is_empty());

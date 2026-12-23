@@ -27,10 +27,6 @@ use crate::ability_changes::{
 pub(crate) struct OrganizerItem {
     /// Whether the Fonso may make changes afterwards.
     pub(crate) changes: bool,
-    /// The save only turns changes off or drops picks, so it was checked
-    /// against the saved row, never read the live places and needs no
-    /// confirmation.
-    pub(crate) pure_withdrawal: bool,
     /// The live opt-in captured before the confirmation. `None` when changes
     /// were off.
     pub(crate) generation: Option<GrantGeneration>,
