@@ -6,11 +6,20 @@
 //! finding an app by name proves every program with a window, so large
 //! programs could use up the time of every call.
 //!
-//! Only what the file's bytes decide is remembered: their SHA-256, the version
-//! fields and the signature. Everything else is read again on every proof: the
-//! process's creation time and mapped file, the file's path, stamp and change
-//! number, who can write to its folder, the console logon, and every rule that
-//! blocks an app.
+//! What is remembered, and for how long:
+//!
+//! - The SHA-256 and the version fields, which only the file's bytes decide,
+//!   for as long as the process runs with the same file.
+//! - The signature, for [`SIGNATURE_LIFETIME`]. The bytes don't decide it
+//!   alone: it also depends on the certificates and catalogs that Windows
+//!   trusts at that moment. Until it is read again, a certificate withdrawn in
+//!   the meantime still names the program, and it isn't checked again who can
+//!   write to the folder of the catalog that signed it.
+//!
+//! Everything else is read again on every proof: the process's creation time
+//! and mapped file, the file's path, stamp and change number, who can write to
+//! the program's own folder, and the console logon. The rules that block an app
+//! run again too, on the remembered version fields and signature.
 //!
 //! Why an entry can stand for the bytes:
 //!
@@ -28,8 +37,13 @@
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 const CAPACITY: usize = 64;
+
+/// How long a signature counts after it was read. Setting the computer's date
+/// or time back doesn't make it last longer.
+const SIGNATURE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// One running program and the state of its file. An entry is used only for an
 /// equal key.
@@ -46,7 +60,11 @@ pub(super) struct ImageKey<F, S> {
 }
 
 enum Reading<V, P> {
-    Complete(V),
+    Complete {
+        facts: V,
+        /// Just before the signature was read.
+        signature_read: Instant,
+    },
     /// A hash that ran out of time, to be continued.
     Interrupted(P),
 }
@@ -83,8 +101,15 @@ impl<F: Copy + Eq, S: Copy + Eq, V: Clone, P> ImageTable<F, S, V, P> {
         let mut entries = self.lock();
         entries.retain(|entry| entry.key.pid != key.pid || entry.key == *key);
         let at = entries.iter().position(|entry| entry.key == *key)?;
-        if let Reading::Complete(facts) = &entries[at].reading {
-            return Some(Reading::Complete(facts.clone()));
+        if let Reading::Complete {
+            facts,
+            signature_read,
+        } = &entries[at].reading
+        {
+            return Some(Reading::Complete {
+                facts: facts.clone(),
+                signature_read: *signature_read,
+            });
         }
         entries.remove(at).map(|entry| entry.reading)
     }
@@ -121,6 +146,10 @@ pub(super) trait ImageReads {
     /// interrupt this reading, so once started it runs to its end even past
     /// the caller's deadline, and the next proof finds it remembered.
     fn signature(&mut self, contents: Self::Contents) -> Result<Self::Facts, Self::Error>;
+    /// The contents that `facts` were read from.
+    fn contents_of(facts: Self::Facts) -> Self::Contents;
+    /// The time on a clock that can't be set back.
+    fn now(&self) -> Instant;
     /// The logon that [`Self::folder_writable`] was read for is unchanged.
     fn recheck_logon(&mut self) -> Result<(), Self::Error>;
     fn out_of_time(error: &Self::Error) -> bool;
@@ -163,7 +192,10 @@ pub(super) fn prove_image<R: ImageReads>(
         }
     }
     let (facts, session_writable) = match saved {
-        Some(Reading::Complete(facts)) => {
+        Some(Reading::Complete {
+            facts,
+            signature_read,
+        }) if reads.now().saturating_duration_since(signature_read) < SIGNATURE_LIFETIME => {
             let writable = match writable {
                 Some(writable) => writable,
                 None => reads.folder_writable()?,
@@ -171,44 +203,65 @@ pub(super) fn prove_image<R: ImageReads>(
             (facts, writable)
         }
         saved => {
-            let mut prefix = match saved {
-                Some(Reading::Interrupted(prefix)) => prefix,
-                _ => R::Prefix::default(),
+            let (mut prefix, hashed) = match saved {
+                Some(Reading::Interrupted(prefix)) => (prefix, None),
+                // Only the signature is too old.
+                Some(Reading::Complete { facts, .. }) => {
+                    (R::Prefix::default(), Some(R::contents_of(facts)))
+                }
+                None => (R::Prefix::default(), None),
             };
-            let read = read_file(reads, &mut prefix, &mut writable);
+            let was_hashed = hashed.is_some();
+            let read = read_file(reads, &mut prefix, hashed, &mut writable);
             let may_remember = key.change_number.is_some() || writable == Some(false);
             match &read {
-                Ok((facts, _)) => {
+                Ok((facts, _, signature_read)) => {
                     if may_remember
                         && matches!(reads.stamp(), Ok(stamp) if stamp == key.stamp)
                         && reads.change_number() == key.change_number
                     {
-                        table.insert(key, Reading::Complete(facts.clone()));
+                        table.insert(
+                            key,
+                            Reading::Complete {
+                                facts: facts.clone(),
+                                signature_read: *signature_read,
+                            },
+                        );
                     }
                 }
-                Err(error) if may_remember && R::out_of_time(error) => {
+                // An entry with the whole hash stays as it is.
+                Err(error) if may_remember && !was_hashed && R::out_of_time(error) => {
                     table.insert(key, Reading::Interrupted(prefix));
                 }
                 Err(_) => {}
             }
-            read?
+            let (facts, writable, _) = read?;
+            (facts, writable)
         }
     };
     reads.recheck_logon()?;
     Ok((facts, session_writable))
 }
 
+/// The facts, whether the signed-in person can write to the program or its
+/// folder, and when the signature was read. The bytes are read only if they
+/// are not `hashed` yet.
 fn read_file<R: ImageReads>(
     reads: &mut R,
     prefix: &mut R::Prefix,
+    hashed: Option<R::Contents>,
     writable: &mut Option<bool>,
-) -> Result<(R::Facts, bool), R::Error> {
-    let contents = reads.contents(prefix)?;
+) -> Result<(R::Facts, bool, Instant), R::Error> {
+    let contents = match hashed {
+        Some(contents) => contents,
+        None => reads.contents(prefix)?,
+    };
     let session_writable = match *writable {
         Some(writable) => writable,
         None => *writable.insert(reads.folder_writable()?),
     };
-    Ok((reads.signature(contents)?, session_writable))
+    let signature_read = reads.now();
+    Ok((reads.signature(contents)?, session_writable, signature_read))
 }
 
 #[cfg(test)]

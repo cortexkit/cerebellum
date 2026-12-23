@@ -8,16 +8,17 @@
 //! shows them, so [`NativeObserver::touched`] asks for it between two pieces.
 
 use super::super::held_keys::{is_button_release, HeldKeys};
+use super::super::input_trail::InputTrail;
 use super::super::observer_heartbeat::Window;
 use super::super::person_input::{
     count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, post_own,
     process_input_tag, PUMP_LAG,
 };
 use super::super::*;
-use super::{now_ms, Observer};
+use super::{now_ms, Observer, UserIdleHistory};
 use crate::dispatch::{
-    HardwareInputSnapshot, HeartbeatMarker, HeartbeatObservation, HeartbeatProbe, SeizeWatcher,
-    SourcedInputEvent,
+    HardwareInputSnapshot, HeartbeatMarker, HeartbeatObservation, HeartbeatProbe,
+    MarkerTailEvidence, SeizeWatcher, SourcedInputEvent, UserIdleEstimator,
 };
 use cerebellum_windows::{
     absolute_mouse_probe, async_key_down, cursor_position, foreground_window_number, input_tick,
@@ -26,7 +27,7 @@ use cerebellum_windows::{
 };
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -59,7 +60,11 @@ pub(in crate::platform::windows) fn trial_install() -> bool {
 
 /// The time since Windows' last input, whoever sent it.
 pub(super) fn input_idle() -> IdleReading {
-    last_input_tick()
+    idle_since(last_input_tick())
+}
+
+fn idle_since(last_input: Option<u32>) -> IdleReading {
+    last_input
         .map(|last| IdleReading::Milliseconds(u64::from(input_tick().wrapping_sub(last))))
         .unwrap_or(IdleReading::Unreadable(IdleUnreadable::TableUnavailable))
 }
@@ -85,6 +90,9 @@ struct Record {
     route_hwnd: AtomicU32,
     automation_held: HeldKeys,
     callback_slow: AtomicBool,
+    /// The sequence is over and the hooks only watch: they keep nothing from
+    /// the person any more.
+    only_watching: AtomicBool,
     pointer: Mutex<Option<PointerEcho>>,
     pointer_passed: AtomicBool,
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -144,6 +152,7 @@ impl Record {
             route_hwnd: AtomicU32::new(0),
             automation_held: HeldKeys::default(),
             callback_slow: AtomicBool::new(false),
+            only_watching: AtomicBool::new(false),
             pointer: Mutex::new(None),
             pointer_passed: AtomicBool::new(false),
             #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -350,7 +359,8 @@ impl Record {
                     RawInputEvent::Mouse { message, .. } => is_button_release(message),
                     _ => false,
                 };
-                if !release {
+                let swallow = !release && !self.only_watching.load(Acquire);
+                if swallow {
                     // Raw Input may not see an event the routing hook suppresses.
                     // Invalidate continuity without recording a hook timestamp.
                     note_swallowed_foreign_input();
@@ -364,7 +374,7 @@ impl Record {
                     .first_person
                     .set((event_tick, input_tick().wrapping_sub(event_tick)));
                 self.person.store(now_ms(), Release);
-                !release
+                swallow
             }
         }
     }
@@ -380,6 +390,8 @@ struct ProbeFixture {
     after: Option<(i32, i32)>,
     /// Someone touched the screen after the observer started.
     touched: bool,
+    /// When this desk last had input, on the clock of [`now_ms`].
+    last_input: Arc<AtomicU32>,
 }
 
 #[cfg(test)]
@@ -396,7 +408,10 @@ pub(super) struct NativeObserver {
     _hooks: Option<InputHooks>,
     #[cfg(test)]
     probe_fixture: Option<ProbeFixture>,
+    /// The person's idle time when the observer started.
     idle: IdleReading,
+    user_idle: UserIdleHistory,
+    trail: Mutex<InputTrail>,
     held_at_start: bool,
     touches_at_start: u64,
     echo_at: OnceLock<Option<u64>>,
@@ -405,7 +420,11 @@ pub(super) struct NativeObserver {
 }
 
 impl NativeObserver {
-    pub(super) fn start(pid: u32, floor: impl FnOnce() -> bool) -> Option<Arc<Self>> {
+    pub(super) fn start(
+        pid: u32,
+        floor: impl FnOnce() -> bool,
+        user_idle: &UserIdleHistory,
+    ) -> Option<Arc<Self>> {
         // Our own events are about to move Windows' last-input time, which hides
         // what it says now. Ask before the hooks start, so that the wait for a
         // slow Raw Input thread holds up nobody's keys.
@@ -430,7 +449,8 @@ impl NativeObserver {
             return None;
         }
         record.armed.store(true, Release);
-        let idle = input_idle();
+        let last_input = last_input_tick();
+        let idle = persons_idle(user_idle, idle_since(last_input));
         // Mouse buttons use virtual keys 1–6. Reserved keys read as up.
         let held_at_start = (1..=254).any(async_key_down);
         Some(Arc::new(Self {
@@ -442,6 +462,8 @@ impl NativeObserver {
             #[cfg(test)]
             probe_fixture: None,
             idle,
+            user_idle: Arc::clone(user_idle),
+            trail: Mutex::new(InputTrail::new(last_input)),
             held_at_start,
             touches_at_start,
             echo_at: OnceLock::new(),
@@ -458,6 +480,49 @@ impl NativeObserver {
             foreign_move: false,
             after: None,
             touched: false,
+            last_input: Arc::default(),
+        })
+    }
+
+    /// An observer whose hooks work, on a desk that last had input at
+    /// `last_input`. Its marker moves that time as Windows does.
+    #[cfg(test)]
+    pub(super) fn on_desk_for_test(
+        last_input: &Arc<AtomicU32>,
+        user_idle: &UserIdleHistory,
+    ) -> Arc<Self> {
+        let mut observer = Self::probe_for_test(ProbeFixture {
+            posts: Arc::default(),
+            mouse_tagged: Some(true),
+            foreign_move: false,
+            after: None,
+            touched: false,
+            last_input: Arc::clone(last_input),
+        });
+        let started = Arc::get_mut(&mut observer).expect("a new fixture has one owner");
+        let last = last_input.load(Acquire);
+        let idle = IdleReading::Milliseconds(u64::from((now_ms() as u32).wrapping_sub(last)));
+        started.idle = persons_idle(user_idle, idle);
+        started.user_idle = Arc::clone(user_idle);
+        started.trail = Mutex::new(InputTrail::new(Some(last)));
+        observer
+    }
+
+    /// The person presses a key, as the hooks and Windows' last-input time
+    /// show it. Returns whether the hooks kept it from their app.
+    #[cfg(test)]
+    pub(super) fn person_types_for_test(&self) -> bool {
+        let fixture = self.probe_fixture.as_ref().expect("only on a fixture");
+        fixture.last_input.store(now_ms() as u32, Release);
+        self.record.observe(RawInputEvent::Keyboard {
+            tag: 0,
+            key: 0x41,
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: 0x0100,
+            flags: 0,
+            up: false,
+            injected: false,
+            event_tick: 0,
         })
     }
 
@@ -469,6 +534,7 @@ impl NativeObserver {
             foreign_move: false,
             after: Some((ProbeFixture::START.0 + 1, ProbeFixture::START.1)),
             touched: false,
+            last_input: Arc::default(),
         })
     }
 
@@ -504,6 +570,8 @@ impl NativeObserver {
             _hooks: None,
             probe_fixture: Some(fixture),
             idle: IdleReading::Milliseconds(crate::dispatch::OBSERVED_DISPATCH_IDLE_MS + 1),
+            user_idle: Arc::default(),
+            trail: Mutex::new(InputTrail::new(None)),
             held_at_start: false,
             touches_at_start: 0,
             echo_at: OnceLock::new(),
@@ -525,6 +593,27 @@ impl NativeObserver {
             return fixture.touched;
         }
         count_touches(Duration::ZERO) != self.touches_at_start
+    }
+
+    /// Windows' last-input time, and the time now on the same clock.
+    fn ticks(&self) -> (Option<u32>, u32) {
+        #[cfg(test)]
+        if let Some(fixture) = &self.probe_fixture {
+            return (Some(fixture.last_input.load(Acquire)), now_ms() as u32);
+        }
+        let last = last_input_tick();
+        (last, input_tick())
+    }
+
+    fn trail(&self) -> MutexGuard<'_, InputTrail> {
+        self.trail.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What we are about to send will be the last input that Windows knows of,
+    /// so what the idle history holds about an earlier marker no longer applies.
+    /// Only a sequence that sent nothing else records its marker afterwards.
+    fn clear_idle_history(&self) {
+        lock_idle(&self.user_idle).clear_carry();
     }
 
     pub(super) fn held(&self) -> bool {
@@ -565,14 +654,19 @@ impl NativeObserver {
     pub(super) fn post(&self, events: &[RawInputPost]) -> usize {
         #[cfg(test)]
         assert!(self.probe_fixture.is_none(), "fixture cannot post payload");
+        self.clear_idle_history();
         post_own(|| post_input(self.record.tag, events))
     }
 
     fn post_heartbeat(&self, mouse: RawInputPost) -> usize {
+        self.clear_idle_history();
+        let (last_input, now) = self.ticks();
+        self.trail().before_marker(last_input, now);
         #[cfg(test)]
         if let Some(fixture) = &self.probe_fixture {
             assert!(matches!(mouse, RawInputPost::AbsoluteMouseProbe { .. }));
             fixture.posts.fetch_add(2, Relaxed);
+            fixture.last_input.store(now_ms() as u32, Release);
             if let Some(tagged) = fixture.mouse_tagged {
                 assert!(self.record.observe(RawInputEvent::Mouse {
                     tag: if tagged { self.record.tag } else { 0 },
@@ -687,6 +781,16 @@ impl NativeObserver {
     }
 }
 
+fn lock_idle(user_idle: &UserIdleHistory) -> MutexGuard<'_, UserIdleEstimator> {
+    user_idle.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The person's idle time behind `idle`, a reading of Windows' own that was
+/// taken just now and counts our markers as well.
+fn persons_idle(user_idle: &UserIdleHistory, idle: IdleReading) -> IdleReading {
+    lock_idle(user_idle).user_idle(idle, crate::fronting_clock::now())
+}
+
 fn wait_until(until_ms: u64, read: impl Fn() -> bool) -> bool {
     loop {
         if now_ms() > until_ms {
@@ -724,6 +828,19 @@ impl Observer for NativeObserver {
 
     fn idle(&self) -> IdleReading {
         self.idle
+    }
+
+    fn idle_history(&self) -> Option<&UserIdleHistory> {
+        Some(&self.user_idle)
+    }
+
+    fn marker_tail_evidence(&self) -> Option<MarkerTailEvidence> {
+        // The person's application is back in front, or stays where it is.
+        // What they type while we only watch must reach it.
+        self.record.only_watching.store(true, Release);
+        let alone = !self.lost() && !self.person() && !self.touched();
+        let (last_input, now) = self.ticks();
+        Some(self.trail().tail_evidence(alone, last_input, now))
     }
 
     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -796,7 +913,10 @@ impl Observer for NativeObserver {
                     self.record.marker.load(Acquire) == 1
                         && (mouse == 1 || (mouse == 0 && self.record.fallback_ready.load(Acquire)))
                 }))
-            .then(now_ms);
+            .then(|| {
+                self.trail().marker_seen(self.ticks().1);
+                now_ms()
+            });
             self.record.finish_heartbeat(posted)?;
             let echo = echo.filter(|_| self.record.mouse.load(Acquire) == 1);
             let Some(after) = self.probe_position() else {
@@ -995,6 +1115,7 @@ mod tests {
                 foreign_move: false,
                 after: None,
                 touched: false,
+                last_input: Arc::default(),
             });
             observer.probe();
             assert_ne!(observer.record.tag, observer.record.heartbeat_tag);
@@ -1016,6 +1137,7 @@ mod tests {
                 foreign_move: true,
                 after: None,
                 touched: false,
+                last_input: Arc::default(),
             });
             observer.probe();
             assert_eq!(observer.record.mouse.load(Acquire), 1);

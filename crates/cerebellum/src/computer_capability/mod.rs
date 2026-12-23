@@ -2308,6 +2308,7 @@ where
             &mut reply,
             chord_hooks.as_ref(),
             bracket.as_ref(),
+            chord_names.is_some(),
             typed_text,
         );
         // The agent's turn ended while the badge was on its way: nothing was

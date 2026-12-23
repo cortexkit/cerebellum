@@ -20,6 +20,8 @@ mod observer;
 mod pieces;
 mod takeover;
 pub use background::{BackgroundForeground, BackgroundRestore};
+/// How long the person has been idle, across the sequences of one plane.
+pub type UserIdleHistory = Arc<std::sync::Mutex<crate::dispatch::UserIdleEstimator>>;
 use bracket::Observer;
 pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;

@@ -575,7 +575,7 @@ pub fn run_fronting_bracket_with<H: FrontingBracketHost>(
 /// A bracket can update idle history without owning its mutex across native work.
 pub(crate) enum BracketIdle<'a> {
     Local(&'a mut UserIdleEstimator),
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", windows, test))]
     Shared(&'a std::sync::Mutex<UserIdleEstimator>),
 }
 
@@ -589,7 +589,7 @@ impl BracketIdle<'_> {
     fn with<T>(&mut self, use_idle: impl FnOnce(&mut UserIdleEstimator) -> T) -> T {
         match self {
             Self::Local(estimator) => use_idle(estimator),
-            #[cfg(any(target_os = "macos", test))]
+            #[cfg(any(target_os = "macos", windows, test))]
             Self::Shared(estimator) => {
                 use_idle(&mut estimator.lock().unwrap_or_else(|p| p.into_inner()))
             }

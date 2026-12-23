@@ -104,21 +104,97 @@ fn is_bracket(c: char) -> bool {
 }
 
 /// Whether `c` looks like a colon.
+///
+/// The list is every character whose confusable form contains a colon in
+/// Unicode's `confusables.txt`, version 18.0.0
+/// (<https://www.unicode.org/Public/security/latest/confusables.txt>). U+2982
+/// and U+205D are added to it: Unicode compares them with other signs, but in
+/// a sentence they read as a colon too.
 pub fn is_colon(c: char) -> bool {
+    is_word_sign(c)
+        || matches!(c,
+            ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'..='\u{704}'
+            | '\u{831}' | '\u{1393}' | '\u{16EC}' | '\u{1803}' | '\u{1809}' | '\u{205A}'
+            | '\u{205D}' | '\u{2236}'..='\u{2237}' | '\u{2254}'..='\u{2255}' | '\u{2982}'
+            | '\u{29F4}' | '\u{2A74}' | '\u{2E2C}' | '\u{A789}' | '\u{FE13}' | '\u{FE30}'
+            | '\u{FE55}' | '\u{FF1A}' | '\u{1015B}' | '\u{10AF5}' | '\u{1D108}'
+        )
+}
+
+/// Whether `c` looks like a colon but belongs to the ordinary spelling of a
+/// language: the visarga of the Indic scripts (two dots for a breathing sound,
+/// usually at the end of a word), the Ethiopic and Khojki word separators, a
+/// Lisu tone and a Tolong Siki sign. [`replace_word_signs`] says where such a
+/// sign may stay.
+pub fn is_word_sign(c: char) -> bool {
     matches!(
         c,
-        ':' | '\u{2D0}' | '\u{2F8}' | '\u{589}' | '\u{5C3}' | '\u{703}'
-            ..='\u{704}'
-                | '\u{16EC}'
-                | '\u{1803}'
-                | '\u{205A}'
-                | '\u{2236}'
-                | '\u{A789}'
-                | '\u{FE13}'
-                | '\u{FE30}'
-                | '\u{FE55}'
-                | '\u{FF1A}'
+        '\u{903}'
+            | '\u{A83}'
+            | '\u{1361}'
+            | '\u{A4FD}'
+            | '\u{11002}'
+            | '\u{11082}'
+            | '\u{11182}'
+            | '\u{1123A}'
+            | '\u{115BE}'
+            | '\u{116AC}'
+            | '\u{11838}'
+            | '\u{11DD9}'
     )
+}
+
+/// `line` with `with` in place of each word sign (see [`is_word_sign`]) that
+/// could be read as the colon of a label such as "Publisher: ": one with a
+/// space or the end behind it.
+///
+/// A visarga usually stands at the end of its word, as in "रामः", and names
+/// must keep it there. So a Devanagari, Gujarati or Ethiopic sign also stays
+/// when the letters before it are of its own script: no word in these scripts
+/// looks like "Publisher" or "App". The Lisu tone gets no such exception,
+/// because Lisu letters look like Latin capitals and can spell both words.
+///
+/// `line` must already be one visible line. An invisible character or a line
+/// break behind a sign would otherwise hide that the sign ends its word.
+pub fn replace_word_signs(line: &str, with: &str) -> String {
+    let mut kept = Vec::new();
+    let mut word_ends = true;
+    for (at, c) in line.char_indices().rev() {
+        if is_word_sign(c) && word_ends && !follows_own_script(c, &line[..at]) {
+            // The sign before this one now ends the word.
+            kept.push(with);
+        } else {
+            word_ends = c.is_whitespace();
+            kept.push(&line[at..at + c.len_utf8()]);
+        }
+    }
+    kept.into_iter().rev().collect()
+}
+
+/// Whether the end of `before` is a letter of the script that `sign` belongs
+/// to, with or without that script's vowel signs and marks behind it. A mark
+/// alone doesn't count: it could stand on a Latin letter.
+fn follows_own_script(sign: char, before: &str) -> bool {
+    type Is = fn(char) -> bool;
+    let (script, letter): (Is, Is) = match sign {
+        '\u{903}' => (
+            |c| matches!(c, '\u{900}'..='\u{97F}'),
+            |c| matches!(c, '\u{904}'..='\u{939}' | '\u{958}'..='\u{961}' | '\u{972}'..='\u{97F}'),
+        ),
+        '\u{A83}' => (
+            |c| matches!(c, '\u{A80}'..='\u{AFF}'),
+            |c| matches!(c, '\u{A85}'..='\u{AB9}' | '\u{AE0}'..='\u{AE1}' | '\u{AF9}'),
+        ),
+        '\u{1361}' => {
+            let ethiopic = |c| {
+                matches!(c, '\u{1200}'..='\u{135A}' | '\u{1380}'..='\u{138F}'
+                    | '\u{2D80}'..='\u{2DDE}' | '\u{AB01}'..='\u{AB2E}')
+            };
+            (ethiopic, ethiopic)
+        }
+        _ => return false,
+    };
+    before.chars().rev().take_while(|c| script(*c)).any(letter)
 }
 
 /// `text` as a label, or `None` when nothing readable is left. A text that is
@@ -153,12 +229,17 @@ fn one_line(text: &str) -> String {
 /// application by someone else, such as "(signed by Microsoft Corporation)".
 /// Colons go because a card states what was checked as "Publisher: …" and
 /// "App: …", and a name such as "Notepad. Publisher: Microsoft Corporation"
-/// would put a text of the same form into the question and the buttons.
+/// would put a text of the same form into the question and the buttons. A sign
+/// that looks like a colon but belongs to a word stays in it (see
+/// [`replace_word_signs`]).
 ///
 /// This is for showing only. A check that must recognise a name reads the
 /// name as the application gave it.
 pub fn clean_app_name(name: &str) -> Option<String> {
-    clean_app_description(&name.replace(|c| is_bracket(c) || is_colon(c), " ")).map(cut_app_name)
+    let line = clean_app_description(
+        &name.replace(|c| is_bracket(c) || (is_colon(c) && !is_word_sign(c)), " "),
+    )?;
+    clean_app_description(&replace_word_signs(&line, " ")).map(cut_app_name)
 }
 
 fn cut_app_name(line: String) -> String {
@@ -361,6 +442,74 @@ mod tests {
             ("", None),
         ] {
             assert_eq!(clean_app_name(name).as_deref(), cleaned, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn no_sign_that_looks_like_a_colon_can_state_a_fact_in_an_app_name() {
+        let cleaned = "Notepad. Publisher Microsoft Corporation. App Microsoft.WindowsNotepad";
+        for colon in [
+            ':',
+            '\u{FF1A}',
+            '\u{A4FD}',
+            '\u{903}',
+            '\u{A83}',
+            '\u{1809}',
+            '\u{2982}',
+            '\u{1361}',
+            '\u{205D}',
+            '\u{2237}',
+            '\u{11082}',
+            '\u{1123A}',
+        ] {
+            assert!(is_colon(colon), "{colon:?}");
+            for behind in [
+                " ",
+                "\n",
+                // What hides the space or the end behind the sign goes first.
+                "\u{200b} ",
+                "( ",
+                ": ",
+                &format!("{colon} "),
+                &format!(" {colon} "),
+            ] {
+                let forged = format!(
+                    "Notepad. Publisher{colon}{behind}Microsoft Corporation. \
+                     App{colon}{behind}Microsoft.WindowsNotepad{colon}"
+                );
+                assert_eq!(
+                    clean_app_name(&forged).as_deref(),
+                    Some(cleaned),
+                    "{forged:?}"
+                );
+            }
+        }
+        // A mark of the sign's own script on a Latin letter is no word of it.
+        assert_eq!(
+            clean_app_name("Publisher\u{902}\u{903} Microsoft").as_deref(),
+            Some("Publisher\u{902} Microsoft")
+        );
+        // Lisu letters look like Latin ones: this name reads "APP: ".
+        assert_eq!(
+            clean_app_name("\u{A4EE}\u{A4D1}\u{A4D1}\u{A4FD} Editor").as_deref(),
+            Some("\u{A4EE}\u{A4D1}\u{A4D1} Editor")
+        );
+    }
+
+    #[test]
+    fn a_name_keeps_the_signs_its_language_spells_words_with() {
+        for name in [
+            // Visarga inside and at the end of a word, also behind a vowel sign.
+            "दुःख",
+            "रामः",
+            "रामः शान्तिः",
+            "પ્રાતઃ કાળ",
+            // The Ethiopic word separator, alone and with a space behind it.
+            "ሰላም፡ዓለም",
+            "ሰላም፡ ዓለም",
+            "ꓡꓲ-ꓢꓴꓽꓕ",
+        ] {
+            assert_eq!(clean_app_name(name).as_deref(), Some(name));
         }
     }
 

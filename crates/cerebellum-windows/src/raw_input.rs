@@ -144,6 +144,13 @@ pub fn raw_input_key_down(key: u8) -> bool {
     READINGS.untagged_key_down(key)
 }
 
+/// The number of the session's last unlock since the sink started, or `None`
+/// if there was none, or if a key was pressed since, by anyone, or could have
+/// been without this sink hearing it.
+pub fn raw_input_unlock_without_press() -> Option<u64> {
+    READINGS.unlock_without_press()
+}
+
 /// Owns the sole per-process mouse and keyboard Raw Input registration.
 pub struct RawInputSink {
     stop: Arc<Stop>,

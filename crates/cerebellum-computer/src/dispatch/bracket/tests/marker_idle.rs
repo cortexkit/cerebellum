@@ -1,5 +1,6 @@
 //! What a sequence that posts only the observer's marker leaves in the idle
-//! history, against a desk whose idle table counts that marker as macOS does.
+//! history, against a desk whose idle table counts that marker as macOS and
+//! Windows do.
 //! Every sequence here is the production one, and so is the idle gate of the
 //! click that follows. The clock moves only when the desk moves it.
 
@@ -13,6 +14,7 @@ use crate::dispatch::seize::{
     ObservedSequenceHooks, HID_IDLE_TABLE_LAG_MS, OBSERVER_HEARTBEAT_BOUND_MS,
 };
 use crate::fronting_clock::{advance, now, FakeClock};
+use crate::platform::windows::input_trail::InputTrail;
 use crate::platform::{
     run_hooked_fronted, FrontedDispatchHooks, FrontingRestoreHost, HookedRestore, IdleUnreadable,
     RestoreHostSource,
@@ -41,6 +43,9 @@ enum Kind {
     /// A key press while secure keyboard entry is on: only the hardware table
     /// shows it.
     SecureKey,
+    /// Contact with a touch screen or pen on Windows: only the last-input time
+    /// shows it.
+    Touch,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +99,11 @@ struct State {
     /// Every wait, with whether the target was in front.
     waits: Vec<(u64, bool)>,
     cancelled: bool,
+    /// The desk is a Windows desk, whose only idle table is the last-input
+    /// time. This follows it as the production observer does.
+    trail: Option<InputTrail>,
+    /// How long the marker takes to come back through the hooks.
+    echo_ms: u64,
 }
 
 #[derive(Clone)]
@@ -118,7 +128,23 @@ impl Desk {
             deliberate_unreadable: false,
             waits: Vec::new(),
             cancelled: false,
+            trail: None,
+            echo_ms: 0,
         })))
+    }
+
+    fn on_windows() -> Self {
+        let desk = Self::new();
+        desk.state().trail = Some(InputTrail::new(None));
+        desk
+    }
+
+    /// Windows' last-input time and its clock, which move in 16 ms steps.
+    fn ticks(&self) -> (Option<u32>, u32) {
+        let tick = |ms: u64| u32::try_from(ms - ms % 16).unwrap();
+        let at = self.now();
+        let readable = !self.state().deliberate_unreadable;
+        (readable.then(|| tick(at - self.hid_idle_ms())), tick(at))
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -198,7 +224,7 @@ impl Desk {
         for index in 0..state.inputs.len() {
             let input = state.inputs[index];
             if state.drained[index]
-                || input.kind == Kind::SecureKey
+                || matches!(input.kind, Kind::SecureKey | Kind::Touch)
                 || input.at + input.delivery_ms > at
             {
                 continue;
@@ -305,6 +331,10 @@ impl FrontingBracketHost for Desk {
     }
     fn read_idle(&mut self) -> IdleReading {
         let idle = self.hid_idle_ms();
+        let (last_input, _) = self.ticks();
+        if let Some(trail) = &mut self.state().trail {
+            *trail = InputTrail::new(last_input);
+        }
         self.play(Moment::AfterIdleReading);
         IdleReading::Milliseconds(idle)
     }
@@ -314,8 +344,18 @@ impl FrontingBracketHost for Desk {
     fn post_heartbeat(&mut self) -> HeartbeatProbe {
         self.play(Moment::BeforeMarker);
         let at = self.now();
+        let (last_input, tick) = self.ticks();
+        if let Some(trail) = &mut self.state().trail {
+            trail.before_marker(last_input, tick);
+        }
         self.state().markers.push(at);
         self.play(Moment::AfterMarker(0));
+        let echo_ms = self.state().echo_ms;
+        assert!(advance(Duration::from_millis(echo_ms)));
+        let (_, tick) = self.ticks();
+        if let Some(trail) = &mut self.state().trail {
+            trail.marker_seen(tick);
+        }
         HeartbeatProbe {
             marker: HeartbeatMarker::new(1),
             posted_at_ms: at,
@@ -364,7 +404,11 @@ impl FrontingBracketHost for Desk {
     }
     fn marker_tail_evidence(&mut self, _tap: &()) -> Option<MarkerTailEvidence> {
         let deliberate = self.since_last(|input| input.kind != Kind::Move);
+        let (last_input, tick) = self.ticks();
         let state = self.state();
+        if let Some(trail) = &state.trail {
+            return Some(trail.tail_evidence(state.tap_enabled, last_input, tick));
+        }
         Some(MarkerTailEvidence {
             observer_live: state.tap_enabled,
             deliberate_idle: if state.deliberate_unreadable {
@@ -457,6 +501,82 @@ fn a_click_soon_after_our_own_fronted_read_passes_the_idle_gate() {
         assert_eq!(desk.hid_idle_ms(), 290);
         assert_eq!(desk.click(idle), Ok(()));
     });
+}
+
+/// Run `test` as [`on_desk`] does, on a Windows desk.
+fn on_windows_desk(test: impl FnOnce(&Desk, &mut UserIdleEstimator)) {
+    FakeClock::frozen().run(|| test(&Desk::on_windows(), &mut UserIdleEstimator::new()));
+}
+
+/// Windows counts our marker in its last-input time as macOS does in its idle
+/// table, so our own picture of a window must not refuse the click after it.
+#[test]
+fn windows_click_soon_after_our_own_fronted_read_passes_the_idle_gate() {
+    on_windows_desk(|desk, idle| {
+        for reads in 1..=2 {
+            let report = desk.read(idle);
+            assert_eq!((report.units_posted, &report.stop), (1, &None));
+            desk.move_to_marker(290);
+            assert_eq!(desk.hid_idle_ms(), 290);
+            assert_eq!(desk.click(idle), Ok(()), "after {reads} reads");
+        }
+    });
+}
+
+/// A person who touches the screen is seen by no hook. Their touch refuses the
+/// click whenever it comes, and most of all within the marker's lag, where the
+/// carry would hide it.
+#[test]
+fn windows_touch_leaves_no_carry_whenever_it_comes() {
+    let moments = [Moment::AfterIdleReading, Moment::BeforeMarker]
+        .into_iter()
+        .chain([16, 17, 50, 99, 100, 101, 149, 200, 289].map(Moment::AfterMarker));
+    for moment in moments {
+        on_windows_desk(|desk, idle| {
+            desk.act(moment, Input::person(0, Kind::Touch));
+            let report = desk.read(idle);
+            assert_eq!(report.stop, None, "no hook could stop the read");
+            desk.move_to_marker(290);
+            desk.assert_refused(idle, &format!("{moment:?}"));
+        });
+    }
+}
+
+/// What the Windows observer can't vouch for clears the carry.
+#[test]
+fn windows_gap_in_what_the_observer_knows_leaves_no_carry() {
+    type Upset = fn(&Desk);
+    let upsets: [(&str, Upset); 4] = [
+        ("unreadable last-input time", |desk| {
+            desk.state().deliberate_unreadable = true
+        }),
+        ("a hook that was too slow", |desk| {
+            desk.state().tap_enabled = false
+        }),
+        // Someone could have tapped the screen while the marker was away.
+        ("a marker that took 40 ms to come back", |desk| {
+            desk.state().echo_ms = 40
+        }),
+        ("another program's move", |desk| {
+            desk.act(
+                Moment::AfterMarker(50),
+                Input {
+                    pid: UTILITY_PID,
+                    ..Input::person(0, Kind::Move)
+                },
+            );
+        }),
+    ];
+    for (context, upset) in upsets {
+        on_windows_desk(|desk, idle| {
+            desk.read(idle);
+            desk.move_to_marker(290);
+            upset(desk);
+            desk.read(idle);
+            desk.move_to_marker(290);
+            desk.assert_refused(idle, context);
+        });
+    }
 }
 
 /// The carried idle time is the person's, not a number of our own making:

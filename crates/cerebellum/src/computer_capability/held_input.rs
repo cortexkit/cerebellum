@@ -24,7 +24,8 @@
 //! On Windows a key that stays down turns the person's next letters into
 //! shortcuts, so its booking doesn't wait for a later call. The release is
 //! tried when the press is booked, whenever the session is unlocked or another
-//! window comes to the front, and once more when the module ends.
+//! window comes to the front, and once more when the module ends. It waits for
+//! the person to pause, except right after an unlock.
 //!
 //! The bookings live in memory only. If the module is killed, or a key can't be
 //! released before it ends, the key stays down until the person presses it once
@@ -493,7 +494,18 @@ impl BookedKeys {
                     }
                     // The earliest moment at which they can have been idle
                     // long enough.
-                    tokio::time::sleep_until(again).await;
+                    let idle = tokio::time::sleep_until(again);
+                    if end.is_some() {
+                        idle.await;
+                    } else {
+                        // The unlock itself can be reported after the desktop
+                        // that this look saw. The first look after an unlock
+                        // releases at once, so it mustn't wait for them.
+                        tokio::select! {
+                            () = idle => {}
+                            () = self.held.wake.notified() => {}
+                        }
+                    }
                 }
                 Ok(BookedRelease::Unconfirmed) | Err(_) => return false,
             }
