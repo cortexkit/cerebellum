@@ -1,375 +1,58 @@
 //! The two Photoshop commands against a pretend Photoshop, called the way an
-//! agent calls them. The pretend app keeps the promises of the real adapter:
-//! it asks before each request and gives up at the request's time limit.
+//! agent calls them.
 
 use super::*;
 use crate::{
     journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, RETENTION},
-    photoshop_export::command::{
-        self, Automation, Ended, Moment, Photoshop, RequestError, RequestTime, Surroundings, Why,
+    photoshop_export::command::{self, Automation, Ended, Moment, Why},
+    test_support::pretend_photoshop::{
+        entries, Act,
+        Sent::{Current, Export, Name, Numbers},
+        Spoil, Stage, PLENTY,
     },
     TerminalCause,
 };
-use cerebellum_ability::{
-    app_command::{CommandArgs, PhotoshopFormat},
-    package::PHOTOSHOP_EXPORT,
-};
+use cerebellum_ability::{app_command::PhotoshopFormat, package::PHOTOSHOP_EXPORT};
 use cortexkit_test_support::ScratchDir;
 use std::{
-    collections::VecDeque,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{atomic::AtomicBool, mpsc as blocking},
     time::{Duration, Instant as Clock, SystemTime},
 };
-use tokio::sync::{Notify, Semaphore};
-
-const PLENTY: Duration = HANG_GUARD;
-const OPERATIONS: [&str; 2] = ["documents", "export"];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Sent {
-    Numbers,
-    Current,
-    Name(i32),
-    Export(i32, PhotoshopFormat),
-}
-use Sent::{Current, Export, Name, Numbers};
 
 const PNG: PhotoshopFormat = PhotoshopFormat::Png;
+const OPERATIONS: [&str; 2] = ["documents", "export"];
 
-/// What the pretend app does with a request it got.
-enum Act {
-    Answer,
-    Fail(Why, Ended),
-    /// Never answer, so that the adapter gives up at the time limit.
-    Hang,
-}
-
-type Hook = Arc<dyn Fn(Sent) -> Act + Send + Sync>;
-type Spoil = fn(&Path);
-
-struct App {
-    open: Mutex<Vec<(i32, String)>>,
-    front: Mutex<Option<i32>>,
-    picture: Vec<u8>,
-    /// Why no copy can be selected.
-    not_found: Mutex<Option<Why>>,
-    /// This copy quit or was replaced.
-    gone: AtomicBool,
-    /// What macOS says, one per read. The last one stays.
-    automation: Mutex<VecDeque<Automation>>,
-    state_reads: AtomicUsize,
-    /// Takes the place of "5 seconds" and "the last second".
-    read_limit: Mutex<Duration>,
-    last_look: Duration,
-    sent: Mutex<Vec<(Sent, RequestTime)>>,
-    folders: Mutex<Vec<PathBuf>>,
-    /// Changes the private folder once the picture is in it.
-    spoil: Mutex<Option<Spoil>>,
-    act: Mutex<Option<Hook>>,
-}
-
-impl App {
-    fn sent(&self) -> Vec<Sent> {
-        self.sent
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|sent| sent.0)
-            .collect()
-    }
-
-    fn on_request(&self, act: impl Fn(Sent) -> Act + Send + Sync + 'static) {
-        *self.act.lock().unwrap() = Some(Arc::new(act));
-    }
-
-    fn says(&self, states: impl IntoIterator<Item = Automation>) {
-        *self.automation.lock().unwrap() = states.into_iter().collect();
-    }
-
-    fn state_reads(&self) -> usize {
-        self.state_reads.load(Ordering::SeqCst)
-    }
-
-    fn close(&self, document: i32) {
-        self.open.lock().unwrap().retain(|(id, _)| *id != document);
-    }
-
-    fn name(&self, document: i32) -> Option<String> {
-        let open = self.open.lock().unwrap();
-        let found = open.iter().find(|(id, _)| *id == document);
-        found.map(|(_, name)| name.clone())
-    }
-}
-
-fn failed(why: Why, ended: Ended) -> RequestError {
-    RequestError { why, ended }
-}
-
-#[derive(Clone)]
-struct Copy(Arc<App>);
-
-impl Copy {
-    fn exchange<T>(
-        &self,
-        request: Sent,
-        time: RequestTime,
-        before: impl FnOnce() -> bool,
-        answer: impl FnOnce(&App) -> Option<T>,
-    ) -> Result<T, RequestError> {
-        let app = &self.0;
-        if app.gone.load(Ordering::SeqCst) {
-            return Err(failed(Why::Restarted, Ended::NotSent));
-        }
-        if !before() {
-            return Err(failed(Why::Stopped, Ended::NotSent));
-        }
-        let now = Clock::now();
-        let read_limit = *app.read_limit.lock().unwrap();
-        let (end, late) = if time.person_may_be_asked {
-            (time.deadline - app.last_look, Why::Expired)
-        } else if !matches!(request, Export(..)) && now + read_limit < time.deadline {
-            (now + read_limit, Why::Busy)
-        } else {
-            (time.deadline, Why::Expired)
-        };
-        if now >= end {
-            return Err(failed(Why::Expired, Ended::NotSent));
-        }
-        app.sent.lock().unwrap().push((request, time));
-        let act = app.act.lock().unwrap().clone();
-        let act = act.map_or(Act::Answer, |act| act(request));
-        match act {
-            Act::Fail(why, ended) => return Err(failed(why, ended)),
-            Act::Hang => std::thread::sleep(end.saturating_duration_since(Clock::now())),
-            Act::Answer if Clock::now() < end => {
-                return answer(app).ok_or(failed(Why::DocumentNotOpen, Ended::Replied));
-            }
-            Act::Answer => {}
-        }
-        let why = if app.gone.load(Ordering::SeqCst) {
-            Why::Restarted
-        } else {
-            late
-        };
-        Err(failed(why, Ended::TimedOut))
-    }
-}
-
-impl Photoshop for Copy {
-    fn automation(&self, _: Clock) -> Result<Automation, RequestError> {
-        self.0.state_reads.fetch_add(1, Ordering::SeqCst);
-        if self.0.gone.load(Ordering::SeqCst) {
-            return Err(failed(Why::Restarted, Ended::NotSent));
-        }
-        let mut states = self.0.automation.lock().unwrap();
-        Ok(match states.len() {
-            0 | 1 => *states.front().unwrap_or(&Automation::Allowed),
-            _ => states.pop_front().unwrap(),
-        })
-    }
-
-    fn document_numbers(
-        &self,
-        time: RequestTime,
-        before: impl FnOnce() -> bool,
-    ) -> Result<Vec<i32>, RequestError> {
-        self.exchange(Numbers, time, before, |app| {
-            Some(app.open.lock().unwrap().iter().map(|(id, _)| *id).collect())
-        })
-    }
-
-    fn current_document(
-        &self,
-        time: RequestTime,
-        before: impl FnOnce() -> bool,
-    ) -> Result<Option<i32>, RequestError> {
-        self.exchange(Current, time, before, |app| {
-            Some(*app.front.lock().unwrap())
-        })
-    }
-
-    fn document_name(
-        &self,
-        document: i32,
-        time: RequestTime,
-        before: impl FnOnce() -> bool,
-    ) -> Result<String, RequestError> {
-        self.exchange(Name(document), time, before, |app| app.name(document))
-    }
-
-    fn export(
-        &self,
-        document: i32,
-        format: PhotoshopFormat,
-        folder: &Path,
-        time: RequestTime,
-        before: impl FnOnce() -> bool,
-    ) -> Result<(), RequestError> {
-        self.exchange(
-            Export(document, format),
-            time,
-            || {
-                self.0.folders.lock().unwrap().push(folder.to_owned());
-                before()
-            },
-            |app| {
-                app.name(document)?;
-                match format {
-                    PhotoshopFormat::Png => {
-                        std::fs::write(folder.join("export.png"), &app.picture).unwrap();
-                    }
-                    PhotoshopFormat::Jpeg { quality } => {
-                        jpeg_encoder::Encoder::new_file(folder.join("export.jpg"), quality)
-                            .unwrap()
-                            .encode(&[0; 6], 3, 2, jpeg_encoder::ColorType::Luma)
-                            .unwrap();
-                    }
-                }
-                if let Some(spoil) = *app.spoil.lock().unwrap() {
-                    spoil(folder);
-                }
-                Some(())
-            },
-        )
-    }
-}
-
-type Watch = Arc<dyn Fn(Moment) + Send + Sync>;
-
+/// A Mac with a pretend Photoshop, for an agent that may use it.
 struct Desk {
     f: Fixture,
-    app: Arc<App>,
-    person: ScratchDir,
-    /// The time each new call gets.
-    time: Arc<Mutex<Duration>>,
-    entered: Arc<AtomicUsize>,
-    /// Looks at every export, and may hold it or let it crash.
-    watch: Arc<Mutex<Option<Watch>>>,
-    turn: Arc<Semaphore>,
-    /// The next worker, or the one that is running, panics.
-    lose_worker: Arc<Notify>,
+    stage: Stage,
+    _scratch: ScratchDir,
+}
+
+impl std::ops::Deref for Desk {
+    type Target = Stage;
+
+    fn deref(&self) -> &Stage {
+        &self.stage
+    }
 }
 
 fn desk(open: &[(i32, &str)]) -> Desk {
-    let person = ScratchDir::new("pretend-photoshop");
-    std::fs::create_dir_all(person.join("home/Pictures")).unwrap();
-    std::fs::create_dir(person.join("temporary")).unwrap();
-    let app = Arc::new(App {
-        open: Mutex::new(
-            open.iter()
-                .map(|(id, name)| (*id, (*name).into()))
-                .collect(),
-        ),
-        front: Mutex::new(open.first().map(|(id, _)| *id)),
-        picture: png(3, 2),
-        not_found: Mutex::default(),
-        gone: AtomicBool::new(false),
-        automation: Mutex::default(),
-        state_reads: AtomicUsize::new(0),
-        read_limit: Mutex::new(PLENTY / 2),
-        last_look: Duration::from_millis(100),
-        sent: Mutex::default(),
-        folders: Mutex::default(),
-        spoil: Mutex::default(),
-        act: Mutex::default(),
-    });
-    let time = Arc::new(Mutex::new(PLENTY));
-    let entered = Arc::new(AtomicUsize::new(0));
-    let watch = Arc::new(Mutex::new(None::<Watch>));
-    let turn = Arc::new(Semaphore::new(1));
-    let lose_worker = Arc::new(Notify::new());
-    let surroundings = Surroundings {
-        temporary: person.join("temporary"),
-        home: person.join("home"),
-        turn: turn.clone(),
-        time: PLENTY,
-        watch: Some(Arc::new({
-            let watch = watch.clone();
-            move |moment| {
-                let look = watch.lock().unwrap().clone();
-                if let Some(look) = look {
-                    look(moment);
-                }
-            }
-        })),
-    };
-    #[cfg(app_commands_reviewed)]
+    let scratch = ScratchDir::new("pretend-photoshop");
+    let stage = Stage::new(scratch.path(), open);
     let mail = crate::ability_use::host_command::mail::tests::Fake::default().driver();
     let mut f = rig();
-    with_adapter(
-        &mut f,
-        Arc::new({
-            let (app, time, entered) = (app.clone(), time.clone(), entered.clone());
-            let lose_worker = lose_worker.clone();
-            move |context, args| {
-                let copy = Copy(app.clone());
-                let find = move |_| match *copy.0.not_found.lock().unwrap() {
-                    Some(why) => Err(failed(why, Ended::NotSent)),
-                    None => Ok(copy.clone()),
-                };
-                let time = *time.lock().unwrap();
-                entered.fetch_add(1, Ordering::SeqCst);
-                match args {
-                    CommandArgs::PhotoshopDocuments => Box::pin(async move {
-                        Outcome::Photoshop(command::documents(context, time, find).await)
-                    }),
-                    CommandArgs::PhotoshopExport(export) => {
-                        let surroundings = Surroundings {
-                            time,
-                            ..surroundings.clone()
-                        };
-                        let lost = lose_worker.clone();
-                        Box::pin(async move {
-                            tokio::select! {
-                                answer = command::export(context, export, surroundings, find) => {
-                                    Outcome::Photoshop(answer)
-                                }
-                                () = lost.notified() => panic!("the worker is lost"),
-                            }
-                        })
-                    }
-                    #[cfg(app_commands_reviewed)]
-                    args => mail(context, args),
-                    #[cfg(not(app_commands_reviewed))]
-                    _ => panic!("a Photoshop call became a Mail command"),
-                }
-            }
-        }),
-    );
+    with_adapter(&mut f, stage.adapter(mail));
     let manifest = crate::ability::host_builtin(PHOTOSHOP_EXPORT)
         .unwrap()
         .manifest;
     seed_builtin(&f, manifest);
     Desk {
         f,
-        app,
-        person,
-        time,
-        entered,
-        watch,
-        turn,
-        lose_worker,
+        stage,
+        _scratch: scratch,
     }
-}
-
-fn png(width: u32, height: u32) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Grayscale);
-    let mut writer = encoder.write_header().unwrap();
-    writer
-        .write_image_data(&vec![0; (width * height) as usize])
-        .unwrap();
-    writer.finish().unwrap();
-    bytes
-}
-
-fn entries(folder: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(folder)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect()
 }
 
 fn request(action: &str, input: &Value) -> String {
@@ -452,10 +135,6 @@ fn input(action: &str) -> Value {
 }
 
 impl Desk {
-    fn give(&self, time: Duration) {
-        *self.time.lock().unwrap() = time;
-    }
-
     async fn call(&self, action: &str, input: Value) -> Value {
         wire_call(&self.f, request(action, &input)).await.1
     }
@@ -525,70 +204,6 @@ impl Desk {
         assert_eq!(rows.len(), calls);
         let outcome = |row: &Value| row["outcome"].as_str().unwrap().to_owned();
         rows.iter().map(outcome).collect()
-    }
-
-    fn alfonso(&self) -> PathBuf {
-        self.person.join("home/Pictures/Alfonso")
-    }
-
-    /// The names in Pictures › Alfonso, the staging files included.
-    fn pictures(&self) -> Vec<String> {
-        if !self.alfonso().exists() {
-            return Vec::new();
-        }
-        let mut names: Vec<_> = entries(&self.alfonso())
-            .iter()
-            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    /// The `result` of an export that saved the test picture under this name.
-    fn saved(&self, name: &str) -> Value {
-        let file = self.alfonso().join(name);
-        assert_eq!(std::fs::read(&file).unwrap(), self.app.picture);
-        json!({"file": file, "width": 3, "height": 2, "bytes": self.app.picture.len()})
-    }
-
-    fn private_folders(&self) -> Vec<PathBuf> {
-        entries(&self.person.join("temporary"))
-    }
-
-    /// Hold every export at its request until the returned sender is dropped.
-    fn hold_exports(&self) -> (blocking::Receiver<()>, blocking::Sender<()>) {
-        let (reached, at_export) = blocking::channel();
-        let (release, held) = blocking::channel::<()>();
-        let held = Mutex::new(held);
-        self.app.on_request(move |sent| {
-            if matches!(sent, Export(..)) {
-                let _ = reached.send(());
-                let _ = held.lock().unwrap().recv_timeout(HANG_GUARD);
-            }
-            Act::Answer
-        });
-        (at_export, release)
-    }
-
-    fn watch(&self, look: impl Fn(Moment) + Send + Sync + 'static) {
-        *self.watch.lock().unwrap() = Some(Arc::new(look));
-    }
-
-    /// Hold the next export at this moment until the returned sender is
-    /// dropped.
-    fn hold_at(&self, moment: Moment) -> (blocking::Receiver<()>, blocking::Sender<()>) {
-        let (reached, at_moment) = blocking::channel();
-        let (release, held) = blocking::channel::<()>();
-        let held = Mutex::new(Some(held));
-        self.watch(move |now| {
-            if now == moment {
-                if let Some(held) = held.lock().unwrap().take() {
-                    let _ = reached.send(());
-                    let _ = held.recv_timeout(HANG_GUARD);
-                }
-            }
-        });
-        (at_moment, release)
     }
 
     /// End the running call 7. `time` waits for the end of the export's time.
@@ -1815,7 +1430,7 @@ async fn the_journal_has_the_format_of_each_export_and_nothing_that_identifies_i
         "private-format-marker",
         &MARKED.to_string(),
         &CLOSED.to_string(),
-        desk.person.path().to_str().unwrap(),
+        desk.person.to_str().unwrap(),
         "Pictures",
     ] {
         assert!(!journal.contains(private), "{private} is in the journal");

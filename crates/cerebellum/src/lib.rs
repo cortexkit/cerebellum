@@ -193,7 +193,7 @@ pub mod snapshot_store;
 mod terminal_arbiter;
 #[cfg(test)]
 mod test_browser;
-#[cfg(any(test, app_commands_test_support))]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 mod thread_entry;

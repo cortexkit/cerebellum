@@ -4,7 +4,10 @@
 //! None of it comes from Photoshop, and none of it names a document or a path.
 
 #![cfg_attr(
-    not(any(target_os = "macos", all(test, unix, photoshop_export_reviewed))),
+    not(any(
+        target_os = "macos",
+        all(unix, photoshop_export_reviewed, any(test, app_commands_test_support))
+    )),
     allow(dead_code, reason = "a build without the two commands needs no texts")
 )]
 

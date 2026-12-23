@@ -2,9 +2,9 @@
 # Sourced by the gates. Extra arguments are passed to the test runners.
 #
 # The normal --lib run already covers everything that is not feature-gated,
-# so this phase runs the Mail privacy integration test, the Photoshop library
-# tests with that ability's review key, and the library tests that exist only
-# under the test-support feature. The library set is derived:
+# so this phase runs the privacy integration tests of Mail and Photoshop, the
+# Photoshop library tests with that ability's review key, and the library tests
+# that exist only under the test-support feature. The library set is derived:
 # scripts/lib/test-support-filters.py lists the lib tests with and without
 # the feature and prints the difference, one exact test path per line. That
 # covers a gated test in an already-gated module (for example a new test in
@@ -37,17 +37,28 @@ run_test_support_checks() {
   # Cargo does not run tests in build.rs. Keep the executable alongside the
   # phase log under the gate's target directory so the gate cleans up both.
   run_cerebellum_build_script_tests "$root" "$(dirname "$log")" || return $?
-  # The capture subscriber is process-wide. The scan runs in its own binary
-  # and uses the review key reserved for tests, not the operator's key.
+  # The capture subscriber is process-wide. Each scan runs in its own binary
+  # and uses the review keys reserved for tests, not the operator's keys.
+  # photoshop_privacy also checks that Mail and Photoshop each need only their
+  # own key, so it runs in all four builds: with Mail's key, with Photoshop's,
+  # with both and with none.
   CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci run_teed "$log" \
     "$root/scripts/lib/gate-cargo-test.sh" \
-    --locked -p cerebellum --features test-support --test mail_privacy -- "$@" || return $?
+    --locked -p cerebellum --features test-support --test mail_privacy --test photoshop_privacy \
+    -- "$@" || return $?
   # The ability commands for Mail and Photoshop have separate review keys. Run
   # the Photoshop tests with only its own key, to show that they need nothing
   # of Mail's and that Mail stays hidden.
   CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=photoshop-export-ci run_teed "$log" \
     "$root/scripts/lib/gate-cargo-test.sh" \
-    --locked -p cerebellum --features test-support --lib -- photoshop "$@" || return $?
+    --locked -p cerebellum --features test-support --lib --test photoshop_privacy \
+    -- photoshop "$@" || return $?
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci \
+    CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION=photoshop-export-ci run_teed "$log" \
+    "$root/scripts/lib/gate-cargo-test.sh" \
+    --locked -p cerebellum --features test-support --test photoshop_privacy -- "$@" || return $?
+  run_teed "$log" "$root/scripts/lib/gate-cargo-test.sh" \
+    --locked -p cerebellum --features test-support --test photoshop_privacy -- "$@" || return $?
   # With the Mail fixtures enabled the standalone signing test must still build
   # without importing the library's private Mail modules into its own crate.
   if [ "$(uname -s)" = Darwin ]; then
