@@ -307,8 +307,9 @@ pub mod probe {
 }
 
 /// Whether the hardware table shows a key press, button press or scroll since
-/// `since`. An unreadable table counts as one.
-pub(super) fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
+/// `since`. An unreadable table counts as one. The marker doesn't, because it is
+/// a pointer movement.
+pub fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
     // `now` is read after the table, and rounded up against a reading that
     // was rounded down: both can only make older input look newer.
     let elapsed = ceil_ms(now().saturating_duration_since(since));

@@ -17,6 +17,7 @@
 //! the application in front.
 
 use super::fronted_menu::{NextMenu, RunMenus};
+use super::menu_settle::person_input_since;
 use super::*;
 use crate::computer_capability::fronting::{
     absorb_own_front, decide_with_restore_budget, held_input_confirmed, not_fronted_reply,
@@ -193,6 +194,10 @@ where
     /// A settle ended on the person's input, so the conversation's last-seen
     /// marks must stay from before it.
     person_input_in_settle: bool,
+    /// The person used the keyboard or the mouse while the application was in
+    /// front, in a settle or after it. What they did there is neither the
+    /// press's effect nor something the conversation was shown.
+    person_input_in_front: bool,
 }
 
 impl<R, T, S> FrontingBracketHost for FrontedPressHost<'_, R, T, S>
@@ -567,15 +572,21 @@ where
         };
         // The call's one decision, which terminal cleanup may already have
         // made; either way this run reports it.
+        let asked = Instant::now();
         let decided = decide_with_restore_budget(&cell);
         self.decided = Some(decided);
         // Closing a menu can move the application's focus, which must be over
         // before the marks below are taken.
         self.menus.finish_closing();
-        // After a settle the person's input ended, the marks read now would
-        // include what they did in the application, so they are not taken
-        // as what the conversation was shown.
-        if decided.restore == RestoreStatus::Restored && !self.person_input_in_settle {
+        // The decision looks for input before it asks for the previous
+        // application, and the target stays in front until that arrives.
+        self.person_input_in_front = self.person_input_in_settle
+            || decided.person_input_during_fronting
+            || person_input_since(self.source, self.grant, asked);
+        // After the person's input in front, the marks read now would include
+        // what they did in the application, so they are not taken as what the
+        // conversation was shown.
+        if decided.restore == RestoreStatus::Restored && !self.person_input_in_front {
             absorb_own_front(
                 self.source,
                 self.sessions,
@@ -814,6 +825,7 @@ where
                 press_replies: steps.iter().map(|_| None).collect(),
                 observed: steps.iter().map(|_| None).collect(),
                 person_input_in_settle: false,
+                person_input_in_front: false,
             };
             let run = catch_unwind(AssertUnwindSafe(|| {
                 run_fronting_press(
@@ -854,7 +866,7 @@ where
                 never_read,
                 press_replies,
                 mut observed,
-                person_input_in_settle,
+                person_input_in_front,
                 ..
             } = host;
             // It watches the person's input, which is theirs again.
@@ -865,7 +877,7 @@ where
             if let Some(last) = report
                 .steps_pressed
                 .checked_sub(1)
-                .filter(|_| returned && !person_input_in_settle)
+                .filter(|_| returned && !person_input_in_front)
             {
                 let open_wait = match &mut observed[last] {
                     Some(settled) => settled.open_wait.take(),
