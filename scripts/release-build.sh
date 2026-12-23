@@ -361,12 +361,14 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # (minted by SUBC after its source reviews;
 # audits/macos-ability-readers-review-key-eee514ae.md).
 # The readers binding line goes directly below this line.
+export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@f5475175f
 
 # Private picture text on macOS is compiled out unless the reviewed source
 # matches. After review, insert one unquoted export directly below the anchor,
 # with 7 to 40 lowercase hex digits for the reviewed ancestor's Git SHA:
 #   export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@<sha>
 # macOS picture-text review binding (leave unbound until reviewed).
+export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=macos-picture-text-review/v1@f5475175f
 
 # The Apple Mail commands: making a draft and sending an email in Mail. The
 # key is deliberately UNSET until its review is issued. It covers the same
