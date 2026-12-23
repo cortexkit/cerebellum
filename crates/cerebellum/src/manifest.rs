@@ -461,16 +461,57 @@ fn callosum_declarations() -> ProviderDeclarations {
     use crate::management_dispatch::email;
 
     // This limits what Connected Devices can offer; the dispatcher still checks who may call.
+    // A person reads the title and the description on the page where they
+    // switch off what a paired device may do.
+    let operation = |name: &str, title: &str, description: &str| {
+        json!({
+            "surface": "management",
+            "name": name,
+            // Only the list is offered to the phone simulator, because it changes nothing.
+            "audience": if name == LIST {
+                vec!["phone", "simulator", "app"]
+            } else {
+                vec!["phone", "app"]
+            },
+            "title": title,
+            "description": description,
+        })
+    };
     let mut phone_operations = vec![
-        json!({"surface": "management", "name": LIST, "audience": ["phone", "simulator", "app"]}),
-        json!({"surface": "management", "name": CHOICES, "audience": ["phone", "app"]}),
-        json!({"surface": "management", "name": GRANT, "audience": ["phone", "app"]}),
-        json!({"surface": "management", "name": REVOKE, "audience": ["phone", "app"]}),
+        operation(
+            LIST,
+            "See a Fonso's abilities",
+            "Shows the abilities on this computer and which of them a Fonso may use.",
+        ),
+        operation(
+            CHOICES,
+            "See what an ability can use",
+            "Shows what you can choose for an ability, for example calendars, mail accounts or chats.",
+        ),
+        operation(
+            GRANT,
+            "Turn on an ability",
+            "Lets a Fonso use an ability with the choices you made, after you confirmed it.",
+        ),
+        operation(
+            REVOKE,
+            "Turn off an ability",
+            "Takes an ability away from a Fonso, without a further question.",
+        ),
     ];
     if email::advertised() {
-        phone_operations.extend([email::SENDERS_LIST, email::RULES_ADD].map(
-            |name| json!({"surface": "management", "name": name, "audience": ["phone", "app"]}),
-        ));
+        phone_operations.extend([
+            operation(
+                email::SENDERS_LIST,
+                "See your Mail accounts",
+                "Shows the accounts in Apple Mail and the addresses a Fonso could send from.",
+            ),
+            operation(
+                email::RULES_ADD,
+                "Add a rule for sending email",
+                "Saves to whom a Fonso may send email without asking, or never. Allowing more asks you to confirm.",
+            ),
+        ]);
     }
     let declaration = serde_json::Map::from_iter([
         ("version".into(), json!(1)),
@@ -1190,7 +1231,19 @@ mod tests {
         assert!(provides.iter().any(|name| name == "peer-build/v1"));
         assert!(!provides.iter().any(|name| name == "scope-federated/v1"));
         let wire = serde_json::to_value(manifest).unwrap();
-        let declarations = &wire["provider_declarations"];
+        let mut declarations = wire["provider_declarations"].clone();
+        // Connected Devices shows at most 60 and 120 characters, and a person
+        // reads them, so no operation may come without both.
+        for operation in declarations["callosum"]["phone_operations"]
+            .as_array_mut()
+            .unwrap()
+        {
+            for (field, limit) in [("title", 60), ("description", 120)] {
+                let text = operation.as_object_mut().unwrap().remove(field).unwrap();
+                let length = text.as_str().unwrap().chars().count();
+                assert!((1..=limit).contains(&length), "{field}: {text}");
+            }
+        }
         let mut expected = json!({
             "callosum": {
                 "version": 1,
@@ -1209,7 +1262,7 @@ mod tests {
             ]);
         }
         assert_eq!(
-            canonical_json_bytes(declarations),
+            canonical_json_bytes(&declarations),
             canonical_json_bytes(&expected)
         );
         assert!(declarations["callosum"]["phone_operations"]
