@@ -388,3 +388,23 @@ async fn user_browser_retains_the_authorizing_row_and_rechecks_it_before_plan_di
     })
     .await;
 }
+
+#[tokio::test]
+async fn deleted_fonso_gives_back_its_tabs_and_another_fonso_keeps_its_own() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let owner = || {
+        let target = fixture.planes.user_browser.target();
+        let owner = target.state().claim_owner(&tab);
+        owner
+    };
+    let first = owner();
+    assert!(first.is_some());
+
+    crate::deleted_fonso::remove_for_test(&fixture.planes, "agent-that-is-not-here").await;
+    assert_eq!(owner(), first);
+
+    let agent = fixture.planes.routes.get(1, 1).unwrap().identity;
+    crate::deleted_fonso::remove_for_test(&fixture.planes, &agent.agent_project_id).await;
+    assert_eq!(owner(), None);
+}

@@ -166,6 +166,14 @@ fn not_absence(error: io::Error) -> io::Error {
     }
 }
 
+/// Empty the held `directory`. Links in it are removed, never followed, and
+/// another file system mounted inside stops the removal.
+pub(crate) fn remove_everything_in(directory: &File) -> io::Result<()> {
+    let device = directory.metadata()?.dev();
+    let mut gate = RemovalGate::new(|| true);
+    remove_contents(directory, device, 0, &mut gate).map_err(not_absence)
+}
+
 fn remove_contents(
     directory: &File,
     device: u64,

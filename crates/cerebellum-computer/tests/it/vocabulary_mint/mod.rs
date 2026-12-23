@@ -3117,3 +3117,37 @@ pub fn v42_from_v41(previous: &Value, revision: &str) -> Value {
     });
     next
 }
+
+pub const V43_FOCUS_NOT_KNOWN: &str = " focus_not_known (Windows only) means the application was behind and the field that would have received the input is not one this conversation has read; nothing was posted, the previous application was put back, and remedy names the field.";
+
+/// The typing rows can answer that a Windows application would have put the
+/// input into a field the conversation was never told about.
+pub fn v43_from_v42(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    for capability in ["computer.type", "computer.keys"] {
+        let row = next["rows"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["capability_id"] == capability)
+            .expect("typing vocabulary row");
+        // The row lists its outcomes once for every reply and again in each of
+        // the shapes a reply can have.
+        let schema = &mut row["result_schema"];
+        let shapes = schema["anyOf"].as_array().unwrap().len();
+        let add = |outcome: &mut Value| {
+            outcome["enum"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("focus_not_known"));
+            let description = outcome["description"].as_str().unwrap();
+            outcome["description"] = json!(format!("{description}{V43_FOCUS_NOT_KNOWN}"));
+        };
+        add(&mut schema["properties"]["outcome"]);
+        for shape in 0..shapes {
+            add(&mut schema["anyOf"][shape]["properties"]["outcome"]);
+        }
+    }
+    next
+}

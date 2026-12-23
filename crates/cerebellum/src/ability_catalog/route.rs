@@ -150,9 +150,9 @@ pub(crate) fn decode_response(method: &str, body: &[u8]) -> Result<Value, CallEr
         result: Value,
     }
 
-    if method == METHOD {
+    if method == METHOD || method == crate::deleted_fonso::RESOLVE {
         // Check before parsing into Value, which would let the last `waiting`
-        // field hide an earlier, contradictory value. Require a named result:
+        // or `status` field hide an earlier, contradictory value. Require a named result:
         // a derived struct would also accept a positional array.
         let mut unique = parse_json_with_unique_members(body).map_err(|_| CallError::Transport)?;
         return unique

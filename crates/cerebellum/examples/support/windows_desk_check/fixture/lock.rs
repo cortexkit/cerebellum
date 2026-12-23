@@ -1,5 +1,5 @@
 //! What the lock-screen phase's fixture window counts for itself: the presses,
-//! edits and clicks it receives, and the lock and unlock notices Windows sends
+//! edits and wheel turns it receives, and the lock and unlock notices Windows sends
 //! it. The probe reads the counts and judges the product's answers by them.
 //!
 //! The window registers for the notices itself. The product's own watcher for
@@ -22,15 +22,15 @@ pub(in super::super) const FIRST_VALUE: &str = "CK DESK ORDINARY";
 
 const PRESSES: &str = "CerebellumDeskLockPresses";
 const EDITS: &str = "CerebellumDeskLockEdits";
-const POINTERS: &str = "CerebellumDeskLockPointers";
+const TURNS: &str = "CerebellumDeskLockTurns";
 const WHILE_LOCKED: &str = "CerebellumDeskLockWhileLocked";
 const LOCKS: &str = "CerebellumDeskLockLocks";
 const UNLOCKS: &str = "CerebellumDeskLockUnlocks";
-const PROPERTIES: [&str; 6] = [PRESSES, EDITS, POINTERS, WHILE_LOCKED, LOCKS, UNLOCKS];
+const PROPERTIES: [&str; 6] = [PRESSES, EDITS, TURNS, WHILE_LOCKED, LOCKS, UNLOCKS];
 
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_COMMAND: u32 = 0x0111;
-const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 const BN_CLICKED: usize = 0;
 const EN_CHANGE: usize = 0x0300;
@@ -46,6 +46,15 @@ thread_local! {
 unsafe extern "system" {
     fn SetFocus(window: Hwnd) -> Hwnd;
     fn GetWindowTextW(window: Hwnd, text: *mut u16, capacity: i32) -> i32;
+    fn SetWindowPos(
+        window: Hwnd,
+        after: Hwnd,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[link(name = "wtsapi32")]
@@ -60,7 +69,7 @@ impl super::Process {
         Some(Counts {
             presses: self.count(frame, PRESSES)?,
             edits: self.count(frame, EDITS)?,
-            pointers: self.count(frame, POINTERS)?,
+            turns: self.count(frame, TURNS)?,
             while_locked: self.count(frame, WHILE_LOCKED)?,
         })
     }
@@ -84,6 +93,12 @@ pub(super) fn start(frame: Hwnd) -> io::Result<()> {
         if !set_window_count(frame, property, 0) {
             return Err(io::Error::last_os_error());
         }
+    }
+    // Taller than the window that covers it, so its lower part stays under the
+    // pointer. SAFETY: the frame belongs to this thread; the flags keep its
+    // place, order and activation.
+    if unsafe { SetWindowPos(frame, std::ptr::null_mut(), 0, 0, 510, 520, 0x0016) } == 0 {
+        return Err(io::Error::last_os_error());
     }
     VALUE.set(FIRST_VALUE.into());
     ACTIVE.set(true);
@@ -152,7 +167,7 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize) -> Option<isize> {
                 action(window, EDITS);
             }
         }
-        (WM_LBUTTONDOWN, _) => action(window, POINTERS),
+        (WM_MOUSEWHEEL, _) => action(window, TURNS),
         (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => {
             increment(window, LOCKS);
             label(window, LOCKED_LABEL);

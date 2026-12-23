@@ -135,6 +135,8 @@ fn plan(action: &SyntheticAction, down_recovery_measured: bool) -> Result<Vec<St
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     Route,
+    /// The wheel would turn in a part of the window that another program draws.
+    ForeignRecipient,
     Observer,
     Person,
     Cancelled,
@@ -148,6 +150,7 @@ impl Stop {
         }
         ProcessEventRefusal::PostCallFailed(PostCallFailure::new(match self {
             Self::Route => "pointer recipient or sensitivity changed",
+            Self::ForeignRecipient => WHEEL_RECIPIENT_FOREIGN,
             Self::Observer => "observer_lost",
             Self::Person => "state_changed_by_person",
             Self::Uncertain => "pointer post did not return with routing evidence",
@@ -222,11 +225,28 @@ fn run_steps(
     Ok(posts)
 }
 
+/// The window that Windows would give a wheel turn, usually a control inside
+/// the app's window.
+#[derive(Clone, Copy)]
+struct WheelRecipient {
+    window: u32,
+    root: Option<u32>,
+    pid: u32,
+}
+
+/// The app's window that the action names, and the processes that may own its
+/// controls: the window's own, and the one whose content the frame shows.
+#[derive(Clone, Copy)]
+struct Addressed {
+    window: u32,
+    processes: [u32; 2],
+}
+
 #[derive(Clone, Copy)]
 struct Route {
     root: u32,
     capture: Option<u32>,
-    wheel: Option<u32>,
+    wheel: Option<WheelRecipient>,
 }
 
 impl Route {
@@ -234,10 +254,51 @@ impl Route {
         match step {
             Step::Wheel { .. } => self
                 .wheel
+                .map(|recipient| recipient.window)
                 .filter(|recipient| self.capture.is_none_or(|capture| capture == *recipient)),
             _ if held => self.capture.or(Some(self.root)),
             _ => Some(self.root).filter(|root| self.capture.is_none_or(|capture| capture == *root)),
         }
+    }
+
+    /// The window that would get `step`, when `addressed` allows it.
+    ///
+    /// Mouse events must go to the addressed window itself. A wheel turn goes
+    /// to the control under the pointer or with the focus, so a control inside
+    /// that window counts as well, unless another program owns it.
+    fn accepted(self, step: Step, held: bool, addressed: Addressed) -> Result<u32, Stop> {
+        let recipient = self
+            .recipient(step, held)
+            .filter(|_| self.root == addressed.window)
+            .ok_or(Stop::Route)?;
+        if !matches!(step, Step::Wheel { .. }) {
+            return (recipient == addressed.window)
+                .then_some(recipient)
+                .ok_or(Stop::Route);
+        }
+        let wheel = self.wheel.ok_or(Stop::Route)?;
+        if wheel.root != Some(addressed.window) {
+            Err(Stop::Route)
+        } else if !addressed.processes.contains(&wheel.pid) {
+            Err(Stop::ForeignRecipient)
+        } else {
+            Ok(recipient)
+        }
+    }
+}
+
+/// Read the recipient, run `between`, which may wait for another program, and
+/// refuse if the recipient is a different one afterwards.
+fn same_recipient_around(
+    mut recipient: impl FnMut() -> Result<u32, Stop>,
+    between: impl FnOnce() -> Result<(), Stop>,
+) -> Result<(), Stop> {
+    let before = recipient()?;
+    between()?;
+    if recipient()? == before {
+        Ok(())
+    } else {
+        Err(Stop::Route)
     }
 }
 
@@ -265,8 +326,33 @@ impl Native<'_> {
         let root = root_window_number(hit)?;
         let (_, owner_thread) = window_owner(self.window.number).ok()?;
         let (_, content_thread) = self.window.proof.content_window_and_thread();
+        let wheel = if matches!(step, Step::Wheel { .. }) {
+            let window = match mouse_wheel_routing().ok()? {
+                WHEEL_HOVER => hit,
+                WHEEL_FOCUS => {
+                    let (_, tid) = window_owner(self.foreground.number).ok()?;
+                    gui_thread_windows(tid).ok()?.focus?
+                }
+                // The hybrid wheel setting depends on the app. No exact recipient
+                // can be established from that setting alone.
+                _ => return None,
+            };
+            let (pid, tid) = window_owner(window).ok()?;
+            Some((
+                WheelRecipient {
+                    window,
+                    root: root_window_number(window),
+                    pid,
+                },
+                tid,
+            ))
+        } else {
+            None
+        };
+        // A control can run on a thread of its own, with a capture of its own.
+        let wheel_thread = wheel.map_or(owner_thread, |(_, tid)| tid);
         let mut capture = None;
-        for tid in [0, owner_thread, content_thread] {
+        for tid in [0, owner_thread, content_thread, wheel_thread] {
             if let Some(hwnd) = gui_thread_capture(tid).ok()? {
                 if capture
                     .replace(hwnd)
@@ -276,24 +362,10 @@ impl Native<'_> {
                 }
             }
         }
-        let wheel = if matches!(step, Step::Wheel { .. }) {
-            match mouse_wheel_routing().ok()? {
-                WHEEL_HOVER => Some(hit),
-                WHEEL_FOCUS => {
-                    let (_, tid) = window_owner(self.foreground.number).ok()?;
-                    gui_thread_windows(tid).ok()?.focus
-                }
-                // The hybrid setting depends on the app. No exact recipient
-                // can be established from that setting alone.
-                _ => None,
-            }
-        } else {
-            None
-        };
         Some(Route {
             root,
             capture,
-            wheel,
+            wheel: wheel.map(|(recipient, _)| recipient),
         })
     }
 
@@ -305,11 +377,23 @@ impl Native<'_> {
         }
     }
 
-    fn route_matches(&self, step: Step, held: bool, point: Pixel) -> bool {
-        self.route(step, point).is_some_and(|route| {
-            route.root == self.window.number
-                && route.recipient(step, held) == Some(self.window.number)
+    fn addressed(&self) -> Option<Addressed> {
+        let (content, thread) = self.window.proof.content_window_and_thread();
+        let (owner_pid, _) = window_owner(self.window.number).ok()?;
+        let (content_pid, content_thread) = window_owner(content).ok()?;
+        (content_thread == thread).then_some(Addressed {
+            window: self.window.number,
+            processes: [owner_pid, content_pid],
         })
+    }
+
+    /// The window that would get `step` now. Everything is read again here,
+    /// because the app can move its controls between two events.
+    fn recipient(&self, step: Step, held: bool, point: Pixel) -> Result<u32, Stop> {
+        self.route(step, point)
+            .zip(self.addressed())
+            .ok_or(Stop::Route)
+            .and_then(|(route, addressed)| route.accepted(step, held, addressed))
     }
 
     fn prepare(
@@ -317,39 +401,46 @@ impl Native<'_> {
         step: Step,
         held: bool,
         release: bool,
-    ) -> Option<(RawInputPost, PointerEcho)> {
+    ) -> Result<(RawInputPost, PointerEcho), Stop> {
         // Release is never sent to a sibling or a new foreground recipient,
         // even when that means an automation-held button stays unconfirmed.
         if !self.safe_desktop() || (held && !self.window.is_foreground(self.deadline)) {
-            return None;
+            return Err(Stop::Route);
         }
-        let point = self.point(step)?;
-        if !self.route_matches(step, held, point) {
-            return None;
-        }
+        let point = self.point(step).ok_or(Stop::Route)?;
         let geometry = virtual_screen();
-        if matches!(step, Step::Wheel { .. }) && (self.scroll_guard.as_ref()?.0)().is_err() {
-            return None;
+        // UI Automation may block or run code of the app. The recipient and
+        // cursor are read again afterwards instead of trusting the checks made
+        // before that call.
+        same_recipient_around(
+            || self.recipient(step, held, point),
+            || {
+                if matches!(step, Step::Wheel { .. }) {
+                    self.scroll_guard
+                        .as_ref()
+                        .is_some_and(|guard| (guard.0)().is_ok())
+                        .then_some(())
+                        .ok_or(Stop::Route)?;
+                }
+                super::super::app_state::pointer_safe(
+                    self.target,
+                    self.window.number,
+                    self.window.proof.clone(),
+                    point,
+                    self.deadline,
+                )
+                .map_err(|_| Stop::Route)?;
+                if self.safe_desktop() && self.point(step) == Some(point) {
+                    Ok(())
+                } else {
+                    Err(Stop::Route)
+                }
+            },
+        )?;
+        if geometry != virtual_screen() || Instant::now() >= self.deadline {
+            return Err(Stop::Route);
         }
-        super::super::app_state::pointer_safe(
-            self.target,
-            self.window.number,
-            self.window.proof.clone(),
-            point,
-            self.deadline,
-        )
-        .ok()?;
-        // UIA may block or run a provider. Re-read the recipient and cursor
-        // afterwards instead of trusting the checks made before that call.
-        if !self.safe_desktop()
-            || self.point(step)? != point
-            || !self.route_matches(step, held, point)
-            || geometry != virtual_screen()
-            || Instant::now() >= self.deadline
-        {
-            return None;
-        }
-        step.event(point, geometry, release)
+        step.event(point, geometry, release).ok_or(Stop::Route)
     }
 }
 
@@ -391,7 +482,7 @@ impl Transport for Native<'_> {
             } else {
                 self.stopped()?;
             }
-            let (event, echo) = self.prepare(step, held, release).ok_or(Stop::Route)?;
+            let (event, echo) = self.prepare(step, held, release)?;
             if release {
                 if self.observer.lost() {
                     return Err(Stop::Observer);
@@ -424,7 +515,7 @@ impl Transport for Native<'_> {
             };
         }
         if !self.safe_desktop()
-            || !self.route_matches(step, held, echo.point)
+            || self.recipient(step, held, echo.point).is_err()
             || Instant::now() >= self.deadline
         {
             return Post {
@@ -450,7 +541,7 @@ impl Transport for Native<'_> {
         } else if !self.observer.pointer_passed()
             || (!release && self.observer.route_changed())
             || cursor_position().ok() != Some(echo.point)
-            || !self.route_matches(step, held, echo.point)
+            || self.recipient(step, held, echo.point).is_err()
         {
             Err(Stop::Route)
         } else {
@@ -604,7 +695,15 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         cancelled,
     };
     // Refuse unsafe recipients before sending even the observer's two harmless liveness probes.
-    if native.prepare(steps[0], false, false).is_none() || observer.route_changed() {
+    let prepared = native.prepare(steps[0], false, false);
+    if matches!(prepared, Err(Stop::ForeignRecipient)) {
+        return Err(DriverError::SyntheticDispatchFailed(SequencePostFailure {
+            posts_returned: 0,
+            refusal: Stop::ForeignRecipient.refusal(),
+            held_state: HeldStateDisposition::NoneHeld,
+        }));
+    }
+    if prepared.is_err() || observer.route_changed() {
         watcher.abort(AbortReason::FocusMismatch, 0, None);
         return Err(DriverError::ObservedDispatchAborted(
             watcher.abort_decision().expect("route refusal"),

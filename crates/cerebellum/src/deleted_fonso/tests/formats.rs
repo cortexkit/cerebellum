@@ -1,0 +1,102 @@
+//! What a deletion does to each saved format. Whoever adds a format decides it
+//! here: does it have rows of one Fonso?
+
+use std::collections::BTreeMap;
+
+enum Then {
+    /// Rows of a Fonso, removed by this function.
+    Removed(&'static str),
+    /// Kept, because.
+    Kept(&'static str),
+}
+use Then::{Kept, Removed};
+
+const JOURNAL: &str = "a journal says what was done";
+const GRANTS: &str = "AgentGrants::remove_agent";
+
+const FORMATS: &[(&str, Then)] = &[
+    ("ability-grants", Removed("AbilityGrants::remove_agent")),
+    (
+        "ability-install-applied",
+        Kept("it names packages, not a Fonso"),
+    ),
+    (
+        "ability-install-pending",
+        Kept("it ends with the install that it belongs to, and changes only rows that exist"),
+    ),
+    (
+        "ability-install-withdrawn",
+        Removed("Reconciler::agent_removed"),
+    ),
+    (
+        "ability-use-ledger",
+        Kept("it says what Agents and Projects was told, and the next report clears it"),
+    ),
+    (
+        "agent-data-cuts",
+        Kept("it holds the steps of moves, which later steps are checked against"),
+    ),
+    ("agent-grants", Removed(GRANTS)),
+    ("app-approval-exceptions", Removed(GRANTS)),
+    ("audit-journal", Kept(JOURNAL)),
+    ("browser-journal-entry", Kept(JOURNAL)),
+    (
+        "browser-signed-in-domains",
+        Removed("SignedInDomains::remove_agent"),
+    ),
+    ("browser-standing-grants", Removed(GRANTS)),
+    ("call-records", Kept(JOURNAL)),
+    ("cingulate-raised", Removed("ConsentDesk::forget_agent")),
+    ("computer-grants", Removed(GRANTS)),
+    ("computer-journal-entry", Kept(JOURNAL)),
+    ("email-rules", Removed("email_rules::Store::remove_agent")),
+    ("launch-attestation", Kept(JOURNAL)),
+    ("launch-recovery-clear", Kept(JOURNAL)),
+    (
+        "mail-temporary-signature",
+        Kept("it names a signature that Apple Mail may still have, not a Fonso"),
+    ),
+    (
+        "open-app-launch-history",
+        Kept("it says how fast apps start, not for whom"),
+    ),
+    (
+        "private-content-marks",
+        Kept("old chats stay readable, and losing its mark makes one less careful"),
+    ),
+    (
+        "profile-custody-lock",
+        Removed("ProfileCustodyLocks::release_exact, right after the profile"),
+    ),
+    (
+        "profile-registry",
+        Removed("ProfileRegistry::delete_durable_for_good"),
+    ),
+    ("refusal-ring", Kept(JOURNAL)),
+    (
+        "restore-latency",
+        Kept("it says how long windows take to come back, not for whom"),
+    ),
+    (
+        "windows-profile-root-rebind-pending",
+        Kept("it is about the folder of all profiles"),
+    ),
+];
+
+#[test]
+fn every_saved_format_says_what_a_deletion_does_to_it() {
+    let release: BTreeMap<String, u64> = serde_json::from_str(include_str!(
+        "../../../../../scripts/release/readable-formats.json"
+    ))
+    .unwrap();
+    let saved: Vec<&str> = release.keys().map(String::as_str).collect();
+    let decided: Vec<&str> = FORMATS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        decided, saved,
+        "a format was added or removed: decide what the deletion of a Fonso does to it"
+    );
+    for (name, then) in FORMATS {
+        let (Removed(why) | Kept(why)) = then;
+        assert!(!why.is_empty(), "{name}");
+    }
+}

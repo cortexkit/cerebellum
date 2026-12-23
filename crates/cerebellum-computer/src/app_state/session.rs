@@ -30,7 +30,7 @@
 //! when it does.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
 
@@ -40,6 +40,7 @@ use super::render::{self, describe, is_session_ending_item, ObservedNode};
 use super::source::{ElementHandle, RawAppState, RawElement};
 use crate::platform::ProcessGrant;
 
+mod bar_menus;
 mod menu_press;
 #[cfg(feature = "desk-probe")]
 pub use menu_press::BesideDifference;
@@ -114,15 +115,30 @@ struct Entry {
     /// The outermost menu, or menu title, that holds this element.
     menu_top: Option<u64>,
     /// What the element says apart from its menu being open (see
-    /// [`menu_item_line`]); `None` outside a menu.
+    /// [`menu_item_line`]); `None` outside a menu and a menu bar.
     menu_line: Option<String>,
+    /// Where the element is in a menu bar; `None` for everything outside one.
+    bar_place: Option<BarPlace>,
+    /// The last read that saw the element showed its menu open.
+    open_menu: bool,
     /// A press on an item of this element's menu closed the menu, perhaps
     /// after the baseline read. The next read then says how the closed menu
     /// looks, which is no change, unless it shows the menu open again.
     menu_closed: bool,
 }
 
+/// An element of a menu bar, the bar itself included.
+#[derive(Debug, Clone, Copy)]
+struct BarPlace {
+    /// The element directly above it; `None` for the bar.
+    above: Option<u64>,
+}
+
 impl Entry {
+    fn is_menu_bar(&self) -> bool {
+        self.bar_place.is_some_and(|place| place.above.is_none())
+    }
+
     /// Whether this element's line in a new read is a change.
     fn differs_from(&self, element: &RawElement, signature: &str) -> bool {
         if self.menu_closed {
@@ -148,6 +164,10 @@ struct Session {
     /// The elements of every menu that held a pressed item since the last
     /// [`AppStateSessions::latest_before_batch`].
     pressed_menus: HashSet<u64>,
+    /// The menu bar as it was at that time.
+    batch_menus: bar_menus::BarMenus,
+    /// A pressed menu item has said something else since that time.
+    pressed_item_changed: bool,
 }
 
 impl Session {
@@ -198,6 +218,8 @@ impl Session {
                 selected_menu: false,
                 menu_top: None,
                 menu_line: None,
+                bar_place: None,
+                open_menu: false,
                 menu_closed: false,
             },
         );
@@ -557,6 +579,8 @@ impl AppStateSessions {
                 seen: None,
                 latest: None,
                 pressed_menus: HashSet::new(),
+                batch_menus: bar_menus::BarMenus::default(),
+                pressed_item_changed: false,
             });
         let session = state
             .sessions
@@ -589,6 +613,7 @@ impl AppStateSessions {
                             selected: context.selected_menu,
                             ancestors: &context.menu_ancestors,
                             top: context.menu_top,
+                            bar: context.bar_place.and_then(|place| place.above),
                         },
                     )
                 } else {
@@ -706,6 +731,7 @@ impl AppStateSessions {
                 selected_menu: entry.selected_menu,
                 menu_ancestors: entry.menu_ancestors.clone(),
                 menu_top: entry.menu_top,
+                bar_place: entry.bar_place,
             })
         };
         let before = self.latest(conversation_key, target);
@@ -1146,6 +1172,7 @@ struct ZoomRootContext {
     selected_menu: bool,
     menu_ancestors: Vec<u64>,
     menu_top: Option<u64>,
+    bar_place: Option<BarPlace>,
 }
 
 /// The menus an element of a read is inside.
@@ -1155,6 +1182,8 @@ struct MenuContext<'a> {
     selected: bool,
     ancestors: &'a [u64],
     top: Option<u64>,
+    /// The element directly above, when that is in a menu bar.
+    bar: Option<u64>,
 }
 
 fn replace_observed_node(
@@ -1249,7 +1278,14 @@ impl Walk<'_> {
                 .expect("numbered entry");
             entry.menu_ancestors = menus.ancestors.to_vec();
             entry.menu_top = menus.top;
-            entry.menu_line = menus.top.map(|_| menu_item_line(element));
+            entry.bar_place = if element.role.as_deref() == Some("AXMenuBar") {
+                Some(BarPlace { above: None })
+            } else {
+                menus.bar.map(|above| BarPlace { above: Some(above) })
+            };
+            entry.open_menu = menu_press::shows_open_menu(element);
+            entry.menu_line =
+                (menus.top.is_some() || entry.bar_place.is_some()).then(|| menu_item_line(element));
             entry.in_apple_menu = in_apple_menu;
             entry.is_apple_menu = is_apple_menu;
             entry.selected_menu = selected_menu;
@@ -1279,6 +1315,9 @@ impl Walk<'_> {
             number.filter(|_| menu_press::is_menu_part(element.role.as_deref().unwrap_or("")))
         });
 
+        let child_bar =
+            number.filter(|_| menus.bar.is_some() || element.role.as_deref() == Some("AXMenuBar"));
+
         let children: Vec<ObservedNode> = element
             .children
             .iter()
@@ -1295,6 +1334,7 @@ impl Walk<'_> {
                             && element.selected,
                         ancestors: &child_menus,
                         top: child_top,
+                        bar: child_bar,
                     },
                 )
             })

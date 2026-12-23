@@ -1772,6 +1772,17 @@ pub trait PlatformDriver {
         false
     }
 
+    /// A promise that every key this driver sends follows a focus check it made
+    /// itself while the app was in front. Only the native Windows driver can
+    /// make it, and only with it may a caller skip the check before the front.
+    #[cfg(windows)]
+    fn checks_focus_in_front() -> Option<windows::fronting::FocusCheckedInFront>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
     /// Install containment for a non-fronting wheel dispatch. A driver that
     /// cannot check it at the post must refuse, not silently ignore the guard.
     fn accept_global_scroll_guard(&mut self, _guard: GlobalScrollGuard) -> bool {
@@ -2242,6 +2253,22 @@ pub trait FrontedDispatchHooks: Send {
 
     #[cfg(windows)]
     fn windows_input_progress(&mut self, _progress: WindowsInputProgress) {}
+
+    /// The fields this conversation was told about, for input to an app that is
+    /// behind. None when the key can't enter or change text. Without an answer
+    /// no field is known, so nothing is sent.
+    ///
+    /// Only Windows hides the focus of an app that is behind, so this and
+    /// [`Self::input_field_found`] don't exist elsewhere.
+    #[cfg(windows)]
+    fn known_input_fields(&self) -> Option<Vec<crate::app_state::source::ElementHandle>> {
+        Some(Vec::new())
+    }
+
+    /// The field that had the focus once the app was in front.
+    #[cfg(windows)]
+    fn input_field_found(&mut self, _field: crate::app_state::source::ElementHandle) {}
+
     /// Opt in only for a needs-front bracket admitted under app-use authority.
     /// Takeover brackets keep their existing, process-only reserve.
     fn uses_needs_front_restore_predictor(&self) -> bool {

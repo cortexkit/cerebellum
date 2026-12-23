@@ -111,6 +111,7 @@ pub(super) fn input_failure_detail(object: &serde_json::Map<String, Value>) -> b
                         | "target_elevated"
                         | "secure_field_focused"
                         | "focus_unreadable"
+                        | "focus_not_known"
                         | "focus_changed"
                         | "caret_changed"
                         | "caret_unavailable"
@@ -207,6 +208,7 @@ fn apply_windows_input_result(
     {
         let outcome = match reason.as_str() {
             "secure_field_focused" | "focus_unreadable" => "secure_field_refused",
+            "focus_not_known" => super::windows_input_field::FOCUS_NOT_KNOWN,
             "person_active" => "state_changed_by_person",
             "observer_lost" => "observer_unavailable",
             "held_input_unconfirmed" => "held_state_unknown",
@@ -349,6 +351,71 @@ mod windows_result_tests {
             );
             validate_capability_result(capability, &super::super::synthetic_wire_envelope(reply))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn windows_unknown_focus_says_that_nothing_was_sent() {
+        for (restore, outcome) in [
+            (RestoreStatus::Restored, "focus_not_known"),
+            (
+                RestoreStatus::Failed {
+                    left_in_front: Some(200),
+                },
+                "restore_failed",
+            ),
+        ] {
+            let failure = cerebellum_computer::platform::process_event::SequencePostFailure {
+                posts_returned: 0,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: "focus_not_known".into(),
+                },
+                held_state: HeldStateDisposition::NoneHeld,
+            };
+            let bracket = BracketReport {
+                previous_frontmost: Some(100),
+                chunks: 1,
+                units_posted: 0,
+                posts_returned: 0,
+                generation_verifications: 0,
+                longest_fronted_interval_ms: 40,
+                slowest_unit_ms: 0,
+                slowest_restore_ms: 20,
+                restore,
+                stop: Some(BracketStop::PostFailed(failure.clone())),
+                waiting_out_slow_post: false,
+                waiting_out_slow_restore: false,
+                restore_calibrated: false,
+                restore_started_by_cutoff: false,
+            };
+            let refusal = DispatchError::SyntheticSequenceFailed {
+                posts_returned: 0,
+                refusal: failure.refusal,
+                held_state: failure.held_state,
+            };
+            assert_eq!(post_call_made(&refusal, Some(&bracket)), Some(false));
+            let mut reply =
+                refused_before_posting(dispatch_refusal_reply(&refusal, Some(&bracket)));
+            if outcome == "restore_failed" {
+                reply["outcome"] = json!(outcome);
+            }
+            apply_windows_input_result(
+                &mut reply,
+                false,
+                Some(WindowsInputProgress::default()),
+                Some(&bracket),
+            );
+            assert_eq!(reply["outcome"], outcome);
+            assert_eq!(reply["reason"], "focus_not_known");
+            assert_eq!(reply["effect_status"], "not_dispatched");
+            super::super::windows_input_field::name_in_reply(&mut reply, "the text field", false);
+            for capability in ["computer.type", "computer.keys"] {
+                validate_capability_result(
+                    capability,
+                    &super::super::synthetic_wire_envelope(reply.clone()),
+                )
+                .unwrap();
+            }
         }
     }
 

@@ -1,6 +1,10 @@
-//! Admission for the Windows routes backed by the native UIA and launch source.
+//! Which computer actions a Windows build serves: each needs the review keys of
+//! the code it runs through, and a process with ordinary rights.
 
 use crate::{computer::platform::WindowsElevation, ComputerCapabilityAdvertisementContext};
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) const STATE_ROWS: [&str; 2] = ["computer.read_state", "computer.list_apps"];
 pub(crate) const ELEMENT_ROWS: [&str; 3] = [
@@ -9,9 +13,35 @@ pub(crate) const ELEMENT_ROWS: [&str; 3] = [
     "computer.write_text",
 ];
 pub(crate) const LAUNCH_ROW: &str = "computer.open_app";
+pub(crate) const KEYBOARD_ROWS: [&str; 2] = ["computer.type", "computer.keys"];
+pub(crate) const POINTER_ROWS: [&str; 2] = ["computer.takeover_move", "computer.takeover_scroll"];
+/// Pointer actions that hold a mouse button down.
+pub(crate) const BUTTON_ROWS: [&str; 2] = ["computer.takeover_click", "computer.takeover_drag"];
+
+pub(crate) const BUTTON_RECOVERY_UNMEASURED: &str =
+    "windows recovery of a held mouse button unmeasured";
 
 pub(crate) fn is_row(name: &str) -> bool {
-    STATE_ROWS.contains(&name) || ELEMENT_ROWS.contains(&name) || name == LAUNCH_ROW
+    STATE_ROWS.contains(&name)
+        || ELEMENT_ROWS.contains(&name)
+        || name == LAUNCH_ROW
+        || is_input_row(name)
+}
+
+/// The rows that send real keyboard or mouse input.
+fn is_input_row(name: &str) -> bool {
+    KEYBOARD_ROWS.contains(&name) || is_takeover_row(name)
+}
+
+fn is_takeover_row(name: &str) -> bool {
+    POINTER_ROWS.contains(&name) || BUTTON_ROWS.contains(&name)
+}
+
+/// The rows that can bring an app forward for its input. While one of them is
+/// served, the module watches for the person's own input, and the same watch
+/// lets go of a key that a locked screen kept us from releasing.
+pub(crate) fn needs_person_watch(name: &str) -> bool {
+    name == "computer.press_element" || is_input_row(name)
 }
 
 /// Whether this build can authorize Windows app grants: it needs the reviewed
@@ -31,6 +61,7 @@ pub(crate) fn dispatchable_row(name: &str) -> Option<&str> {
         .then_some(name)
 }
 
+#[cfg(windows)]
 pub(crate) fn with_current_integrity(
     mut context: ComputerCapabilityAdvertisementContext,
 ) -> ComputerCapabilityAdvertisementContext {
@@ -38,42 +69,104 @@ pub(crate) fn with_current_integrity(
     context
 }
 
+/// The facts of this build that a row depends on beside the review keys.
+#[derive(Clone, Copy)]
+struct Build {
+    /// Whether `desk-check-only/` values count as review keys. A developer
+    /// binds them to try the rows on a real desktop; only a debug build accepts
+    /// them, so no shipped build can be opened with them.
+    counts_desk_check_keys: bool,
+    button_recovery_measured: bool,
+}
+
+impl Build {
+    fn this() -> Self {
+        Self {
+            counts_desk_check_keys: cfg!(any(test, debug_assertions)),
+            #[cfg(windows)]
+            button_recovery_measured:
+                cerebellum_computer::platform::windows::fronting::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED,
+            #[cfg(not(windows))]
+            button_recovery_measured: false,
+        }
+    }
+}
+
+/// Why `name` isn't served, or `None` when it is.
+///
+/// Whether the keyboard and mouse hooks can be installed right now is not asked
+/// here: the tool list must not depend on the state of the machine. A call
+/// that finds them missing is refused then.
 pub(crate) fn blocked(
     context: &ComputerCapabilityAdvertisementContext,
     name: &str,
 ) -> Option<&'static str> {
+    blocked_in(Build::this(), context, name)
+}
+
+fn blocked_in(
+    build: Build,
+    context: &ComputerCapabilityAdvertisementContext,
+    name: &str,
+) -> Option<&'static str> {
     let inputs = &context.inputs;
+    if BUTTON_ROWS.contains(&name) && !build.button_recovery_measured {
+        return Some(BUTTON_RECOVERY_UNMEASURED);
+    }
+    let reviews: [(bool, &'static str, Option<&str>, &'static str); 7] = [
+        (
+            true,
+            "windows_app_identity_review_revision",
+            inputs.windows_app_identity_review_revision.as_deref(),
+            "windows app identity review unbound",
+        ),
+        (
+            name == LAUNCH_ROW,
+            "windows_app_launch_review_revision",
+            inputs.windows_app_launch_review_revision.as_deref(),
+            "windows app launch review unbound",
+        ),
+        (
+            name != LAUNCH_ROW,
+            "windows_app_state_review_revision",
+            inputs.windows_app_state_review_revision.as_deref(),
+            "windows app state review unbound",
+        ),
+        (
+            ELEMENT_ROWS.contains(&name),
+            "windows_element_addressed_review_revision",
+            inputs.windows_element_addressed_review_revision.as_deref(),
+            "windows element-addressed review unbound",
+        ),
+        (
+            is_input_row(name),
+            "windows_fronting_review_revision",
+            inputs.windows_fronting_review_revision.as_deref(),
+            "windows fronting review unbound",
+        ),
+        (
+            is_input_row(name),
+            "windows_input_bracket_review_revision",
+            inputs.windows_input_bracket_review_revision.as_deref(),
+            "windows input bracket review unbound",
+        ),
+        (
+            is_takeover_row(name),
+            "windows_takeover_review_revision",
+            inputs.windows_takeover_review_revision.as_deref(),
+            "windows takeover review unbound",
+        ),
+    ];
     let bound = |gate, revision: Option<&str>| {
-        (cfg!(any(test, debug_assertions))
+        (build.counts_desk_check_keys
             || !revision.is_some_and(|value| value.starts_with("desk-check-only/")))
             && crate::release_attestation_bound(gate, revision)
     };
-    if !bound(
-        "windows_app_identity_review_revision",
-        inputs.windows_app_identity_review_revision.as_deref(),
-    ) {
-        Some("windows app identity review unbound")
-    } else if name == LAUNCH_ROW
-        && !bound(
-            "windows_app_launch_review_revision",
-            inputs.windows_app_launch_review_revision.as_deref(),
-        )
+    if let Some((_, _, _, reason)) = reviews
+        .into_iter()
+        .find(|(needed, gate, revision, _)| *needed && !bound(gate, *revision))
     {
-        Some("windows app launch review unbound")
-    } else if name != LAUNCH_ROW
-        && !bound(
-            "windows_app_state_review_revision",
-            inputs.windows_app_state_review_revision.as_deref(),
-        )
-    {
-        Some("windows app state review unbound")
-    } else if ELEMENT_ROWS.contains(&name)
-        && !bound(
-            "windows_element_addressed_review_revision",
-            inputs.windows_element_addressed_review_revision.as_deref(),
-        )
-    {
-        Some("windows element-addressed review unbound")
+        Some(reason)
     } else if cerebellum_computer::platform::validate_vocabulary_digests(&inputs.vocabulary_digests)
         .is_err()
     {

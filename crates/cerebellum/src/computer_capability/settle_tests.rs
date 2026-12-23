@@ -463,6 +463,7 @@ fn a_filtered_capped_diff_counts_omitted_changes_but_not_the_focus_footer() {
         Some(&SettledView {
             read,
             empty_diff: EmptyDiff::Confirmed,
+            open_wait: None,
         }),
         &StateView {
             text: Some("Dashboard".into()),
@@ -491,6 +492,7 @@ fn a_filtered_removed_line_keeps_the_pressed_element_change_warning() {
         Some(&SettledView {
             read,
             empty_diff: EmptyDiff::PressedElementChanged,
+            open_wait: None,
         }),
         &tab_filter(),
     );

@@ -7,13 +7,20 @@
 //! disk says that this may have happened, from before the signature is made
 //! until Mail was asked for its signatures and named none of ours.
 //!
+//! As long as the note exists and no call removes the text, a watch looks again
+//! every two minutes. While Mail is closed that look sends Mail nothing. Without
+//! a note there is no watch and no timer.
+//!
 //! This file knows nothing about Mail's events. The Mail commands bring the
 //! [`Remover`] that sends them.
 
 use std::{
     fs, io,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
+    },
     time::Duration,
 };
 
@@ -23,30 +30,52 @@ use tokio::{task::AbortHandle, time::Instant};
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("mail-temporary-signature", 1);
 pub(crate) const FILE: &str = "mail-temporary-signature.json";
 
-/// The tries after a call, counted from its end. The last one is late enough for
-/// a Mail that was busy. After it only a start, a withdrawal or the next call
-/// tries again, so that nothing asks Mail for ever.
-const TRIES: [Duration; 4] = [
+/// What `ck health` says while a text may be left. The product owner hasn't
+/// approved the wording yet.
+pub(crate) const HEALTH_MESSAGE: &str =
+    "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".";
+
+/// The first tries, counted from the end of a call, a start or a withdrawal.
+/// Mail may only have been busy for a moment.
+const SOON: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
     Duration::from_secs(2 * 60),
-    Duration::from_secs(10 * 60),
 ];
+/// The time between two later tries. They go on until the note is gone, because
+/// the person may open Mail, or let this program control it, at any time.
+const LATER: Duration = Duration::from_secs(2 * 60);
+/// A Mail that has just started may answer before it has loaded its signatures,
+/// so outside a call it has to name none twice, this long after each other.
+const ASK_AGAIN: Duration = Duration::from_secs(5);
 
 /// What came of one try.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Attempt {
-    /// Mail names no temporary signature any more.
+    /// The note is gone.
     Removed,
-    /// Mail doesn't run, was too slow, or still names one.
+    /// Mail names no temporary signature now. The note stays until Mail was
+    /// asked a second time.
+    NamedNone,
+    /// Mail doesn't run, was too slow, still names one, or macOS doesn't let
+    /// this program control it.
     Failed,
-    /// macOS doesn't let this program control Mail.
-    Refused,
 }
 
 /// Deletes the temporary signatures of a running Mail. It blocks, never starts
-/// Mail, and calls [`Leftovers::confirm`] with what Mail names afterwards.
-pub(crate) type Remover = Arc<dyn Fn(&Leftovers) -> Attempt + Send + Sync>;
+/// Mail and never makes macOS ask the person for permission. The flag says that
+/// Mail named none a few seconds ago. Only then may it call
+/// [`Leftovers::confirm`] for a Mail that names none.
+pub(crate) type Remover = Arc<dyn Fn(&Leftovers, bool) -> Attempt + Send + Sync>;
+
+/// Whose text may still be in Mail when a call has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Remains {
+    /// The text of this call.
+    Own,
+    /// Only the text of an earlier call.
+    Earlier,
+}
 
 enum Note {
     /// For stores that aren't the person's.
@@ -105,23 +134,42 @@ impl Note {
     }
 }
 
+struct Name {
+    name: String,
+    /// The call that uses it hasn't ended, so it isn't left behind yet.
+    in_use: bool,
+}
+
 struct State {
     note: Note,
     /// How many calls may still make a signature. The note stays for them,
     /// although Mail names none yet.
     expected: usize,
-    /// The names this process used and Mail may still have.
-    names: Vec<String>,
-    /// macOS refused control of Mail, so no try can succeed. A call that gets
-    /// as far as making a message shows that it no longer refuses.
-    refused: bool,
-    /// The tries after the last call.
-    tries: Option<AbortHandle>,
+    /// The names that this process used or that Mail named, and that Mail may
+    /// still have.
+    names: Vec<Name>,
+    /// An earlier run of the module left the note, and Mail hasn't said since
+    /// what it still has.
+    unchecked: bool,
+    /// The task that tries again until the note is gone.
+    watch: Option<AbortHandle>,
+}
+
+impl State {
+    fn stop_watch(&mut self) {
+        if let Some(watch) = self.watch.take() {
+            watch.abort();
+        }
+    }
 }
 
 pub(crate) struct Leftovers {
     state: Mutex<State>,
     remover: OnceLock<Remover>,
+    /// Whether there is a note that isn't only there for a call that still
+    /// runs. The health report reads this, because it must not wait for a lock
+    /// or for the disk.
+    left_behind: AtomicBool,
 }
 
 impl Default for Leftovers {
@@ -132,15 +180,17 @@ impl Default for Leftovers {
 
 impl Leftovers {
     fn new(note: Note) -> Self {
+        let exists = note.exists();
         Self {
             state: Mutex::new(State {
                 note,
                 expected: 0,
                 names: Vec::new(),
-                refused: false,
-                tries: None,
+                unchecked: exists,
+                watch: None,
             }),
             remover: OnceLock::new(),
+            left_behind: AtomicBool::new(exists),
         }
     }
 
@@ -172,6 +222,12 @@ impl Leftovers {
         self.state().note.exists()
     }
 
+    /// Whether an email's text may be left in Mail and no running call will
+    /// remove it.
+    pub(crate) fn left_behind(&self) -> bool {
+        self.left_behind.load(Ordering::Relaxed)
+    }
+
     /// Write the note for a call that is going to make a signature. Until the
     /// returned value is dropped, nothing removes it. An error means that the
     /// note may be lost in a crash, and the call must make nothing in Mail.
@@ -179,88 +235,161 @@ impl Leftovers {
         let mut state = self.state();
         state.note.write()?;
         state.expected += 1;
-        state.refused = false;
         Ok(Expected(Arc::clone(self)))
     }
 
     /// A signature with this name is about to be made.
     pub(crate) fn making(&self, name: &str) {
-        self.state().names.push(name.to_owned());
+        self.state().names.push(Name {
+            name: name.to_owned(),
+            in_use: true,
+        });
     }
 
     /// Mail never got the event that makes the signature with this name.
     pub(crate) fn never_made(&self, name: &str) {
-        self.state().names.retain(|other| other != name);
+        self.state().names.retain(|other| other.name != name);
     }
 
     /// Take over what Mail names now: `left` are the temporary signatures among
     /// its names. Says whether the note is gone, which needs that there is none.
     pub(crate) fn confirm(&self, left: &[String]) -> bool {
         let mut state = self.state();
-        state.names.retain(|name| left.contains(name));
+        state.unchecked = false;
+        state.names.retain(|known| left.contains(&known.name));
+        for name in left {
+            if !state.names.iter().any(|known| known.name == *name) {
+                state.names.push(Name {
+                    name: name.clone(),
+                    in_use: false,
+                });
+            }
+        }
         if left.is_empty() && state.expected == 0 && state.note.exists() {
             let _ = state.note.remove();
         }
-        !state.note.exists()
-    }
-
-    /// Whether the signature with this name may still be in Mail.
-    pub(crate) fn may_remain(&self, name: &str) -> bool {
-        self.state().names.iter().any(|other| other == name)
-    }
-
-    /// Try once more now, without letting the caller wait. For the module's
-    /// start and for a withdrawal of the person's permission.
-    pub(crate) fn try_now(self: &Arc<Self>) {
-        if self.remover.get().is_some() {
-            let this = Arc::clone(self);
-            drop(tokio::task::spawn_blocking(move || this.attempt()));
+        let gone = !state.note.exists();
+        if gone {
+            self.nothing_left(&mut state);
         }
+        gone
     }
 
-    /// Try again some time after a call, if the note is still there. The tries
-    /// of an earlier call end.
-    pub(crate) fn try_later(self: &Arc<Self>) {
+    fn nothing_left(&self, state: &mut State) {
+        state.unchecked = false;
+        state.stop_watch();
+        self.left_behind.store(false, Ordering::Relaxed);
+    }
+
+    /// A call has ended, and `name` is the signature it made, if it got that
+    /// far. Says what may still be in Mail, and sees to it that it doesn't stay
+    /// there.
+    pub(crate) fn call_ended(self: &Arc<Self>, name: Option<&str>) -> Option<Remains> {
+        let remains = {
+            let mut state = self.state();
+            let exists = state.note.exists();
+            // The names in use belong to other calls, which remove them.
+            let earlier =
+                exists && (state.unchecked || state.names.iter().any(|known| !known.in_use));
+            let own = state
+                .names
+                .iter_mut()
+                .find(|known| Some(known.name.as_str()) == name);
+            let remains = match own {
+                Some(own) => {
+                    own.in_use = false;
+                    Some(Remains::Own)
+                }
+                None => earlier.then_some(Remains::Earlier),
+            };
+            if exists && (state.expected == 0 || remains.is_some()) {
+                self.left_behind.store(true, Ordering::Relaxed);
+            }
+            remains
+        };
+        self.watch(false);
+        remains
+    }
+
+    /// Try now and again later, without letting the caller wait. For the
+    /// module's start and for a withdrawal of the person's permission.
+    pub(crate) fn try_now(self: &Arc<Self>) {
+        self.watch(true);
+    }
+
+    /// Try until the note is gone, if there is one. This replaces an earlier
+    /// watch, whose next try may be two minutes away.
+    fn watch(self: &Arc<Self>, now: bool) {
         let mut state = self.state();
+        state.stop_watch();
         if self.remover.get().is_none() || !state.note.exists() {
             return;
         }
         let this = Arc::clone(self);
-        let ended = Instant::now();
-        let tries = tokio::spawn(async move {
-            for after in TRIES {
-                tokio::time::sleep_until(ended + after).await;
-                let this = Arc::clone(&this);
-                if let Ok(true) | Err(_) = tokio::task::spawn_blocking(move || this.attempt()).await
-                {
+        let from = Instant::now();
+        let watch = tokio::spawn(async move {
+            if now && this.attempt().await {
+                return;
+            }
+            for after in SOON {
+                tokio::time::sleep_until(from + after).await;
+                if this.attempt().await {
+                    return;
+                }
+            }
+            loop {
+                tokio::time::sleep(LATER).await;
+                if this.attempt().await {
                     return;
                 }
             }
         });
-        if let Some(earlier) = state.tries.replace(tries.abort_handle()) {
-            earlier.abort();
-        }
+        state.watch = Some(watch.abort_handle());
     }
 
-    /// One try. Returns whether another one would be of no use.
-    fn attempt(&self) -> bool {
+    /// One try. Says whether the note is gone.
+    async fn attempt(self: &Arc<Self>) -> bool {
+        // A question that finds a text and deletes it isn't the second "none",
+        // so a third one follows. More would not end if another device of the
+        // person kept putting the text back.
+        for named_none in [false, true, true] {
+            if named_none {
+                // Calls can use Mail meanwhile: nothing is locked now.
+                tokio::time::sleep(ASK_AGAIN).await;
+            }
+            let this = Arc::clone(self);
+            let tried = tokio::task::spawn_blocking(move || this.ask_mail(named_none)).await;
+            match tried {
+                Ok(Attempt::Removed) => return true,
+                Ok(Attempt::NamedNone) => {}
+                Ok(Attempt::Failed) | Err(_) => return false,
+            }
+        }
+        false
+    }
+
+    fn ask_mail(&self, named_none: bool) -> Attempt {
         let Some(remover) = self.remover.get() else {
-            return true;
+            return Attempt::Failed;
         };
         {
-            let state = self.state();
-            if state.refused || !state.note.exists() {
-                return true;
+            let mut state = self.state();
+            if !state.note.exists() {
+                self.nothing_left(&mut state);
+                return Attempt::Removed;
             }
         }
-        match remover(self) {
-            Attempt::Removed => true,
-            Attempt::Failed => false,
-            Attempt::Refused => {
-                self.state().refused = true;
-                true
-            }
-        }
+        remover(self, named_none)
+    }
+
+    /// Whether a watch, and so a timer, exists.
+    #[cfg(test)]
+    pub(crate) fn watches(&self) -> bool {
+        let state = self.state();
+        state
+            .watch
+            .as_ref()
+            .is_some_and(|watch| !watch.is_finished())
     }
 }
 

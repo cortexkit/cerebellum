@@ -22,6 +22,8 @@ pub(super) struct ProcessState {
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     catalog_commit: Option<String>,
+    /// Agents that no longer exist. No row is saved for them.
+    ended: BTreeSet<String>,
     /// Pairs whose "off" notice is still owed because their withdrawal hasn't
     /// been confirmed, with the generation of the latest one. This is evidence
     /// for notices, not for authority or for confirming durability, so changing
@@ -40,6 +42,7 @@ impl ProcessState {
             removal_epochs: BTreeMap::new(),
             removal_owed: BTreeMap::new(),
             catalog_commit: None,
+            ended: BTreeSet::new(),
             unconfirmed_revokes: BTreeMap::new(),
             offers: turn_on::Offers::default(),
             invocations: BTreeMap::new(),
@@ -82,6 +85,17 @@ impl ProcessState {
 
     pub(super) fn removal_owed(&self, ability: &str) -> bool {
         self.removal_owed.contains_key(ability)
+    }
+
+    /// Refuse every later row of an agent that no longer exists, and drop its
+    /// open turn-on offers.
+    pub(super) fn end_agent(&mut self, agent: &str) {
+        self.ended.insert(agent.to_owned());
+        self.offers.remove_agent(agent);
+    }
+
+    pub(super) fn ended(&self, agent: &str) -> bool {
+        self.ended.contains(agent)
     }
 
     pub(super) fn catalog_commit(&self) -> Option<&str> {

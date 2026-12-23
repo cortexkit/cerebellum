@@ -78,6 +78,16 @@ impl Consumer {
         }
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn opener(&self) -> &dyn route::CatalogOpener {
+        self.opener.as_ref()
+    }
+
+    /// Changes when a Fonso may have been deleted, see [`crate::deleted_fonso`].
+    pub(crate) fn registry_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.triggers.registry_changes()
+    }
+
     pub(crate) fn installations(&self) -> Option<&reconcile::Reconciler> {
         self.installations.as_deref()
     }

@@ -624,6 +624,25 @@ pub(super) fn dock_overlay_window(
     Ok(id.map(|id| (id, display)))
 }
 
+/// The level of the mouse pointer's window (`kCGCursorWindowLevel`).
+const POINTER_LEVEL: f64 = 2_147_483_630.0;
+/// Holds the window server's program, on a part of the disk only macOS writes.
+const WINDOW_SERVER_FRAMEWORK: &str = "/System/Library/PrivateFrameworks/SkyLight.framework";
+
+/// Whether a listed window is the person's mouse pointer. An app can put a
+/// window of its own at the same level, so the owner has to be the window
+/// server's program.
+fn is_mouse_pointer(
+    level: Option<f64>,
+    owner: Option<u32>,
+    program: impl FnOnce(u32) -> Option<std::path::PathBuf>,
+) -> bool {
+    level == Some(POINTER_LEVEL)
+        && owner.and_then(program).is_some_and(|program| {
+            program.starts_with(WINDOW_SERVER_FRAMEWORK) && program.ends_with("WindowServer")
+        })
+}
+
 fn cursor_windows_from(
     windows: &WindowDictionaries,
 ) -> Option<Vec<crate::window_visibility::Window>> {
@@ -676,9 +695,14 @@ fn cursor_windows_from(
                 .map(|v| v as u32)
         };
         entries.push(Window {
-            cursor_picture: cursor_pid.is_some()
+            cursor_picture: (cursor_pid.is_some()
                 && identifier("kCGWindowOwnerPID") == cursor_pid
-                && number("kCGWindowLayer").is_some_and(|layer| layer != 0.0),
+                && number("kCGWindowLayer").is_some_and(|layer| layer != 0.0))
+                || is_mouse_pointer(
+                    number("kCGWindowLayer"),
+                    identifier("kCGWindowOwnerPID"),
+                    |pid| crate::process_executable_path(pid).ok().flatten(),
+                ),
             id: identifier("kCGWindowNumber"),
             pid: identifier("kCGWindowOwnerPID"),
             bounds,
@@ -942,6 +966,25 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn only_the_window_server_s_own_pointer_window_is_the_mouse_pointer() {
+        let server = |_| {
+            Some(
+                std::path::Path::new(WINDOW_SERVER_FRAMEWORK)
+                    .join("Versions/A/Resources/WindowServer"),
+            )
+        };
+        let app = |_| Some("/Applications/App.app/Contents/MacOS/WindowServer".into());
+        assert!(is_mouse_pointer(Some(POINTER_LEVEL), Some(7), server));
+        assert!(!is_mouse_pointer(Some(POINTER_LEVEL), Some(7), app));
+        assert!(!is_mouse_pointer(Some(POINTER_LEVEL), Some(7), |_| None));
+        assert!(!is_mouse_pointer(Some(POINTER_LEVEL), None, server));
+        // The menu bar is a window of the same program.
+        for level in [Some(24.0), Some(POINTER_LEVEL + 1.0), None] {
+            assert!(!is_mouse_pointer(level, Some(7), server), "{level:?}");
+        }
     }
 
     fn rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {

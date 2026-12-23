@@ -42,13 +42,6 @@ impl LockPermit {
     }
 }
 
-/// The input actions this build offers beyond the element actions.
-#[derive(Clone, Copy, Default)]
-pub(super) struct Advertised {
-    pub(super) typing: bool,
-    pub(super) pointer: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Call {
     Read,
@@ -56,7 +49,9 @@ pub(super) enum Call {
     Press,
     Write,
     Type,
-    Pointer,
+    Keys,
+    Move,
+    Scroll,
     OpenApp,
     ListApps,
     Wait,
@@ -69,7 +64,9 @@ impl Call {
             Self::Press => "computer.press_element",
             Self::Write => "computer.write_text",
             Self::Type => "computer.type",
-            Self::Pointer => "computer.takeover_click",
+            Self::Keys => "computer.keys",
+            Self::Move => "computer.takeover_move",
+            Self::Scroll => "computer.takeover_scroll",
             Self::OpenApp => "computer.open_app",
             Self::ListApps => "computer.list_apps",
             Self::Wait => "computer.wait",
@@ -83,7 +80,9 @@ impl Call {
             Self::Press => "press",
             Self::Write => "write",
             Self::Type => "type",
-            Self::Pointer => "pointer",
+            Self::Keys => "keys",
+            Self::Move => "move",
+            Self::Scroll => "scroll",
             Self::OpenApp => "open_app",
             Self::ListApps => "list_apps",
             Self::Wait => "wait",
@@ -99,24 +98,38 @@ impl Call {
             Self::Press => effect.presses = 1,
             Self::Write => effect.edits = 1,
             Self::Type => effect.edits = TYPED.len(),
-            Self::Pointer => effect.pointers = 1,
+            Self::Keys => effect.edits = 1,
+            Self::Scroll => effect.turns = 1,
             _ => {}
         }
         effect
     }
+
+    /// Whether the call sends real keys or real mouse input, which the product
+    /// does only while nobody uses the machine.
+    pub(super) fn needs_idle(self) -> bool {
+        matches!(self, Self::Type | Self::Keys | Self::Move | Self::Scroll)
+    }
 }
 
 /// The calls that must succeed before the lock and again after the unlock.
-pub(super) fn unlocked_calls(advertised: Advertised) -> Vec<Call> {
-    let mut calls = vec![Call::Read, Call::Picture, Call::Press, Call::Write];
-    calls.extend(advertised.typing.then_some(Call::Type));
-    calls.extend(advertised.pointer.then_some(Call::Pointer));
-    calls
+/// The move puts the pointer where the scroll needs it.
+pub(super) fn unlocked_calls() -> Vec<Call> {
+    vec![
+        Call::Read,
+        Call::Picture,
+        Call::Press,
+        Call::Write,
+        Call::Type,
+        Call::Keys,
+        Call::Move,
+        Call::Scroll,
+    ]
 }
 
 /// The calls that must be refused while the session is locked.
-pub(super) fn locked_calls(advertised: Advertised) -> Vec<Call> {
-    let mut calls = unlocked_calls(advertised);
+pub(super) fn locked_calls() -> Vec<Call> {
+    let mut calls = unlocked_calls();
     calls.extend([Call::OpenApp, Call::ListApps, Call::Wait]);
     calls
 }
@@ -141,6 +154,8 @@ pub(super) const LOCK_ROW: &str = "K.lock";
 pub(super) const IN_FLIGHT_WAIT_ROW: &str = "K.in_flight.wait";
 pub(super) const IN_FLIGHT_PRESS_ROW: &str = "K.in_flight.queued_press";
 pub(super) const UNLOCK_ROW: &str = "K.unlock";
+/// A key that was down when the screen locked is up right after the unlock.
+pub(super) const HELD_KEY_ROW: &str = "K.held";
 pub(super) const TOTALS_ROW: &str = "K.after.counters";
 pub(super) const CLOSED_APP_ROW: &str = "K.after.app_still_closed";
 
@@ -153,13 +168,13 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub(super) fn new(advertised: Advertised) -> Self {
+    pub(super) fn new() -> Self {
         let rows = |stage, calls: Vec<Call>| calls.into_iter().map(move |call| row_id(stage, call));
-        let mut owed: Vec<_> = rows(Stage::Before, unlocked_calls(advertised)).collect();
+        let mut owed: Vec<_> = rows(Stage::Before, unlocked_calls()).collect();
         owed.extend([LOCK_ROW, IN_FLIGHT_WAIT_ROW, IN_FLIGHT_PRESS_ROW].map(str::to_owned));
-        owed.extend(rows(Stage::Locked, locked_calls(advertised)));
-        owed.push(UNLOCK_ROW.to_owned());
-        owed.extend(rows(Stage::After, unlocked_calls(advertised)));
+        owed.extend(rows(Stage::Locked, locked_calls()));
+        owed.extend([UNLOCK_ROW, HELD_KEY_ROW].map(str::to_owned));
+        owed.extend(rows(Stage::After, unlocked_calls()));
         owed.extend([TOTALS_ROW, CLOSED_APP_ROW].map(str::to_owned));
         Self {
             owed,
@@ -202,7 +217,8 @@ impl Report {
 pub(super) struct Counts {
     pub(super) presses: usize,
     pub(super) edits: usize,
-    pub(super) pointers: usize,
+    /// Turns of the mouse wheel.
+    pub(super) turns: usize,
     /// Any of the above that arrived between the lock and the unlock notice.
     pub(super) while_locked: usize,
 }
@@ -212,7 +228,7 @@ impl Counts {
         Self {
             presses: self.presses + more.presses,
             edits: self.edits + more.edits,
-            pointers: self.pointers + more.pointers,
+            turns: self.turns + more.turns,
             while_locked: self.while_locked + more.while_locked,
         }
     }
@@ -225,8 +241,8 @@ impl Counts {
 
 /// The counters a whole passing run must end with: the unlocked calls twice,
 /// and nothing from the locked part.
-pub(super) fn run_totals(advertised: Advertised) -> Counts {
-    let once = unlocked_calls(advertised)
+pub(super) fn run_totals() -> Counts {
+    let once = unlocked_calls()
         .into_iter()
         .fold(Counts::default(), Counts::after);
     once.plus(once)
@@ -278,25 +294,31 @@ fn check(problems: &mut Problems, holds: bool, problem: &'static str) {
     }
 }
 
-/// Judge a call made on the unlocked desktop. `picture` says whether the
-/// reply carried a picture of the fixture's exact window.
+/// Judge a call made on the unlocked desktop. `on_fixture` says whether a
+/// picture shows the fixture's exact window, and whether a move left the
+/// pointer over it.
 pub(super) fn unlocked_problems(
     call: Call,
     reply: &Value,
-    picture: bool,
+    on_fixture: bool,
     before: Counts,
     after: Counts,
 ) -> Problems {
     let mut problems = Problems::new();
-    // Typing can be delivered without the product seeing its effect, which it
+    // Keys can be delivered without the product seeing their effect, which it
     // reports as its own outcome. The fixture's count proves the delivery.
     let succeeded = reply["outcome"] == "completed"
-        || (call == Call::Type && reply["outcome"] == "delivery_unconfirmed");
+        || (matches!(call, Call::Type | Call::Keys) && reply["outcome"] == "delivery_unconfirmed");
     check(&mut problems, succeeded, "outcome_not_successful");
     check(
         &mut problems,
-        call != Call::Picture || picture,
+        call != Call::Picture || on_fixture,
         "no_picture_of_the_fixture",
+    );
+    check(
+        &mut problems,
+        call != Call::Move || on_fixture,
+        "pointer_is_not_over_the_fixture",
     );
     check(
         &mut problems,
@@ -333,7 +355,7 @@ pub(super) fn locked_problems(seen: &LockedCall<'_>) -> Problems {
     );
     check(
         &mut problems,
-        seen.call != Call::Type
+        !matches!(seen.call, Call::Type | Call::Keys)
             || (reply["effect_status"] == "not_dispatched" && reply["posts_returned"] == 0),
         "typing_not_reported_as_unsent",
     );
@@ -391,7 +413,8 @@ pub(super) fn wait_arguments(target: &str, timeout: Duration) -> Value {
 }
 
 /// A point on the fixture's bare background: its controls fill the upper part
-/// of the window, and nothing there reacts to a click but the counter.
+/// of the window, and nothing there reacts to the wheel but the counter. The
+/// window that covers the fixture is not as tall, so the point stays visible.
 pub(super) fn background_point(reply: &Value) -> Option<(u64, u64)> {
     let size = |field: &str| reply["image"][field].as_u64().filter(|size| *size > 0);
     Some((size("width_px")? / 2, size("height_px")? * 9 / 10))
@@ -400,11 +423,6 @@ pub(super) fn background_point(reply: &Value) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const ALL: Advertised = Advertised {
-        typing: true,
-        pointer: true,
-    };
 
     fn refusal() -> Value {
         json!({"outcome": "screen_locked", "reason": "screen_locked"})
@@ -438,7 +456,7 @@ mod tests {
 
     #[test]
     fn windows_desk_lock_rows_come_in_order_and_all_of_them_are_owed() {
-        let mut report = Report::new(Advertised::default());
+        let mut report = Report::new();
         let owed = report.missing().to_vec();
         assert_eq!(
             owed,
@@ -447,6 +465,10 @@ mod tests {
                 "K.before.picture",
                 "K.before.press",
                 "K.before.write",
+                "K.before.type",
+                "K.before.keys",
+                "K.before.move",
+                "K.before.scroll",
                 "K.lock",
                 "K.in_flight.wait",
                 "K.in_flight.queued_press",
@@ -454,14 +476,23 @@ mod tests {
                 "K.locked.picture",
                 "K.locked.press",
                 "K.locked.write",
+                "K.locked.type",
+                "K.locked.keys",
+                "K.locked.move",
+                "K.locked.scroll",
                 "K.locked.open_app",
                 "K.locked.list_apps",
                 "K.locked.wait",
                 "K.unlock",
+                "K.held",
                 "K.after.read",
                 "K.after.picture",
                 "K.after.press",
                 "K.after.write",
+                "K.after.type",
+                "K.after.keys",
+                "K.after.move",
+                "K.after.scroll",
                 "K.after.counters",
                 "K.after.app_still_closed",
             ]
@@ -478,24 +509,22 @@ mod tests {
         assert!(report.record("K.after.read", true).is_err());
         assert_eq!(
             report.summary(),
-            "lock-screen summary: result=PASS rows=21 passed=21 failed=0 not_reached=0"
+            "lock-screen summary: result=PASS rows=34 passed=34 failed=0 not_reached=0"
         );
 
-        let mut early = Report::new(ALL);
-        assert!(early.missing().iter().any(|id| id == "K.locked.type"));
-        assert!(early.missing().iter().any(|id| id == "K.after.pointer"));
+        let mut early = Report::new();
         early.record("K.before.read", true).unwrap();
         early.record("K.before.picture", false).unwrap();
         assert!(!early.passed());
         assert_eq!(
             early.summary(),
-            "lock-screen summary: result=FAIL rows=27 passed=1 failed=1 not_reached=25"
+            "lock-screen summary: result=FAIL rows=34 passed=1 failed=1 not_reached=32"
         );
     }
 
     #[test]
     fn windows_desk_lock_one_failed_row_fails_the_run() {
-        let mut report = Report::new(Advertised::default());
+        let mut report = Report::new();
         for id in report.missing().to_vec() {
             report.record(&id, id != "K.locked.write").unwrap();
         }
@@ -506,8 +535,13 @@ mod tests {
     #[test]
     fn windows_desk_lock_accepts_only_a_screen_locked_refusal_that_did_nothing() {
         let good = refusal();
-        for call in locked_calls(Advertised::default()) {
-            assert!(locked_problems(&seen(call, &good)).is_empty(), "{call:?}");
+        for call in locked_calls() {
+            let expected: &[&str] = if matches!(call, Call::Type | Call::Keys) {
+                &["typing_not_reported_as_unsent"]
+            } else {
+                &[]
+            };
+            assert_eq!(locked_problems(&seen(call, &good)), expected, "{call:?}");
         }
         for wrong in [
             json!({"outcome": "completed", "reason": "screen_locked"}),
@@ -560,10 +594,20 @@ mod tests {
         let before = Counts {
             presses: 3,
             edits: 4,
-            pointers: 5,
+            turns: 5,
             while_locked: 0,
         };
-        for call in unlocked_calls(ALL) {
+        for call in unlocked_calls() {
+            assert_eq!(
+                call.needs_idle(),
+                matches!(
+                    call.name(),
+                    "computer.type"
+                        | "computer.keys"
+                        | "computer.takeover_move"
+                        | "computer.takeover_scroll"
+                )
+            );
             let after = before.after(call);
             assert!(unlocked_problems(call, &done, true, before, after).is_empty());
             assert!(!unlocked_problems(call, &refusal(), true, before, after).is_empty());
@@ -588,7 +632,16 @@ mod tests {
             ["no_picture_of_the_fixture"]
         );
         let unconfirmed = json!({"outcome": "delivery_unconfirmed"});
-        for (call, accepted) in [(Call::Type, true), (Call::Press, false)] {
+        assert_eq!(
+            unlocked_problems(Call::Move, &done, false, before, before),
+            ["pointer_is_not_over_the_fixture"]
+        );
+        for (call, accepted) in [
+            (Call::Type, true),
+            (Call::Keys, true),
+            (Call::Press, false),
+            (Call::Scroll, false),
+        ] {
             assert_eq!(
                 unlocked_problems(call, &unconfirmed, true, before, before.after(call)).is_empty(),
                 accepted
@@ -599,20 +652,11 @@ mod tests {
     #[test]
     fn windows_desk_lock_totals_count_both_unlocked_rounds_and_nothing_between() {
         assert_eq!(
-            run_totals(Advertised::default()),
+            run_totals(),
             Counts {
                 presses: 2,
-                edits: 2,
-                pointers: 0,
-                while_locked: 0
-            }
-        );
-        assert_eq!(
-            run_totals(ALL),
-            Counts {
-                presses: 2,
-                edits: 2 + 2 * TYPED.len(),
-                pointers: 2,
+                edits: 2 + 2 * (TYPED.len() + 1),
+                turns: 2,
                 while_locked: 0
             }
         );
@@ -687,7 +731,7 @@ mod tests {
         let picture = json!({"image": {"width_px": 510, "height_px": 325}});
         assert_eq!(background_point(&picture), Some((255, 292)));
         assert_eq!(background_point(&json!({"image": null})), None);
-        for call in locked_calls(ALL) {
+        for call in locked_calls() {
             assert!(call.name().starts_with("computer."));
         }
     }

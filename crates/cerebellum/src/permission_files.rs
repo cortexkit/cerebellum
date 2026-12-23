@@ -202,9 +202,14 @@ fn remember_open(root: &Path, entry: &Path) -> io::Result<()> {
     use std::io::Write;
 
     let name = entry.strip_prefix(root).unwrap_or(Path::new(""));
-    let temporary = root.join(format!(".{WERE_OPEN_FILE}.{}.tmp", std::process::id()));
-    // Left by a process that had the same id and stopped halfway.
-    let _ = std::fs::remove_file(&temporary);
+    // Random, because the account that this record warns about can still write
+    // here: with a folder under a name it can guess it would stop the record.
+    let mut random = [0_u8; 16];
+    getrandom::getrandom(&mut random).map_err(io::Error::other)?;
+    let temporary = root.join(format!(
+        ".{WERE_OPEN_FILE}.{:032x}.tmp",
+        u128::from_ne_bytes(random)
+    ));
     let written = (|| {
         let mut file = private_fs::create_new_file(&temporary)?;
         file.write_all(name.to_string_lossy().as_bytes())?;

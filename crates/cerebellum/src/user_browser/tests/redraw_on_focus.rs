@@ -439,7 +439,7 @@ async fn a_renamed_button_is_not_clicked() {
     })
     .await;
     let reply = page.stop().await;
-    page.refused(&reply, "Take a snapshot and click the new one.");
+    page.refused(&reply, "The page removed this button");
 }
 
 #[tokio::test]

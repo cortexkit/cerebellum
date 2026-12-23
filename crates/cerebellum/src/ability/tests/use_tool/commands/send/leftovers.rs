@@ -8,7 +8,7 @@ use crate::{
     mail_leftovers::{Leftovers, FILE},
 };
 use cortexkit_test_support::ScratchDir;
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::atomic::AtomicBool};
 
 const COMMANDS: [&str; 2] = ["create_draft", "send"];
 /// The name of a signature that an earlier run of the module left.
@@ -33,6 +33,48 @@ impl Module {
         Self { f, home }
     }
 
+    /// The next run of a module that ended while its text was in Mail.
+    async fn after_a_crash(fake: &Fake) -> Self {
+        let ended = Self::new(fake).await;
+        ended.crashed(fake);
+        let mut f = rig_for(fake, false);
+        let management = Arc::get_mut(&mut f.planes.management).unwrap();
+        // The person's rules are on disk, too.
+        management.email_rules = Store::isolated_disk(ended.journal().join(RULES));
+        management.email_rules.leftovers.connect(fake.remover());
+        Self {
+            f,
+            home: ended.home,
+        }
+    }
+
+    /// Leave what a crash leaves: the text in Mail and the note.
+    fn crashed(&self, fake: &Fake) {
+        fake.add_signature(OLD);
+        std::fs::write(self.journal().join(FILE), NOTE).unwrap();
+    }
+
+    fn leftovers(&self) -> &Arc<Leftovers> {
+        &self.f.planes.management.email_rules.leftovers
+    }
+
+    /// Whether `ck health` says that a text may be left.
+    fn health_says_so(&self) -> bool {
+        let planes = &self.f.planes;
+        let crate::ModuleControlResponse::HealthCheck { status, detail, .. } =
+            crate::control::health_report(&planes.health, &planes.routes, Some(planes))
+        else {
+            panic!("expected a health report");
+        };
+        let sentence =
+            "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".";
+        let said = detail.is_some_and(|detail| detail.contains(sentence));
+        if said {
+            assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        }
+        said
+    }
+
     fn journal(&self) -> PathBuf {
         self.home.join("journal")
     }
@@ -49,20 +91,33 @@ impl Module {
     }
 
     async fn call(&self, action: &str) -> Value {
-        wire_call(&self.f, command(action, SEND, "", Some("leftovers")))
+        self.call_with_key(action, "leftovers").await
+    }
+
+    /// A call with the key of an earlier one only gets that one's reply again.
+    async fn call_with_key(&self, action: &str, key: &str) -> Value {
+        wire_call(&self.f, command(action, SEND, "", Some(key)))
             .await
             .1
     }
 
     /// Wait for a try that runs now. This takes milliseconds of the simulated
-    /// time, so none of the later tries can be the one that did it.
+    /// time, so none of the later tries can be the one that did it. The note
+    /// goes when Mail has named none for the second time. That takes twice as
+    /// long when a call ends in between, because the tries begin again then.
     async fn cleaned_up_now(&self, fake: &Fake) {
         let started = Instant::now();
-        while self.note().is_some() {
+        while !fake.signatures().is_empty() {
             assert!(started.elapsed() < Duration::from_secs(4), "no try ran");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        assert_eq!(fake.signatures(), Vec::<String>::new());
+        while self.note().is_some() {
+            assert!(
+                started.elapsed() < Duration::from_secs(11),
+                "not asked again"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 }
 
@@ -91,6 +146,11 @@ fn tail(name: &str) -> String {
          Signatures."
     )
 }
+
+/// What a reply says about the text of an earlier call.
+const EARLIER: &str = "The text of an earlier email may still be in Mail's list of signatures, \
+    under a name that begins with “Alfonso temporary text”. Alfonso removes it as soon as it can. \
+    Tell the person, who can also delete it in Mail's settings under Signatures.";
 
 /// The call did what was asked, and there is nothing else to say.
 fn assert_done(reply: &Value, status: &str) {
@@ -130,7 +190,10 @@ async fn a_deletion_that_times_out_is_said_in_the_reply_and_made_up_for_later() 
         assert!(module.note().is_some());
         tokio::time::sleep_until(ended + Duration::from_millis(5_100)).await;
         assert_eq!(fake.signatures(), ["Work"]);
+        assert!(module.note().is_some(), "Mail was only asked once");
+        tokio::time::sleep_until(ended + Duration::from_millis(10_100)).await;
         assert_eq!(module.note(), None);
+        assert!(!module.leftovers().watches());
         let events = fake.steps().len();
         tokio::time::sleep(Duration::from_secs(3_600)).await;
         assert_eq!(fake.steps().len(), events, "nothing is left to try");
@@ -190,7 +253,7 @@ async fn only_what_mail_names_afterwards_says_that_the_text_is_gone() {
         .as_str()
         .is_some_and(|said| said.starts_with("The email was sent. Its text may still")));
     assert!(module.note().is_some());
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
     assert_eq!(module.note(), None);
 
     let fake = Fake::default();
@@ -201,7 +264,7 @@ async fn only_what_mail_names_afterwards_says_that_the_text_is_gone() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_tries_after_a_call_stop_after_the_fourth() {
+async fn the_tries_after_a_call_go_on_until_the_text_is_gone() {
     for (case, fails) in [
         ("Mail doesn't delete it", [DeleteSignature].as_slice()),
         (
@@ -212,30 +275,38 @@ async fn the_tries_after_a_call_stop_after_the_fourth() {
         let tries = Arc::new(Mutex::new(Vec::new()));
         let mut fake = Fake::default();
         let seen = Arc::clone(&tries);
+        let failing = Arc::new(AtomicBool::new(true));
+        let still = Arc::clone(&failing);
         fake.hook = Some(Arc::new(move |step| {
             if step == ListSignatures {
                 seen.lock().unwrap().push(Instant::now());
             }
-            fails.contains(&step).then_some(Change::NotRunning)
+            (still.load(Ordering::SeqCst) && fails.contains(&step)).then_some(Change::NotRunning)
         }));
         let module = Module::new(&fake).await;
         let started = Instant::now();
         module.call("send").await;
         assert!(started.elapsed() < Duration::from_secs(1));
-        tokio::time::sleep(Duration::from_secs(24 * 3_600)).await;
+        tokio::time::sleep(Duration::from_secs(10 * 60 + 30)).await;
         // The first question is the call's own.
         let after: Vec<_> = tries.lock().unwrap()[1..]
             .iter()
             .map(|at| (*at - started).as_secs())
             .collect();
-        assert_eq!(after, [5, 30, 120, 600], "{case}");
+        assert_eq!(after, [5, 30, 120, 240, 360, 480, 600], "{case}");
+        tokio::time::sleep(Duration::from_secs(24 * 3_600)).await;
         assert!(module.note().is_some(), "{case}");
+        assert_eq!(fake.signatures().len(), 1, "{case}");
+        failing.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2 * 60 + 10)).await;
+        assert_eq!(fake.signatures(), Vec::<String>::new(), "{case}");
+        assert_eq!(module.note(), None, "{case}");
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn when_macos_refuses_control_of_mail_the_tries_end_until_the_next_start() {
-    let refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+async fn when_macos_allows_control_of_mail_again_the_text_goes_without_a_restart() {
+    let refused = Arc::new(AtomicBool::new(true));
     let still = Arc::clone(&refused);
     let mut fake = Fake::default();
     let calls = first_only();
@@ -247,16 +318,23 @@ async fn when_macos_refuses_control_of_mail_the_tries_end_until_the_next_start()
     }));
     let module = Module::new(&fake).await;
     module.call("send").await;
-    tokio::time::sleep(Duration::from_secs(24 * 3_600)).await;
-    assert_eq!(count(&fake, ListSignatures), 2, "the call and one try");
-    refused.store(false, Ordering::SeqCst);
+    // Between two tries, so that only the withdrawal can be the reason for one.
+    tokio::time::sleep(Duration::from_secs(24 * 3_600 + 60)).await;
+    let asked = count(&fake, ListSignatures);
     withdraw_mail_ability(&module.f, AGENT, 60).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(count(&fake, ListSignatures), 2, "no try after the refusal");
+    assert_eq!(
+        count(&fake, ListSignatures),
+        asked + 1,
+        "a withdrawal tries"
+    );
     assert_eq!(fake.signatures().len(), 1);
+    assert!(module.note().is_some());
 
-    module.start_again(&fake).try_now();
-    module.cleaned_up_now(&fake).await;
+    refused.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2 * 60 + 10)).await;
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert_eq!(module.note(), None);
 }
 
 #[tokio::test(start_paused = true)]
@@ -301,9 +379,10 @@ async fn a_withdrawal_removes_the_text_and_is_answered_before_that() {
         let (release, wait) = std::sync::mpsc::channel();
         let entering = Arc::clone(&entered);
         let wait = Mutex::new(wait);
-        let (delete, list) = (first_only(), first_only());
+        let (delete, lists) = (first_only(), AtomicUsize::new(0));
         fake.hook = Some(Arc::new(move |step| {
-            if step == ListSignatures && !list() {
+            // The first question is the call's own.
+            if step == ListSignatures && lists.fetch_add(1, Ordering::SeqCst) == 1 {
                 entering.notify_one();
                 wait.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
             }
@@ -342,8 +421,11 @@ async fn a_withdrawal_removes_the_text_and_is_answered_before_that() {
             .unwrap();
         assert!(module.note().is_some(), "{way}");
         assert_eq!(fake.signatures().len(), 1, "{way}");
+        // The time until Mail is asked again is simulated.
+        tokio::time::pause();
         release.send(()).unwrap();
         module.cleaned_up_now(&fake).await;
+        tokio::time::resume();
     }
 }
 
@@ -425,11 +507,11 @@ async fn a_try_never_deletes_a_signature_of_the_person() {
     module.call("send").await;
     assert_eq!(fake.signatures().len(), own.len() + 1);
     let events = fake.steps().len();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(11)).await;
     assert_eq!(fake.signatures(), own);
     assert_eq!(module.note(), None);
     // And it asks Mail for nothing else.
-    let tried = [ListSignatures, DeleteSignature, ListAgain];
+    let tried = [ListSignatures, DeleteSignature, ListAgain, ListSignatures];
     assert_eq!(fake.steps()[events..], tried);
 }
 
@@ -486,4 +568,169 @@ async fn the_note_stays_while_another_call_may_still_make_a_signature() {
     drop(other);
     leftovers.try_now();
     module.cleaned_up_now(&fake).await;
+}
+
+/// A module that starts at login finds no Mail yet.
+#[tokio::test(start_paused = true)]
+async fn a_text_left_by_a_crash_goes_when_the_person_opens_mail_later() {
+    let fake = Fake::default();
+    fake.closed.store(true, Ordering::SeqCst);
+    let module = Module::after_a_crash(&fake).await;
+    module.leftovers().try_now();
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(fake.steps(), [], "a closed Mail gets nothing");
+    // One look every two minutes, and three more at the start.
+    assert!((30..=33).contains(&fake.looks()), "{}", fake.looks());
+    assert!(module.note().is_some());
+    assert!(module.health_says_so());
+
+    fake.closed.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2 * 60)).await;
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(module.note(), None);
+    assert!(!module.health_says_so());
+    let asked = [ListSignatures, DeleteSignature, ListAgain, ListSignatures];
+    assert_eq!(fake.steps(), asked);
+    assert!(!module.leftovers().watches());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_text_goes_when_mail_quits_in_a_call_and_comes_back_after_an_hour() {
+    let mut fake = Fake::default();
+    let (closed, first) = (Arc::clone(&fake.closed), first_only());
+    fake.hook = Some(Arc::new(move |step| {
+        (step == DeleteSignature && first()).then(|| {
+            closed.store(true, Ordering::SeqCst);
+            Change::NotRunning
+        })
+    }));
+    let module = Module::new(&fake).await;
+    assert!(!module.health_says_so());
+    let reply = module.call("send").await;
+    let left = fake.signatures().remove(0);
+    let message = format!("{NOT_SENT} {}", tail(&left));
+    assert_eq!(reply["message"], message);
+    assert!(module.health_says_so());
+
+    let events = fake.steps().len();
+    tokio::time::sleep(Duration::from_secs(3_600)).await;
+    assert_eq!(fake.steps().len(), events);
+    assert_eq!(fake.signatures(), [left]);
+    fake.closed.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(2 * 60 + 10)).await;
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert_eq!(module.note(), None);
+    assert!(!module.health_says_so());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_mail_that_names_none_before_it_has_loaded_its_signatures_is_asked_again() {
+    let fake = fake_while(ListSignatures, Change::NotLoaded, first_only());
+    let module = Module::after_a_crash(&fake).await;
+    module.leftovers().try_now();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(fake.steps(), [ListSignatures]);
+    assert!(module.note().is_some());
+    assert_eq!(fake.signatures(), [OLD]);
+    module.cleaned_up_now(&fake).await;
+    let second = [ListSignatures, DeleteSignature, ListAgain];
+    let asked = [&[ListSignatures][..], &second, &[ListSignatures]].concat();
+    assert_eq!(fake.steps(), asked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_note_there_is_no_timer() {
+    let fake = Fake::default();
+    let module = Module::new(&fake).await;
+    module.leftovers().try_now();
+    assert!(!module.leftovers().watches());
+    assert_done(&module.call("send").await, "sent");
+    assert_eq!(module.note(), None);
+    assert!(!module.leftovers().watches());
+    assert!(!module.health_says_so());
+    let events = fake.steps().len();
+    fake.closed.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(24 * 3_600)).await;
+    assert_eq!((fake.steps().len(), fake.looks()), (events, 0));
+
+    // With a note there is one, and a call that removes the note ends it.
+    module.crashed(&fake);
+    module.leftovers().try_now();
+    assert!(module.leftovers().watches());
+    fake.closed.store(false, Ordering::SeqCst);
+    assert_done(&module.call_with_key("send", "second").await, "sent");
+    assert_eq!(module.note(), None);
+    assert!(!module.leftovers().watches());
+}
+
+/// The call has its text in Mail when the person withdraws the permission.
+#[tokio::test(start_paused = true)]
+async fn a_try_waits_for_a_running_call_and_removes_an_older_text_after_it() {
+    let (mut fake, entered, release) = pause_at(ReadSignature);
+    let (pause, first) = (fake.hook.take().unwrap(), first_only());
+    // The clean-up at the start of the call doesn't get rid of the old text.
+    fake.hook = Some(Arc::new(move |step| {
+        let kept = step == DeleteSignature && first();
+        pause(step).or(kept.then_some(Change::LostReply))
+    }));
+    let module = Module::after_a_crash(&fake).await;
+    let withdrawal = async {
+        entered.notified().await;
+        let (events, users) = (fake.steps().len(), fake.lock_users());
+        let reply = withdraw_mail_ability(&module.f, AGENT, 60).await;
+        assert_eq!(reply, json!({"result": {"state": "none"}}));
+        // The try is there: it has its copy of Mail and of the lock.
+        while fake.lock_users() < users + 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fake.steps().len(), events, "the try waits");
+        assert_eq!(fake.signatures().len(), 2);
+        release.send(()).unwrap();
+    };
+    let (reply, ()) = tokio::join!(module.call("send"), withdrawal);
+    assert_eq!(reply["outcome"], "withdrawn", "{reply}");
+    module.cleaned_up_now(&fake).await;
+    assert!(!module.leftovers().watches());
+    let steps = fake.steps();
+    let call = steps
+        .iter()
+        .position(|step| *step == ReadSignature)
+        .unwrap();
+    assert_eq!(
+        steps[call..][..3],
+        [ReadSignature, DeleteSignature, ListAgain]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_reply_says_that_an_earlier_text_may_be_left_but_only_while_it_is() {
+    let fake = Fake::default();
+    let module = Module::after_a_crash(&fake).await;
+    fake.closed.store(true, Ordering::SeqCst);
+    let reply = module.call_with_key("send", "closed").await;
+    assert_eq!(
+        reply,
+        json!({"outcome": "mail_not_running", "message": EARLIER})
+    );
+    assert!(module.health_says_so());
+
+    // This call removes the old text before it makes its own.
+    fake.closed.store(false, Ordering::SeqCst);
+    assert_done(&module.call_with_key("send", "open").await, "sent");
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert!(!module.health_says_so());
+    fake.closed.store(true, Ordering::SeqCst);
+    let reply = module.call_with_key("send", "again").await;
+    assert_eq!(reply, json!({"outcome": "mail_not_running"}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_text_that_another_call_is_using_isnt_called_a_leftover() {
+    let leftovers = Arc::new(Leftovers::default());
+    let running = leftovers.expect().unwrap();
+    leftovers.making("Alfonso temporary text of the running call");
+    assert_eq!(leftovers.call_ended(None), None);
+    assert!(!leftovers.left_behind());
+    drop(running);
 }

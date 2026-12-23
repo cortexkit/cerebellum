@@ -99,6 +99,30 @@ async fn windows_browser_headful_capture_login_settles_a_synthetic_session() {
     std::fs::remove_file(sign_in).unwrap();
 }
 
+/// Chrome runs without a window here: the capture is refused before it would
+/// show one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native installed Chrome; runs headless under the Windows CI real-browser phase"]
+async fn windows_browser_real_capture_tells_a_silent_page_from_a_hung_browser() {
+    use crate::login_capture::real_browser_tests as capture;
+
+    assert!(!crate::test_browser::windows_headful_ci());
+    let home = TestHome::new();
+    let mut config = explicit_config();
+    // The capture takes this as the deadline of each single browser step.
+    config.navigation_settle_deadline_ms = capture::LOAD_DEADLINE_MS;
+    let (planes, _service, _trace, vault) = capture_fixture(
+        &home,
+        config,
+        std::env::vars_os().collect(),
+        &approving_consent(),
+    );
+    let accepted = planes.routes.get(4, 1).expect("the fixture binds a route");
+    capture::a_page_that_never_answers_is_slow_and_not_a_hung_browser(&planes.capture, &accepted)
+        .await;
+    assert_eq!(vault.calls(), 0);
+}
+
 const ELICITATION: &str = "el_windows_capture_fixture";
 const INACTIVE_REMEDY: &str = "The browser can't start: CortexKit isn't running in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.";
 

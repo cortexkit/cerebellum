@@ -82,6 +82,7 @@ const COMMON_OUTCOMES: &[&str] = &[
     "config_invalid",
     "not_fronted",
     "authorization_denied",
+    "focus_not_known",
 ];
 
 const BOUNDED_OUTCOMES: &[&str] = &[
@@ -451,6 +452,14 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
         ]),
         _ => unreachable!(),
     }
+    // Only the Windows driver learns which field has the focus after it has
+    // brought the app to the front.
+    replies.push(keystrokes::refused_before_posting(json!({
+        "outcome": "focus_not_known",
+        "reason": "focus_not_known",
+        "detail": {"reason": "focus_not_known", "held_state": "none_held"},
+        "remedy": "Nothing was typed. Text would go into the text field.",
+    })));
     replies
 }
 

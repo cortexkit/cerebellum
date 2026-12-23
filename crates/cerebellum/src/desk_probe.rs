@@ -123,6 +123,40 @@ impl DeskProbeCalls {
             .windows_desk_element_window(&handle)
     }
 
+    /// Why this build doesn't serve `name`, or None when it does. The reply to
+    /// such a call only says that the action isn't served.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_withheld_reason(&self, name: &str) -> Option<&'static str> {
+        crate::windows_desktop::blocked(&crate::default_computer_context(), name)
+    }
+
+    /// Press F20 through the module's own input path and leave it down.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_leave_key_down(&self) -> bool {
+        self.planes
+            .computer
+            .as_ref()
+            .is_ok_and(|plane| plane.windows_desk_leave_key_down())
+    }
+
+    /// Book the key left down as unconfirmed, which hands it to the module's
+    /// clean-up.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_book_key_left_down(&self, grant: &cerebellum_computer::platform::ProcessGrant) {
+        if let Ok(plane) = &self.planes.computer {
+            plane.windows_desk_book_key(grant);
+        }
+    }
+
+    /// Whether the clean-up still has a key to release.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_key_is_booked(&self) -> bool {
+        self.planes
+            .computer
+            .as_ref()
+            .is_ok_and(|plane| plane.windows_desk_key_is_booked())
+    }
+
     /// Exercise the native view-only bracket with the route's real restore
     /// hooks. This does not advertise any otherwise withheld action.
     #[cfg(all(windows, debug_assertions))]
@@ -454,17 +488,23 @@ pub fn take_fronting_timings() -> Vec<FrontingTiming> {
 }
 
 /// One look of the wait that follows a press on a menu item: when it was
-/// taken, what it showed apart from the item's menu, and whether it ended the
+/// taken, what it showed apart from the menus, and whether it ended the
 /// wait. It holds text of the application, so it is kept only while a probe
 /// that owns the pressed document asks for it.
 #[derive(Debug, Clone)]
 pub struct MenuLook {
     pub began: std::time::Instant,
     pub took: Duration,
-    /// Something outside the menu differed from the read before the press.
+    /// Something outside every menu of the menu bar, and outside the item's
+    /// own menu, differed from the read the look was compared with: the one
+    /// before the press, or, once the person's application was back in front,
+    /// the last one before that.
     pub differs: bool,
+    /// Another menu of the menu bar differed from it, which doesn't end the
+    /// wait.
+    pub menus_differ: bool,
     pub differences: Vec<cerebellum_computer::app_state::session::BesideDifference>,
-    /// How many elements outside the menu the read had.
+    /// How many elements outside the menus the read had.
     pub lines: usize,
     pub menu_open: bool,
     /// What the pressed item said in the read before the press.
@@ -484,6 +524,7 @@ impl MenuLook {
             began,
             took: began.elapsed(),
             differs: false,
+            menus_differ: false,
             differences: Vec::new(),
             lines: 0,
             menu_open: false,

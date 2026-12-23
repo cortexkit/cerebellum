@@ -933,18 +933,42 @@ pub(crate) struct SecondFront {
 }
 
 impl SecondFront {
-    /// For a front whose restore releases `lock`.
+    /// For a front whose restore releases `lock`. Another call can have held it
+    /// in between and left a key or a button down, so that is asked again.
     pub(crate) fn retaking(
         lock: FrontingLock,
-        approved: impl FnMut() -> bool + Send + 'static,
+        held: Arc<super::held_input::HeldInput>,
+        mut approved: impl FnMut() -> bool + Send + 'static,
     ) -> Self {
         Self {
             relock: Box::new(move || {
                 lock.try_take()
                     .map(|guard| Box::new(guard) as FrontingLockGuard)
             }),
-            approved: Box::new(approved),
+            approved: Box::new(move || held_input_confirmed(&held) && approved()),
         }
+    }
+
+    /// Ask again whether the target's focus is on a password field. An
+    /// application can move it there as it comes forward the first time, as a
+    /// password manager does. An application that stops answering costs no more
+    /// than the time `work` has left, and its focus counts as unreadable.
+    pub(crate) fn unless_focus_is_secure(
+        mut self,
+        source: Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
+        grant: ProcessGrant,
+        work: super::quarantine::CallWork,
+    ) -> Self {
+        let mut approved = self.approved;
+        // The approval comes last, because reading the focus can take a while.
+        self.approved = Box::new(move || {
+            let focus = {
+                let _ax = work.bound_ax();
+                super::keystrokes::read_target_focus(source.as_ref(), &grant)
+            };
+            focus.is_ok() && approved()
+        });
+        self
     }
 }
 
@@ -976,6 +1000,12 @@ struct HooksState {
     piece_lock: Option<FrontingLock>,
     #[cfg(windows)]
     input_progress: Option<cerebellum_computer::platform::WindowsInputProgress>,
+    /// The fields this conversation was told about; None for a key that can't
+    /// enter or change text.
+    #[cfg(windows)]
+    known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
+    #[cfg(windows)]
+    input_field: Option<cerebellum_computer::app_state::source::ElementHandle>,
 }
 
 /// The hooks a fronted dispatch or read runs its obligation through, shared
@@ -1047,10 +1077,26 @@ impl CellHooks {
     }
 
     #[cfg(windows)]
-    pub(crate) fn windows_input(parts: ObligationParts, lock: FrontingLock) -> Self {
+    pub(crate) fn windows_input(
+        parts: ObligationParts,
+        lock: FrontingLock,
+        known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
+    ) -> Self {
         let hooks = Self::new(parts);
-        hooks.state().piece_lock = Some(lock);
+        {
+            let mut state = hooks.state();
+            state.piece_lock = Some(lock);
+            state.known_fields = known_fields;
+        }
         hooks
+    }
+
+    /// The field that had the focus once an app that was behind came forward.
+    #[cfg(windows)]
+    pub(crate) fn take_input_field(
+        &self,
+    ) -> Option<cerebellum_computer::app_state::source::ElementHandle> {
+        self.state().input_field.take()
     }
 
     #[cfg(windows)]
@@ -1219,6 +1265,18 @@ impl FrontedDispatchHooks for CellHooks {
         progress: cerebellum_computer::platform::WindowsInputProgress,
     ) {
         self.state().input_progress = Some(progress);
+    }
+
+    #[cfg(windows)]
+    fn known_input_fields(
+        &self,
+    ) -> Option<Vec<cerebellum_computer::app_state::source::ElementHandle>> {
+        self.state().known_fields.clone()
+    }
+
+    #[cfg(windows)]
+    fn input_field_found(&mut self, field: cerebellum_computer::app_state::source::ElementHandle) {
+        self.state().input_field = Some(field);
     }
 
     fn uses_needs_front_restore_predictor(&self) -> bool {

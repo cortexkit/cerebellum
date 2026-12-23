@@ -192,6 +192,10 @@ pub(super) async fn run(
                 ability_catalog::marker_watch::start(consumer.clone(), bus.clone())
             });
         #[cfg(not(test))]
+        let _deleted_fonsos = real_module
+            .then(|| crate::deleted_fonso::start(planes.clone()))
+            .flatten();
+        #[cfg(not(test))]
         let _grant_revokes = bus
             .as_ref()
             .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));

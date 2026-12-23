@@ -87,8 +87,10 @@ def navigation_site(root):
                     # Background tabs can throttle timers past the guard's quiet period.
                     body = f'''<!doctype html><title>Navigation guard fixture</title>
 <input aria-label="Start test" onfocus="document.querySelector('iframe').contentWindow.postMessage('go', '{child}')">
-<iframe src="{child}/frame-host"></iframe>'''
-                elif self.path == "/frame-host":
+<iframe src="{child}/frame-child"></iframe>'''
+                elif self.path in ("/frame-host", "/frame-child"):
+                    if self.path == "/frame-child":
+                        (root / "served-frame-child").touch()
                     body = """<!doctype html><title>Cross-site fixture frame</title>
 <script>addEventListener('message', event => { if (event.data === 'go') location.href = '/frame-redirect'; });</script>"""
                 elif self.path == "/key-defaults":

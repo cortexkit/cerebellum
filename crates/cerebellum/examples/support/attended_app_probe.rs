@@ -87,11 +87,23 @@ async fn witness<T>(
     None
 }
 
+/// A pointer call that was cancelled between its first and its last post. The
+/// call is answered at once: with the count of its posts if it had just ended,
+/// or, while it still ends, with what is certain: something was sent, and no
+/// button is held.
 fn cancelled_midstream(reply: &Value, full_posts: u64) -> bool {
-    reply["outcome"] == "cancelled"
-        && reply["posts_returned"]
+    match reply["outcome"].as_str() {
+        Some("cancelled") => reply["posts_returned"]
             .as_u64()
-            .is_some_and(|posts| (1..full_posts).contains(&posts))
+            .is_some_and(|posts| (1..full_posts).contains(&posts)),
+        Some("dispatch_outcome_unknown") => {
+            let detail = &reply["detail"];
+            detail["reason"] == "cancelled"
+                && detail["dispatched"] == true
+                && detail["held_state"] == "none_held"
+        }
+        _ => false,
+    }
 }
 
 /// A typing call that ended as stopped, with `chars` of the text in the
@@ -450,7 +462,7 @@ fn look_record(look: &cerebellum::desk_probe::MenuLook, pressed: Instant) -> Val
     json!({
         "at_ms": millis(look.began.saturating_duration_since(pressed)),
         "took_ms": millis(look.took),
-        "differs": look.differs, "same_as_look_before": look.same_as_before,
+        "differs": look.differs, "menus_differ": look.menus_differ, "same_as_look_before": look.same_as_before,
         "ended_wait": look.ended, "elements": look.lines, "menu_open": look.menu_open,
         "item_before": look.item_before, "item_now": look.item_line,
         "differences": look.differences.iter().map(|difference| json!({
@@ -618,6 +630,12 @@ fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Insta
     Some(timing.front_requested_at? + Duration::from_secs_f64(timing.confirmed_front_ms? / 1000.0))
 }
 
+/// Whether a click was sent and finished. A click that was refused or failed
+/// has a time too, so the times alone don't say that one was made.
+fn clicked(reply: &Value) -> bool {
+    reply["outcome"] == "completed"
+}
+
 pub(super) async fn takeover_timing<F: Future<Output = Value>>(
     pid: u32,
     safe_to_start: impl Fn() -> bool,
@@ -651,6 +669,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         })
     );
     let mut measured = 0;
+    let mut all_clicked = clicked(&cold);
     for delay_ms in [280_u64, 500, 750] {
         if !safe_to_start() || !clear(&held_input()) {
             eprintln!(
@@ -697,6 +716,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
             })
         );
         measured += usize::from(click_ms <= delay_ms as f64 + 50.0);
+        all_clicked &= clicked(&click);
         tokio::time::sleep(QUIET).await;
         let _ = take_timing(pid);
         let _ = marker_ends();
@@ -705,7 +725,10 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         "RECORD takeover_summary confirmed_cold={} timed_clicks={measured}/3",
         front_ms.is_some()
     );
-    if safe_to_start() && clear(&held_input()) && front_ms.is_some() && measured == 3 {
+    if !all_clicked {
+        eprintln!("FAIL a takeover click did not complete; its record above has the outcome");
+        1
+    } else if safe_to_start() && clear(&held_input()) && front_ms.is_some() && measured == 3 {
         0
     } else {
         2
@@ -793,6 +816,29 @@ mod tests {
             );
         }
         assert!(!cancelled_midstream(&json!({"outcome": "cancelled"}), 3));
+        for (reason, dispatched, held, expected) in [
+            ("cancelled", true, "none_held", true),
+            ("cancelled", true, "unknown", false),
+            ("cancelled", false, "none_held", false),
+            ("application_did_not_answer", true, "none_held", false),
+        ] {
+            let reply = json!({"outcome": "dispatch_outcome_unknown", "detail": {
+                "reason": reason, "dispatched": dispatched, "held_state": held}});
+            assert_eq!(cancelled_midstream(&reply, 3), expected, "{reply}");
+        }
+    }
+
+    #[test]
+    fn only_a_completed_click_counts_as_one() {
+        for (outcome, expected) in [
+            ("completed", true),
+            ("dispatch_failed", false),
+            ("not_idle", false),
+            ("restore_failed", false),
+        ] {
+            assert_eq!(clicked(&json!({"outcome": outcome})), expected, "{outcome}");
+        }
+        assert!(!clicked(&json!({})));
     }
 
     #[test]

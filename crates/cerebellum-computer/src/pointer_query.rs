@@ -35,8 +35,8 @@ pub struct Reply {
     pub window: Option<u32>,
 }
 
-/// A readiness barrier, not a hit test or a drawing command. The helper
-/// acknowledges the ID only after its AppKit main loop is running.
+/// A readiness barrier, not a drawing command. It returns no window. The helper
+/// acknowledges the ID only once it can answer a hit test quickly.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareRequest {

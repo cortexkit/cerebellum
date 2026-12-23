@@ -1,0 +1,344 @@
+//! What the typing, shortcut and pointer rows need from the fixture: a text
+//! field and a password field that can be given the focus, a list that is a
+//! window of its own and one that the frame draws itself. The probe reads all
+//! of them straight from Windows, so it doesn't depend on the product's own
+//! answers.
+
+use super::{
+    fixture_owner, increment, set_window_count, wide, window_count, window_identity_facts,
+    GetDlgItem, Hwnd, Process, RemovePropW, CLASS, EDIT, FIRST, INVOKE, PASSWORD, WM_NCDESTROY,
+};
+use cerebellum_windows::{foreground_window_number, set_foreground_window, window_owner};
+use std::{cell::Cell, io, ptr::null};
+
+pub(in super::super) const MODE: &str = "--fixture-input";
+
+/// Empty both fields and give one of them the focus: 1 for the password field.
+const RESET: u32 = 0x8010;
+/// The window in front hands the front to window `w` of process `l`. Windows
+/// lets only the program in front give it away.
+const GIVE_FRONT: u32 = 0x8011;
+
+const LIST: i32 = 110;
+/// Where the frame's own list starts, in its client area. The child list is
+/// above it, and the shared controls above that.
+const OWN_LIST_TOP: i32 = 392;
+const OWN_ROW: i32 = 20;
+const ROWS: usize = 200;
+const OWN_OFFSET: &str = "CerebellumDeskInputOffset";
+const PASSWORD_CHANGES: &str = "CerebellumDeskInputPassword";
+
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_SETTEXT: u32 = 0x000C;
+const WM_GETTEXT: u32 = 0x000D;
+const WM_PAINT: u32 = 0x000F;
+const WM_COMMAND: u32 = 0x0111;
+const EN_CHANGE: usize = 0x0300;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const EM_GETSEL: u32 = 0x00B0;
+const EM_SETSEL: u32 = 0x00B1;
+const LB_ADDSTRING: u32 = 0x0180;
+const LB_GETTOPINDEX: u32 = 0x018E;
+
+thread_local! {
+    static ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static FOCUS: Cell<i32> = const { Cell::new(EDIT) };
+}
+
+#[repr(C)]
+struct Paint {
+    context: usize,
+    erase: i32,
+    rect: [i32; 4],
+    restore: i32,
+    update: i32,
+    reserved: [u8; 32],
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetFocus(window: Hwnd) -> Hwnd;
+    fn SendMessageW(window: Hwnd, message: u32, w: usize, l: isize) -> isize;
+    fn SetWindowPos(
+        window: Hwnd,
+        after: Hwnd,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
+    fn GetWindowRect(window: Hwnd, rect: *mut [i32; 4]) -> i32;
+    fn InvalidateRect(window: Hwnd, rect: *const [i32; 4], erase: i32) -> i32;
+    fn BeginPaint(window: Hwnd, paint: *mut Paint) -> usize;
+    fn EndPaint(window: Hwnd, paint: *const Paint) -> i32;
+    fn ClientToScreen(window: Hwnd, point: *mut [i32; 2]) -> i32;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    fn TextOutW(context: usize, x: i32, y: i32, text: *const u16, length: i32) -> i32;
+}
+
+/// Prepare one of the fixture's windows. Only the first gets the lists; the
+/// second exists because the handoff prompt expects the pair.
+pub(super) fn start(frame: Hwnd) -> io::Result<()> {
+    ACTIVE.set(true);
+    if fixture_title(frame) != Some(FIRST.into()) {
+        return Ok(());
+    }
+    for property in [OWN_OFFSET, PASSWORD_CHANGES] {
+        if !set_window_count(frame, property, 0) {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    // SAFETY: the frame belongs to this thread and every string is terminated
+    // and lives for its call.
+    unsafe {
+        // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE.
+        SetWindowPos(frame, std::ptr::null_mut(), 0, 0, 510, 620, 0x0016);
+        let list = super::CreateWindowExW(
+            0,
+            wide("ListBox").as_ptr(),
+            null(),
+            0x50A0_0000, // WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL
+            15,
+            250,
+            455,
+            130,
+            frame,
+            LIST as super::Handle,
+            super::GetModuleHandleW(null()),
+            std::ptr::null_mut(),
+        );
+        if list.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        for row in 0..ROWS {
+            let text = wide(format!("CK DESK LIST ROW {row}"));
+            SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize);
+        }
+    }
+    Ok(())
+}
+
+fn fixture_title(frame: Hwnd) -> Option<String> {
+    window_identity_facts(frame as usize as u32)
+        .ok()
+        .map(|facts| facts.title)
+}
+
+fn is_fixture(hwnd: u32) -> bool {
+    window_identity_facts(hwnd).is_ok_and(|facts| facts.class == CLASS && facts.visible_style)
+}
+
+/// Handle a message of these rows. None leaves it to the shared procedure.
+pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<isize> {
+    if message == GIVE_FRONT {
+        let receiver = w as u32;
+        let transferred = foreground_window_number() == Some(window as usize as u32)
+            && is_fixture(receiver)
+            && window_owner(receiver).is_ok_and(|(pid, _)| pid as isize == l);
+        if transferred {
+            set_foreground_window(receiver);
+        }
+        return Some(isize::from(transferred));
+    }
+    if !ACTIVE.get() {
+        return None;
+    }
+    // SAFETY: each call names this thread's own window or its controls, and
+    // every string and structure lives for its call.
+    unsafe {
+        match message {
+            RESET => {
+                FOCUS.set(if w == 1 { PASSWORD } else { EDIT });
+                for field in [EDIT, PASSWORD] {
+                    SendMessageW(
+                        GetDlgItem(window, field),
+                        WM_SETTEXT,
+                        0,
+                        wide("").as_ptr() as isize,
+                    );
+                }
+                if foreground_window_number() == Some(window as usize as u32) {
+                    SetFocus(GetDlgItem(window, FOCUS.get()));
+                }
+                Some(1)
+            }
+            // Windows gives the focus to the frame when it comes forward, and
+            // typing needs a field that has it.
+            WM_SETFOCUS => {
+                SetFocus(GetDlgItem(window, FOCUS.get()));
+                Some(0)
+            }
+            WM_MOUSEWHEEL => {
+                let offset = window_count(window, OWN_OFFSET)?;
+                let turns = i32::from((w >> 16) as u16 as i16) / 120;
+                let moved = offset.saturating_add_signed(-(turns as isize)).min(ROWS);
+                set_window_count(window, OWN_OFFSET, moved);
+                InvalidateRect(window, null(), 1);
+                Some(0)
+            }
+            WM_PAINT => {
+                let offset = window_count(window, OWN_OFFSET)?;
+                let mut paint: Paint = std::mem::zeroed();
+                let context = BeginPaint(window, &mut paint);
+                for line in 0..8 {
+                    let text = wide(format!("CK DESK DRAWN ROW {}", offset + line));
+                    let y = OWN_LIST_TOP + line as i32 * OWN_ROW;
+                    TextOutW(context, 15, y, text.as_ptr(), text.len() as i32 - 1);
+                }
+                EndPaint(window, &paint);
+                Some(0)
+            }
+            WM_COMMAND if w == (EN_CHANGE << 16) | PASSWORD as usize => {
+                increment(window, PASSWORD_CHANGES);
+                Some(0)
+            }
+            WM_NCDESTROY => {
+                for property in [OWN_OFFSET, PASSWORD_CHANGES] {
+                    RemovePropW(window, wide(property).as_ptr());
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One message to a window that `owner` still owns, answered within 2 seconds.
+/// The system copies the text buffers of these messages between processes.
+fn ask(owner: &Process, window: Hwnd, message: u32, w: usize, l: isize) -> io::Result<usize> {
+    if !window_owner(window as usize as u32).is_ok_and(|(pid, _)| pid == owner.pid()) {
+        return Err(io::Error::other(
+            "window is no longer owned by the probe fixture",
+        ));
+    }
+    let mut result = 0;
+    // SAFETY: the window was just checked to be our own fixture's, and every
+    // pointer argument lives for this synchronous call.
+    let answered =
+        unsafe { super::SendMessageTimeoutW(window, message, w, l, 0x0002, 2_000, &mut result) };
+    if answered == 0 {
+        return Err(io::Error::other("the fixture did not answer in time"));
+    }
+    Ok(result)
+}
+
+/// The fixture's input window, as the probe sees it.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Surface(pub(in super::super) u32);
+
+impl Surface {
+    fn control(self, owner: &Process, id: i32) -> io::Result<Hwnd> {
+        if fixture_owner(self.0, FIRST) != Some(owner.pid()) {
+            return Err(io::Error::other("the input window is gone"));
+        }
+        // SAFETY: this reads a child of our own window by its control number.
+        let control = unsafe { GetDlgItem(self.0 as usize as Hwnd, id) };
+        if control.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(control)
+    }
+
+    pub(in super::super) fn reset(self, owner: &Process, password: bool) -> io::Result<()> {
+        ask(
+            owner,
+            self.0 as usize as Hwnd,
+            RESET,
+            usize::from(password),
+            0,
+        )
+        .map(|_| ())
+    }
+
+    pub(in super::super) fn set_text(self, owner: &Process, text: &str) -> io::Result<()> {
+        let text = wide(text);
+        let field = self.control(owner, EDIT)?;
+        ask(owner, field, WM_SETTEXT, 0, text.as_ptr() as isize)?;
+        ask(owner, field, EM_SETSEL, 0, 0).map(|_| ())
+    }
+
+    fn field_text(self, owner: &Process, id: i32) -> io::Result<String> {
+        let mut text = vec![0_u16; 4096];
+        let field = self.control(owner, id)?;
+        let length = ask(
+            owner,
+            field,
+            WM_GETTEXT,
+            text.len(),
+            text.as_mut_ptr() as isize,
+        )?;
+        text.truncate(length);
+        Ok(String::from_utf16_lossy(&text))
+    }
+
+    pub(in super::super) fn text(self, owner: &Process) -> io::Result<String> {
+        self.field_text(owner, EDIT)
+    }
+
+    /// How often the password field changed, as the fixture itself counts it.
+    /// Windows doesn't let another program read what the field holds.
+    pub(in super::super) fn password_changes(self) -> io::Result<usize> {
+        window_count(self.0 as usize as Hwnd, PASSWORD_CHANGES)
+            .ok_or_else(|| io::Error::other("the password count is gone"))
+    }
+
+    pub(in super::super) fn selection(self, owner: &Process) -> io::Result<(usize, usize)> {
+        let packed = ask(owner, self.control(owner, EDIT)?, EM_GETSEL, 0, 0)?;
+        Ok((packed & 0xffff, (packed >> 16) & 0xffff))
+    }
+
+    pub(in super::super) fn child_list_top(self, owner: &Process) -> io::Result<usize> {
+        ask(owner, self.control(owner, LIST)?, LB_GETTOPINDEX, 0, 0)
+    }
+
+    pub(in super::super) fn own_list_top(self) -> io::Result<usize> {
+        window_count(self.0 as usize as Hwnd, OWN_OFFSET)
+            .ok_or_else(|| io::Error::other("the drawn list is gone"))
+    }
+
+    pub(in super::super) fn button(self, owner: &Process) -> io::Result<[i32; 4]> {
+        rect(self.control(owner, INVOKE)?)
+    }
+
+    pub(in super::super) fn child_list(self, owner: &Process) -> io::Result<[i32; 4]> {
+        rect(self.control(owner, LIST)?)
+    }
+
+    pub(in super::super) fn own_list(self) -> io::Result<[i32; 4]> {
+        let mut corner = [15, OWN_LIST_TOP];
+        // SAFETY: the point is writable for the call.
+        if unsafe { ClientToScreen(self.0 as usize as Hwnd, &mut corner) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [left, top] = corner;
+        Ok([left, top, left + 300, top + 7 * OWN_ROW])
+    }
+}
+
+fn rect(window: Hwnd) -> io::Result<[i32; 4]> {
+    let mut rect = [0; 4];
+    // SAFETY: the rectangle is writable for the call.
+    if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rect)
+}
+
+/// Let `from`, whose window is in front, hand the front to `to`.
+pub(in super::super) fn give_front(
+    (from, source): (&Process, u32),
+    (to, receiver): (&Process, u32),
+) -> io::Result<bool> {
+    ask(
+        from,
+        source as usize as Hwnd,
+        GIVE_FRONT,
+        receiver as usize,
+        to.pid() as isize,
+    )
+    .map(|transferred| transferred == 1)
+}

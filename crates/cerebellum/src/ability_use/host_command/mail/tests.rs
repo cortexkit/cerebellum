@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -96,6 +96,8 @@ pub(crate) enum Change {
     OtherSignature,
     /// The message names no signature.
     NoSignature,
+    /// Mail lists no signatures, because it hasn't loaded them yet.
+    NotLoaded,
     Subject,
     SenderDisplayName,
     LostReply,
@@ -118,6 +120,10 @@ type Events = Vec<(Step, Option<usize>)>;
 #[derive(Clone, Default)]
 pub(crate) struct Fake {
     events: Arc<Mutex<Events>>,
+    /// The person has quit Mail, so it gets no event.
+    pub(crate) closed: Arc<AtomicBool>,
+    /// How often somebody looked for Mail while it was closed.
+    looks: Arc<AtomicUsize>,
     /// The person's signatures in Mail, each with its name and text.
     signatures: Arc<Mutex<Vec<(String, String)>>>,
     /// What each message got as its text.
@@ -184,7 +190,21 @@ impl Fake {
     #[cfg(test)]
     pub(crate) fn remover(&self) -> crate::mail_leftovers::Remover {
         let fake = self.clone();
-        Arc::new(move |leftovers| removal::remove_leftovers(&mut Driver::new(&fake), leftovers))
+        Arc::new(move |leftovers, named_none| {
+            removal::remove_leftovers(&mut Driver::new(&fake), leftovers, named_none)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn looks(&self) -> usize {
+        self.looks.load(Ordering::SeqCst)
+    }
+
+    /// How many have the lock for the text or wait for it. This number is only
+    /// good for comparing: each copy of this Mail counts as well.
+    #[cfg(test)]
+    pub(crate) fn lock_users(&self) -> usize {
+        Arc::strong_count(&self.text_lock)
     }
 
     pub(crate) fn events(&self) -> Vec<(Step, Option<usize>)> {
@@ -313,6 +333,10 @@ impl Driver {
     ) -> Result<Option<Change>, MailError> {
         if time.deadline <= Instant::now() || time.budget.is_zero() {
             return Err(MailError::Expired);
+        }
+        if self.fake.closed.load(Ordering::SeqCst) {
+            self.fake.looks.fetch_add(1, Ordering::SeqCst);
+            return Err(MailError::NotRunning);
         }
         self.fake.events.lock().unwrap().push((step, target));
         let change = self.fake.hook.as_ref().and_then(|hook| hook(step));
@@ -462,7 +486,11 @@ impl Adapter for Driver {
             ListAgain
         };
         self.lists += 1;
-        failure(self.event(step, time, None)?)?;
+        let change = self.event(step, time, None)?;
+        failure(change)?;
+        if matches!(change, Some(Change::NotLoaded)) {
+            return Ok(Vec::new());
+        }
         let signatures = self.fake.signatures.lock().unwrap();
         Ok(signatures.iter().map(|(name, _)| name.clone()).collect())
     }

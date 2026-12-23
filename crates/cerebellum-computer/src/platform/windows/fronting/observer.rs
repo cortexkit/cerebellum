@@ -5,7 +5,8 @@
 //!
 //! The hooks see keys and the mouse. Touch and pen contacts reach an app that
 //! handles them itself without passing either hook. Windows' last-input time
-//! shows them, so [`NativeObserver::touched`] asks for it between two pieces.
+//! shows them, so [`NativeObserver::touched`] asks for it right before the
+//! application comes forward and between two pieces.
 
 use super::super::held_keys::{is_button_release, HeldKeys};
 use super::super::input_trail::InputTrail;
@@ -541,11 +542,17 @@ impl NativeObserver {
     #[cfg(test)]
     pub(super) fn touched_for_test() -> Arc<Self> {
         let mut observer = Self::keyboard_only_probe_for_test(Arc::default());
-        Arc::get_mut(&mut observer)
+        Self::touch_for_test(&mut observer);
+        observer
+    }
+
+    /// Someone touches the screen, which no hook reports.
+    #[cfg(test)]
+    pub(super) fn touch_for_test(observer: &mut Arc<Self>) {
+        Arc::get_mut(observer)
             .and_then(|observer| observer.probe_fixture.as_mut())
             .expect("a new fixture has one owner")
             .touched = true;
-        observer
     }
 
     #[cfg(test)]
@@ -823,7 +830,9 @@ impl Drop for NativeObserver {
 
 impl Observer for NativeObserver {
     fn may_front(&self) -> bool {
-        !self.person() && !self.lost() && !self.held()
+        // The hooks don't see a touch, and once the application is in front
+        // nothing keeps a tap away from it.
+        !self.person() && !self.lost() && !self.held() && !self.touched()
     }
 
     fn idle(&self) -> IdleReading {
@@ -835,8 +844,14 @@ impl Observer for NativeObserver {
     }
 
     fn marker_tail_evidence(&self) -> Option<MarkerTailEvidence> {
-        // The person's application is back in front, or stays where it is.
-        // What they type while we only watch must reach it.
+        // The sequence is over. What the person types while we only watch
+        // passes, however the sequence ended. If their application is back in
+        // front, or never left, their keys belong to it. If the sequence was
+        // stopped or their application didn't come back, the target may still
+        // be in front and get a few of their letters. We accept that: the hooks
+        // can stay for seconds after a failed return, and a keyboard that seems
+        // dead for that long is worse. Letters that the hooks keep back are lost
+        // in any case.
         self.record.only_watching.store(true, Release);
         let alone = !self.lost() && !self.person() && !self.touched();
         let (last_input, now) = self.ticks();

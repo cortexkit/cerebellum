@@ -277,6 +277,64 @@ fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     assert_eq!(report.stop, None);
 }
 
+/// Every reason for which the focus found in front stops the input.
+#[test]
+fn windows_refused_focus_in_front_sends_nothing_and_puts_the_window_back() {
+    for reason in [
+        "focus_not_known",
+        "secure_field_focused",
+        "focus_unreadable",
+        "caret_unavailable",
+        "person_active",
+    ] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let desk = Arc::new(Desk {
+                screen: Mutex::new(Screen::default()),
+                start: crate::fronting_clock::now(),
+            });
+            let observer = Arc::new(Echo::default());
+            let units = std::cell::Cell::new(0);
+            let report = run_pieces(
+                3,
+                &mut Hooks::default(),
+                || None,
+                |_, hooks| {
+                    run(
+                        Arc::clone(&desk),
+                        || Ok(TARGET),
+                        Some(observer.clone()),
+                        BracketPlan {
+                            target_pid: desk.pid(&TARGET),
+                            units: 1,
+                            maximum_interval_ms: 300,
+                            maximum_seize_detection_latency_ms: 50,
+                        },
+                        hooks,
+                        &|| false,
+                        Work::Dispatch(&mut |_, _| {
+                            assert_eq!(desk.screen.lock().unwrap().front, Some(TARGET));
+                            units.set(units.get() + 1);
+                            Err(super::super::pieces::failure(reason))
+                        }),
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(units.get(), 1, "no further piece brings it forward");
+            assert_eq!(report.posts_returned, 0, "{reason}");
+            assert_eq!(report.restore, RestoreStatus::Restored, "{reason}");
+            assert_eq!(desk.screen.lock().unwrap().front, Some(ORIGINAL));
+            assert!(matches!(
+                report.stop,
+                Some(BracketStop::PostFailed(failure))
+                    if matches!(&failure.refusal,
+                        ProcessEventRefusal::WindowServerUnreadable { reason: stopped }
+                            if stopped == reason)
+            ));
+        });
+    }
+}
+
 #[test]
 fn windows_failed_restore_names_the_pieces_sent_and_prevents_another_front() {
     let (report, writes) = scripted_pieces(true, false);
@@ -336,15 +394,25 @@ fn read_picture(
     idle: &UserIdleHistory,
     during: impl FnOnce(&NativeObserver),
 ) -> BracketReport {
+    let observer = NativeObserver::on_desk_for_test(last_input, idle);
+    read_picture_from(Screen::default(), &observer, during).0
+}
+
+/// [`read_picture`] from `screen` with `observer`, and the windows that were
+/// asked to come to the front.
+fn read_picture_from(
+    screen: Screen,
+    observer: &Arc<NativeObserver>,
+    during: impl FnOnce(&NativeObserver),
+) -> (BracketReport, Vec<u32>) {
     let desk = Arc::new(Desk {
-        screen: Mutex::new(Screen::default()),
+        screen: Mutex::new(screen),
         // The production observer's clock, as on a real desk. Otherwise its
         // coverage would seem to begin after the sequence did.
         start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
     });
-    let observer = NativeObserver::on_desk_for_test(last_input, idle);
     let mut during = Some(during);
-    run(
+    let report = run(
         Arc::clone(&desk),
         || Ok(TARGET),
         Some(observer.clone()),
@@ -358,10 +426,21 @@ fn read_picture(
         &|| false,
         Work::Read(&mut |_| {
             desk.pause(20);
-            during.take().expect("only one picture")(&observer);
+            during.take().expect("only one picture")(observer);
         }),
     )
-    .unwrap()
+    .unwrap();
+    let writes = desk.screen.lock().unwrap().writes.clone();
+    (report, writes)
+}
+
+/// An observer on a desk that nobody has used for two seconds.
+fn observer_on_idle_desk() -> Arc<NativeObserver> {
+    let last_input = Arc::new(std::sync::atomic::AtomicU32::new(
+        super::super::now_ms() as u32
+    ));
+    assert!(crate::fronting_clock::advance(Duration::from_secs(2)));
+    NativeObserver::on_desk_for_test(&last_input, &Default::default())
 }
 
 #[test]
@@ -414,6 +493,60 @@ fn windows_person_who_types_after_the_restore_is_heard_and_not_held_up() {
         assert!(observer.person());
         assert!(!observer.marker_tail_evidence().unwrap().observer_live);
     });
+}
+
+#[test]
+fn windows_touch_right_before_the_front_keeps_the_target_back() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let (report, writes) =
+            read_picture_from(Screen::default(), &observer_on_idle_desk(), |_| {});
+        assert_eq!(report.stop, None);
+        assert_eq!(writes, [TARGET, ORIGINAL]);
+
+        let mut observer = observer_on_idle_desk();
+        NativeObserver::touch_for_test(&mut observer);
+        let (report, writes) = read_picture_from(Screen::default(), &observer, |_| {
+            panic!("the target came forward")
+        });
+        // Everything that the hooks and the marker can show was in order.
+        assert!(!observer.person() && !observer.lost());
+        assert_eq!(report.stop, Some(BracketStop::FrontFailed));
+        assert!(writes.is_empty(), "{writes:?}");
+    });
+}
+
+#[test]
+fn windows_persons_keys_pass_after_a_stopped_picture_or_a_failed_return() {
+    for (stopped, deny_restore) in [(false, true), (true, false), (true, true)] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let observer = observer_on_idle_desk();
+            let screen = Screen {
+                deny_restore,
+                ..Screen::default()
+            };
+            let (report, writes) = read_picture_from(screen, &observer, |observer| {
+                if stopped {
+                    assert!(
+                        observer.person_types_for_test(),
+                        "input is kept from the target while it is in front"
+                    );
+                }
+            });
+            assert_eq!(writes, [TARGET, ORIGINAL]);
+            assert_eq!(report.stop.is_some(), stopped, "{report:?}");
+            assert_eq!(
+                matches!(report.restore, RestoreStatus::Failed { .. }),
+                deny_restore,
+                "{report:?}"
+            );
+            // The observer can live on while the return is cleaned up.
+            assert!(
+                !observer.person_types_for_test(),
+                "the keyboard seems dead: {report:?}"
+            );
+            assert!(observer.person());
+        });
+    }
 }
 
 #[test]

@@ -21,7 +21,7 @@ import threading
 import time
 
 
-EXTENSION_ID = "bfmlflnlaflnibiellpjjifdbcifciei"
+EXTENSION_ID = "ffbopfgglnaaeofdlccenjbaclhhfemi"
 HOST_NAME = "com.cortexkit.cerebellum"
 LISTENER_TEST = "signed_listener_round_trips_with_real_extension"
 WINDOWS = sys.platform == "win32"

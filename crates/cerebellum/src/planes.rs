@@ -384,6 +384,7 @@ impl Planes {
         let planes = Self {
             health,
             catalog: None,
+            deleted_fonsos: Arc::default(),
             permission_setup: Arc::default(),
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
@@ -540,7 +541,9 @@ impl Planes {
                         context.permissions.clone(),
                         self.computer_admitted
                             .contains(crate::windows_desktop::LAUNCH_ROW),
-                        self.computer_admitted.contains("computer.press_element")
+                        self.computer_admitted
+                            .iter()
+                            .any(|name| crate::windows_desktop::needs_person_watch(name))
                             && computer::platform::windows::picture::fronting_flags(
                                 &context.inputs,
                                 context.startup.windows_elevation,
@@ -566,6 +569,7 @@ impl Clone for Planes {
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
+            deleted_fonsos: Arc::clone(&self.deleted_fonsos),
             permission_setup: Arc::clone(&self.permission_setup),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),

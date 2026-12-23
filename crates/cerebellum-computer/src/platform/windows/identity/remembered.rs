@@ -25,12 +25,18 @@
 //!
 //! - A program's file can change while the program runs
 //!   (`windows_image_mapping_observes_an_in_place_write_to_a_running_image`
-//!   appends to one). A write moves the file's stamp (its length and times)
-//!   and its number in the volume's change journal, so the file is read
-//!   again. Anyone who can write to the file can set its times back, but only
-//!   an administrator can touch the journal. Where a volume keeps no change
-//!   numbers, only programs in folders that the signed-in person can't write
-//!   to are remembered.
+//!   appends to one). A normal write, through a file handle, moves the file's
+//!   stamp (its length and times) and its number in the volume's change
+//!   journal, so the file is read again. Anyone who can write to the file can
+//!   set its times back, but only an administrator can touch the journal. Where
+//!   a volume keeps no change numbers, only programs in folders that the
+//!   signed-in person can't write to are remembered.
+//! - Every proof opens the file without letting others write to it, and reads
+//!   the stamp and the number while it holds the file so. Windows refuses to
+//!   open it like this while a program has the file mapped into memory for
+//!   writing, even after that program closed its handle. So nothing is written
+//!   through a mapping during a proof. A write through a mapping that came and
+//!   went between two proofs is not promised to move the stamp or the number.
 //! - The first reading of a process is the one closest to what Windows loaded.
 //! - Someone who can write to the program's file already runs as the person or
 //!   as an administrator, and could change the running program in memory.

@@ -1105,7 +1105,8 @@ async fn a_creating_capture_disposes_only_on_close_or_absence_proof() {
             let mut script = fixture.launcher.script.lock().unwrap();
             script.close_fails = case == "close_failed";
             if case == "never_started" {
-                script.launch_refusal = Some("executable".to_string());
+                script.launch_refusal =
+                    Some(json!({"outcome": "internal_failure", "stage": "executable"}));
             }
         }
         let (outcome, _) = capture(&fixture, &ollama(), allow()).await;

@@ -378,6 +378,37 @@ impl SignedInDomains {
         Ok(())
     }
 
+    /// Every agent that the file names.
+    pub(crate) fn agents(&self) -> BTreeSet<String> {
+        match self.state.lock() {
+            Ok(locked) => locked.as_ref().map_or_else(
+                |_| BTreeSet::new(),
+                |state| state.profiles.keys().cloned().collect(),
+            ),
+            Err(_) => BTreeSet::new(),
+        }
+    }
+
+    /// Remove what is known about the browsers of an agent that no longer
+    /// exists. Returns how many browsers that were.
+    pub(crate) fn remove_agent(&self, agent: &str) -> Result<usize, String> {
+        let mut locked = self
+            .state
+            .lock()
+            .map_err(|_| "signed-in domains lock poisoned".to_string())?;
+        let state = locked.as_mut().map_err(|error| error.clone())?;
+        let Some(removed) = state.profiles.remove(agent) else {
+            return Ok(0);
+        };
+        if let Err(error) = self.save(state) {
+            // The file may still have the row, so keep it for the next attempt.
+            state.profiles.insert(agent.to_owned(), removed);
+            return Err(error);
+        }
+        state.seeded_legacy.retain(|(owner, _, _)| owner != agent);
+        Ok(removed.len())
+    }
+
     fn save(&self, state: &State) -> Result<(), String> {
         let Some(path) = &self.path else {
             return Ok(());

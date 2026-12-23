@@ -33,7 +33,9 @@ use subc_protocol::{
 use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
+mod front;
 mod handoff;
+mod input_rows;
 mod lock_screen;
 mod packaged;
 mod raw_input;

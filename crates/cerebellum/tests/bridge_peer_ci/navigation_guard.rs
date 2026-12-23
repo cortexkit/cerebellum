@@ -97,15 +97,25 @@ pub(super) async fn blocks_unapproved_document_requests(
     assert_blocked("new tab redirect", hop, &denied, false, false);
 
     let tab = open(bridge).await;
-    let loaded = invoke(
-        bridge,
-        json!({
-            "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
-            "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/frame-trigger")}}]
-        }),
-    )
-    .await;
-    assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    // On a busy test computer Chrome sometimes fails to connect to the child's
+    // server and shows an error page in the frame. Nothing in it can start the
+    // navigation then, so the check below would say nothing about the guard. A
+    // child that the guard itself blocks is no such case: that load is refused.
+    let mut tries = 0;
+    while !coord.join("served-frame-child").exists() {
+        tries += 1;
+        assert!(tries <= 3, "Chrome never asked the child frame's server");
+        let loaded = invoke(
+            bridge,
+            json!({
+                "version":2,"action":"cdp","tab":tab,"navigation_guard":guard,
+                "commands":[{"method":"Page.navigate","params":{"url":format!("{base}/frame-trigger")}}]
+            }),
+        )
+        .await;
+        assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+    }
+    println!("the child frame was served after {tries} page load(s)");
     // A hidden tab can accept DOM.focus without delivering the page's focus
     // event. Present the fixture tab before taking the input baseline.
     let presented = invoke(bridge, json!({"version":2,"action":"present","tab":tab})).await;

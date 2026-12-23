@@ -13,13 +13,15 @@ use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Value};
 
 use crate::browser_launch::BrowserProcessLiveness;
+use crate::browser_session::NavigationDriveError;
 
 use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
-    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate, ResidueEntry, ScratchEvidence,
-    ScratchIdentity, ScratchKind, SessionProbe, StableIdentity, ToolError,
+    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CaptureNavigateError, CapturePlacement,
+    CapturePresentError, CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate,
+    ResidueEntry, ScratchEvidence, ScratchIdentity, ScratchKind, SessionProbe, StableIdentity,
+    ToolError,
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
@@ -45,6 +47,8 @@ pub(crate) enum ScriptedVerification {
     },
     /// The browser could not carry out the load.
     DriveFails,
+    /// The load failed, as the browser driver reports it.
+    Fails(NavigationDriveError),
 }
 
 impl ScriptedVerification {
@@ -142,6 +146,10 @@ pub(crate) struct FakeFs {
     /// Held inside each directory removal, so a test can see whether anything
     /// raced past it.
     pub(crate) removal_delay: Mutex<Duration>,
+    /// How preparing the capture root fails.
+    pub(crate) prepare_error: Mutex<Option<io::Error>>,
+    /// How creating a profile directory fails.
+    pub(crate) create_error: Mutex<Option<io::Error>>,
 }
 
 impl FakeFs {
@@ -153,6 +161,8 @@ impl FakeFs {
             directories_undeletable: AtomicBool::new(false),
             profile_delete_attempts: AtomicUsize::new(0),
             removal_delay: Mutex::new(Duration::ZERO),
+            prepare_error: Mutex::new(None),
+            create_error: Mutex::new(None),
         }
     }
 
@@ -196,6 +206,9 @@ impl FakeFs {
 impl CaptureFs for FakeFs {
     fn prepare_root(&self, root: &Path) -> io::Result<()> {
         self.events.push("prepare_root");
+        if let Some(error) = self.prepare_error.lock().unwrap().take() {
+            return Err(error);
+        }
         self.entries
             .lock()
             .unwrap()
@@ -219,6 +232,9 @@ impl CaptureFs for FakeFs {
     }
 
     fn create_profile_dir(&self, path: &Path) -> io::Result<()> {
+        if let Some(error) = self.create_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let mut entries = self.entries.lock().unwrap();
         if entries.contains_key(path) {
             return Err(io::ErrorKind::AlreadyExists.into());
@@ -500,7 +516,17 @@ pub(crate) struct BrowserScript {
     pub(crate) liveness_unreadable: bool,
     /// Cookies CDP returns for the fetch URL, in order.
     pub(crate) cookies: Vec<(String, String)>,
-    pub(crate) launch_refusal: Option<String>,
+    /// The launch service's refusal, before the capture translates it.
+    pub(crate) launch_refusal: Option<Value>,
+    /// How opening the sign-in page fails, as the browser driver reports it.
+    pub(crate) navigate_error: Option<NavigationDriveError>,
+    /// The browser answers nothing once a step has failed.
+    pub(crate) stops_answering: bool,
+    /// The sign-in page is gone once a step has failed, so the browser
+    /// refuses every question about it.
+    pub(crate) window_gone: bool,
+    /// How the first reads of the cookies fail, in order.
+    pub(crate) cookie_read_errors: VecDeque<NavigationDriveError>,
     pub(crate) present_error: Option<CapturePresentError>,
     pub(crate) close_fails: bool,
     /// The close panics, as browser work that fails part way.
@@ -526,6 +552,10 @@ impl Default for BrowserScript {
                 ("csrf".to_string(), "t0k3n".to_string()),
             ],
             launch_refusal: None,
+            navigate_error: None,
+            stops_answering: false,
+            window_gone: false,
+            cookie_read_errors: VecDeque::new(),
             present_error: None,
             close_fails: false,
             close_panics: false,
@@ -723,8 +753,8 @@ impl CaptureLauncher for FakeLauncher {
         self.launches.fetch_add(1, Ordering::SeqCst);
         self.placements.lock().unwrap().push(placement.clone());
         let script = self.script.lock().unwrap().clone();
-        if let Some(stage) = script.launch_refusal {
-            return Err(CaptureLaunchRefusal { stage });
+        if let Some(refusal) = script.launch_refusal {
+            return Err(CaptureLaunchRefusal::from_launch(&refusal));
         }
         self.events.push("browser_launched");
         Ok(Box::new(FakeBrowser {
@@ -733,6 +763,7 @@ impl CaptureLauncher for FakeLauncher {
             polls: 0,
             name_reads: 0,
             login_url: String::new(),
+            failed: false,
             closed: false,
             verifications: self.verifications.clone(),
             verified: 0,
@@ -748,6 +779,8 @@ struct FakeBrowser {
     polls: usize,
     name_reads: usize,
     login_url: String,
+    /// A scripted failure has happened.
+    failed: bool,
     closed: bool,
     verifications: Verifications,
     verified: usize,
@@ -764,24 +797,35 @@ impl Drop for FakeBrowser {
 }
 
 impl CaptureBrowser for FakeBrowser {
-    fn navigate(&mut self, url: &str, _deadline_ms: u64) -> Result<(), CaptureDriveError> {
+    fn navigate(&mut self, url: &str, _deadline_ms: u64) -> Result<(), CaptureNavigateError> {
         self.events.push(format!("navigate:{url}"));
         self.login_url = url.to_string();
-        Ok(())
+        self.failed = self.script.navigate_error.is_some();
+        self.script
+            .navigate_error
+            .clone()
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn present(&mut self, _deadline_ms: u64) -> Result<(), CapturePresentError> {
         self.events.push("present");
-        self.script.present_error.map_or(Ok(()), Err)
+        self.failed = self.script.present_error.is_some();
+        self.script.present_error.clone().map_or(Ok(()), Err)
     }
 
     fn main_frame_url(&mut self, _deadline_ms: u64) -> Result<String, CaptureDriveError> {
+        if self.failed && self.script.stops_answering {
+            return Err(CaptureDriveError::NoAnswer);
+        }
+        if self.failed && self.script.window_gone {
+            return Err(CaptureDriveError::StepFailed);
+        }
         Ok(self.login_url.clone())
     }
 
     fn has_credential_field(&mut self, _deadline_ms: u64) -> Result<bool, CaptureDriveError> {
         if self.polls == 0 && self.script.opening_credential_unreadable {
-            return Err(CaptureDriveError);
+            return Err(CaptureDriveError::StepFailed);
         }
         Ok(self.script.logs_in && self.polls + 1 == self.script.login_poll)
     }
@@ -811,6 +855,10 @@ impl CaptureBrowser for FakeBrowser {
         _deadline_ms: u64,
     ) -> Result<Result<CookieHeader, CookieHeaderError>, CaptureDriveError> {
         self.events.push(format!("cookie_header:{url}"));
+        if let Some(error) = self.script.cookie_read_errors.pop_front() {
+            self.failed = true;
+            return Err(error.into());
+        }
         Ok(CookieHeader::from_pairs(
             self.script
                 .cookies
@@ -857,7 +905,8 @@ impl CaptureBrowser for FakeBrowser {
                 status,
                 credential_field,
             }),
-            ScriptedVerification::DriveFails => Err(CaptureDriveError),
+            ScriptedVerification::DriveFails => Err(CaptureDriveError::StepFailed),
+            ScriptedVerification::Fails(error) => Err(error.into()),
         }
     }
 
@@ -885,7 +934,7 @@ impl CaptureBrowser for FakeBrowser {
             self.events.push("browser_closed");
         }
         if self.script.close_fails {
-            Err(CaptureDriveError)
+            Err(CaptureDriveError::StepFailed)
         } else {
             Ok(())
         }

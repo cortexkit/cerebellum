@@ -195,11 +195,35 @@ pub(crate) fn command_barred_target(
     calls: &mut impl GuardedCalls,
     command: GuardianCommand,
 ) -> Result<(), ProcessControlError> {
+    command_barred_target_within(calls, command, |_| BARRED_CLEANUP_BUDGET)
+}
+
+/// [`command_barred_target`] for a caller that has until `end` only.
+///
+/// When that is less than `BARRED_CLEANUP_BUDGET`, the guardian has three
+/// quarters of the time to answer, as it has of the whole budget, and the rest
+/// is for stopping it. A child that can't be reaped by `end` is left to the
+/// collector thread in `late_reap`.
+pub(crate) fn command_barred_target_until(
+    calls: &mut impl GuardedCalls,
+    command: GuardianCommand,
+    end: Instant,
+) -> Result<(), ProcessControlError> {
+    command_barred_target_within(calls, command, |now| end.saturating_duration_since(now))
+}
+
+fn command_barred_target_within(
+    calls: &mut impl GuardedCalls,
+    command: GuardianCommand,
+    left: impl FnOnce(Instant) -> Duration,
+) -> Result<(), ProcessControlError> {
     if !calls.holds_command() {
         return Err(ProcessControlError::AlreadyReleased);
     }
-    let deadline = calls.now() + BARRED_CLEANUP_BUDGET;
-    let answer_by = deadline - GUARDIAN_CONTAINMENT_RESERVE;
+    let started = calls.now();
+    let budget = left(started).min(BARRED_CLEANUP_BUDGET);
+    let deadline = started + budget;
+    let answer_by = deadline - GUARDIAN_CONTAINMENT_RESERVE.min(budget / 4);
     let written = poll_by(calls, answer_by, |calls| {
         calls.write_command(command.byte()).map(Some)
     });

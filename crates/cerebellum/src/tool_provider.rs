@@ -1039,6 +1039,9 @@ mod tests {
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
                     "browser_use" => crate::flat_tools::REVIEWED_BROWSER_DEFINITION_SHA256,
+                    // Windows words its input differently. The definition it
+                    // serves is pinned beside those words in `flat_tools`.
+                    "computer_use" if cfg!(windows) => continue,
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
                     }
