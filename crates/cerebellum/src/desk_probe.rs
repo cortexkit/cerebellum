@@ -454,17 +454,23 @@ pub fn take_fronting_timings() -> Vec<FrontingTiming> {
 }
 
 /// One look of the wait that follows a press on a menu item: when it was
-/// taken, what it showed apart from the item's menu, and whether it ended the
+/// taken, what it showed apart from the menus, and whether it ended the
 /// wait. It holds text of the application, so it is kept only while a probe
 /// that owns the pressed document asks for it.
 #[derive(Debug, Clone)]
 pub struct MenuLook {
     pub began: std::time::Instant,
     pub took: Duration,
-    /// Something outside the menu differed from the read before the press.
+    /// Something outside every menu of the menu bar, and outside the item's
+    /// own menu, differed from the read the look was compared with: the one
+    /// before the press, or, once the person's application was back in front,
+    /// the last one before that.
     pub differs: bool,
+    /// Another menu of the menu bar differed from it, which doesn't end the
+    /// wait.
+    pub menus_differ: bool,
     pub differences: Vec<cerebellum_computer::app_state::session::BesideDifference>,
-    /// How many elements outside the menu the read had.
+    /// How many elements outside the menus the read had.
     pub lines: usize,
     pub menu_open: bool,
     /// What the pressed item said in the read before the press.
@@ -484,6 +490,7 @@ impl MenuLook {
             began,
             took: began.elapsed(),
             differs: false,
+            menus_differ: false,
             differences: Vec::new(),
             lines: 0,
             menu_open: false,

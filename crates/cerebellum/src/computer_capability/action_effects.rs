@@ -71,6 +71,12 @@ impl ActionEffects {
         }
     }
 
+    /// This module put the person's application back in front, which is not an
+    /// effect of the action. Only changes from now on are.
+    pub(super) fn front_returned(&mut self, source: &dyn AppStateSource) {
+        self.frontmost = source.frontmost_pid();
+    }
+
     fn push(&mut self, line: String) {
         if !self.lines.contains(&line) {
             self.lines.push(line);

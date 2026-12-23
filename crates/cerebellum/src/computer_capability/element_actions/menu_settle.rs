@@ -4,6 +4,13 @@
 //! module or an earlier press opened it, and closes with it. A wait that took
 //! the first difference for the effect would stop at that menu, before the
 //! command has shown what it did.
+//!
+//! The other menus of the menu bar don't end the wait either: an application
+//! rebuilds some of them by itself, for one when it comes to the front.
+//!
+//! An effect can come later than the application may be held in front. Reading
+//! needs no front, so the wait can go on after the front with
+//! [`go_on_after_return`].
 
 use super::*;
 use cerebellum_computer::app_state::session::{menu_item_line, MenuPress, MenuPressRead};
@@ -15,23 +22,57 @@ pub(super) struct MenuSettle<'a> {
     pub(super) grant: &'a ProcessGrant,
     pub(super) deadline: Instant,
     pub(super) expand_menus: bool,
-    /// The application is in front for this press. The run that brought it
-    /// there closes every menu it opened, a submenu the press opened included.
+    /// The application was brought to the front for this press. Every menu
+    /// opened there is closed again before the front ends, a submenu the press
+    /// opened included. No read may outlast the wait.
     pub(super) fronted: bool,
     pub(super) pressed: PressedElement<'a>,
     pub(super) menu: MenuPress,
+    /// An earlier part of this wait saw another menu of the menu bar change.
+    pub(super) menus_moved: bool,
+    /// What the item said last in an earlier part of this wait.
+    pub(super) said_before: Option<String>,
 }
+
+/// A wait that ended without a change outside the menus, and can go on.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenWait {
+    menu: MenuPress,
+    menus_moved: bool,
+    item_line: Option<String>,
+}
+
+impl OpenWait {
+    /// The wait of a press on a menu item, from its start.
+    pub(super) fn new(
+        sessions: &AppStateSessions,
+        conversation_key: &str,
+        grant: &ProcessGrant,
+        element_id: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            menu: sessions.menu_press(conversation_key, grant, element_id)?,
+            menus_moved: false,
+            item_line: None,
+        })
+    }
+}
+
+/// How much longer to look for the effect of a menu command once the person's
+/// application is back in front.
+const AFTER_RETURN: Duration = Duration::from_millis(600);
 
 /// A whole read of the settle, and what it shows apart from the item's menu.
 struct Look {
     seen: SeenMarks,
     read: RawAppState,
     beside: MenuPressRead,
-    /// What the item said just before the read, or in it.
+    /// What the item said just before the read, or in it, or when it was last
+    /// readable.
     item_line: Option<String>,
 }
 
-/// Wait until something other than the menu has changed and two reads in a row
+/// Wait until something outside the menus has changed and two reads in a row
 /// show the same, or until the deadline.
 ///
 /// The item's own line counts as a change, but like any redraw it ends the wait
@@ -90,7 +131,9 @@ pub(super) fn settle(
         let beside = sessions.look_beside_menu(conversation_key, grant, &read, &settle.menu);
         let look = Look {
             seen,
-            item_line: item_line.or_else(|| beside.item_line.clone()),
+            item_line: item_line
+                .or_else(|| beside.item_line.clone())
+                .or_else(|| settle.said_before.clone()),
             read,
             beside,
         };
@@ -103,6 +146,7 @@ pub(super) fn settle(
             began,
             took: began.elapsed(),
             differs: look.beside.differs,
+            menus_differ: look.beside.menus_differ,
             differences: look.beside.differences.clone(),
             lines: look.beside.lines.len(),
             menu_open: look.beside.open,
@@ -148,6 +192,7 @@ impl MenuSettle<'_> {
 
     fn finish(&self, look: Look, end: End) -> SettledView {
         let item_changed = self.item_changed(&look);
+        let menus_moved = self.menus_moved || look.beside.menus_differ;
         // A command closes its menu, and the run in front closes any other. In
         // the background, a menu stays open for the submenu the press opened.
         let closes = self.fronted || !look.beside.submenu_open;
@@ -166,17 +211,84 @@ impl MenuSettle<'_> {
             .any(|id| id == self.pressed.element_id);
         let empty_diff = if item_changed && !item_shown {
             EmptyDiff::PressedElementChanged
-        } else if end == End::Stable {
-            EmptyDiff::Unconfirmed
         } else if end == End::Deadline
             && look.read.is_complete()
             && !look.beside.differs
             && !look.beside.open
+            && !menus_moved
         {
             EmptyDiff::Confirmed
+        } else if end == End::Stable || !look.beside.differs && !look.beside.open {
+            EmptyDiff::Unconfirmed
         } else {
             EmptyDiff::StillChanging
         };
-        SettledView { read, empty_diff }
+        SettledView {
+            read,
+            empty_diff,
+            open_wait: (!look.beside.differs).then(|| OpenWait {
+                menu: self.menu.clone(),
+                menus_moved,
+                item_line: look.item_line,
+            }),
+        }
     }
+}
+
+/// Go on with a wait that ended while the application was in front without a
+/// change outside the menus, now that the person's application is back. `None`
+/// leaves the reply with what the wait in front saw.
+///
+/// What the person does in their own application says nothing about the target,
+/// so it doesn't end this wait. As soon as they use the target, it ends without
+/// another read: what they did there would otherwise be reported as the
+/// command's effect, and the next action would not notice it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn go_on_after_return(
+    source: &dyn AppStateSource,
+    sessions: &AppStateSessions,
+    conversation_key: &str,
+    grant: &ProcessGrant,
+    call_ends: Instant,
+    expand_menus: bool,
+    must_end: &dyn Fn() -> bool,
+    pressed: PressedElement<'_>,
+    open_wait: OpenWait,
+    effects: &mut ActionEffects,
+) -> Option<SettledView> {
+    if Instant::now() >= call_ends {
+        return None;
+    }
+    // Taken by the restore, so input after it was made with the person's own
+    // application in front, or in the target.
+    let returned_at = sessions.last_seen(conversation_key, grant)?.at;
+    effects.front_returned(source);
+    settle(
+        MenuSettle {
+            source,
+            sessions,
+            conversation_key,
+            grant,
+            deadline: call_ends.min(Instant::now() + AFTER_RETURN),
+            expand_menus,
+            fronted: true,
+            pressed,
+            menu: open_wait.menu,
+            menus_moved: open_wait.menus_moved,
+            said_before: open_wait.item_line,
+        },
+        &mut || must_end() || person_uses(source, grant, returned_at),
+        Some(effects),
+    )
+}
+
+/// Whether the application is in front and the person may have used the input
+/// devices since `since`.
+fn person_uses(source: &dyn AppStateSource, grant: &ProcessGrant, since: Instant) -> bool {
+    source.frontmost_pid() == Some(grant.pid)
+        && !matches!(
+            source.hardware_input(grant),
+            Ok((covered_from, latest))
+                if covered_from <= since && latest.is_none_or(|at| at <= since)
+        )
 }
