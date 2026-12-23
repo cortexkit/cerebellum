@@ -69,9 +69,32 @@ pub struct MenuPressRead {
     pub open: bool,
     /// The submenu that belongs to the pressed item is open.
     pub submenu_open: bool,
+    /// Every element that made `differs` true.
+    #[cfg(feature = "desk-probe")]
+    pub differences: Vec<BesideDifference>,
+}
+
+/// One element outside the pressed item's menu that a read shows differently
+/// from the baseline, for the desk probe's log. It holds text of the
+/// application, so only a probe with a document of its own may ask for it.
+#[cfg(feature = "desk-probe")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BesideDifference {
+    /// The element's id, once a read numbered it.
+    pub id: Option<String>,
+    /// Its line in the baseline; `None` when it is new.
+    pub before: Option<String>,
+    /// Its line in this read; `None` when it is gone.
+    pub now: Option<String>,
+    /// The outermost menu, or menu title, that held it in the baseline.
+    pub menu: Option<String>,
+    /// It is a session-ending item, which no reply names.
+    pub refusing: bool,
 }
 
 struct Look<'a> {
+    #[cfg(feature = "desk-probe")]
+    tag: &'a str,
     session: &'a Session,
     press: &'a MenuPress,
     seen: HashSet<u64>,
@@ -103,10 +126,26 @@ impl Look<'_> {
         }
         if !in_menu {
             let signature = element_signature(element);
-            self.read.differs |= number.is_none_or(|number| {
+            let differs = number.is_none_or(|number| {
                 let entry = &self.session.entries[&number];
                 !entry.in_baseline || entry.differs_from(element, &signature)
             });
+            self.read.differs |= differs;
+            #[cfg(feature = "desk-probe")]
+            if differs {
+                let entry = number.map(|number| &self.session.entries[&number]);
+                self.read.differences.push(BesideDifference {
+                    id: number.map(|number| session_element_id(self.tag, number)),
+                    before: entry
+                        .filter(|entry| entry.in_baseline)
+                        .map(|entry| entry.signature.clone()),
+                    now: Some(signature.clone()),
+                    menu: entry
+                        .and_then(|entry| entry.menu_top)
+                        .map(|top| session_element_id(self.tag, top)),
+                    refusing: entry.is_some_and(|entry| entry.refusing),
+                });
+            }
             self.read
                 .lines
                 .push((element.handle.identity_hash(), signature));
@@ -197,6 +236,8 @@ impl AppStateSessions {
             item_line: None,
             open: false,
             submenu_open: false,
+            #[cfg(feature = "desk-probe")]
+            differences: Vec::new(),
         };
         let Some(session) = state
             .sessions
@@ -205,6 +246,8 @@ impl AppStateSessions {
             return nothing;
         };
         let mut look = Look {
+            #[cfg(feature = "desk-probe")]
+            tag: &self.run_tag,
             session,
             press,
             seen: HashSet::new(),
@@ -223,18 +266,34 @@ impl AppStateSessions {
             read: mut beside,
             ..
         } = look;
-        beside.differs |= read.is_complete()
-            && session.entries.values().any(|entry| {
-                entry.in_baseline
-                    && !entry.menu_closed
-                    && entry.number != press.top
-                    && entry.menu_top != Some(press.top)
-                    && !seen.contains(&entry.number)
-                    && !entry
-                        .menu_ancestors
-                        .iter()
-                        .any(|menu| closed_menus.contains(menu))
-            });
+        let gone = |entry: &&Entry| {
+            entry.in_baseline
+                && !entry.menu_closed
+                && entry.number != press.top
+                && entry.menu_top != Some(press.top)
+                && !seen.contains(&entry.number)
+                && !entry
+                    .menu_ancestors
+                    .iter()
+                    .any(|menu| closed_menus.contains(menu))
+        };
+        if read.is_complete() {
+            beside.differs |= session.entries.values().any(|entry| gone(&entry));
+            #[cfg(feature = "desk-probe")]
+            beside
+                .differences
+                .extend(session.entries.values().filter(gone).map(|entry| {
+                    BesideDifference {
+                        id: Some(session_element_id(&self.run_tag, entry.number)),
+                        before: Some(entry.signature.clone()),
+                        now: None,
+                        menu: entry
+                            .menu_top
+                            .map(|top| session_element_id(&self.run_tag, top)),
+                        refusing: entry.refusing,
+                    }
+                }));
+        }
         beside
             .lines
             .push((read.unreadable_subtrees as u64, String::new()));

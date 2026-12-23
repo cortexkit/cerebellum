@@ -114,8 +114,7 @@ pub fn keyboard_layouts_from_copy(
     }
     let mut child = child.release().ok()?;
     let answer = read_answer(&mut output, deadline)?;
-    let remaining = deadline.checked_duration_since(Instant::now())?;
-    if !child.watch_exit().ok()?.wait(remaining).ok()? || child.try_wait_status() != Some(0) {
+    if child.exit_status_until(deadline) != Some(0) {
         return None;
     }
     // The copy has ended, so whatever it wrote after its answer is here now.

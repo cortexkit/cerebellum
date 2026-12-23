@@ -846,6 +846,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
     skips_now("background fallback", &end, background);
     cell.with_each_picture_restore_blocker(|name| skips_now(name, &end, None));
     let clean_end = || HookedEnd {
+        measured: None,
         report: end.report.clone(),
         cell: end.cell.clone(),
         refusal: end.refusal,

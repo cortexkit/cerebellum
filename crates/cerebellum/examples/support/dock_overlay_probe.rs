@@ -252,7 +252,8 @@ impl Desk<'_> {
         let reply = serve().await;
         let bracket = take_picture_bracket_probe().unwrap_or_default();
         let timings = take_fronting_timings();
-        let timing = timings.iter().find(|t| t.target_pid == self.pid);
+        // The last: a call may front once before only to measure the restore.
+        let timing = timings.iter().rfind(|t| t.target_pid == self.pid);
         let start = timing.and_then(|t| t.front_requested_at);
         let confirmed = timing.and_then(|t| t.confirmed_front_ms);
         let restore_requested = timing
@@ -301,7 +302,7 @@ impl Desk<'_> {
             return evidence.stop(error);
         }
         let after = match after {
-            None if report.restore_calibrated => {
+            None if report.only_measured() => {
                 evidence.verdict = Verdict::Uncounted;
                 evidence.reason = Some("restore calibration had no post-front sample".into());
                 return evidence;

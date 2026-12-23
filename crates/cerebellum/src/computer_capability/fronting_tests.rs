@@ -459,6 +459,7 @@ mod background_pictures;
 mod dock_samples;
 mod menu_commands;
 mod screen_lock;
+mod second_front;
 mod unrecorded_press;
 
 const TARGET: u32 = 4242;
@@ -809,7 +810,14 @@ impl FrontingRestoreHost for FakeRestore {
                 return true;
             }
         }
-        self.0.front("restore", pid)
+        let accepted = self.0.front("restore", pid);
+        if pid != TARGET {
+            let hook = self.0.state().pointer.after_restore.take();
+            if let Some(hook) = hook {
+                (hook.0)();
+            }
+        }
+        accepted
     }
     fn remember_previous(&mut self, pid: u32) -> bool {
         let mut state = self.0.state();

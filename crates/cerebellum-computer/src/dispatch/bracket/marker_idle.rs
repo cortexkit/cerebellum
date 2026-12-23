@@ -69,6 +69,16 @@ pub struct MarkerSequence {
     marker_at: Instant,
 }
 
+impl MarkerSequence {
+    pub(super) fn reading_began(&self) -> Instant {
+        self.reading_began
+    }
+
+    pub(super) fn reading_began_ms(&self) -> u64 {
+        self.reading_began_ms
+    }
+}
+
 /// How a sequence ended, as its idle history needs it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerSequenceEnd {
@@ -176,38 +186,129 @@ pub fn finish_marker_sequence<H: FrontingBracketHost>(
     let our_pid = host.our_pid();
     let watched_until = observed_tail_deadline(sequence.marker_at)
         + Duration::from_millis(OBSERVER_HEARTBEAT_BOUND_MS);
-    loop {
+    let evidence = loop {
         // Taken before the looks below, so that they cover everything up to
         // `watched_until` once it has passed.
         let looked_at = now();
         let Some(evidence) = host.marker_tail_evidence(tap) else {
             return MarkerOutcome::NotCounted;
         };
-        if ended == MarkerSequenceEnd::Stopped
-            || !evidence.observer_live
-            || deliberate_input_since(evidence.deliberate_idle, sequence.reading_began)
-            || non_self_seen(host.drain(tap), our_pid)
-        {
-            return MarkerOutcome::Clear;
+        let why = if ended == MarkerSequenceEnd::Stopped {
+            Some(ClearedBy::Stopped)
+        } else if !evidence.observer_live {
+            Some(ClearedBy::TapDisabled)
+        } else if deliberate_input_since(evidence.deliberate_idle, sequence.reading_began) {
+            Some(ClearedBy::HardwareTable)
+        } else if non_self_seen(host.drain(tap), our_pid) {
+            Some(ClearedBy::Tap)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            return cleared(why, sequence, evidence);
         }
         let left = watched_until.saturating_duration_since(looked_at);
         if left.is_zero() {
-            break;
+            break evidence;
         }
         if ended != MarkerSequenceEnd::PersonInFront {
-            return MarkerOutcome::Clear;
+            return cleared(ClearedBy::NotWaitedFor, sequence, evidence);
         }
         host.pause_ms(ceil_ms(left));
-    }
+    };
     if observer_may_have_missed_input(host.hardware_input_snapshot(), sequence.reading_began_ms) {
-        return MarkerOutcome::Clear;
+        return cleared(ClearedBy::HardwareObserver, sequence, evidence);
     }
+    #[cfg(feature = "desk-probe")]
+    probe::note(None, sequence, evidence);
     MarkerOutcome::Carry(sequence)
+}
+
+/// The condition that ended a sequence without a carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearedBy {
+    /// The sequence was refused or stopped, or the person acted in it.
+    Stopped,
+    /// The sequence's own tap was disabled.
+    TapDisabled,
+    /// The hardware table showed a key, button or scroll, or was unreadable.
+    HardwareTable,
+    /// The tap saw an event that was not ours.
+    Tap,
+    /// The target stayed in front, so the marker's tail was not waited for.
+    NotWaitedFor,
+    /// The process-wide observer saw input or could not vouch for the time.
+    HardwareObserver,
+}
+
+fn cleared(
+    why: ClearedBy,
+    sequence: MarkerSequence,
+    evidence: MarkerTailEvidence,
+) -> MarkerOutcome {
+    #[cfg(feature = "desk-probe")]
+    probe::note(Some(why), sequence, evidence);
+    #[cfg(not(feature = "desk-probe"))]
+    let _ = (why, sequence, evidence);
+    MarkerOutcome::Clear
+}
+
+/// What finished sequences left behind, for the desk probe's log.
+#[cfg(feature = "desk-probe")]
+pub mod probe {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Instant;
+
+    use super::{ClearedBy, MarkerSequence, MarkerTailEvidence};
+    use crate::fronting_clock::now;
+
+    /// How one sequence's marker was decided.
+    #[derive(Debug, Clone, Copy)]
+    pub struct MarkerEnd {
+        /// `None` when the person's idle time was carried over the marker.
+        pub cleared_by: Option<ClearedBy>,
+        pub reading_began: Instant,
+        pub marker_at: Instant,
+        pub decided_at: Instant,
+        pub evidence: MarkerTailEvidence,
+    }
+
+    /// Enough for one measurement of the probe; a longer one keeps the newest.
+    const KEPT: usize = 32;
+
+    static ENDS: Mutex<VecDeque<MarkerEnd>> = Mutex::new(VecDeque::new());
+
+    pub(super) fn note(
+        cleared_by: Option<ClearedBy>,
+        sequence: MarkerSequence,
+        evidence: MarkerTailEvidence,
+    ) {
+        let mut ends = ENDS.lock().unwrap_or_else(PoisonError::into_inner);
+        if ends.len() == KEPT {
+            ends.pop_front();
+        }
+        ends.push_back(MarkerEnd {
+            cleared_by,
+            reading_began: sequence.reading_began,
+            marker_at: sequence.marker_at,
+            decided_at: now(),
+            evidence,
+        });
+    }
+
+    /// The ends since the last call, oldest first.
+    pub fn take() -> Vec<MarkerEnd> {
+        ENDS.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
 }
 
 /// Whether the hardware table shows a key press, button press or scroll since
 /// `since`. An unreadable table counts as one.
-fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
+pub(super) fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool {
     // `now` is read after the table, and rounded up against a reading that
     // was rounded down: both can only make older input look newer.
     let elapsed = ceil_ms(now().saturating_duration_since(since));
@@ -216,7 +317,10 @@ fn deliberate_input_since(deliberate_idle: IdleReading, since: Instant) -> bool 
 
 /// Whether the process-wide observer saw hardware input since `since_ms`, or
 /// cannot vouch for all of that time.
-fn observer_may_have_missed_input(snapshot: Option<HardwareInputSnapshot>, since_ms: u64) -> bool {
+pub(super) fn observer_may_have_missed_input(
+    snapshot: Option<HardwareInputSnapshot>,
+    since_ms: u64,
+) -> bool {
     // Input from before the host's clock began is reported as 0, which is
     // also the reading's own millisecond when the reading came that early.
     // The hardware table, already checked, tells the two apart.
