@@ -319,8 +319,9 @@ pub use input::{
 };
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 pub use keyboard_layout::{
-    enabled_keyboard_layout_characters, input_source_follows_document, keyboard_layout_characters,
-    keyboard_layout_identifier, on_screen_window_layers, LAYOUT_KEY_CODES, LAYOUT_STATES,
+    enabled_keyboard_layout_characters, input_method_is_enabled, input_method_layout_characters,
+    input_source_follows_document, keyboard_layout_characters, keyboard_layout_identifier,
+    on_screen_window_layers, LAYOUT_KEY_CODES, LAYOUT_STATES,
 };
 #[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
 pub use keyboard_layout::{keyboard_layout_is_enabled_for_probe, select_keyboard_layout_for_probe};

@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 #[derive(Default)]
 pub(crate) struct ActionEffects {
     frontmost: Option<u32>,
+    /// The person's application is back in front after this module had the
+    /// target there.
+    returned: bool,
     windows: Option<Vec<u32>>,
     target_name: Option<String>,
     pub(super) lines: Vec<String>,
@@ -17,6 +20,7 @@ impl ActionEffects {
     pub(super) fn before(source: &dyn AppStateSource, grant: &ProcessGrant) -> Self {
         Self {
             frontmost: source.frontmost_pid(),
+            returned: false,
             windows: source.visible_window_numbers(grant),
             target_name: source.running_apps().ok().and_then(|apps| {
                 apps.into_iter()
@@ -30,7 +34,7 @@ impl ActionEffects {
     /// Records the desktop facts available now. The caller controls when to
     /// sample; this function never waits for a later change.
     pub(super) fn sample(&mut self, source: &dyn AppStateSource, grant: &ProcessGrant) {
-        let frontmost = source.frontmost_pid();
+        let frontmost = (!self.returned).then(|| source.frontmost_pid()).flatten();
         if let (Some(before), Some(after)) = (self.frontmost, frontmost) {
             if before != after {
                 if let Ok(apps) = source.running_apps() {
@@ -53,14 +57,7 @@ impl ActionEffects {
                 .windows
                 .as_ref()
                 .is_some_and(|known| windows.iter().any(|id| !known.contains(id)));
-            // A previously visible window returning after a redraw is not a
-            // new window. Keep every number observed during this action.
-            let known = self.windows.get_or_insert_with(Vec::new);
-            for id in windows {
-                if !known.contains(&id) {
-                    known.push(id);
-                }
-            }
+            self.know(windows);
             if opened {
                 if let Some(name) = &self.target_name {
                     self.push(format!(
@@ -71,10 +68,30 @@ impl ActionEffects {
         }
     }
 
-    /// This module put the person's application back in front, which is not an
-    /// effect of the action. Only changes from now on are.
-    pub(super) fn front_returned(&mut self, source: &dyn AppStateSource) {
-        self.frontmost = source.frontmost_pid();
+    /// This module put the person's application back in front. From now on it is
+    /// the person who switches applications, so [`Self::sample`] says nothing
+    /// about that any more.
+    pub(super) fn front_returned(&mut self) {
+        self.returned = true;
+    }
+
+    /// The person may have opened the windows that are new now, so no later
+    /// sample names one of them as an effect of the action.
+    pub(super) fn leave_out(&mut self, source: &dyn AppStateSource, grant: &ProcessGrant) {
+        if let Some(windows) = source.visible_window_numbers(grant) {
+            self.know(windows);
+        }
+    }
+
+    /// A previously visible window returning after a redraw is not a new window.
+    /// Keep every number observed during this action.
+    fn know(&mut self, windows: Vec<u32>) {
+        let known = self.windows.get_or_insert_with(Vec::new);
+        for id in windows {
+            if !known.contains(&id) {
+                known.push(id);
+            }
+        }
     }
 
     fn push(&mut self, line: String) {
@@ -182,6 +199,23 @@ mod tests {
                 "A new Finder window appeared while this action ran.",
                 "Finder came to the front while this action ran."
             ]
+        );
+    }
+
+    #[test]
+    fn after_the_return_neither_an_app_switch_nor_the_persons_window_is_an_effect() {
+        let source = Desktop(Mutex::new((Some(2), Some(vec![10]))));
+        let mut effects = ActionEffects::before(&source, &grant());
+        effects.front_returned();
+        *source.0.lock().unwrap() = (Some(1), Some(vec![10, 20]));
+        effects.leave_out(&source, &grant());
+        effects.sample(&source, &grant());
+        assert!(effects.lines.is_empty(), "{:?}", effects.lines);
+        *source.0.lock().unwrap() = (Some(2), Some(vec![10, 20, 30]));
+        effects.sample(&source, &grant());
+        assert_eq!(
+            effects.lines,
+            ["A new Finder window appeared while this action ran."]
         );
     }
 

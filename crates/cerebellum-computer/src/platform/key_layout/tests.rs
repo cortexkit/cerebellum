@@ -102,6 +102,41 @@ const RUSSIAN: Characters = [
     ],
 ];
 
+/// The layout of Apple's Pinyin input method without Command.
+const PINYIN: Characters = [
+    [
+        "·1234567890-=",
+        "qwertyuiop【】、",
+        "asdfghjkl；'",
+        "zxcvbnm，。/",
+        "§",
+    ],
+    [
+        "～！@#¥%…&*（）—+",
+        "QWERTYUIOP「」｜",
+        "ASDFGHJKL：\"",
+        "ZXCVBNM《》？",
+        "±",
+    ],
+];
+/// And that of its two-set Korean one.
+const HANGUL: Characters = [
+    [
+        "₩1234567890-=",
+        "ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔ[]\\",
+        "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ;'",
+        "ㅋㅌㅊㅍㅠㅜㅡ,./",
+        "§",
+    ],
+    [
+        "~!@#$%^&*()_+",
+        "ㅃㅉㄸㄲㅆㅛㅕㅑㅒㅖ{}|",
+        "ㅁㄴㅇㄹㅎㅗㅓㅏㅣ:\"",
+        "ㅋㅌㅊㅍㅠㅜㅡ<>?",
+        "±",
+    ],
+];
+
 /// A layout that types `plain` and, while Command is down, `command`. Option
 /// types a sign that no key is named by, and Control a control character.
 fn layout(plain: &Characters, command: &Characters) -> KeyboardLayout {
@@ -293,6 +328,102 @@ fn a_layout_outside_the_menu_counts_and_more_than_sixteen_are_not_read() {
     let sixteen: Vec<_> = (1..=16).map(numbered).collect();
     assert!(KeyboardLayouts::new(numbered(1), sixteen.clone(), None).is_some());
     assert!(KeyboardLayouts::new(numbered(17), sixteen, None).is_none());
+}
+
+/// What macOS ships for its input methods. Apple's own US layout ignores Shift
+/// while Command is down, and those of the input methods don't.
+fn input_method_layouts() -> Option<Vec<KeyboardLayout>> {
+    Some(vec![
+        layout(&US, &[US[0], US[0]]),
+        layout(&PINYIN, &US),
+        layout(&HANGUL, &[US[0], US[0]]),
+    ])
+}
+
+/// macOS can give an application back its last input source as it comes to the
+/// front. Pinyin types with a QWERTY layout, where the French A is the Q.
+#[test]
+fn a_shortcut_is_checked_in_the_layouts_of_an_input_method_in_the_menu() {
+    for follows in [Some(false), Some(true), None] {
+        let french = menu(&["French"], follows);
+        assert_eq!(sent_with(Some(&french), "command shift", A), Ok(0x0c));
+        assert_eq!(sent_with(Some(&french), "command", A), Ok(0x0c));
+        // A menu that can't be read may have one.
+        for in_menu in [Some(true), None] {
+            let with_pinyin = french
+                .clone()
+                .with_input_methods(in_menu, input_method_layouts)
+                .unwrap();
+            let sent = |modifiers, key| sent_with(Some(&with_pinyin), modifiers, key);
+            assert_eq!(sent("command shift", A), Err("logout"));
+            assert_eq!(sent("command control", A), Err("lock"));
+            // Command-Q would quit the application.
+            let quits = if follows == Some(false) {
+                Ok(0x0c)
+            } else {
+                Err(LAYOUT_MAY_SWITCH)
+            };
+            assert_eq!(sent("command", A), quits);
+            assert_eq!(sent("command shift", S), Ok(0x01));
+            assert_eq!(sent("", A), Ok(0x0c));
+        }
+    }
+}
+
+#[test]
+fn an_input_method_whose_layouts_are_unreadable_leaves_no_layouts() {
+    let numbered = |count: u16| -> Vec<_> {
+        (0..count)
+            .map(|first| KeyboardLayout::from_characters(vec![first; STATES * KEY_CODES]).unwrap())
+            .collect()
+    };
+    let most = KeyboardLayouts::INPUT_METHOD_MAXIMUM as u16;
+    for in_menu in [Some(true), None] {
+        for (read, readable) in [
+            (None, false),
+            (Some(Vec::new()), false),
+            (Some(numbered(most + 1)), false),
+            (Some(numbered(most)), true),
+        ] {
+            let layouts = menu(&["French"], None).with_input_methods(in_menu, || read);
+            assert_eq!(layouts.is_some(), readable);
+        }
+    }
+}
+
+#[test]
+fn nobody_loses_a_shortcut_by_the_layouts_of_input_methods_that_agree() {
+    let person = layout(&US, &[US[0], US[0]]);
+    let person = KeyboardLayouts::new(person.clone(), vec![person], Some(true)).unwrap();
+    let without = person
+        .clone()
+        .with_input_methods(Some(false), || panic!("there is nothing to read them for"))
+        .unwrap();
+    assert_eq!(without, person);
+    let with = person
+        .clone()
+        .with_input_methods(Some(true), input_method_layouts)
+        .unwrap();
+    assert_eq!(with.layouts.len(), 3, "the US layout is there already");
+    for (key, _) in CHARACTER_KEYS {
+        for modifiers in [
+            "",
+            "shift",
+            "command",
+            "command shift",
+            "command option",
+            "command control",
+            "option",
+            "control",
+            "control shift",
+        ] {
+            assert_eq!(
+                sent_with(Some(&with), modifiers, *key),
+                sent_with(Some(&person), modifiers, *key),
+                "{modifiers} {key:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -507,26 +638,44 @@ fn the_layouts_survive_their_wire_form_and_nothing_else_is_read_as_them() {
         // A setting that can't be read counts as on.
         (&["US", "French"], None, 1),
     ] {
-        let layouts = menu(names, follows);
-        let bytes = layouts.encode();
-        let start = &bytes[..KeyboardLayouts::START_LENGTH];
-        assert_eq!(start[HEADER.len()..], [names.len() as u8, 0, stored]);
-        assert_eq!(KeyboardLayouts::encoded_length(start), Some(bytes.len()));
-        assert_eq!(KeyboardLayouts::decode(&bytes), Some(layouts));
-        for damaged in [
-            &bytes[..bytes.len() - 2],
-            &bytes[..bytes.len() - 1],
-            &bytes[1..],
-            &[bytes.clone(), vec![0]].concat(),
-            b"",
+        for layouts in [
+            menu(names, follows),
+            menu(names, follows)
+                .with_input_methods(Some(true), || Some(vec![layout(&HANGUL, &US)]))
+                .unwrap(),
         ] {
-            assert_eq!(KeyboardLayouts::decode(damaged), None);
+            let bytes = layouts.encode();
+            let start = &bytes[..KeyboardLayouts::START_LENGTH];
+            assert_eq!(
+                start[HEADER.len()..],
+                [layouts.layouts.len() as u8, names.len() as u8, 0, stored]
+            );
+            assert_eq!(KeyboardLayouts::encoded_length(start), Some(bytes.len()));
+            assert_eq!(KeyboardLayouts::decode(&bytes), Some(layouts));
+            for damaged in [
+                &bytes[..bytes.len() - 2],
+                &bytes[..bytes.len() - 1],
+                &bytes[1..],
+                &[bytes.clone(), vec![0]].concat(),
+                b"",
+            ] {
+                assert_eq!(KeyboardLayouts::decode(damaged), None);
+            }
         }
     }
-    let start = |rest: [u8; 3]| KeyboardLayouts::encoded_length(&[&HEADER[..], &rest].concat());
-    assert_eq!(start([16, 15, 1]), Some(7 + 16 * 4096));
-    // No layout, too many, a current one that isn't there, and no yes or no.
-    for wrong in [[0, 0, 0], [17, 0, 0], [2, 2, 0], [2, 1, 2]] {
+    let start = |rest: [u8; 4]| KeyboardLayouts::encoded_length(&[&HEADER[..], &rest].concat());
+    assert_eq!(start([16, 16, 15, 1]), Some(8 + 16 * 4096));
+    assert_eq!(start([64, 16, 0, 0]), Some(8 + 64 * 4096));
+    // No layout, too many of the menu, too many for input methods, more in the
+    // menu than there are, a current one that isn't in the menu, and no yes or no.
+    for wrong in [
+        [0, 0, 0, 0],
+        [17, 17, 0, 0],
+        [50, 1, 0, 0],
+        [1, 2, 0, 0],
+        [3, 2, 2, 0],
+        [2, 2, 1, 2],
+    ] {
         assert_eq!(start(wrong), None, "{wrong:?}");
     }
 }
