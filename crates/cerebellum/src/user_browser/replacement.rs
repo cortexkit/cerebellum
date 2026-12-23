@@ -5,8 +5,11 @@
 //! their data again. The new button looks the same and does the same, but it is
 //! another node. The action moves to it only if it is certainly the same
 //! control: the same document, role and full name, the same place among the
-//! same labels, no second candidate before or after, and the same effect in a
-//! fresh classification. Anything else is refused before any input.
+//! same labels, the same identifying attributes on it and around it, no second
+//! candidate and no neighbour that reads the same, before or after, and the
+//! same effect in a fresh classification. Anything else is refused before any
+//! input. Some frameworks give new ids at every redraw. Then there is no
+//! second try, because no click is better than one on another entry.
 
 use super::*;
 use crate::browser::keys::Key;
@@ -146,6 +149,73 @@ impl<'a> Tree<'a> {
         }
         labels
     }
+
+    /// The attributes a page tells its elements apart by. `class` and `style`
+    /// are left out, because pages change them when they get focus.
+    fn marks(&self, id: u64) -> Vec<(String, String)> {
+        let mut marks: Vec<_> = self
+            .attributes(id)
+            .filter(|(name, _)| {
+                matches!(*name, "id" | "name" | "value") || name.starts_with("data-")
+            })
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        marks.sort_unstable();
+        marks
+    }
+
+    /// The words a person reads in this part, in order.
+    fn words(&self, id: u64) -> impl Iterator<Item = &'a str> + '_ {
+        let mut open = vec![id];
+        std::iter::from_fn(move || {
+            let id = open.pop()?;
+            let Some(node) = self.nodes.get(&id).copied() else {
+                return Some(Vec::new());
+            };
+            if node["nodeType"] == 3 {
+                let text = node["nodeValue"].as_str().unwrap_or_default();
+                return Some(text.split_whitespace().collect());
+            }
+            if matches!(self.name(id), "script" | "style" | "template") {
+                return Some(Vec::new());
+            }
+            open.extend(self.children.get(&id).into_iter().flatten().rev());
+            let input = self.name(id) == "input";
+            Some(
+                self.attributes(id)
+                    .filter(|(name, _)| {
+                        matches!(*name, "aria-label" | "alt" | "title")
+                            || input && matches!(*name, "value" | "placeholder")
+                    })
+                    .flat_map(|(_, value)| value.split_whitespace())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+    }
+
+    fn contains(&self, id: u64, tag: &str) -> bool {
+        let mut open = vec![id];
+        while let Some(id) = open.pop() {
+            if self.name(id) == tag {
+                return true;
+            }
+            open.extend(self.children.get(&id).into_iter().flatten());
+        }
+        false
+    }
+
+    /// Whether an element beside `id` reads the same and also holds a `tag`.
+    fn has_twin(&self, id: u64, tag: &str) -> bool {
+        self.parents
+            .get(&id)
+            .and_then(|parent| self.children.get(parent))
+            .into_iter()
+            .flatten()
+            .any(|other| {
+                *other != id && self.words(*other).eq(self.words(id)) && self.contains(*other, tag)
+            })
+    }
 }
 
 /// One element on the way from the control up to its document.
@@ -162,6 +232,12 @@ struct Place {
     /// The labels of each item around the control, innermost first, or of the
     /// section around it if it is in none.
     labels: Vec<Vec<String>>,
+    /// The marks of the control and of each element around it, up to the
+    /// nearest item with a label of its own, or else up to the document.
+    marks: Vec<Vec<(String, String)>>,
+    /// Another entry reads the same, so only its position tells them apart,
+    /// and that can change.
+    ambiguous: bool,
 }
 
 impl Place {
@@ -192,8 +268,14 @@ impl Place {
     fn labelled(tree: &Tree<'_>, target: u64, steps: Vec<(u64, Step)>) -> Self {
         let mut labels = Vec::new();
         let mut section = None;
+        let mut marks = Vec::new();
+        let mut ambiguous = false;
         let mut named = Vec::with_capacity(steps.len());
         for (id, mut step) in steps {
+            if labels.is_empty() {
+                marks.push(tree.marks(id));
+                ambiguous |= tree.has_twin(id, tree.name(target));
+            }
             if step.item {
                 let own = tree.labels(id, target);
                 // An item without a label is known only by its position.
@@ -212,6 +294,8 @@ impl Place {
         Self {
             steps: named,
             labels,
+            marks,
+            ambiguous,
         }
     }
 
@@ -277,7 +361,7 @@ impl Original {
         // only one of them is left then.
         let place = Tree::new(dom).and_then(|tree| {
             let place = Place::of(&tree, tree.find(backend)?)?;
-            (place.occupants(&tree).len() == 1).then_some(place)
+            (!place.ambiguous && place.occupants(&tree).len() == 1).then_some(place)
         });
         Self {
             backend,
@@ -407,17 +491,24 @@ async fn search(
     let occupants = place.occupants(&tree);
     let mut same = occupants
         .iter()
-        .filter_map(|id| tree.nodes[id]["backendNodeId"].as_u64())
-        .filter(|backend| typing::role_name(named, *backend).as_ref() == Some(role_name));
-    let Some(backend) = same.next() else {
+        .filter_map(|id| Some((*id, tree.nodes[id]["backendNodeId"].as_u64()?)))
+        .filter(|(_, backend)| typing::role_name(named, *backend).as_ref() == Some(role_name));
+    let Some((found, backend)) = same.next() else {
         return Ok(if occupants.is_empty() {
             Search::Gone
         } else {
             Search::Different
         });
     };
-    if same.next().is_some() || occupants.len() > 1 {
+    let new_place = Place::of(&tree, found);
+    if same.next().is_some()
+        || occupants.len() > 1
+        || new_place.as_ref().is_none_or(|new| new.ambiguous)
+    {
         return Ok(Search::Several);
+    }
+    if new_place.is_none_or(|new| new.marks != place.marks) {
+        return Ok(Search::Different);
     }
     let identity = BackendNodeIdentity::new(tab, &frame.frame_id, backend)
         .map_err(|_| refusal("classification_unavailable"))?;

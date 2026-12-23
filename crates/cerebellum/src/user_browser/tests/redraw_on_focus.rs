@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod entries;
+
 type View = Arc<dyn Fn(u64) -> Page + Send + Sync>;
 
 /// The focus and hold of the scripted extension, and what the page does with it.
