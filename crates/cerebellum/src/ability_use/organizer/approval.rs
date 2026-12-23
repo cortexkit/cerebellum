@@ -41,7 +41,7 @@ use crate::{
         Outcome,
     },
     management::ManagementPlane,
-    organizer_wording::card,
+    organizer_wording::{card, preview},
     TerminalArbiter,
 };
 
@@ -110,10 +110,13 @@ impl Admission {
                 .map_err(Refusal::new)
         };
         let route = self.unless_ended(&mut stop, cutoff, open).await?;
+        let always = always
+            && route
+                .features()
+                .is_some_and(|features| features.option_presence);
         let review_id = random_review_id()?;
         let filing = Filing {
-            params: params(operation, &self.action, always, &review_id, text)
-                .ok_or(Refusal::new("internal_error"))?,
+            params: params(operation, &self.action, always, &review_id, text)?,
             check_digest: true,
         };
         let _ = self.review_id.set(review_id);
@@ -126,7 +129,7 @@ impl Admission {
                 .map_err(Refusal::new)
         };
         let answer = self.unless_ended(&mut stop, expires, answer).await?;
-        // The card already accepted only a choice that was on it.
+        // The card checked the choice and any presence requirement on it.
         let choice = match answer.choice.as_str() {
             ONCE => Choice::Once,
             ALWAYS if always => {
@@ -194,25 +197,25 @@ fn params(
     action: &str,
     always: bool,
     review_id: &str,
-    text: String,
-) -> Option<Value> {
-    let words = card::words(operation)?;
+    mut text: String,
+) -> Result<Value, Refusal> {
+    let words = card::words(operation).ok_or(Refusal::new("internal_error"))?;
     let mut options = vec![
         json!({"id": ONCE, "label": card::ALLOW_ONCE, "effect": "grant", "once": true}),
         json!({"id": DECLINE, "label": card::DECLINE, "effect": "decline"}),
     ];
-    let mut prompt = words.question();
     if always {
         options.insert(
             1,
-            json!({"id": ALWAYS, "label": words.always, "effect": "grant"}),
+            json!({"id": ALWAYS, "label": words.always, "effect": "grant", "require_presence": true}),
         );
-        prompt = format!("{prompt}\n{}", words.about_always);
+        text = preview::with_standing_approval(text, &words.about_always)
+            .ok_or(Refusal::new("preview_too_large"))?;
     }
-    Some(json!({
+    Ok(json!({
         "kind": "consent",
         "title": words.title,
-        "prompt": prompt,
+        "prompt": words.question,
         "target": {"kind": "app", "label": words.app},
         "scope": {"operation": action},
         "options": options,
@@ -221,6 +224,38 @@ fn params(
         "requester_ref": review_id,
         "transient_preview": {"label": card::PREVIEW, "complete": true, "text": text},
     }))
+}
+
+#[cfg(test)]
+#[test]
+fn the_standing_approval_paragraph_counts_toward_the_preview_limit() {
+    let paragraph = "\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions.";
+    let zone = "\n\nTime zone: Europe/Berlin";
+    let limit = 81_920;
+    let base = format!("{}{zone}", "x".repeat(limit - zone.len() - paragraph.len()));
+    let card = |always, text| {
+        params(
+            Operation::RemindersComplete,
+            "reminders.complete",
+            always,
+            "review",
+            text,
+        )
+    };
+
+    let filed = card(true, base.clone()).unwrap();
+    assert_eq!(
+        filed["transient_preview"]["text"],
+        format!("{base}{paragraph}")
+    );
+
+    let over = format!("x{base}");
+    assert_eq!(
+        card(true, over.clone()).unwrap_err().code(),
+        "preview_too_large"
+    );
+    let once = card(false, over.clone()).unwrap();
+    assert_eq!(once["transient_preview"]["text"], over);
 }
 
 /// A change that the person or a standing rule allowed. It is still no

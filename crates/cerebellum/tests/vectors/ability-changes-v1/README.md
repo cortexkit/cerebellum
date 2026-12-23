@@ -66,19 +66,26 @@ with its account.
 `consent.request`, the call that files an approval card with Approvals, complete
 as it is sent. Two members differ from one card to the next, so the samples use
 fixed values: `requester_ref` is a random id, and `expires_in_ms` is the time
-left for the answer.
+left for the answer, capped at ten minutes (600,000 ms).
 
-- `transient_preview.text` is the complete text of the change. Only it may hold
-  anything from the person's items. Approvals keeps it in memory only. All other
-  members are stored and are fixed for one kind of change.
+- `prompt` asks only whether to make the named change. `transient_preview.text`
+  starts with `Computer:` and shows the complete change. Only that text may hold
+  anything from the person's items. Approvals keeps it in memory only.
 - `once` allows this one change. `always` is offered only when a standing
   approval may cover the change: never for a deletion, an event with invitees or
   a contact in more than one group, and not in a place whose name and account
   also belong to another place.
+- `always` also needs Approvals to advertise `option-presence/v1`. Only that
+  option carries `require_presence: true`, and only a record with
+  `answered_choice_id: "always"` and `presence: "verified"` can approve it.
+  When offered, the explanation of “Always allow” is a paragraph at the end of
+  the preview, after the time zone if shown. An allowing record must name the
+  digest of the complete preview that was filed.
 - An event with invitees can only be edited or deleted. A Fonso can't invite
   anybody, so a new event never has invitees.
-- The last sample is close to the limit of 81,920 bytes for the text. A longer
-  text is refused before anybody is asked.
+- The last sample is close to the limit of 81,920 bytes for the text, including
+  the “Always allow” paragraph if offered. A longer text is refused before
+  anybody is asked.
 
 ## `change-replies.json`
 

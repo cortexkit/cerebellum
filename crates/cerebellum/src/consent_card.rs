@@ -1176,6 +1176,7 @@ mod every_card_kind {
                         card_picks: false,
                         card_presence: false,
                         transient_preview_once: false,
+                        option_presence: false,
                         deny_revoke_check: false,
                         answer_uptime: false,
                     });

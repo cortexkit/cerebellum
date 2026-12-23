@@ -23,8 +23,6 @@ use cerebellum_ability::{
     time::{NaiveDate, SourceTimeZone},
 };
 
-use super::card;
-
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +42,18 @@ pub(crate) enum PreviewError {
 }
 
 type Shown<T> = Result<T, PreviewError>;
+
+/// Only add this paragraph after discovering that Approvals can check the
+/// person's presence for the standing approval choice.
+pub(crate) fn with_standing_approval(mut text: String, paragraph: &str) -> Option<String> {
+    text.push_str("\n\n");
+    text.push_str(paragraph);
+    within_limit(text)
+}
+
+fn within_limit(text: String) -> Option<String> {
+    (text.len() <= MAX_BYTES).then_some(text)
+}
 
 pub(crate) struct Preview<'a> {
     pub(crate) change: &'a Change,
@@ -174,16 +184,13 @@ impl Preview<'_> {
                     );
                 }
                 body.push(format!(
-                    "The {item_noun} may have details that aren't shown here. Alfonso can't bring it back."
+                    "The {item_noun} may have details that aren't shown here. This can't be undone in Alfonso."
                 ));
             }
             (None, None) => return Err(PreviewError::Unknown),
         }
 
-        let title = card::words(self.change.operation())
-            .ok_or(PreviewError::Unknown)?
-            .title;
-        let mut sections = vec![title.to_owned(), head.join("\n")];
+        let mut sections = vec![head.join("\n")];
         sections.extend(body);
         if affected.len() > 1 {
             let places = affected
@@ -198,11 +205,7 @@ impl Preview<'_> {
         if let (true, Some(zone)) = (self.shows_a_time.get(), self.zone) {
             sections.push(format!("Time zone: {}", zone.name().replace('_', " ")));
         }
-        let text = sections.join("\n\n");
-        if text.len() > MAX_BYTES {
-            return Err(PreviewError::TooLarge);
-        }
-        Ok(text)
+        within_limit(sections.join("\n\n")).ok_or(PreviewError::TooLarge)
     }
 
     /// The item as it is now, so that the person knows which one it is. Its

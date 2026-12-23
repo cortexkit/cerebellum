@@ -234,7 +234,7 @@ fn edit_contact() -> Sample {
 async fn ready(sample: &Sample) -> Rig {
     let mut rig = rig();
     rig.management().ability_access_fixture.computer = Some(("Studio", "Europe/London"));
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     if let Some(id) = sample.input.get("id") {
         let read = json!({"item": {"id": id, "list": "home", "calendar": "first",
             "groups": ["family", "team"], "revision": "revision-1", "truncated": []}});
@@ -262,7 +262,7 @@ fn fixed(mut card: Value) -> Value {
     card["requester_ref"] = json!(format!("{:032x}", 1));
     let lifetime = card["expires_in_ms"].as_u64().unwrap();
     assert!((1..=600_000).contains(&lifetime));
-    card["expires_in_ms"] = json!(100_000);
+    card["expires_in_ms"] = json!(600_000);
     card
 }
 

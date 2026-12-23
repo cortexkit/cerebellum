@@ -200,9 +200,7 @@ fn ada() -> serde_json::Value {
 fn completing_a_reminder_shows_its_place_and_only_what_changes() {
     assert_eq!(
         reminder("reminders.complete", milk()).text(),
-        "Mark a reminder as done
-
-Computer: “Studio”
+        "Computer: “Studio”
 List: “Groceries” (“iCloud”), may be shared with others
 Reminder: “Buy milk”
 Due: Tue 3 Nov 2026, 19:00
@@ -210,7 +208,7 @@ Due: Tue 3 Nov 2026, 19:00
 Time zone: Europe/Berlin"
     );
     let text = reminder("reminders.reopen", milk()).text();
-    assert!(text.starts_with("Mark a reminder as not done\n"), "{text}");
+    assert!(text.starts_with("Computer: “Studio”\n"), "{text}");
     assert!(
         text.contains("Nothing in this reminder would be different."),
         "{text}"
@@ -221,9 +219,7 @@ Time zone: Europe/Berlin"
 fn deleting_a_reminder_shows_all_of_it() {
     assert_eq!(
         reminder("reminders.delete", milk()).text(),
-        "Delete a reminder
-
-Computer: “Studio”
+        "Computer: “Studio”
 List: “Groceries” (“iCloud”), may be shared with others
 
 Title: “Buy milk”
@@ -236,7 +232,7 @@ Alerts:
 - on arriving at “Shop”
 - 1 hour 30 minutes before
 
-The reminder may have details that aren't shown here. Alfonso can't bring it back.
+The reminder may have details that aren't shown here. This can't be undone in Alfonso.
 
 Time zone: Europe/Berlin"
     );
@@ -301,9 +297,7 @@ fn a_new_reminder_is_shown_in_full_and_says_that_no_alert_is_added() {
     case.fields = Some(json!({"title": "Buy milk", "due_ms": SIX}));
     assert_eq!(
         case.text(),
-        "Create a reminder
-
-Computer: “Studio”
+        "Computer: “Studio”
 List: “Groceries” (“iCloud”), shared with others
 
 Title: “Buy milk”
@@ -317,9 +311,7 @@ Time zone: Europe/Berlin"
     case.places[0].2 = shared("verified_private");
     assert_eq!(
         case.text(),
-        "Create a reminder
-
-Computer: “Studio”
+        "Computer: “Studio”
 List: “Groceries” (“iCloud”)
 
 Title: “Buy milk”"
@@ -332,9 +324,7 @@ fn an_event_edit_names_the_invitees_and_the_map_place_it_removes() {
     case.fields = Some(json!({"location": "Harbour", "start_ms": SIX, "end_ms": SIX + 8 * HOUR}));
     assert_eq!(
         case.text(),
-        "Edit an event
-
-Computer: “Studio”
+        "Computer: “Studio”
 Calendar: “Private” (“iCloud”), may be shared with others
 Event: “Dinner”
 
@@ -372,9 +362,7 @@ Time zone: Europe/Berlin"
 fn deleting_an_event_shows_all_of_it() {
     assert_eq!(
         event("events.delete", dinner()).text(),
-        "Delete an event
-
-Computer: “Studio”
+        "Computer: “Studio”
 Calendar: “Private” (“iCloud”), may be shared with others
 
 Title: “Dinner”
@@ -388,7 +376,7 @@ Alerts:
 
 The invitees may be notified.
 
-The event may have details that aren't shown here. Alfonso can't bring it back.
+The event may have details that aren't shown here. This can't be undone in Alfonso.
 
 Time zone: Europe/Berlin"
     );
@@ -418,9 +406,7 @@ fn an_all_day_event_is_shown_with_its_last_day() {
 fn deleting_a_contact_shows_all_of_it_and_every_place_it_leaves() {
     assert_eq!(
         contact("contacts.delete", ada()).text(),
-        "Delete a contact
-
-Computer: “Studio”
+        "Computer: “Studio”
 Group: “Family” (“iCloud”)
 
 First name: “Ada”
@@ -436,7 +422,7 @@ Postal addresses:
 
 This removes the contact from its account and from every group it is in, not only from the place named above.
 
-The contact may have details that aren't shown here. Alfonso can't bring it back.
+The contact may have details that aren't shown here. This can't be undone in Alfonso.
 
 This affects:
 - The account “iCloud”

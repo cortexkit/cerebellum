@@ -120,16 +120,17 @@ async fn asking() -> (Rig, Arc<Final>) {
     rig.management().ability_access_fixture.finish_change = Some(Arc::new(move |admitted| {
         Box::pin(finish(admitted, state.clone(), helper.clone()))
     }));
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
     (rig, last)
 }
 
 impl Rig {
-    fn shows_complete_texts(&self, yes: bool) {
+    fn approval_features(&self, complete_texts: bool, option_presence: bool) {
         self.service.report_features(Some(CingulateFeatures {
-            transient_preview_once: yes,
+            transient_preview_once: complete_texts,
+            option_presence,
             ..Default::default()
         }));
     }
@@ -209,7 +210,11 @@ fn record(card: &Value, state: &str, choice: Option<&str>) -> Value {
 }
 
 fn chosen(card: &Value, choice: &str) -> Value {
-    record(card, "answered", Some(choice))
+    let mut answer = record(card, "answered", Some(choice));
+    if choice == "always" {
+        answer["presence"] = json!("verified");
+    }
+    answer
 }
 
 fn choices(card: &Value) -> Vec<&str> {
@@ -236,19 +241,22 @@ async fn one_card_shows_the_whole_change_and_nothing_personal_is_stored() {
     let preview = &card["transient_preview"];
     assert_eq!(preview["complete"], true);
     let text = preview["text"].as_str().unwrap();
+    assert!(text.starts_with("Computer: "), "{text}");
     assert!(text.contains("Reminder: “private-title”"), "{text}");
     assert!(text.contains("List: “private-list” (“private-account”)"));
+    assert!(text.ends_with("\n\n“Always allow” also approves this change. This Fonso can then go on marking reminders as done in this list without asking, until you remove that in Permissions."), "{text}");
+    assert_eq!(card["title"], "Mark a reminder as done");
+    assert_eq!(card["prompt"], "Mark this reminder as done?");
+    assert!(card.get("require_presence").is_none());
     assert_eq!(
         card["options"],
         json!([
             {"id": "once", "label": "Allow once", "effect": "grant", "once": true},
-            {"id": "always", "effect": "grant",
+            {"id": "always", "effect": "grant", "require_presence": true,
                 "label": "Always allow marking reminders as done in this list"},
             {"id": "deny", "label": "Don't allow", "effect": "decline"},
         ])
     );
-    let prompt = card["prompt"].as_str().unwrap();
-    assert!(prompt.contains("“Always allow” also approves this change."));
     for (member, value) in [
         ("kind", json!("consent")),
         ("default", json!("deny")),
@@ -265,6 +273,74 @@ async fn one_card_shows_the_whole_change_and_nothing_personal_is_stored() {
     for kept in [stored.to_string(), export, reply.to_string()] {
         assert!(!kept.contains("private-"), "{kept}");
     }
+}
+
+#[tokio::test]
+async fn always_needs_verified_presence_but_once_ignores_presence() {
+    for presence in [None, Some("unverified"), Some("Verified"), Some("")] {
+        let (rig, last) = asking().await;
+        let (card, reply) = rig
+            .answered(rig.complete("1"), |card| {
+                rig.expect_withdrawal();
+                let mut answer = record(card, "answered", Some("always"));
+                if let Some(presence) = presence {
+                    answer["presence"] = json!(presence);
+                }
+                answer
+            })
+            .await;
+        assert_eq!(choices(&card), ["once", "always", "deny"]);
+        assert_eq!(
+            reply["outcome"], "consent_unavailable",
+            "{presence:?}: {reply}"
+        );
+        rig.card_is_withdrawn().await;
+        assert_eq!(last.applies(), 0);
+        assert!(rig.rules().is_empty());
+    }
+
+    let (rig, last) = asking().await;
+    let (_, reply) = rig
+        .answered(rig.complete("1"), |card| {
+            let mut answer = chosen(card, "once");
+            answer["presence"] = json!("unverified");
+            answer
+        })
+        .await;
+    assert_eq!(reply["result"]["status"], "done", "{reply}");
+    assert_eq!(last.applies(), 1);
+    assert!(rig.rules().is_empty());
+}
+
+#[tokio::test]
+async fn a_service_without_option_presence_only_offers_once_and_deny() {
+    let (rig, last) = asking().await;
+    rig.service.report_features(Some(CingulateFeatures {
+        transient_preview_once: true,
+        card_presence: true,
+        ..Default::default()
+    }));
+    let (card, reply) = rig
+        .answered(rig.complete("1"), |card| {
+            rig.expect_withdrawal();
+            chosen(card, "always")
+        })
+        .await;
+    assert_eq!(choices(&card), ["once", "deny"]);
+    assert_eq!(card["prompt"], "Mark this reminder as done?");
+    assert!(!card["transient_preview"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Always allow"));
+    assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
+    rig.card_is_withdrawn().await;
+    assert_eq!(last.applies(), 0);
+    assert!(rig.rules().is_empty());
+
+    let (_, reply) = rig.complete_answered("1", "once").await;
+    assert_eq!(reply["result"]["status"], "done", "{reply}");
+    assert_eq!(last.applies(), 1);
+    assert!(rig.rules().is_empty());
 }
 
 #[tokio::test]
@@ -336,9 +412,9 @@ async fn always_is_not_offered_and_not_accepted_where_it_would_be_unclear() {
             })
             .await;
         assert_eq!(choices(&card), ["once", "deny"], "{case}");
-        assert!(!card["prompt"].as_str().unwrap().contains("lways"));
+        let text = card["transient_preview"]["text"].as_str().unwrap();
+        assert!(!text.contains("Always allow"), "{case}: {text}");
         if case == "two groups" {
-            let text = card["transient_preview"]["text"].as_str().unwrap();
             assert!(text.contains("- The group “private-family”"), "{text}");
             assert!(text.contains("- The group “private-team”"), "{text}");
         }
@@ -437,7 +513,7 @@ async fn a_stale_challenge_or_a_service_without_complete_texts_allows_nothing() 
     assert_eq!(reply["outcome"], "expired", "{reply}");
     assert_eq!(last.applies(), 0);
 
-    rig.shows_complete_texts(false);
+    rig.approval_features(false, true);
     let reply = rig.complete("1").await;
     assert_eq!(reply["outcome"], "consent_unavailable", "{reply}");
     assert_eq!(rig.cards().len(), 1, "no second card was filed");

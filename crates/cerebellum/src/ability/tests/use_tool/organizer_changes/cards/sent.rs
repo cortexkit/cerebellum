@@ -24,7 +24,7 @@ async fn ready() -> Rig {
 async fn ready_with(prepare: impl FnOnce(&mut Rig)) -> Rig {
     let mut rig = rig();
     prepare(&mut rig);
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
     rig
