@@ -217,20 +217,6 @@ impl StandingBrowserGrant {
         }
         Ok(())
     }
-
-    /// The row as the listing shows it.
-    pub fn describe(&self) -> Value {
-        json!({
-            "agent_id": self.agent_id,
-            "subject": self.subject.to_value(),
-            "max_level": self.max_level,
-            "hazards": self.hazards,
-            "expires_at_ms": self.expires_at_ms,
-            "granted_at_ms": self.granted_at_ms,
-            "consent_ref": self.consent_ref,
-            "revoked_at_ms": self.revoked_at_ms,
-        })
-    }
 }
 
 /// The whole store, loaded and saved in one piece.
@@ -572,9 +558,6 @@ pub enum RevokeTarget {
     Origin(String),
     /// The agent's row for one registrable domain.
     Domain(String),
-    /// The agent's all-sites rows: both the thirty-minute row and the one that
-    /// lasts until revoked.
-    AllSites,
 }
 
 /// Every standing browser grant this module holds.
@@ -860,7 +843,6 @@ impl StandingBrowserGrants {
                     RevokeTarget::Domain(domain) => {
                         row.subject == StandingSubject::Domain(domain.clone())
                     }
-                    RevokeTarget::AllSites => row.subject == StandingSubject::AllSites,
                 };
             if named && row.is_live(now) {
                 row.revoked_at_ms = Some(now);
@@ -899,7 +881,7 @@ impl StandingBrowserGrants {
         json!({"outcome": "revoked", "revoked": revoked})
     }
 
-    /// The live rows of `agent_id` on this machine, for the listing.
+    /// The live rows of `agent_id` on this machine.
     pub fn live_rows(&self, agent_id: &str) -> Vec<StandingBrowserGrant> {
         let now = self.now_ms();
         let Some(machine) = self.machine_uuid.as_deref() else {
@@ -916,18 +898,6 @@ impl StandingBrowserGrants {
                     .collect()
             },
         )
-    }
-
-    /// The store's state for a listing: `loaded`, or why it could not be read.
-    pub fn store_state(&self) -> Value {
-        match self.store_error() {
-            None => json!({"state": "loaded"}),
-            Some(error) => json!({
-                "state": "unreadable",
-                "reason": error.reason_code(),
-                "detail": error.to_string(),
-            }),
-        }
     }
 }
 

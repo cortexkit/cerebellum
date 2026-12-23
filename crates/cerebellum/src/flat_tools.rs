@@ -1905,17 +1905,14 @@ mod tests {
         }
     }
 
-    /// Listing and revoking durable app grants are the operator's operations,
-    /// on the management surface alone. No model-visible tool offers them: not
-    /// as a flat action, not as a tool of their own, and not in any tool
-    /// definition a catalog is built from. A model that could revoke or list
-    /// grants could read or undo the person's decisions about it.
+    /// Listing and revoking durable app grants is the person's, through
+    /// Approvals. No model-visible tool offers it: not as a flat action, not as
+    /// a tool of its own, and not in any tool definition a catalog is built
+    /// from. A model that could revoke or list grants could read or undo the
+    /// person's decisions about it.
     #[test]
     fn grant_listing_and_revoking_are_never_model_visible() {
-        let operations = [
-            crate::management::LIST_APP_GRANTS,
-            crate::management::REVOKE_APP_GRANT,
-        ];
+        let operations = ["computer.list_app_grants", "computer.revoke_app_grant"];
         let manifest = crate::manifest::build_with_browser_config("cerebellum", true);
         let computer = computer_tool(&computer_names()).expect("the computer tool is built");
         let browser_names: Vec<String> = crate::browser::tool_definitions()
