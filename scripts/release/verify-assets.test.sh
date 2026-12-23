@@ -106,8 +106,8 @@ case "$1" in
   trust-root) echo production ;;
   assert-unsigned) [[ $# == 2 && $(<"$2") == ck-cerebellum ]] ;;
   verify)
-    [[ $# == 6 && $2 == --key-list && $(<"$3") == 'fixture keys' && $(<"$4") == "${4##*/}" ]]
-    [[ ${4##*/}:$5 == ck-cerebellum.exe:cerebellum || ${4##*/}:$5 == ck-cerebellum-native-host.exe:host ]]
+    [[ $# == 6 && $2 == --key-list && $(<"$3") == 'fixture keys' && $(<"$4") == "${4##*/}" ]] || exit 1
+    [[ ${4##*/}:$5 == ck-cerebellum.exe:cerebellum || ${4##*/}:$5 == ck-cerebellum-native-host.exe:host ]] || exit 1
     [[ $6 == x86_64-pc-windows-msvc || $6 == aarch64-pc-windows-msvc ]]
     ;;
   *) exit 1 ;;

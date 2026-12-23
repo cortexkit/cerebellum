@@ -23,14 +23,14 @@ if [[ ${1:-} == --readers-bound || ${1:-} == --app-commands-bound ]]; then
   echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit
 fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
-  [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]]
+  [[ -z ${FORMAT_VERSIONS_BIN+x} && $3 == /*/data ]] || exit 1
   printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$3" |
     bash scripts/lib/format-floor-gate.sh "$2"
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit
 fi
 if [[ $# == 0 ]]; then exit; fi
-[[ $# == 2 && $1 == --output-dir && -d $2 ]]
+[[ $# == 2 && $1 == --output-dir && -d $2 ]] || exit 1
 for binary in ck-cerebellum ck-cerebellum-native-host; do
   printf '#!/bin/sh\n# fresh release output for %s\n' "$binary" > "$2/$binary"
   chmod +x "$2/$binary"

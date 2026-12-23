@@ -209,7 +209,7 @@ EOF
 cat > "$scratch/bin/cargo" <<'EOF'
 #!/bin/bash
 set -eu
-[[ $CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION == private-input-route-review/v1@b3f42392 ]]
+[[ $CEREBELLUM_PRIVATE_INPUT_ROUTE_REVIEW_REVISION == private-input-route-review/v1@b3f42392 ]] || exit 1
 echo "$*" >> "$FAKE_BUNDLE_LOG"
 mkdir -p "$CARGO_TARGET_DIR/debug/examples"
 case "$*" in
