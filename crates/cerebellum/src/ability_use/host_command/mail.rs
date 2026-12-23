@@ -76,8 +76,6 @@ impl Command {
     }
 }
 
-// Provisional wording: the product owner hasn't approved the texts of these two
-// constants and of `add_text_may_remain` yet.
 const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
 const NOT_CLEANED_UP: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't make sure that Mail's list of signatures holds no text of an earlier email. Mail could have put that text into this email. Try again in a minute.";
 

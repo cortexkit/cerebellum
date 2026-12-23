@@ -1,9 +1,9 @@
 //! What Mail to one address says to the person and to the Fonso.
 //!
-//! All of it is provisional until Ufuk approves it. The other texts of this
-//! ability are in the two files beside this one: the title and what each
-//! operation does in `mail_address.json`, and the Fonso's guide in
-//! `mail_address.md`. A reply shares the texts of a sent email where they fit.
+//! The other texts of this ability are in the two files beside this one: the
+//! title and what each operation does in `mail_address.json`, and the Fonso's
+//! guide in `mail_address.md`. A reply shares the texts of a sent email where
+//! they fit.
 
 /// The settings field, and the noun for asking to fill it in.
 pub const LABEL: &str = "Email address";

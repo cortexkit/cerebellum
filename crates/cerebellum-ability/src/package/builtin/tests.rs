@@ -294,7 +294,7 @@ fn mail_address_texts_use_the_words_the_person_knows() {
         .iter()
         .find(|row| row.name == MAIL_ADDRESS)
         .unwrap();
-    assert!(builtin.guide.contains("Provisional wording"));
+    assert!(!builtin.guide.to_lowercase().contains("provisional"));
     assert!(builtin.guide.len() <= 4096, "{} bytes", builtin.guide.len());
 
     let manifest: Value = serde_json::from_slice(builtin.manifest).unwrap();

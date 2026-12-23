@@ -3,7 +3,6 @@
 What the settings pages, Automations and Agent Coordination get for the ability
 `@cortexkit/ability-mail-address`, recorded from Cerebellum's real handlers with
 isolated stores and a stand-in for Mail. All addresses and Fonsos (the person's named agents) are made up.
-The wording is provisional until Ufuk approves it.
 
 Each `.request.json`, `.confirm.json` and `.reply.json` holds one frame body
 without the frame header. The final newline isn't sent. `SHA256SUMS` hashes the
