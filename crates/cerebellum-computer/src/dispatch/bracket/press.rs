@@ -16,13 +16,24 @@
 //!    obligation registered;
 //! 6. the front, waiting at most [`FRONT_WAIT_MS`];
 //! 7. the enabled poll, every [`FRONTING_POLL_MS`] for at most
-//!    [`ENABLE_POLL_MS`], else `element_disabled`;
+//!    [`ENABLE_POLL_MS`], else `element_disabled`; while a command of the menu
+//!    bar reads disabled, the poll also opens the menus that lead to it;
 //! 8. the press;
 //! 9. the settle, at most the plan's settle bound, ended early by the
 //!    person's input;
 //! 10. the restore decision.
 //!
-//! During the poll, and before every press, the seize watcher is drained and
+//! macOS refreshes the enabled state of an application's menu commands about a
+//! second after the application came forward, which is longer than the poll, but
+//! at once when their menu opens. So a menu command that reads disabled has its
+//! menu opened, and then each submenu on the way down. A menu this run opened
+//! never outlives it: the run asks for it to be closed after each step's settle
+//! and before every restore decision, whatever the run ended with. That request
+//! never waits for the application, so an application that doesn't answer can't
+//! delay the restore.
+//!
+//! During the poll, before every press, and before every press that opens a
+//! menu, the seize watcher is drained and
 //! focus, cancellation and the dispatch gate are checked; any of them stops
 //! the run before the press, and the restore decision still runs. The
 //! watcher is drained during each fronted settle too: the person's keys
@@ -119,6 +130,23 @@ pub enum RestoreClaim {
     TakenByCleanup(RestoreStatus),
 }
 
+/// What became of one attempt to open a menu on the way to a menu command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuOpening {
+    /// The menu was asked to open; the next one down, if any, is next.
+    Asked,
+    /// The item that leads to the menu still reads disabled, and a press on it
+    /// would do nothing. It is tried again at the next poll.
+    NotYet,
+    /// Nothing is left to open: the element is not a command of the menu bar,
+    /// all its menus were opened, or one of them can't be.
+    NothingToOpen,
+    /// The run must not go on: the element or a menu on the way to it is no
+    /// longer the one the caller named, or the opening could not be admitted.
+    /// The host holds the reply, as it does for a failed press.
+    Refused,
+}
+
 /// The platform a press run uses, beyond what a bracket uses.
 pub trait FrontingPressHost: FrontingBracketHost {
     /// Step 1: read step `step`'s element enabled state and the frontmost
@@ -159,6 +187,17 @@ pub trait FrontingPressHost: FrontingBracketHost {
     fn admit_fronted_step(&mut self, step: usize) -> bool;
     /// Step 7: whether step `step`'s element reads enabled now.
     fn element_enabled(&mut self, step: usize) -> Option<bool>;
+    /// Step 7, for a command of the menu bar that reads disabled: open menu
+    /// `level` on the way to step `step`'s element, 0 being the one in the menu
+    /// bar and each next one a submenu. The application may take at most
+    /// `bound_ms` to answer.
+    fn open_menu(&mut self, _step: usize, _level: usize, _bound_ms: u64) -> MenuOpening {
+        MenuOpening::NothingToOpen
+    }
+    /// Close whatever menu [`Self::open_menu`] opened and the pressed command
+    /// did not close itself. Must return without waiting for the application,
+    /// because the restore of the previous application comes next.
+    fn close_menus(&mut self) {}
     /// Step 8: journal the press intent and press step `step`'s element.
     /// `true` when the press took effect.
     fn press(&mut self, step: usize) -> bool;
@@ -206,7 +245,7 @@ pub enum PressRunStop {
     ElementDisabled,
     /// Admitting a step would have waited while the target was in front.
     StepNeedsWait,
-    /// A press did not take effect.
+    /// A press did not take effect, or the host refused it.
     PressFailed,
 }
 
@@ -340,8 +379,10 @@ pub fn run_fronting_press<H: FrontingPressHost>(
                 unreachable!("a step that is not on the ordinary path has fronted its target");
             };
 
-            // 7. Poll the element until it reads enabled.
+            // 7. Poll the element until it reads enabled, opening the menus
+            // that lead to it when it is a menu command.
             let poll_start = host.now_ms();
+            let mut next_menu = Some(0);
             loop {
                 if let Some(stop) =
                     check_before_press(host, session, our_pid, plan.target_pid, step)
@@ -349,11 +390,34 @@ pub fn run_fronting_press<H: FrontingPressHost>(
                     report.abort = session.watcher.abort_decision();
                     break 'steps Some((step, PressRunStop::Interrupted(stop)));
                 }
-                if host.element_enabled(step) == Some(true) {
+                let enabled = host.element_enabled(step);
+                if enabled == Some(true) {
                     break;
                 }
-                if host.now_ms().saturating_sub(poll_start) >= ENABLE_POLL_MS {
+                let polled_ms = host.now_ms().saturating_sub(poll_start);
+                if polled_ms >= ENABLE_POLL_MS {
                     break 'steps Some((step, PressRunStop::ElementDisabled));
+                }
+                if let (Some(false), Some(level)) = (enabled, next_menu) {
+                    if let Some(stop) =
+                        check_before_press(host, session, our_pid, plan.target_pid, step)
+                    {
+                        report.abort = session.watcher.abort_decision();
+                        break 'steps Some((step, PressRunStop::Interrupted(stop)));
+                    }
+                    match host.open_menu(step, level, ENABLE_POLL_MS - polled_ms) {
+                        // Read the element again at once: opening the menu is
+                        // what refreshes it.
+                        MenuOpening::Asked => {
+                            next_menu = Some(level + 1);
+                            continue;
+                        }
+                        MenuOpening::NotYet => {}
+                        MenuOpening::NothingToOpen => next_menu = None,
+                        MenuOpening::Refused => {
+                            break 'steps Some((step, PressRunStop::PressFailed));
+                        }
+                    }
                 }
                 host.pause_ms(FRONTING_POLL_MS);
             }
@@ -378,6 +442,9 @@ pub fn run_fronting_press<H: FrontingPressHost>(
                 observe_drained_events(&mut session.watcher, drained, our_pid, step + 1);
                 session.watcher.abort_decision().is_some()
             });
+            // The settle already showed what the press opened, so a submenu it
+            // left open goes before the next step or the restore.
+            host.close_menus();
             if ended == SettleEnd::PersonInput {
                 report.abort = session.watcher.abort_decision();
                 if step + 1 == plan.steps {
@@ -397,6 +464,9 @@ pub fn run_fronting_press<H: FrontingPressHost>(
         report.stopped_at = Some(step);
         report.stop = Some(stop);
     }
+
+    // A run that stopped before its press may have left a menu open.
+    host.close_menus();
 
     // 10. The restore decision, once, whatever the run ended with.
     if obligation_registered {

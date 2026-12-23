@@ -9,6 +9,7 @@ use cerebellum_macos::{
     AxHitScope, AxRetainedElement, AxStateElement, AxStateValue, AxTextAttribute,
 };
 
+use super::handover::Handover;
 use super::source::{
     AppStateReadError, AppStateSource, CursorWindowWatch, ElementActionError, ElementFacts,
     ElementHandle, ElementReadError, ElementToken, ElementValue, HitScope, RawAppState, RawElement,
@@ -70,6 +71,30 @@ fn action_error(error: AxElementActionError) -> ElementActionError {
         AxElementActionError::Failed { ax_error: -25_204 } => ElementActionError::Indeterminate,
         AxElementActionError::Failed { .. } => ElementActionError::Failed,
     }
+}
+
+/// Send one action to an element and pass on what the application answered.
+fn act(
+    element: &ElementHandle,
+    call: impl FnOnce(&AxRetainedElement) -> Result<(), AxElementActionError>,
+) -> Result<(), ElementActionError> {
+    Handover::act(|handover| {
+        let element = retained(element)?;
+        handover.send(|sending| answered(call(element), sending))
+    })
+}
+
+/// A missing permission is refused before the application is asked. Every
+/// other error is the application's answer, or the lack of one, and a press
+/// that closes its own window can end in one too.
+fn answered(
+    answer: Result<(), AxElementActionError>,
+    sending: &dyn Fn(),
+) -> Result<(), ElementActionError> {
+    if answer != Err(AxElementActionError::NotPermitted) {
+        sending();
+    }
+    answer.map_err(action_error)
 }
 
 fn convert(element: AxStateElement) -> RawElement {
@@ -320,12 +345,43 @@ impl AppStateSource for MacAppStateSource {
             .map(handle))
     }
 
+    fn has_macos_menu_bar(&self) -> bool {
+        true
+    }
+
+    fn first_child(
+        &self,
+        element: &ElementHandle,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        Ok(cerebellum_macos::element_first_child(retained(element)?)
+            .map_err(action_error)?
+            .map(handle))
+    }
+
+    fn menu_shortcut(&self, item: &ElementHandle) -> Option<super::menu::MenuShortcut> {
+        let shortcut = cerebellum_macos::menu_item_shortcut(retained(item).ok()?)?;
+        Some(super::menu::MenuShortcut {
+            character: shortcut.character,
+            virtual_key: shortcut.virtual_key,
+            glyph: shortcut.glyph,
+            modifiers: shortcut.modifiers,
+        })
+    }
+
+    fn menu_is_open(&self, title: &ElementHandle) -> Option<bool> {
+        cerebellum_macos::element_selected(retained(title).ok()?)
+    }
+
+    fn cancel_menu(&self, menu: &ElementHandle) -> Result<(), ElementActionError> {
+        cerebellum_macos::cancel_element(retained(menu)?).map_err(action_error)
+    }
+
     fn press(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
-        cerebellum_macos::press_element(retained(element)?).map_err(action_error)
+        act(element, cerebellum_macos::press_element)
     }
 
     fn show_menu(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
-        cerebellum_macos::show_element_menu(retained(element)?).map_err(action_error)
+        act(element, cerebellum_macos::show_element_menu)
     }
 
     fn text_value(&self, element: &ElementHandle) -> Result<Option<String>, ElementActionError> {
@@ -357,8 +413,9 @@ impl AppStateSource for MacAppStateSource {
             TextAttribute::Value => AxTextAttribute::Value,
             TextAttribute::SelectedText => AxTextAttribute::SelectedText,
         };
-        cerebellum_macos::write_element_text(retained(element)?, attribute, text)
-            .map_err(action_error)
+        act(element, |element| {
+            cerebellum_macos::write_element_text(element, attribute, text)
+        })
     }
 
     fn element_at(
@@ -596,9 +653,20 @@ impl AppStateSource for MacAppStateSource {
         let timeout = std::time::Duration::from_secs(2);
         let signature = cerebellum_macos::bundle_code_signing_identity(&app.path, timeout)
             .map_err(|_| AppStateReadError::Unreadable)?;
-        let apple_anchored = matches!(
-            cerebellum_macos::bundle_code_satisfies_requirement(&app.path, "anchor apple", timeout),
-            Ok(cerebellum_macos::RequirementCheck::Satisfied)
+        let satisfies = |requirement: &str| {
+            matches!(
+                cerebellum_macos::bundle_code_satisfies_requirement(
+                    &app.path,
+                    requirement,
+                    timeout
+                ),
+                Ok(cerebellum_macos::RequirementCheck::Satisfied)
+            )
+        };
+        let apple_anchored = satisfies("anchor apple");
+        let publisher = crate::platform::apple_signer::publisher(
+            signature.leaf_common_name.as_deref(),
+            satisfies,
         );
         Ok(super::source::BundleSignature {
             signed: signature.signed,
@@ -606,6 +674,7 @@ impl AppStateSource for MacAppStateSource {
             team_id: signature.team_id,
             designated_requirement: signature.designated_requirement,
             apple_anchored,
+            publisher,
         })
     }
 
@@ -707,6 +776,40 @@ impl AppStateSource for MacAppStateSource {
 mod tests {
     use super::*;
     use crate::app_state::source::FixtureElementToken;
+
+    #[test]
+    fn an_answer_other_than_a_missing_permission_leaves_the_action_unknown() {
+        for (answer, expected) in [
+            (Ok(()), Ok(())),
+            (
+                Err(AxElementActionError::NotPermitted),
+                Err(ElementActionError::NotPermitted),
+            ),
+            (
+                Err(AxElementActionError::ElementGone),
+                Err(ElementActionError::Indeterminate),
+            ),
+            (
+                Err(AxElementActionError::Unsupported),
+                Err(ElementActionError::Indeterminate),
+            ),
+            (
+                Err(AxElementActionError::Failed { ax_error: -25_200 }),
+                Err(ElementActionError::Indeterminate),
+            ),
+        ] {
+            assert_eq!(
+                Handover::act(|handover| handover.send(|sending| answered(answer, sending))),
+                expected,
+                "{answer:?}"
+            );
+        }
+        let foreign: ElementHandle = Arc::new(FixtureElementToken(1));
+        assert_eq!(
+            act(&foreign, |_| panic!("another reader's element was used")),
+            Err(ElementActionError::Gone)
+        );
+    }
 
     #[test]
     fn bounded_number_requires_a_retained_ax_element() {

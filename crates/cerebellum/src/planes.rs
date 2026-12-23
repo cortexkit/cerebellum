@@ -378,6 +378,7 @@ impl Planes {
             health,
             catalog: None,
             permission_setup: Arc::default(),
+            mail_address: None,
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),
                 JournalPersistence::Isolated => crate::agent_data::Participant::in_memory(),
@@ -436,6 +437,9 @@ impl Planes {
                                 .with_takeover_pointer_fronting_review_revision(
                                     compiled_release_inputs()
                                         .takeover_pointer_fronting_review_revision,
+                                )
+                                .with_keyboard_layout_reader(
+                                    computer_capability::keyboard_layout::keyboard_layout_reader(),
                                 )
                                 .with_shared_user_idle(user_idle.clone());
                             driver
@@ -567,6 +571,7 @@ impl Clone for Planes {
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
             permission_setup: Arc::clone(&self.permission_setup),
+            mail_address: self.mail_address.clone(),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),

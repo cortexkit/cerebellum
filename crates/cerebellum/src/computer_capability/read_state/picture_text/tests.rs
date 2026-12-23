@@ -247,7 +247,7 @@ fn planes(storage: InMemoryJournalStorage, source: Arc<Shell>, route: Route) -> 
     })
     .with_permission_liveness(startup)
     .with_app_state_source(source);
-    computer.session_lock_for_test = Some(Some(false));
+    computer.session_lock_for_test = Some(Arc::new(|| Some(false)));
     assert!(!computer.uses_linux_semantics());
     planes.computer = Ok(Arc::new(computer));
     planes.computer_admitted = Arc::new(
@@ -2166,10 +2166,10 @@ async fn managed_picture_text_boundary_refuses_unproven_or_still_invalid_rollbac
         }
         let body = read.body();
         assert_eq!(body["errorCode"], "outcome_unknown");
-        assert_eq!(
-            body["content"],
-            json!([{"type":"text", "text":"Outcome unknown."}])
-        );
+        assert_eq!(body["content"].as_array().unwrap().len(), 1);
+        let text = body["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("Outcome unknown.\n"), "{text}");
+        assert!(text.contains("couldn't be passed on"), "{text}");
         assert!(body["structuredContent"]["image"].is_null());
         assert!(body["structuredContent"]["state_text"].is_null());
         let receipt = read.receipt.get().unwrap();

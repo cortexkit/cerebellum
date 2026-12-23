@@ -249,7 +249,7 @@ impl ProductionLaunchService {
                     &mut SystemLaunchClock,
                     &mut NoCaptureRollback,
                 )
-                .map_err(map_readiness_error)?
+                .map_err(crate::browser_launch_shared::diagnose_readiness_error)?
             }
             Executable::Automatic {
                 attempt,

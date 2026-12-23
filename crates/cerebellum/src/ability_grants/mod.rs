@@ -25,6 +25,7 @@ pub use row::{
 };
 pub(crate) use storage::ABILITY_GRANTS_FORMAT;
 
+use cerebellum_ability::mail_address::same_mail_address;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -49,6 +50,9 @@ pub enum StoreError {
     Read(io::Error),
     Malformed(serde_json::Error),
     DuplicatePair,
+    AddressTaken {
+        agent_id: String,
+    },
     /// This computer's id is unknown, so a stored row can't be told apart from
     /// another computer's and can't be removed.
     MachineUnknown,
@@ -63,6 +67,7 @@ impl StoreError {
     pub const fn code(&self) -> &'static str {
         match self {
             Self::CatalogCommitting => "unavailable",
+            Self::AddressTaken { .. } => "address_taken",
             _ => "ability_grants_unavailable",
         }
     }
@@ -127,6 +132,14 @@ pub struct CommittedChange {
     pub ability: String,
     pub state: AccessState,
     pub row_removed: bool,
+}
+
+/// The live rows of some abilities for every agent on this computer.
+pub(crate) struct RowsForAbilities {
+    pub(crate) rows: Vec<GrantRow>,
+    /// The file has such a row that can't be told apart from another
+    /// computer's, because this computer's id is unknown. It isn't in `rows`.
+    pub(crate) may_miss_rows: bool,
 }
 
 pub(crate) enum GrantCommit {
@@ -267,6 +280,42 @@ impl AbilityGrants {
         row.machine_uuid == self.machine_uuid && !state.removal_owed(&row.ability)
     }
 
+    /// Check before asking the operator. The write repeats the check with the
+    /// store locked, since another writer can save while the operator decides.
+    pub(crate) fn mail_address_owner(
+        &self,
+        agent_id: &str,
+        address: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        Ok(self
+            .current_rows(&state, &stored)
+            .values()
+            .find(|row| row.agent_id != agent_id && self.owns_mail_address(row, address))
+            .map(|row| row.agent_id.clone()))
+    }
+
+    /// The stored rows, or without a machine identity the rows kept in memory.
+    fn current_rows<'a>(&self, state: &'a ProcessState, stored: &'a Rows) -> &'a Rows {
+        if self.machine_uuid.is_some() {
+            stored
+        } else {
+            state.rows()
+        }
+    }
+
+    fn owns_mail_address(&self, row: &GrantRow, address: &str) -> bool {
+        // Even a row currently shown as off cannot share an address: the disk
+        // reader would reject the whole file, not just the two rows.
+        row.machine_uuid == self.machine_uuid
+            && row
+                .picks
+                .mail_address
+                .as_deref()
+                .is_some_and(|saved| same_mail_address(saved, address))
+    }
+
     /// Rows for one agent on this machine, before checking coverage of a version.
     pub fn rows_for_agent(&self, agent_id: &str) -> Result<Vec<GrantRow>, StoreError> {
         let mut state = self.lock()?;
@@ -281,6 +330,28 @@ impl AbilityGrants {
             .filter(|row| row.agent_id == agent_id && self.row_is_usable(&state, row))
             .cloned()
             .collect())
+    }
+
+    /// Rows for every agent on this machine whose ability is `wanted`, all from
+    /// one read of the store.
+    pub(crate) fn rows_for_abilities(
+        &self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<RowsForAbilities, StoreError> {
+        let mut state = self.lock()?;
+        let stored = self.load_locked(&mut state)?;
+        let rows = self
+            .current_rows(&state, &stored)
+            .values()
+            .filter(|row| wanted(&row.ability) && self.row_is_usable(&state, row))
+            .cloned()
+            .collect();
+        let may_miss_rows =
+            self.machine_uuid.is_none() && stored.values().any(|row| wanted(&row.ability));
+        Ok(RowsForAbilities {
+            rows,
+            may_miss_rows,
+        })
     }
 
     /// Save a validated Allow or grant if the pair and ability have not changed.
@@ -377,11 +448,36 @@ impl AbilityGrants {
         mut stored: Rows,
         mut rows: Vec<GrantRow>,
     ) -> Result<Vec<CommittedChange>, StoreError> {
-        let mut publishing = self.grants.publish(state);
         for row in &mut rows {
             row.machine_uuid.clone_from(&self.machine_uuid);
         }
         let pairs: Vec<_> = rows.iter().map(Pair::from).collect();
+        for (pair, row) in pairs.iter().zip(&rows) {
+            if let Some(address) = row.picks.mail_address.as_deref() {
+                let owner = self
+                    .current_rows(state, &stored)
+                    .iter()
+                    .filter(|(pair, _)| !pairs.contains(pair))
+                    .chain(pairs.iter().zip(&rows).filter(|(other, _)| *other != pair))
+                    .map(|(_, row)| row)
+                    .find(|other| self.owns_mail_address(other, address));
+                if let Some(owner) = owner {
+                    if owner.agent_id == row.agent_id {
+                        // Only the Mail Address ability writes an address.
+                        // If another ability's row names one, never write an
+                        // unreadable file or report that another agent owns it.
+                        return Err(StoreError::Write(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "two grants have the same mail address",
+                        )));
+                    }
+                    return Err(StoreError::AddressTaken {
+                        agent_id: owner.agent_id.clone(),
+                    });
+                }
+            }
+        }
+        let mut publishing = self.grants.publish(state);
         let rows = pairs.iter().cloned().zip(rows);
         if self.machine_uuid.is_some() {
             stored.extend(rows);

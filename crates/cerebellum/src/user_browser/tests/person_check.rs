@@ -145,7 +145,7 @@ async fn a_stopped_type_prints_the_signal_that_stopped_it() {
         ),
         (
             PageReaction::ForeignCause,
-            "Signal: unrecognized (the extension sent a code outside the known vocabulary).",
+            "Signal: unrecognized (the Alfonso extension sent a code outside the known vocabulary).",
         ),
     ] {
         let (reply, _, _) = type_into_reacting_field(reaction).await;

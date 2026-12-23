@@ -2243,7 +2243,7 @@ async fn outline_zoom_and_click_pass_the_withholding_serve_boundary() {
     assert!(missing["remedy"]
         .as_str()
         .unwrap()
-        .contains("take a snapshot"));
+        .contains("Take a new one"));
     assert!(missing.get("state_text").is_none(), "{missing}");
     assert!(missing.to_string().len() < 1024, "{missing}");
     let invalid = plane
@@ -2305,7 +2305,7 @@ async fn zoom_without_backend_identity_names_the_older_snapshot_without_retarget
     assert!(zoomed["remedy"]
         .as_str()
         .unwrap()
-        .contains("older snapshot without browser node identity"));
+        .contains("comes from an older snapshot"));
     assert!(zoomed.get("state_text").is_none(), "{zoomed}");
 }
 
@@ -2710,7 +2710,7 @@ async fn navigation_while_launch_is_pending_names_the_pending_launch() {
     assert_eq!(result["detail"]["reason_code"], "browser_launch_pending");
     assert_eq!(
         result["remedy"],
-        "poll status until the session is ready, then retry the browser action"
+        "The Fonso browser is still starting. Call status until it says ready, then call again."
     );
     assert!(plane.operation_log().await.is_empty());
 }
@@ -3020,7 +3020,7 @@ async fn an_unscrollable_click_names_the_viewport_and_refuses_without_input() {
     assert_eq!(result["detail"]["viewport"]["height_css"], 713.0);
     assert!(result["remedy"]
         .as_str()
-        .is_some_and(|remedy| remedy.contains("fresh snapshot")));
+        .is_some_and(|remedy| remedy.contains("Take a new snapshot")));
     assert!(input_events.lock().unwrap().is_empty());
     assert!(plane.operation_log().await.iter().all(|(_, operation)| {
         !matches!(

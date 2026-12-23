@@ -10,9 +10,11 @@
 use std::ffi::{c_int, c_void};
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType};
 
-use crate::ax_state::{is_ax_element, owned, process_exists, AxRetainedElement};
+use crate::ax_state::{
+    copy_attribute_prefix, elements_of, is_ax_element, owned, process_exists, AxRetainedElement,
+};
 
 type CfTypeRef = *const c_void;
 
@@ -537,6 +539,52 @@ pub fn element_enabled(element: &AxRetainedElement) -> Option<bool> {
         .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
 
+/// The element's live `AXSelected`, which a menu's title in the menu bar
+/// reports while that menu is open. `None` when it cannot be read or is not a
+/// Boolean. This is a read: nothing in the application is prepared or changed.
+pub fn element_selected(element: &AxRetainedElement) -> Option<bool> {
+    require_trust().ok()?;
+    let pointer = element.as_ptr();
+    bound_messages(pointer);
+    copy(pointer, "AXSelected")
+        .ok()?
+        .and_then(|value| value.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+}
+
+/// A menu item's keyboard shortcut as the application reports it. Each part is
+/// `None` when the item has none or it cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxMenuShortcut {
+    /// `AXMenuItemCmdChar`: the key as the character it types.
+    pub character: Option<String>,
+    /// `AXMenuItemCmdVirtualKey`: the key as a hardware key code.
+    pub virtual_key: Option<i64>,
+    /// `AXMenuItemCmdGlyph`: the key as a glyph of the menu font.
+    pub glyph: Option<i64>,
+    /// `AXMenuItemCmdModifiers`: 1 Shift, 2 Option, 4 Control, and 8 when
+    /// Command is *not* part of the shortcut.
+    pub modifiers: Option<i64>,
+}
+
+/// Read a menu item's keyboard shortcut. This is a read: nothing in the
+/// application is prepared or changed.
+pub fn menu_item_shortcut(element: &AxRetainedElement) -> Option<AxMenuShortcut> {
+    require_trust().ok()?;
+    let pointer = element.as_ptr();
+    bound_messages(pointer);
+    let number = |name| {
+        copy(pointer, name)
+            .ok()?
+            .and_then(|value| value.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64))
+    };
+    Some(AxMenuShortcut {
+        character: string(pointer, "AXMenuItemCmdChar").ok().flatten(),
+        virtual_key: number("AXMenuItemCmdVirtualKey"),
+        glyph: number("AXMenuItemCmdGlyph"),
+        modifiers: number("AXMenuItemCmdModifiers"),
+    })
+}
+
 /// The window's live `AXMinimized`. `None` when it cannot be read or is not
 /// a Boolean, which a caller must treat as unknown: not known to be
 /// minimized. This is a read: nothing in the application is prepared or
@@ -576,6 +624,12 @@ pub fn press_element(element: &AxRetainedElement) -> Result<(), AxElementActionE
 /// application's accessibility handler without moving the pointer.
 pub fn show_element_menu(element: &AxRetainedElement) -> Result<(), AxElementActionError> {
     perform_element_action(element, "AXShowMenu")
+}
+
+/// Ask the element to perform `AXCancel`, which an open menu answers by
+/// closing. The pointer is never touched.
+pub fn cancel_element(element: &AxRetainedElement) -> Result<(), AxElementActionError> {
+    perform_element_action(element, "AXCancel")
 }
 
 fn perform_element_action(
@@ -874,6 +928,21 @@ pub fn element_parent(
         Ok(Some(value)) if is_ax_element(&value) => Ok(Some(AxRetainedElement(value))),
         Ok(None) | Err(AX_ERROR_NO_VALUE) => Ok(None),
         Ok(Some(_)) => Err(AxElementActionError::Failed { ax_error: 0 }),
+        Err(code) => Err(classify(code)),
+    }
+}
+
+/// The first of the element's `AXChildren`, without reading the others.
+/// `Ok(None)` when it has none.
+pub fn element_first_child(
+    element: &AxRetainedElement,
+) -> Result<Option<AxRetainedElement>, AxElementActionError> {
+    require_trust()?;
+    bound_messages(element.as_ptr());
+    let name = CFString::from_static_str("AXChildren");
+    match copy_attribute_prefix(element, &name, 1) {
+        Ok(children) => Ok(elements_of(children, 1).pop()),
+        Err(AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED) => Ok(None),
         Err(code) => Err(classify(code)),
     }
 }

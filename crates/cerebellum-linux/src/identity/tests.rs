@@ -777,9 +777,7 @@ fn native_btrfs_private_namespace_and_package_upgrade() {
     let local = child_at(unowned, None);
     let app = reader.prove(local.0.id()).unwrap();
     assert!(app.subject.starts_with("sha256:"));
-    assert!(app
-        .display_name(None)
-        .contains("/mnt/untrusted/ck-fixture; no supported package manager has a verified record"));
+    assert_eq!(app.path, unowned);
 
     fs::copy(packaged, "/mnt/trusted/next").unwrap();
     OpenOptions::new()

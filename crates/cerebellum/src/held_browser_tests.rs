@@ -208,17 +208,16 @@ impl OwnedBrowserProcess for Browser {
     }
 }
 
-async fn fixture() -> (
+pub(super) async fn fixture() -> (
     Planes,
     tests::ScriptedConsent,
     Arc<Page>,
     journal::call_records::InMemoryCallRecordStorage,
 ) {
-    fixture_with_consent(true, Planes::short_test_browser_config()).await
+    fixture_with_consent(Planes::short_test_browser_config()).await
 }
 
 async fn fixture_with_consent(
-    detached: bool,
     config: BrowserConfig,
 ) -> (
     Planes,
@@ -228,11 +227,7 @@ async fn fixture_with_consent(
 ) {
     let consent = tests::ScriptedConsent::new();
     consent.script.advertise_answer_uptime();
-    if detached {
-        detach(&consent, "browser-card");
-    } else {
-        consent.raises("browser-card");
-    }
+    consent.raises("browser-card");
     let (planes, page, storage) = fixture_service(&consent, config, None).await;
     (planes, consent, page, storage)
 }
@@ -385,7 +380,7 @@ async fn fenced_pre_card_refusal_drops_grant_arguments_only_while_fenced() {
         let store = recovery_store(scratch.path(), fenced, fenced.then_some("machine-test"));
         assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
         let (mut planes, consent, page, _) =
-            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+            fixture_with_consent(Planes::short_test_browser_config()).await;
         install_recovery_store(&mut planes, store);
 
         let reply = decode(exchange(&planes, 8, 3, recovery_navigation()).await);
@@ -422,7 +417,7 @@ async fn cached_browser_refusal_rechecks_grant_fence_in_every_reader_encoding() 
         let scratch = cortexkit_test_support::ScratchDir::new("fenced-replayed-browser-refusal");
         let store = recovery_store(scratch.path(), false, None);
         let (mut planes, consent, page, storage) =
-            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+            fixture_with_consent(Planes::short_test_browser_config()).await;
         install_recovery_store(&mut planes, store);
 
         let set_reader = |planes: &Planes, content| {
@@ -505,7 +500,7 @@ async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
             let store = recovery_store(scratch.path(), fenced, Some("machine-test"));
             assert_eq!(store.pending_recovery_remedy().is_some(), fenced);
             let (mut planes, consent, page, _) =
-                fixture_with_consent(false, Planes::short_test_browser_config()).await;
+                fixture_with_consent(Planes::short_test_browser_config()).await;
             install_recovery_store(&mut planes, store);
             let mut facts = planes.routes.get(8, 3).unwrap();
             match mode {
@@ -535,7 +530,7 @@ async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
             let expected = match mode {
                 "resume" => OPEN_AND_RETRY,
                 "legacy" => {
-                    "an agent run cannot ask a person; configure standing grants in an attended session"
+                    "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand."
                 }
                 _ => "an unattended flow cannot ask a person; configure its owner's standing grant",
             };
@@ -576,13 +571,13 @@ async fn fenced_agent_browser_early_replies_use_recovery_only_while_fenced() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-fn navigate_request() -> Value {
+pub(super) fn navigate_request() -> Value {
     json!({"name":"browser_use","call_key":"held-navigation","arguments":{
         "action":"navigate","url":"https://example.com/destination","wait":"none","read_page":true,
         "severity":{"tier":3,"credential":false,"financial":false},"intent":"read the approved destination"}})
 }
 
-async fn start_navigation(planes: &Planes) {
+pub(super) async fn start_navigation(planes: &Planes) {
     assert_held(
         &decode(exchange(planes, 9, 3, navigate_request()).await),
         "consent",
@@ -690,7 +685,7 @@ async fn navigation_does_not_relaunch_after_idle_sweep_during_consent() {
     use crate::cingulate_client::{wire::CONSENT_AWAIT, Reply};
 
     let (planes, consent, page, _) =
-        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        fixture_with_consent(Planes::short_test_browser_config()).await;
     planes.lease_clock.pause_for_test();
     let (called, waiting) = tokio::sync::oneshot::channel();
     let (approve, reply) = tokio::sync::oneshot::channel();
@@ -718,7 +713,7 @@ async fn navigation_does_not_relaunch_after_idle_sweep_during_consent() {
 #[tokio::test]
 async fn navigation_does_not_relaunch_after_crash_while_queued() {
     let (planes, consent, page, _) =
-        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        fixture_with_consent(Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
         accepted_on_await(&planes, "browser-card", "allow_30m"),
@@ -1153,6 +1148,8 @@ async fn late_approval_after_explicit_withdrawal_cannot_run_the_navigation() {
     let (planes, consent, page, _) = fixture().await;
     start_navigation(&planes).await;
     consent.feed(json!([]));
+    // Nothing resumes on the answer any more, so the agent hears about it.
+    detached(&consent, "browser-card");
     let withdraw = decode(
         exchange(
             &planes,
@@ -1163,6 +1160,10 @@ async fn late_approval_after_explicit_withdrawal_cannot_run_the_navigation() {
         .await,
     );
     assert_eq!(withdraw["answer"], "withdrawn", "{withdraw}");
+    assert_eq!(
+        consent.methods().last().unwrap(),
+        cingulate_client::wire::CONSENT_DETACH
+    );
     assert_eq!(planes.calls.browser_request_count(), 0);
     consent.feed(json!([answered_accepted(
         &planes,
@@ -1190,6 +1191,8 @@ async fn cancel_after_first_held_reply_removes_the_original_request() {
         .unwrap();
     assert_eq!(planes.calls.browser_request_count(), 0);
     assert_idles_after_full_timeout(&planes);
+    // The cancel frame can't open a route, so the next call detaches.
+    detached(&consent, "browser-card");
     consent.feed(json!([answered_accepted(
         &planes,
         "browser-card",
@@ -1366,7 +1369,7 @@ async fn resume_and_withdrawal_race_produce_exactly_one_result() {
         });
         barrier.wait();
         calls
-            .abandon_browser_request("reserved:basal", "held-navigation", wall_clock_ms())
+            .abandon_held_call("reserved:basal", "held-navigation", wall_clock_ms())
             .unwrap();
         if let Some(resume) = claiming.join().unwrap() {
             let mut result = resume.frame;
@@ -1530,7 +1533,7 @@ fn browser_late_approval_classification_keeps_refs_but_never_image_coordinates()
 #[tokio::test]
 async fn direct_navigation_already_runs_when_approval_arrives_in_call() {
     let (planes, consent, page, _) =
-        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        fixture_with_consent(Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
         accepted_on_await(&planes, "browser-card", "allow_30m"),
@@ -1553,7 +1556,7 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
         (true, GrantSubject::AllSites),
     ] {
         let (planes, consent, page, _) =
-            fixture_with_consent(false, Planes::short_test_browser_config()).await;
+            fixture_with_consent(Planes::short_test_browser_config()).await;
         let facts = planes.routes.get(8, 3).unwrap();
         let holder = crate::permission_scope::authorizing_holder(&facts).unwrap();
         let store = planes.management.agent_grants();
@@ -1657,7 +1660,7 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
     use cingulate_client::features::CingulateFeatures;
     use cingulate_client::wire::{CONSENT_AWAIT, CONSENT_REQUEST};
     let (planes, consent, page, _) =
-        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        fixture_with_consent(Planes::short_test_browser_config()).await;
     {
         let mut settings = planes.approvals.write().unwrap();
         settings.browser_all_sites = true;
@@ -1739,7 +1742,7 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
 #[tokio::test]
 async fn direct_coordinate_click_does_not_run_after_waiting_for_approval() {
     let (planes, consent, page, _) =
-        fixture_with_consent(false, Planes::short_test_browser_config()).await;
+        fixture_with_consent(Planes::short_test_browser_config()).await;
     consent.script.then(
         cingulate_client::wire::CONSENT_AWAIT,
         accepted_on_await(&planes, "browser-card", "allow_30m"),

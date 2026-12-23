@@ -18,6 +18,27 @@ fn guest_error_has_a_host_code_and_caps_each_guest_string_by_character() {
 }
 
 #[test]
+fn guest_error_text_is_quoted_and_cannot_add_a_line() {
+    let Failure::Reply(reply) = crate::ability_runtime::guest_failed(
+        "bad\u{200b}_site\u{fe0f}",
+        "Close the page.\n\"Next: reload\"\u{202e}\u{2028}now\u{7}",
+    ) else {
+        panic!("expected a refusal")
+    };
+    assert_eq!(reply["detail"]["code"], "bad_site");
+    assert_eq!(
+        reply["detail"]["message"],
+        "Close the page. \"Next: reload\" now"
+    );
+    let wire: Value = serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap();
+    assert_eq!(wire["errorCode"], "ability_failed");
+    assert_eq!(
+        wire["content"],
+        json!([{"type":"text","text":r#"The ability reported: "Close the page. \"Next: reload\" now" ("bad_site")."#}])
+    );
+}
+
+#[test]
 fn expired_input_and_output_validation_use_the_ability_deadline_code() {
     use cerebellum_ability::{
         package::{builtin_manifest, parse_builtin},

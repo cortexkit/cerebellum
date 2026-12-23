@@ -584,13 +584,13 @@ impl CachedReply {
         }
     }
 
-    fn replace_with_handoff_result(&mut self, result: &Value, outcome: Option<String>) {
+    fn replace_result(&mut self, result: &Value, outcome: Option<String>) {
         // Snapshots may still share the old reply. Build the replacement from
         // its header and action so neither copies nor keeps the old body.
         self.0 = Arc::new(RetainedReply {
             frame: Frame {
                 header: self.0.frame.header,
-                body: serde_json::to_vec(result).expect("handoff result serializes"),
+                body: serde_json::to_vec(result).expect("result serializes"),
             },
             action: self.0.action.clone(),
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
@@ -598,6 +598,11 @@ impl CachedReply {
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_original_len: None,
         });
+    }
+
+    fn withhold_ability(&mut self) {
+        let outcome = self.0.outcome.clone();
+        self.replace_result(&json!({"outcome": "ability_grant_required"}), outcome);
     }
 
     /// The recorded reply, readdressed to the request now being answered.
@@ -936,8 +941,12 @@ pub(crate) enum ReplayAction {
 }
 
 impl ReplayTool {
-    fn is_ability(&self) -> bool {
-        self.name.as_deref() == Some(crate::flat_tools::ABILITY_USE)
+    fn runs_under_grant(&self) -> bool {
+        crate::ability_use::runs_under_grant(self.name.as_deref())
+    }
+
+    fn is_mail_notice(&self) -> bool {
+        self.name.as_deref() == Some(crate::mail_address::tool::NAME)
     }
 }
 
@@ -1011,6 +1020,10 @@ type Key = (String, String);
 struct Entry {
     replay_tool: Option<ReplayTool>,
     ability_grant: Option<KeptGrant>,
+    /// See [`CallRecords::never_hold_success`].
+    success_unheld: bool,
+    /// The permission of an ability call ended before its reply left.
+    ability_withheld: bool,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -1039,7 +1052,7 @@ impl Entry {
             reply: (!self
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::is_ability))
+                .is_some_and(ReplayTool::runs_under_grant))
             .then(|| self.reply.clone())
             .flatten(),
         }
@@ -1150,13 +1163,41 @@ impl CallRecords {
             if entry
                 .replay_tool
                 .as_ref()
-                .is_some_and(ReplayTool::is_ability)
+                .is_some_and(ReplayTool::runs_under_grant)
                 && entry.record.state == CallState::Started
             {
                 entry.ability_grant = Some(grant);
             }
         }
     }
+
+    /// Don't hold this running call's reply for a resend if it succeeds. For
+    /// content its reader may no longer see later, when nothing would check
+    /// that before sending it again. A resend then learns only that the call
+    /// replied. A refusal has no such content and is held as usual.
+    pub(crate) fn never_hold_success(&self, principal: String, key: String) {
+        if let Some(entry) = self.lock().entries.get_mut(&(principal, key)) {
+            entry.success_unheld = true;
+        }
+    }
+
+    /// Don't hold a reply that was withheld because its permission ended. The
+    /// call may not have settled yet, so a later settlement drops it as well.
+    /// The kept grant still answers a repeat of the call.
+    pub(crate) fn withhold_ability_reply(&self, principal: String, key: String) {
+        let mut inner = self.lock();
+        let key = (principal, key);
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            entry.ability_withheld = true;
+            let held = std::mem::take(&mut entry.reply_bytes);
+            if let Some(reply) = entry.reply.as_mut() {
+                reply.withhold_ability();
+                entry.reply_bytes = reply.0.frame.body.len();
+            }
+            inner.cached_bytes = inner.cached_bytes - held + inner.entries[&key].reply_bytes;
+        }
+    }
+
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -1285,6 +1326,8 @@ impl CallRecords {
                 Entry {
                     replay_tool: None,
                     ability_grant: None,
+                    success_unheld: false,
+                    ability_withheld: false,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1589,7 +1632,7 @@ impl CallRecords {
                         && entry.reply.as_ref().is_none_or(|reply| {
                             caller.name.is_some()
                                 && reply.action().is_some()
-                                && (!caller.is_ability() || caller.agent.is_some())
+                                && (!caller.runs_under_grant() || caller.agent.is_some())
                         })
                 }
                 // A reopened record can report that no body is retained, but
@@ -1611,7 +1654,11 @@ impl CallRecords {
                 | CallState::Refused
                 | CallState::Asked
                 | CallState::Unknown => match &entry.reply {
-                    Some(reply) if replay_tool.as_ref().is_some_and(ReplayTool::is_ability) => {
+                    Some(reply)
+                        if replay_tool
+                            .as_ref()
+                            .is_some_and(ReplayTool::runs_under_grant) =>
+                    {
                         Begin::AbilityReplay(reply.clone(), entry.ability_grant.clone())
                     }
                     Some(reply) => Begin::Replay(reply.clone()),
@@ -1641,6 +1688,8 @@ impl CallRecords {
         let entry = Entry {
             replay_tool,
             ability_grant: None,
+            success_unheld: false,
+            ability_withheld: false,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1681,7 +1730,7 @@ impl CallRecords {
             settlement.outcome = entry.record.outcome.clone();
             settlement.refusal_reason = entry.record.refusal_reason.clone();
             if let Some(reply) = settlement.reply.as_mut() {
-                reply.replace_with_handoff_result(&result, settlement.outcome.clone());
+                reply.replace_result(&result, settlement.outcome.clone());
             }
         } else if let Some((state, outcome)) = entry
             .record
@@ -1700,6 +1749,23 @@ impl CallRecords {
                 .as_ref()
                 .and_then(|held| held.consent.clone());
         }
+        // Every refusal and every error names an outcome.
+        let unheld_success = entry.success_unheld && settlement.outcome.is_none();
+        if unheld_success {
+            settlement.reply = None;
+        }
+        // A read leaves no evidence of having acted, which counts as "unknown"
+        // otherwise. Once its reply is no longer held, a resend would hear that
+        // the call may never have run. But it did run and reply.
+        let answered_notice = settlement.state == CallState::Unknown
+            && entry
+                .replay_tool
+                .as_ref()
+                .is_some_and(ReplayTool::is_mail_notice);
+        if unheld_success || answered_notice {
+            settlement.state = CallState::Replied;
+            settlement.refusal_reason = None;
+        }
         entry.record.state = settlement.state;
         entry.record.outcome = settlement.outcome;
         entry.record.refusal_reason = settlement.refusal_reason;
@@ -1717,6 +1783,11 @@ impl CallRecords {
         }
         let record = entry.record.clone();
         let _ = self.write(inner, &record, now_ms);
+        if inner.entries[&ticket.key].ability_withheld {
+            if let Some(reply) = settlement.reply.as_mut() {
+                reply.withhold_ability();
+            }
+        }
         if let Some(mut reply) = settlement
             .reply
             .filter(|reply| reply.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES)
@@ -1786,6 +1857,14 @@ impl CallRecords {
             return Lookup::OtherPrincipal;
         }
         Lookup::Unknown
+    }
+
+    /// The reply body kept for a repeat of the call.
+    #[cfg(test)]
+    pub(crate) fn kept_body_for_test(&self, principal: &str, call_key: &str) -> Option<Vec<u8>> {
+        let inner = self.lock();
+        let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
+        entry.reply.as_ref().map(|reply| reply.0.frame.body.clone())
     }
 
     #[cfg(all(test, target_os = "linux"))]

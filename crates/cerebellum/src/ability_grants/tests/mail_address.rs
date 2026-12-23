@@ -1,4 +1,4 @@
-//! Permissions for one mail address, as a later build saves them.
+//! The durable format and exclusive ownership of an address on this computer.
 
 use cerebellum_ability::Platform;
 use cerebellum_core::format_floor::{read_floors, FORMAT_FLOOR_FILE};
@@ -198,6 +198,81 @@ fn one_computer_gives_an_address_to_one_agent_only() {
         let rows = json!([address_row(), second]);
         assert_eq!(opens(&home, 3, &rows), valid, "{rows}");
     }
+}
+
+#[test]
+fn writing_checks_this_computers_rows_including_memory_only_grants() {
+    let home = DataHome::new();
+    let foreign = GrantRow::for_mail_address("foreign", ADDRESS, "foreign-machine");
+    let bytes = seed(&home, 3, &json!([foreign]));
+    for machine in [None, Some(MACHINE)] {
+        let store = home.store(machine);
+        assert!(store
+            .snapshot("foreign", MAIL_ADDRESS)
+            .unwrap()
+            .row
+            .is_none());
+        assert_eq!(store.mail_address_owner(AGENT, ADDRESS).unwrap(), None);
+        save(&store, address_row());
+        let other = GrantRow::for_mail_address("other", "aDA@EXAMPLE.com", MACHINE);
+        assert_eq!(
+            store
+                .mail_address_owner("other", "aDA@EXAMPLE.com")
+                .unwrap()
+                .as_deref(),
+            Some(AGENT)
+        );
+        assert_eq!(
+            store.mail_address_owner(AGENT, "aDA@EXAMPLE.com").unwrap(),
+            None
+        );
+        let stamp = store.snapshot("other", MAIL_ADDRESS).unwrap().stamp;
+        assert!(
+            matches!(store.compare_and_write(other, stamp), Err(StoreError::AddressTaken { agent_id }) if agent_id == AGENT)
+        );
+        assert!(store.snapshot("other", MAIL_ADDRESS).unwrap().row.is_none());
+        let tagged = GrantRow::for_mail_address("other", "ada+tag@example.com", MACHINE);
+        save(&store, tagged);
+        if machine.is_none() {
+            assert_eq!(fs::read(home.path()).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn an_address_is_reserved_even_when_the_row_is_hidden_by_pending_cleanup() {
+    let store = AbilityGrants::in_memory();
+    save(&store, address_row());
+    {
+        let mut state = store.lock().unwrap();
+        store
+            .grants
+            .publish(&mut state)
+            .owe_removal(MAIL_ADDRESS, Default::default());
+    }
+    assert!(store.snapshot(AGENT, MAIL_ADDRESS).unwrap().row.is_none());
+    assert_eq!(
+        store
+            .mail_address_owner("other", "ada@EXAMPLE.COM")
+            .unwrap()
+            .as_deref(),
+        Some(AGENT)
+    );
+}
+
+#[test]
+fn a_row_from_another_ability_cannot_make_the_next_write_unreadable() {
+    let home = DataHome::new();
+    let mut unexpected = address_row();
+    unexpected.ability = ABILITY.into();
+    let original = seed(&home, 3, &json!([unexpected]));
+    let store = home.store(Some(MACHINE));
+    let stamp = store.snapshot(AGENT, MAIL_ADDRESS).unwrap().stamp;
+    assert!(matches!(
+        store.compare_and_write(address_row(), stamp),
+        Err(StoreError::Write(error)) if error.kind() == std::io::ErrorKind::InvalidData
+    ));
+    assert_eq!(fs::read(home.path()).unwrap(), original);
 }
 
 #[test]

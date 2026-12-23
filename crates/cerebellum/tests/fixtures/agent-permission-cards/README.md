@@ -64,5 +64,9 @@ changed only `title`, `prompt`, `target.label` and fact `value` strings; it
 kept every key, id, option and scope byte, so the files' shape is the one
 validated above, but their current bytes were not themselves re-validated.
 
+The app cards later named the publisher and the app as two facts instead of
+one. That adds one entry to `facts` in the two `app-control` exports, whose new
+shape was checked only by the local tests.
+
 The two `user-browser-ordinary` exports are new and need receiver-side validation
 in CKIOS; the earlier receiver acceptance above does not cover these new files.

@@ -1,15 +1,21 @@
 //! Windows foreground guards prove the passive stream with one on-demand marker.
+//!
+//! The marker shows only that keyboard and mouse input arrives. Touch, pen and
+//! the touch keyboard may never reach the stream, so Windows' last-input time is
+//! compared with it as well.
 
 use super::super::windows_input_coverage::Coverage;
 use super::person_input_reading::{
-    coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters,
+    coverage_generation, echo_after_post, instant_at, read_coverage, GapCounters, InputTimes,
+    UnseenInput,
 };
 use cerebellum_windows::{
-    current_process_token_facts, performance_counter, performance_frequency, post_input,
-    RawInputKeys, RawInputPost, RawInputReadings, RawInputSink,
+    current_process_token_facts, input_tick, last_input_tick, last_raw_input_tick,
+    performance_counter, performance_frequency, post_input, DesktopNotice, RawInputKeys,
+    RawInputPost, RawInputReadings, RawInputSink,
 };
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU32, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,11 +25,55 @@ pub mod attended;
 pub(super) const MARKER_KEY: u16 = 0xE8;
 const ECHO_WAIT: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_millis(150);
+/// How far the Raw Input thread may be behind before input it hasn't recorded
+/// counts as missing. A heartbeat gives up on the thread after the same time.
+pub(super) const PUMP_LAG: Duration = ECHO_WAIT;
 static ACTIVE_MARKER: AtomicU32 = AtomicU32::new(0);
-static HOOK_GAP: AtomicU64 = AtomicU64::new(0);
+static UNSEEN: UnseenInput = UnseenInput::new();
+
+struct WindowsTimes;
+
+impl InputTimes for WindowsTimes {
+    fn last_input(&self) -> Option<u32> {
+        last_input_tick()
+    }
+    fn last_seen(&self) -> Option<u32> {
+        last_raw_input_tick()
+    }
+    fn now(&self) -> u32 {
+        input_tick()
+    }
+}
 
 pub(super) fn note_swallowed_foreign_input() {
-    HOOK_GAP.fetch_add(1, AcqRel);
+    UNSEEN.note_swallowed();
+}
+
+/// Count a coverage gap if Windows has registered input that neither the Raw
+/// Input sink recorded nor this process sent. `wait` is how long the sink may
+/// take to catch up first.
+pub(super) fn note_unseen_input(wait: Duration) {
+    let started = Instant::now();
+    UNSEEN.look(&WindowsTimes, || {
+        let more = started.elapsed() < wait;
+        if more {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        more
+    });
+}
+
+/// How many touches there have been up to now, after a look for a new one. Two
+/// answers that differ mean that someone touched the screen in between.
+pub(super) fn count_touches(wait: Duration) -> u64 {
+    note_unseen_input(wait);
+    UNSEEN.touches()
+}
+
+/// Send our own input. It moves Windows' last-input time, so a touch that came
+/// before it has to be found now.
+pub(super) fn post_own(post: impl FnOnce() -> usize) -> usize {
+    UNSEEN.post_own(&WindowsTimes, post)
 }
 
 pub(super) fn process_input_tag() -> u32 {
@@ -92,8 +142,8 @@ pub(super) struct PersonInputWatch {
 }
 
 impl PersonInputWatch {
-    pub(super) fn start() -> Option<Self> {
-        Self::with_sink(|keys| RawInputSink::start(keys, START_WAIT))
+    pub(super) fn start(notice: DesktopNotice) -> Option<Self> {
+        Self::with_sink(|keys| RawInputSink::start_with_notice(keys, notice, START_WAIT))
     }
 
     fn with_sink(
@@ -114,6 +164,8 @@ impl PersonInputWatch {
             active_marker: &ACTIVE_MARKER,
         })
         .ok()?;
+        // Coverage begins with a later heartbeat, so older input is no gap in it.
+        UNSEEN.account_until(input_tick());
         Some(Self {
             pump,
             frequency,
@@ -126,7 +178,7 @@ impl PersonInputWatch {
         coverage_generation(
             self.own_integrity_rid,
             &gap_counters(&self.pump.readings()),
-            HOOK_GAP.load(Acquire),
+            UNSEEN.count(),
         )
     }
 
@@ -146,6 +198,8 @@ impl PersonInputWatch {
         foreground_on_default: impl Fn() -> bool,
     ) -> Option<(Instant, Option<Instant>)> {
         let mut coverage = self.coverage.try_lock().ok()?;
+        // Ask before the heartbeat, which moves Windows' last-input time itself.
+        note_unseen_input(PUMP_LAG);
         let generation = self.coverage_generation();
         let sample = self.on_demand_person_input_heartbeat(foreground_on_default);
         let last = self.last_input();
@@ -174,7 +228,7 @@ impl PersonInputWatch {
             up: true,
             extended: false,
         };
-        if post_input(marker as usize, &[key_up]) != 1 {
+        if UNSEEN.account_for_post(&WindowsTimes, || post_input(marker as usize, &[key_up])) != 1 {
             return None;
         }
         loop {

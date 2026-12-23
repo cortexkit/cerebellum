@@ -828,10 +828,14 @@ impl Lookup {
     /// unreadable, the one case titles decide.
     /// Read new evidence regardless of where the process grant came from:
     /// an element or image can outlive the evidence that allowed its read.
+    /// A `pointer` action is also refused when names decide but the list that
+    /// holds one of them could not be read, since that name could be the one that
+    /// tells it is an operator app.
     pub(super) fn process_refusal(
         &self,
         grant: &ProcessGrant,
         mut titles: Vec<String>,
+        pointer: bool,
     ) -> Option<Value> {
         let (executable, unreadable) = match (self.executable)(grant) {
             Ok(name) => (Some(name), None),
@@ -842,15 +846,24 @@ impl Lookup {
             executable,
             titles: Vec::new(),
         };
+        let mut name_unread = false;
         if sighting.bundle_identity.is_none() || sighting.executable.is_none() {
-            titles.extend(self.management.names_to_check(grant).names);
+            let names = self.management.names_to_check(grant);
+            name_unread = names.listed_unreadable;
+            titles.extend(names.names);
             if let Ok(Some(window)) = self.source.focused_window(grant) {
                 titles.extend(window.title);
             }
             sighting.titles = titles;
         }
         match sighting.verdict() {
-            Verdict::Ordinary => None,
+            Verdict::Ordinary => (pointer && name_unread).then(|| {
+                self.unread_name_refusal(
+                    &grant.bundle_identity,
+                    Some(grant.pid),
+                    "the list of window names could not be read",
+                )
+            }),
             Verdict::Blocked => {
                 let mut check = sighting.failed_development_check();
                 if self.drives_development_builds && check["condition"] == "executable_unreadable" {
@@ -877,11 +890,11 @@ impl Lookup {
     }
 
     pub(super) fn process_blocked(&self, grant: &ProcessGrant, titles: Vec<String>) -> bool {
-        self.process_refusal(grant, titles).is_some()
+        self.process_refusal(grant, titles, false).is_some()
     }
 
     pub(super) fn pointer_refusal(&self, grant: &ProcessGrant, source: &str) -> Option<Value> {
-        let mut reply = self.process_refusal(grant, Vec::new())?;
+        let mut reply = self.process_refusal(grant, Vec::new(), true)?;
         if reply["remedy"] != OPERATOR_APP_REMEDY {
             name_checked_app(&mut reply, source, &grant.bundle_identity);
             return Some(reply);
@@ -930,8 +943,9 @@ impl Lookup {
     /// the bundle identity it leads to is resolved to its process, whose
     /// executable is read. A target that resolves to no process, or to
     /// several, is left to the action, which refuses it as not running or
-    /// ambiguous. When the process cannot be identified, a `pointer` action is
-    /// refused unless every name the application goes by could be read.
+    /// ambiguous. When the process cannot be identified, or its executable
+    /// cannot be read, a `pointer` action is refused unless every name the
+    /// application goes by could be read.
     pub(super) fn named_refusal(&self, target: &str, pointer: bool) -> Option<Value> {
         if self.identity_refused(target) {
             return Some(
@@ -990,7 +1004,7 @@ impl Lookup {
             );
         }
         match self.management.resolve_process(&bundle_identity) {
-            Ok(grant) => self.process_refusal(&grant, titles),
+            Ok(grant) => self.process_refusal(&grant, titles, pointer),
             // The process could not be identified, so its executable cannot
             // be read.
             Err(reply) if reply["outcome"] == "targets_unreadable" => {
@@ -1021,8 +1035,8 @@ impl Lookup {
         }
     }
 
-    /// The refusal for a pointer action on an application that has no
-    /// readable process and whose listed name could not be read either. The
+    /// The refusal for a pointer action on an application that cannot be fully
+    /// identified and whose listed name could not be read either. The
     /// words differ from the operator-app remedy, because it may be any
     /// application and trying again can work.
     fn unread_name_refusal(&self, bundle_identity: &str, pid: Option<u32>, error: &str) -> Value {
@@ -1040,7 +1054,7 @@ impl Lookup {
     pub(super) fn frontmost_refusal(&self) -> Option<Value> {
         let pid = self.source.frontmost_pid()?;
         if let Some(grant) = self.management.process_for_pid(pid) {
-            let mut reply = self.process_refusal(&grant, Vec::new())?;
+            let mut reply = self.process_refusal(&grant, Vec::new(), true)?;
             name_checked_app(&mut reply, "the frontmost app", &grant.bundle_identity);
             return Some(reply);
         }
@@ -1258,7 +1272,7 @@ where
                 return Some(refused);
             }
             if let Some(refused) = processes.iter().find_map(|(id, grant)| {
-                let mut reply = lookup.process_refusal(grant, Vec::new())?;
+                let mut reply = lookup.process_refusal(grant, Vec::new(), pointer)?;
                 name_checked_app(&mut reply, process_source, &grant.bundle_identity);
                 Some((id.clone(), reply))
             }) {

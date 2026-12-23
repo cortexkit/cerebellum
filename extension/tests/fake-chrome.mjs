@@ -13,6 +13,14 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 
+// This extension has no "tabs" permission, so Chrome tells it a tab's address
+// only if a host permission covers the page, which none does for blank pages,
+// files and Chrome's own pages.
+function withheldAddress(tab) {
+  if (!/^https?:/.test(tab.url ?? "")) delete tab.url;
+  return tab;
+}
+
 export function fakeChrome({ documentAgeMs } = {}) {
   const calls = [];
   const tabData = new Map([[1, { id: 1, windowId: 3, groupId: -1, active: true }], [2, { id: 2, windowId: 3, groupId: -1, active: false }]]);
@@ -29,7 +37,89 @@ export function fakeChrome({ documentAgeMs } = {}) {
   // Chrome gives every new group a fresh id; the first one here is 7.
   let nextGroup = 7;
   const ports = [];
+  const forgetPage = id => {
+    for (const key of [...sentinels.keys()]) if (key.startsWith(`${id}:`)) { sentinels.delete(key); observations.delete(key); }
+  };
+  // Chrome answers when the load starts. Until the new page commits, the tab is
+  // loading, no longer discarded, and has no frames.
+  const load = id => {
+    const tab = tabData.get(id);
+    const report = change => { Object.assign(tab, change); chrome.tabs.onUpdated.emit(id, change, { ...tab }); };
+    tab.frameless = true;
+    report({ discarded: false, status: "loading" });
+    setTimeout(() => {
+      if (tabData.get(id) !== tab) return;
+      forgetPage(id);
+      delete tab.frameless;
+      tab.documentId = `reloaded-${++nextDocument}`;
+      chrome.webNavigation.onCommitted.emit({ tabId: id, frameId: 0, url: tab.url ?? "https://example.com/", documentId: tab.documentId, transitionType: "reload" });
+      report({ status: "complete" });
+    }, 60);
+  };
+  const windowIds = () => new Set([...tabData.values()].map(tab => tab.windowId));
   const chrome = {
+    // The window Chrome falls back to when a call names none.
+    currentWindow: 3,
+    // Windows without a tab strip that can group, such as an installed app's.
+    groupless: new Set(),
+    // The person moves a whole group, by its label, to another window. Chrome
+    // keeps the group's id and members, and reports a removal and a creation.
+    moveGroup(id, windowId) {
+      const group = groups.get(id);
+      const members = [...tabData.values()].filter(tab => tab.groupId === id);
+      const oldWindowId = group.windowId;
+      chrome.tabGroups.onRemoved.emit({ ...group });
+      for (const tab of members) chrome.tabs.onDetached.emit(tab.id, { oldWindowId, oldPosition: 0 });
+      group.windowId = windowId;
+      for (const tab of members) tab.windowId = windowId;
+      chrome.tabGroups.onCreated.emit({ ...group });
+      for (const tab of members) chrome.tabs.onAttached.emit(tab.id, { newWindowId: windowId, newPosition: 0 });
+    },
+    // A tab changes groups in one step. Chrome still reports it as leaving
+    // its group first, and no lookup finds it outside a group.
+    regroup(tabId, groupId) {
+      const tab = tabData.get(tabId);
+      const old = { ...tab, groupId: -1 };
+      const oldWindowId = tab.windowId;
+      Object.assign(tab, { groupId, windowId: groups.get(groupId).windowId });
+      chrome.tabs.onUpdated.emit(tabId, { groupId: -1 }, old);
+      if (tab.windowId !== oldWindowId) {
+        chrome.tabs.onDetached.emit(tabId, { oldWindowId, oldPosition: 0 });
+        chrome.tabs.onAttached.emit(tabId, { newWindowId: tab.windowId, newPosition: 0 });
+      }
+      chrome.tabs.onUpdated.emit(tabId, { groupId }, { ...tab });
+    },
+    // Chrome gives a tab a new id and a new page in the same place. `before`
+    // runs before the event, for what Chrome may report about the new id first.
+    replaceTab(oldId, newId, { before, ...change } = {}) {
+      const tab = { ...tabData.get(oldId), id: newId, documentId: `document-${newId}`, ...change };
+      tabData.delete(oldId);
+      forgetPage(oldId);
+      tabData.set(newId, tab);
+      before?.(tab);
+      chrome.tabs.onReplaced.emit(newId, oldId);
+    },
+    // Chrome throws a background tab's page away to save memory, and tells it in
+    // this order. The tab keeps its place, group and address. Chrome 159 gives
+    // it a new id and lists no frames for it. With Chrome's WebContentsDiscard
+    // feature the tab keeps its id and has an empty document.
+    discardTab(id, newId = id) {
+      const unloaded = { discarded: true, status: "unloaded" };
+      if (newId === id) {
+        forgetPage(id);
+        Object.assign(tabData.get(id), unloaded, { documentId: `discarded-${id}` });
+      } else {
+        chrome.replaceTab(id, newId, { ...unloaded, frameless: true });
+        chrome.webNavigation.onTabReplaced.emit({ replacedTabId: id, tabId: newId });
+      }
+      chrome.tabs.onUpdated.emit(newId, unloaded, { ...tabData.get(newId) });
+    },
+    // Every tab closed or left: Chrome removes an empty group.
+    removeGroup(id) {
+      const group = groups.get(id);
+      groups.delete(id);
+      chrome.tabGroups.onRemoved.emit({ ...group });
+    },
     calls, tabData, groups, observations, ports, sentinels,
     now: () => performance.timeOrigin + performance.now(),
     input(tabId, event, frameId = 0) { return sentinels.get(`${tabId}:${frameId}`)?.event({ isTrusted: true, ...event }); },
@@ -73,7 +163,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
     tabs: {
       onUpdated: new Event(), onMoved: new Event(), onRemoved: new Event(), onReplaced: new Event(), onActivated: new Event(), onCreated: new Event(),
       onAttached: new Event(), onDetached: new Event(),
-      async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return { ...tabData.get(id) }; },
+      async get(id) { calls.push(["get", id]); if (!tabData.has(id)) throw new Error("closed"); return withheldAddress({ ...tabData.get(id) }); },
       async query(query) {
         if (query.active === true && query.lastFocusedWindow === true) return [...tabData.values()].filter(tab => tab.active).map(({ id, windowId }) => ({ id, windowId }));
         if (Object.keys(query).length === 0) return [...tabData.values()].map(tab => ({ ...tab }));
@@ -83,17 +173,31 @@ export function fakeChrome({ documentAgeMs } = {}) {
       },
       async create(options) {
         if (options.active !== false) throw new Error("activation forbidden");
+        if (options.windowId !== undefined && !windowIds().has(options.windowId)) throw new Error(`No window with id: ${options.windowId}.`);
+        if (options.openerTabId !== undefined && options.windowId !== tabData.get(options.openerTabId)?.windowId) throw new Error("Tab opener must be in the same window as the updated tab.");
         calls.push(["create", options]);
         const tab = { id: nextTab++, windowId: options.windowId ?? 3, groupId: -1, active: false, url: options.url };
         tabData.set(tab.id, tab);
         return { ...tab };
       },
-      async group({ tabIds, groupId }) {
-        const id = groupId ?? nextGroup++;
-        if (!groups.has(id)) groups.set(id, { id, windowId: tabData.get(tabIds[0]).windowId });
+      // As Chrome's own tabs.group does: a group id is refused if no window has
+      // it and can't be combined with createProperties; a new group is made in
+      // createProperties.windowId, or else in the current window whatever window
+      // the tab is in; and a tab from another window is moved to the group's.
+      // No test but the pop-up ones may move a tab, so any other move throws.
+      async group({ tabIds, groupId, createProperties }) {
+        if (groupId !== undefined && createProperties) throw new Error("Cannot specify 'createProperties' along with a 'groupId'.");
+        if (groupId !== undefined && !groups.has(groupId)) throw new Error(`No group with id: ${groupId}.`);
+        const windowId = groupId === undefined ? createProperties?.windowId ?? chrome.currentWindow : groups.get(groupId).windowId;
+        if (!windowIds().has(windowId)) throw new Error(`No window with id: ${windowId}.`);
+        if (chrome.groupless.has(windowId)) throw new Error("Grouping is not supported by tabs in this window.");
         for (const tabId of tabIds) {
-          tabData.get(tabId).groupId = id; tabData.get(tabId).windowId = groups.get(id).windowId;
+          if (!tabData.has(tabId)) throw new Error(`No tab with id: ${tabId}.`);
+          if (tabData.get(tabId).windowId !== windowId && !chrome.allowPopupRecovery) throw new Error(`moving tab ${tabId} to window ${windowId} forbidden`);
         }
+        const id = groupId ?? nextGroup++;
+        if (groupId === undefined) groups.set(id, { id, windowId });
+        for (const tabId of tabIds) Object.assign(tabData.get(tabId), { groupId: id, windowId });
         calls.push(["group", tabIds, id]);
         return id;
       },
@@ -115,11 +219,12 @@ export function fakeChrome({ documentAgeMs } = {}) {
         calls.push(["restoreTab", id, options]);
         return {};
       },
+      async reload(id) { calls.push(["reload", id]); load(id); },
       async remove() { throw new Error("tab closing forbidden"); },
     },
     tabGroups: {
       onCreated: new Event(), onRemoved: new Event(), onUpdated: new Event(), onMoved: new Event(),
-      async get(id) { if (!groups.has(id)) throw new Error("missing group"); return { ...groups.get(id) }; },
+      async get(id) { if (!groups.has(id)) throw new Error(`No group with id: ${id}.`); return { ...groups.get(id) }; },
       async update(id, value) { Object.assign(groups.get(id), value); calls.push(["groupUpdate", id, value]); return { ...groups.get(id) }; },
     },
     scripting: { async executeScript(options) {
@@ -136,7 +241,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
       observations.set(key, observer.send("sample"));
       return [];
     } },
-    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), async getAllFrames({ tabId }) { return [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
+    webNavigation: { onCreatedNavigationTarget: new Event(), onTabReplaced: new Event(), onCommitted: new Event(), onBeforeNavigate: new Event(), onErrorOccurred: new Event(), onHistoryStateUpdated: new Event(), onReferenceFragmentUpdated: new Event(), async getAllFrames({ tabId }) { return tabData.get(tabId)?.frameless ? [] : [{ tabId, frameId: 0, url: tabData.get(tabId)?.url ?? "https://example.com/", documentId: tabData.get(tabId)?.documentId ?? `document-${tabId}` }]; } },
     webRequest: { onBeforeRequest: new Event(), onResponseStarted: new Event(), onCompleted: new Event(), onErrorOccurred: new Event() },
     debugger: {
       onEvent: new Event(), onDetach: new Event(),
@@ -151,6 +256,9 @@ export function fakeChrome({ documentAgeMs } = {}) {
       async sendCommand(target, method, params) {
         calls.push(["cdp", target, method, params]);
         if (method === "Target.setAutoAttach") autoAttach.set(targetKey(target), params);
+        // Entry 8 is the tab's current page.
+        if (method === "Page.getNavigationHistory") return { currentIndex: 1, entries: [{ id: 5, url: "https://example.com/before" }, { id: 8, url: tabData.get(target.tabId).url ?? "about:blank" }, { id: 9, url: "https://example.com/after" }] };
+        if (method === "Page.navigateToHistoryEntry" && tabData.get(target.tabId).frameless) load(target.tabId);
         if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "root", loaderId: "loader", url: tabData.get(target.tabId)?.url ?? "about:blank" } } };
         if (method === "Page.getLayoutMetrics") return { method, cssVisualViewport: { offsetX: 0, offsetY: 0, scale: 1 } };
         if (method === "Page.createIsolatedWorld") return { executionContextId: 55 };

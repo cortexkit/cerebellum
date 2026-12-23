@@ -53,6 +53,7 @@ pub(crate) struct InvocationGuard {
     store: Arc<AbilityGrants>,
     pair: Pair,
     stamp: Stamp,
+    granted_at_ms: u64,
     version: AbilityVersion,
     reach: AllowedReach,
     deadline: Option<Instant>,
@@ -77,6 +78,7 @@ impl InvocationGuard {
             store: Arc::clone(store),
             pair: Pair::from(row),
             stamp,
+            granted_at_ms: row.granted_at_ms,
             version,
             reach,
             deadline,
@@ -99,6 +101,19 @@ impl InvocationGuard {
 
     pub(crate) fn reach(&self) -> &AllowedReach {
         &self.reach
+    }
+
+    pub(crate) fn agent_id(&self) -> &str {
+        &self.pair.agent_id
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
+    /// When the person saved the row this call runs under.
+    pub(crate) fn granted_at_ms(&self) -> u64 {
+        self.granted_at_ms
     }
 
     /// `Ok(())` is live. Check at the point of use, not at admission to a queue.
@@ -208,6 +223,26 @@ impl InvocationGuard {
             .filter(|(sites, origin)| sites.iter().any(|site| site == origin))
             .map(|_| ())
             .ok_or(CommitRefused::OutOfReach)
+    }
+}
+
+impl AbilityGrants {
+    /// Run a nonblocking `step` with whether the pair's permission is still the
+    /// one `stamp` was read with. Every mutation advances the stamp under the
+    /// process lock, so none can complete while `step` runs. An unreadable
+    /// store counts as a permission that ended.
+    pub(crate) fn with_current_stamp<T>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        stamp: Stamp,
+        step: impl FnOnce(bool) -> T,
+    ) -> T {
+        let state = self.lock();
+        let live = state.as_ref().is_ok_and(|state| {
+            state.stamp(&Pair::new(agent_id, ability)) == stamp && !state.removal_owed(ability)
+        });
+        step(live)
     }
 }
 

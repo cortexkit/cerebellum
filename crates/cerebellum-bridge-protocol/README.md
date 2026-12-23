@@ -15,9 +15,15 @@ the other on every connection:
 
 The list is signed by CortexKit's root key and kept in the `trust` folder of the
 CortexKit data folder. Neither program fetches a list. When a list is shipped with
-the program, it can start an empty store but can never replace a newer list.
-While a peer is connected, each side reads the list again about once a minute.
-It closes the connection when the key was withdrawn or the list became unusable.
+the program, it can start an empty store but can never replace a newer list that is
+stored. While a peer is connected, each side reads the list again about once a
+minute. It closes the connection when the key was withdrawn or the list became
+unusable.
+
+The age of a list isn't checked, because a computer that was offline for months must
+keep working. Such a computer goes on accepting a withdrawn key until a newer list or
+a newer release reaches it. If somebody deletes the `trust` folder while no program is
+running, the list shipped with the program counts again. See "Withdrawing a key".
 
 `production_root` returns the root key. It doesn't exist yet, so every peer is
 refused with `local_state_unusable`, and releases can't be signed.
@@ -33,6 +39,7 @@ Build it with
 | Command | What it does |
 | --- | --- |
 | `trust-root` | Prints which root key the tool trusts: `production`, or `throwaway` in a test build. |
+| `check-bundled-list` | Checks that the built-in list is not below `MINIMUM_RELEASE_LIST_NUMBER`. |
 | `newest-key-list OUT FILE...` | Checks downloaded lists and writes the newest verified one to `OUT`. |
 | `check-key --key-list FILE KEY_ID` | Checks that the key is active in the list. |
 | `check-private-key --key-list FILE KEY_ID` | Also checks that the private key on stdin belongs to that ID. |
@@ -56,18 +63,35 @@ Before signing or promoting a release, `scripts/release/fetch-key-list.sh` fetch
 production root. It stops the release if none verify, if two verified files at the
 same list number differ, or if the newest download cannot replace the list in the
 source. The same list or a valid newer list is fine; an older one is not. Before
-signing, the tool checks that the signing key is active and that the private key
-matches the listed public key.
+signing, the tool also refuses a list whose number is below
+`MINIMUM_RELEASE_LIST_NUMBER` in `src/peer_trust.rs`, and a program whose built-in list
+is below it. A build machine remembers no earlier list, so it needs this number to
+notice an old one. The tool then checks that the signing key is active and that the
+private key matches the listed public key.
 
 When the first production list is available, check it into
 `resources/cortexkit-keys.json` beside this README and include it in `BUNDLED_LISTS`
-in `src/peer_trust.rs`. Until then the program has no built-in list.
+in `src/peer_trust.rs`. Raise `MINIMUM_RELEASE_LIST_NUMBER` to its number in the same
+change. Until then the program has no built-in list, and the number is 0.
 
 The scripts call the tool through `scripts/release/peer-signing.sh`. A release needs
 a tool that trusts the production root. A rehearsal makes its own root, list and key
 without contacting the public addresses. It needs a tool built with
 `--features bridge-test-identities`. The programs in a rehearsal are ordinary
 release builds, so they refuse each other.
+
+## Withdrawing a key
+
+1. Publish a list with a higher number that marks the key as compromised.
+2. In the next release, replace `resources/cortexkit-keys.json` by that list and raise
+   `MINIMUM_RELEASE_LIST_NUMBER` in `src/peer_trust.rs` to its number. Do both in one
+   change.
+3. Make that release soon. Until a computer gets the list or the release, it goes on
+   accepting the key.
+
+If the number is raised without the newer list, `scripts/release/fetch-key-list.sh`
+stops the release. If the list is replaced without raising the number, nothing stops a
+later release from going back to the old list, so check both in the review.
 
 ## Test builds
 

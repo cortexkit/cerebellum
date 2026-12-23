@@ -709,8 +709,31 @@ impl std::fmt::Debug for DeskHook {
     }
 }
 
+/// A macOS menu bar on the desk: which menus are open, and what a menu that
+/// opens changes.
+#[derive(Debug, Default)]
+pub struct DeskMenus {
+    /// The desk has such a menu bar. Off unless a test turns it on.
+    pub present: bool,
+    pub shortcuts:
+        std::collections::HashMap<u64, cerebellum_computer::app_state::menu::MenuShortcut>,
+    /// The title and the items whose menus are open now, outermost first.
+    pub open: Vec<u64>,
+    /// Items that read enabled from when the menu of this title or item opens,
+    /// and only while the application is in front.
+    pub enabled_by_opening: std::collections::HashMap<u64, u64>,
+    /// Every element asked to cancel its menu.
+    pub cancels: Vec<u64>,
+    /// A command leaves its menu open, as in an application that is still
+    /// closing it. A test closes it by clearing `open`.
+    pub lingering: bool,
+    /// Run on every request to cancel a menu, before it takes effect.
+    pub on_cancel: Option<DeskHook>,
+}
+
 #[derive(Debug)]
 pub struct DeskState {
+    pub menus: DeskMenus,
     pub real_cursor: Option<(f64, f64)>,
     pub cursor_reads: usize,
     pub pointer_recipient_queries: usize,
@@ -747,6 +770,8 @@ pub struct DeskState {
     /// Run once, as the next press reaches the desk, after it is recorded.
     pub on_press: Option<DeskHook>,
     pub press_error: Option<ElementActionError>,
+    /// What the next write ends with, after it was recorded and took effect.
+    pub write_error: Option<ElementActionError>,
     /// When each press and write reached the desk, on tokio's clock, so a
     /// test on a paused clock can tell exactly when an action was sent.
     pub dispatched_at: Vec<tokio::time::Instant>,
@@ -769,6 +794,9 @@ pub struct DeskState {
     /// What an application-scoped hit test finds, and what a system-wide one
     /// finds: an element token and the pid that owns it.
     pub application_hit: Option<(u64, Option<u32>)>,
+    /// What the application's own hit test finds at particular points, instead
+    /// of `application_hit` there.
+    pub application_hits_at: Vec<((f64, f64), DeskHit)>,
     pub system_wide_hit: Option<(u64, Option<u32>)>,
     /// System-wide hits at particular desktop points, which take the place
     /// of `system_wide_hit` there. How a test puts two applications under
@@ -845,6 +873,7 @@ pub struct Desk(pub Arc<Mutex<DeskState>>);
 impl Desk {
     pub fn new(roots: Vec<RawElement>) -> Self {
         Self(Arc::new(Mutex::new(DeskState {
+            menus: DeskMenus::default(),
             real_cursor: None,
             cursor_reads: 0,
             pointer_recipient_queries: 0,
@@ -857,7 +886,9 @@ impl Desk {
             cursor_poll_minimized: false,
             press_frame: Some([10.0, 10.0, 30.0, 20.0]),
             displays: Some(vec![[0.0, 0.0, 1920.0, 1080.0]]),
-            visible_windows: None,
+            // Readable, because an action on a background app on Windows needs
+            // every reading. No test window has a number by default.
+            visible_windows: Some(Vec::new()),
             on_app_read: None,
             cursor_frames: std::collections::HashMap::new(),
             on_cursor_frame: None,
@@ -866,6 +897,7 @@ impl Desk {
             on_window_minimized: None,
             on_press: None,
             press_error: None,
+            write_error: None,
             on_frontmost_read: None,
             dispatched_at: Vec::new(),
             cursor_visible: false,
@@ -881,6 +913,7 @@ impl Desk {
             focus: DeskFocus::Nothing,
             frontmost: Some(grant().pid),
             application_hit: None,
+            application_hits_at: Vec::new(),
             system_wide_hit: None,
             system_wide_hits_at: Vec::new(),
             element_windows: std::collections::HashMap::new(),
@@ -914,6 +947,7 @@ impl Desk {
                 team_id: Some(FIXTURE_TEAM.into()),
                 designated_requirement: Some(team_identity(FIXTURE_TEAM).designated_requirement),
                 apple_anchored: false,
+                publisher: Some("Fixture Publisher".into()),
             }),
             opens: Vec::new(),
             running_instances: Vec::new(),
@@ -967,6 +1001,31 @@ fn token_of(handle: &ElementHandle) -> Option<u64> {
 
 fn fixture_handle(token: u64) -> ElementHandle {
     Arc::new(FixtureElementToken(token))
+}
+
+/// Whether this item or title of the desk's tree leads to a menu.
+fn leads_to_menu(nodes: &[RawElement], token: u64) -> bool {
+    nodes.iter().any(|node| {
+        (token_of(&node.handle) == Some(token)
+            && node
+                .children
+                .iter()
+                .any(|child| child.role.as_deref() == Some("AXMenu")))
+            || leads_to_menu(&node.children, token)
+    })
+}
+
+/// Mark the menus beneath the open titles and items as macOS shows them.
+fn show_open_menus(nodes: &mut [RawElement], open: &[u64]) {
+    for node in nodes {
+        if token_of(&node.handle).is_some_and(|token| open.contains(&token)) {
+            node.selected = true;
+            for menu in &mut node.children {
+                menu.menu_visible = true;
+            }
+        }
+        show_open_menus(&mut node.children, open);
+    }
 }
 
 fn utf16_byte_offset(text: &str, utf16: usize) -> usize {
@@ -1070,8 +1129,10 @@ impl AppStateSource for Desk {
         if let Some(error) = state.read_error {
             return Err(error);
         }
+        let mut roots = state.roots.clone();
+        show_open_menus(&mut roots, &state.menus.open);
         Ok(RawAppState {
-            roots: state.roots.clone(),
+            roots,
             focused: state.focused_in_tree.map(fixture_handle),
             unreadable_subtrees: state.unreadable_subtrees,
             limits_hit: state.limits_hit,
@@ -1164,11 +1225,77 @@ impl AppStateSource for Desk {
         self.state().elements.get(&token)?.enabled
     }
 
+    fn has_macos_menu_bar(&self) -> bool {
+        self.state().menus.present
+    }
+
+    fn first_child(
+        &self,
+        element: &ElementHandle,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        fn first(nodes: &[RawElement], element: &ElementHandle) -> Option<Option<ElementHandle>> {
+            nodes.iter().find_map(|node| {
+                if node.handle.same_element(element.as_ref()) {
+                    Some(node.children.first().map(|child| child.handle.clone()))
+                } else {
+                    first(&node.children, element)
+                }
+            })
+        }
+        first(&self.state().roots, element).ok_or(ElementActionError::Gone)
+    }
+
+    fn menu_shortcut(
+        &self,
+        item: &ElementHandle,
+    ) -> Option<cerebellum_computer::app_state::menu::MenuShortcut> {
+        self.state().menus.shortcuts.get(&token_of(item)?).cloned()
+    }
+
+    fn menu_is_open(&self, title: &ElementHandle) -> Option<bool> {
+        let token = token_of(title)?;
+        Some(self.state().menus.open.contains(&token))
+    }
+
+    fn cancel_menu(&self, menu: &ElementHandle) -> Result<(), ElementActionError> {
+        let token = token_of(menu).ok_or(ElementActionError::Gone)?;
+        let hook = self.state().menus.on_cancel.clone();
+        if let Some(DeskHook(hook)) = hook {
+            hook();
+        }
+        let mut state = self.state();
+        state.menus.cancels.push(token);
+        state.menus.open.clear();
+        Ok(())
+    }
+
     fn press(&self, element: &ElementHandle) -> Result<(), ElementActionError> {
         let token = token_of(element).ok_or(ElementActionError::Gone)?;
         let hook = {
             let mut state = self.state();
             state.presses.push(token);
+            if state.menus.present {
+                if leads_to_menu(&state.roots, token) {
+                    state.menus.open.push(token);
+                    if state.frontmost == Some(grant().pid) {
+                        let enabled: Vec<u64> = state
+                            .menus
+                            .enabled_by_opening
+                            .iter()
+                            .filter(|(_, opener)| **opener == token)
+                            .map(|(item, _)| *item)
+                            .collect();
+                        for item in enabled {
+                            if let Some(element) = state.elements.get_mut(&item) {
+                                element.enabled = Some(true);
+                            }
+                        }
+                    }
+                } else if !state.menus.lingering {
+                    // A command closes the menu it was chosen from.
+                    state.menus.open.clear();
+                }
+            }
             state.dispatched_at.push(tokio::time::Instant::now());
             if let Some(after) = state.after_action.take() {
                 state.roots = after;
@@ -1277,7 +1404,7 @@ impl AppStateSource for Desk {
                 }
             });
         }
-        Ok(())
+        state.write_error.take().map_or(Ok(()), Err)
     }
 
     fn element_at(
@@ -1287,15 +1414,15 @@ impl AppStateSource for Desk {
     ) -> Result<Option<(ElementHandle, Option<u32>)>, ElementActionError> {
         let mut state = self.state();
         state.hit_scopes.push(scope);
-        let hit = match scope {
-            HitScope::Application { .. } => state.application_hit,
-            HitScope::SystemWide => state
-                .system_wide_hits_at
-                .iter()
-                .find(|(at, _)| (at.0 - point.0).abs() < 0.5 && (at.1 - point.1).abs() < 0.5)
-                .map(|(_, hit)| *hit)
-                .or(state.system_wide_hit),
+        let (hits_at, anywhere) = match scope {
+            HitScope::Application { .. } => (&state.application_hits_at, state.application_hit),
+            HitScope::SystemWide => (&state.system_wide_hits_at, state.system_wide_hit),
         };
+        let hit = hits_at
+            .iter()
+            .find(|(at, _)| (at.0 - point.0).abs() < 0.5 && (at.1 - point.1).abs() < 0.5)
+            .map(|(_, hit)| *hit)
+            .or(anywhere);
         Ok(hit.map(|(token, pid)| (fixture_handle(token), pid)))
     }
 

@@ -292,7 +292,7 @@ impl Item {
                     &mut v.truncated,
                     &[
                         ("title", caps::free_text(&mut v.title)),
-                        ("participants", caps::participants(&mut v.participants)),
+                        ("participants", caps::entries(&mut v.participants)),
                     ],
                 )
             }

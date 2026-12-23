@@ -80,7 +80,7 @@ fn assert_pointer_refusal(reply: &Value) {
     assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
     assert_eq!(reply["reason"], pointer::UNVERIFIABLE, "{reply}");
     assert!(
-        reply["remedy"].as_str().unwrap().contains("Read state"),
+        reply["remedy"].as_str().unwrap().contains("read_state"),
         "{reply}"
     );
 }
@@ -90,7 +90,7 @@ fn assert_unknown_release(reply: &Value, action: &str) {
     assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
     assert_eq!(reply["detail"]["step"], "release", "{reply}");
     assert_eq!(reply["detail"]["reason"], pointer::UNVERIFIABLE, "{reply}");
-    assert_eq!(reply["remedy"], "read the state before retrying", "{reply}");
+    assert_eq!(reply["remedy"], "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.", "{reply}");
     cerebellum_computer::platform::vocabulary::validate_capability_result(action, reply)
         .unwrap_or_else(|error| panic!("{reply}: {error:?}"));
 }

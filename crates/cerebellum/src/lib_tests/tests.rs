@@ -482,17 +482,13 @@ fn probe_refused_browser_surface_hides_tools_and_discloses_probe_reason() {
 
 use super::*;
 use crate::release_inputs::{release_inputs_from_build_bindings, BuildReleaseBindings};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use cerebellum_computer::platform::TargetResolution;
 use subc_protocol::Principal;
 
-/// A resolver that answers without consulting the machine.
-///
-/// The real one reads the window server, which makes a test of frame
-/// ROUTING depend on which applications happen to be running and on a call
-/// that takes seconds. What is under test here is where a request is sent,
-/// so the answer it eventually gets should be a fixture rather than a
-/// property of the desk it runs on.
-struct NothingRunning;
+#[path = "frame_management_fixture.rs"]
+mod frame_management_fixture;
+use frame_management_fixture::{test_management_plane, NothingRunning};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 struct OneRunning;
@@ -513,17 +509,6 @@ impl management::TargetResolver for OneRunning {
     ) -> Arc<dyn computer_grants::AppCode> {
         Arc::new(computer_grants::SignedByFixtureTeam)
     }
-}
-
-impl management::TargetResolver for NothingRunning {
-    fn resolve(&self, _bundle_identity: &str) -> TargetResolution {
-        TargetResolution::NotRunning
-    }
-}
-
-/// A management plane for frame-level tests, resolving nothing.
-fn test_management_plane() -> Arc<ManagementPlane> {
-    Arc::new(ManagementPlane::new(Arc::new(NothingRunning)))
 }
 
 /// Minting through the management wire creates authority on the browser
@@ -1691,7 +1676,7 @@ async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
     // No classification was captured, so the next step must capture it;
     // choosing another ref cannot repair missing document facts.
     let remedy = unknown["remedy"].as_str().unwrap();
-    assert!(remedy.contains("capture target classification"));
+    assert!(remedy.contains("Take a new snapshot"));
     assert!(!remedy.contains("enclosing element"));
 }
 
@@ -1710,6 +1695,7 @@ async fn an_unsolicited_answer_is_dropped_without_closing_the_route() {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3754,6 +3740,7 @@ async fn an_unsupported_surface_is_refused_by_name() {
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -3862,6 +3849,7 @@ pub(super) fn management_bound_planes_with_admission_facts(
         private_content: Arc::new(private_content::PrivateContent::in_memory()),
         agent_data: Arc::new(agent_data::Participant::in_memory()),
         catalog: None,
+        mail_address: None,
         image_handles: Arc::new(image_handles::ImageHandles::default()),
         signed_in: Arc::new(browser_signed_in::SignedInDomains::default()),
         cancellations: RequestCancellations::default(),
@@ -4222,6 +4210,12 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
+        // Only a macOS build with CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION set has
+        // the tool for new mail and its capability. Both came after the pins.
+        let mail_tool = usize::from(crate::mail_address::tool::served(crate::ability::platform()));
+        let before = provides.len();
+        provides.retain(|capability| capability != "cap-mail-address/v1");
+        assert_eq!(before - provides.len(), mail_tool);
         // The macOS permission guide came last, after every historical pin.
         #[cfg(target_os = "macos")]
         {
@@ -4280,7 +4274,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
                 let before = tools.len();
-                tools.retain(|tool| tool["name"] != "ability_use");
+                tools.retain(|tool| {
+                    tool["name"] != "ability_use" && tool["name"] != crate::mail_address::tool::NAME
+                });
                 removed_tools += before - tools.len();
             }
             if let Some(operations) = role.get_mut("operations").and_then(Value::as_array_mut) {
@@ -4319,9 +4315,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.get"
                                 | "ability_access.list"
                                 | "ability_access.guides"
-                                // The pins also predate the Mail sending
-                                // rules, served only by a macOS build compiled
-                                // with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
+                                | "ability_access.automations"
+                                // The pins also predate the Mail sending rules of a macOS
+                                // build with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
                                 | "email_senders.list"
                                 | "email_rules.add"
                         )
@@ -4335,8 +4331,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         } else {
             0
         };
-        assert_eq!(removed, 6 + mail_rules);
-        assert_eq!(removed_tools, 1);
+        assert_eq!(removed, 7 + mail_rules);
+        assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
         #[cfg(target_os = "linux")]
         let manifest = {

@@ -366,7 +366,7 @@ async fn stable_refs_wire_old_refs_survive_views_but_not_snapshot_eviction() {
     assert_eq!(zoom["outcome"], "stale_snapshot", "{zoom}");
     assert_eq!(zoom["detail"]["reason_code"], "ref_not_shown", "{zoom}");
     assert!(
-        zoom["remedy"].as_str().unwrap().contains("take a snapshot"),
+        zoom["remedy"].as_str().unwrap().contains("Take a new one"),
         "{zoom}"
     );
     assert!(

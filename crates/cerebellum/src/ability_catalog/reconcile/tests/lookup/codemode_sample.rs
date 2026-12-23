@@ -328,6 +328,7 @@ async fn codemode_refuses_foreign_agents_and_non_list_methods() {
     assert_eq!(crate::ability_use::agent(&facts), Some(AGENT));
     for (method, params) in [
         ("ability_access.list", json!({"agent_id": "another-agent"})),
+        ("ability_access.automations", json!({})),
         ("ability_access.guides", json!({"agent_id": AGENT})),
         (
             "ability_access.get",
@@ -387,6 +388,7 @@ async fn automations_may_read_only_the_list() {
     let home = Home::new();
     let (_install, planes) = sample_planes(&home).await;
     for (method, params) in [
+        ("ability_access.automations", json!({})),
         ("ability_access.guides", json!({"agent_id": AGENT})),
         (
             "ability_access.get",

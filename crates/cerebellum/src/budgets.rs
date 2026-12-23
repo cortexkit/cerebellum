@@ -683,6 +683,8 @@ pub const USER_SNAPSHOT_PLANS: u64 = 2 + 2 + 1;
 // Screenshot: two document reads, image capture, a document recheck, and a
 // top-document read for sign-in prompts.
 pub const USER_SCREENSHOT_PLANS: u64 = 2 + 1 + 1 + 1;
+// Input first gives the page focus (document + focus) and may try once more if
+// the page then replaced the element. Those plans spend this allowance as well.
 // Click: document + classify + quad + verify(document, DOM) + position(hit,
 // DOM) + input + landed document = 9. Press and release share one attachment.
 pub const USER_CLICK_PLANS: u64 = 1 + 1 + 1 + 2 + 2 + 1 + 1;
@@ -1000,6 +1002,11 @@ budget!(
     ability_access::GUIDES,
     [("store", STORE_MS, 1)]
 );
+budget!(
+    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS,
+    ability_access::AUTOMATIONS,
+    [("store", STORE_MS, 1)]
+);
 
 budget!(
     MANAGEMENT_EMAIL_SENDERS_LIST,
@@ -1022,7 +1029,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1030,6 +1037,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_ABILITY_ACCESS_GET,
     MANAGEMENT_ABILITY_ACCESS_LIST,
     MANAGEMENT_ABILITY_ACCESS_GUIDES,
+    MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS,
     MANAGEMENT_WOULD_ASK,
     MANAGEMENT_OPEN_TARGET,
     MANAGEMENT_LIST_APP_GRANTS,
@@ -1171,6 +1179,10 @@ pub const BROWSER_REPLY_MAX_MS: u64 =
     reply_max_ms(BROWSER_QUEUE_WAIT_LIMIT_MS, 0, BROWSER_MAX_ACTION_MS);
 pub const COMPUTER_ENVELOPE_MS: u64 = COMPUTER_REPLY_MAX_MS - TERMINAL_SUFFIX_MS;
 pub const BROWSER_ENVELOPE_MS: u64 = BROWSER_REPLY_MAX_MS - TERMINAL_SUFFIX_MS;
+/// How long an automation's check for new mail may take in all, waiting for
+/// Mail included. It never asks the person anything.
+pub const MAIL_ADDRESS_NEW_ENVELOPE_MS: u64 = 10_000;
+pub const MAIL_ADDRESS_NEW_REPLY_MAX_MS: u64 = MAIL_ADDRESS_NEW_ENVELOPE_MS + TERMINAL_SUFFIX_MS;
 pub const MAX_ACTION_WORK_MS: u64 = max(
     max(COMPUTER_MAX_WORK_MS, BROWSER_MAX_WORK_MS),
     max_work(&MANAGEMENT_ACTIONS),
@@ -1213,7 +1225,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1225,6 +1237,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_ABILITY_ACCESS_GET, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_LIST, 0, 0),
     management_limits(MANAGEMENT_ABILITY_ACCESS_GUIDES, 0, 0),
+    management_limits(MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, 0, 0),
     management_limits(MANAGEMENT_WOULD_ASK, 0, 0),
     management_limits(MANAGEMENT_OPEN_TARGET, 0, CONSENT_PARK_LIMIT_MS),
     management_limits(MANAGEMENT_LIST_APP_GRANTS, 0, 0),
@@ -1628,6 +1641,7 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_GET, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_LIST, STORE_MS),
             (MANAGEMENT_ABILITY_ACCESS_GUIDES, STORE_MS),
+            (MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, STORE_MS),
             (MANAGEMENT_EMAIL_SENDERS_LIST, 3_000),
             (MANAGEMENT_EMAIL_RULES_ADD, 10_000 - CALL_RECORD_BEGIN_MS),
         ];
@@ -1855,6 +1869,7 @@ mod tests {
             (ability_access::GET, 0, 0),
             (ability_access::LIST, 0, 0),
             (ability_access::GUIDES, 0, 0),
+            (ability_access::AUTOMATIONS, 0, 0),
             (email::SENDERS_LIST, 0, 0),
             (email::RULES_ADD, 0, 290_000),
         ];

@@ -182,6 +182,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
         }
     }
     let (planes, consent, page, _) = fixture().await;
+    detached(&consent, "browser-card");
     *page.url.lock().unwrap() = ORIGIN.into();
     let head = planes.routes.get(8, 3).unwrap();
     let identity = &head.identity;
@@ -266,7 +267,7 @@ async fn rollback_browse_dispatches_tab_but_a_held_editing_key_needs_edit() {
             let tab =
                 decode(exchange(&planes, 9, 3, key(&read, "e1", "tab", "rollback-tab")).await);
             assert_eq!(model_body(&tab)["outcome"], "ok", "{tab}");
-            detach(&consent, "edit-requested");
+            consent.raises("edit-requested");
             let edit = decode(
                 exchange(
                     &planes,

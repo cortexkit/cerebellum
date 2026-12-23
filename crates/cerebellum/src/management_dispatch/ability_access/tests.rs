@@ -1,5 +1,6 @@
 use super::*;
 
+mod automations;
 mod grant;
 mod grant_items;
 mod grant_items_vectors;
@@ -903,7 +904,8 @@ fn manifest_declares_only_the_expected_ability_access_methods_and_kinds() {
             (REVOKE, Mutate),
             (GET, Query),
             (LIST, Query),
-            (GUIDES, Query)
+            (GUIDES, Query),
+            (AUTOMATIONS, Query)
         ]
     );
     let provides = manifest.capabilities.unwrap().provides;

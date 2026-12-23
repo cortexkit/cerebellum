@@ -51,7 +51,18 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
 ) -> Result<WindowImageCapture, ImageUnavailable> {
     let now_ms = plan.now_ms;
     if !plan.bring_to_front {
-        return capture_visible(backend, freshness, grant, trace, now_ms);
+        let stopped = || plan.gate.as_ref().is_some_and(|gate| gate.stopped());
+        if stopped() {
+            return Err(ImageUnavailable::CaptureFailed);
+        }
+        let captured = capture_visible(backend, freshness, grant, trace, now_ms)?;
+        // Capture can wait for the system's picture. One that finished across
+        // a screen lock, or after the call was answered, is not returned.
+        return if stopped() {
+            Err(ImageUnavailable::CaptureFailed)
+        } else {
+            Ok(captured)
+        };
     }
     let (_, _, decision) = freshness.inspect_decision(grant, None);
     trace.evidence.borrow_mut().decision = Some(decision);

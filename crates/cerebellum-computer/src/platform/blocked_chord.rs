@@ -42,11 +42,16 @@ pub struct BlockedChord {
     pub reason: &'static str,
 }
 
-/// Chords that end the current session rather than act inside the target app.
+/// The reason word of the chords that put the keyboard into the menu bar or
+/// the status menus.
+pub const MENU_FOCUS: &str = "menu_focus";
+
+/// Chords that end the current session rather than act inside the target app,
+/// and the macOS chords that lead there: with the keyboard in the menu bar,
+/// arrow keys and Return reach Log Out and Shut Down in the Apple menu.
 ///
-/// Semantic clicks on menu items such as "Log Out…" and "Empty Trash" are not
-/// covered here: their titles are localized, while the semantic path addresses
-/// controls by role and title. A title list would be English-only coverage.
+/// A press on a macOS menu item whose own shortcut is on this list is refused
+/// too, whatever language titles the item; see [`crate::app_state::menu`].
 ///
 /// macOS eject and power keys are intentionally absent because `SyntheticKey`
 /// has no neutral name for either key. Windows Ctrl+Alt+Delete is blocked at
@@ -139,6 +144,20 @@ pub const BLOCKED_CHORDS: &[BlockedChord] = &[
         },
         key: BlockedKey::Synthetic(SyntheticKey::Backspace),
         reason: "empty_trash",
+    },
+    BlockedChord {
+        platform: BlockedChordPlatform::MacOs,
+        chord: &["control", "f2"],
+        modifiers: CONTROL,
+        key: BlockedKey::Synthetic(SyntheticKey::F2),
+        reason: MENU_FOCUS,
+    },
+    BlockedChord {
+        platform: BlockedChordPlatform::MacOs,
+        chord: &["control", "f8"],
+        modifiers: CONTROL,
+        key: BlockedKey::Synthetic(SyntheticKey::F8),
+        reason: MENU_FOCUS,
     },
     // Ends the Windows session by locking the workstation.
     BlockedChord {
@@ -278,7 +297,8 @@ const fn linux_keysym(
 }
 
 /// Return the session-ending chord matching a synthetic key and modifiers.
-/// Windows blocks listed chords even with additional modifiers held.
+/// Windows blocks listed chords even with additional modifiers held, and macOS
+/// those that put the keyboard into the menus.
 /// Linux delivery must use [`linux_blocked_chord`] to check keysyms and held keys too.
 pub fn blocked_chord(
     modifiers: SyntheticKeyModifiers,
@@ -288,7 +308,7 @@ pub fn blocked_chord(
     BLOCKED_CHORDS.iter().find(|blocked| {
         blocked.platform == platform
             && blocked.key == BlockedKey::Synthetic(key)
-            && (if platform == BlockedChordPlatform::Windows {
+            && (if platform == BlockedChordPlatform::Windows || blocked.reason == MENU_FOCUS {
                 includes_modifiers(modifiers, blocked.modifiers)
             } else {
                 blocked.modifiers == modifiers
@@ -626,12 +646,6 @@ pub const SYSTEM_WIDE_CHORDS: &[SystemWideChord] = &[
         "Turn keyboard access on or off",
     ),
     macos(
-        &["control", "f2"],
-        CONTROL,
-        SyntheticKey::F2,
-        "Move focus to the menu bar",
-    ),
-    macos(
         &["control", "f3"],
         CONTROL,
         SyntheticKey::F3,
@@ -660,12 +674,6 @@ pub const SYSTEM_WIDE_CHORDS: &[SystemWideChord] = &[
         CONTROL,
         SyntheticKey::F7,
         "Change the way Tab moves focus",
-    ),
-    macos(
-        &["control", "f8"],
-        CONTROL,
-        SyntheticKey::F8,
-        "Move focus to status menus",
     ),
     // Keyboard Shortcuts > Accessibility.
     macos(
@@ -879,6 +887,29 @@ mod tests {
     #[test]
     fn linux_session_floor_refuses_unresolved_input() {
         assert_eq!(linux_blocked_chord(None), Err(LinuxChordUnreadable));
+    }
+
+    /// Full Keyboard Access reaches the menus with these two whatever else is
+    /// held, and with no other modifiers they are ordinary function keys.
+    #[test]
+    fn the_keys_that_focus_the_menus_are_refused_with_any_further_modifier() {
+        for key in [SyntheticKey::F2, SyntheticKey::F8] {
+            for bits in 0..8 {
+                let modifiers = modifiers(bits & 1 != 0, true, bits & 2 != 0, bits & 4 != 0);
+                assert_eq!(
+                    blocked_chord(modifiers, key, BlockedChordPlatform::MacOs)
+                        .map(|blocked| blocked.reason),
+                    Some(MENU_FOCUS),
+                    "{modifiers:?}+{key:?}"
+                );
+            }
+            for modifiers in [NO_MODIFIER, COMMAND, COMMAND_SHIFT] {
+                assert_eq!(
+                    blocked_chord(modifiers, key, BlockedChordPlatform::MacOs),
+                    None
+                );
+            }
+        }
     }
 
     #[test]

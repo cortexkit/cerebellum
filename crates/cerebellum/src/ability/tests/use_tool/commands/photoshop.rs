@@ -464,9 +464,46 @@ impl Desk {
         self.call("documents", json!({})).await["result"].clone()
     }
 
-    async fn keyed_export(&self, key: &str, input: Value) -> Value {
-        let request = keyed_request("export", &input, Some(key));
+    async fn keyed(&self, key: &str, action: &str, input: Value) -> Value {
+        let request = keyed_request(action, &input, Some(key));
         wire_call(&self.f, request).await.1
+    }
+
+    async fn keyed_export(&self, key: &str, input: Value) -> Value {
+        self.keyed(key, "export", input).await
+    }
+
+    fn turn_on(&self) {
+        let builtin = crate::ability::host_builtin(PHOTOSHOP_EXPORT).unwrap();
+        seed_builtin(&self.f, builtin.manifest);
+    }
+
+    /// The step that turns the ability off, for a hook in the middle of a call.
+    fn turns_off(&self) -> impl Fn() + Send + Sync + 'static {
+        let store = Arc::clone(self.f.planes.management.ability_grants.as_ref().unwrap());
+        move || {
+            store.revoke(AGENT, PHOTOSHOP_EXPORT).unwrap().unwrap();
+        }
+    }
+
+    /// Run `step` once the next call's journal entry is written.
+    fn once_journaled(&mut self, step: impl Fn() + Send + Sync + 'static) {
+        Arc::get_mut(&mut self.f.planes.management)
+            .unwrap()
+            .ability_access_fixture
+            .audit_written = Some(Box::new(step));
+    }
+
+    /// Run `step` once, when the next answer already waits to be sent.
+    fn before_the_next_answer(&self, step: impl Fn() + Send + Sync + 'static) {
+        let step = Mutex::new(Some(step));
+        let deadlines = &self.f.planes.egress_deadlines;
+        *deadlines.stored_test_barrier.lock().unwrap() = Some(Arc::new(move |_| {
+            if let Some(step) = step.lock().unwrap().take() {
+                step();
+            }
+            Box::pin(async {})
+        }));
     }
 
     /// Start a call and leave it running. Its reply arrives at the receiver.
@@ -1570,15 +1607,12 @@ async fn a_repeated_key_never_exports_twice_while_its_answer_is_kept() {
     assert_eq!(first["result"], desk.saved("cover.png"));
     assert_eq!(desk.keyed_export("once", input("export")).await, first);
 
+    // The permission ended, but the agent still learns where the picture is.
+    // Otherwise it could export it again after the person allows this again.
     desk.end("permission").await;
-    for turned_on_again in [false, true] {
-        if turned_on_again {
-            let builtin = crate::ability::host_builtin(PHOTOSHOP_EXPORT).unwrap();
-            seed_builtin(&desk.f, builtin.manifest);
-        }
-        let reply = desk.keyed_export("once", input("export")).await;
-        assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
-    }
+    assert_eq!(desk.keyed_export("once", input("export")).await, first);
+    desk.turn_on();
+    assert_eq!(desk.keyed_export("once", input("export")).await, first);
     assert_eq!(desk.pictures(), ["cover.png"]);
 
     // Without a key, each call is an export of its own.
@@ -1586,6 +1620,86 @@ async fn a_repeated_key_never_exports_twice_while_its_answer_is_kept() {
         let reply = desk.call("export", input("export")).await;
         assert_eq!(reply["result"], desk.saved(name));
     }
+}
+
+/// What the agent gets instead of the names once the permission has ended.
+fn assert_names_withheld(reply: &Value) {
+    assert_eq!(reply["outcome"], "ability_grant_required", "{reply}");
+    assert!(!reply.to_string().contains("cover"), "{reply}");
+    assert!(reply.get("result").is_none(), "{reply}");
+}
+
+/// The names of the open documents are read from Photoshop, so they don't leave
+/// after the permission ended, unlike the answer of an export.
+#[tokio::test]
+async fn document_names_are_withheld_when_the_permission_ends_before_they_are_sent() {
+    // The journal names the refusal if the permission had ended by then.
+    for (moment, journaled) in [
+        ("last request", "ability_grant_required"),
+        ("journal entry", "ok"),
+        ("waiting answer", "ok"),
+    ] {
+        let mut desk = desk(&[(1, "cover.psd")]);
+        let turn_off = desk.turns_off();
+        match moment {
+            "last request" => desk.app.on_request(move |sent| {
+                if matches!(sent, Name(_)) {
+                    turn_off();
+                }
+                Act::Answer
+            }),
+            "journal entry" => {
+                let once = std::sync::Once::new();
+                desk.once_journaled(move || once.call_once(&turn_off));
+            }
+            _ => desk.before_the_next_answer(turn_off),
+        }
+        let list = || desk.keyed("list", "documents", json!({}));
+        assert_names_withheld(&list().await);
+        assert_eq!(desk.outcomes(1).await, [journaled], "{moment}");
+
+        // Neither a repeat nor turning the ability on again brings them back.
+        crate::call_record_supervisor::settled_in_order(&desk.f.planes).await;
+        assert_names_withheld(&list().await);
+        desk.turn_on();
+        assert_names_withheld(&list().await);
+        assert_eq!(desk.outcomes(1).await.len(), 1, "{moment}");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_list_of_documents_is_withheld_once_the_permission_ended() {
+    for waiting in [false, true] {
+        let desk = desk(&[(1, "cover.psd")]);
+        let list = || desk.keyed("list", "documents", json!({}));
+        let first = list().await;
+        assert_eq!(first["result"]["documents"][0]["name"], "cover.psd");
+        assert_eq!(list().await, first);
+        if waiting {
+            desk.before_the_next_answer(desk.turns_off());
+        } else {
+            desk.turns_off()();
+        }
+        assert_names_withheld(&list().await);
+        desk.turn_on();
+        assert_names_withheld(&list().await);
+        assert_eq!(desk.outcomes(1).await, ["ok"]);
+    }
+}
+
+/// The picture is saved by then. Without the answer, the agent would think it
+/// isn't and export it again.
+#[tokio::test]
+async fn an_export_is_answered_although_the_permission_ended_after_the_picture_was_saved() {
+    let mut desk = desk(&[(1, "cover.psd")]);
+    let turn_off = desk.turns_off();
+    desk.once_journaled(turn_off);
+    let reply = desk.keyed_export("once", input("export")).await;
+    let current = desk.f.store().snapshot(AGENT, PHOTOSHOP_EXPORT).unwrap();
+    assert!(current.row.is_none(), "it ended before the answer");
+    assert_eq!(reply["result"], desk.saved("cover.png"));
+    assert_eq!(desk.outcomes(1).await, ["ok"]);
+    assert_eq!(desk.keyed_export("once", input("export")).await, reply);
 }
 
 #[tokio::test]

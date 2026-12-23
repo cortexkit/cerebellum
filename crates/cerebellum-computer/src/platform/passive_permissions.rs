@@ -36,6 +36,17 @@ impl SetupPermissionStatus {
     }
 }
 
+pub(super) fn setup_attribution_matches(
+    expected: &str,
+    observed: Option<&str>,
+    off_main: bool,
+    responsible_pid: Option<u32>,
+    self_pid: u32,
+) -> bool {
+    responsible_pid == Some(self_pid)
+        && observed.is_some_and(|path| permission_attribution_matches(expected, path, off_main))
+}
+
 pub(super) fn read_setup_permissions(
     needs: &[SetupPermission],
     startup_attribution: Option<&str>,
@@ -57,10 +68,15 @@ pub(super) fn read_setup_permissions(
         return uniform(SetupPermissionStatus::Unavailable);
     }
     let mut attributed = || {
-        responsible_process()
-            .is_some_and(|observed| permission_attribution_matches(expected, &observed, off_main))
+        setup_attribution_matches(
+            expected,
+            responsible_process().as_deref(),
+            off_main,
+            responsible_pid(),
+            self_pid,
+        )
     };
-    if !attributed() || responsible_pid() != Some(self_pid) {
+    if !attributed() {
         return uniform(SetupPermissionStatus::Unknown);
     }
 
@@ -68,7 +84,7 @@ pub(super) fn read_setup_permissions(
     for &need in needs {
         statuses.entry(need).or_insert_with(|| read(need));
     }
-    if responsible_pid() != Some(self_pid) || !attributed() {
+    if !attributed() {
         return uniform(SetupPermissionStatus::Unknown);
     }
     statuses

@@ -1,6 +1,6 @@
 use super::{
-    catalog_refusal, invalid, pick_refusal, refusal, resolve_local, resolve_named, GrantItem,
-    GrantParams, ResolvedPackage,
+    catalog_refusal, invalid, mail_address, pick_refusal, refusal, resolve_local, resolve_named,
+    GrantItem, GrantParams, RequestedPicks, ResolvedPackage,
 };
 use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, SelectionError};
 use crate::ability_grants::{
@@ -11,9 +11,8 @@ use crate::ability_grants::{
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
-use cerebellum_ability::package::Package;
+use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use subc_protocol::Frame;
 use tokio::sync::mpsc;
@@ -43,7 +42,7 @@ struct CheckedItem<'r> {
     ability: &'r str,
     resolved: ResolvedPackage,
     stamp: Stamp,
-    requested: BTreeMap<String, Vec<String>>,
+    requested: RequestedPicks<'r>,
     checked: Checked,
 }
 
@@ -83,10 +82,21 @@ impl Call<'_> {
         if request.reach_digest != version.reach_digest {
             return Err(Some(refusal("ability_changed")));
         }
+        let selections = match &request.picks {
+            RequestedPicks::Options(selections) => selections,
+            RequestedPicks::MailAddress(raw) => {
+                let picks = mail_address::picks(*raw).map_err(Some)?;
+                return Ok(Checked {
+                    version,
+                    picks,
+                    saved,
+                });
+            }
+        };
         let offer = match self.choices(&version, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => {
-                let reason = if request.picks.is_empty() {
+                let reason = if selections.is_empty() {
                     "no_picks"
                 } else {
                     "not_offered"
@@ -95,7 +105,7 @@ impl Call<'_> {
             }
             Err(error) => return Err(pick_refusal(error)),
         };
-        match map_picks(&offer, &request.picks) {
+        match map_picks(&offer, selections) {
             Ok(picks) => Ok(Checked {
                 version,
                 picks,
@@ -112,7 +122,11 @@ impl Call<'_> {
     /// by its title. A batch whose titles don't all fit is refused before
     /// anyone is asked. `Err(None)` means the request stopped during the
     /// confirmation.
-    async fn confirm(&self, subject: Subject<'_>, titles: &[&str]) -> Result<(), Option<Value>> {
+    async fn confirm(
+        &self,
+        subject: Subject<'_>,
+        titles: &[Named<'_>],
+    ) -> Result<(), Option<Value>> {
         let name = match self.planes.management.ability_fleet_identity() {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
@@ -126,7 +140,16 @@ impl Call<'_> {
             reply["detail"]["max"] = json!(fits);
             return Err(Some(reply));
         }
-        let summary = summary(titles, name.as_deref());
+        let summary = match titles {
+            [Named {
+                title,
+                address: Some(address),
+                ..
+            }] => {
+                mail_address::confirmation(title, name.as_deref(), address, CONFIRM_SUMMARY_LIMIT)
+            }
+            _ => summary(titles, name.as_deref()),
+        };
         match operator_confirmation::confirm(
             self.frame,
             self.writer,
@@ -154,7 +177,7 @@ impl Call<'_> {
             picks,
             saved,
         }: &Checked,
-        requested: &BTreeMap<String, Vec<String>>,
+        requested: &RequestedPicks<'_>,
     ) -> Result<AbilityVersion, Option<Value>> {
         let changed = || Err(Some(refusal("ability_changed")));
         // Rechecking a confirmed request must not clean up rows or publish a
@@ -171,12 +194,17 @@ impl Call<'_> {
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();
         }
+        let RequestedPicks::Options(selections) = requested else {
+            // Typed text doesn't come from a changing offer. Only the package
+            // and the address's availability can change during confirmation.
+            return Ok(current);
+        };
         let offer = match self.choices(&current, saved.as_ref()).await {
             Ok(offer) => offer,
             Err(PickError::NothingToPick) => return changed(),
             Err(error) => return Err(pick_refusal(error)),
         };
-        if !map_picks(&offer, requested).is_ok_and(|fresh| fresh == *picks) {
+        if !map_picks(&offer, selections).is_ok_and(|fresh| fresh == *picks) {
             return changed();
         }
         Ok(current)
@@ -233,7 +261,7 @@ impl Call<'_> {
         stamp: Stamp,
         identity: Option<&CatalogIdentity>,
         checked: Checked,
-        requested: &BTreeMap<String, Vec<String>>,
+        requested: &RequestedPicks<'_>,
     ) -> Result<Option<Value>, StoreError> {
         let current = match self.recheck(identity, &checked, requested).await {
             Ok(current) => current,
@@ -252,10 +280,16 @@ impl Call<'_> {
             }
             refused = verify_catalog(catalog, identity, &ability).err();
             refused.is_none()
-        })?;
+        });
         if let Some(error) = refused {
             return Ok(Some(catalog_refusal(error.code())));
         }
+        let committed = match committed {
+            Err(StoreError::AddressTaken { agent_id }) => {
+                return Ok(Some(mail_address::taken(agent_id)));
+            }
+            other => other?,
+        };
         match committed {
             GrantCommit::Saved(change) => {
                 let state = change.state.as_str();
@@ -284,12 +318,16 @@ impl Call<'_> {
             Ok(checked) => checked,
             Err(reply) => return Ok(reply),
         };
+        if let Some(reply) = mail_address::conflict(store, agent_id, &checked.picks)? {
+            return Ok(Some(reply));
+        }
         let ability = checked.version.ability.clone();
         let subject = Subject {
             agent_id,
             abilities: &[&ability],
         };
-        if let Err(reply) = self.confirm(subject, &[title(package)]).await {
+        let named = Named::new(title(package), &checked.picks);
+        if let Err(reply) = self.confirm(subject, &[named]).await {
             return Ok(reply);
         }
         let result = self
@@ -318,8 +356,19 @@ impl Call<'_> {
                 };
             let item = match self.check(resolved.package(), snapshot.row, &grant).await {
                 Ok(item) => item,
-                Err(reply) => return Ok(reply.map(|reply| naming(reply, ability))),
+                Err(reply) => {
+                    return Ok(reply.map(|reply| {
+                        if reply["detail"]["reason"] == "address_invalid" {
+                            mail_address::name_in_batch(reply)
+                        } else {
+                            naming(reply, ability)
+                        }
+                    }))
+                }
             };
+            if let Some(reply) = mail_address::conflict(store, agent_id, &item.picks)? {
+                return Ok(Some(mail_address::name_in_batch(reply)));
+            }
             checked.push(CheckedItem {
                 ability,
                 resolved,
@@ -331,7 +380,7 @@ impl Call<'_> {
 
         let titles: Vec<_> = checked
             .iter()
-            .map(|item| title(item.resolved.package()))
+            .map(|item| Named::new(title(item.resolved.package()), &item.checked.picks))
             .collect();
         let abilities: Vec<_> = checked.iter().map(|item| item.ability).collect();
         let subject = Subject {
@@ -400,10 +449,18 @@ impl Call<'_> {
                 }
             }
             live && refusals.iter().all(Option::is_none)
-        })?;
+        });
         if !live {
             return Ok(None);
         }
+        let committed = match committed {
+            Err(StoreError::AddressTaken { agent_id }) => {
+                return Ok(Some(mail_address::name_in_batch(mail_address::taken(
+                    agent_id,
+                ))));
+            }
+            other => other?,
+        };
         let Some(changes) = committed else {
             let refused = items
                 .iter()
@@ -491,7 +548,7 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
 }
 
 /// How many titles from the start of the list fit in one confirmation summary.
-fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
+fn titles_that_fit(titles: &[Named<'_>], name: Option<&str>) -> usize {
     (1..=titles.len())
         .take_while(|&count| {
             summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
@@ -499,12 +556,60 @@ fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
         .count()
 }
 
+/// An ability in the confirmation, with whether its picks open every chat and
+/// the mail address it is for.
+#[derive(Clone, Copy)]
+struct Named<'a> {
+    title: &'a str,
+    all_chats: bool,
+    address: Option<&'a str>,
+}
+
+impl<'a> Named<'a> {
+    fn new(title: &'a str, picks: &'a Picks) -> Self {
+        let all_chats = TOKENS.iter().any(|info| {
+            info.scope_check.covering_id().is_some_and(|all| {
+                picks
+                    .stores
+                    .get(info.token.as_str())
+                    .is_some_and(|ids| ids.iter().any(|id| id == all))
+            })
+        });
+        Self {
+            title,
+            all_chats,
+            address: picks.mail_address.as_deref(),
+        }
+    }
+}
+
+const ALL_CHATS_PICKED: &str = " (all chats)";
+
 /// The confirmation summary, naming every ability: "Turn on Calendar,
 /// Contacts and Reminders for Lin". It never stands in a count for the names:
-/// the person must see what they turn on.
-fn summary(titles: &[&str], name: Option<&str>) -> String {
-    let listed = match titles {
-        [] | [_] => titles.concat(),
+/// the person must see what they turn on. It also says when every chat was
+/// picked: "Turn on Messages for Lin (all chats)", or next to the title when
+/// it names several abilities.
+fn summary(titles: &[Named<'_>], name: Option<&str>) -> String {
+    let note = |named: &Named<'_>| {
+        if named.all_chats {
+            ALL_CHATS_PICKED
+        } else {
+            ""
+        }
+    };
+    if let [named] = titles {
+        return card_text::summary(named.title, name) + note(named);
+    }
+    let titles: Vec<_> = titles
+        .iter()
+        .map(|named| match named.address {
+            Some(address) => mail_address::batch_title(named.title, address),
+            None => format!("{}{}", named.title, note(named)),
+        })
+        .collect();
+    let listed = match titles.as_slice() {
+        [] => String::new(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
     card_text::summary(&listed, name)
@@ -513,6 +618,43 @@ fn summary(titles: &[&str], name: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summary(titles: &[&str], name: Option<&str>) -> String {
+        super::summary(&plain(titles), name)
+    }
+
+    fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
+        super::titles_that_fit(&plain(titles), name)
+    }
+
+    fn plain<'a>(titles: &[&'a str]) -> Vec<Named<'a>> {
+        titles
+            .iter()
+            .map(|title| Named {
+                title,
+                all_chats: false,
+                address: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_summary_says_when_every_chat_was_picked() {
+        let messages = Named {
+            title: "Messages",
+            all_chats: true,
+            address: None,
+        };
+        assert_eq!(
+            super::summary(&[messages], Some("Lin")),
+            "Turn on Messages for Lin (all chats)"
+        );
+        let calendar = plain(&["Calendar"])[0];
+        assert_eq!(
+            super::summary(&[calendar, messages, calendar], Some("Lin")),
+            "Turn on Calendar, Messages (all chats) and Calendar for Lin"
+        );
+    }
 
     #[test]
     fn a_summary_lists_every_title_and_never_counts_them() {

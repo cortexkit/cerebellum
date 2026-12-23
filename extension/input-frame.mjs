@@ -132,7 +132,7 @@ const WAIT_FOR_PAINT = `(${HAS_PAINT}) || new Promise(resolve => {
   observer.observe({type:"paint", buffered:true});
 })`;
 
-const notReady = () => new Refusal("viewport_not_ready", "The tab has not drawn a frame yet, so input would be lost. Take a fresh read and retry, or ask the person to show the tab.");
+const notReady = () => new Refusal("viewport_not_ready", "The tab has not drawn its page yet, so input would be lost. Take a snapshot, then act on it. If it happens again, ask the person to bring the tab to the front, or use present.");
 
 export async function requirePaintedFrame(chrome, target, frame, guard, wait) {
   let live = true;
@@ -152,7 +152,7 @@ export async function requirePaintedFrame(chrome, target, frame, guard, wait) {
     if (reply.exceptionDetails || reply.result?.value !== true) throw notReady();
     if (root) {
       const current = (await send("Page.getFrameTree", {})).frameTree?.frame;
-      if (current?.id !== root.id || current?.loaderId !== root.loaderId) throw new Refusal("frame_stale", "read again");
+      if (current?.id !== root.id || current?.loaderId !== root.loaderId) throw new Refusal("frame_stale");
     }
   };
   try {

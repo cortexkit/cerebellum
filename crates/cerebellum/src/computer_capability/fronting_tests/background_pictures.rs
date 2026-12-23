@@ -408,7 +408,7 @@ async fn read_with_backend<
     .with_fronting_bracket_admitted(bracket);
     if reading.exercises_recognition() {
         plane = plane.with_app_use_fronting_admitted(true);
-        plane.session_lock_for_test = Some(Some(false));
+        plane.session_lock_for_test = Some(Arc::new(|| Some(false)));
     }
     let management = support::granted_management().await;
     let who = Who::fixture();

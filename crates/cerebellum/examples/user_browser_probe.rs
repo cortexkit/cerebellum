@@ -672,7 +672,7 @@ async fn main() {
 #[cfg(target_os = "macos")]
 mod live {
     use super::*;
-    use cerebellum::user_browser_bridge::{BridgeListener, Route};
+    use cerebellum::user_browser_bridge::{BridgeListener, ClaimRelease, Route};
     use cerebellum::{JournalPersistence, Planes};
     use cerebellum_core::health::HealthState;
     use cerebellum_native_host::registration::write_manifest_at;
@@ -1644,10 +1644,14 @@ mod live {
         }
         host_exits.armed = false;
         let focus_ok = !driver.focus.changed.load(Ordering::SeqCst);
-        driver.planes.user_browser.goodbye(Route {
+        let route = Route {
             channel: CHANNEL,
             epoch: EPOCH,
-        });
+        };
+        driver
+            .planes
+            .user_browser
+            .goodbye(route, ClaimRelease::RouteClosed);
         driver.planes.user_browser.shutdown();
         drop(listener);
         check(
@@ -1949,7 +1953,7 @@ mod live {
             // Chrome reports membership in an onUpdated groupId delta.
             let expression = format!(
                 r#"(async () => {{
-                const saved = (await chrome.storage.session.get('agentGroup')).agentGroup;
+                const saved = (await chrome.storage.session.get('agentGroup')).agentGroup?.groups[0];
                 if (!saved) throw new Error('probe Agent group missing');
                 const tab = {tab};
                 if (tab.active !== {active}) throw new Error('fixture active state differs; probe never switches tabs');
@@ -1989,7 +1993,7 @@ mod live {
                     println!("handover fixture readiness: {readiness}");
                     println!("handover public status: {status}");
                     let observed = self.cdp.eval(&self.worker_session, r#"(async () => {
-                        const saved = (await chrome.storage.session.get('agentGroup')).agentGroup;
+                        const saved = (await chrome.storage.session.get('agentGroup')).agentGroup?.groups[0];
                         const tabs = saved ? await chrome.tabs.query({groupId:saved.id, windowId:saved.windowId}) : [];
                         return {move:globalThis.__probeGroupMove, events:globalThis.__probeMembership,
                             recordedGroup:saved ? {id:saved.id, windowId:saved.windowId} : null,

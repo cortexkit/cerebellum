@@ -3,6 +3,8 @@
 //! without a desktop. The clock only moves when the run waits, which makes
 //! every timing claim here exact rather than a real-clock guess.
 
+mod menus;
+
 use super::*;
 use crate::dispatch::bracket::{
     not_fronted_reason, CutoffGate, FrontAttemptState, HardwareInputSnapshot, NotFrontedReason,
@@ -38,6 +40,16 @@ struct StepScript {
     /// This many milliseconds into the settle, the person presses a key,
     /// which the run's own observer drains at the settle's next check.
     tap_input_into_settle_ms: Option<u64>,
+    /// The element is a menu command under this many menus. It then reads
+    /// enabled once all of them are open, whatever `enabled_on_poll` says.
+    menus: usize,
+    /// Opening the menus does not enable the command.
+    stays_disabled: bool,
+    /// The person presses a key as the menu at this level opens.
+    tap_input_on_menu: Option<usize>,
+    /// The press opens a submenu instead of running a command, so the menu
+    /// stays open after it.
+    opens_submenu: bool,
 }
 
 impl StepScript {
@@ -93,6 +105,16 @@ struct PressDesk {
     /// How long each settle actually took, in order.
     settled_ms: Vec<u64>,
     log: Vec<&'static str>,
+    /// How many menus are open on the screen now.
+    open_menus: usize,
+    /// The item that leads to the next submenu reads enabled this long after
+    /// the menu it is in opened.
+    submenu_ready_ms: u64,
+    menu_opened_at: u64,
+    /// The caller cancels as soon as a menu is open.
+    cancel_once_menu_open: bool,
+    /// Every bound a menu opening was given.
+    menu_bounds: Vec<u64>,
 }
 
 impl PressDesk {
@@ -127,6 +149,11 @@ impl PressDesk {
             settle_ms: None,
             settled_ms: Vec::new(),
             log: Vec::new(),
+            open_menus: 0,
+            submenu_ready_ms: 0,
+            menu_opened_at: 0,
+            cancel_once_menu_open: false,
+            menu_bounds: Vec::new(),
         }
     }
 
@@ -271,7 +298,8 @@ impl FrontingPressHost for PressDesk {
         Some(self.target_changed)
     }
     fn cancelled(&mut self) -> bool {
-        self.cancel_once_fronted && self.frontmost == Some(TARGET)
+        (self.cancel_once_fronted && self.frontmost == Some(TARGET))
+            || (self.cancel_once_menu_open && self.open_menus > 0)
     }
     fn dispatch_gate_open(&mut self) -> bool {
         true
@@ -304,14 +332,48 @@ impl FrontingPressHost for PressDesk {
             self.pending_tap_input = true;
             self.person_input_now();
         }
+        let script = self.steps[step];
+        if script.menus > 0 {
+            return Some(!script.stays_disabled && self.open_menus == script.menus);
+        }
         Some(
             self.steps[step]
                 .enabled_on_poll
                 .is_some_and(|on| self.polls[step] >= on),
         )
     }
+    fn open_menu(&mut self, step: usize, level: usize, bound_ms: u64) -> MenuOpening {
+        let script = self.steps[step];
+        if level >= script.menus {
+            return MenuOpening::NothingToOpen;
+        }
+        assert_eq!(self.frontmost, Some(TARGET), "a menu opens only in front");
+        assert_eq!(level, self.open_menus, "menus open from the outside in");
+        if level > 0 && self.now - self.menu_opened_at < self.submenu_ready_ms {
+            return MenuOpening::NotYet;
+        }
+        self.log.push("open_menu");
+        self.menu_bounds.push(bound_ms);
+        self.advance(20);
+        self.open_menus += 1;
+        self.menu_opened_at = self.now;
+        if script.tap_input_on_menu == Some(level) {
+            self.pending_tap_input = true;
+            self.person_input_now();
+        }
+        MenuOpening::Asked
+    }
+    fn close_menus(&mut self) {
+        if self.open_menus > 0 {
+            self.log.push("close_menus");
+            self.open_menus = 0;
+        }
+    }
     fn press(&mut self, step: usize) -> bool {
         self.log.push("press");
+        if !self.steps[step].opens_submenu {
+            self.open_menus = 0;
+        }
         self.pressed.push(step);
         self.advance(self.press_ms);
         true
@@ -379,7 +441,9 @@ fn plan(steps: usize) -> PressPlan {
 
 fn run(desk: &mut PressDesk) -> PressFrontingReport {
     let steps = desk.steps.len();
-    run_fronting_press(desk, &mut UserIdleEstimator::new(), plan(steps))
+    let report = run_fronting_press(desk, &mut UserIdleEstimator::new(), plan(steps));
+    assert_eq!(desk.open_menus, 0, "a menu was left open: {:?}", desk.log);
+    report
 }
 
 #[test]

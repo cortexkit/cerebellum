@@ -31,7 +31,7 @@ const INITIAL_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 0, 0);
 // description-only change. Computer Use stays at 1.0.0: its description has
 // not changed, and the capability guides are catalog text outside any tool
 // definition, so a guide edit alone does not bump a tool.
-const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 5, 0);
+const BROWSER_TOOL_VERSION: ToolVersion = ToolVersion::new(1, 6, 0);
 
 #[cfg(test)]
 thread_local! {
@@ -66,6 +66,7 @@ fn catalog_tools(planes: &Planes) -> Vec<CatalogTool> {
         computer_definition(planes),
         browser_definition(planes.browser_admitted()),
         Some(ability_definition()),
+        mail_address_definition(planes),
     ]
     .into_iter()
     .flatten()
@@ -89,6 +90,21 @@ fn ability_definition() -> Arc<CatalogTool> {
     static DEFINITION: LazyLock<Arc<CatalogTool>> =
         LazyLock::new(|| Arc::new(build_ability_definition()));
     Arc::clone(&DEFINITION)
+}
+
+/// Only automations may call this tool, so `flow` is its only call mode.
+fn mail_address_definition(planes: &Planes) -> Option<Arc<CatalogTool>> {
+    static DEFINITION: LazyLock<Arc<CatalogTool>> = LazyLock::new(|| {
+        let definition = new_definition(
+            mail_address::tool::definition(),
+            budgets::MAIL_ADDRESS_NEW_REPLY_MAX_MS,
+            INITIAL_TOOL_VERSION,
+            vec![CallMode::Flow],
+        );
+        Arc::new(definition.with_emits_events(false))
+    });
+    mail_address::tool::served(planes.management.abilities.platform)
+        .then(|| Arc::clone(&DEFINITION))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -141,6 +157,7 @@ fn definition_for_call(
         flat_tools::BROWSER_USE => browser_definition(browser_admitted),
         flat_tools::COMPUTER_USE => computer_definition(planes),
         flat_tools::ABILITY_USE => Some(ability_definition()),
+        mail_address::tool::NAME => mail_address_definition(planes),
         _ => None,
     }
 }
@@ -191,8 +208,6 @@ fn build_definition(
     max_ms: u64,
     version: ToolVersion,
 ) -> CatalogTool {
-    #[cfg(test)]
-    DEFINITION_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let tags = if tag == flat_tools::ABILITY_USE_CAPABILITY {
         vec![tag.to_string()]
     } else {
@@ -201,6 +216,28 @@ fn build_definition(
     for tag in &tags {
         check_capability_tag(tag).expect("provider capability tag is valid");
     }
+    let definition = new_definition(
+        tool,
+        max_ms,
+        version,
+        vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow],
+    )
+    .with_capabilities(tags);
+    if tag == flat_tools::ABILITY_USE_CAPABILITY {
+        definition.with_emits_events(false)
+    } else {
+        definition
+    }
+}
+
+fn new_definition(
+    tool: subc_protocol::manifest::Tool,
+    max_ms: u64,
+    version: ToolVersion,
+    modes: Vec<CallMode>,
+) -> CatalogTool {
+    #[cfg(test)]
+    DEFINITION_BUILDS.with(|builds| builds.set(builds.get() + 1));
     // The bound ends at terminal-frame delivery or connection failure,
     // not at enqueueing the reply on the connection's output channel.
     let mut definition = CatalogTool::new(
@@ -210,12 +247,8 @@ fn build_definition(
         tool.schema,
     )
     .with_version(version)
-    .with_capabilities(tags)
     .with_reply(Reply::new(max_ms));
-    if tag == flat_tools::ABILITY_USE_CAPABILITY {
-        definition = definition.with_emits_events(false);
-    }
-    definition.modes = Some(vec![CallMode::Classic, CallMode::Codemode, CallMode::Flow]);
+    definition.modes = Some(modes);
     definition.result_format = Some(ResultFormat::ToolResultV1);
     cortexkit_role_tool_provider::catalog::check_modes(&definition)
         .expect("only known, unique call modes are declared");
@@ -870,7 +903,7 @@ mod tests {
         (
             "browser.use/v1",
             [
-                "b525fc5579e2e32eacc38da6d38d670c7de38a12edaca70256b3b1c1ad17a894",
+                "d8394144f67b08918385c46f8b1bfd9b960388ae7496dfdf562084fbe210f9af",
                 "b4cbaccc52a7367754918b1d93f438a32692afaca9fbd94bd92e5c0b55ffa506",
                 "27779ebf24149732d8ea32454895d78dcd128c0396f414c608dccab030d0d288",
             ],
@@ -1038,9 +1071,7 @@ mod tests {
                 // shared builder, so editing both advertisement paths cannot hide drift.
                 let bytes = serde_json::to_vec(&json!({"name":definition.name,"description":definition.description,"input_schema":definition.input_schema})).unwrap();
                 let frozen = match definition.name.as_str() {
-                    "browser_use" => {
-                        "91e5b155a33359d1f6ad963c759db603172c91027871e400caab39e6e3b1768a"
-                    }
+                    "browser_use" => crate::flat_tools::REVIEWED_BROWSER_DEFINITION_SHA256,
                     "computer_use" if !pointer_fronting => {
                         "76491f4fde457660f1697f85a3eddc3df244b6008c3ed0751afb2dad8da28b11"
                     }

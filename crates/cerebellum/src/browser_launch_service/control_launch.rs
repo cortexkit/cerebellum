@@ -1,6 +1,8 @@
 use super::*;
 use crate::browser_choice::{launch::not_configured, BrowserChoice};
-use crate::browser_launch::PreSpawnIdentityVerification;
+use crate::{
+    browser_launch::PreSpawnIdentityVerification, browser_launch_shared::diagnose_readiness_error,
+};
 
 pub(crate) struct ChosenLaunchService {
     pub(crate) service: Arc<ProductionLaunchService>,
@@ -229,7 +231,7 @@ impl ProductionLaunchService {
                     &mut SystemLaunchClock,
                     &mut rollback.clone(),
                 )
-                .map_err(map_readiness_error)?
+                .map_err(diagnose_readiness_error)?
             }
             Executable::Automatic {
                 attempt,

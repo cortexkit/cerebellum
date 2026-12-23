@@ -337,6 +337,23 @@ fn with_golden_snapshot_id(reply: Vec<u8>, golden: &str) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap()
 }
 
+/// What the build that recorded the goldens, before the person's browser was
+/// served, told a caller about a wrong argument. That sentence
+/// named fields of the reply instead of saying what to correct, and was
+/// reworded since. Put it back, so the comparison still covers every byte that
+/// serving the person's browser could have changed.
+fn with_pre_user_argument_remedy(body: Vec<u8>) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(&body).unwrap();
+    if value["outcome"] != "invalid_request" || !value["remedy"].is_string() {
+        return body;
+    }
+    let remedy = value["remedy"].as_str().unwrap();
+    assert!(remedy.ends_with("then call again."), "{remedy}");
+    value["remedy"] =
+        json!("correct detail.field according to detail.reason_code, then resubmit the request");
+    serde_json::to_vec(&value).unwrap()
+}
+
 #[tokio::test]
 async fn own_replies_are_byte_identical_to_the_pre_user_build() {
     let cases = [
@@ -359,13 +376,16 @@ async fn own_replies_are_byte_identical_to_the_pre_user_build() {
             golden.as_str()
         };
         assert_eq!(
-            with_golden_snapshot_id(reply(args.clone(), ready).await, golden),
+            with_pre_user_argument_remedy(with_golden_snapshot_id(
+                reply(args.clone(), ready).await,
+                golden
+            )),
             golden.as_bytes()
         );
         let mut own = args;
         own["browser"] = json!("own");
         assert_eq!(
-            with_golden_snapshot_id(reply(own, ready).await, golden),
+            with_pre_user_argument_remedy(with_golden_snapshot_id(reply(own, ready).await, golden)),
             golden.as_bytes()
         );
     }

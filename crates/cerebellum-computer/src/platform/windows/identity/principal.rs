@@ -22,6 +22,24 @@ pub enum Principal {
 }
 
 impl Principal {
+    /// The name in the checked certificate that signed the program, with its
+    /// organization when that differs. `None` for other programs.
+    pub fn signer_name(&self) -> Option<String> {
+        let Self::Signed {
+            cn, organization, ..
+        } = self
+        else {
+            return None;
+        };
+        let name = match (cn.as_str(), organization.as_str()) {
+            (cn, "") => cn.to_owned(),
+            ("", organization) => organization.to_owned(),
+            (cn, organization) if cn == organization => cn.to_owned(),
+            (cn, organization) => format!("{cn}, {organization}"),
+        };
+        (!name.is_empty()).then_some(name)
+    }
+
     pub fn executable(&self) -> Option<&str> {
         match self {
             Self::Signed { program, .. } => Some(program),

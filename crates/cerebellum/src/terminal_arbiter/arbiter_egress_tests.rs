@@ -75,7 +75,7 @@ async fn windows_stuck_cleanup_reply(cause: TerminalCause) {
         body["remedy"]
             .as_str()
             .unwrap()
-            .contains("read the state before retrying"),
+            .contains("Call list_apps before you try again"),
         "{body}"
     );
     assert_eq!(body["detail"]["reason"], cause.name(), "{body}");

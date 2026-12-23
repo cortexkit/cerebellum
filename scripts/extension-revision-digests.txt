@@ -1,0 +1,5 @@
+# One line per revision of the Chrome extension: the revision, and a digest of
+# the files Chrome runs. scripts/extension-revision-check.sh compares them and
+# prints the line to add or replace. Keep the lines of earlier revisions.
+38 8d91163b238e3cdfd4e531912a01a57a93b8a3701182520672f87222250f5a8a
+39 057714f2bc2d7393883da11e9537af359a80d8d3b372300fc7cd6334347e345e

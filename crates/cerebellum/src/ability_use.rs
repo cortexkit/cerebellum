@@ -1,9 +1,12 @@
 //! The outer ability tool owns admission, grant lookup, and the reply.
 
 pub(crate) mod host_command;
+mod mail_address;
+pub(crate) mod release;
 #[cfg(test)]
 mod tests;
 mod values;
+pub(crate) use release::{send_replay, DeliveryGrant};
 
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -30,9 +33,20 @@ use crate::{
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
+/// The tools whose calls run under an ability's permission. Their replies are
+/// kept with that permission, which is checked again before a resend.
+pub(crate) fn runs_under_grant(tool: Option<&str>) -> bool {
+    matches!(
+        tool,
+        Some(crate::flat_tools::ABILITY_USE | crate::mail_address::tool::NAME)
+    )
+}
+
+/// Calls that run under an ability's permission. They decide themselves whether
+/// to read the person's waiting answers.
 pub(super) fn is_request(frame: &Frame) -> bool {
     serde_json::from_slice::<Value>(&frame.body)
-        .is_ok_and(|body| body["name"] == crate::flat_tools::ABILITY_USE)
+        .is_ok_and(|body| runs_under_grant(body["name"].as_str()))
 }
 
 /// The grant a call ran under, kept with its reply.
@@ -40,20 +54,95 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
+    /// The call was a command that does something, such as sending an email or
+    /// exporting a picture. Its reply says what was done, so it is always
+    /// delivered. This depends on what the command does: one that only reads
+    /// from its app, such as listing the open documents, is a reading like any
+    /// other (see `AppCommand::only_reads`).
+    command: bool,
+    /// What the call had done, so that a refusal in place of its reply can say
+    /// so. Set once the call finished.
+    progress: Progress,
+}
+
+#[cfg(test)]
+impl KeptGrant {
+    /// The grant of an installed ability that acted once.
+    pub(crate) fn after_an_action(ability: &str, stamp: Stamp) -> Self {
+        Self {
+            ability: ability.into(),
+            stamp,
+            command: false,
+            progress: Progress {
+                host_calls: 1,
+                acted: true,
+            },
+        }
+    }
+}
+
+impl KeptGrant {
+    pub(crate) fn new(ability: &str, stamp: Stamp) -> Self {
+        Self {
+            ability: ability.to_owned(),
+            stamp,
+            command: false,
+            progress: Progress::default(),
+        }
+    }
+
+    /// Whether the permission the call ran under is still in force, unchanged.
+    pub(crate) fn still_covers(&self, planes: &Planes, agent: &str) -> Result<bool, StoreError> {
+        covers(planes, agent, &self.ability, Some(self.stamp))
+    }
+}
+
+fn covers(
+    planes: &Planes,
+    agent: &str,
+    name: &str,
+    stamp: Option<Stamp>,
+) -> Result<bool, StoreError> {
+    let store = planes
+        .management
+        .ability_grants
+        .as_ref()
+        .ok_or(StoreError::DataHomeUnavailable)?;
+    let catalog = reconcile::catalog(planes, name)?;
+    let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
+    let current = store.snapshot(agent, name)?;
+    let version = resolve_package(planes, catalog, name)
+        .ok()
+        .flatten()
+        .map(|resolved| AbilityVersion::from_package(resolved.package()));
+    Ok(stamp == Some(current.stamp)
+        && version.is_some_and(|version| {
+            current
+                .row
+                .is_some_and(|row| row.covers(&version.reach, version.acts))
+        }))
 }
 
 /// A finished call's reply can contain data read under the agent's grant.
-/// Never repeat it after that grant stops covering.
+/// Never deliver it after that grant stops covering: neither when it is first
+/// sent, because the read takes time, nor when it is repeated.
 ///
 /// `kept` decides which grant that is, not the reply: a failed call's reply
 /// names no ability, but its message can still repeat what the ability read.
 /// A reply without a kept grant is a refusal with a fixed text.
-pub(super) async fn check_replay(
+///
+/// The reply of a command that did something is delivered whether or not the
+/// grant still covers it. Hiding that an email went out could make the agent
+/// send it again.
+pub(super) async fn check_delivery(
     planes: &Planes,
     agent: &str,
     body: &Value,
     kept: Option<&KeptGrant>,
 ) -> Result<Option<Value>, subc_protocol::ErrorBody> {
+    if kept.is_some_and(|kept| kept.command) {
+        return Ok(None);
+    }
     let body = body.get("structuredContent").unwrap_or(body);
     let stamp = kept.map(|kept| kept.stamp);
     let Some(name) = kept
@@ -65,37 +154,24 @@ pub(super) async fn check_replay(
     if !reconcile::builtin(name) {
         crate::ability_catalog::reconcile_in_call(planes).await;
     }
-    let result = (|| {
-        let store = planes
-            .management
-            .ability_grants
-            .as_ref()
-            .ok_or(StoreError::DataHomeUnavailable)?;
-        let catalog = reconcile::catalog(planes, name)?;
-        let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
-        let current = store.snapshot(agent, name)?;
-        let version = resolve_package(planes, catalog, name)
-            .ok()
-            .flatten()
-            .map(|resolved| AbilityVersion::from_package(resolved.package()));
-        Ok::<_, StoreError>(
-            stamp == Some(current.stamp)
-                && version.is_some_and(|version| {
-                    current
-                        .row
-                        .is_some_and(|row| row.covers(&version.reach, version.acts))
-                }),
-        )
-    })();
-    let refusal = match result {
+    let refusal = match covers(planes, agent, name, stamp) {
         Ok(true) => return Ok(None),
         Ok(false) => grant_required(),
         Err(error) => error.into(),
     };
+    let mut refusal = replay_refusal(refusal)?;
+    if let Some(kept) = kept {
+        kept.progress.annotate_failure(&mut refusal);
+    }
+    Ok(Some(refusal))
+}
+
+/// The refusal a resend gets in place of the held reply.
+pub(crate) fn replay_refusal(refusal: Failure) -> Result<Value, subc_protocol::ErrorBody> {
     match refusal {
-        Failure::Reply(reply) => Ok(Some(reply)),
+        Failure::Reply(reply) => Ok(reply),
         Failure::CommitInProgress => Err(reconcile::retryable_error()),
-        Failure::Stopped => unreachable!("replay refusals carry a reply"),
+        Failure::Stopped => unreachable!("delivery refusals carry a reply"),
     }
 }
 
@@ -150,7 +226,17 @@ pub(super) async fn handle(
         )),
     };
     let mut audit = Audit::default();
-    let result = call.run(arguments, &mut audit).await;
+    let mut result = call.run(arguments, &mut audit).await;
+    // What a built-in ability read must not leave after its permission ended.
+    // Check before the audit row is written too, so the row names the refusal.
+    // An installed ability made the same check when its program finished, and
+    // every reply is checked once more as it is sent.
+    let read = matches!(&result, Ok(reply)
+        if audit.command.is_none_or(AppCommand::only_reads)
+            && reply["ability"].as_str().is_some_and(reconcile::builtin));
+    if read {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
+    }
     #[cfg(all(test, ability_package_host_reviewed))]
     let _ = OBSERVED_PROGRESS.try_with(|progress| {
         progress.set(Some((audit.progress.host_calls, audit.progress.acted)));
@@ -161,6 +247,8 @@ pub(super) async fn handle(
         Err(Failure::CommitInProgress) => "unavailable",
         Err(Failure::Stopped) => "stopped",
     };
+    #[cfg(test)]
+    let _ = AROUND_AUDIT_ROW.try_with(|at| at(false));
     let recorded = if audit.worker_owns {
         Ok(())
     } else {
@@ -173,6 +261,12 @@ pub(super) async fn handle(
             )
             .await
     };
+    #[cfg(test)]
+    if let Some(hook) = &planes.management.ability_access_fixture.audit_written {
+        hook();
+    }
+    #[cfg(test)]
+    let _ = AROUND_AUDIT_ROW.try_with(|at| at(true));
     let suppress = if audit.command.is_some() {
         call.gate.has_chosen()
     } else {
@@ -184,6 +278,10 @@ pub(super) async fn handle(
     };
     if suppress {
         return Ok(());
+    }
+    // Writing the audit row takes time.
+    if read && recorded.is_ok() {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
     let mut reply = match result {
         Ok(reply) if recorded.is_ok() => reply,
@@ -207,18 +305,21 @@ pub(super) async fn handle(
     let kept = audit
         .grant
         .take()
-        .filter(|grant| !refused || !reconcile::builtin(&grant.ability));
+        .filter(|grant| !refused || !reconcile::builtin(&grant.ability))
+        .map(|grant| KeptGrant {
+            progress: audit.progress,
+            ..grant
+        });
     let key = if audit.command.is_some() {
         call.ingress.key.map(str::to_owned)
     } else {
         crate::call_context::current_call_key()
     };
-    if let (Some(kept), Some(key)) = (kept, key) {
-        planes.calls.bind_ability_grant(
-            crate::journal::call_records::principal_label(facts.principal.as_ref()),
-            key,
-            kept,
-        );
+    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    if let (Some(kept), Some(key)) = (&kept, &key) {
+        planes
+            .calls
+            .bind_ability_grant(principal.clone(), key.clone(), kept.clone());
     }
     if refused {
         audit.progress.annotate_failure(&mut reply);
@@ -229,6 +330,17 @@ pub(super) async fn handle(
         });
     }
     let h = &frame.header;
+    let address = (h.ver, h.channel, h.epoch, h.corr);
+    // Only these replies can hold what was read. The other refusals are fixed
+    // texts, and tell more than that the permission ended.
+    let may_hold_a_reading = !refused || reply["outcome"] == "ability_failed";
+    if let Some(kept) = kept.filter(|kept| !kept.command && may_hold_a_reading) {
+        let record = key.map(|key| (principal, key));
+        return Box::pin(release::send(
+            planes, facts, writer, address, reply, kept, record,
+        ))
+        .await;
+    }
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
 
@@ -240,6 +352,8 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static HOST_DECODED_AT: Instant;
+    /// Runs when a call finished, with whether its audit row was written.
+    pub(crate) static AROUND_AUDIT_ROW: Box<dyn Fn(bool) + Send>;
 }
 
 struct Call<'a> {
@@ -391,6 +505,15 @@ impl Call<'_> {
             .as_str()
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
+        let version = AbilityVersion::from_package(package);
+        let row = grant
+            .row
+            .filter(|row| row.covers(&version.reach, version.acts));
+        if version.reach.mail_address && row.is_none() {
+            // Approval cards cannot take a typed address. Only settings can
+            // turn on this ability.
+            return Err(grant_required());
+        }
         let command = package
             .commands()
             .iter()
@@ -416,11 +539,7 @@ impl Call<'_> {
             values::prepare(package, operation, request.input, self.deadline)?
         };
 
-        let version = AbilityVersion::from_package(package);
-        let (row, stamp) = match grant
-            .row
-            .filter(|row| row.covers(&version.reach, version.acts))
-        {
+        let (row, stamp) = match row {
             Some(row) => (Box::new(row), grant.stamp),
             None if self.facts.flow_id.is_some() => return Err(grant_required()),
             None => {
@@ -435,6 +554,8 @@ impl Call<'_> {
         audit.grant = Some(KeptGrant {
             ability: version.ability.clone(),
             stamp,
+            command: command.is_some_and(|command| !command.command().only_reads()),
+            progress: Progress::default(),
         });
         let guard = InvocationGuard::bind(
             store,
@@ -463,6 +584,22 @@ impl Call<'_> {
         reply["version"] = manifest["version"].clone();
         reply["action"] = json!(action);
         Ok(reply)
+    }
+
+    /// Replace a finished read with a refusal if the grant it ran under ended
+    /// or was replaced in the meantime.
+    async fn recheck(
+        &self,
+        result: Result<Value, Failure>,
+        kept: Option<&KeptGrant>,
+    ) -> Result<Value, Failure> {
+        let reply = result?;
+        let agent = agent(self.facts).expect("a call that read a store has an agent");
+        match check_delivery(self.planes, agent, &reply, kept).await {
+            Ok(None) => Ok(reply),
+            Ok(Some(refusal)) => Err(Failure::Reply(refusal)),
+            Err(_) => Err(Failure::CommitInProgress),
+        }
     }
 
     fn unknown_ability(
@@ -582,6 +719,9 @@ impl Call<'_> {
             values::PreparedInput::HostCommand(command, args) => {
                 Box::pin(host_command::invoke(self, command, args, guard, audit)).await
             }
+            values::PreparedInput::MailAddress(request) => {
+                Box::pin(mail_address::read(self, request, guard, audit)).await
+            }
         }
     }
 
@@ -660,7 +800,10 @@ impl Call<'_> {
             CallAnswer::Desk(InCall::Pending { ask_id }) => {
                 Err(Failure::Reply(desk::pending_reply(&ask_id)))
             }
-            CallAnswer::Desk(InCall::Settled(ending)) => Err(desk_failure(ending)),
+            // No program's call is ever suspended on an ability card.
+            CallAnswer::Desk(InCall::Settled(ending) | InCall::LeftToProgram(ending)) => {
+                Err(desk_failure(ending))
+            }
             CallAnswer::Desk(InCall::Cancelled | InCall::RouteClosed) => Err(Failure::Stopped),
             CallAnswer::Denied(_) => unreachable!("denials carry a reply"),
         }
@@ -721,9 +864,11 @@ struct Audit {
     residual_message: bool,
     review_id: Option<String>,
     setup_feature: Option<crate::permission_setup::Feature>,
+    /// Set once Mail is about to be asked for one address.
+    asked_mail: bool,
 }
 
-fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
+pub(crate) fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
     JournalIdentity {
         principal: crate::principal_label(&facts.principal),
         ..crate::browser::journal_identity(&facts.identity)
@@ -747,7 +892,7 @@ impl Audit {
     ) -> Result<(), crate::journal::JournalError> {
         let mut detail = self.resolved.clone().unwrap_or_else(|| json!({}));
         if self.resolved.is_some() {
-            detail["host_calls"] = json!(self.progress.host_calls);
+            detail["host_calls"] = json!(self.progress.host_calls + u32::from(self.asked_mail));
         }
         if let Some(operation) = &self.operation {
             detail["operation"] = json!(operation);
@@ -767,28 +912,37 @@ impl Audit {
         detail["event"] = json!(crate::flat_tools::ABILITY_USE);
         detail["outcome"] = json!(outcome);
         detail["duration_ms"] = json!(started.elapsed().as_millis() as u64);
-        browser
-            .with_ability_journal(|store| {
-                let Some(store) = store else { return Ok(()) };
-                store.commit_policy_event(JournalEntry {
-                    format_version: crate::journal::FORMAT_VERSION.into(),
-                    sequence: 0,
-                    phase: Phase::PolicyEvent,
-                    identity,
-                    capability: None,
-                    intent_redacted: None,
-                    requested_severity: None,
-                    effective_severity: None,
-                    grant_decision: GrantDecision::not_reached(),
-                    governing_observation: GoverningObservation::observation_not_required(),
-                    action: None,
-                    locator: None,
-                    snapshot_ids: Vec::new(),
-                    outcome: None,
-                    payload: None,
-                    detail: Some(detail),
-                })
-            })
-            .await
+        commit_audit(browser, identity, detail).await
     }
+}
+
+/// Write the journal entry of a call that ran under an ability's permission.
+pub(crate) async fn commit_audit(
+    browser: &crate::browser::BrowserPlane,
+    identity: JournalIdentity,
+    detail: Value,
+) -> Result<(), crate::journal::JournalError> {
+    browser
+        .with_ability_journal(|store| {
+            let Some(store) = store else { return Ok(()) };
+            store.commit_policy_event(JournalEntry {
+                format_version: crate::journal::FORMAT_VERSION.into(),
+                sequence: 0,
+                phase: Phase::PolicyEvent,
+                identity,
+                capability: None,
+                intent_redacted: None,
+                requested_severity: None,
+                effective_severity: None,
+                grant_decision: GrantDecision::not_reached(),
+                governing_observation: GoverningObservation::observation_not_required(),
+                action: None,
+                locator: None,
+                snapshot_ids: Vec::new(),
+                outcome: None,
+                payload: None,
+                detail: Some(detail),
+            })
+        })
+        .await
 }

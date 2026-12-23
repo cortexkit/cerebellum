@@ -2,8 +2,8 @@
 //!
 //! The person's rule is that a withdrawal is confirmed only after a draft or
 //! email in its final step has been handed to Apple Mail. The rule covers the
-//! Save and Send events, the only ones that create a draft or send an email.
-//! Each holds a [`Token`] from its last permission check until its native call
+//! Save of `create_draft` and the Send of `send`, the events that carry out what
+//! the person allowed. Each holds a [`Token`] from its last permission check until its native call
 //! returns. A withdrawal waits for those tokens for a bounded time. If one is
 //! still held then, the withdrawal is saved and refuses new calls, but nothing
 //! may report it as complete, because that event can still go out.
@@ -13,9 +13,12 @@
 //! reported as unconfirmed once. A later one finds nothing left to wait for and
 //! is confirmed.
 //!
-//! The events that build the unsaved message hold no token. They recheck the
-//! ability grant before each write instead, and the message is deleted when the
-//! grant is gone, so a withdrawal doesn't wait for them.
+//! The events that build the message hold no token, and neither does the Save
+//! with which `send` keeps Mail from leaving a draft of a sent email. They
+//! recheck the ability grant before each write instead, so a withdrawal doesn't
+//! wait for them. When the grant is gone, no more of them are sent, but Mail may
+//! already have saved the unfinished message as a draft, and nothing can remove
+//! it. The call's refusal says so.
 
 use std::{
     collections::HashMap,

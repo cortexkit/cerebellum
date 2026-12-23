@@ -1,7 +1,9 @@
 //! Settings operations for per-agent ability access.
 
+mod automations;
 mod grant;
 mod listing;
+mod mail_address;
 #[cfg(feature = "test-support")]
 mod packaged;
 
@@ -37,9 +39,14 @@ pub(crate) const GET: &str = "ability_access.get";
 pub(crate) const LIST: &str = "ability_access.list";
 /// Guides for the abilities turned on for one agent, for prefrontal's knowhow.
 pub(crate) const GUIDES: &str = "ability_access.guides";
+/// The automations whose abilities are on, for every agent on this computer.
+pub(crate) const AUTOMATIONS: &str = "ability_access.automations";
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, CHOICES | GRANT | REVOKE | GET | LIST | GUIDES)
+    matches!(
+        method,
+        CHOICES | GRANT | REVOKE | GET | LIST | GUIDES | AUTOMATIONS
+    )
 }
 
 /// Whether Callosum opened this route for a paired phone or app. Such a route
@@ -115,7 +122,8 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
             .then_some(Caller::AgentRun);
     }
     if desktop_operator(facts) {
-        return Some(Caller::Desktop);
+        // Agent Coordination alone reads which automations should run.
+        return (method != AUTOMATIONS).then_some(Caller::Desktop);
     }
     if !outside_agent_run(facts) {
         return None;
@@ -128,7 +136,7 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
         (method == LIST || (changes && matches!(method, CHOICES | GRANT | REVOKE)))
             .then_some(Caller::Device)
     } else if principal.is_some_and(cerebellum_core::principal::is_prefrontal)
-        && matches!(method, REVOKE | GET | LIST | GUIDES)
+        && matches!(method, REVOKE | GET | LIST | GUIDES | AUTOMATIONS)
     {
         Some(Caller::Prefrontal)
     } else {
@@ -151,7 +159,12 @@ struct Params<'a> {
 
 struct GrantParams<'a> {
     reach_digest: &'a str,
-    picks: BTreeMap<String, Vec<String>>,
+    picks: RequestedPicks<'a>,
+}
+
+enum RequestedPicks<'a> {
+    Options(BTreeMap<String, Vec<String>>),
+    MailAddress(Option<&'a Value>),
 }
 
 /// One ability of a grant in the `items` form, shaped like the single form.
@@ -207,7 +220,7 @@ impl<'a> Params<'a> {
             ability
         };
         let grant = (method == GRANT)
-            .then(|| GrantParams::parse(params, ""))
+            .then(|| GrantParams::parse(params, "", ability))
             .transpose()?;
         Ok(Self {
             agent_id,
@@ -244,7 +257,7 @@ impl<'a> GrantItem<'a> {
             if !valid_ability(ability) || parsed.iter().any(|seen| seen.ability == ability) {
                 return Err(invalid(path, "invalid_value"));
             }
-            let grant = GrantParams::parse(item, &prefix)?;
+            let grant = GrantParams::parse(item, &prefix, ability)?;
             parsed.push(Self { ability, grant });
         }
         Ok(parsed)
@@ -254,13 +267,21 @@ impl<'a> GrantItem<'a> {
 impl<'a> GrantParams<'a> {
     /// `prefix` is the JSON pointer of the object holding the members: empty
     /// for the single form, `/items/N` for an item.
-    fn parse(params: &'a Map<String, Value>, prefix: &str) -> Result<Self, Value> {
+    fn parse(params: &'a Map<String, Value>, prefix: &str, ability: &str) -> Result<Self, Value> {
         let reach_digest = member(
             params,
             "reach_digest",
             &format!("{prefix}/reach_digest"),
             Value::as_str,
         )?;
+        if ability == cerebellum_ability::package::MAIL_ADDRESS {
+            // Resolve the ability first, so an unknown ability is refused
+            // before its typed address is validated.
+            return Ok(Self {
+                reach_digest,
+                picks: RequestedPicks::MailAddress(params.get("picks")),
+            });
+        }
         let picks_path = format!("{prefix}/picks");
         let picks = member(params, "picks", &picks_path, Value::as_object)?;
         let picks = picks
@@ -282,7 +303,7 @@ impl<'a> GrantParams<'a> {
             .collect::<Result<_, Value>>()?;
         Ok(Self {
             reach_digest,
-            picks,
+            picks: RequestedPicks::Options(picks),
         })
     }
 }
@@ -515,6 +536,8 @@ pub(super) async fn handle(
         TerminalArbiter::current().unwrap_or_else(|| Arc::new(TerminalArbiter::new(frame.clone())));
     let reply = match admit(facts, method) {
         None => Some(refusal("operator_authority_required")),
+        // The one operation here that names no agent: it answers for all of them.
+        Some(_) if method == AUTOMATIONS => Some(automations::reply(planes, request)),
         Some(caller) => match Params::parse(method, request) {
             Err(error) => Some(error),
             Ok(params)
@@ -706,6 +729,11 @@ async fn dispatch(
         mark_withdrawal(planes, params.agent_id, params.ability, row, &mut result);
         return Ok(Some(json!({"result": result})));
     }
+    if version.reach.mail_address {
+        return Ok(Some(
+            mail_address::choices(package, &version, grant.row.as_ref(), row, planes).await,
+        ));
+    }
     let request = match caller {
         Caller::Desktop => PickRequest::DesktopChoices,
         Caller::Device => PickRequest::ChoicesWithoutSetup,
@@ -822,6 +850,12 @@ pub(crate) struct Fixtures {
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
     #[cfg(test)]
     pub(crate) fail_app_command_spawn: bool,
+    /// Runs once an `ability_use` call's journal entry is written, before the
+    /// call goes on to its reply.
+    #[cfg(test)]
+    pub(crate) audit_written: Option<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) mail_notice_clock_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[cfg(test)]

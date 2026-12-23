@@ -82,6 +82,11 @@ pub(super) fn route_limits(frame: &Frame, planes: &Planes) -> (u64, u64) {
             budgets::COMPUTER_ENVELOPE_MS,
             budgets::COMPUTER_REPLY_MAX_MS,
         )
+    } else if body["name"] == crate::mail_address::tool::NAME {
+        (
+            budgets::MAIL_ADDRESS_NEW_ENVELOPE_MS,
+            budgets::MAIL_ADDRESS_NEW_REPLY_MAX_MS,
+        )
     } else {
         (budgets::BROWSER_ENVELOPE_MS, budgets::BROWSER_REPLY_MAX_MS)
     }

@@ -40,6 +40,9 @@ use super::render::{self, describe, is_session_ending_item, ObservedNode};
 use super::source::{ElementHandle, RawAppState, RawElement};
 use crate::platform::ProcessGrant;
 
+mod menu_press;
+pub use menu_press::{menu_item_line, MenuPress, MenuPressRead};
+
 /// The most elements one session numbers. Past it, new elements go
 /// unnumbered and the reply says so; a live element is never evicted to make
 /// room, so nothing the agent can see turns stale because the map filled.
@@ -106,6 +109,26 @@ struct Entry {
     in_apple_menu: bool,
     is_apple_menu: bool,
     selected_menu: bool,
+    /// The outermost menu, or menu title, that holds this element.
+    menu_top: Option<u64>,
+    /// What the element says apart from its menu being open (see
+    /// [`menu_item_line`]); `None` outside a menu.
+    menu_line: Option<String>,
+    /// A press on an item of this element's menu closed the menu, perhaps
+    /// after the baseline read. The next read then says how the closed menu
+    /// looks, which is no change, unless it shows the menu open again.
+    menu_closed: bool,
+}
+
+impl Entry {
+    /// Whether this element's line in a new read is a change.
+    fn differs_from(&self, element: &RawElement, signature: &str) -> bool {
+        if self.menu_closed {
+            menu_press::shows_open_menu(element)
+        } else {
+            self.signature != signature
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -120,6 +143,9 @@ struct Session {
     /// with the application now to learn whether the person used it since.
     seen: Option<SeenMarks>,
     latest: Option<SessionRead>,
+    /// The elements of every menu that held a pressed item since the last
+    /// [`AppStateSessions::latest_before_batch`].
+    pressed_menus: HashSet<u64>,
 }
 
 impl Session {
@@ -168,6 +194,9 @@ impl Session {
                 in_apple_menu: false,
                 is_apple_menu: false,
                 selected_menu: false,
+                menu_top: None,
+                menu_line: None,
+                menu_closed: false,
             },
         );
         Some(number)
@@ -207,10 +236,16 @@ pub struct SessionRead {
 }
 
 impl SessionRead {
-    /// Compare element lines by identity, independent of their parents.
-    pub fn compared_with(mut self, before: &Self) -> Self {
-        let old = element_lines(&before.roots);
-        let new = element_lines(&self.roots);
+    /// Compare element lines by identity, independent of their parents, and
+    /// without the elements in `except`.
+    fn compared_with(mut self, before: &Self, except: &HashSet<String>) -> Self {
+        let lines = |roots| {
+            let mut lines = element_lines(roots);
+            lines.retain(|id, _| !except.contains(id));
+            lines
+        };
+        let old = lines(&before.roots);
+        let new = lines(&self.roots);
         self.diff = StateDiff::default();
         for (id, signature) in &new {
             match old.get(id) {
@@ -519,6 +554,7 @@ impl AppStateSessions {
                 has_baseline: false,
                 seen: None,
                 latest: None,
+                pressed_menus: HashSet::new(),
             });
         let session = state
             .sessions
@@ -547,10 +583,14 @@ impl AppStateSessions {
                         0,
                         false,
                         context.in_apple_menu,
-                        (context.selected_menu, &context.menu_ancestors),
+                        MenuContext {
+                            selected: context.selected_menu,
+                            ancestors: &context.menu_ancestors,
+                            top: context.menu_top,
+                        },
                     )
                 } else {
-                    walk.node(root, None, index, false, false, (false, &[]))
+                    walk.node(root, None, index, false, false, MenuContext::default())
                 }
             })
             .collect();
@@ -580,11 +620,12 @@ impl AppStateSessions {
                 // Only a read that visited everything can say an element is
                 // gone. A read that left a subtree unopened may simply not
                 // have reached it, so it neither removes nor ages anything.
-                if entry.in_baseline && !entry.refusing && had_baseline {
+                if entry.in_baseline && !entry.refusing && !entry.menu_closed && had_baseline {
                     diff.removed
                         .push(session_element_id(&self.run_tag, entry.number));
                 }
                 entry.in_baseline = false;
+                entry.menu_closed = false;
                 entry.absent_reads = entry.absent_reads.saturating_add(1);
                 if entry.absent_reads >= EVICT_AFTER_ABSENT_READS {
                     evicted.push(entry.number);
@@ -662,6 +703,7 @@ impl AppStateSessions {
                 is_apple_menu: entry.is_apple_menu,
                 selected_menu: entry.selected_menu,
                 menu_ancestors: entry.menu_ancestors.clone(),
+                menu_top: entry.menu_top,
             })
         };
         let before = self.latest(conversation_key, target);
@@ -825,7 +867,9 @@ impl AppStateSessions {
                         closed_menus.insert(number);
                     }
                     let entry = &session.entries[&number];
-                    if !entry.in_baseline || entry.signature != element_signature(element) {
+                    if !entry.in_baseline
+                        || entry.differs_from(element, &element_signature(element))
+                    {
                         return true;
                     }
                     seen.insert(number);
@@ -836,6 +880,7 @@ impl AppStateSessions {
         read.is_complete()
             && session.entries.values().any(|entry| {
                 entry.in_baseline
+                    && !entry.menu_closed
                     && !seen.contains(&entry.number)
                     && !entry
                         .menu_ancestors
@@ -877,6 +922,29 @@ impl AppStateSessions {
         entry
             .atspi_text_digest
             .filter(|_| entry.in_baseline && !entry.refusing)
+    }
+
+    /// The label of an element this conversation's reads keep out of their
+    /// text because it is never pressed, so a refusal can name the command.
+    pub fn refused_label(&self, conversation_key: &str, element_id: &str) -> Option<String> {
+        fn find<'a>(nodes: &'a [ObservedNode], id: &str) -> Option<&'a ObservedNode> {
+            nodes.iter().find_map(|node| {
+                if node.element_id.as_deref() == Some(id) {
+                    Some(node)
+                } else {
+                    find(&node.children, id)
+                }
+            })
+        }
+        let (_, number) = parse_element_id(element_id)?;
+        let state = self.lock();
+        let key = state
+            .owners
+            .get(&number)
+            .filter(|key| key.conversation_key == conversation_key)?;
+        let latest = state.sessions.get(key)?.latest.as_ref()?;
+        let node = find(&latest.roots, element_id).filter(|node| node.hazard)?;
+        Some(node.description.label.clone())
     }
 
     /// Where an element id leads, for the conversation holding it.
@@ -1075,6 +1143,16 @@ struct ZoomRootContext {
     is_apple_menu: bool,
     selected_menu: bool,
     menu_ancestors: Vec<u64>,
+    menu_top: Option<u64>,
+}
+
+/// The menus an element of a read is inside.
+#[derive(Clone, Copy, Default)]
+struct MenuContext<'a> {
+    /// The element is directly beneath a selected menu title.
+    selected: bool,
+    ancestors: &'a [u64],
+    top: Option<u64>,
 }
 
 fn replace_observed_node(
@@ -1109,9 +1187,9 @@ impl Walk<'_> {
         index: usize,
         mut hazard: bool,
         in_apple_menu: bool,
-        menu_context: (bool, &[u64]),
+        menus: MenuContext<'_>,
     ) -> ObservedNode {
-        let (selected_menu, menu_ancestors) = menu_context;
+        let selected_menu = menus.selected;
         let description = describe(element);
         let is_apple_menu = parent_role == Some("AXMenuBar")
             && index == 0
@@ -1137,11 +1215,12 @@ impl Walk<'_> {
                         // Hit-test adoption allocates an id before any tree
                         // read has shown its line. Its first appearance is new.
                         self.diff.added.push(id);
-                    } else if entry.signature != signature {
+                    } else if entry.differs_from(element, &signature) {
                         self.diff.changed.push(id);
                     }
                 }
                 entry.signature = signature;
+                entry.menu_closed = false;
                 Some(number)
             }
             None => {
@@ -1166,7 +1245,9 @@ impl Walk<'_> {
                 .entries
                 .get_mut(&number)
                 .expect("numbered entry");
-            entry.menu_ancestors = menu_ancestors.to_vec();
+            entry.menu_ancestors = menus.ancestors.to_vec();
+            entry.menu_top = menus.top;
+            entry.menu_line = menus.top.map(|_| menu_item_line(element));
             entry.in_apple_menu = in_apple_menu;
             entry.is_apple_menu = is_apple_menu;
             entry.selected_menu = selected_menu;
@@ -1185,12 +1266,16 @@ impl Walk<'_> {
             }
         }
 
-        let mut child_menus = menu_ancestors.to_vec();
+        let mut child_menus = menus.ancestors.to_vec();
         if element.role.as_deref() == Some("AXMenu") {
             if let Some(number) = number {
                 child_menus.push(number);
             }
         }
+
+        let child_top = menus.top.or_else(|| {
+            number.filter(|_| menu_press::is_menu_part(element.role.as_deref().unwrap_or("")))
+        });
 
         let children: Vec<ObservedNode> = element
             .children
@@ -1203,10 +1288,12 @@ impl Walk<'_> {
                     child_index,
                     hazard,
                     in_apple_menu || is_apple_menu,
-                    (
-                        element.role.as_deref() == Some("AXMenuBarItem") && element.selected,
-                        &child_menus,
-                    ),
+                    MenuContext {
+                        selected: element.role.as_deref() == Some("AXMenuBarItem")
+                            && element.selected,
+                        ancestors: &child_menus,
+                        top: child_top,
+                    },
                 )
             })
             .collect();

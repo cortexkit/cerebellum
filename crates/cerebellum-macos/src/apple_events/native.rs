@@ -16,6 +16,9 @@ pub(crate) const OBJECT: Code = code(b"obj ");
 pub(crate) const TYPE: Code = code(b"type");
 pub(crate) const ENUM: Code = code(b"enum");
 pub(crate) const INTEGER: Code = code(b"long");
+/// Mail answers Make with an id of this 64-bit type, although the ids it lists
+/// are of the 32-bit one.
+pub(crate) const WIDE_INTEGER: Code = code(b"comp");
 pub(crate) const DIRECT: Code = code(b"----");
 pub(crate) const NOT_FOUND: i32 = -1701;
 pub(crate) const SEND_TIMEOUT_STATUS: i32 = -1712;
@@ -50,8 +53,6 @@ extern "C" {
     fn AEPutParamDesc(record: *mut RawDesc, key: Code, value: *const RawDesc) -> i16;
     fn AEGetParamDesc(record: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
     #[cfg(test)]
-    fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
-    #[cfg(test)]
     fn AEGetAttributeDesc(event: *const RawDesc, key: Code, kind: Code, out: *mut RawDesc) -> i16;
     fn AECreateAppleEvent(
         class: Code,
@@ -76,6 +77,32 @@ extern "C" {
         event_id: Code,
         ask_user_if_needed: u8,
     ) -> i32;
+    #[cfg(feature = "desk-probe")]
+    fn CreateRangeDescriptor(
+        start: *mut RawDesc,
+        stop: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn CreateCompDescriptor(
+        operator: Code,
+        left: *mut RawDesc,
+        right: *mut RawDesc,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn CreateLogicalDescriptor(
+        terms: *mut RawDesc,
+        operator: Code,
+        dispose_inputs: u8,
+        out: *mut RawDesc,
+    ) -> i16;
+    #[cfg(any(test, feature = "desk-probe"))]
+    fn AEPutDesc(list: *mut RawDesc, index: c_long, value: *const RawDesc) -> i16;
+    #[cfg(feature = "desk-probe")]
+    fn AESizeOfFlattenedDesc(desc: *const RawDesc) -> c_long;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,16 +201,6 @@ impl Desc {
         Self::output(|out| unsafe { AEGetAttributeDesc(&self.0, key, WILDCARD, out) })
     }
 
-    #[cfg(test)]
-    pub(crate) fn list(items: &[Self]) -> Result<Self, i32> {
-        // SAFETY: as for a record; index 0 appends a copy of each live item.
-        let mut list = Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 0, out) })?;
-        for item in items {
-            status(i32::from(unsafe { AEPutDesc(&mut list.0, 0, &item.0) }))?;
-        }
-        Ok(list)
-    }
-
     /// How many entries a record or an event has.
     #[cfg(test)]
     pub(crate) fn entries(&self) -> Result<c_long, i32> {
@@ -213,6 +230,50 @@ impl Desc {
         Self::output(|out| unsafe {
             CreateObjSpecifier(class, &mut container.0, form, &mut key.0, 0, out)
         })
+    }
+
+    /// The elements from `start` to `stop`, both included.
+    #[cfg(feature = "desk-probe")]
+    pub(crate) fn range(mut start: Self, mut stop: Self) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe { CreateRangeDescriptor(&mut start.0, &mut stop.0, 0, out) })
+    }
+
+    /// The test `left operator right` that selects elements by a property.
+    #[cfg(feature = "desk-probe")]
+    pub(crate) fn comparison(operator: Code, mut left: Self, mut right: Self) -> Result<Self, i32> {
+        // SAFETY: both input descriptors are live; disposeInputs=0 leaves them owned here.
+        Self::output(|out| unsafe {
+            CreateCompDescriptor(operator, &mut left.0, &mut right.0, 0, out)
+        })
+    }
+
+    #[cfg(any(test, feature = "desk-probe"))]
+    pub(crate) fn list(values: &[Self]) -> Result<Self, i32> {
+        // SAFETY: no shared list data is supplied (null pointer, zero length),
+        // and out points to an initialized empty descriptor.
+        let mut list = Self::output(|out| unsafe { AECreateList(ptr::null(), 0, 0, out) })?;
+        for value in values {
+            // SAFETY: both descriptors are live; index 0 appends a copy of value.
+            status(i32::from(unsafe { AEPutDesc(&mut list.0, 0, &value.0) }))?;
+        }
+        Ok(list)
+    }
+
+    /// Joins tests with `AND ` or `OR  `, or turns the only one round with
+    /// `NOT `.
+    #[cfg(feature = "desk-probe")]
+    pub(crate) fn logical(operator: Code, tests: &[Self]) -> Result<Self, i32> {
+        let mut tests = Self::list(tests)?;
+        // SAFETY: the input list is live; disposeInputs=0 leaves it owned here.
+        Self::output(|out| unsafe { CreateLogicalDescriptor(&mut tests.0, operator, 0, out) })
+    }
+
+    /// How many bytes this descriptor takes when it is sent.
+    #[cfg(feature = "desk-probe")]
+    pub(crate) fn flattened_size(&self) -> usize {
+        // SAFETY: a live descriptor is readable by Apple Event Manager.
+        usize::try_from(unsafe { AESizeOfFlattenedDesc(&self.0) }).unwrap_or(0)
     }
 
     pub(crate) fn send<T, E: From<SendError>>(
@@ -269,8 +330,14 @@ impl Desc {
         self.bytes(N)?.try_into().ok()
     }
 
+    /// A whole number of either size that fits 32 bits.
     pub(crate) fn as_i32(&self) -> Option<i32> {
-        self.fixed_data(INTEGER).map(i32::from_ne_bytes)
+        match self.kind() {
+            WIDE_INTEGER => i64::from_ne_bytes(self.fixed_data(WIDE_INTEGER)?)
+                .try_into()
+                .ok(),
+            _ => self.fixed_data(INTEGER).map(i32::from_ne_bytes),
+        }
     }
 
     pub(crate) fn as_bool(&self) -> Option<bool> {
@@ -284,6 +351,28 @@ impl Desc {
             kind if kind == code(b"fals") => self.fixed_data::<0>(kind).map(|_| false),
             _ => None,
         }
+    }
+
+    /// The entries of a record, each with its key.
+    #[cfg(feature = "desk-probe")]
+    pub(crate) fn keyed_entries(&self) -> Option<Vec<(Code, Self)>> {
+        if self.kind() != code(b"reco") {
+            return None;
+        }
+        let mut count = 0;
+        // SAFETY: the descriptor is a live record and count is writable.
+        status(i32::from(unsafe { AECountItems(&self.0, &mut count) })).ok()?;
+        (1..=count)
+            .map(|index| {
+                let mut key = NULL;
+                // SAFETY: index is within the reported length, key is writable, and
+                // the getter copies the entry into the initialized out descriptor.
+                let value = Self::output(|out| unsafe {
+                    AEGetNthDesc(&self.0, index, WILDCARD, &mut key, out)
+                });
+                Some((key, value.ok()?))
+            })
+            .collect()
     }
 
     pub(crate) fn items(&self) -> Option<impl Iterator<Item = Option<Self>> + '_> {
@@ -344,7 +433,7 @@ pub(crate) struct Ticks(c_long);
 impl Ticks {
     pub(crate) fn within(timeout: Duration) -> Option<Self> {
         // Apple's timeout units are 1/60 s. Round down so an event can never
-        // borrow time from the caller's cleanup window. Zero is not bounded.
+        // borrow time from what the caller reserved. Zero is not bounded.
         let ticks = c_long::try_from(timeout.as_nanos() * 60 / 1_000_000_000).ok()?;
         (ticks > 0).then_some(Self(ticks))
     }

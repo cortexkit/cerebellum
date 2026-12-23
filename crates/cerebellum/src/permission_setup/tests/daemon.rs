@@ -62,6 +62,8 @@ impl Connection {
             (frame.header.ty, frame.header.channel, frame.header.epoch),
             (FrameType::Request, 0, 0)
         );
+        // Only then can no other requester take the answer for its own.
+        assert!(crate::scope_watch::CorrelationRange::PermissionSetup.contains(frame.header.corr));
         frame
     }
 
@@ -69,19 +71,19 @@ impl Connection {
         assert!(self.signals.deliver(&answer(request, ty, body)));
     }
 
-    /// Wait until the job for computer use has handled every event.
-    async fn settled(&self) {
-        tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-            while self.signals.slots[Feature::ComputerUse as usize]
-                .lock()
-                .unwrap()
-                .running
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the setup job ends");
+    /// Wait until the job for computer use has handled every event, without
+    /// asking the daemon for anything. A request nobody answers would keep the
+    /// job waiting for ever while the test's clock stands still.
+    async fn settled(&mut self) {
+        while self.signals.slots[Feature::ComputerUse as usize]
+            .lock()
+            .unwrap()
+            .running
+        {
+            self.assert_nothing_sent();
+            tokio::task::yield_now().await;
+        }
+        self.assert_nothing_sent();
     }
 
     fn assert_nothing_sent(&mut self) {
@@ -269,31 +271,29 @@ async fn permission_setup_keeps_one_guide_until_every_listed_permission_works() 
     let shown =
         |id: &str| format!(r#"{{"op":"{SHOW}","request_id":"{id}","remaining_ms":300000}}"#);
 
-    // The daemon answers an identical request with the guide it already shows,
-    // so a repeated failure must send identical permissions.
+    // The open guide already lists the permission, so a repeated failure asks
+    // for nothing. The daemon could have dropped the guide while the computer
+    // slept, and would then open it again.
     daemon.observe(Missing(Accessibility));
     daemon.observe(Missing(Accessibility));
-    for _ in 0..2 {
-        let request = daemon.sent().await;
-        assert_eq!(text(&request), show_body(r#""accessibility""#));
-        daemon.answer(&request, FrameType::Response, &shown("first"));
-    }
+    let request = daemon.sent().await;
+    assert_eq!(text(&request), show_body(r#""accessibility""#));
+    daemon.answer(&request, FrameType::Response, &shown("first"));
+    daemon.settled().await;
 
-    // A second missing permission joins the guide instead of replacing it, and
-    // from then on either failure names both.
-    for permission in [ScreenRecording, Accessibility] {
-        daemon.observe(Missing(permission));
-        let request = daemon.sent().await;
-        assert_eq!(
-            text(&request),
-            show_body(r#""accessibility","screen-recording""#)
-        );
-        daemon.answer(&request, FrameType::Response, &shown("second"));
-    }
+    // A second missing permission joins the guide instead of replacing it.
+    daemon.observe(Missing(ScreenRecording));
+    daemon.observe(Missing(Accessibility));
+    let request = daemon.sent().await;
+    assert_eq!(
+        text(&request),
+        show_body(r#""accessibility","screen-recording""#)
+    );
+    daemon.answer(&request, FrameType::Response, &shown("second"));
+    daemon.settled().await;
 
     daemon.observe(Succeeded(vec![Accessibility]));
     daemon.settled().await;
-    daemon.assert_nothing_sent();
     daemon.observe(Succeeded(vec![Accessibility, ScreenRecording]));
     let request = daemon.sent().await;
     assert_eq!(
@@ -306,7 +306,61 @@ async fn permission_setup_keeps_one_guide_until_every_listed_permission_works() 
     // The guide is gone, so another success has nothing to withdraw.
     daemon.observe(Succeeded(vec![Accessibility, ScreenRecording]));
     daemon.settled().await;
-    daemon.assert_nothing_sent();
+}
+
+/// Show the guide for a permission, and let it expire without success.
+async fn let_a_guide_expire(daemon: &mut Connection, permission: Permission) {
+    daemon.observe(Observation::Missing(permission));
+    let request = daemon.sent().await;
+    let body = format!(r#"{{"op":"{SHOW}","request_id":"r","remaining_ms":300000}}"#);
+    daemon.answer(&request, FrameType::Response, &body);
+    daemon.settled().await;
+    tokio::time::advance(Duration::from_millis(300_000)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn permission_setup_guide_that_expired_stays_away_for_an_hour() {
+    use Observation::Missing;
+    use Permission::{Accessibility, ScreenRecording};
+
+    let mut daemon = connected(&[SHOW, WITHDRAW]);
+    let_a_guide_expire(&mut daemon, Accessibility).await;
+    // Not even a permission the guide didn't list brings it back.
+    for wait in [0, 60 * 60 - 1] {
+        tokio::time::advance(Duration::from_secs(wait)).await;
+        for permission in [Accessibility, ScreenRecording] {
+            daemon.observe(Missing(permission));
+            daemon.settled().await;
+        }
+    }
+    // Another feature has its own guide.
+    daemon.signals.observe(&head(), Feature::Calendar, || {
+        Some(Missing(Permission::Calendars))
+    });
+    assert!(text(&daemon.sent().await).contains("calendar"));
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    daemon.observe(Missing(ScreenRecording));
+    let request = daemon.sent().await;
+    assert_eq!(text(&request), show_body(r#""screen-recording""#));
+}
+
+#[tokio::test(start_paused = true)]
+async fn permission_setup_guide_returns_at_once_after_success_or_a_restart() {
+    use Observation::{Missing, Succeeded};
+    use Permission::{Accessibility, ScreenRecording};
+
+    let mut daemon = connected(&[SHOW, WITHDRAW]);
+    let_a_guide_expire(&mut daemon, Accessibility).await;
+    // Success with another permission is not what the guide asked for.
+    daemon.observe(Succeeded(vec![ScreenRecording]));
+    daemon.observe(Missing(Accessibility));
+    daemon.settled().await;
+    // The person turned the permission on after the guide had expired.
+    daemon.observe(Succeeded(vec![Accessibility]));
+    let_a_guide_expire(&mut daemon, Accessibility).await;
+
+    let_a_guide_expire(&mut connected(&[SHOW, WITHDRAW]), Accessibility).await;
 }
 
 #[tokio::test]

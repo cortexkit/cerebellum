@@ -43,7 +43,7 @@ macro_rules! automation_permission_remedy {
 pub(crate) use automation_permission_remedy;
 
 pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = automation_permission_remedy!("Mail");
-const FILE: &str = "email-rules.json";
+pub(crate) const FILE: &str = "email-rules.json";
 const PREFIX: &str = "email_rule_";
 
 pub(crate) fn is_rule_id(id: &str) -> bool {

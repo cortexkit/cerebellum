@@ -6,7 +6,8 @@ scratch=$(mktemp -d)
 scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
-unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION
+unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -363,6 +364,100 @@ for flag in assume-unchanged skip-worktree; do
 done
 paired_build
 
+# The keys of the Mail commands and of Photoshop export cover the same paths as
+# the readers key. Their reviews can be later ones than that of the readers and
+# picture-text keys bound in the same build.
+commands_key='' commands=''
+commands_build() {
+  (export "$commands_key=$commands"; paired_build)
+}
+# Write the line that binds the current key directly below <anchor>.
+bind_commands_line() {
+  awk -v a="$1" -v line="export $commands_key=$commands" '
+    {print}
+    $0 == a { print line }
+  ' "$release_script" > "$scratch/commands-script"
+  cat "$scratch/commands-script" > "$release_script"
+  grep -Fqx -- "export $commands_key=$commands" "$release_script"
+}
+check_commands_key() {
+  local label=$1 form=$2 test_value=$3 other_form=$4 anchor=$5 subject=$6 source=$7
+  local unreviewed malformed
+  commands_key=$8
+  commands="$form$bound_tip"
+  commands_build
+  for unreviewed in "$test_value" desk-check-only/fixture; do
+    (export "$commands_key=$unreviewed" "CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=$picture"
+      reader_build)
+    commands="$unreviewed" expect_refused "$label key $unreviewed in a release build" \
+      'must not be used in a release build' commands_build
+  done
+  for malformed in x "${form/v1/v2}$bound_tip" "$other_form$bound_tip" "$bound_tip" "$commands "; do
+    commands="$malformed" expect_refused "$label key '$malformed'" \
+      "$commands_key: must have the form $form" commands_build
+  done
+  commands="$form$unknown" expect_refused "unknown $label review revision" \
+    'names an unknown or ambiguous commit' commands_build
+  commands="$form$descendant" expect_refused "non-ancestor $label review revision" \
+    'is not an ancestor of the commit being built' commands_build
+
+  bind_commands_line "$anchor"
+  git add "$release_script"
+  git commit -qm "Bind the $label fixture review"
+  commands_build
+  expect_refused "the $label binding line in a build without the key" 'the key is stale' paired_build
+  printf '\necho unreviewed\n' >> "$release_script"
+  expect_refused "release script edit beside the $label binding line" \
+    "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+  git restore --source="$bound_tip" -- "$release_script"
+  printf 'export %s=%s\n' "$commands_key" "$commands" >> "$release_script"
+  expect_refused "the $label binding line at the end of the script" \
+    "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
+  git restore -- "$release_script"
+
+  printf '\n// unreviewed edit\n' >> "$source"
+  expect_refused "uncommitted $label source edit" \
+    "$commands_key ($commands): the reviewed $subject paths hold files that differ" commands_build
+  git commit -qam "Unreviewed $label edit"
+  expect_refused "committed $label source edit" \
+    "$commands_key ($commands): the reviewed $subject paths changed after" commands_build
+  git reset -q --hard "$bound_tip"
+}
+mail_key=CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+mail_form='macos-app-commands-review/v1@'
+mail_anchor='# The app commands binding line goes directly below this line.'
+photoshop_key=CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION
+photoshop_form='macos-photoshop-export-review/v1@'
+photoshop_anchor='# The Photoshop export binding line goes directly below this line.'
+check_commands_key Mail "$mail_form" app-commands-ci "$photoshop_form" "$mail_anchor" \
+  app-commands crates/cerebellum-macos/src/apple_mail/mod.rs "$mail_key"
+check_commands_key Photoshop "$photoshop_form" photoshop-export-ci "$mail_form" "$photoshop_anchor" \
+  photoshop-export crates/cerebellum-macos/src/photoshop/mod.rs "$photoshop_key"
+
+# Both keys in one build. Photoshop is reviewed after the line of the Mail
+# review was committed, so that line must not make either review stale.
+commands_key=$mail_key commands="$mail_form$bound_tip"
+bind_commands_line "$mail_anchor"
+git add "$release_script"
+git commit -qm 'Bind the Mail fixture review first'
+mail_review=$commands
+commands_key=$photoshop_key commands="$photoshop_form$(git rev-parse HEAD)"
+bind_commands_line "$photoshop_anchor"
+git add "$release_script"
+git commit -qm 'Bind the Photoshop fixture review as well'
+both_commands_build() {
+  (export "$mail_key=$mail_review"; commands_build)
+}
+both_commands_build
+mail_review='' expect_refused 'the Mail binding line in a build with only the Photoshop key' \
+  'the key is stale' both_commands_build
+commands='' expect_refused 'the Photoshop binding line in a build with only the Mail key' \
+  'the key is stale' both_commands_build
+printf '\necho unreviewed\n' >> "$release_script"
+expect_refused 'release script edit beside both app command binding lines' \
+  'the key is stale' both_commands_build
+git restore -- "$release_script"
+
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe and paired reviews checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired, Mail commands and Photoshop export reviews checked'
 finished=1

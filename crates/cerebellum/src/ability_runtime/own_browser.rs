@@ -234,20 +234,25 @@ impl OwnBrowser {
         )
         .await;
         if reply["outcome"] != "launched" {
-            let code = reply["outcome"].as_str().unwrap_or("internal_failure");
-            return Err(Answer::error(
-                code,
-                reply["remedy"]
-                    .as_str()
-                    .or_else(|| reply["reason"].as_str())
-                    .unwrap_or(code),
-            ));
+            // The launcher sees a stopped grant check as cancellation. Use
+            // the guard's own reason so a deadline does not read as a cancel.
+            if let Err(reason) = guard.check() {
+                let mut ending = Ending::from(reason);
+                if let ("ability_deadline", Failure::Reply(value), Some(stage)) = (
+                    ending.code,
+                    &mut ending.failure,
+                    crate::browser_launch::diagnostics::Stage::from_reply(&reply),
+                ) {
+                    value["detail"] = json!({"launch_stage": stage});
+                }
+                return Err(Answer::Abort(ending));
+            }
+            return Err(Answer::Abort(Ending::browser_launch(&reply)));
         }
         let Some(id) = reply["browser_session_id"].as_str() else {
-            return Err(Answer::error(
-                "internal_failure",
-                "browser launch returned no session ID",
-            ));
+            return Err(Answer::Abort(Ending::browser_launch(&json!({
+                "outcome": "internal_failure", "stage": "session_id"
+            }))));
         };
         // Only one guest request runs at a time, but invocation cleanup can
         // run while the launch is blocked. That late launch owns its close.

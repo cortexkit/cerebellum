@@ -5,6 +5,15 @@ const PREFIX: &str = "macos-picture-text-review/v1@";
 pub(crate) const ANCHOR: &str =
     "# macOS picture-text review binding (leave unbound until reviewed).\n";
 
+/// The binding line [`ANCHOR`] and [`PREFIX`] describe, for the check of
+/// another key bound in the same build.
+pub(crate) const BINDING: super::readers_review_binding::Binding =
+    super::readers_review_binding::Binding {
+        key: KEY,
+        name: PREFIX,
+        anchor: "# macOS picture-text review binding (leave unbound until reviewed).",
+    };
+
 /// Both keys must name the same unbound script. Build the only permitted
 /// intermediate script (readers only), then check each insertion using its
 /// own single-key comparator. Neither key can hide an edit to the other.

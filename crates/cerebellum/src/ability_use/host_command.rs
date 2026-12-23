@@ -115,7 +115,7 @@ impl Outcome {
     fn residual_message(&self) -> bool {
         #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
         if let Self::MailRefused(refusal) = self {
-            return refusal.residual_message;
+            return refusal.residual_message();
         }
         false
     }
@@ -230,6 +230,7 @@ pub(super) async fn invoke(
     let identity = audit_identity(call.facts);
     let started = call.started;
     let guard = Arc::clone(guard);
+    let only_reads = command.command().only_reads();
     // Nothing awaitable separates the ownership transfer from spawning. Dropping
     // the join handle then leaves the worker responsible for ending and auditing.
     let handler_audit = Audit {
@@ -248,7 +249,15 @@ pub(super) async fn invoke(
             };
             #[cfg(not(any(test, app_commands_test_support)))]
             let outcome = run_adapter(context, args).await;
-            guard.end(outcome.code());
+            let mut code = outcome.code();
+            if only_reads && code == "ok" {
+                // The handler withholds what was read under a permission that
+                // has ended since, so the audit row names that refusal.
+                if let Err(ended) = guard.check_grant() {
+                    code = ended.code();
+                }
+            }
+            guard.end(code);
             let worker_audit = Audit {
                 residual_message: outcome.residual_message(),
                 #[cfg(any(mail_command_worker, all(test, any_app_commands_reviewed)))]
@@ -256,7 +265,7 @@ pub(super) async fn invoke(
                 ..worker_audit
             };
             let recorded = worker_audit
-                .record(&browser, identity, outcome.code(), started)
+                .record(&browser, identity, code, started)
                 .await
                 .is_ok();
             outcome.reply(recorded)

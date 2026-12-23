@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import urlsplit
 
+import discarded_tabs
 from navigation_site import navigation_site
 
 fixture = runpy.run_path(str(Path(__file__).with_name("extension-session.py")))
@@ -40,6 +41,30 @@ class TabReturnTests(unittest.TestCase):
         ):
             with self.subTest(case=case), self.assertRaises(AssertionError):
                 check(before, observed, 1)
+
+
+class DiscardedTabTests(unittest.TestCase):
+    def test_follows_a_tab_through_its_new_ids_and_keeps_only_its_events(self):
+        def updated(tab):
+            return {"event": "tabs.onUpdated", "tabId": tab}
+
+        def replaced(old, new):
+            return {"event": "tabs.onReplaced", "tabId": new, "removedId": old}
+
+        first, other, second = replaced(1, 5), replaced(2, 6), replaced(5, 7)
+        events = [updated(9), first, updated(5), other, updated(6), second, updated(7)]
+        self.assertEqual(discarded_tabs.follow(events, 1), ([1, 5, 7], [first, updated(5), second, updated(7)]))
+        self.assertEqual(discarded_tabs.follow([updated(1), updated(2)], 1), ([1], [updated(1)]))
+
+    def test_a_read_that_changes_what_is_in_front_fails_even_if_it_is_undone(self):
+        front = {"activeTabs": [[3, 1]], "windows": [[3, True, "normal"]], "lastFocused": 3}
+        check = discarded_tabs.assert_background
+        check(front, dict(front), [{"event": "tabs.onUpdated", "tabId": 5}])
+        with self.assertRaises(AssertionError):
+            check(front, {**front, "activeTabs": [[3, 5]]}, [])
+        for event in discarded_tabs.FRONT_EVENTS:
+            with self.subTest(event=event), self.assertRaises(AssertionError):
+                check(front, dict(front), [{"event": event, "tabId": 5}])
 
 
 class NavigationReportTests(unittest.TestCase):

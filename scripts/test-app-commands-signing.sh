@@ -133,7 +133,7 @@ for keys in "" "$mail_key" "$photoshop_key" "$mail_key $photoshop_key"; do
   awk -v keys="$keys" -v mail="$mail_key" -v photoshop="$photoshop_key" '
     index($0, "export " mail "=") == 1 || index($0, "export " photoshop "=") == 1 { next }
     { print }
-    $0 == "# Photoshop export review binding (leave unbound until reviewed)." {
+    $0 == "# The Photoshop export binding line goes directly below this line." {
       n = split(keys, bound, " ")
       for (i = 1; i <= n; i++) print "export " bound[i] "=fixture-review/v1@0123abcd"
     }

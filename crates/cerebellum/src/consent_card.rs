@@ -763,7 +763,7 @@ mod every_card_kind {
     use super::*;
     use crate::authorization::{HazardClass, Severity};
     use crate::cingulate_client::card::{fixtures::FixtureCard, CardDetails, CardKind};
-    use crate::computer_grants::{AppIdentity, GrantNeed, NoIdentityReader};
+    use crate::computer_grants::{AppIdentity, GrantNeed};
     use std::sync::Arc;
 
     /// The key of the agent's tool call that raised a generic card. Generic
@@ -1198,7 +1198,7 @@ mod every_card_kind {
         let need = GrantNeed::App {
             bundle_identity: "com.example.Editor".into(),
             display_name: "Editor".into(),
-            code: Arc::new(NoIdentityReader),
+            code: Arc::new(crate::computer_grants::SignedByFixtureTeam),
         };
         let team = AppIdentity {
             team_id: Some("ABCDE12345".into()),

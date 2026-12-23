@@ -26,8 +26,11 @@ pub fn open_events_for_module() {
     }
 }
 
-/// Open Apple Events for an attended desk check, which is an example and so is
-/// built with the test features. Its caller has checked that the person approved the run.
+/// Open Apple Events for an attended desk program: the Mail draft check or the
+/// probe that measures the inbox and replies. Both are Cargo examples and so
+/// are built with the test features. Their callers have checked that the person
+/// approved the run, and the measuring probe also that it runs in a virtual
+/// machine.
 #[cfg(feature = "desk-probe")]
 pub fn open_events_for_attended_check() {
     open_events();
@@ -42,7 +45,8 @@ fn events_open() -> bool {
 }
 
 /// Event time available to an adapter operation. The caller supplies its
-/// absolute cutoff and the remaining budget *after* reserving any cleanup time.
+/// absolute cutoff and the remaining budget *after* reserving any time that a
+/// later event needs.
 /// Only time spent in the event send and reply wait is charged.
 pub struct EventWindow {
     deadline: Instant,

@@ -1659,7 +1659,7 @@ mod tests {
             (
                 "some_future_word",
                 "unrecognized_answer",
-                Some("could not be read"),
+                Some("couldn't be read"),
             ),
         ];
         for (decision, outcome, remedy) in cases {

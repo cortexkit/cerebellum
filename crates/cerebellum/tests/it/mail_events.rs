@@ -1,11 +1,11 @@
 //! No automated test may send a native Apple Event.
 //!
 //! Apple Events are closed in every process until its program opens them, and
-//! a build that contains tests can't open them for the module. These scans pin
-//! the checked native calls for sending and reading Automation permission, and
-//! the production entry and attended desk check that can open them. Every other
-//! known way to script an application is refused by name, outside an exact list.
-//! The scans run on every host.
+//! a build that contains tests can't open them for the module. These scans keep
+//! it that way: one place sends events and one reads Automation permission, both
+//! check first, and only the module's production entry and the two attended desk
+//! programs open them. Every other known way to script an application is refused
+//! by name, outside an exact list. They read source, so they run on every host.
 
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,7 @@ const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
 const DESK_CHECK: &str = "crates/cerebellum/src/ability_use/host_command/mail/desk.rs";
+const INBOX_PROBE: &str = "crates/cerebellum/examples/mail_inbox_probe/run.rs";
 
 /// These tests call the module's opener to show that it does nothing.
 const OPENER_TESTS: &[&str] = &[
@@ -348,7 +349,7 @@ fn nothing_else_uses_another_way_to_script_an_application() {
 }
 
 #[test]
-fn only_the_production_entry_and_the_attended_check_open_apple_events() {
+fn only_the_production_entry_and_the_attended_programs_open_apple_events() {
     assert_eq!(users("open_events"), [SWITCH]);
     assert_eq!(users("EVENTS_OPEN"), [SWITCH]);
 
@@ -356,9 +357,16 @@ fn only_the_production_entry_and_the_attended_check_open_apple_events() {
     module.retain(|path| !OPENER_TESTS.contains(&path.as_str()));
     assert_eq!(module, [SWITCH, SEAM, ENTRY]);
     let entry = code(ENTRY);
-    // Without this call Mail would not work in a release.
+    // Without this call neither Mail nor Photoshop would work in a release.
     let production = function_body(&entry, "pub async fn run_entry()");
     assert!(production.contains("open_events_for_module();"));
+    // A build without a review key for Mail or Photoshop must not even compile
+    // the call, and a build with either key needs it.
+    let source = std::fs::read_to_string(workspace().join(ENTRY)).expect("read source");
+    assert!(source.contains(
+        "#[cfg(all(target_os = \"macos\", any_app_commands_reviewed))]\n    \
+         cerebellum_macos::apple_mail::open_events_for_module();"
+    ));
     assert_eq!(
         entry.matches("open_events_for_module").count(),
         1,
@@ -367,8 +375,20 @@ fn only_the_production_entry_and_the_attended_check_open_apple_events() {
 
     assert_eq!(
         users("open_events_for_attended_check"),
-        [SWITCH, SEAM, DESK_CHECK]
+        [SWITCH, SEAM, INBOX_PROBE, DESK_CHECK]
     );
+    // The speed probe reads whatever account Mail has, so it must refuse the
+    // operator's own computer, and a run nobody approved, before it can send
+    // anything.
+    let probe = code(INBOX_PROBE);
+    let machine = probe.find("if !virtual_machine()").expect("the VM check");
+    let approved = probe
+        .find("if !mail_desk::attended_run_ready()")
+        .expect("the approval check");
+    let opened = probe
+        .find("open_events_for_attended_check()")
+        .expect("the opener");
+    assert!(machine < approved && approved < opened);
 }
 
 /// The compiler does the check. Linux never compiles it, so this only makes

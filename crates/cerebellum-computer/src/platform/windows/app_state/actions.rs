@@ -27,19 +27,25 @@ impl PressPattern {
         window: u32,
         runtime_id: &[i32],
         before: impl FnOnce(&UiaElementRef) -> ReadResult<()>,
+        sending: &dyn Fn(),
     ) -> ReadResult<()> {
         match self {
-            Self::Invoke => uia.invoke_at(window, runtime_id, before),
-            Self::Toggle => uia.toggle_at(window, runtime_id, before),
-            Self::SelectionItem => uia.select_item_at(window, runtime_id, before),
-            Self::ExpandCollapse => uia.expand_collapse_at(window, runtime_id, |found, state| {
-                before(found)?;
-                match state {
-                    0 => Ok(true),  // Collapsed
-                    1 => Ok(false), // Expanded
-                    _ => Err(ReadError::Unsupported),
-                }
-            }),
+            Self::Invoke => uia.invoke_at(window, runtime_id, before, sending),
+            Self::Toggle => uia.toggle_at(window, runtime_id, before, sending),
+            Self::SelectionItem => uia.select_item_at(window, runtime_id, before, sending),
+            Self::ExpandCollapse => uia.expand_collapse_at(
+                window,
+                runtime_id,
+                |found, state| {
+                    before(found)?;
+                    match state {
+                        0 => Ok(true),  // Collapsed
+                        1 => Ok(false), // Expanded
+                        _ => Err(ReadError::Unsupported),
+                    }
+                },
+                sending,
+            ),
         }
     }
 }

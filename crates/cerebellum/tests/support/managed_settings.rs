@@ -2,18 +2,37 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::OnceLock,
+    time::{Duration, Instant},
 };
 
 const PHASE_LOG_ENV: &str = "CEREBELLUM_MANAGED_SETTINGS_FIXTURE_PHASE_LOG";
 const PHASE_LOG_LIMIT: u64 = 1024;
 pub(super) const DIAGNOSTIC_PREFIX: &str = "fixture diagnostic: ";
 
+/// When this process began running a fenced test as the relaunched child.
+static CHILD_STARTED: OnceLock<Instant> = OnceLock::new();
+
+/// How long a wait inside a live test may still take.
+///
+/// The parent kills a child that runs for the whole `hang_guard`, and with it
+/// everything the child knows about the module it was waiting for. All waits of
+/// one child therefore share a limit that ends a quarter earlier, so that the
+/// child fails first and its failure prints what the module wrote.
+#[allow(dead_code)] // Not every test binary that includes this file waits on a module.
+pub fn remaining_wait(hang_guard: Duration) -> Duration {
+    match CHILD_STARTED.get() {
+        Some(started) => (hang_guard * 3 / 4).saturating_sub(started.elapsed()),
+        None => hang_guard,
+    }
+}
+
 /// Relaunch with fenced process directories: the embedded daemon resolves its
 /// user config path and trust anchor from its own environment.
 pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
     const FIXTURE_HOME: &str = "CEREBELLUM_MANAGED_SETTINGS_FIXTURE_HOME";
     if let Some(home) = std::env::var_os(FIXTURE_HOME) {
+        CHILD_STARTED.get_or_init(Instant::now);
         record_phase("entered exact child test");
         return Some(home.into());
     }

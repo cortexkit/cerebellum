@@ -9,6 +9,7 @@
 //! Read here instead, so a reused target directory reports the commit it was
 //! actually compiled from.
 
+mod app_commands_review;
 #[path = "../build-provenance.rs"]
 mod build_provenance;
 // The build script reads only the keys, not the package metadata.
@@ -23,12 +24,35 @@ mod release_cargo_config;
 #[path = "../windows-program-linking.rs"]
 mod windows_program_linking;
 
-const READERS_REVIEW_KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+use app_commands_review::{CommandsKey, Revision, APP_COMMAND_KEYS};
+use readers_review_binding::Binding;
+
+const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
 
 struct MacReviewRevisions {
     readers: Option<String>,
     picture: Option<String>,
+    /// The values of `APP_COMMAND_KEYS`, in that order.
+    commands: [Option<String>; 2],
 }
+
+impl MacReviewRevisions {
+    /// The keys of the app commands that name a reviewed commit.
+    fn reviewed_commands(&self) -> impl Iterator<Item = (Binding, &str)> {
+        APP_COMMAND_KEYS
+            .iter()
+            .zip(&self.commands)
+            .filter_map(|(key, revision)| {
+                let revision = revision.as_deref()?;
+                key.binding.reviewed_commit(revision)?;
+                Some((key.binding, revision))
+            })
+    }
+}
+
+/// The lines of the other keys bound in this build. Each key is reviewed on
+/// its own, so its line must not make another key's review stale.
+type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 
 fn main() {
     refuse_release_desk_probe();
@@ -40,11 +64,12 @@ fn main() {
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
     bind_host_builtin_reviews();
-    bind_app_commands_review();
     let mac_reviews = MacReviewRevisions {
         readers: review_env(READERS_REVIEW_KEY),
         picture: review_env(picture_text_review::KEY),
+        commands: APP_COMMAND_KEYS.map(|key| review_env(key.binding.key)),
     };
+    bind_app_commands_reviews(&mac_reviews);
     bind_macos_ability_readers_review(&mac_reviews);
     bind_macos_picture_text_review(&mac_reviews);
 
@@ -68,37 +93,31 @@ fn bind_host_builtin_reviews() {
     );
 }
 
-/// The review keys of the abilities that send commands to another app: Mail,
-/// then Photoshop. Each comes with the value tests bind, which attests to no
-/// review, so a release build refuses it.
-const APP_COMMAND_KEYS: [(&str, &str); 2] = [
-    ("CEREBELLUM_APP_COMMANDS_REVIEW_REVISION", "app-commands-ci"),
-    (
-        "CEREBELLUM_PHOTOSHOP_EXPORT_REVIEW_REVISION",
-        "photoshop-export-ci",
-    ),
-];
-
-/// Which abilities with app commands this build offers. They share one worker,
-/// so its tests and the pretend-app fixture need only one of the keys.
+/// Which abilities with app commands this build offers, and what their keys
+/// name. They share one worker, so its tests and the pretend-app fixture need
+/// only one of the keys.
 #[derive(Debug, PartialEq, Eq)]
-struct AppCommandReviews {
-    mail: bool,
-    photoshop: bool,
+struct AppCommandReviews<'a> {
+    mail: Revision<'a>,
+    photoshop: Revision<'a>,
     fixture: bool,
 }
 
-fn bind_app_commands_review() {
+fn bind_app_commands_reviews(revisions: &MacReviewRevisions) {
     println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(photoshop_export_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(any_app_commands_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
     println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
-    let [mail, photoshop] = APP_COMMAND_KEYS.map(|(key, _)| std::env::var(key).unwrap_or_default());
+    let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let values = revisions
+        .commands
+        .each_ref()
+        .map(|value| value.as_deref().unwrap_or_default());
     let reviews = app_command_reviews(
-        [&mail, &photoshop],
+        values,
         std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
-        std::env::var("PROFILE").as_deref() == Ok("release"),
+        release,
     )
     .unwrap_or_else(|message| panic!("{message}"));
     if reviews.fixture {
@@ -108,15 +127,54 @@ fn bind_app_commands_review() {
     if reviews.fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-cfg=mail_command_worker");
     }
-    if reviews.mail {
+    for (key, bound) in APP_COMMAND_KEYS
+        .iter()
+        .zip([reviews.mail, reviews.photoshop])
+    {
+        if let Revision::Reviewed(sha) = bound {
+            watch_reviewed_tree(release);
+            if let Err(message) = check_reviewed_commands_commit(key, sha, revisions) {
+                panic!("{} ({}{sha}): {message}", key.binding.key, key.binding.name);
+            }
+        }
+    }
+    if reviews.mail != Revision::Unbound {
         println!("cargo:rustc-cfg=app_commands_reviewed");
     }
-    if reviews.photoshop {
+    if reviews.photoshop != Revision::Unbound {
         println!("cargo:rustc-cfg=photoshop_export_reviewed");
     }
-    if reviews.mail || reviews.photoshop {
+    if [reviews.mail, reviews.photoshop] != [Revision::Unbound; 2] {
         println!("cargo:rustc-cfg=any_app_commands_reviewed");
     }
+}
+
+/// The rules are those of the readers key: the reviewed commit must be an
+/// ancestor of the commit being built, and none of the reviewed paths may
+/// differ from it apart from the binding lines in release-build.sh.
+fn check_reviewed_commands_commit(
+    key: &CommandsKey,
+    sha: &str,
+    revisions: &MacReviewRevisions,
+) -> Result<(), String> {
+    let commit = reviewed_ancestor(sha)?;
+    check_reviewed_tree(&commit, key.subject)?;
+    let mut others: OtherBindings = revisions
+        .reviewed_commands()
+        .filter(|(binding, _)| binding.key != key.binding.key)
+        .collect();
+    if let Some(readers) = &revisions.readers {
+        others.push((readers_review_binding::READERS, readers));
+    }
+    if let Some(picture) = &revisions.picture {
+        others.push((picture_text_review::BINDING, picture));
+    }
+    check_reviewed_release_script(
+        &commit,
+        &format!("{} binding line", key.subject),
+        &others,
+        |reviewed, current| key.binding.script_matches_review(reviewed, current),
+    )
 }
 
 /// `revisions` holds the values of `APP_COMMAND_KEYS`, in that order.
@@ -124,27 +182,22 @@ fn app_command_reviews(
     revisions: [&str; 2],
     test_support: bool,
     release: bool,
-) -> Result<AppCommandReviews, String> {
-    let revisions = revisions.map(str::trim);
-    if release {
-        for ((key, test_value), revision) in APP_COMMAND_KEYS.into_iter().zip(revisions) {
-            if test_support && !revision.is_empty() {
-                return Err(format!(
-                    "{key}: test-support cannot expose the app-commands fixture in a release build"
-                ));
-            }
-            if revision == test_value {
-                return Err(format!(
-                    "{key}={test_value} is for tests only and must not be used in a release build"
-                ));
-            }
+) -> Result<AppCommandReviews<'_>, String> {
+    let mut bound = [Revision::Unbound; 2];
+    for ((key, revision), bound) in APP_COMMAND_KEYS.iter().zip(revisions).zip(&mut bound) {
+        let named = |message| format!("{}: {message}", key.binding.key);
+        *bound = key.parse(revision, release).map_err(named)?;
+        if release && test_support && *bound != Revision::Unbound {
+            return Err(named(
+                "test-support cannot expose the app-commands fixture in a release build".into(),
+            ));
         }
     }
-    let [mail, photoshop] = revisions.map(|revision| !revision.is_empty());
+    let [mail, photoshop] = bound;
     Ok(AppCommandReviews {
         mail,
         photoshop,
-        fixture: test_support && (mail || photoshop),
+        fixture: test_support && bound != [Revision::Unbound; 2],
     })
 }
 
@@ -196,9 +249,11 @@ fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
         check_reviewed_release_script(
             &commit,
             "picture-text binding line",
-            revisions,
+            &beside_readers_and_picture(revisions),
             |reviewed, current| {
-                picture_text_review::release_script_matches_review(reviewed, current, sha)
+                paired_or(revisions, reviewed, current, |reviewed, current| {
+                    picture_text_review::release_script_matches_review(reviewed, current, sha)
+                })
             },
         )
     })();
@@ -239,35 +294,40 @@ fn bind_macos_ability_readers_review(revisions: &MacReviewRevisions) {
         "{READERS_REVIEW_KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
-        // Cargo runs in crates/cerebellum, while the review paths below are
-        // relative to the workspace root, just as they are for Git.
-        for path in readers_review_paths::reviewed_paths() {
-            println!("cargo:rerun-if-changed=../../{path}");
-        }
-        if release {
-            // Cargo cannot watch a glob. An untracked toolchain file can
-            // appear at the root, so releases watch the directory as well.
-            println!("cargo:rerun-if-changed=../..");
-        } else {
-            // Keep incremental development builds cacheable. Git's index and
-            // HEAD watches below catch newly staged/committed toolchain files.
-            for entry in std::fs::read_dir("../..").expect("read workspace root") {
-                let entry = entry.expect("read workspace entry");
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX))
-                {
-                    println!("cargo:rerun-if-changed={}", entry.path().display());
-                }
-            }
-        }
+        watch_reviewed_tree(release);
         if let Err(message) = check_reviewed_readers_commit(revision, revisions) {
             panic!("{READERS_REVIEW_KEY} ({revision}): {message}");
         }
     }
     if !revision.is_empty() {
         println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
+    }
+}
+
+/// Rerun the build script when a path covered by a review changes.
+fn watch_reviewed_tree(release: bool) {
+    // Cargo runs in crates/cerebellum, while the review paths below are
+    // relative to the workspace root, just as they are for Git.
+    for path in readers_review_paths::reviewed_paths() {
+        println!("cargo:rerun-if-changed=../../{path}");
+    }
+    if release {
+        // Cargo cannot watch a glob. An untracked toolchain file can
+        // appear at the root, so releases watch the directory as well.
+        println!("cargo:rerun-if-changed=../..");
+        return;
+    }
+    // Keep incremental development builds cacheable. Git's index and
+    // HEAD watches catch newly staged/committed toolchain files.
+    for entry in std::fs::read_dir("../..").expect("read workspace root") {
+        let entry = entry.expect("read workspace entry");
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX))
+        {
+            println!("cargo:rerun-if-changed={}", entry.path().display());
+        }
     }
 }
 
@@ -294,6 +354,45 @@ fn check_reviewed_readers_commit(
         .map(|(_, sha)| sha)
         .ok_or("must have the form <name>@<commit sha>")?;
     let commit = reviewed_ancestor(sha)?;
+    check_reviewed_tree(&commit, "reader")?;
+    check_reviewed_release_script(
+        &commit,
+        "readers binding line",
+        &beside_readers_and_picture(revisions),
+        |reviewed, current| {
+            paired_or(
+                revisions,
+                reviewed,
+                current,
+                readers_review_binding::release_script_matches_review,
+            )
+        },
+    )
+}
+
+/// The readers and picture-text checks know each other's line already
+/// ([`paired_or`]). Only the lines of the app commands are other keys' to them.
+fn beside_readers_and_picture(revisions: &MacReviewRevisions) -> OtherBindings<'_> {
+    revisions.reviewed_commands().collect()
+}
+
+/// A build with both the readers and the picture-text key must pass their
+/// common comparison. With one of them, `matches_review` decides.
+fn paired_or(
+    revisions: &MacReviewRevisions,
+    reviewed: &str,
+    current: &str,
+    matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
+        picture_text_review::paired_script_matches_review(reviewed, current, reader, picture)
+    } else {
+        matches_review(reviewed, current)
+    }
+}
+
+/// Whether the paths of `readers_review_paths` are still those of `commit`.
+fn check_reviewed_tree(commit: &str, subject: &str) -> Result<(), String> {
     let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
     let exclusions: Vec<_> = readers_review_paths::EXCLUDED
         .iter()
@@ -304,13 +403,7 @@ fn check_reviewed_readers_commit(
     for path in readers_review_paths::reviewed_paths() {
         paths.push(path);
     }
-    check_reviewed_paths(&commit, &paths, "reader")?;
-    check_reviewed_release_script(
-        &commit,
-        "readers binding line",
-        revisions,
-        readers_review_binding::release_script_matches_review,
-    )
+    check_reviewed_paths(commit, &paths, subject)
 }
 
 fn reviewed_ancestor(sha: &str) -> Result<String, String> {
@@ -375,12 +468,12 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
 }
 
 /// Every copy of the release script (HEAD, index and working tree) must keep
-/// the reviewed file mode and match the reviewed text. A combined build must
-/// pass the same two-line comparison under each review's own path checks.
+/// the reviewed file mode and match the reviewed text. The lines of `others`
+/// are set aside in both texts first.
 fn check_reviewed_release_script(
     commit: &str,
     exception: &str,
-    revisions: &MacReviewRevisions,
+    others: &OtherBindings<'_>,
     matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
 ) -> Result<(), String> {
     let script = readers_review_binding::RELEASE_SCRIPT;
@@ -434,13 +527,15 @@ fn check_reviewed_release_script(
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
+    let alone = |text: String| {
+        others.iter().try_fold(text, |text, (binding, revision)| {
+            binding.without_bound_line(&text, revision)
+        })
+    };
+    let reviewed = alone(reviewed).map_err(stale)?;
     for current in [head, index, working] {
-        if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
-            picture_text_review::paired_script_matches_review(&reviewed, &current, reader, picture)
-                .map_err(stale)?;
-        } else {
-            matches_review(&reviewed, &current).map_err(stale)?;
-        }
+        let current = alone(current).map_err(stale)?;
+        matches_review(&reviewed, &current).map_err(stale)?;
     }
     Ok(())
 }
@@ -535,41 +630,56 @@ fn check_ability_package_host_review(
 mod tests {
     use super::check_ability_package_host_review as check;
     use super::host_builtins::{HostReach, HOST_BUILTINS};
-    use super::{app_command_reviews, AppCommandReviews, APP_COMMAND_KEYS};
+    use super::{app_command_reviews, AppCommandReviews, Revision, APP_COMMAND_KEYS};
+
+    const REVIEWED: [&str; 2] = [
+        "macos-app-commands-review/v1@0123abcd",
+        "macos-photoshop-export-review/v1@0123abcd",
+    ];
+
+    /// The values with only one key bound, and with both.
+    fn one_or_both<'a>([mail, photoshop]: [&'a str; 2]) -> [[&'a str; 2]; 3] {
+        [[mail, ""], ["", photoshop], [mail, photoshop]]
+    }
 
     #[test]
     fn app_commands_fixture_is_disabled_in_release() {
-        for revision in ["app-commands-ci", " arbitrary-review-revision "] {
-            for revisions in [[revision, ""], ["", revision], [revision, revision]] {
-                assert!(
-                    app_command_reviews(revisions, true, true).is_err(),
-                    "release allowed the fixture with revisions {revisions:?}"
-                );
-                assert!(app_command_reviews(revisions, true, false).unwrap().fixture);
-                assert!(
-                    !app_command_reviews(revisions, false, false)
-                        .unwrap()
-                        .fixture
-                );
-            }
+        let tests = APP_COMMAND_KEYS.map(|key| key.test_value);
+        for revisions in [tests, REVIEWED].into_iter().flat_map(one_or_both) {
+            assert!(
+                app_command_reviews(revisions, true, true).is_err(),
+                "release allowed the fixture with revisions {revisions:?}"
+            );
+            assert!(app_command_reviews(revisions, true, false).unwrap().fixture);
+            assert!(
+                !app_command_reviews(revisions, false, false)
+                    .unwrap()
+                    .fixture
+            );
         }
         for release in [false, true] {
-            let none = app_command_reviews([" \t", ""], true, release).unwrap();
-            assert!(!none.fixture && !none.mail && !none.photoshop);
+            let none = app_command_reviews(["", ""], true, release).unwrap();
+            assert!(!none.fixture);
         }
     }
 
     #[test]
     fn each_app_command_key_offers_only_its_own_ability() {
-        let review = " some-review/v1@0123abcd ";
         for release in [false, true] {
             for (mail, photoshop) in [(false, false), (true, false), (false, true), (true, true)] {
-                let value = |bound| if bound { review } else { "" };
+                let value = |bound: bool, index: usize| if bound { REVIEWED[index] } else { "" };
+                let expected = |bound: bool| {
+                    if bound {
+                        Revision::Reviewed("0123abcd")
+                    } else {
+                        Revision::Unbound
+                    }
+                };
                 assert_eq!(
-                    app_command_reviews([value(mail), value(photoshop)], false, release),
+                    app_command_reviews([value(mail, 0), value(photoshop, 1)], false, release),
                     Ok(AppCommandReviews {
-                        mail,
-                        photoshop,
+                        mail: expected(mail),
+                        photoshop: expected(photoshop),
                         fixture: false
                     })
                 );
@@ -578,21 +688,26 @@ mod tests {
     }
 
     #[test]
-    fn a_release_build_refuses_each_app_command_test_value() {
-        let review = "some-review/v1@0123abcd";
-        for revisions in [
-            ["app-commands-ci", ""],
-            ["app-commands-ci", review],
-            [" app-commands-ci ", ""],
-            ["", "photoshop-export-ci"],
-            [review, "photoshop-export-ci"],
-            ["", " photoshop-export-ci "],
-        ] {
-            assert!(
-                app_command_reviews(revisions, false, true).is_err(),
-                "release accepted {revisions:?}"
-            );
-            assert!(app_command_reviews(revisions, false, false).is_ok());
+    fn a_wrong_app_command_value_stops_the_build_and_names_its_key() {
+        let tests = APP_COMMAND_KEYS.map(|key| key.test_value);
+        for (index, key) in APP_COMMAND_KEYS.iter().enumerate() {
+            let other = 1 - index;
+            for beside in ["", REVIEWED[other]] {
+                let refused = |value, release| {
+                    let mut revisions = [beside; 2];
+                    revisions[index] = value;
+                    app_command_reviews(revisions, false, release)
+                        .is_err_and(|message| message.starts_with(key.binding.key))
+                };
+                assert!(refused(tests[index], true));
+                assert!(!refused(tests[index], false));
+                // Neither key takes the other's values, in any build.
+                for release in [false, true] {
+                    assert!(refused(tests[other], release));
+                    assert!(refused(REVIEWED[other], release));
+                    assert!(refused(" ", release));
+                }
+            }
         }
     }
 
@@ -603,7 +718,7 @@ mod tests {
             .filter(|builtin| builtin.reach == HostReach::AppCommands)
             .map(|builtin| builtin.review_key)
             .collect();
-        assert_eq!(declared, APP_COMMAND_KEYS.map(|(key, _)| key));
+        assert_eq!(declared, APP_COMMAND_KEYS.map(|key| key.binding.key));
     }
 
     #[test]

@@ -52,6 +52,21 @@
 // names the approval a blocked navigation lacked, lets a tab leave Chrome's
 // error page, and checks that a field or code editor is empty before typing
 // with clear_first.
+// Revision 38 counts pages and views the person opens during a click as the
+// person's, never replaces a page just loaded over Chrome's error page, and no
+// longer names an ad blocker's stop as the guard's. Older copies answer in the
+// same shape without these fixes, so guarded plans require it.
+// Revision 39 gives each window its own Agent group, so handing over a tab
+// never needs or moves it to another window. The groups are titled "Fonso", and
+// tabs an agent opened leave them when it closes or its session ends. The
+// extension has an icon. status also names each tab's site, and refusals call
+// this the Alfonso extension, as Chrome lists it. A tab that Chrome gives a new
+// id, as when it discards one to save memory, keeps its handle and claim, and a
+// read loads a discarded tab. The site is an optional field.
+// It can also keep its debugger attached between the plans of one click or
+// typing call, so a background page gets focus once and not again just before
+// the input, and it names the command Chrome rejected while the navigation guard
+// was set up. Older copies still click and type, one attachment per plan.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 37;
+export const EXTENSION_REVISION = 39;

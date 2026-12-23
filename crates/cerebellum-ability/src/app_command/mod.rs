@@ -124,6 +124,15 @@ impl AppCommand {
         }
     }
 
+    /// Whether the command only reads from the app and changes nothing. Its
+    /// reply then holds what was read, not what was done.
+    pub const fn only_reads(self) -> bool {
+        match self {
+            Self::PhotoshopDocuments => true,
+            Self::MailCreateDraft | Self::MailSend | Self::PhotoshopExport => false,
+        }
+    }
+
     /// State what the given field accepts without echoing any submitted value.
     pub fn input_hint(self, field: &str) -> Option<&'static str> {
         match (self, field) {

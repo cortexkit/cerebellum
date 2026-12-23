@@ -18,7 +18,7 @@ async fn a_drain_start_during_the_blocking_mark_check_prevents_a_covered_send() 
     with_adapter(&mut f, fake.driver());
     add(&f, Effect::Allow).await;
     assert_eq!(send(&f, SEND).await["outcome"], "withdrawn");
-    writes(&fake, 0, 1);
+    writes(&fake, 0);
     evidence(&fake, false, false);
     assert_eq!(snapshot(&f, "send-key").state, CallState::Refused);
     no_card_or_read(&f);
@@ -68,7 +68,7 @@ async fn only_an_evaluating_live_allow_with_a_ready_drain_covers_at_the_mark() {
             },
             outcome
         );
-        writes(&fake, usize::from(issued), usize::from(!issued));
+        writes(&fake, usize::from(issued));
         evidence(&fake, issued, issued);
         assert_audit(&f, outcome, None).await;
         no_card_or_read(&f);
@@ -90,7 +90,7 @@ async fn a_block_applied_during_final_read_back_prevents_send_but_keeps_the_mark
     release.send(()).unwrap();
     assert_eq!(receive(&mut outgoing).await.1["outcome"], "blocked_by_rule");
     assert_eq!(snapshot(&f, "send-key").state, CallState::Unknown);
-    writes(&fake, 0, 1);
+    writes(&fake, 0);
     evidence(&fake, true, false);
     assert_audit(&f, "blocked_by_rule", None).await;
 }
@@ -134,7 +134,7 @@ async fn allow_revoke_feed_waits_for_the_native_send_before_confirming() {
     release.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, revoke).await.unwrap();
     assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
 }
 
 fn unconfirmed() -> Value {
@@ -215,7 +215,7 @@ async fn an_unsettled_send_is_reported_uncertain_but_never_confirms_the_revoke()
 
         release.send(()).unwrap();
         revoke_allow_from_feed(&f, &allow).await;
-        writes(&fake, 1, 0);
+        writes(&fake, 1);
         tokio::time::resume();
     }
 }
@@ -355,7 +355,7 @@ async fn a_rule_removed_by_the_feed_stays_listed_but_covers_no_new_send() {
         receive(&mut outgoing).await.1["result"]["status"],
         "uncertain"
     );
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
 }
 
 #[tokio::test]
@@ -601,6 +601,11 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
             (Accounts, vec![Accounts]),
             (Make, vec![Accounts, Make]),
             (SetSubject, vec![Accounts, Make, SetSender, SetSubject]),
+            // Once the signature is in the person's list, it is also deleted.
+            (ListSignatures, built()[..7].to_vec()),
+            (MakeSignature, [&built()[..8], &[DeleteSignature]].concat()),
+            (ReadSignature, [&built()[..9], &[DeleteSignature]].concat()),
+            (SetSignature, [&built()[..10], &[DeleteSignature]].concat()),
         ] {
             let mut fake = Fake::default();
             let mut f = rig_for(&fake, false);
@@ -616,12 +621,10 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
             let mut outgoing = start_command(&f, action).await;
             let reply = receive(&mut outgoing).await.1;
             assert_eq!(reply["outcome"], "withdrawn", "{action} at {stage:?}");
-            let mut expected = before;
-            if stage != Accounts {
-                // The unsaved message is still removed.
-                expected.push(Delete);
-            }
-            assert_eq!(fake.steps(), expected, "{action} at {stage:?}");
+            assert_eq!(fake.steps(), before, "{action} at {stage:?}");
+            assert_eq!(fake.signatures(), Vec::<String>::new());
+            let made = stage != Accounts;
+            assert_eq!(reply["residual_message"] == true, made, "{stage:?}");
         }
     }
 }
@@ -658,7 +661,7 @@ async fn a_matching_block_is_visible_while_its_save_waits_for_send() {
     .await
     .1;
     assert_eq!(reply["outcome"], "blocked_by_rule");
-    writes(&fake, 1, 0);
+    writes(&fake, 1);
 
     release.send(()).unwrap();
     tokio::time::timeout(HANG_GUARD, block).await.unwrap();
@@ -695,11 +698,11 @@ async fn confirmed_allow_withdrawal_prevents_issue_but_never_recalls_an_issued_s
             assert_eq!(reply["result"]["status"], "sent");
             "sent"
         } else {
-            assert_eq!(reply, json!({"outcome":"withdrawn"}));
-            assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
+            assert_eq!(reply, left(json!({"outcome":"withdrawn"})));
+            assert_eq!(fake.events().last(), Some(&(FinalReadBack, Some(0))));
             "withdrawn"
         };
-        writes(&fake, usize::from(after_issue), usize::from(!after_issue));
+        writes(&fake, usize::from(after_issue));
         evidence(&fake, true, after_issue);
         assert_audit(&f, outcome, None).await;
         no_card_or_read(&f);
@@ -719,9 +722,9 @@ async fn a_covered_send_requires_drain_readiness_at_the_issue_callback() {
     release.send(()).unwrap();
     assert_eq!(
         receive(&mut outgoing).await.1,
-        json!({"outcome":"withdrawn"})
+        left(json!({"outcome":"withdrawn"}))
     );
-    writes(&fake, 0, 1);
+    writes(&fake, 0);
     evidence(&fake, true, false);
     assert_audit(&f, "withdrawn", None).await;
 }
@@ -916,14 +919,13 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
             let outcome = if after_issue {
                 assert_eq!(reply["result"]["status"], success);
                 assert_eq!(snapshot(&f, "mail-issue").state, CallState::Replied);
-                assert!(!steps.contains(&Delete));
                 assert_eq!(steps.contains(&Id), event == Save);
                 success
             } else {
-                assert_eq!(reply, json!({"outcome":"withdrawn"}));
+                assert_eq!(reply["outcome"], "withdrawn");
+                assert_eq!(reply["residual_message"], true);
                 assert_eq!(snapshot(&f, "mail-issue").state, CallState::Unknown);
-                assert!(steps.ends_with(&[FinalReadBack, Delete]), "{steps:?}");
-                assert_eq!(fake.events().last(), Some(&(Delete, Some(0))));
+                assert_eq!(fake.events().last(), Some(&(FinalReadBack, Some(0))));
                 assert!(!steps.contains(&Id));
                 "withdrawn"
             };
@@ -943,7 +945,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
 }
 
 #[tokio::test]
-async fn real_terminal_before_or_after_mark_does_not_replace_worker_cleanup_and_audit() {
+async fn real_terminal_before_or_after_mark_does_not_replace_the_workers_end_and_audit() {
     for after_mark in [false, true] {
         let (fake, entering, release) = pause_at(if after_mark { FinalReadBack } else { ReadBack });
         let f = rig_for(&fake, false);
@@ -972,7 +974,7 @@ async fn real_terminal_before_or_after_mark_does_not_replace_worker_cleanup_and_
         .await
         .unwrap();
         assert_audit(&f, if after_mark { "sent" } else { "cancelled" }, None).await;
-        writes(&fake, usize::from(after_mark), usize::from(!after_mark));
+        writes(&fake, usize::from(after_mark));
         assert!(outgoing.try_recv().is_err());
     }
 }
@@ -997,7 +999,7 @@ async fn flow_sends_without_borrowing_a_session_only_when_covered() {
         match effect {
             Some(Effect::Allow) => {
                 assert_eq!(reply["result"]["status"], "sent", "{reply}");
-                writes(&fake, 1, 0);
+                writes(&fake, 1);
             }
             other => {
                 let expected = if other.is_some() {
@@ -1015,20 +1017,93 @@ async fn flow_sends_without_borrowing_a_session_only_when_covered() {
 }
 
 #[tokio::test]
-async fn adapter_budget_preserves_the_delete_window_only_until_send_is_issued() {
-    for (stage, change, delete) in [
-        (Accounts, Change::Spend(Duration::from_secs(19)), false),
-        (SetContent, Change::SpendBudget, true),
+async fn a_spent_adapter_budget_ends_the_send_and_only_a_made_message_is_left() {
+    for (stage, change, made) in [
+        (Accounts, Change::Spend(Duration::from_secs(29)), false),
+        (MakeSignature, Change::SpendBudget, true),
         (ReadBack, Change::SpendBudget, true),
         (ReReadAccounts, Change::SpendBudget, true),
+        (SaveBeforeSend, Change::SpendBudget, true),
     ] {
         let fake = fake_at(stage, change);
         let f = rig_for(&fake, false);
         add(&f, Effect::Allow).await;
-        assert_eq!(send(&f, SEND).await["outcome"], "expired", "{stage:?}");
-        assert_eq!(fake.steps().contains(&Make), delete);
-        writes(&fake, 0, usize::from(delete));
+        let reply = send(&f, SEND).await;
+        assert_eq!(reply["outcome"], "expired", "{stage:?}");
+        assert_eq!(reply["residual_message"] == true, made, "{stage:?}");
+        assert_eq!(fake.steps().contains(&Make), made);
+        writes(&fake, 0);
         evidence(&fake, false, false);
         assert_audit(&f, "expired", None).await;
+    }
+}
+
+/// The Save before the commit isn't what the person allowed, so a withdrawal is
+/// confirmed while it still runs. The email must not go out afterwards.
+#[tokio::test]
+async fn a_withdrawal_during_the_save_before_sending_is_confirmed_at_once_and_prevents_send() {
+    for withdrawal in ["ability", "allow", "block", "drain", "cancel"] {
+        let (fake, paused, release) = pause_at(SaveBeforeSend);
+        let f = rig_for(&fake, false);
+        let allow = add(&f, Effect::Allow).await;
+        let (writer, mut outgoing) = start(&f, SEND).await;
+        tokio::time::timeout(HANG_GUARD, paused.notified())
+            .await
+            .unwrap();
+        evidence(&fake, false, false);
+        let handoffs = &f.planes.management.email_rules.handoffs;
+        assert!(!handoffs.outstanding(AGENT), "{withdrawal}");
+        let withdraw = async {
+            match withdrawal {
+                "ability" => revoke_mail_ability(&f, AGENT, CHANNEL + 1).await,
+                "allow" => revoke_allow_from_feed(&f, &allow).await,
+                "block" => drop(add(&f, Effect::Block).await),
+                "drain" => f.planes.management.agent_grants().revoke_drain.begin(),
+                _ => cancel(&f, &writer).await,
+            }
+        };
+        tokio::time::timeout(HANG_GUARD, withdraw).await.unwrap();
+        release.send(()).unwrap();
+        let outcome = match withdrawal {
+            "block" => "blocked_by_rule",
+            "cancel" => "cancelled",
+            _ => "withdrawn",
+        };
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply["outcome"], outcome, "{withdrawal}: {reply}");
+        // The outer reply to a cancel comes before the worker has ended.
+        tokio::time::timeout(HANG_GUARD, async {
+            while audit(&f).await.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_audit(&f, outcome, None).await;
+        assert_eq!(audit(&f).await[0]["residual_message"], true);
+        evidence(&fake, false, false);
+        writes(&fake, 0);
+    }
+}
+
+/// The rules and the grant are checked again right before that Save.
+#[tokio::test]
+async fn a_withdrawal_before_the_save_before_sending_prevents_it() {
+    for withdrawal in ["ability", "allow", "block"] {
+        let (fake, paused, release) = pause_at(ReReadAccounts);
+        let f = rig_for(&fake, false);
+        let allow = add(&f, Effect::Allow).await;
+        let (_writer, mut outgoing) = start(&f, SEND).await;
+        tokio::time::timeout(HANG_GUARD, paused.notified())
+            .await
+            .unwrap();
+        match withdrawal {
+            "ability" => revoke_mail_ability(&f, AGENT, CHANNEL + 1).await,
+            "allow" => revoke_allow_from_feed(&f, &allow).await,
+            _ => drop(add(&f, Effect::Block).await),
+        }
+        release.send(()).unwrap();
+        receive(&mut outgoing).await;
+        assert_eq!(fake.steps(), built(), "{withdrawal}");
     }
 }

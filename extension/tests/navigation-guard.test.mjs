@@ -56,13 +56,13 @@ test("a tab joining the Agent group invalidates an otherwise identical rule scop
   const rules = new PopupNavigationRules(chrome, 10_000);
   t.after(() => rules.active?.close());
   chrome.tabData.set(3, { id: 3 });
-  const first = await rules.reserve(2, policy, undefined, tabs.group.id);
+  const first = await rules.reserve(2, policy, undefined, () => tabs.groups.ids());
   await first.arm();
   assert.ok((await chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds.includes(3));
   first.noteInput();
   first.release();
-  chrome.tabData.get(3).groupId = tabs.group.id;
-  const second = await rules.reserve(2, policy, async () => first.close(), tabs.group.id);
+  chrome.tabData.get(3).groupId = tabs.groups.latest().id;
+  const second = await rules.reserve(2, policy, async () => first.close(), () => tabs.groups.ids());
   await second.arm();
   assert.ok(!(await chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds?.includes(3));
   assert.notEqual(first, second);
@@ -72,7 +72,7 @@ test("an unconfirmed replacement cannot validate membership or release a scope f
   const { chrome, tabs } = await setup();
   const rules = new PopupNavigationRules(chrome, 10_000);
   chrome.tabData.set(3, { id: 3 });
-  const first = await rules.reserve(2, policy, undefined, tabs.group.id);
+  const first = await rules.reserve(2, policy, undefined, () => tabs.groups.ids());
   t.after(() => rules.active?.close());
   await first.arm();
   const inventoryKey = first.inventoryKey;
@@ -87,7 +87,7 @@ test("an unconfirmed replacement cannot validate membership or release a scope f
     }
     return update(change);
   };
-  chrome.tabData.get(3).groupId = tabs.group.id;
+  chrome.tabData.get(3).groupId = tabs.groups.latest().id;
   const rearm = first.rearm();
   await started.promise;
   first.noteInput();
@@ -95,7 +95,7 @@ test("an unconfirmed replacement cannot validate membership or release a scope f
   const early = [];
   const membership = first.groupIsCurrent().then(value => { early.push("membership"); return value; });
   const arm = first.arm().then(() => { early.push("arm"); });
-  const reuse = rules.reserve(2, policy, changed => changed, tabs.group.id)
+  const reuse = rules.reserve(2, policy, changed => changed, () => tabs.groups.ids())
     .then(value => { early.push("reuse"); return value; });
   try {
     await turn();
@@ -129,7 +129,7 @@ test("Agent-group membership changing after a reused inventory is re-armed befor
   let exclusionsAtPress;
   f.chrome.debugger.sendCommand = async (target, method, params) => {
     if (method === "Fetch.enable") {
-      joining.groupId = f.tabs.group.id;
+      joining.groupId = f.tabs.groups.latest().id;
       // Chrome may send a position event without changeInfo.groupId.
       f.chrome.tabs.onMoved.emit(3, { windowId: 3, fromIndex: 0, toIndex: 2 });
     }
@@ -150,7 +150,7 @@ test("guarded input re-arms when Chrome misses the group event for a newly group
   const send = f.chrome.debugger.sendCommand;
   let exclusionsAtPress;
   f.chrome.debugger.sendCommand = async (target, method, params) => {
-    if (method === "Fetch.enable") joining.groupId = f.tabs.group.id;
+    if (method === "Fetch.enable") joining.groupId = f.tabs.groups.latest().id;
     if (method === "Input.dispatchMouseEvent" && params.type === "mousePressed") {
       exclusionsAtPress = (await f.chrome.declarativeNetRequest.getSessionRules())[0].condition.excludedTabIds;
     }
@@ -179,22 +179,22 @@ for (const [failure, outcome, hints = 0] of [
     let cleanupQueries = 0;
     const query = f.chrome.tabs.query;
     f.chrome.tabs.query = async options => {
-      if (failure === "inventory" && joining.groupId === f.tabs.group.id && !Object.keys(options).length) {
+      if (failure === "inventory" && joining.groupId === f.tabs.groups.latest().id && !Object.keys(options).length) {
         throw new Error("cannot read the full inventory");
       }
       const sample = await query(options);
-      if (hints && cleaningUp && options.groupId === f.tabs.group.id && ++cleanupQueries <= hints) {
+      if (hints && cleaningUp && options.groupId === f.tabs.groups.latest().id && ++cleanupQueries <= hints) {
         // Chrome returns the old membership even though the hint has already
         // arrived. The retry can also be invalidated without a visible change.
-        joining.groupId = f.tabs.group.id;
-        f.chrome.tabGroups.onMoved.emit(f.tabs.group);
+        joining.groupId = f.tabs.groups.latest().id;
+        f.chrome.tabGroups.onMoved.emit(f.tabs.groups.latest());
       }
       return sample;
     };
     const dnr = f.chrome.declarativeNetRequest;
     const update = dnr.updateSessionRules;
     dnr.updateSessionRules = async change => {
-      if (joining.groupId === f.tabs.group.id && change.addRules
+      if (joining.groupId === f.tabs.groups.latest().id && change.addRules
           && (failure === "fallback" || (failure === "write" && change.addRules[0].condition.excludedTabIds))) {
         throw new Error("Chrome rejected the replacement rules");
       }
@@ -216,7 +216,7 @@ for (const [failure, outcome, hints = 0] of [
     const execution = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
     await pressed.promise;
     cleaningUp = true;
-    if (!hints) joining.groupId = f.tabs.group.id;
+    if (!hints) joining.groupId = f.tabs.groups.latest().id;
     try { await f.agent.cancel(state); } finally { pendingPress.resolve({}); }
     await execution;
     assert.equal(releaseRules.length, 1, "the owed release is sent exactly once");
@@ -230,7 +230,7 @@ for (const [failure, outcome, hints = 0] of [
       // Restore the original inventory so the inventory check alone would
       // let a subsequent plan reuse the damaged lease.
       joining.groupId = -1;
-      const fresh = await rules.reserve(2, policy, () => formerScope.close(), f.tabs.group.id);
+      const fresh = await rules.reserve(2, policy, () => formerScope.close(), () => f.tabs.groups.ids());
       assert.notEqual(fresh, formerScope);
       await fresh.arm();
     }
@@ -358,9 +358,9 @@ test("an earlier popup, its descendants and Agent-group tabs are not exempt", as
   const { chrome, tabs } = await setup();
   chrome.tabData.set(3, { id: 3, openerTabId: 2 });
   chrome.tabData.set(4, { id: 4, openerTabId: 3 });
-  chrome.tabData.set(5, { id: 5, groupId: tabs.group.id });
+  chrome.tabData.set(5, { id: 5, groupId: tabs.groups.latest().id });
   chrome.tabData.set(6, { id: 6, openerTabId: 1 });
-  const scope = await new PopupNavigationRules(chrome).reserve(2, policy, undefined, tabs.group.id);
+  const scope = await new PopupNavigationRules(chrome).reserve(2, policy, undefined, () => tabs.groups.ids());
   try {
     await scope.arm();
     const [block] = await chrome.declarativeNetRequest.getSessionRules();

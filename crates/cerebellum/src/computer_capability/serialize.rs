@@ -850,6 +850,7 @@ mod tests {
                 team_id: Some("fixture-team".into()),
                 designated_requirement: Some("fixture-requirement".into()),
                 apple_anchored: false,
+                publisher: None,
             })
         }
 
@@ -2437,7 +2438,7 @@ mod deadline_tests {
             assert!(reply["remedy"]
                 .as_str()
                 .unwrap()
-                .contains("nothing was dispatched"));
+                .contains("this call wasn't started"));
             cerebellum_computer::platform::vocabulary::validate_capability_result(id, &reply)
                 .unwrap();
         }

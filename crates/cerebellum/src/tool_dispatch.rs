@@ -451,6 +451,12 @@ async fn dispatch_keyed_tool_request(
         ))
         .await;
     };
+    if let Some(facts) = planes.routes.get(channel, epoch) {
+        let name = object.get("name").and_then(Value::as_str);
+        if let Some(refusal) = mail_address::tool::route_refusal(name, &facts, planes) {
+            return send_tool_response(writer, ver, channel, epoch, corr, refusal).await;
+        }
+    }
     if object.contains_key("schema_pin") {
         if let Err(error) = tool_provider::check_tool_call(&object, planes) {
             return tool_provider::send_error(error, (ver, channel, epoch, corr), writer).await;
@@ -585,7 +591,7 @@ async fn dispatch_keyed_tool_request(
         } else {
             call_records::CallScope::Recorded(scope)
         };
-        let agent = if ability_tool {
+        let agent = if crate::ability_use::runs_under_grant(name) {
             crate::ability_use::agent(&facts)
         } else {
             facts
@@ -695,30 +701,47 @@ async fn dispatch_keyed_tool_request(
         Begin::AbilityReplay(reply, kept) => {
             let agent = crate::ability_use::agent(&facts).expect("replay admission checked agent");
             if let Some(body) = reply.result() {
-                let result =
-                    match crate::ability_use::check_replay(planes, agent, &body, kept.as_ref())
-                        .await
-                    {
-                        Ok(Some(refusal)) => refusal,
-                        Ok(None) => {
-                            let mut result = body.get("structuredContent").cloned().unwrap_or(body);
-                            crate::permission_cards::finalize_fenced_reply(
-                                &mut result,
-                                planes.management.agent_grants(),
-                                crate::permission_cards::GrantReply::OtherConsent,
-                            );
-                            result
-                        }
-                        Err(error) => {
-                            return crate::tool_provider::send_error(
-                                error,
-                                (ver, channel, epoch, corr),
+                let address = (ver, channel, epoch, corr);
+                if name == Some(mail_address::tool::NAME) {
+                    return match mail_address::tool::replay(planes, agent, &body, kept.as_ref()) {
+                        Ok(Some(result)) => {
+                            Box::pin(mail_address::tool::send(
+                                planes,
+                                &facts,
                                 writer,
-                            )
+                                address,
+                                result,
+                                kept,
+                                Some(call_key),
+                            ))
                             .await
                         }
+                        Ok(None) => send_not_retained(writer, address, reply.outcome()).await,
+                        Err(error) => tool_provider::send_error(error, address, writer).await,
                     };
-                return send_tool_response(writer, ver, channel, epoch, corr, result).await;
+                }
+                match crate::ability_use::check_delivery(planes, agent, &body, kept.as_ref()).await
+                {
+                    Ok(Some(refusal)) => {
+                        return send_tool_response(writer, ver, channel, epoch, corr, refusal)
+                            .await;
+                    }
+                    Ok(None) => {
+                        let mut result = body.get("structuredContent").cloned().unwrap_or(body);
+                        crate::permission_cards::finalize_fenced_reply(
+                            &mut result,
+                            planes.management.agent_grants(),
+                            crate::permission_cards::GrantReply::OtherConsent,
+                        );
+                        return Box::pin(crate::ability_use::send_replay(
+                            planes, &facts, writer, address, result, kept, call_key,
+                        ))
+                        .await;
+                    }
+                    Err(error) => {
+                        return crate::tool_provider::send_error(error, address, writer).await;
+                    }
+                }
             }
             return send(writer, reply.readdressed(ver, channel, epoch, corr)).await;
         }
@@ -1508,7 +1531,12 @@ async fn handle_tool_withdraw(
             if snapshot.state == call_records::CallState::Asked {
                 let _ = planes
                     .calls
-                    .abandon_browser_request(&carrier, &call_key, wall_clock_ms());
+                    .abandon_held_call(&carrier, &call_key, wall_clock_ms());
+                // The program no longer resumes on the answer. The agent may
+                // still want it, so hand an open card over before replying.
+                if let Ok(live) = consent_drain::live_call_on(&facts, planes, (channel, epoch)) {
+                    Box::pin(consent_drain::detach_ended_programs(planes, &live)).await;
+                }
             }
             if let Some(cancel) =
                 planes
@@ -1701,7 +1729,12 @@ pub(super) fn admitted_capability<'a>(
     browser_admitted: bool,
 ) -> Option<&'a str> {
     let known_capability = dispatchable_tool_with_browser(name, browser_admitted)
-        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted));
+        .or_else(|| browser::fill::admitted(name, &planes.browser, browser_admitted))
+        .or_else(|| {
+            (name == mail_address::tool::NAME
+                && mail_address::tool::served(planes.management.abilities.platform))
+            .then_some(name)
+        });
     #[cfg(windows)]
     let known_capability = if crate::windows_desktop::is_row(name) {
         crate::windows_desktop::dispatchable(name, &planes.computer_admitted).then_some(name)
@@ -2185,6 +2218,16 @@ pub(super) async fn handle_tool_request_inner(
             planes,
             object.get("arguments"),
             ingress,
+        ))
+        .await;
+    }
+    if name == mail_address::tool::NAME {
+        return Box::pin(mail_address::tool::handle(
+            &frame,
+            writer,
+            &accepted_facts,
+            planes,
+            object.get("arguments"),
         ))
         .await;
     }
@@ -2695,6 +2738,7 @@ async fn serve_browser_with_consent_inner(
                 InCall::Cancelled if draining => "module_draining",
                 InCall::Cancelled => "cancelled",
                 InCall::RouteClosed => "route_closed",
+                InCall::LeftToProgram(ending) => in_call_grant_decision(ending),
                 InCall::Pending { .. } => unreachable!(),
             };
             reply["detail"]["decision"] = json!(decision);
@@ -2975,12 +3019,12 @@ async fn publish_browser_launch(
 
 pub(super) fn flow_consent_refusal(reason: &str) -> Value {
     json!({"outcome": "consent_unavailable", "detail": {"reason": reason},
-        "remedy": "an unattended flow cannot ask a person; configure its owner's standing grants"})
+        "remedy": "This runs without a person, so nobody can be asked. Stop here and report which permission is missing, so that the person can give it beforehand."})
 }
 
 pub(super) fn agent_run_consent_refusal() -> Value {
     json!({"outcome":"consent_unavailable", "reason":"agent_run", "detail":{"reason":"agent_run"},
-        "remedy":"an agent run cannot ask a person; configure standing grants in an attended session"})
+        "remedy":"This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand."})
 }
 
 /// A scope stamp carrying `flow_id` marks a flow (see `AcceptedBindFacts::flow_id`).
@@ -2993,7 +3037,7 @@ pub(super) fn session_flow_refusal(facts: &AcceptedBindFacts) -> Option<Value> {
         return Some(json!({
             "outcome": "consent_unavailable",
             "detail": {"reason": "flow_carrier_not_admitted"},
-            "remedy": "open the flow route through authorized reserved:basal",
+            "remedy": "This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this.",
         }));
     }
     flow_parent_refusal(facts)
