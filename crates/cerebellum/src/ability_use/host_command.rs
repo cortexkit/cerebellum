@@ -14,6 +14,8 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, Termina
 
 use super::{audit_identity, refusal, Audit, Call, Failure};
 
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+pub(super) mod bind;
 #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 pub(crate) mod mail;
 #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
@@ -34,7 +36,7 @@ pub(crate) struct Context {
     pub(crate) terminal: Arc<TerminalArbiter>,
     pub(crate) guard: Arc<InvocationGuard>,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
-    bind: mail::Bind,
+    bind: bind::Bind,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
     commit: mail::Commit,
     #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
@@ -227,7 +229,7 @@ pub(super) async fn invoke(
         terminal: Arc::clone(&call.gate),
         guard: Arc::clone(guard),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
-        bind: mail::Bind::new(call),
+        bind: bind::Bind::new(call),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
         commit: Default::default(),
         #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
@@ -248,7 +250,7 @@ pub(super) async fn invoke(
         guard,
         audit,
         review_id,
-        Outcome::Uncertain,
+        || Outcome::Uncertain,
         async move {
             #[cfg(any(test, app_commands_test_support))]
             let outcome = match adapter {
@@ -267,14 +269,14 @@ pub(super) async fn invoke(
 
 /// Run `work` on a task of its own, which ends the guard and writes the audit
 /// row even if the call has already been answered. `review_id` is read once the
-/// work has ended. `lost` is the answer if `work` fails after it recorded its
+/// work has ended. `lost` makes the answer if `work` fails after it recorded its
 /// commit.
 pub(super) async fn run_worker(
     call: &Call<'_>,
     guard: &Arc<InvocationGuard>,
     audit: &mut Audit,
     review_id: Option<Arc<OnceLock<String>>>,
-    lost: Outcome,
+    lost: impl FnOnce() -> Outcome,
     work: impl Future<Output = Outcome> + Send + 'static,
 ) -> Result<Value, Failure> {
     let runtime = tokio::runtime::Handle::try_current().map_err(|_| {
@@ -316,7 +318,7 @@ pub(super) async fn run_worker(
         Ok(reply) => reply,
         // A failed worker cannot say a write never happened after it marked
         // the witness. Report the unknown effect even without its audit row.
-        Err(_) if call.gate.witness.committed() => lost.reply(false),
+        Err(_) if call.gate.witness.committed() => lost().reply(false),
         Err(_) => Err(refusal("internal_error")),
     }
 }

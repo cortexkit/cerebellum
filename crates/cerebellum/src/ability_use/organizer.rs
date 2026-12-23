@@ -4,8 +4,9 @@
 //! path of an Apple Mail command. What they need instead is a build whose
 //! readers and changes both passed a security review, a covering read grant and
 //! the opt-in to changes. Like Mail, they run on a worker that outlives the
-//! call, write one audit row, and record the moment just before anything is
-//! changed, so that a call without that record is known to have changed nothing.
+//! call and write one audit row when they end. A change that is about to be
+//! sent gets a row of its own first (see [`handover`]), so a call without that
+//! row is known to have changed nothing.
 //!
 //! A repeated call key is answered from its record before a call gets here.
 //! The order of the checks matters: whether the Fonso may make changes at all,
@@ -14,13 +15,14 @@
 //! a place that wasn't picked, is refused without saying anything about it.
 
 pub(crate) mod approval;
+mod handover;
 pub(crate) mod reads;
 pub(crate) mod replies;
 
 use std::{
     collections::BTreeSet,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, OnceLock,
     },
 };
@@ -49,7 +51,7 @@ use self::{
     replies::{refused_by_policy, Moment, Refusal, Uncertain},
 };
 use super::{
-    host_command::{self, Outcome},
+    host_command::{self, bind::Bind, Outcome},
     refusal, AbilityVersion, Audit, Call, Failure, InvocationGuard, KeptGrant,
 };
 use crate::{
@@ -65,7 +67,10 @@ use crate::{
     ability_helper::change_turn::{
         ChangeDeadline, ChangeStop, ChangeTurns, FrameError, InspectFrame,
     },
+    browser::BrowserPlane,
+    call_context,
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
+    journal::JournalIdentity,
     management::ManagementPlane,
     organizer_wording::preview::{Preview, PreviewError},
     CancelHandle, Planes, TerminalArbiter,
@@ -153,6 +158,13 @@ pub(super) async fn invoke(
 
     let header = &call.frame.header;
     let review_id = Arc::default();
+    let gave_approval = Arc::new(AtomicBool::new(false));
+    let mut row = audit.resolved.clone().unwrap_or_else(|| json!({}));
+    row["operation"] = json!(action);
+    row["place"] = json!(change.place());
+    if let Some(existing) = change.existing() {
+        row["item"] = json!(existing.id);
+    }
     let admission = Admission {
         management: Arc::clone(&call.planes.management),
         terminal: Arc::clone(&call.gate),
@@ -160,6 +172,7 @@ pub(super) async fn invoke(
         action: action.to_owned(),
         input,
         grant,
+        stamp,
         attempt,
         reads,
         deadline: ChangeDeadline::new(deadline),
@@ -169,11 +182,26 @@ pub(super) async fn invoke(
         desk: Arc::clone(&call.planes.consent),
         live: crate::consent_drain::live_call(call.frame, call.facts, call.planes).ok(),
         review_id: Arc::clone(&review_id),
+        gave_approval: Arc::clone(&gave_approval),
+        route: Route {
+            bind: Bind::new(call),
+            address: (header.channel, header.epoch),
+            in_flight: call_context::ROUTE_GUARD.try_with(Arc::clone).ok(),
+        },
+        journal: Journal {
+            browser: Arc::clone(&call.planes.browser),
+            identity: super::audit_identity(call.facts),
+            row,
+        },
     };
     // The worker can outlive the call, which must still count as running when
     // the Fonso is moved to another computer.
     let running = call.planes.agent_data.extend_call(call.facts);
-    let lost = Outcome::ChangeUncertain(Uncertain::new(change.operation()));
+    let operation = change.operation();
+    let lost = move || {
+        let lost_approval = gave_approval.load(Ordering::Acquire);
+        Outcome::ChangeUncertain(Uncertain::new(operation).with_lost_approval(lost_approval))
+    };
     host_command::run_worker(call, &guard, audit, Some(review_id), lost, async move {
         let _running = running;
         match admission.decide(change).await {
@@ -284,10 +312,6 @@ impl Permission {
 
 /// A change whose Fonso may make changes. It stays bound to the opt-in it
 /// started under, so turning changes off and on again refuses it.
-#[allow(
-    dead_code,
-    reason = "The step that shows the card and sends the `apply` will read all of it"
-)]
 pub(crate) struct Admission {
     management: Arc<ManagementPlane>,
     pub(crate) terminal: Arc<TerminalArbiter>,
@@ -296,6 +320,7 @@ pub(crate) struct Admission {
     /// The decoded input as the Fonso sent it, for the helper's own decoding.
     input: Value,
     grant: GrantRow,
+    stamp: super::Stamp,
     pub(crate) attempt: Attempt,
     pub(crate) reads: Reads,
     deadline: ChangeDeadline,
@@ -308,14 +333,31 @@ pub(crate) struct Admission {
     /// The random id of the card, set once it is filed. The journal entry
     /// about this call names it.
     review_id: Arc<OnceLock<String>>,
+    /// The person chose to always allow changes like this one, and that hasn't
+    /// been saved. The answer for a worker that failed says so.
+    gave_approval: Arc<AtomicBool>,
+    route: Route,
+    journal: Journal,
+}
+
+/// The connection the call came over.
+struct Route {
+    bind: Bind,
+    address: (u16, u32),
+    /// Keeps the call counted as running until the change has ended.
+    in_flight: Option<Arc<cerebellum_core::dispatch::InFlightGuard>>,
+}
+
+/// Where the change is recorded just before it is sent.
+struct Journal {
+    browser: Arc<BrowserPlane>,
+    identity: JournalIdentity,
+    /// The operation and opaque ids, never a name or a text.
+    row: Value,
 }
 
 /// A change that needs only its answer, or that a standing rule allows. It is
 /// no permission to save: the final check still has to pass against fresh facts.
-#[allow(
-    dead_code,
-    reason = "The card, the final check and the `apply` will read it"
-)]
 pub(crate) struct Admitted {
     pub(crate) admission: Admission,
     /// Never a refusal.
@@ -414,7 +456,7 @@ impl Admission {
         };
         let expected = expected_result(pending.change(), &inspection).map_err(refuse)?;
         let preview = asks
-            .then(|| preview(pending, &inspection, &expected))
+            .then(|| preview(pending, &inspection, &expected, self.computer()))
             .transpose()?;
         Ok(Admitted {
             admission: self,
@@ -494,31 +536,18 @@ impl Admission {
         &self,
         check: impl FnOnce(&LockedStore<'_, &dyn Fn() -> bool>, &GrantRow) -> Result<T, Refusal>,
     ) -> Result<T, Refusal> {
-        let unavailable = || Refusal::new("changes_unavailable");
-        let (Some(store), Some(grants)) = (
-            &self.management.ability_changes,
-            &self.management.ability_grants,
-        ) else {
-            return Err(unavailable());
-        };
         let live = || !self.terminal.gate.stopped();
-        let live: &dyn Fn() -> bool = &live;
-        // The change store is always locked before the grant store.
-        let changes = store.load(live).map_err(|error| match error {
-            LoadError::Stopped => Refusal::new("cancelled"),
-            LoadError::Unavailable => unavailable(),
-        })?;
-        let grant = grants
-            .snapshot(&self.grant.agent_id, &self.grant.ability)
-            .map_err(|_| unavailable())?
-            .row;
-        changes
-            .recheck_attempt(&self.attempt, grant.as_ref())
-            .map_err(|refused| match refused {
-                AttemptRefusal::Withdrawn => Refusal::new("withdrawn"),
-                AttemptRefusal::Unavailable => unavailable(),
-            })?;
-        check(&changes, &grant.ok_or(Refusal::new("withdrawn"))?)
+        let (changes, grant) = lock_permitted(&self.management, &self.grant, &self.attempt, &live)?;
+        check(&changes, &grant)
+    }
+
+    /// The name and the time zone of this computer, for the card.
+    fn computer(&self) -> (Option<String>, Option<String>) {
+        #[cfg(test)]
+        if let Some((name, zone)) = self.management.ability_access_fixture.computer {
+            return (Some(name.into()), Some(zone.into()));
+        }
+        this_computer()
     }
 
     /// Let the helper look for the item, or for the place of a create. It gets
@@ -531,34 +560,87 @@ impl Admission {
         if Instant::now() >= self.deadline.last_start() {
             return Err(Refusal::new("expired"));
         }
-        let request = PimChangeRequest::Inspect {
-            token,
-            op: self.action.clone(),
-            args: self.input.clone(),
-            scope: json!({token.info().scope_key: picks}),
-        };
-        let frame = InspectFrame::new(&request).map_err(|error| {
-            Refusal::new(match error {
-                FrameError::TooLarge => "preview_too_large",
-                FrameError::Invalid => "internal_error",
-            })
-        })?;
+        let frame = self.inspect_frame(token, picks)?;
         let reply = self
             .turns
             .inspect(&frame, self.deadline, &self.terminal)
             .await
-            .map_err(|stop| {
-                Refusal::new(match stop {
-                    ChangeStop::Cancelled => "cancelled",
-                    ChangeStop::Expired => "expired",
-                    ChangeStop::HelperUnavailable => "helper_unavailable",
-                })
-            })?;
-        match reply {
-            InspectReply::Inspected { inspection } => Ok(inspection),
-            InspectReply::Refused { code } => Err(refused_by_helper(code)),
+            .map_err(|stop| self.stopped_by(stop))?;
+        read(reply)
+    }
+
+    fn inspect_frame(
+        &self,
+        token: Token,
+        picks: &BTreeSet<String>,
+    ) -> Result<InspectFrame, Refusal> {
+        InspectFrame::new(&PimChangeRequest::Inspect {
+            token,
+            op: self.action.clone(),
+            args: self.input.clone(),
+            scope: json!({token.info().scope_key: picks}),
+        })
+        .map_err(refused_frame)
+    }
+
+    fn stopped_by(&self, stop: ChangeStop) -> Refusal {
+        match stop {
+            ChangeStop::Cancelled => self.stopped(),
+            ChangeStop::Expired => Refusal::new("expired"),
+            ChangeStop::HelperUnavailable => Refusal::new("helper_unavailable"),
         }
     }
+}
+
+fn read(reply: InspectReply) -> Result<Box<Inspection>, Refusal> {
+    match reply {
+        InspectReply::Inspected { inspection } => Ok(inspection),
+        InspectReply::Refused { code } => Err(refused_by_helper(code)),
+    }
+}
+
+fn refused_frame(error: FrameError) -> Refusal {
+    Refusal::new(match error {
+        FrameError::TooLarge => "preview_too_large",
+        FrameError::Invalid => "internal_error",
+    })
+}
+
+type Live<'a> = &'a dyn Fn() -> bool;
+
+/// Lock the change store while the opt-in the attempt started under still
+/// holds. Also returns the grant row stored now.
+fn lock_permitted<'a>(
+    management: &'a ManagementPlane,
+    grant: &GrantRow,
+    attempt: &Attempt,
+    live: Live<'a>,
+) -> Result<(LockedStore<'a, Live<'a>>, GrantRow), Refusal> {
+    let unavailable = || Refusal::new("changes_unavailable");
+    let (Some(store), Some(grants)) = (&management.ability_changes, &management.ability_grants)
+    else {
+        return Err(unavailable());
+    };
+    // The change store is always locked before the grant store.
+    let changes = store.load(live).map_err(|error| match error {
+        LoadError::Stopped => Refusal::new("cancelled"),
+        LoadError::Unavailable => unavailable(),
+    })?;
+    let grant = grants
+        .snapshot(&grant.agent_id, &grant.ability)
+        .map_err(|_| unavailable())?
+        .row;
+    changes
+        .recheck_attempt(attempt, grant.as_ref())
+        .map_err(refused_attempt)?;
+    Ok((changes, grant.ok_or(Refusal::new("withdrawn"))?))
+}
+
+fn refused_attempt(refused: AttemptRefusal) -> Refusal {
+    Refusal::new(match refused {
+        AttemptRefusal::Withdrawn => "withdrawn",
+        AttemptRefusal::Unavailable => "changes_unavailable",
+    })
 }
 
 fn rule_rows(rules: &[&Rule]) -> Vec<RuleRow> {
@@ -577,8 +659,8 @@ fn preview(
     pending: &Pending,
     inspection: &Inspection,
     expected: &ExpectedResult,
+    (computer, zone): (Option<String>, Option<String>),
 ) -> Result<String, Refusal> {
-    let (computer, zone) = this_computer();
     let preview = Preview {
         change: pending.change(),
         inspection,
@@ -632,12 +714,6 @@ fn refused_by_helper(code: ChangeRefusal) -> Refusal {
     })
 }
 
-/// Continues with an admitted change. Nothing can save yet, so it is refused
-/// before the person is asked, and nothing is changed.
-///
-/// What is still missing goes here: first check the size of the complete
-/// `apply`, then [`Admitted::ask`], then take the change turn and read the item
-/// again for [`approval::Approved::finalize`].
 async fn finish(admitted: Admitted) -> Outcome {
     #[cfg(test)]
     if let Some(finish) = admitted
@@ -649,6 +725,5 @@ async fn finish(admitted: Admitted) -> Outcome {
     {
         return finish(admitted).await;
     }
-    drop(admitted);
-    Outcome::ChangeRefused(Refusal::new("changes_unavailable"))
+    handover::finish(admitted).await
 }

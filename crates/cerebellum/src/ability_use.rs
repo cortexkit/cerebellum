@@ -884,6 +884,30 @@ struct Audit {
     setup_feature: Option<crate::permission_setup::Feature>,
 }
 
+/// A journal row about one ability call.
+fn journal_row(identity: JournalIdentity, mut detail: Value, outcome: &str) -> JournalEntry {
+    detail["event"] = json!(crate::flat_tools::ABILITY_USE);
+    detail["outcome"] = json!(outcome);
+    JournalEntry {
+        format_version: crate::journal::FORMAT_VERSION.into(),
+        sequence: 0,
+        phase: Phase::PolicyEvent,
+        identity,
+        capability: None,
+        intent_redacted: None,
+        requested_severity: None,
+        effective_severity: None,
+        grant_decision: GrantDecision::not_reached(),
+        governing_observation: GoverningObservation::observation_not_required(),
+        action: None,
+        locator: None,
+        snapshot_ids: Vec::new(),
+        outcome: None,
+        payload: None,
+        detail: Some(detail),
+    }
+}
+
 fn audit_identity(facts: &AcceptedBindFacts) -> JournalIdentity {
     JournalIdentity {
         principal: crate::principal_label(&facts.principal),
@@ -931,30 +955,11 @@ impl Audit {
         if self.residual_message {
             detail["residual_message"] = json!(true);
         }
-        detail["event"] = json!(crate::flat_tools::ABILITY_USE);
-        detail["outcome"] = json!(outcome);
         detail["duration_ms"] = json!(started.elapsed().as_millis() as u64);
         browser
             .with_ability_journal(|store| {
                 let Some(store) = store else { return Ok(()) };
-                store.commit_policy_event(JournalEntry {
-                    format_version: crate::journal::FORMAT_VERSION.into(),
-                    sequence: 0,
-                    phase: Phase::PolicyEvent,
-                    identity,
-                    capability: None,
-                    intent_redacted: None,
-                    requested_severity: None,
-                    effective_severity: None,
-                    grant_decision: GrantDecision::not_reached(),
-                    governing_observation: GoverningObservation::observation_not_required(),
-                    action: None,
-                    locator: None,
-                    snapshot_ids: Vec::new(),
-                    outcome: None,
-                    payload: None,
-                    detail: Some(detail),
-                })
+                store.commit_policy_event(journal_row(identity, detail, outcome))
             })
             .await
     }

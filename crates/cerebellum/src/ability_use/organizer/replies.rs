@@ -197,6 +197,15 @@ impl Uncertain {
         }
     }
 
+    /// The same after an answer that included a standing approval, if
+    /// `answered` says so.
+    pub(super) fn with_lost_approval(self, answered: bool) -> Self {
+        Self {
+            approval_lost: answered,
+            ..self
+        }
+    }
+
     pub(crate) fn reply(self) -> Value {
         use Operation::*;
         let message = match self.operation {
@@ -220,10 +229,6 @@ impl Uncertain {
 
 /// How the call ends once its `apply` was sent. A standing approval can only
 /// have been saved after `Done`.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "The step that sends the `apply` will need it")
-)]
 pub(crate) fn applied(
     operation: Operation,
     outcome: ApplyOutcome,

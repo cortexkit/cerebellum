@@ -61,10 +61,6 @@ impl Reads {
     }
 
     /// The Fonso and the ability of the grant.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "The step that sends the `apply` will need it")
-    )]
     pub(super) fn grant(&self) -> (&str, &str) {
         (&self.grant.0, &self.grant.1)
     }
@@ -90,10 +86,6 @@ impl Reads {
 
     /// The new revision of an item that was just changed, so that the next
     /// change to it needs no new read. A deletion has none.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "The step that sends the `apply` will call it")
-    )]
     pub(crate) fn record_saved(&self, place: &str, outcome: &ApplyOutcome) {
         let ApplyOutcome::Done {
             id,

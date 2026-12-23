@@ -5,12 +5,11 @@
 //! saved twice. A standing approval is saved only by [`Completion::applied`],
 //! and only for a change that was made. Every way out after an answer that
 //! included one says when it wasn't saved.
-#![cfg_attr(
-    not(test),
-    allow(dead_code, reason = "The step that sends the `apply` will call it")
-)]
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use cerebellum_ability::{
     changes::{
@@ -130,7 +129,10 @@ impl Admission {
         // The card already accepted only a choice that was on it.
         let choice = match answer.choice.as_str() {
             ONCE => Choice::Once,
-            ALWAYS if always => Choice::Always,
+            ALWAYS if always => {
+                self.gave_approval.store(true, Ordering::Release);
+                Choice::Always
+            }
             _ => return Err(Refusal::new("consent_unavailable")),
         };
         let _ = answer.accepted.send(());
@@ -160,11 +162,11 @@ impl Admission {
         }
     }
 
-    fn stopped(&self) -> Refusal {
+    pub(super) fn stopped(&self) -> Refusal {
         Refusal::new(self.stop_code().unwrap_or("cancelled"))
     }
 
-    fn stop_code(&self) -> Option<&'static str> {
+    pub(super) fn stop_code(&self) -> Option<&'static str> {
         use crate::TerminalCause;
         match self.terminal.stop_cause() {
             Some(TerminalCause::Deadline) => Some("expired"),
@@ -336,6 +338,7 @@ impl Approved {
             operation,
             place,
             save,
+            gave_approval: Arc::clone(&admission.gave_approval),
         };
         Ok(Finalized {
             admission,
@@ -420,6 +423,7 @@ pub(crate) struct Completion {
     place: String,
     /// Set when the person chose to always allow changes like this one.
     save: Option<RuleToSave>,
+    gave_approval: Arc<AtomicBool>,
 }
 
 /// Bound to the opt-in the change started under. It is never saved under a
@@ -475,6 +479,9 @@ impl Completion {
             expect,
             labels,
         } = save;
+        // From here on the rule may be saved, so an answer for a worker that
+        // failed must no longer say that it wasn't.
+        self.gave_approval.store(false, Ordering::Release);
         let computer = key.caller().computer.clone();
         let now = crate::wall_clock_ms();
         match changes.save_rule(&grant, &computer, &key, expect, labels, now) {
