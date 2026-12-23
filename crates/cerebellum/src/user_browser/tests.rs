@@ -3,6 +3,7 @@ use super::*;
 pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
+mod recorded_contracts;
 mod redraw_on_focus;
 mod refusal_texts;
 mod release_tab;
@@ -257,6 +258,9 @@ pub(crate) struct DoubleState {
     /// nothing (an extension older than the handshake), and `Some(Some(n))`
     /// stamps `n`.
     extension_revision: Option<Option<u64>>,
+    /// The double's own revision, named in status by an extension whose stamp
+    /// may be lower.
+    installed_revision: Option<u64>,
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
@@ -788,7 +792,11 @@ fn execute(
     let name = command["action"].as_str().unwrap();
     if name == "status" {
         let tabs: Vec<_> = state.tabs.iter().filter(|(_, tab)| tab.group && (tab.owner == Some(route) || (tab.owner.is_none() && tab.handed))).map(|(handle, tab)| json!({"tab":handle,"claimed":tab.owner == Some(route),"handed":tab.handed,"interaction_epoch":tab.interaction})).map(|row| status_site::with_site(&state.status_sites, row)).collect();
-        return Ok((json!({"tabs":tabs,"connection_epoch":epoch}), false));
+        let mut status = json!({"tabs":tabs,"connection_epoch":epoch});
+        if let Some(installed) = state.installed_revision {
+            status["installed_revision"] = json!(installed);
+        }
+        return Ok((status, false));
     }
     if name == "close" {
         release_double(state, route);
@@ -4975,7 +4983,7 @@ fn assert_outdated(reply: &Value, found: Value) {
         reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("Ask the person to reload it in chrome://extensions"),
+            .contains("open chrome://extensions, turn on Developer mode and press Update"),
         "{reply}"
     );
     assert_eq!(reply["detail"]["extension_revision"], found, "{reply}");
@@ -5048,6 +5056,40 @@ async fn status_reports_an_outdated_or_newer_extension_before_any_action() {
     // Status names the revision of the extension copy Chrome is running.
     assert_eq!(reply["extension_revision"], EXTENSION_REVISION, "{reply}");
     assert!(crate::browser::validate_user_browser_result("status", &reply).is_ok());
+}
+
+#[tokio::test]
+async fn status_shows_the_installed_revision_but_checks_use_the_stamped_one() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let (page, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let status = json!({"browser":"user","action":"status"});
+    let click = click(&tab, &page, &reference(&page, "Go"));
+
+    // A newer extension stamps this service's revision and works as before.
+    fixture.state.lock().unwrap().installed_revision = Some(EXTENSION_REVISION + 5);
+    let (reply, _) = fixture.call(1, status.clone(), "allow_30m").await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(
+        reply["extension_revision"],
+        EXTENSION_REVISION + 5,
+        "{reply}"
+    );
+    assert!(reply.get("installed_revision").is_none(), "{reply}");
+    assert!(crate::browser::validate_user_browser_result("status", &reply).is_ok());
+
+    // One that stamps a revision below what a click needs gets no click, however
+    // new it says it is.
+    fixture.state.lock().unwrap().extension_revision =
+        Some(Some(NAVIGATION_GUARD_MIN_REVISION - 1));
+    let (reply, _) = fixture.call(1, click, "allow_30m").await;
+    assert_eq!(reply["reason"], "extension_outdated", "{reply}");
+    assert_eq!(
+        reply["detail"]["extension_revision"],
+        NAVIGATION_GUARD_MIN_REVISION - 1,
+        "{reply}"
+    );
+    assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
 
 #[tokio::test]

@@ -28,6 +28,7 @@ async function native(t) {
   bridge.connect();
   const port = f.chrome.ports.at(-1);
   port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch: 50 });
+  port.onMessage.emit({ type: "relay", message: { id: 0, epoch: 50, body: { type: "contract", revision: EXTENSION_REVISION } } });
   await f.run({ version: 2, action: "claim_tab", tab: f.record.handle });
   t.after(async () => { bridge.drop(); await bridge.disconnecting; });
   const send = (id, body, epoch = 50, to = port) => to.onMessage.emit({ type: "relay", message: { id, epoch, body } });
@@ -493,8 +494,9 @@ test("native bridge answers the native host's own frames for a first open_tab wi
   t.after(async () => { bridge.drop(); await bridge.disconnecting; });
   let disconnected = false;
   port.onDisconnect.addListener(() => { disconnected = true; });
-  const [accepted, attach, dispatch] = hostWire.host_to_extension;
+  const [accepted, contract, attach, dispatch] = hostWire.host_to_extension;
   port.onMessage.emit(accepted);
+  port.onMessage.emit(contract);
   port.onMessage.emit(attach);
   await waitBody(port, "attached", 1);
   port.onMessage.emit(dispatch);
@@ -506,8 +508,8 @@ test("native bridge answers the native host's own frames for a first open_tab wi
   assert.equal(completed.result.connection_epoch, hostWire.epoch);
 });
 
-// Cerebellum refuses any reply whose contract revision is missing or differs
-// from its own, so every terminal reply shape must carry it.
+// Cerebellum refuses any reply whose contract revision is missing or too low for
+// the operation, so every terminal reply shape must carry it.
 test("completed, chunked and refused replies all carry the contract revision", async t => {
   const f = await native(t);
   assert.ok(Number.isSafeInteger(EXTENSION_REVISION) && EXTENSION_REVISION > 0);
