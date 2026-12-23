@@ -200,7 +200,7 @@ impl Watched {
             Box::new(calls.clone()),
             crate::wall_clock_ms(),
         ));
-        rig.shows_complete_texts(true);
+        rig.approval_features(true, true);
         Self {
             rig,
             calls,
