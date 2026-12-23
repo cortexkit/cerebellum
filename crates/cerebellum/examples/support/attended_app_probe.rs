@@ -618,6 +618,12 @@ fn confirmed_at(timing: &cerebellum::desk_probe::FrontingTiming) -> Option<Insta
     Some(timing.front_requested_at? + Duration::from_secs_f64(timing.confirmed_front_ms? / 1000.0))
 }
 
+/// Whether a click was sent and finished. A click that was refused or failed
+/// has a time too, so the times alone don't say that one was made.
+fn clicked(reply: &Value) -> bool {
+    reply["outcome"] == "completed"
+}
+
 pub(super) async fn takeover_timing<F: Future<Output = Value>>(
     pid: u32,
     safe_to_start: impl Fn() -> bool,
@@ -651,6 +657,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         })
     );
     let mut measured = 0;
+    let mut all_clicked = clicked(&cold);
     for delay_ms in [280_u64, 500, 750] {
         if !safe_to_start() || !clear(&held_input()) {
             eprintln!(
@@ -697,6 +704,7 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
             })
         );
         measured += usize::from(click_ms <= delay_ms as f64 + 50.0);
+        all_clicked &= clicked(&click);
         tokio::time::sleep(QUIET).await;
         let _ = take_timing(pid);
         let _ = marker_ends();
@@ -705,7 +713,10 @@ pub(super) async fn takeover_timing<F: Future<Output = Value>>(
         "RECORD takeover_summary confirmed_cold={} timed_clicks={measured}/3",
         front_ms.is_some()
     );
-    if safe_to_start() && clear(&held_input()) && front_ms.is_some() && measured == 3 {
+    if !all_clicked {
+        eprintln!("FAIL a takeover click did not complete; its record above has the outcome");
+        1
+    } else if safe_to_start() && clear(&held_input()) && front_ms.is_some() && measured == 3 {
         0
     } else {
         2
@@ -793,6 +804,19 @@ mod tests {
             );
         }
         assert!(!cancelled_midstream(&json!({"outcome": "cancelled"}), 3));
+    }
+
+    #[test]
+    fn only_a_completed_click_counts_as_one() {
+        for (outcome, expected) in [
+            ("completed", true),
+            ("dispatch_failed", false),
+            ("not_idle", false),
+            ("restore_failed", false),
+        ] {
+            assert_eq!(clicked(&json!({"outcome": outcome})), expected, "{outcome}");
+        }
+        assert!(!clicked(&json!({})));
     }
 
     #[test]
