@@ -23,6 +23,10 @@ pub(in crate::platform::windows) struct HookReading {
     pub extra_info: ExtraInfo,
     pub point: Option<(i32, i32)>,
     pub tick: u32,
+    /// When the hook got it, since the observer started.
+    pub at_ms: u32,
+    /// How long after Windows stamped it that was.
+    pub late_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,8 @@ struct Sample {
     extra_info: ExtraInfo,
     point_delta: Option<(i64, i64)>,
     tick_delta_ms: Option<u32>,
+    at_ms: u32,
+    late_ms: u32,
     used_as: Use,
 }
 
@@ -92,6 +98,8 @@ impl HookEvents {
                 extra_info: event.extra_info,
                 point_delta,
                 tick_delta_ms,
+                at_ms: event.at_ms,
+                late_ms: event.late_ms,
                 used_as,
             });
         }
@@ -116,12 +124,12 @@ impl HookEvents {
             };
             let Sample {
                 hook, message, injected, lower_integrity_injected, extra_info,
-                point_delta, tick_delta_ms, ..
+                point_delta, tick_delta_ms, at_ms, late_ms, ..
             } = sample;
             format!(
                 "use={used_as:?} hook={hook:?} message={message:#06x} injected={injected} \
                  lower_integrity_injected={lower_integrity_injected} dwExtraInfo={extra_info:?} \
-                 point_delta={point_delta:?} tick_delta_ms={tick_delta_ms:?} consumed_phase={phase:?}"
+                 point_delta={point_delta:?} tick_delta_ms={tick_delta_ms:?} at_ms={at_ms} late_ms={late_ms} consumed_phase={phase:?}"
             )
         })
     }
@@ -142,6 +150,8 @@ mod tests {
             extra_info: ExtraInfo::OurTag,
             point: Some(point),
             tick,
+            at_ms: 7,
+            late_ms: 3,
         };
         events.observe(mouse((684, -231), u32::MAX - 2, true), Some(Use::MouseEcho));
         events.observe(mouse((682, -229), 0, true), None);
@@ -155,6 +165,8 @@ mod tests {
                 extra_info: ExtraInfo::Other,
                 point: None,
                 tick: 6,
+                at_ms: 7,
+                late_ms: 3,
             },
             Some(Use::Person),
         );
@@ -167,6 +179,8 @@ mod tests {
                 extra_info: ExtraInfo::OurTag,
                 point: None,
                 tick: 10,
+                at_ms: 7,
+                late_ms: 3,
             },
             Some(Use::MarkerEcho),
         );
@@ -180,10 +194,10 @@ mod tests {
 
         let lines: Vec<_> = events.lines(Some("heartbeat_echo"), false).collect();
         assert_eq!(lines.len(), 5);
-        assert_eq!(lines[0], "use=MouseEcho hook=Mouse message=0x0200 injected=true lower_integrity_injected=false dwExtraInfo=OurTag point_delta=None tick_delta_ms=None consumed_phase=None");
-        assert_eq!(lines[1], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=OurTag point_delta=Some((-2, 3)) tick_delta_ms=Some(2) consumed_phase=Some(\"heartbeat_echo\")");
-        assert_eq!(lines[2], "use=Person hook=Keyboard message=0x0101 injected=true lower_integrity_injected=true dwExtraInfo=Other point_delta=None tick_delta_ms=Some(4) consumed_phase=None");
-        assert_eq!(lines[4], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=Unset point_delta=Some((0, 0)) tick_delta_ms=Some(2) consumed_phase=None");
+        assert_eq!(lines[0], "use=MouseEcho hook=Mouse message=0x0200 injected=true lower_integrity_injected=false dwExtraInfo=OurTag point_delta=None tick_delta_ms=None at_ms=7 late_ms=3 consumed_phase=None");
+        assert_eq!(lines[1], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=OurTag point_delta=Some((-2, 3)) tick_delta_ms=Some(2) at_ms=7 late_ms=3 consumed_phase=Some(\"heartbeat_echo\")");
+        assert_eq!(lines[2], "use=Person hook=Keyboard message=0x0101 injected=true lower_integrity_injected=true dwExtraInfo=Other point_delta=None tick_delta_ms=Some(4) at_ms=7 late_ms=3 consumed_phase=None");
+        assert_eq!(lines[4], "use=Person hook=Mouse message=0x0200 injected=false lower_integrity_injected=false dwExtraInfo=Unset point_delta=Some((0, 0)) tick_delta_ms=Some(2) at_ms=7 late_ms=3 consumed_phase=None");
     }
 
     #[test]
@@ -198,6 +212,8 @@ mod tests {
                 extra_info: ExtraInfo::Other,
                 point: Some((100, 100)),
                 tick: 1,
+                at_ms: 7,
+                late_ms: 3,
             },
             Some(Use::MouseEchoPending),
         );

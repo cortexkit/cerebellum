@@ -487,7 +487,16 @@ impl Transport for Native<'_> {
             } else {
                 self.stopped()?;
             }
-            let (event, echo) = self.prepare(step, held, release)?;
+            let _preparing = Instant::now();
+            let prepared = self.prepare(step, held, release);
+            cerebellum_windows::desk_note!(
+                "pointer.prepare",
+                "took={:?} left={:?} refused={:?}",
+                _preparing.elapsed(),
+                self.deadline.saturating_duration_since(Instant::now()),
+                prepared.as_ref().err()
+            );
+            let (event, echo) = prepared?;
             if release {
                 if self.observer.lost() {
                     return Err(Stop::Observer);
@@ -512,6 +521,15 @@ impl Transport for Native<'_> {
         };
         let before = self.observer.counts();
         let sent = self.observer.post_pointer(event, echo);
+        cerebellum_windows::desk_note!(
+            "pointer.sent",
+            "accepted={sent} echoes_at_return={:?} person={}",
+            {
+                let now = self.observer.counts();
+                (now.0 - before.0, now.1 - before.1)
+            },
+            self.observer.person()
+        );
         let submitted = sent != 0;
         if sent != 2 {
             return Post {
@@ -540,6 +558,14 @@ impl Transport for Native<'_> {
         } else {
             Ok(())
         };
+        cerebellum_windows::desk_note!(
+            "pointer.end",
+            "fenced={fenced} passed={} at_the_point={} route_changed={} person={} result={result:?}",
+            self.observer.pointer_passed(),
+            cursor_position().ok() == Some(echo.point),
+            self.observer.route_changed(),
+            self.observer.person()
+        );
         Post {
             submitted,
             passed_hook: self.observer.pointer_passed(),

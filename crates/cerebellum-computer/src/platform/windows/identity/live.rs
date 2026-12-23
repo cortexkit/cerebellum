@@ -498,15 +498,69 @@ impl ImageHash {
         check_hash_deadline(&mut has_time)?;
         read_fact(reader.seek(SeekFrom::Start(self.offset)))?;
         let mut buf = [0; 64 * 1024];
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        let mut pace = HashPace::from(self.offset);
         while self.offset < len {
             check_hash_deadline(&mut has_time)?;
             let count = (len - self.offset).min(buf.len() as u64) as usize;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            let began = Instant::now();
             read_fact(reader.read_exact(&mut buf[..count]))?;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            let read = began.elapsed();
             self.digest.update(&buf[..count]);
             self.offset += count as u64;
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            pace.note(self.offset, read, began.elapsed() - read);
         }
         check_hash_deadline(&mut has_time)?;
         Ok(self.digest.clone().finalize().into())
+    }
+}
+
+/// Where the time of hashing a program file goes: into reading it from the
+/// disk, or into the hash itself. Noted however the reading ends.
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+struct HashPace {
+    from: u64,
+    to: u64,
+    reads: std::time::Duration,
+    slowest_read: std::time::Duration,
+    hashing: std::time::Duration,
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+impl HashPace {
+    fn from(offset: u64) -> Self {
+        Self {
+            from: offset,
+            to: offset,
+            reads: Default::default(),
+            slowest_read: Default::default(),
+            hashing: Default::default(),
+        }
+    }
+
+    fn note(&mut self, to: u64, read: std::time::Duration, hashing: std::time::Duration) {
+        self.to = to;
+        self.reads += read;
+        self.slowest_read = self.slowest_read.max(read);
+        self.hashing += hashing;
+    }
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+impl Drop for HashPace {
+    fn drop(&mut self) {
+        desk_note!(
+            "image.hash.pace",
+            "bytes={}..{} reads={:?} slowest_read={:?} hashing={:?}",
+            self.from,
+            self.to,
+            self.reads,
+            self.slowest_read,
+            self.hashing
+        );
     }
 }
 

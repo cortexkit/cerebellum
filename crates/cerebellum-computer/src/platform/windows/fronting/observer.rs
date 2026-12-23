@@ -164,6 +164,13 @@ impl Record {
         }
     }
 
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    fn desk_route(&self, what: &'static str, age_ms: u32) {
+        if let Some(desk) = &self.desk {
+            let _ = desk.route.set((what, age_ms));
+        }
+    }
+
     fn hold_untagged_move(&self, event: RawInputEvent) -> bool {
         let RawInputEvent::Mouse {
             message: WM_MOUSEMOVE,
@@ -233,6 +240,8 @@ impl Record {
             && foreground != 0
             && foreground_window_number() == Some(foreground);
         if !matches {
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            self.desk_route("pointer_event_differs", 0);
             self.route_changed.store(true, Release);
         }
         let pass = matches
@@ -339,6 +348,8 @@ impl Record {
                     let hwnd = self.route_hwnd.load(Acquire);
                     let same_window = hwnd != 0 && foreground_window_number() == Some(hwnd);
                     if !same_window {
+                        #[cfg(all(feature = "desk-probe", debug_assertions))]
+                        self.desk_route("key_at_another_window", 0);
                         self.route_changed.store(true, Release);
                     }
                     let may_press = same_window
@@ -381,9 +392,17 @@ impl Record {
                 true
             }
             RawInputEvent::Foreground { event_tick } | RawInputEvent::Focus { event_tick } => {
-                if self.watching_route.load(Acquire)
-                    && event_tick.wrapping_sub(self.route_start.load(Relaxed)) < (1 << 31)
-                {
+                let age = event_tick.wrapping_sub(self.route_start.load(Relaxed));
+                if self.watching_route.load(Acquire) && age < (1 << 31) {
+                    #[cfg(all(feature = "desk-probe", debug_assertions))]
+                    self.desk_route(
+                        if matches!(event, RawInputEvent::Focus { .. }) {
+                            "focus_event"
+                        } else {
+                            "foreground_event"
+                        },
+                        age,
+                    );
                     self.route_changed.store(true, Release);
                 }
                 false
@@ -496,6 +515,13 @@ impl NativeObserver {
         let idle = persons_idle(user_idle, idle_since(persons_last_input(last_input)));
         // Mouse buttons use virtual keys 1–6. Reserved keys read as up.
         let held_at_start = (1..=254).any(async_key_down);
+        cerebellum_windows::desk_note!(
+            "input_observer.start",
+            "windows_idle={:?} without_our_marker={:?} persons_idle={idle:?} raw_input_idle={:?} held={held_at_start} touches={touches_at_start}",
+            idle_since(last_input),
+            idle_since(persons_last_input(last_input)),
+            idle_since(cerebellum_windows::last_raw_input_tick())
+        );
         Some(Arc::new(Self {
             record,
             #[cfg(not(test))]
@@ -871,6 +897,7 @@ impl Drop for NativeObserver {
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         if let Some(desk) = &self.record.desk {
             desk.finish(
+                self.counts(),
                 self.record.callback_slow.load(Acquire),
                 self.record.pace.slowest(),
                 self.lost(),

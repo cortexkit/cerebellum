@@ -120,7 +120,14 @@ impl Desktop for NativeDesktop {
         window.safe_integrity()
     }
     fn activate(&self, window: &Binding) -> bool {
-        set_foreground_window(window.number)
+        let accepted = set_foreground_window(window.number);
+        cerebellum_windows::desk_note!(
+            "front.request",
+            "persons_window={} accepted={accepted} in_front_after={}",
+            window.number == self.previous.number,
+            foreground_window_number() == Some(window.number)
+        );
+        accepted
     }
     fn target_ready(&self, window: &Binding) -> bool {
         window.current(self.check_deadline())

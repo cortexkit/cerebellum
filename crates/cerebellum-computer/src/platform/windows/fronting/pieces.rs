@@ -394,15 +394,23 @@ pub fn desk_leave_down(action: &SyntheticAction) -> bool {
 }
 
 fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {
-    input_focus(
+    let _began = Instant::now();
+    let focus = input_focus(
         target.pid(),
         target.target_start,
         target.number,
         target.proof.clone(),
         text.then_some(WINDOWS_CARET_READ_MAX_UTF16),
         end,
-    )
-    .map_err(|error| match error {
+    );
+    cerebellum_windows::desk_note!(
+        "input_focus.read",
+        "took={:?} left={:?} with_caret={text} error={:?}",
+        _began.elapsed(),
+        end.saturating_duration_since(Instant::now()),
+        focus.as_ref().err()
+    );
+    focus.map_err(|error| match error {
         ReadError::Unsupported => "secure_field_focused",
         ReadError::Bound => "caret_too_long",
         _ => "focus_unreadable",
@@ -512,20 +520,24 @@ impl Input {
                 observer,
                 bound: &bound,
                 text: plan.text,
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                desk: DeskLooks::default(),
             };
-            let (element, focus) = known_field(&app, self.known.as_deref(), bound.end).map_err(
-                |refusal| match refusal {
-                    front_focus::Refusal::Failed(reason) => failure(reason),
-                    front_focus::Refusal::Cancelled => SequencePostFailure {
-                        refusal: ProcessEventRefusal::Cancelled,
-                        ..failure("cancelled")
-                    },
-                    front_focus::Refusal::NotKnown(element) => {
-                        self.found = Some(element);
-                        failure("focus_not_known")
-                    }
+            let found = known_field(&app, self.known.as_deref(), bound.end);
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            app.desk
+                .note(self.known.as_ref().map(Vec::len), found.as_ref().err());
+            let (element, focus) = found.map_err(|refusal| match refusal {
+                front_focus::Refusal::Failed(reason) => failure(reason),
+                front_focus::Refusal::Cancelled => SequencePostFailure {
+                    refusal: ProcessEventRefusal::Cancelled,
+                    ..failure("cancelled")
                 },
-            )?;
+                front_focus::Refusal::NotKnown(element) => {
+                    self.found = Some(element);
+                    failure("focus_not_known")
+                }
+            })?;
             self.found = Some(element);
             self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
         }
@@ -542,6 +554,64 @@ struct InFront<'a> {
     observer: &'a NativeObserver,
     bound: &'a PostBound<'a>,
     text: bool,
+    #[cfg(all(feature = "desk-probe", debug_assertions))]
+    desk: DeskLooks,
+}
+
+/// The looks at the focus of an app that has just come forward.
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+struct DeskLooks {
+    began: Instant,
+    looks: std::cell::Cell<usize>,
+    without_focus: std::cell::Cell<usize>,
+    changes: std::cell::Cell<usize>,
+    last: std::cell::Cell<Option<u32>>,
+    last_change: std::cell::Cell<Option<Duration>>,
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+impl Default for DeskLooks {
+    fn default() -> Self {
+        Self {
+            began: Instant::now(),
+            looks: Default::default(),
+            without_focus: Default::default(),
+            changes: Default::default(),
+            last: Default::default(),
+            last_change: Default::default(),
+        }
+    }
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+impl DeskLooks {
+    fn look(&self, focus: Option<u32>) {
+        self.looks.set(self.looks.get() + 1);
+        if focus.is_none() {
+            self.without_focus.set(self.without_focus.get() + 1);
+        }
+        if self.last.replace(focus) != focus {
+            self.changes.set(self.changes.get() + 1);
+            self.last_change.set(Some(self.began.elapsed()));
+        }
+    }
+
+    fn note(&self, known: Option<usize>, refused: Option<&front_focus::Refusal>) {
+        let refused = refused.map(|refused| match refused {
+            front_focus::Refusal::Failed(reason) => *reason,
+            front_focus::Refusal::Cancelled => "cancelled",
+            front_focus::Refusal::NotKnown(_) => "focus_not_known",
+        });
+        cerebellum_windows::desk_note!(
+            "input_focus.in_front",
+            "took={:?} looks={} without_focus={} changes={} last_change_at={:?} known_fields={known:?} refused={refused:?}",
+            self.began.elapsed(),
+            self.looks.get(),
+            self.without_focus.get(),
+            self.changes.get(),
+            self.last_change.get()
+        );
+    }
 }
 
 impl FrontedApp for InFront<'_> {
@@ -571,7 +641,10 @@ impl FrontedApp for InFront<'_> {
     }
     fn focus_window(&self) -> Option<u32> {
         let (_, thread) = self.target.proof.content_window_and_thread();
-        cerebellum_windows::gui_thread_windows(thread).ok()?.focus
+        let focus = cerebellum_windows::gui_thread_windows(thread).ok()?.focus;
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        self.desk.look(focus);
+        focus
     }
     fn read(&self) -> Result<(ElementHandle, InputFocus), &'static str> {
         let focus = read_focus(self.target, self.text, self.bound.end)?;
@@ -695,7 +768,20 @@ impl Sequence {
             });
         }
         observer.track_route(target.number);
+        let _sending = Instant::now();
         let sent = observer.post(&events);
+        cerebellum_windows::desk_note!(
+            "input_piece.sent",
+            "piece={index} events={} accepted={sent} took={:?} echoes_at_return={:?} person={} left={:?}",
+            events.len(),
+            _sending.elapsed(),
+            {
+                let now = observer.counts();
+                (now.0 - counts.0, now.1 - counts.1)
+            },
+            observer.person(),
+            bound.end.saturating_duration_since(Instant::now())
+        );
         let payload = sent.min(piece.events.len());
         let mut fenced_posts = payload;
         let mut marker_posted = sent == events.len();
@@ -746,6 +832,14 @@ impl Sequence {
             held_state,
             ..failure(reason)
         };
+        cerebellum_windows::desk_note!(
+            "input_piece.fenced",
+            "piece={index} fenced={fenced} all_since_sending={:?} held={held_state:?} route_changed={} person={} lost={}",
+            _sending.elapsed(),
+            observer.route_changed(),
+            observer.person(),
+            observer.lost()
+        );
         // The person comes first: their input also keeps our echoes from
         // coming, and it is the reason that the reply has to name.
         let result = if observer.person() {
@@ -762,6 +856,15 @@ impl Sequence {
             self.confirm_piece(target, observer, &bound, start, piece.text)
                 .map_err(uncertain)
         };
+        cerebellum_windows::desk_note!(
+            "input_piece.end",
+            "piece={index} all_since_sending={:?} left={:?} route_changed={} confirmed={} refused={:?}",
+            _sending.elapsed(),
+            bound.end.saturating_duration_since(Instant::now()),
+            observer.route_changed(),
+            self.confirmed,
+            result.as_ref().err().map(|failure| &failure.refusal)
+        );
         observer.stop_tracking_route();
         if result.is_err() && payload != 0 {
             self.uncertain = Some(index + 1);

@@ -244,6 +244,11 @@ impl PersonInputWatch {
         }
         loop {
             if started.elapsed() > ECHO_WAIT || !self.pump.running() {
+                cerebellum_windows::desk_note!(
+                    "person_watch.marker",
+                    "no echo within {ECHO_WAIT:?} running={}",
+                    self.pump.running()
+                );
                 return None;
             }
             if let Some(tick) = self.pump.echo_tick(marker) {
@@ -251,6 +256,11 @@ impl PersonInputWatch {
                     return None;
                 }
                 OWN_MARKER.echoed();
+                cerebellum_windows::desk_note!(
+                    "person_watch.marker",
+                    "echo after {:?}",
+                    started.elapsed()
+                );
                 let echo = self.instant(tick)?;
                 return foreground_on_default().then_some(echo);
             }

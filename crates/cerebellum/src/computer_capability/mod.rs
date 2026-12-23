@@ -1743,7 +1743,7 @@ where
         #[cfg(windows)]
         let checked_in_front = D::checks_focus_in_front()
             .filter(|_| self.app_state_source.frontmost_pid() != Some(grant.pid));
-        let focus = tokio::task::spawn_blocking(move || {
+        let read_focus = move || {
             if !check_focus {
                 return Ok(None);
             }
@@ -1753,9 +1753,12 @@ where
             }
             let _ax = focus_work.bound_ax();
             keystrokes::read_target_focus(source.as_ref(), &focus_grant)
-        })
-        .await
-        .unwrap_or(Err(keystrokes::FocusRefusal::Unreadable));
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let read_focus = cerebellum_windows::desk_trace::carry(read_focus);
+        let focus = tokio::task::spawn_blocking(read_focus)
+            .await
+            .unwrap_or(Err(keystrokes::FocusRefusal::Unreadable));
         let focus = match focus {
             Ok(focus) => focus,
             Err(refusal) => {
@@ -2247,6 +2250,8 @@ where
         };
         #[cfg(all(target_os = "linux", feature = "desk-probe"))]
         let dispatch = cerebellum_linux::desk_trace::carry(dispatch);
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let dispatch = cerebellum_windows::desk_trace::carry(dispatch);
         let (dispatched, bracket, hooked, mut effects) =
             tokio::task::spawn_blocking(dispatch).await.unwrap_or((
                 Err(DispatchError::Platform),
