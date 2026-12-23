@@ -252,7 +252,7 @@ fn without_a_local_account_nothing_is_created() {
 }
 
 #[test]
-fn a_place_with_something_else_in_it_is_not_removed() {
+fn something_else_in_its_place_is_neither_changed_nor_removed_with_it() {
     for token in TOKENS {
         let world = World::new(contents());
         let mut helper = helper(&world);
@@ -264,6 +264,16 @@ fn a_place_with_something_else_in_it_is_not_removed() {
             _ => contents.contacts[0].groups.push(place[2..].into()),
         });
         let before = world.contents();
+        // Its own place doesn't make somebody else's item its own.
+        let (_, key, _) = keys(token);
+        let item = match token {
+            Token::Calendar => occurrence_id("meeting", 1_804_154_400_000).unwrap(),
+            Token::Reminders => "milk".into(),
+            _ => "ada".into(),
+        };
+        let input = json!({ (key): place, "id": item, "revision": "1" });
+        let deleted = helper.change(token, "delete", input, &[&place]);
+        assert_eq!(deleted, Err(ChangeRefusal::ItemNotFound));
         let refused = json!({"refused": "holds_other_items"});
         assert_eq!(helper.remove_place(token), refused);
         assert_eq!(world.contents(), before);
