@@ -16,6 +16,8 @@ use super::{audit_identity, refusal, Audit, Call, Failure};
 
 #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
 pub(crate) mod mail;
+#[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
+pub(crate) mod preview_card;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the
 // worker marks the dispatch witness that the keyed call record observes.
@@ -77,7 +79,7 @@ pub(crate) enum Outcome {
     ChangeDone(super::organizer::replies::Done),
     /// The change may have been saved.
     #[cfg(any(test, organizer_changes_reviewed))]
-    ChangeUncertain(cerebellum_ability::changes::Operation),
+    ChangeUncertain(super::organizer::replies::Uncertain),
     #[cfg(any(test, organizer_changes_reviewed))]
     ChangeRefused(super::organizer::replies::Refusal),
     /// The call ended with `outcome`, and the text of its email may still be in
@@ -146,9 +148,7 @@ impl Outcome {
             #[cfg(any(test, organizer_changes_reviewed))]
             Self::ChangeDone(done) => (done.reply(), false),
             #[cfg(any(test, organizer_changes_reviewed))]
-            Self::ChangeUncertain(operation) => {
-                (super::organizer::replies::uncertain(operation), false)
-            }
+            Self::ChangeUncertain(uncertain) => (uncertain.reply(), false),
             #[cfg(any(test, organizer_changes_reviewed))]
             Self::ChangeRefused(refusal) => (refusal.reply(), true),
             #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]

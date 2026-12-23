@@ -1696,7 +1696,7 @@ impl TerminalArbiter {
         self.host_command.store(true, Ordering::Release);
     }
 
-    #[cfg(any(mail_command_worker, all(test, app_commands_reviewed)))]
+    #[cfg(any(mail_command_worker, test, organizer_changes_reviewed))]
     pub(crate) fn stop_cause(&self) -> Option<TerminalCause> {
         self.state.lock().unwrap().cause
     }

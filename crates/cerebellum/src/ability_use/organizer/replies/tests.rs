@@ -137,9 +137,13 @@ fn done(operation: Operation, added_alerts: bool) -> ApplyOutcome {
 }
 
 fn reply(operation: Operation, outcome: ApplyOutcome) -> Value {
-    match applied(operation, outcome) {
+    reply_with(operation, outcome, StandingApproval::AsAnswered)
+}
+
+fn reply_with(operation: Operation, outcome: ApplyOutcome, approval: StandingApproval) -> Value {
+    match applied(operation, outcome, approval) {
         Outcome::ChangeDone(done) => done.reply(),
-        Outcome::ChangeUncertain(operation) => uncertain(operation),
+        Outcome::ChangeUncertain(uncertain) => uncertain.reply(),
         Outcome::ChangeRefused(refusal) => refusal.reply(),
         _ => panic!("not the result of a change"),
     }
@@ -217,6 +221,58 @@ fn a_refusal_by_the_helper_is_answered_as_a_refusal() {
     ] {
         let reply = reply(Operation::EventsEdit, ApplyOutcome::Refused(code));
         assert_eq!(reply, Refusal::new(outcome).reply());
+    }
+}
+
+#[test]
+fn every_reply_says_what_became_of_a_standing_approval() {
+    use StandingApproval::{NotSaved, Unconfirmed};
+    let operation = Operation::EventsCreate;
+    let schema = reply_schema(operation);
+    let of = |outcome: ApplyOutcome, approval| reply_with(operation, outcome, approval);
+    let plain = |outcome: ApplyOutcome| reply(operation, outcome);
+    let mut replies = Vec::new();
+    for outcome in [
+        done(operation, false),
+        done(operation, true),
+        ApplyOutcome::Uncertain,
+        ApplyOutcome::Refused(ChangeRefusal::NotSaved),
+    ] {
+        replies.push((
+            plain(outcome.clone()),
+            of(outcome, NotSaved),
+            "It wasn't saved.",
+        ));
+    }
+    let made = done(operation, false);
+    replies.push((
+        plain(made.clone()),
+        of(made, Unconfirmed),
+        "It isn't confirmed that it was saved.",
+    ));
+    for (without, with, says) in replies {
+        let (text, code) = read(&with);
+        // The same text, with the standing approval after it.
+        let (before, code_before) = read(&without);
+        let added = text.strip_prefix(&before).unwrap();
+        assert!(added.contains("standing approval"), "{text}");
+        assert!(added.contains(says), "{text}");
+        assert_eq!(code, code_before);
+        assert_eq!(schema.validate(&with, None), Ok(()), "{with}");
+    }
+    // An answer that included one can be followed by any refusal.
+    for code in REFUSALS.into_iter().chain(["internal_error"]) {
+        let refused = Refusal::new(code).with_lost_approval().reply();
+        assert_eq!(refused["outcome"], code);
+        let (text, error) = read(&refused);
+        assert!(text.starts_with("Nothing was changed. "), "{code}: {text}");
+        assert!(text.ends_with("It wasn't saved."), "{code}: {text}");
+        assert_eq!(error, code);
+        assert_eq!(
+            refused["retryable"],
+            Refusal::new(code).reply()["retryable"],
+            "{code}"
+        );
     }
 }
 

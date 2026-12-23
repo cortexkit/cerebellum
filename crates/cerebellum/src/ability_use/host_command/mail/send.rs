@@ -10,6 +10,7 @@ use std::{
 use tokio::{sync::oneshot, task::spawn_blocking, time::Instant};
 
 use crate::{
+    ability_use::host_command::preview_card::{self, Decision},
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     email_rules::{
         computer_self_on,
@@ -130,16 +131,14 @@ impl Services {
             _ = &mut *stop => return Err(stopped(context)),
             _ = review.withdrawn() => return Err(Refusal::new("withdrawn")),
             _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
-            opened = card::open(&self.desk, live) => opened?,
+            opened = preview_card::open(&self.desk, live) => opened.map_err(Refusal::new)?,
         };
-        let (decision, expires) = card::file(
-            route,
-            card::Preview {
-                review_id: review.id().to_owned(),
-                text: preview,
-            },
-            cutoff,
-        )?;
+        let card = card::Preview {
+            review_id: review.id().to_owned(),
+            text: preview,
+        };
+        let (decision, expires) =
+            preview_card::file(route, card.filing(), cutoff).map_err(Refusal::new)?;
         let registered = wait_for_decision(context, review, stop, decision, expires).await?;
         tokio::select! {
             biased;
@@ -155,7 +154,7 @@ async fn wait_for_decision(
     context: &Context,
     review: &mut Review,
     stop: &mut oneshot::Receiver<()>,
-    decision: oneshot::Receiver<Result<oneshot::Sender<()>, Refusal>>,
+    decision: Decision,
     expires: Instant,
 ) -> Result<oneshot::Sender<()>, Refusal> {
     tokio::select! {
@@ -171,7 +170,12 @@ async fn wait_for_decision(
                 }
             }))
         }
-        answer = decision => answer.unwrap_or_else(|_| Err(Refusal::new("consent_unavailable"))),
+        // The card has one choice that allows anything.
+        answer = decision => match answer {
+            Ok(Ok(answer)) => Ok(answer.accepted),
+            Ok(Err(code)) => Err(Refusal::new(code)),
+            Err(_) => Err(Refusal::new("consent_unavailable")),
+        },
     }
 }
 

@@ -275,6 +275,20 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         Ok(row)
     }
 
+    /// After a `save_rule` that wasn't confirmed, whether the rule can't be in
+    /// force, now or after a restart. This first finishes the interrupted
+    /// write, which keeps only what was already allowed before it.
+    pub(crate) fn proves_rule_absent(&mut self, key: &RuleKey) -> bool {
+        self.refresh();
+        let Some(stored) = StoredKey::from_rule_key(key) else {
+            return true;
+        };
+        match &self.snapshot {
+            Snapshot::Usable(image) => image.rules.iter().all(|row| row.key != stored),
+            _ => false,
+        }
+    }
+
     /// Remove only the named row, never a later rule for the same key. This
     /// refuses the waiting attempts that rely on it and captures their handoffs
     /// for `into_drain`, also when the row was already removed but a change it

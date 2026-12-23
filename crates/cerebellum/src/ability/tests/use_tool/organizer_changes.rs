@@ -1,5 +1,5 @@
-//! Changes to Reminders and Contacts, from the wire call to the decision
-//! whether they need a card. The helper process that opens the stores is
+//! Changes to Calendar, Reminders and Contacts, from the wire call to the
+//! decision whether they need a card. The helper process that opens the stores is
 //! a fake.
 
 use std::{io, path::Path};
@@ -7,7 +7,7 @@ use std::{io, path::Path};
 use cerebellum_ability::changes::{
     approval::{Decision, RuleKey, SaveExpectation},
     target::{Caller, Sharing},
-    Ability, Operation,
+    Operation,
 };
 use cerebellum_ability::helper_server::pim_changes::ExpectedResult;
 use cortexkit_test_support::ScratchDir;
@@ -26,10 +26,16 @@ use crate::{
     },
     ability_use::{
         host_command::Outcome,
-        organizer::{reads::Reads, replies::applied, Admitted},
+        organizer::{
+            reads::Reads,
+            replies::{applied, StandingApproval::AsAnswered},
+            Admitted,
+        },
     },
     journal::call_records::{CallState, Lookup},
 };
+
+mod cards;
 
 const REMINDERS: &str = "@cortexkit/ability-reminders";
 const CONTACTS: &str = "@cortexkit/ability-contacts";
@@ -129,8 +135,8 @@ impl std::ops::Deref for Rig {
     }
 }
 
-/// A Mac where this Fonso may read the lists "home" and "work" and two groups,
-/// and may change them.
+/// A Mac where this Fonso may read the lists "home" and "work", two groups and
+/// the calendar "first", and may change them.
 fn rig() -> Rig {
     let rig = Rig::with_changes_off();
     rig.turn_on();
@@ -153,6 +159,7 @@ impl Rig {
         rig.management().ability_grants = Some(Arc::new(rig.grants_on_disk()));
         rig.seed_picks(AGENT, Token::Reminders, &["home", "work"]);
         rig.seed_picks(AGENT, Token::Contacts, &["family", "team"]);
+        rig.seed_picks(AGENT, Token::Calendar, &["first"]);
         rig.attach_stores();
         rig.head();
         rig
@@ -184,7 +191,7 @@ impl Rig {
     }
 
     fn turn_on(&self) {
-        let grants = [REMINDERS, CONTACTS].map(|ability| self.grant(ability));
+        let grants = [REMINDERS, CONTACTS, CALENDAR].map(|ability| self.grant(ability));
         turn_on(self.changes(), &grants);
     }
 
@@ -266,22 +273,30 @@ impl Rig {
 
     /// Take admitted changes instead of refusing them.
     fn finish_with(&mut self, finish: impl Fn(Admitted) -> Outcome + Send + Sync + 'static) {
-        self.management().ability_access_fixture.finish_change = Some(Arc::new(finish));
+        self.management().ability_access_fixture.finish_change = Some(Arc::new(move |admitted| {
+            let outcome = finish(admitted);
+            Box::pin(async { outcome })
+        }));
     }
 
     fn save_complete_rule(&self) -> Rule {
-        let grant = self.grant(REMINDERS);
+        self.save_rule(REMINDERS, Operation::RemindersComplete, "home")
+    }
+
+    /// Always allow this operation in the place, whose sharing isn't known.
+    fn save_rule(&self, ability: &str, operation: Operation, place: &str) -> Rule {
+        let grant = self.grant(ability);
         let mut changes = self.changes().load(|| true).unwrap();
         let key = RuleKey::new(
             Caller {
                 computer: COMPUTER.into(),
                 fonso: AGENT.into(),
             },
-            Ability::Reminders,
-            Operation::RemindersComplete,
-            "home".into(),
+            operation.ability(),
+            operation,
+            place.into(),
             changes.live_opt_in(&grant).unwrap().unwrap(),
-            [("home".into(), Sharing::Unknown)].into(),
+            [(place.into(), Sharing::Unknown)].into(),
         );
         let labels = Labels {
             place: "A list".into(),
@@ -300,7 +315,8 @@ fn turn_on(changes: &Store, grants: &[GrantRow]) {
 }
 
 fn turn_off(changes: &Store) {
-    let pairs = [StoredAbility::Reminders, StoredAbility::Contacts].map(|ability| (AGENT, ability));
+    use StoredAbility::{Calendar, Contacts, Reminders};
+    let pairs = [Reminders, Contacts, Calendar].map(|ability| (AGENT, ability));
     let mut changes = changes.load(|| true).unwrap();
     changes.replace_grants(&pairs, || {}, || {}).unwrap();
 }
@@ -513,7 +529,7 @@ async fn the_revision_of_a_finished_change_counts_as_read_but_a_resent_reply_doe
             added_alerts: false,
         };
         admitted.admission.reads.record_saved("home", &done);
-        applied(Operation::RemindersComplete, done)
+        applied(Operation::RemindersComplete, done, AsAnswered)
     });
     rig.list(&[reminder("1", &[])]).await;
     rig.inspect_replies(inspected_task("1"));
@@ -626,7 +642,7 @@ async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn
             drop(locked);
             turn_off(&changes);
             grants.revoke(AGENT, REMINDERS).unwrap().unwrap();
-            applied(Operation::RemindersComplete, outcome.clone())
+            applied(Operation::RemindersComplete, outcome.clone(), AsAnswered)
         });
         rig.list(&[reminder("1", &[])]).await;
         rig.inspect_replies(inspected_task("1"));

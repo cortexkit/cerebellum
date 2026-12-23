@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fmt::Write};
 use cerebellum_ability::{
     changes::{
         target::{ContactLocation, Destination, Sharing, SharingBinding, TargetDetails},
-        Ability, Change, Operation,
+        Ability, Change,
     },
     helper_server::pim_changes::{
         Address, Alert, AlertProximity, CompletionDate, ContactValues, EventTiming, EventValues,
@@ -22,6 +22,8 @@ use cerebellum_ability::{
     label::clean_label,
     time::{NaiveDate, SourceTimeZone},
 };
+
+use super::card;
 
 #[cfg(test)]
 mod tests;
@@ -175,7 +177,10 @@ impl Preview<'_> {
             (None, None) => return Err(PreviewError::Unknown),
         }
 
-        let mut sections = vec![action(self.change.operation())?.to_owned(), head.join("\n")];
+        let title = card::words(self.change.operation())
+            .ok_or(PreviewError::Unknown)?
+            .title;
+        let mut sections = vec![title.to_owned(), head.join("\n")];
         sections.extend(body);
         sections.push(self.places()?);
         let text = sections.join("\n\n");
@@ -482,24 +487,6 @@ fn item_noun(ability: Ability) -> Shown<&'static str> {
         Ability::Calendar => "event",
         Ability::Contacts => "contact",
         Ability::Notes => return Err(PreviewError::Unknown),
-    })
-}
-
-fn action(operation: Operation) -> Shown<&'static str> {
-    use Operation::*;
-    Ok(match operation {
-        RemindersComplete => "Mark a reminder as done",
-        RemindersReopen => "Mark a reminder as not done",
-        RemindersCreate => "Create a reminder",
-        RemindersEdit => "Edit a reminder",
-        RemindersDelete => "Delete a reminder",
-        EventsCreate => "Create an event",
-        EventsEdit => "Edit an event",
-        EventsDelete => "Delete an event",
-        ContactsCreate => "Create a contact",
-        ContactsEdit => "Edit a contact",
-        ContactsDelete => "Delete a contact",
-        NotesCreate | NotesAppend | NotesEdit | NotesDelete => return Err(PreviewError::Unknown),
     })
 }
 
