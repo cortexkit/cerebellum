@@ -96,19 +96,64 @@ fn computer_vocabulary() -> Value {
     .expect("the digest-pinned computer vocabulary is valid JSON")
 }
 
+/// The systems whose input differs so much that the texts must say so. Windows
+/// brings an app forward for typing and shortcuts, but never for a pointer
+/// action; elsewhere it can be the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum System {
+    Windows,
+    Other,
+}
+
+impl System {
+    pub(crate) const THIS: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Other
+    };
+}
+
+/// What Windows does with the front for typing and shortcuts.
+pub(crate) const WINDOWS_TYPING_FRONTS: &str = " type and keys bring the app to the front for a moment, then put the previous app back unless the person switched apps.";
+/// What a takeover pointer action needs on Windows, and what it can't tell.
+pub(crate) const WINDOWS_POINTER_STAYS: &str = " Takeover pointer actions never bring an app forward: its window must be the one under the pointer. Global delivery is best-effort; drawn credential/payment forms are undetected.";
+pub(crate) const WINDOWS_KEY_NAMES: &str = "The modifiers are control, shift and option (Alt), for example [\"control\", \"s\"]; the Windows key is refused.";
+
+fn serves(admitted: &[String], capability: &str) -> bool {
+    admitted.iter().any(|name| name == capability)
+}
+
 /// What a model must be told about `takeover_scroll` that its fields do not
 /// show: where it scrolls, and which grant it needs.
-pub(crate) const TAKEOVER_SCROLL_NOTE: &str = "takeover_scroll carries no location: it turns the real scroll wheel wherever the pointer already is, in the application target names, which must be frontmost. It is the one takeover action that needs only the conversation's takeover grant and no app grant.";
+const TAKEOVER_SCROLL_NOTE: &str = "takeover_scroll carries no location: it turns the real scroll wheel wherever the pointer already is, in the application target names, which must be frontmost. It is the one takeover action that needs only the conversation's takeover grant and no app grant.";
+
+/// [`TAKEOVER_SCROLL_NOTE`] with what each system asks of the target's window.
+pub(crate) fn takeover_scroll_note(pointer_fronting: bool, system: System) -> String {
+    let place = match (system, pointer_fronting) {
+        (System::Windows, _) => "whose window must be under the pointer.",
+        (System::Other, true) => "fronted temporarily if needed.",
+        (System::Other, false) => return TAKEOVER_SCROLL_NOTE.to_owned(),
+    };
+    TAKEOVER_SCROLL_NOTE.replace("which must be frontmost.", place)
+}
 
 /// A description the flat tool gives a field, where the vocabulary row's own
 /// is absent or written for the row rather than for a model choosing among
 /// actions. Descriptions change nothing a request is held to.
-fn describe_computer_field(name: &str, schema: &mut Value, pointer_fronting: bool) {
+fn describe_computer_field(name: &str, schema: &mut Value, pointer_fronting: bool, system: System) {
     let description = match name {
         "target" => "The app to act in, by name (Calculator) or app id (com.apple.calculator on macOS). On element actions it is optional and only checked against the element's app.",
         "bring_to_front" => "With include_image, briefly front a covered app for its picture, then restore. Uses the app's own grant.",
         "app" => "App id of the app whose elements the predicate names, such as com.apple.calculator on macOS.",
         "text" => "Text to enter; a secure text field is refused.",
+        "keys" if system == System::Windows => {
+            return set_description(
+                schema,
+                &format!(
+                    "Key names for one chord. {WINDOWS_KEY_NAMES} Session-ending chords are refused."
+                ),
+            )
+        }
         "keys" => "Key names for one chord. On macOS the modifiers are command, shift, option and control, for example [\"command\", \"s\"]. Session-ending chords are refused.",
         "element_id" => "An element_id from a read_state tree or action report. For press_element, provide exactly one of element_id or element_ids.",
         "element_ids" => "Alternative to element_id for press_element: 1-8 same-app IDs in order. Stops at first failure; returns steps and one combined report.",
@@ -133,7 +178,7 @@ fn describe_computer_field(name: &str, schema: &mut Value, pointer_fronting: boo
         "amount_lines" => {
             return set_description(
                 schema,
-                &format!("Lines to scroll. Vertical: positive scrolls up toward the top, negative scrolls down. {}", if pointer_fronting { TAKEOVER_SCROLL_NOTE.replace("which must be frontmost.", "fronted temporarily if needed.") } else { TAKEOVER_SCROLL_NOTE.to_owned() }),
+                &format!("Lines to scroll. Vertical: positive scrolls up toward the top, negative scrolls down. {}", takeover_scroll_note(pointer_fronting, system)),
             )
         }
         _ => return,
@@ -354,8 +399,13 @@ pub(crate) fn pointer_fronting_definition(admitted: &[String]) -> bool {
             && !admitted.iter().any(|name| name == "computer.takeover_drag"))
 }
 
-fn computer_description(pointer_fronting: bool, click: bool) -> String {
-    if !pointer_fronting {
+fn computer_description(admitted: &[String], system: System) -> String {
+    let pointer_fronting = pointer_fronting_definition(admitted);
+    let click = serves(admitted, "computer.takeover_click");
+    let typing_fronts = system == System::Windows
+        && serves(admitted, "computer.type")
+        && serves(admitted, "computer.keys");
+    if !pointer_fronting && !typing_fronts {
         return COMPUTER_DESCRIPTION.to_owned();
     }
     let mut description = COMPUTER_DESCRIPTION.to_owned();
@@ -364,7 +414,16 @@ fn computer_description(pointer_fronting: bool, click: bool) -> String {
         " Presses, writes, keys and type accept read filters for their returned state.",
         " press_element takes element_id or 1-8 ordered same-app element_ids; stops on failure, returns steps and one report.",
     ] { description = description.replace(duplicated, ""); }
-    let mut replacement = "Covered images are withheld; see bring_to_front. Under takeover, pointer actions front the target if needed, then restore the previous app unless the person switched apps. Global delivery is best-effort; drawn credential/payment forms are undetected.".to_owned();
+    let mut replacement = "Covered images are withheld; see bring_to_front.".to_owned();
+    if typing_fronts {
+        replacement.push_str(WINDOWS_TYPING_FRONTS);
+    }
+    if pointer_fronting {
+        replacement.push_str(match system {
+            System::Windows => WINDOWS_POINTER_STAYS,
+            System::Other => " Under takeover, pointer actions front the target if needed, then restore the previous app unless the person switched apps. Global delivery is best-effort; drawn credential/payment forms are undetected.",
+        });
+    }
     if click {
         replacement
             .push_str(" takeover_click left-clicks image x/y; press_point uses accessibility.");
@@ -376,6 +435,10 @@ fn computer_description(pointer_fronting: bool, click: bool) -> String {
 }
 
 pub fn computer_tool(admitted: &[String]) -> Option<Tool> {
+    computer_tool_on(admitted, System::THIS)
+}
+
+pub(crate) fn computer_tool_on(admitted: &[String], system: System) -> Option<Tool> {
     let pointer_fronting = pointer_fronting_definition(admitted);
     let mut actions = Vec::new();
     let mut requirements = Vec::new();
@@ -385,7 +448,7 @@ pub fn computer_tool(admitted: &[String]) -> Option<Tool> {
         requirements.push((action, required));
         for (name, original) in source {
             let mut schema = original;
-            describe_computer_field(&name, &mut schema, pointer_fronting);
+            describe_computer_field(&name, &mut schema, pointer_fronting, system);
             match properties.get_mut(&name) {
                 Some(existing) if existing != &schema => {
                     if existing.get("oneOf").is_none() {
@@ -421,12 +484,7 @@ pub fn computer_tool(admitted: &[String]) -> Option<Tool> {
     );
     Some(Tool {
         name: COMPUTER_USE.into(),
-        description: Some(computer_description(
-            pointer_fronting,
-            admitted
-                .iter()
-                .any(|name| name == "computer.takeover_click"),
-        )),
+        description: Some(computer_description(admitted, system)),
         execution_mode: ExecutionMode::Unfenceable,
         // Flat: no root-level union. Which fields each action needs is in
         // the property descriptions (see `annotate_required_actions`).
@@ -1567,8 +1625,8 @@ mod tests {
             .filter(|name| name.as_str() != "computer.takeover_click")
             .cloned()
             .collect();
-        let legacy = computer_tool(&legacy_names).unwrap();
-        let bound = computer_tool(&names).unwrap();
+        let legacy = computer_tool_on(&legacy_names, System::Other).unwrap();
+        let bound = computer_tool_on(&names, System::Other).unwrap();
         assert_eq!(legacy.description.as_deref(), Some(COMPUTER_DESCRIPTION));
         assert!(!pointer_fronting_definition(&legacy_names));
         assert!(pointer_fronting_definition(&names));
@@ -1591,14 +1649,107 @@ mod tests {
         }
     }
 
+    const WINDOWS_DEFINITION_SHA256: &str =
+        "da931582193eb22e1e8d35e6984f8727ebfb202f1aad684d4215ef643f9413f9";
+
+    /// The rows a Windows build serves once every review is bound.
+    fn windows_names() -> Vec<String> {
+        [
+            "read_state",
+            "list_apps",
+            "open_app",
+            "press_element",
+            "press_point",
+            "write_text",
+            "type",
+            "keys",
+            "takeover_move",
+            "takeover_scroll",
+        ]
+        .map(|action| format!("computer.{action}"))
+        .to_vec()
+    }
+
+    #[test]
+    fn windows_sentences_come_and_go_with_their_actions() {
+        let text = |tool: &Tool| {
+            format!(
+                "{}\n{}",
+                tool.description.as_deref().unwrap(),
+                serde_json::to_string_pretty(&tool.schema["properties"]).unwrap()
+            )
+        };
+        let quoted = |sentence: &str| sentence.replace('"', "\\\"");
+        let sentences: [(String, &[&str]); 4] = [
+            (WINDOWS_TYPING_FRONTS.into(), &["type", "keys"]),
+            (WINDOWS_POINTER_STAYS.into(), &["takeover_move"]),
+            (quoted(WINDOWS_KEY_NAMES), &["keys"]),
+            (
+                "whose window must be under the pointer.".into(),
+                &["takeover_scroll"],
+            ),
+        ];
+        let all = computer_tool_on(&windows_names(), System::Windows).unwrap();
+        for (sentence, actions) in &sentences {
+            assert!(text(&all).contains(sentence.as_str()), "{sentence}");
+            for action in *actions {
+                let rest: Vec<_> = windows_names()
+                    .into_iter()
+                    .filter(|name| *name != format!("computer.{action}"))
+                    .collect();
+                let rest = computer_tool_on(&rest, System::Windows).unwrap();
+                assert!(
+                    !text(&rest).contains(sentence.as_str()),
+                    "{action} is gone, but its sentence stays: {sentence}"
+                );
+            }
+        }
+        for untrue in [
+            "pointer actions front the target",
+            "fronted temporarily",
+            "must be frontmost",
+            "On macOS the modifiers",
+        ] {
+            assert!(!text(&all).contains(untrue), "{untrue}");
+        }
+        let bytes = serde_json::to_vec(&json!({
+            "name": all.name,
+            "description": all.description,
+            "input_schema": all.schema,
+        }))
+        .unwrap();
+        assert!(
+            bytes.len() <= 7000,
+            "Windows computer_use rendered to {} bytes",
+            bytes.len()
+        );
+        assert_eq!(
+            crate::manifest::sha256_hex(&bytes),
+            WINDOWS_DEFINITION_SHA256,
+            "the definition that agents read on Windows changed"
+        );
+    }
+
+    #[test]
+    fn windows_without_real_input_reads_as_every_other_system() {
+        let names: Vec<_> = windows_names().into_iter().take(6).collect();
+        assert_eq!(
+            serde_json::to_vec(&computer_tool_on(&names, System::Windows)).unwrap(),
+            serde_json::to_vec(&computer_tool_on(&names, System::Other)).unwrap()
+        );
+    }
+
     #[test]
     fn flat_schema_token_budget() {
-        let computer = serde_json::to_vec(&computer_tool(&computer_names()).unwrap()).unwrap();
+        let computer =
+            serde_json::to_vec(&computer_tool_on(&computer_names(), System::Other).unwrap())
+                .unwrap();
         let legacy_names: Vec<_> = computer_names()
             .into_iter()
             .filter(|name| name != "computer.takeover_click")
             .collect();
-        let legacy = serde_json::to_vec(&computer_tool(&legacy_names).unwrap()).unwrap();
+        let legacy =
+            serde_json::to_vec(&computer_tool_on(&legacy_names, System::Other).unwrap()).unwrap();
         println!(
             "computer_use legacy={} bytes, pointer-fronting={} bytes",
             legacy.len(),
