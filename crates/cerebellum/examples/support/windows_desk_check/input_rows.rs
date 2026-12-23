@@ -522,7 +522,9 @@ impl Desk<'_> {
         for (keys, wanted) in [
             (["shift", "right_arrow"].as_slice(), (TEXT, (0, 1))),
             (&["shift", "right_arrow"], (TEXT, (0, 2))),
-            (&["control", "a"], (TEXT, (0, 6))),
+            // One word further, so to the end. A plain Win32 field knows no
+            // Ctrl+A.
+            (&["control", "shift", "right_arrow"], (TEXT, (0, 6))),
             (&["forward_delete"], ("", (0, 0))),
         ] {
             let args = json!({"target": self.target, "keys": keys});

@@ -491,10 +491,12 @@ fn make_windows(titles: &[&str], extra: Option<fn(Hwnd) -> io::Result<()>>) -> i
                     }
                 }
             }
+            // Without ES_AUTOHSCROLL a field takes no letters beyond its width.
+            const FIELD: u32 = 0x0080_0080; // WS_BORDER | ES_AUTOHSCROLL
             for (index, (kind, text, id, flags)) in [
                 ("Static", "CK DESK CONTENT BEFORE", LABEL, 0),
-                ("Edit", "CK DESK ORDINARY", EDIT, 0x0080_0000),
-                ("Edit", "", PASSWORD, 0x0080_0020),
+                ("Edit", "CK DESK ORDINARY", EDIT, FIELD),
+                ("Edit", "", PASSWORD, FIELD | 0x20), // ES_PASSWORD
                 ("Button", "CK DESK INVOKE", INVOKE, 0),
                 ("Button", "CK DESK BLOCK", BLOCK, 0),
             ]
