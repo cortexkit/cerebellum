@@ -42,5 +42,6 @@ cargo test --locked -p cerebellum --features test-support --test photoshop_priva
 Copy the JSON files here and regenerate the sums with
 `shasum -a 256 README.md *.json > SHA256SUMS`
 in this directory. Without `CEREBELLUM_PHOTOSHOP_RECORDING_OUTPUT` the test
-compares the handlers' replies with the checked-in bytes. They are the same with
-and without Mail's review key.
+compares the handlers' replies with the checked-in bytes. They are the same
+whether or not the build also offers the Apple Mail commands, which it does with
+`CEREBELLUM_APP_COMMANDS_REVIEW_REVISION`.
