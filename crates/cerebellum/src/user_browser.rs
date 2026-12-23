@@ -292,6 +292,13 @@ struct CdpError {
     message: String,
 }
 
+impl CdpError {
+    /// Chrome looks the named node up before it does anything, so nothing ran.
+    fn is_about_a_missing_node(&self) -> bool {
+        self.message.contains("ode with given id") || self.message.contains("Node is detached")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum CommandResult {
@@ -1482,9 +1489,11 @@ fn decode_invocation(
         return Err(reply);
     }
     if outcome.terminal == Terminal::Completed {
-        let mut result = outcome
-            .result
-            .ok_or_else(|| protocol_error("reply", None))?;
+        let mut result = outcome.result.ok_or_else(|| {
+            let mut reply = protocol_error("reply", None);
+            reply["input_dispatched"] = json!(outcome.input_dispatched);
+            reply
+        })?;
         // Check the revision before any decoding, so an extension speaking
         // another contract is named as such rather than surfacing as
         // whichever field it happens to lack. Remove it here so the per-action
@@ -1671,14 +1680,12 @@ async fn plan(
                 None => reply,
             }
         })?;
-    // The extension prepares and sends native selection in one step. If the
-    // step fails, only its final reply can confirm that no input was sent.
-    let mut dispatched = input_acknowledged != Some(false)
-        && methods
-            .iter()
-            .any(|method| method == input::NATIVE_SELECT_METHOD);
+    // Only the extension's final reply can confirm that no input was sent.
+    // Without that, a plan with input may have reached the page.
+    let unproven = input_acknowledged != Some(false);
+    let maybe_sent = unproven && input_commands.contains(&true);
     let reply: PlanReply =
-        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, dispatched))?;
+        decode("cdp_reply", raw).map_err(|reply| prior_input(reply, maybe_sent))?;
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
@@ -1686,9 +1693,10 @@ async fn plan(
     if reply.results.len() > count {
         return Err(prior_input(
             protocol_field_error("cdp_reply", "results"),
-            dispatched,
+            maybe_sent,
         ));
     }
+    let mut dispatched = false;
     for (index, result) in reply.results.into_iter().enumerate() {
         match result {
             CommandResult::Result(success) => {
@@ -1696,6 +1704,10 @@ async fn plan(
                 results.push(success.result);
             }
             CommandResult::Error(failure) => {
+                // Chrome can answer with an error although the page already got
+                // the input, for example when the tab closes in between.
+                dispatched |=
+                    unproven && input_commands[index] && !failure.error.is_about_a_missing_node();
                 let mut refusal = refusal("cdp_error");
                 refusal["detail"] = cdp_error_detail(&methods[index], failure.error);
                 refusal["input_dispatched"] = json!(dispatched);
@@ -1704,6 +1716,7 @@ async fn plan(
             }
         }
     }
+    dispatched |= maybe_sent && results.len() != count;
     if reply.tab != tab
         || reply.connection_epoch != connection
         || bridge.connected_epoch() != Some(connection)

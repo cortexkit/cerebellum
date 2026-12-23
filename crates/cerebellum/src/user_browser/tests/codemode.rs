@@ -10,6 +10,7 @@ use subc_protocol::{Flags, FrameType, Priority};
 
 mod carrier_restart;
 mod program_card;
+mod rejected_input;
 mod replay_release;
 
 /// The run route's channel. The fixture binds its head routes on channels 1

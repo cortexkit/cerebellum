@@ -260,6 +260,8 @@ pub(crate) struct DoubleState {
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
+    /// What the reply to a plan with input carries instead of its results.
+    input_results: Option<Value>,
     /// The `site` the double's status sends for a tab; none for any other tab.
     status_sites: BTreeMap<String, Value>,
 }
@@ -514,6 +516,9 @@ impl Fixture {
                                      if command.get("navigation_guard").is_some() {
                                          result["navigation_settled"] = json!(state.settled);
                                      }
+                                    if let Some(results) = state.input_results.clone().filter(|_| input) {
+                                        result["results"] = results;
+                                    }
                                     if let Some(field) = state.drop_plan_reply_field {
                                         result.as_object_mut().unwrap().remove(field);
                                     }
