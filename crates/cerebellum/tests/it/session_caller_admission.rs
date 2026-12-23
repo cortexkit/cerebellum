@@ -829,6 +829,98 @@ async fn operator_operations_are_served_to_a_direct_route() {
     );
 }
 
+/// What a local program without an agent session gets for every management
+/// operation, over the real dispatch. Its route names a conversation and an
+/// agent that holds a grant, which must not help it. Only two operations are
+/// served; each of the others refuses the caller.
+///
+/// A new operation fails this test until its row is written here. Before
+/// writing `SERVED`, decide that any program of the same user may call it.
+#[tokio::test]
+async fn only_two_management_operations_are_served_outside_a_conversation() {
+    const SERVED: &str = "served";
+    const SESSION: &str = "session_caller_not_admitted";
+    const OPERATOR: &str = "operator_authority_required";
+    let decided = std::collections::BTreeMap::from([
+        ("browser.rebind_profile_root", SERVED),
+        ("browser.clear_launch_recovery", SERVED),
+        ("computer.open_target", SESSION),
+        ("browser.open_grant", SESSION),
+        ("browser.import_login", SESSION),
+        ("browser.present", SESSION),
+        ("browser.resume", SESSION),
+        ("browser.capture_login", SESSION),
+        ("browser.revoke_access", SESSION),
+        ("grants.would_ask", "principal_denied"),
+        ("private_content.query", "principal_denied"),
+        ("session.turn_ended", "principal_denied"),
+        ("permissions.list", "permissions_operator_required"),
+        ("permissions.revoke", "permissions_operator_required"),
+        (
+            cortexkit_role_tool_display::DISPLAY_READ,
+            cortexkit_role_tool_display::DISPLAY_READ_DENIED,
+        ),
+        ("ability_access.choices", OPERATOR),
+        ("ability_access.grant", OPERATOR),
+        ("ability_access.revoke", OPERATOR),
+        ("ability_access.get", OPERATOR),
+        ("ability_access.list", OPERATOR),
+        ("ability_access.guides", OPERATOR),
+        ("browser.detect", OPERATOR),
+        ("email_senders.list", OPERATOR),
+        ("email_rules.add", OPERATOR),
+    ]);
+
+    // The manifest leaves out operations this build can't serve, so take the
+    // names from both lists.
+    let manifest = cerebellum::manifest::build("cerebellum");
+    let mut operations: std::collections::BTreeSet<String> = cerebellum::management::OPERATIONS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut advertised = 0;
+    for role in &manifest.provides {
+        if let subc_protocol::manifest::ProviderRole::ManagementSurface {
+            operations: declared,
+            ..
+        } = role
+        {
+            advertised += declared.len();
+            operations.extend(declared.iter().map(|operation| operation.name.clone()));
+        }
+    }
+    assert!(advertised > 0, "the manifest declares a management surface");
+
+    let planes = planes_with_a_grant().await;
+    bind_acked(&planes, Some(Principal::Direct), management_route()).await;
+    let mut observed = std::collections::BTreeMap::new();
+    for (corr, method) in (1..).zip(&operations) {
+        let frames = frames_for(
+            &planes,
+            route_request(corr, json!({"method": method, "params": {}})),
+        )
+        .await;
+        let [frame] = &frames[..] else {
+            panic!("{method}: expected one reply, got {}", frames.len())
+        };
+        let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+        let got = if frame.header.ty == FrameType::Error {
+            reply["code"].as_str().unwrap()
+        } else if reply["outcome"] == OPERATOR {
+            OPERATOR
+        } else {
+            SERVED
+        };
+        observed.insert(method.as_str(), got.to_owned());
+    }
+    let decided: std::collections::BTreeMap<_, _> = decided
+        .into_iter()
+        .map(|(method, reply)| (method, reply.to_owned()))
+        .collect();
+    assert_eq!(observed, decided);
+    assert_eq!(super::support::permissions::count(&planes), 1);
+}
+
 #[tokio::test]
 async fn an_unscoped_session_route_cannot_raise_login_cards() {
     let script = cerebellum::cingulate_client::ScriptedCingulate::new();

@@ -207,3 +207,90 @@ async fn retained_self_revoke_only_removes_callers_rows_on_the_called_target() {
         ]
     );
 }
+
+/// Session routes that name `agent-alf` without its authority: one whose agent
+/// the daemon never attested, and one that names the agent but may not act for
+/// it.
+fn routes_without_the_named_agents_authority() -> [(&'static str, AcceptedBindFacts); 2] {
+    let route = AcceptedBindFacts::from_bind(
+        &subc_protocol::BindIdentity::new("test", "session"),
+        crate::session_caller_principal_for_test(),
+        Some(&json!({"agentProjectId":"agent-alf","sessionKind":"primary"})),
+        None,
+        &RouteTarget::ManagementSurface {
+            module_id: "cerebellum".into(),
+        },
+    );
+    assert_eq!(route.identity.agent_project_id, "agent-alf");
+    assert!(route.agent_project_id_attested && route.acts_as_agent);
+    let mut unattested = route.clone();
+    unattested.agent_project_id_attested = false;
+    let mut no_delegation = route;
+    no_delegation.acts_as_agent = false;
+    [
+        ("unattested", unattested),
+        ("without delegation", no_delegation),
+    ]
+}
+
+async fn assert_revoke_needs_the_agents_authority(planes: &Planes, rows: impl Fn() -> usize) {
+    let before = rows();
+    assert!(before > 0, "the named agent holds access to lose");
+    for (name, route) in routes_without_the_named_agents_authority() {
+        for params in [json!({}), json!({"domain":"example.com"})] {
+            let (ty, reply) = call(
+                planes,
+                route.clone(),
+                management::REVOKE_ACCESS,
+                params.clone(),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Response, "{name} {params}: {reply}");
+            assert_eq!(
+                reply["outcome"], "agent_not_attested",
+                "{name} {params}: {reply}"
+            );
+            assert_eq!(reply["revoked"], 0, "{name} {params}: {reply}");
+            assert_eq!(rows(), before, "{name} {params}: rows were removed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn self_revoke_without_the_agents_authority_is_refused_and_keeps_its_rows() {
+    let (planes, store, _, _) = fixture(retained_rows());
+    assert!(planes.management.unified_agent_grants().is_some());
+    assert_revoke_needs_the_agents_authority(&planes, || ids(&store).len()).await;
+}
+
+/// A running module always has the unified store. A management plane built
+/// without one keeps browser access in `StandingBrowserGrants`, whose rows are
+/// found by the agent's name alone, so there the check is all that protects them.
+#[tokio::test]
+async fn self_revoke_without_the_unified_store_needs_the_agents_authority_too() {
+    use crate::browser_standing_grants::{
+        InMemoryStandingGrantStorage, StandingBrowserGrants, StandingSubject,
+    };
+    let standing = Arc::new(StandingBrowserGrants::open(
+        Arc::new(InMemoryStandingGrantStorage::new()),
+        Some(MACHINE.into()),
+    ));
+    standing
+        .record(
+            "agent-alf",
+            StandingSubject::Domain("example.com".into()),
+            3,
+            vec![],
+            None,
+            "card",
+        )
+        .unwrap();
+    let (mut planes, _, _, _) = fixture(vec![]);
+    planes.management = Arc::new(
+        management::ManagementPlane::new(Arc::new(Apps))
+            .with_standing_browser_grants(standing.clone()),
+    );
+    assert!(planes.management.unified_agent_grants().is_none());
+    assert_revoke_needs_the_agents_authority(&planes, || standing.live_rows("agent-alf").len())
+        .await;
+}
