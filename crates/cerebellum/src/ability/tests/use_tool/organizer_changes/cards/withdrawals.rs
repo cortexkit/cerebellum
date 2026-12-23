@@ -139,9 +139,7 @@ struct Page {
 impl Page {
     async fn open(rig: &Rig) -> Self {
         let lists = PLACES.map(|id| json!({"id": id, "label": id}));
-        let mut places = rig.helper.places.lock().unwrap();
-        places.insert("list".into(), json!(lists));
-        drop(places);
+        *rig.helper.places.lock().unwrap() = [("list".into(), json!(lists))].into();
         let params = json!({"agent_id": AGENT, "ability": REMINDERS});
         let method = "ability_access.choices";
         let offer = rig.operate(SETTINGS, method, params, false).await;
