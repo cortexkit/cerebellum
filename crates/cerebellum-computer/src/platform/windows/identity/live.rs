@@ -3,10 +3,11 @@ use crate::platform::windows::app_state::windows::{eligible_state, is_default_de
 use crate::platform::{ProcessGrant, TargetCandidate, TargetResolution, UnreadableReason};
 use cerebellum_windows::{
     desk_note, desk_step, desktop_window_numbers, direct_child_window_owners, file_change_time,
-    file_identity, lock_image_file, retain_image_process, retain_process_handle_for_image,
-    window_identity_facts, window_owner, window_routing_facts, AuthenticodeFacts, ChildWindowOwner,
-    FileIdentity, ImageMappingReading, ImageNamespace, LockedImageFile, ProcessStartTime,
-    RetainedProcessHandle, SignerFields, WindowIdentityFacts, WindowRoutingFacts,
+    file_identity, file_link_count, lock_image_file, retain_image_process,
+    retain_process_handle_for_image, window_identity_facts, window_owner, window_routing_facts,
+    AuthenticodeFacts, ChildWindowOwner, FileIdentity, ImageMappingReading, ImageNamespace,
+    LockedImageFile, ProcessStartTime, RetainedProcessHandle, SignerFields, WindowIdentityFacts,
+    WindowRoutingFacts,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -356,6 +357,16 @@ pub(in crate::platform::windows) struct ImageStamp {
     len: u64,
     last_write_time: u64,
     change_time: i64,
+    names: u32,
+}
+
+impl super::listed_file::Stamp for ImageStamp {
+    fn differs_only_in_change_time(&self, listed: &Self) -> bool {
+        Self {
+            change_time: listed.change_time,
+            ..*self
+        } == *listed
+    }
 }
 
 impl ImageStamp {
@@ -366,6 +377,7 @@ impl ImageStamp {
             len: metadata.len(),
             last_write_time: metadata.last_write_time(),
             change_time: file_change_time(file)?,
+            names: file_link_count(file)?,
         })
     }
 }
@@ -700,13 +712,22 @@ fn read_signature(
     Ok(signer.map(AuthenticodeFacts::Signer))
 }
 
+/// What one reading of an installed program's held file found.
+#[derive(Clone)]
+pub(in crate::platform::windows) struct InstalledFile {
+    pub principal: Principal,
+    pub original: Option<String>,
+    pub session_writable: bool,
+    pub sha256: [u8; 32],
+}
+
 pub(in crate::platform::windows) fn installed_file_principal(
     file: &LockedImageFile,
     final_path: &Path,
     deadline: Instant,
     hash: &mut ImageHash,
     allow_writable: bool,
-) -> Result<(Principal, Option<String>, bool), IdentityError> {
+) -> Result<InstalledFile, IdentityError> {
     remaining(deadline)?;
     let name = desk_step!("installed.image_name", image_name(final_path))?;
     if shell_image(&name) {
@@ -715,7 +736,12 @@ pub(in crate::platform::windows) fn installed_file_principal(
     let image = read_image_with(file, hash, || Instant::now() < deadline, ImageStamp::read)?;
     let (principal, session_writable) =
         file_principal(file, &name, &image, deadline, allow_writable)?;
-    Ok((principal, image.version.original_filename, session_writable))
+    Ok(InstalledFile {
+        principal,
+        original: image.version.original_filename,
+        session_writable,
+        sha256: image.sha256,
+    })
 }
 
 fn image_name(path: &Path) -> Result<String, IdentityError> {
@@ -1409,7 +1435,9 @@ mod tests {
     }
 
     /// Character Map has no signature of its own: a Windows catalog lists its
-    /// hash. Starting it must not change who signed it.
+    /// hash. It stays the listed file with the same signer when it is started.
+    /// Whether Windows moves its change time differs between machines and
+    /// between a first and a later start, so the test only prints that.
     #[test]
     fn windows_catalog_signed_program_keeps_its_identity_across_a_start() {
         let path = cerebellum_windows::system_windows_directory()
@@ -1423,14 +1451,15 @@ mod tests {
         ));
         assert!(!namespace.catalog_matches().unwrap().is_empty());
         let deadline = Instant::now() + Duration::from_secs(60);
-        let principal = || {
+        let read = || {
             // The check of the catalog's folder needs a signed-in person.
             let signature =
                 read_signature(&namespace, |_| Ok(()), || remaining(deadline).map(drop)).unwrap();
             let image = read_image(&file, deadline).unwrap();
-            classic_principal(signature, "charmap.exe", &image).unwrap()
+            let principal = classic_principal(signature, "charmap.exe", &image).unwrap();
+            (principal, image.sha256)
         };
-        let before = principal();
+        let (before, sha256) = read();
         let Principal::Signed {
             cn,
             organization,
@@ -1455,7 +1484,12 @@ mod tests {
         cerebellum_windows::suspended_process(&path, &mut child).unwrap();
         let mapped = mapped_id(child.as_ref().unwrap().process(), &file).unwrap();
         assert_eq!(mapped, stamp.id);
-        assert_eq!(principal(), before);
+        let stamp_now = || ImageStamp::read(file.read_only_handle());
+        let looked =
+            super::super::listed_file::look(&stamp, Some(&sha256), stamp_now, || Ok(read()))
+                .unwrap_or_else(|refused| panic!("no longer the listed file: {refused:?}"));
+        assert_eq!(looked.facts, before);
+        println!("the change time moved: {}", looked.change_time_moved);
         #[cfg(all(feature = "desk-probe", debug_assertions))]
         println!(
             "after the start: {}",

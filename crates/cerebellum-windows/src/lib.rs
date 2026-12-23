@@ -219,7 +219,9 @@ pub use extended_attributes::extended_attributes;
 #[cfg(all(windows, debug_assertions))]
 pub use file_identity::set_file_times;
 #[cfg(windows)]
-pub use file_identity::{file_change_number, file_change_time, file_identity, FileIdentity};
+pub use file_identity::{
+    file_change_number, file_change_time, file_identity, file_link_count, FileIdentity,
+};
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
 #[cfg(all(windows, debug_assertions))]

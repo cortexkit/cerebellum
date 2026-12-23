@@ -6,7 +6,8 @@ use std::ptr::{null, null_mut};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
 use windows_sys::Win32::Storage::FileSystem::{
-    FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+    FileBasicInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    FILE_ID_INFO, FILE_STANDARD_INFO,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -67,6 +68,24 @@ pub fn file_change_time(file: &File) -> io::Result<i64> {
     }
     // Windows initializes the buffer on success.
     Ok(unsafe { info.assume_init() }.ChangeTime)
+}
+
+/// Read how many names (hard links) the file has.
+pub fn file_link_count(file: &File) -> io::Result<u32> {
+    let mut info = FILE_STANDARD_INFO::default();
+    // The handle remains open and the writable buffer matches the FileStandardInfo request.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.NumberOfLinks)
 }
 
 /// Set a fixture's last write and change times, as a program that hides a write
