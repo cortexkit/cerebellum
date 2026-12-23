@@ -11,28 +11,71 @@ use crate::{ability_helper::change_turn::ApplyOutcome, ability_use::host_command
 #[cfg(test)]
 mod tests;
 
+/// What became of a standing approval that the person gave with their answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StandingApproval {
+    /// The person gave none, or it was saved as they were told.
+    AsAnswered,
+    NotSaved,
+    /// It may have been saved.
+    Unconfirmed,
+}
+
 /// A fixed code, and a fixed text for most codes. Nothing was changed.
 #[derive(Debug, Eq, PartialEq)]
-pub(crate) struct Refusal(&'static str);
+pub(crate) struct Refusal {
+    code: &'static str,
+    /// The person also gave a standing approval. It is saved only once the
+    /// change is made.
+    approval_lost: bool,
+}
 
 impl Refusal {
     pub(crate) const fn new(code: &'static str) -> Self {
-        Self(code)
+        Self {
+            code,
+            approval_lost: false,
+        }
+    }
+
+    /// The same refusal after an answer that included a standing approval.
+    pub(super) fn with_lost_approval(self) -> Self {
+        Self {
+            approval_lost: true,
+            ..self
+        }
     }
 
     pub(crate) fn code(&self) -> &'static str {
-        self.0
+        self.code
     }
 
     pub(crate) fn reply(&self) -> Value {
-        let mut reply = json!({"outcome": self.0});
-        if let Some(message) = message(self.0) {
+        let mut reply = json!({"outcome": self.code});
+        if let Some(message) = refusal_text(self.code, self.approval_lost) {
             reply["message"] = json!(message);
-        } else if self.0 == "consent_unavailable" {
+        }
+        if self.code == "consent_unavailable" {
             reply["retryable"] = json!(true);
         }
         reply
     }
+}
+
+fn refusal_text(code: &str, approval_lost: bool) -> Option<String> {
+    let text = message(code);
+    if !approval_lost {
+        return text.map(str::to_owned);
+    }
+    // The codes shared with Apple Mail have no text of their own. Once there is
+    // a text it replaces the words made from the code, so it says why too.
+    let text = text.unwrap_or(match code {
+        "expired" => "Nothing was changed. The time for this call ran out.",
+        "withdrawn" => "Nothing was changed. The permission for it ended.",
+        "cancelled" => "Nothing was changed. The call was stopped.",
+        _ => "Nothing was changed. Something went wrong before the change was made.",
+    });
+    Some(format!("{text}{APPROVAL_NOT_SAVED}"))
 }
 
 /// `None` for the codes that Apple Mail also answers with. They mean the same
@@ -105,6 +148,11 @@ const UNCERTAIN_DELETE: &str = "It isn't known whether the item was deleted. Che
 const UNCERTAIN_EDIT: &str =
     "It isn't known whether the change was saved. Read the item again before you try again.";
 
+/// Added to the texts when the person's answer also gave a standing approval.
+const APPROVAL_NOT_SAVED: &str =
+    " The person also gave a standing approval for changes like this one. It wasn't saved.";
+const APPROVAL_UNCONFIRMED: &str = " The person also gave a standing approval for changes like this one. It isn't confirmed that it was saved. Tell the person, who can check it under Permissions in Alfonso.";
+
 /// A change that was saved and read back.
 pub(crate) struct Done {
     id: String,
@@ -112,6 +160,7 @@ pub(crate) struct Done {
     revision: Option<String>,
     /// The app gave a new item an alert that the change didn't ask for.
     added_alerts: bool,
+    approval: StandingApproval,
 }
 
 impl Done {
@@ -125,32 +174,62 @@ impl Done {
         } else {
             SAVED
         };
-        json!({"result": result, "message": message})
+        let approval = match self.approval {
+            StandingApproval::AsAnswered => "",
+            StandingApproval::NotSaved => APPROVAL_NOT_SAVED,
+            StandingApproval::Unconfirmed => APPROVAL_UNCONFIRMED,
+        };
+        json!({"result": result, "message": format!("{message}{approval}")})
     }
 }
 
-/// The reply when the change may have been saved.
-pub(crate) fn uncertain(operation: Operation) -> Value {
-    use Operation::*;
-    let message = match operation {
-        RemindersCreate | EventsCreate | ContactsCreate | NotesCreate => UNCERTAIN_CREATE,
-        RemindersDelete | EventsDelete | ContactsDelete | NotesDelete => UNCERTAIN_DELETE,
-        RemindersComplete | RemindersReopen | RemindersEdit | EventsEdit | ContactsEdit
-        | NotesAppend | NotesEdit => UNCERTAIN_EDIT,
-    };
-    json!({
-        "result": {"status": "uncertain"},
-        "effect_status": "effect_indeterminate",
-        "message": message,
-    })
+/// A change that may have been saved.
+pub(crate) struct Uncertain {
+    operation: Operation,
+    approval_lost: bool,
 }
 
-/// How the call ends once its `apply` was sent.
+impl Uncertain {
+    pub(crate) fn new(operation: Operation) -> Self {
+        Self {
+            operation,
+            approval_lost: false,
+        }
+    }
+
+    pub(crate) fn reply(self) -> Value {
+        use Operation::*;
+        let message = match self.operation {
+            RemindersCreate | EventsCreate | ContactsCreate | NotesCreate => UNCERTAIN_CREATE,
+            RemindersDelete | EventsDelete | ContactsDelete | NotesDelete => UNCERTAIN_DELETE,
+            RemindersComplete | RemindersReopen | RemindersEdit | EventsEdit | ContactsEdit
+            | NotesAppend | NotesEdit => UNCERTAIN_EDIT,
+        };
+        let approval = if self.approval_lost {
+            APPROVAL_NOT_SAVED
+        } else {
+            ""
+        };
+        json!({
+            "result": {"status": "uncertain"},
+            "effect_status": "effect_indeterminate",
+            "message": format!("{message}{approval}"),
+        })
+    }
+}
+
+/// How the call ends once its `apply` was sent. A standing approval can only
+/// have been saved after `Done`.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "The step that sends the `apply` will call it")
+    allow(dead_code, reason = "The step that sends the `apply` will need it")
 )]
-pub(crate) fn applied(operation: Operation, outcome: ApplyOutcome) -> Outcome {
+pub(crate) fn applied(
+    operation: Operation,
+    outcome: ApplyOutcome,
+    approval: StandingApproval,
+) -> Outcome {
+    let approval_lost = approval != StandingApproval::AsAnswered;
     match outcome {
         ApplyOutcome::Done {
             id,
@@ -160,9 +239,16 @@ pub(crate) fn applied(operation: Operation, outcome: ApplyOutcome) -> Outcome {
             id,
             revision,
             added_alerts,
+            approval,
         }),
-        ApplyOutcome::Refused(code) => Outcome::ChangeRefused(super::refused_by_helper(code)),
-        ApplyOutcome::Uncertain => Outcome::ChangeUncertain(operation),
+        ApplyOutcome::Refused(code) => Outcome::ChangeRefused(Refusal {
+            approval_lost,
+            ..super::refused_by_helper(code)
+        }),
+        ApplyOutcome::Uncertain => Outcome::ChangeUncertain(Uncertain {
+            operation,
+            approval_lost,
+        }),
     }
 }
 
@@ -171,15 +257,23 @@ pub(crate) fn applied(operation: Operation, outcome: ApplyOutcome) -> Outcome {
 pub(crate) fn own_text(reply: &Map<String, Value>) -> Option<&str> {
     let text = reply.get("message")?.as_str()?;
     let own = match reply.get("outcome").and_then(Value::as_str) {
-        Some(code) => message(code) == Some(text),
-        None => [
-            SAVED,
-            SAVED_WITH_ALERT,
-            UNCERTAIN_CREATE,
-            UNCERTAIN_DELETE,
-            UNCERTAIN_EDIT,
-        ]
-        .contains(&text),
+        Some(code) => [false, true]
+            .into_iter()
+            .any(|lost| refusal_text(code, lost).as_deref() == Some(text)),
+        None => {
+            let base = [APPROVAL_NOT_SAVED, APPROVAL_UNCONFIRMED]
+                .into_iter()
+                .find_map(|added| text.strip_suffix(added))
+                .unwrap_or(text);
+            [
+                SAVED,
+                SAVED_WITH_ALERT,
+                UNCERTAIN_CREATE,
+                UNCERTAIN_DELETE,
+                UNCERTAIN_EDIT,
+            ]
+            .contains(&base)
+        }
     };
     own.then_some(text)
 }

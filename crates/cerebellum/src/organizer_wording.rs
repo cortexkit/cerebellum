@@ -1,7 +1,7 @@
 //! Everything a person reads about changes to Calendar, Reminders and Contacts:
-//! the settings confirmations and replies, the rows in Permissions and, in
-//! [`preview`], the text of the card that asks about one change. What a Fonso
-//! reads is in `ability_use::organizer::replies`.
+//! the settings confirmations and replies, the rows in Permissions and the card
+//! that asks about one change ([`card`], with its complete text in
+//! [`preview`]). What a Fonso reads is in `ability_use::organizer::replies`.
 //!
 //! All of this wording is provisional: the product owner has to approve it
 //! before a release.
@@ -12,6 +12,8 @@ use cerebellum_ability::label::clean_label;
 #[cfg(any(test, organizer_changes_reviewed))]
 use crate::ability_changes::image::StoredOperation;
 
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) mod card;
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod preview;
 

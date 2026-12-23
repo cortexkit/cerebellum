@@ -18,6 +18,7 @@ use crate::{
 /// A read or an `apply` that is about to be sent under a live opt-in. Its
 /// reply is recorded only if that opt-in is still live when it arrives. The
 /// call answers the same either way.
+#[derive(Clone)]
 pub(crate) struct Reads {
     management: Arc<ManagementPlane>,
     terminal: Arc<TerminalArbiter>,
@@ -57,6 +58,15 @@ impl Reads {
             ability,
             scope,
         }
+    }
+
+    /// The Fonso and the ability of the grant.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "The step that sends the `apply` will need it")
+    )]
+    pub(super) fn grant(&self) -> (&str, &str) {
+        (&self.grant.0, &self.grant.1)
     }
 
     pub(super) fn scope(&self) -> &ReadScope {

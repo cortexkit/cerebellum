@@ -13,6 +13,7 @@
 //! does the helper look at the item. So a guessed id, or an item that moved to
 //! a place that wasn't picked, is refused without saying anything about it.
 
+pub(crate) mod approval;
 pub(crate) mod reads;
 pub(crate) mod replies;
 
@@ -20,7 +21,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -28,9 +29,9 @@ use cerebellum_ability::{
     app_command::raw,
     changes::{
         self,
-        approval::{self, Decision, Pending, RuleLookup, RuleRow, RuleVersion},
+        approval::{self as policy, Decision, Pending, RuleLookup, RuleRow, RuleVersion},
         target::{Access, AuthorizedRead, Caller, KnownBool, Subject, TargetFacts, WriteGrant},
-        Change, DecodeError,
+        Ability, Change, DecodeError,
     },
     helper_server::pim_changes::{
         expected_result, ChangeRefusal, ExpectedResult, InspectReply, InspectedSubject, Inspection,
@@ -45,7 +46,7 @@ use tokio::time::Instant;
 
 use self::{
     reads::Reads,
-    replies::{refused_by_policy, Moment, Refusal},
+    replies::{refused_by_policy, Moment, Refusal, Uncertain},
 };
 use super::{
     host_command::{self, Outcome},
@@ -53,7 +54,7 @@ use super::{
 };
 use crate::{
     ability_changes::{
-        image::StoredAbility,
+        image::{Rule, StoredAbility},
         store::{
             reads::ReadItem,
             withdrawals::{Attempt, AttemptRefusal},
@@ -64,13 +65,18 @@ use crate::{
     ability_helper::change_turn::{
         ChangeDeadline, ChangeStop, ChangeTurns, FrameError, InspectFrame,
     },
+    cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     management::ManagementPlane,
     organizer_wording::preview::{Preview, PreviewError},
-    Planes, TerminalArbiter,
+    CancelHandle, Planes, TerminalArbiter,
 };
 
 #[cfg(test)]
-pub(crate) type TestFinish = Arc<dyn Fn(Admitted) -> Outcome + Send + Sync>;
+pub(crate) type TestFinish = Arc<
+    dyn Fn(Admitted) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Whether `action` is a change that this build offers for the ability.
 pub(super) fn serves(planes: &Planes, package: &Package, action: &str) -> bool {
@@ -146,6 +152,7 @@ pub(super) async fn invoke(
     crate::grant_enforcement::track_invocation(&guard);
 
     let header = &call.frame.header;
+    let review_id = Arc::default();
     let admission = Admission {
         management: Arc::clone(&call.planes.management),
         terminal: Arc::clone(&call.gate),
@@ -157,15 +164,20 @@ pub(super) async fn invoke(
         reads,
         deadline: ChangeDeadline::new(deadline),
         invocation: format!("{}/{}/{}", header.channel, header.epoch, header.corr),
+        guard: Arc::clone(&guard),
+        cancel: call.cancel.clone(),
+        desk: Arc::clone(&call.planes.consent),
+        live: crate::consent_drain::live_call(call.frame, call.facts, call.planes).ok(),
+        review_id: Arc::clone(&review_id),
     };
     // The worker can outlive the call, which must still count as running when
     // the Fonso is moved to another computer.
     let running = call.planes.agent_data.extend_call(call.facts);
-    let lost = Outcome::ChangeUncertain(change.operation());
-    host_command::run_worker(call, &guard, audit, None, lost, async move {
+    let lost = Outcome::ChangeUncertain(Uncertain::new(change.operation()));
+    host_command::run_worker(call, &guard, audit, Some(review_id), lost, async move {
         let _running = running;
         match admission.decide(change).await {
-            Ok(admitted) => finish(admitted),
+            Ok(admitted) => finish(admitted).await,
             Err(refusal) => Outcome::ChangeRefused(refusal),
         }
     })
@@ -272,6 +284,10 @@ impl Permission {
 
 /// A change whose Fonso may make changes. It stays bound to the opt-in it
 /// started under, so turning changes off and on again refuses it.
+#[allow(
+    dead_code,
+    reason = "The step that shows the card and sends the `apply` will read all of it"
+)]
 pub(crate) struct Admission {
     management: Arc<ManagementPlane>,
     pub(crate) terminal: Arc<TerminalArbiter>,
@@ -284,6 +300,14 @@ pub(crate) struct Admission {
     pub(crate) reads: Reads,
     deadline: ChangeDeadline,
     invocation: String,
+    guard: Arc<InvocationGuard>,
+    cancel: Option<CancelHandle>,
+    desk: Arc<ConsentDesk>,
+    /// The proof that the call may show a card. Absent when it may not.
+    live: Option<LiveCall>,
+    /// The random id of the card, set once it is filed. The journal entry
+    /// about this call names it.
+    review_id: Arc<OnceLock<String>>,
 }
 
 /// A change that needs only its answer, or that a standing rule allows. It is
@@ -323,15 +347,7 @@ impl Clock {
 impl Admission {
     async fn decide(self, change: Change) -> Result<Admitted, Refusal> {
         let token = self.token().ok_or(Refusal::new("internal_error"))?;
-        let picks: BTreeSet<String> = self
-            .grant
-            .picks
-            .stores
-            .get(token.as_str())
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let picks = self.picks(token);
         if !picks.contains(change.place()) {
             return Err(Refusal::new("place_unavailable"));
         }
@@ -359,65 +375,20 @@ impl Admission {
         }
 
         let inspection = self.inspect(token, &picks).await?;
-        // The helper names only picked groups. A card never shows another name.
-        if inspection
-            .other_groups
-            .iter()
-            .any(|group| !picks.contains(&group.id))
-        {
-            return Err(Refusal::new("contact_out_of_scope"));
-        }
-        let caller = Caller {
-            computer: self
-                .grant
-                .machine_uuid
-                .clone()
-                .ok_or(Refusal::new("changes_unavailable"))?,
-            fonso: self.grant.agent_id.clone(),
-        };
+        let facts = self.facts(change.ability(), &inspection, read.as_ref())?;
         let clock = Clock(Instant::now());
         let attempt_id = next_attempt_id();
         let decision = self.while_permitted(|changes, grant| {
-            let generation = self.attempt.generation();
-            let facts = TargetFacts {
-                caller: caller.clone(),
-                current_generation: Some(generation),
-                grant: Some(WriteGrant {
-                    caller: caller.clone(),
-                    ability: change.ability(),
-                    generation,
-                    enabled: KnownBool::Yes,
-                    write_opt_in: KnownBool::Yes,
-                    access: Access::Write,
-                    picked_places: Some(picks),
-                }),
-                store: inspection.store.clone(),
-                subject: match &inspection.subject {
-                    InspectedSubject::Existing { fresh, .. } => Subject::Existing {
-                        read: read.clone(),
-                        fresh: Some(fresh.clone()),
-                    },
-                    InspectedSubject::Create { destination } => {
-                        Subject::Create(destination.clone())
-                    }
-                },
-            };
             let rules = changes
-                .live_rules(grant, &caller.computer)
+                .live_rules(grant, &facts.caller.computer)
                 .map_err(|_| Refusal::new("changes_unavailable"))?;
-            let rows: Vec<_> = rules
-                .iter()
-                .map(|rule| RuleRow {
-                    key: rule.key.to_rule_key(),
-                    rule_version: RuleVersion(rule.rule_version),
-                })
-                .collect();
-            let attempt = approval::Attempt {
+            let rows = rule_rows(&rules);
+            let attempt = policy::Attempt {
                 invocation_id: self.invocation.clone(),
                 attempt_id: attempt_id.clone(),
                 deadline: clock.at(self.deadline.last_start()),
             };
-            let decision = approval::decide(change, &facts, RuleLookup::Readable(&rows), attempt);
+            let decision = policy::decide(change, &facts, RuleLookup::Readable(&rows), attempt);
             if let Decision::AllowedByStandingRule { pending } = &decision {
                 let version = pending.rule_version().map(|version| version.0);
                 let rule = rules
@@ -454,6 +425,58 @@ impl Admission {
             read,
             attempt_id,
             clock,
+        })
+    }
+
+    fn picks(&self, token: Token) -> BTreeSet<String> {
+        let stores = &self.grant.picks.stores;
+        let picks = stores.get(token.as_str()).into_iter().flatten();
+        picks.cloned().collect()
+    }
+
+    /// What the approval policy decides from, under the opt-in this change
+    /// started under. Whether that still holds is for `while_permitted`.
+    fn facts(
+        &self,
+        ability: Ability,
+        inspection: &Inspection,
+        read: Option<&AuthorizedRead>,
+    ) -> Result<TargetFacts, Refusal> {
+        let picks = self.picks(self.token().ok_or(Refusal::new("internal_error"))?);
+        // The helper names only picked groups. A card never shows another name.
+        if inspection
+            .other_groups
+            .iter()
+            .any(|group| !picks.contains(&group.id))
+        {
+            return Err(Refusal::new("contact_out_of_scope"));
+        }
+        let computer = self.grant.machine_uuid.clone();
+        let caller = Caller {
+            computer: computer.ok_or(Refusal::new("changes_unavailable"))?,
+            fonso: self.grant.agent_id.clone(),
+        };
+        let generation = self.attempt.generation();
+        Ok(TargetFacts {
+            caller: caller.clone(),
+            current_generation: Some(generation),
+            grant: Some(WriteGrant {
+                caller,
+                ability,
+                generation,
+                enabled: KnownBool::Yes,
+                write_opt_in: KnownBool::Yes,
+                access: Access::Write,
+                picked_places: Some(picks),
+            }),
+            store: inspection.store.clone(),
+            subject: match &inspection.subject {
+                InspectedSubject::Existing { fresh, .. } => Subject::Existing {
+                    read: read.cloned(),
+                    fresh: Some(fresh.clone()),
+                },
+                InspectedSubject::Create { destination } => Subject::Create(destination.clone()),
+            },
         })
     }
 
@@ -538,6 +561,16 @@ impl Admission {
     }
 }
 
+fn rule_rows(rules: &[&Rule]) -> Vec<RuleRow> {
+    rules
+        .iter()
+        .map(|rule| RuleRow {
+            key: rule.key.to_rule_key(),
+            rule_version: RuleVersion(rule.rule_version),
+        })
+        .collect()
+}
+
 /// The complete text of the card. A change that can't be shown in full is
 /// refused before anybody is asked.
 fn preview(
@@ -599,9 +632,13 @@ fn refused_by_helper(code: ChangeRefusal) -> Refusal {
     })
 }
 
-/// Continues with an admitted change. Nothing can ask the person or save yet,
-/// so it is refused and nothing is changed.
-fn finish(admitted: Admitted) -> Outcome {
+/// Continues with an admitted change. Nothing can save yet, so it is refused
+/// before the person is asked, and nothing is changed.
+///
+/// What is still missing goes here: first check the size of the complete
+/// `apply`, then [`Admitted::ask`], then take the change turn and read the item
+/// again for [`approval::Approved::finalize`].
+async fn finish(admitted: Admitted) -> Outcome {
     #[cfg(test)]
     if let Some(finish) = admitted
         .admission
@@ -610,7 +647,7 @@ fn finish(admitted: Admitted) -> Outcome {
         .finish_change
         .clone()
     {
-        return finish(admitted);
+        return finish(admitted).await;
     }
     drop(admitted);
     Outcome::ChangeRefused(Refusal::new("changes_unavailable"))
