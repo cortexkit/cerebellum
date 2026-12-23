@@ -858,6 +858,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("browser.revoke_access", SESSION),
         ("grants.would_ask", "principal_denied"),
         ("private_content.query", "principal_denied"),
+        ("image.resolve", "principal_denied"),
         ("session.turn_ended", "principal_denied"),
         ("permissions.list", "permissions_operator_required"),
         ("permissions.revoke", "permissions_operator_required"),
@@ -872,6 +873,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("ability_access.list", OPERATOR),
         ("ability_access.guides", OPERATOR),
         ("browser.detect", OPERATOR),
+        ("permission.status", OPERATOR),
         ("email_senders.list", OPERATOR),
         ("email_rules.add", OPERATOR),
     ]);
@@ -895,6 +897,10 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         }
     }
     assert!(advertised > 0, "the manifest declares a management surface");
+    // These are answered, too, but stand in neither list.
+    operations.extend(["image.resolve", "permission.status"].map(str::to_owned));
+    #[cfg(all(target_os = "macos", permission_notice_reviewed))]
+    operations.insert("macos.permission_windows".to_owned());
 
     let planes = planes_with_a_grant().await;
     bind_acked(&planes, Some(Principal::Direct), management_route()).await;
