@@ -680,10 +680,9 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
         )
         .await;
     assert_eq!(reply["outcome"], "changes_unavailable", "{reply}");
-    // The item changed between the read and the inspection. Every refusal by
-    // the approval policy has this code until each reason gets its own.
+    // The item changed between the read and the inspection.
     rig.inspect_replies(inspected_task("2"));
-    rig.assert_refused("1", "changes_unavailable").await;
+    rig.assert_refused("1", "item_changed").await;
     assert_eq!(rig.inspections(), 2);
 
     let Lookup::Own(record) = rig
@@ -702,8 +701,8 @@ async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content(
         .filter(|detail| detail["event"] == "ability_use" && detail["operation"] == COMPLETE)
         .collect();
     assert_eq!(rows.len(), 2);
-    for row in rows {
-        assert_eq!(row["outcome"], "changes_unavailable");
+    for (row, outcome) in rows.iter().zip(["changes_unavailable", "item_changed"]) {
+        assert_eq!(row["outcome"], outcome);
         assert_eq!(row["ability"], REMINDERS);
     }
 }
