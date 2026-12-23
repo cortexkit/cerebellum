@@ -87,7 +87,7 @@ async fn permission(f: &Fixture, case: &str, method: &str, params: Value, rule: 
 }
 
 #[tokio::test]
-async fn the_settings_list_matches_the_recorded_samples() {
+async fn settings_lists_match_the_recorded_samples() {
     // Without an identity for this computer its grants aren't durable.
     let mut unsupported = computer(&[]);
     let store = AbilityGrants::at_data_home_on(unsupported.home.path(), None, Platform::MacOs)
