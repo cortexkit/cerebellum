@@ -1,6 +1,6 @@
 //! Windows input planning, recipient checks, and the held-key release lane.
 
-use super::{desktop_safe, now_ms, Binding, NativeObserver};
+use super::{desktop_safe, foreground_safe, now_ms, Binding, NativeObserver};
 use crate::dispatch::{CutoffGate, UnitPosted};
 use crate::platform::blocked_chord::{
     blocked_chord, windows_app_chord_supported, BlockedChordPlatform,
@@ -10,7 +10,14 @@ use crate::platform::process_event::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
-use cerebellum_windows::RawInputPost;
+use crate::platform::windows::held_keys::{
+    held_after_batch, release_late, release_until_up, SessionKeys,
+};
+use crate::platform::windows::person_input::{
+    note_unseen_input, post_own, process_input_tag, PUMP_LAG,
+};
+use crate::platform::{BookedRelease, DriverError, IdleReading};
+use cerebellum_windows::{async_key_down, post_input, raw_input_key_down, RawInputPost};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -18,6 +25,10 @@ use unicode_segmentation::UnicodeSegmentation;
 // An unreviewed build must not advertise these rows.
 pub(super) const WINDOWS_PIECE_MAX_UTF16: usize = 32;
 pub(super) const WINDOWS_CARET_READ_MAX_UTF16: u32 = 4096;
+/// How long Windows may take to count our own keys as up.
+const RELEASE_WAIT: Duration = Duration::from_millis(50);
+/// The virtual key that Windows reports for typed Unicode text.
+const VK_PACKET: u8 = 0xE7;
 
 pub(super) struct Piece {
     events: Vec<RawInputPost>,
@@ -226,7 +237,12 @@ fn chord_piece(
     if !chord_supported(key, mods) || !windows_app_chord_supported(mods, key, desk) {
         return Err("key_unsupported");
     }
-    let (key, extended) = key_code(key).ok_or("key_unsupported")?;
+    let events = chord_events(key, mods).ok_or("key_unsupported")?;
+    Ok(Piece { events, text: None })
+}
+
+fn chord_events(key: SyntheticKey, mods: SyntheticKeyModifiers) -> Option<Vec<RawInputPost>> {
+    let (key, extended) = key_code(key)?;
     let modifiers = [
         (mods.control, 0xA2),
         (mods.option, 0xA4),
@@ -245,7 +261,99 @@ fn chord_piece(
             .filter(|(on, _)| *on)
             .map(|(_, key)| vk(*key, true, false)),
     );
-    Ok(Piece { events, text: None })
+    Some(events)
+}
+
+/// The last release of each key in `events`, by the virtual key that Windows
+/// reports for it.
+fn key_releases(events: &[RawInputPost]) -> Vec<(u8, RawInputPost)> {
+    let mut releases: Vec<(u8, RawInputPost)> = Vec::new();
+    for event in events {
+        let key = match *event {
+            RawInputPost::VirtualKey { key, up: true, .. } => key as u8,
+            RawInputPost::Unicode { up: true, .. } => VK_PACKET,
+            _ => continue,
+        };
+        releases.retain(|(known, _)| *known != key);
+        releases.push((key, *event));
+    }
+    releases
+}
+
+/// The keyboard of this session, asked until `end`.
+struct SessionKeyboard {
+    end: Instant,
+}
+
+impl SessionKeys for SessionKeyboard {
+    fn readable(&self) -> bool {
+        desktop_safe() && foreground_safe()
+    }
+    fn down(&self, key: u8) -> bool {
+        async_key_down(key)
+    }
+    fn person_holds(&self, key: u8) -> bool {
+        raw_input_key_down(key)
+    }
+    fn idle(&self) -> IdleReading {
+        super::observer::input_idle()
+    }
+    fn wait(&self) -> bool {
+        std::thread::sleep(Duration::from_millis(1));
+        Instant::now() < self.end
+    }
+}
+
+/// The keys `action` presses, with the release of each.
+fn paired_releases(action: &SyntheticAction) -> Result<Vec<(u8, RawInputPost)>, DriverError> {
+    let events: Vec<RawInputPost> = match action {
+        SyntheticAction::TypeText { text } => split_text(text)
+            .ok()
+            .map(|pieces| pieces.into_iter().flat_map(|piece| piece.events).collect()),
+        SyntheticAction::KeyCombination { key, modifiers } => chord_events(*key, *modifiers),
+        _ => None,
+    }
+    .ok_or(DriverError::Unsupported("paired release of held input"))?;
+    Ok(key_releases(&events))
+}
+
+fn post_release(releases: &[(u8, RawInputPost)], key: u8) -> bool {
+    releases
+        .iter()
+        .find(|(released, _)| *released == key)
+        .is_some_and(|(_, up)| post_own(|| post_input(process_input_tag() as usize, &[*up])) == 1)
+}
+
+/// Release the keys `action` may have left down, and check that Windows counts
+/// them as up. The call that pressed them runs this as it ends. If the person
+/// holds the same key right now, it is released too.
+pub(in crate::platform::windows) fn release_held(
+    action: &SyntheticAction,
+) -> Result<u64, DriverError> {
+    let releases = paired_releases(action)?;
+    let keys: Vec<u8> = releases.iter().map(|(key, _)| *key).collect();
+    note_unseen_input(PUMP_LAG);
+    let session = SessionKeyboard {
+        end: Instant::now() + RELEASE_WAIT,
+    };
+    release_until_up(&session, &keys, |key| post_release(&releases, key)).ok_or(
+        DriverError::Unsupported("Windows did not confirm the held keys as released"),
+    )
+}
+
+/// End the booking of the keys `action` may have left down, any time after the
+/// call that pressed them.
+pub(in crate::platform::windows) fn release_booked(action: &SyntheticAction) -> BookedRelease {
+    let Ok(releases) = paired_releases(action) else {
+        return BookedRelease::Unconfirmed;
+    };
+    let keys: Vec<u8> = releases.iter().map(|(key, _)| *key).collect();
+    // This also gives the Raw Input thread time to record the person's keys.
+    note_unseen_input(PUMP_LAG);
+    let session = SessionKeyboard {
+        end: Instant::now() + RELEASE_WAIT,
+    };
+    release_late(&session, &keys, |key| post_release(&releases, key))
 }
 
 fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {
@@ -319,7 +427,7 @@ struct PostBound<'a> {
     /// When to stop posting, which leaves time to restore the person's window.
     end: Instant,
     /// `deadline_ms` as an `Instant`. The recipient is still checked between
-    /// `end` and this, because held keys may only be released to it.
+    /// `end` and this, to say whether the last piece went to it.
     deadline: Instant,
     deadline_ms: u64,
     cutoff: Option<&'a CutoffGate>,
@@ -405,7 +513,7 @@ impl Sequence {
         events.push(MARKER);
         let counts = observer.counts();
         recipient(target, bound.deadline).map_err(failure)?;
-        if observer.person() {
+        if observer.person() || observer.touched() {
             return Err(failure("person_active"));
         }
         if (bound.cancelled)()
@@ -420,39 +528,50 @@ impl Sequence {
         observer.track_route(target.number);
         let sent = observer.post(&events);
         let payload = sent.min(piece.events.len());
-        let mut held_state = HeldStateDisposition::NoneHeld;
         let mut fenced_posts = payload;
         let mut marker_posted = sent == events.len();
-        if !marker_posted
-            && recipient(target, bound.deadline).is_ok()
-            && now_ms() < bound.deadline_ms
-        {
-            let mut release = releases(&events[..payload]);
-            let ups = release.len();
-            release.push(MARKER);
-            let cleanup = observer.post(&release);
-            fenced_posts += cleanup.min(ups);
-            marker_posted = cleanup == release.len();
-            if ups != 0 {
-                held_state = if cleanup >= ups {
-                    HeldStateDisposition::Released {
-                        posts_returned: ups as u64,
-                    }
-                } else {
-                    HeldStateDisposition::Unknown
+        let mut releases_sent = 0;
+        // Releases go out whichever window is in front by now. The hook lets
+        // through only those of keys that it let down.
+        let mut post_releases = |mut ups: Vec<RawInputPost>| {
+            let count = ups.len();
+            ups.push(MARKER);
+            let posted = observer.post(&ups);
+            releases_sent += posted.min(count);
+            (posted.min(count), posted == ups.len())
+        };
+        if !marker_posted {
+            let (posted, complete) = post_releases(releases(&events[..payload]));
+            fenced_posts += posted;
+            marker_posted = complete;
+        }
+        let mut fenced = observer.fence(counts, fenced_posts, bound.deadline_ms) && marker_posted;
+        let keys = key_releases(&piece.events);
+        let still_held: Vec<_> = keys
+            .iter()
+            .filter(|(key, _)| observer.automation_held().holds(*key))
+            .map(|(_, up)| *up)
+            .collect();
+        if !still_held.is_empty() {
+            let counts = observer.counts();
+            let (posted, complete) = post_releases(still_held);
+            fenced &= observer.fence(counts, posted, bound.deadline_ms) && complete;
+        }
+        let held_state = held_after_batch(
+            payload,
+            fenced,
+            observer.automation_held().any(),
+            releases_sent,
+            || {
+                // Our hook passed every release, but another program's hook
+                // comes after it and could still have kept one back.
+                let keys: Vec<u8> = keys.iter().map(|(key, _)| *key).collect();
+                let session = SessionKeyboard {
+                    end: (Instant::now() + RELEASE_WAIT).min(bound.deadline),
                 };
-            }
-        } else if !marker_posted && !releases(&events[..payload]).is_empty() {
-            held_state = HeldStateDisposition::Unknown;
-        }
-        let fenced = observer.fence(counts, fenced_posts, bound.deadline_ms) && marker_posted;
-        if observer.automation_held()
-            || (!fenced
-                && (held_state != HeldStateDisposition::NoneHeld
-                    || !releases(&events[..payload]).is_empty()))
-        {
-            held_state = HeldStateDisposition::Unknown;
-        }
+                release_until_up(&session, &keys, |_| false).is_some()
+            },
+        );
         let uncertain = |reason| SequencePostFailure {
             posts_returned: payload as u64,
             held_state,
@@ -463,6 +582,7 @@ impl Sequence {
         } else if observer.person() {
             Err(uncertain("person_active"))
         } else if sent != events.len()
+            || held_state == HeldStateDisposition::Unknown
             || observer.route_changed()
             || recipient(target, bound.deadline).is_err()
         {
@@ -604,6 +724,51 @@ mod tests {
             assert_eq!(matches_advance(15 - width, 10, text, Some(width)), None);
             assert_eq!(matches_advance(12, 10, text, None), None);
         }
+    }
+
+    #[test]
+    fn each_key_of_an_action_has_one_release_with_the_code_windows_reports() {
+        let chord = chord_events(
+            SyntheticKey::KeypadEnter,
+            SyntheticKeyModifiers {
+                control: true,
+                ..SyntheticKeyModifiers::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            key_releases(&chord),
+            [(0x0D, vk(0x0D, true, true)), (0xA2, vk(0xA2, true, false))]
+        );
+        assert_eq!(
+            key_releases(&split_text("ab\n").unwrap()[0].events),
+            [
+                (
+                    VK_PACKET,
+                    RawInputPost::Unicode {
+                        unit: u16::from(b'b'),
+                        up: true
+                    }
+                ),
+                (0x0D, vk(0x0D, true, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_is_refused_for_an_action_without_keys() {
+        assert_eq!(
+            release_held(&SyntheticAction::ClickPointer {
+                point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
+            }),
+            Err(DriverError::Unsupported("paired release of held input"))
+        );
+        assert_eq!(
+            release_booked(&SyntheticAction::ClickPointer {
+                point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
+            }),
+            BookedRelease::Unconfirmed
+        );
     }
 
     #[test]

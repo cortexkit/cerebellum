@@ -10,6 +10,9 @@ use super::*;
 pub mod app_state;
 #[cfg(windows)]
 pub mod fronting;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/held_keys.rs"]
+mod held_keys;
 pub mod identity;
 #[cfg(windows)]
 pub mod launch;
@@ -980,6 +983,26 @@ impl PlatformDriver for WindowsPlatformDriver {
     fn accept_fronted_dispatch_hooks(&mut self, hooks: Box<dyn FrontedDispatchHooks>) -> bool {
         self.fronted_hooks.0 = Some(hooks);
         true
+    }
+
+    /// The target isn't used: its keys are down for the whole session, also
+    /// after the target has exited.
+    #[cfg(windows)]
+    fn release_held(
+        &mut self,
+        _target: &ProcessGrant,
+        action: &SyntheticAction,
+    ) -> Result<u64, DriverError> {
+        fronting::release_held(action)
+    }
+
+    #[cfg(windows)]
+    fn release_booked(
+        &mut self,
+        _target: &ProcessGrant,
+        action: &SyntheticAction,
+    ) -> BookedRelease {
+        fronting::release_booked(action)
     }
 
     #[cfg(windows)]

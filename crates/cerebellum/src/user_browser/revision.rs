@@ -13,14 +13,17 @@ use super::{invoke, refusal, Context};
 /// running an old unpacked copy that reports the same `version`, and replies
 /// from such a copy must refuse with a reload remedy instead of failing to
 /// decode.
-pub(crate) const EXTENSION_REVISION: u64 = 37;
+pub(crate) const EXTENSION_REVISION: u64 = 39;
 
 pub(super) const SETTLE_MIN_REVISION: u64 = 11;
 pub(super) const PAINT_INPUT_MIN_REVISION: u64 = 11;
 pub(super) const TYPE_CLEAR_MIN_REVISION: u64 = 37;
 pub(super) const VERIFIED_CLICK_MIN_REVISION: u64 = 13;
-pub(crate) const NAVIGATION_GUARD_MIN_REVISION: u64 = 37;
+pub(crate) const NAVIGATION_GUARD_MIN_REVISION: u64 = 38;
 pub(crate) const RELEASE_TAB_MIN_REVISION: u64 = 36;
+/// The oldest revision that can keep the debugger attached between the plans of
+/// one call. Older copies still click and type as before, one attachment per plan.
+pub(crate) const FOCUS_HOLD_MIN_REVISION: u64 = 39;
 pub(super) const FRAME_RECTS_MIN_REVISION: u64 = 18;
 pub(super) const PRESENT_MIN_REVISION: u64 = 14;
 pub(super) const DOCUMENT_PEERS_MIN_REVISION: u64 = 14;
@@ -31,10 +34,11 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
 
-const EXTENSION_OUTDATED_REMEDY: &str = "The CortexKit Chrome extension is out of date. Ask the person to reload it in chrome://extensions, then retry.";
-const EXTENSION_NEWER_REMEDY: &str = "The CortexKit Chrome extension is newer than this cerebellum. Ask the person to load the extension copy installed with this cerebellum and reload it in chrome://extensions, or update cerebellum, then retry.";
+const EXTENSION_OUTDATED_REMEDY: &str = "The Alfonso extension in Chrome is out of date. Ask the person to reload it in chrome://extensions, then call status.";
+const EXTENSION_NEWER_REMEDY: &str = "The Alfonso extension in Chrome is newer than Browser and Computer Use. Ask the person to update Browser and Computer Use, or to load the extension copy installed with it and reload that in chrome://extensions. Then call status.";
 
-pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Result<(), Value> {
+/// Refuse an extension older than `required`, and return the revision found.
+pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Result<u64, Value> {
     // The operation that follows is bound to this same bridge connection. A
     // reload between this read and the operation cannot substitute an older
     // extension.
@@ -48,10 +52,9 @@ pub(super) async fn require_revision(context: &Context<'_>, required: u64) -> Re
     )
     .await?;
     let found = status["extension_revision"].as_u64();
-    if !found.is_some_and(|revision| revision >= required) {
-        return Err(extension_revision_mismatch(found, Some(false), required));
-    }
-    Ok(())
+    found
+        .filter(|revision| *revision >= required)
+        .ok_or_else(|| extension_revision_mismatch(found, Some(false), required))
 }
 
 /// The refusal for a reply whose extension revision cannot serve the

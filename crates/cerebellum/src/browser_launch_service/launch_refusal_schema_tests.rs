@@ -174,7 +174,8 @@ fn every_readiness_refusal_passes_the_launch_reply_schema() {
     }
     for error in errors {
         let rendered = format!("{error:?}");
-        let reply = map_readiness_error(error);
+        let reply = crate::browser_launch::diagnostics::Stage::from(&error)
+            .refusal(map_readiness_error(error));
         assert_declared(&reply);
         assert!(
             !reply.to_string().contains("/Applications"),

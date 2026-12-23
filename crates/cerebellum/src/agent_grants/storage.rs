@@ -162,7 +162,9 @@ impl AgentGrantStorage for FilesystemAgentGrantStorage {
         direction: GrantWriteDirection,
     ) -> Result<(), GrantWriteFailure> {
         let mut status = lock(&self.pending);
-        self.clear_pending(&mut status)
+        crate::permission_files::check(&self.path)
+            .map_err(write_failed)
+            .and_then(|()| self.clear_pending(&mut status))
             .and_then(|()| self.prepare_write(state, direction))
             .map_err(GrantWriteFailure::NotReplaced)
             .and_then(|marker| self.replace_grants(&marker, &mut status))
@@ -226,7 +228,7 @@ impl FilesystemAgentGrantStorage {
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match crate::permission_files::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -268,6 +270,7 @@ fn decode_state(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreErr
 }
 
 pub(super) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    crate::permission_files::check(path)?;
     cerebellum_core::private_fs::create_dir_all_durable(directory_of(path))?;
     atomic_replace(path, bytes, FaultPoint::Other).map_err(|failure| failure.error)
 }
@@ -314,6 +317,10 @@ struct AtomicWriteFailure {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8], point: FaultPoint) -> Result<(), AtomicWriteFailure> {
+    crate::permission_files::check(path).map_err(|error| AtomicWriteFailure {
+        error,
+        replaced: false,
+    })?;
     let directory = directory_of(path);
     let temporary = temporary_path(directory);
     let mut replaced = false;
@@ -354,6 +361,7 @@ fn sync_directory(_directory: &Path, point: FaultPoint) -> io::Result<()> {
 }
 
 fn remove_durable(path: &Path, sync_point: FaultPoint) -> io::Result<()> {
+    crate::permission_files::check(path)?;
     let directory = directory_of(path);
     #[cfg(not(windows))]
     let removed = fs::remove_file(path);

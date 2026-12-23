@@ -17,6 +17,7 @@ organizer-readings = ["ability-pim", "objc2-contacts/CNPostalAddress", "objc2-ev
 # CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION are both set at build time.
 organizer-changes = ["organizer-readings", "objc2-contacts/CNError", "objc2-contacts/CNMutableContact", "objc2-contacts/CNMutablePostalAddress", "objc2-contacts/CNSaveRequest", "objc2-event-kit/EKError"]
 ability-fda = ["dep:rusqlite"]
+file-acl = []
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []
 # Manually started desk probes only; forbidden with a signing-topology revision.

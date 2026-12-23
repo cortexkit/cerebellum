@@ -22,6 +22,23 @@ pub(super) const BROWSER_GUEST: &[u8] = b"\x00asm\x01\x00\x00\x00\
 /// A guest that calls each block in order, ignores intermediate replies, and
 /// returns the last envelope unchanged. An aborted slot stops the sequence.
 pub(crate) fn scripted(blocks: &[(&str, serde_json::Value)]) -> Vec<u8> {
+    scripted_module(blocks, None)
+}
+
+/// A guest that calls each block in order, ignores every reply, and returns
+/// `envelope`: its own reply, whatever the blocks answered.
+#[cfg(feature = "test-support")]
+pub(crate) fn scripted_returning(
+    blocks: &[(&str, serde_json::Value)],
+    envelope: &serde_json::Value,
+) -> Vec<u8> {
+    scripted_module(blocks, Some(envelope))
+}
+
+fn scripted_module(
+    blocks: &[(&str, serde_json::Value)],
+    envelope: Option<&serde_json::Value>,
+) -> Vec<u8> {
     assert!(!blocks.is_empty());
     // Same import, allocator and exports as the forwarding guests, with the
     // allocation pointer at 16 KiB to leave room for the scripted requests.
@@ -44,9 +61,15 @@ pub(crate) fn scripted(blocks: &[(&str, serde_json::Value)]) -> Vec<u8> {
             leb(&mut invoke, value, true);
         }
         invoke.extend([0x10, 0]); // call the ck.call import
-        if index + 1 != blocks.len() {
+        if envelope.is_some() || index + 1 != blocks.len() {
             invoke.push(0x1a); // drop the intermediate envelope
         }
+    }
+    if let Some(envelope) = envelope {
+        let envelope = serde_json::to_vec(envelope).unwrap();
+        invoke.push(0x42); // i64.const: the offset and length, packed
+        leb(&mut invoke, (data.len() << 32) | envelope.len(), true);
+        data.extend(envelope);
     }
     invoke.push(0x0b);
     assert!(data.len() < 16 * 1024);

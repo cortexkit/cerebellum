@@ -14,6 +14,7 @@ use cerebellum::computer_capability::{
 };
 use cerebellum::computer_grants::{ConsentContext, GrantCaller, QuestionCarrier};
 use cerebellum::management::ManagementPlane;
+use cerebellum_computer::app_state::menu::MenuShortcut;
 use cerebellum_computer::app_state::source::{
     ElementActionError, ElementFacts, ElementValue, HitScope, RawElement, TextAttribute,
 };
@@ -308,6 +309,38 @@ async fn action_result_lines_follow_desktop_dispatch_and_readback() {
 }
 
 #[tokio::test]
+async fn a_write_that_was_sent_and_then_failed_may_have_happened() {
+    let desk = desk();
+    let storage = InMemoryJournalStorage::new();
+    let plane: Plane = ComputerPlane::with_result_schema_enforcement(
+        support::computer::audit_with_storage(storage.clone()),
+        ResultSchemaEnforcement::Withhold,
+    )
+    .with_permission_liveness(support::computer::live_permissions())
+    .with_app_state_source(desk.source());
+    let management = granted_management().await;
+    let tree = read(&plane, &management).await;
+    desk.state().write_error = Some(ElementActionError::Indeterminate);
+    let reply = write(
+        &plane,
+        &management,
+        &id_of(&tree, "Composer"),
+        "draft",
+        "replace_value",
+    )
+    .await;
+    assert_eq!(desk.state().writes.len(), 1);
+    assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
+    assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
+    assert_eq!(reply["detail"]["call"], "AXValue", "{reply}");
+    assert_action_result_line(&reply, "Maybe sent: the app didn't answer. Read the state before you try again; trying again may do it twice.");
+    assert!(journal_contains(
+        &storage,
+        r#""outcome":"dispatch_outcome_unknown""#
+    ));
+}
+
+#[tokio::test]
 async fn action_result_lines_report_a_toggles_readback() {
     for (role, before, after, expected) in [
         ("AXCheckBox", ElementValue::Number(0.0), ElementValue::Number(1.0), "Done: it is now on."),
@@ -422,19 +455,32 @@ async fn a_hidden_menu_item_must_belong_to_the_menu_bar_to_be_pressed() {
         facts: facts("AXMenuItem", &["AXPress"]),
         ..DeskElement::default()
     };
-    let desk = desk().with_element(35, item()).with_element(52, item());
+    let desk = desk()
+        .with_element(35, item())
+        .with_element(52, item())
+        .with_element(55, item());
     {
         let mut state = desk.state();
         state.press_frame = None;
         state.roots[0]
             .children
             .push(RawElement::fixture(52, "AXMenuItem").titled("Window command"));
+        let file_menu = &mut state.roots[1].children[1].children[0];
+        assert_eq!(file_menu.role.as_deref(), Some("AXMenu"));
+        file_menu.children.push(
+            RawElement::fixture(53, "AXMenuItem")
+                .titled("Text")
+                .with_children(vec![RawElement::fixture(54, "AXMenu").with_children(vec![
+                    RawElement::fixture(55, "AXMenuItem").titled("Show Ruler"),
+                ])]),
+        );
     }
     let plane = plane(&desk);
     let management = granted_management().await;
     let tree = read(&plane, &management).await;
     let menu = id_of(&tree, " menu item Save");
     let in_window = id_of(&tree, " menu item Window command");
+    let in_submenu = id_of(&tree, " menu item Show Ruler");
     let reply = serve(
         &plane,
         &management,
@@ -452,15 +498,17 @@ async fn a_hidden_menu_item_must_belong_to_the_menu_bar_to_be_pressed() {
     );
     assert!(desk.state().presses.is_empty());
 
-    let reply = serve(
-        &plane,
-        &management,
-        "computer.press_element",
-        json!({"element_id": menu}),
-    )
-    .await;
-    assert_eq!(reply["outcome"], "completed", "{reply}");
-    assert_eq!(desk.state().presses, vec![35]);
+    for (id, pressed) in [(menu, vec![35]), (in_submenu, vec![35, 55])] {
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_element",
+            json!({"element_id": id}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+        assert_eq!(desk.state().presses, pressed);
+    }
     assert!(desk.state().shown_menus.is_empty());
 }
 
@@ -1673,6 +1721,142 @@ async fn a_hit_on_a_session_ending_item_is_refused_at_press_time() {
     assert!(desk.state().presses.is_empty());
 }
 
+/// A menu bar whose Apple menu has a translated title and a submenu, and a
+/// Finder menu with an item for each kind of shortcut.
+fn desk_with_translated_menus() -> Desk {
+    let item = |token, title: &str| RawElement::fixture(token, "AXMenuItem").titled(title);
+    let mut desk = desk();
+    desk.state().roots[1] = RawElement::fixture(30, "AXMenuBar").with_children(vec![
+        RawElement::fixture(31, "AXMenuBarItem")
+            .titled("Apfel")
+            .with_children(vec![RawElement::fixture(32, "AXMenu").with_children(vec![
+                item(33, "Bildschirm sperren"),
+                item(34, "Benutzte Objekte").with_children(vec![
+                    RawElement::fixture(35, "AXMenu").with_children(vec![item(36, "Kalender")])
+                ]),
+            ])]),
+        RawElement::fixture(41, "AXMenuBarItem")
+            .titled("Finder")
+            .with_children(vec![RawElement::fixture(42, "AXMenu").with_children(vec![
+                item(43, "Papierkorb entleeren …"),
+                item(44, "Neues Fenster"),
+                item(45, "Über den Finder"),
+            ])]),
+    ]);
+    for (token, role, title) in [
+        (31, "AXMenuBarItem", "Apfel"),
+        (33, "AXMenuItem", "Bildschirm sperren"),
+        (36, "AXMenuItem", "Kalender"),
+        (43, "AXMenuItem", "Papierkorb entleeren …"),
+        (44, "AXMenuItem", "Neues Fenster"),
+        (45, "AXMenuItem", "Über den Finder"),
+    ] {
+        desk = desk.with_element(
+            token,
+            DeskElement {
+                facts: ElementFacts {
+                    title: Some(title.into()),
+                    ..facts(role, &["AXPress"])
+                },
+                ..DeskElement::default()
+            },
+        );
+    }
+    {
+        let mut state = desk.state();
+        state.menus.present = true;
+        // Shift-Command-Delete, as macOS reports it for a key with no
+        // printable character.
+        state.menus.shortcuts.insert(
+            43,
+            MenuShortcut {
+                virtual_key: Some(51),
+                glyph: Some(0x17),
+                modifiers: Some(1),
+                ..MenuShortcut::default()
+            },
+        );
+        state.menus.shortcuts.insert(
+            44,
+            MenuShortcut {
+                character: Some("N".into()),
+                modifiers: Some(0),
+                ..MenuShortcut::default()
+            },
+        );
+    }
+    desk
+}
+
+/// The Apple menu's title and an item with a session-ending shortcut are shown
+/// by a read and refused by a press, with the command named and the person sent
+/// to do it. An ordinary shortcut, and none at all, are pressed.
+#[tokio::test]
+async fn a_menu_command_is_refused_by_its_place_or_its_shortcut_and_not_by_its_title() {
+    let desk = desk_with_translated_menus();
+    let plane = plane(&desk);
+    let management = granted_management().await;
+    let tree = read(&plane, &management).await;
+    for title in ["Apfel", "Papierkorb entleeren …"] {
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_element",
+            json!({"element_id": id_of(&tree, title)}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "blocked_menu_item", "{reply}");
+        let remedy = reply["remedy"].as_str().unwrap();
+        assert!(
+            remedy.contains(title) && remedy.contains("the person has to do it"),
+            "{remedy}"
+        );
+    }
+    assert!(desk.state().presses.is_empty());
+    for title in ["Neues Fenster", "Über den Finder"] {
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_element",
+            json!({"element_id": id_of(&tree, title)}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "completed", "{reply}");
+    }
+    assert_eq!(desk.state().presses, [44, 45]);
+    assert!(plane.result_schema_findings().is_empty());
+}
+
+/// A point on an item of the Apple menu, or of one of its submenus, is refused
+/// although no read numbered the item before.
+#[tokio::test]
+async fn a_point_on_an_apple_menu_item_is_refused_before_any_read_numbered_it() {
+    for (token, title) in [(33, "Bildschirm sperren"), (36, "Kalender")] {
+        let desk = desk_with_translated_menus();
+        {
+            let mut state = desk.state();
+            state.application_hit = Some((token, Some(grant().pid)));
+            state.element_windows.insert(token, 77);
+        }
+        let plane = plane(&desk);
+        let management = granted_management().await;
+        // The tree the read numbers leaves the menus out.
+        let menu_bar = desk.state().roots.remove(1);
+        let image_id = read_with_image(&plane, &management).await;
+        desk.state().roots.push(menu_bar);
+        let reply = serve(
+            &plane,
+            &management,
+            "computer.press_point",
+            json!({"image_id": image_id, "x": 5, "y": 5}),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "blocked_menu_item", "{reply}");
+        assert!(reply["remedy"].as_str().unwrap().contains(title), "{reply}");
+        assert!(desk.state().presses.is_empty());
+    }
+}
+
 /// The application-scoped hit test finds the topmost element of the
 /// application at the point in any of its windows. With a second window of
 /// the same application over the imaged one there, the element found is in
@@ -2282,7 +2466,7 @@ async fn an_id_from_before_a_restart_refuses_even_when_its_number_is_live() {
         assert_eq!(reply["outcome"], "stale_element", "{reply}");
         assert_eq!(
             reply["remedy"],
-            "read_state again; ids from before a restart no longer apply"
+            "This element id doesn't work any more, because the app or this tool changed since your last read. Call read_state and use a new id."
         );
     }
     assert!(desk.state().presses.is_empty() && desk.state().writes.is_empty());

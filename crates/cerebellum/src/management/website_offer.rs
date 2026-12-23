@@ -143,7 +143,8 @@ impl ManagementPlane {
 }
 
 /// The next step a website permission request gives the agent while the
-/// person has not answered. Cerebellum never repeats the request for the
+/// person has not answered. A program suspended on any other card gets it too
+/// (see `codemode::word_held_consent`). Cerebellum never repeats the request for the
 /// agent, and a stopped request may have left the page changed.
 pub(crate) const WEBSITE_PENDING_REMEDY: &str =
     "Wait for the person's answer. If the request was stopped, re-read before acting.";

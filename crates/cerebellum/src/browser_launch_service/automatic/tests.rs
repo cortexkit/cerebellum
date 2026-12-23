@@ -500,12 +500,12 @@ async fn stalled_resolution_times_out_without_blocking_a_following_attempt() {
         .unwrap()
         .unwrap();
     time.store(SHORT_LAUNCH_BUDGET_MS, SeqCst);
-    assert_eq!(
+    assert_launch_budget_expired(
         tokio::time::timeout(outside_bound, caller)
             .await
             .unwrap()
             .unwrap(),
-        json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})
+        None,
     );
     assert_eq!(effects.resolves.load(SeqCst), 1);
     effects.assert_no_custody_or_child();
@@ -577,10 +577,9 @@ async fn zero_budget_after_intent_rolls_back_without_creating_a_child() {
     }));
     let plane = plane_with_timing(hooks, short_launch_timing());
 
-    assert_eq!(
-        launch(&plane).await,
-        json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})
-    );
+    let before = failure_stage_count("before_spawn");
+    assert_launch_budget_expired(launch(&plane).await, Some("before_spawn"));
+    assert!(failure_stage_count("before_spawn") > before);
     assert_eq!(effects.spawns.load(SeqCst), 0);
     assert_eq!(effects.releases.load(SeqCst), 0);
     assert_rolled_back(&effects);
@@ -600,7 +599,7 @@ async fn zero_budget_after_intent_rolls_back_without_creating_a_child() {
 }
 
 #[tokio::test]
-async fn cancellation_at_creation_returns_the_bare_refusal_and_rolls_back() {
+async fn cancellation_at_creation_names_the_stage_and_rolls_back() {
     let _serial = TESTS.lock().await;
     let effects = Arc::new(Effects::default());
     let next = effects.clone();
@@ -625,7 +624,10 @@ async fn cancellation_at_creation_returns_the_bare_refusal_and_rolls_back() {
         launch(&plane).await
     })
     .await;
-    assert_eq!(reply, json!({"outcome": "launch_cancelled"}));
+    assert_eq!(
+        reply,
+        json!({"outcome": "launch_cancelled", "stage": "before_spawn"})
+    );
     assert_eq!(gate_calls.load(SeqCst), 1);
     assert_eq!(effects.spawns.load(SeqCst), 0);
     assert_eq!(effects.releases.load(SeqCst), 0);
@@ -708,10 +710,7 @@ async fn check_backup_expiry(before_query: bool) {
     } else {
         assert_crash_report_directory_removed(&query);
     }
-    assert_eq!(
-        reply,
-        json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})
-    );
+    assert_launch_budget_expired(reply, None);
     assert_eq!(effects.spawns.load(SeqCst), 0);
     assert_eq!(effects.releases.load(SeqCst), 0);
     assert_rolled_back(&effects);
@@ -843,6 +842,7 @@ async fn handshake_does_not_restart_the_budget_after_release() {
         reply,
         json!({
             "outcome": "profile_startup_indeterminate",
+            "stage": "handshake_deadline",
             "cause": "deadline_expired",
             "ambiguity": "indeterminate_startup_failure",
             "possible_reasons": ["external_profile_holder", "profile_unopenable_or_corrupt", "browser_startup_failure", "invalid_browser_invocation", "platform_or_sandbox_denial"],
@@ -854,6 +854,30 @@ async fn handshake_does_not_restart_the_budget_after_release() {
     crate::browser_choice::resolution::ResolutionWorkers::shared()
         .wait_until_idle()
         .await;
+}
+
+fn assert_launch_budget_expired(reply: Value, stage: Option<&str>) {
+    assert_eq!(reply["outcome"], "identity_unverifiable", "{reply}");
+    assert_eq!(reply["reason_code"], "deadline_expired", "{reply}");
+    assert_eq!(reply["stage"].as_str(), stage, "{reply}");
+    assert!(
+        reply["remedy"].as_str().unwrap().contains("times out"),
+        "{reply}"
+    );
+}
+
+fn failure_stage_count(name: &str) -> u64 {
+    let report = crate::with_process_gauges(crate::HealthState::new().report());
+    let crate::ModuleControlResponse::HealthCheck {
+        metrics: Some(metrics),
+        ..
+    } = report
+    else {
+        panic!("expected a health report with metrics");
+    };
+    metrics["browserLaunchFailureStages"][name]
+        .as_u64()
+        .unwrap()
 }
 
 struct RecordedCustody(Option<String>);

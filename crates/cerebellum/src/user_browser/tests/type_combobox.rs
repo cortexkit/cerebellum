@@ -497,6 +497,6 @@ async fn a_form_control_change_before_click_has_a_snapshot_retry_remedy() {
         reply["detail"],
         json!({"check":"pre-dispatch","changed_fields":["associated_form_controls"]})
     );
-    assert_eq!(reply["remedy"], "The form or target changed since the last read. Take a new snapshot, then retry with its snapshot_id and refs.");
+    assert_eq!(reply["remedy"], "The form or target changed since the last read. Take a new snapshot and use its snapshot_id and refs.");
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }

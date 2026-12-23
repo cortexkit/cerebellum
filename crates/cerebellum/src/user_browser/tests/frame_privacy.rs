@@ -489,7 +489,11 @@ async fn check_landing(arrival: Arrival) {
         let (reply, captures) = land_after_a_click(arrival, peer, approve_landing).await;
         let text = reply.to_string();
         assert_eq!(text.contains("Landed secret"), readable, "{case}: {reply}");
-        assert_eq!(text.contains("example.net"), readable, "{case}: {reply}");
+        // The landing check names the site it refuses. A page that comes after
+        // the check is refused by the read, which names nothing.
+        let named = readable || matches!(arrival, Arrival::ObserverMissing);
+        assert_eq!(text.contains("example.net"), named, "{case}: {reply}");
+        assert!(readable || !text.contains("/landed"), "{case}: {reply}");
         assert_eq!(!captures.is_empty(), readable, "{case}: {captures:?}");
         assert_eq!(
             reply.get("snapshot_id").is_some(),

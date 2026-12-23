@@ -32,9 +32,9 @@ use windows_sys::Win32::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SetSecurityInfo,
             SDDL_REVISION_1, SE_FILE_OBJECT,
         },
-        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID,
+        GetAce, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, ACL,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, PSID,
     },
     Storage::FileSystem::*,
     System::IO::IO_STATUS_BLOCK,
@@ -811,6 +811,76 @@ struct Descriptor(PSECURITY_DESCRIPTOR);
 fn owner_and_dacl(file: &File) -> io::Result<String> {
     security_descriptor(file, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?
         .owner_and_dacl()
+}
+
+/// A discretionary access entry read from a filesystem handle.
+pub struct FileAccessEntry {
+    pub kind: u8,
+    pub flags: u8,
+    pub mask: u32,
+    /// SID of a basic allow entry, or None for other entry types.
+    pub allow_sid: Option<String>,
+}
+
+pub struct FileAccessList {
+    pub owner: String,
+    /// A missing or null DACL does not restrict access. An empty DACL does.
+    pub entries: Option<Vec<FileAccessEntry>>,
+}
+
+/// Read the owner and discretionary access list from the open object.
+pub fn file_access_list(file: &File) -> io::Result<FileAccessList> {
+    let descriptor =
+        security_descriptor(file, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION)?;
+    // SAFETY: the owner SID and ACL are borrowed from the live descriptor.
+    let owner = unsafe { sid_text(descriptor.owner()?)? };
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut acl: *mut ACL = null_mut();
+    if unsafe { GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut acl, &mut defaulted) }
+        == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if present == 0 || acl.is_null() {
+        return Ok(FileAccessList {
+            owner,
+            entries: None,
+        });
+    }
+    let mut entries = Vec::new();
+    for index in 0..u32::from(unsafe { (*acl).AceCount }) {
+        let mut ace = null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetAce returns the bytes of a complete ACE from the descriptor.
+        // Windows defines the first four bytes as the header and the next four
+        // as the access mask. A basic allow ACE then carries its SID inline.
+        let entry = unsafe {
+            let bytes = ace.cast::<u8>();
+            let kind = *bytes;
+            let size = bytes.add(2).cast::<u16>().read_unaligned();
+            if size < 8 || (kind == 0 && size < 16) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            FileAccessEntry {
+                kind,
+                flags: *bytes.add(1),
+                mask: bytes.add(4).cast::<u32>().read_unaligned(),
+                allow_sid: if kind == 0 {
+                    Some(sid_text(bytes.add(8).cast())?)
+                } else {
+                    None
+                },
+            }
+        };
+        entries.push(entry);
+    }
+    Ok(FileAccessList {
+        owner,
+        entries: Some(entries),
+    })
 }
 
 /// Read the owner and DACL of an existing directory, following links in the path.

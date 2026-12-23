@@ -338,7 +338,8 @@ async fn update_during_launch(after_first_image: bool, byte_identical: bool) {
 
     assert_eq!(
         launch(&plane).await,
-        json!({"outcome": "identity_unverifiable", "reason_code": MISMATCH})
+        json!({"outcome": "identity_unverifiable", "reason_code": MISMATCH,
+            "stage": if after_first_image { "verify_install" } else { "verify_image" }})
     );
     assert_eq!(
         *fixture.stopped.first_images.lock().unwrap(),
@@ -427,7 +428,7 @@ async fn package_record_change_refuses_even_while_the_verified_image_is_unchange
     let plane = plane(hooks);
     assert_eq!(
         launch(&plane).await,
-        json!({"outcome": "identity_unverifiable", "reason_code": MISMATCH})
+        json!({"outcome": "identity_unverifiable", "reason_code": MISMATCH, "stage": "verify_install"})
     );
     assert_eq!(*fixture.stopped.first_images.lock().unwrap(), [true]);
     fixture.assert_barred_and_gone();
@@ -479,7 +480,10 @@ async fn cancel_when_native_verifier_returns(cleanup: Cleanup) {
         assert_eq!(fixture.stopped.reaps.load(SeqCst), 1);
     }
     if matches!(cleanup, Cleanup::Normal) {
-        assert_eq!(reply, json!({"outcome": "launch_cancelled"}));
+        assert_eq!(
+            reply,
+            json!({"outcome": "launch_cancelled", "stage": "verify_image"})
+        );
         assert_rolled_back(&fixture.effects);
         assert!(reopened(&storage)
             .active_launch_record(1)
@@ -549,10 +553,7 @@ async fn expiry_when_the_first_image_verifier_returns_reaps_without_release() {
     }));
     let storage = hooks.journal.clone().unwrap();
     let plane = plane_with_timing(hooks, short_launch_timing());
-    assert_eq!(
-        launch(&plane).await,
-        json!({"outcome": "identity_unverifiable", "reason_code": UNVERIFIED})
-    );
+    assert_launch_budget_expired(launch(&plane).await, Some("verify_image"));
     assert_eq!(*fixture.stopped.first_images.lock().unwrap(), [true]);
     assert_eq!(fixture.stopped.reaps.load(SeqCst), 1);
     fixture.assert_barred_and_gone();

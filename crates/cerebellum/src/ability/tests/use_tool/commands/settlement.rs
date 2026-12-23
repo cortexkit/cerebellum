@@ -93,15 +93,35 @@ async fn a_running_key_and_a_restarted_started_record_never_run_a_second_send() 
     assert_eq!(ty, FrameType::Error, "{other}");
     assert!(other.get("result").is_none());
     f.store().revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
-    assert_eq!(
-        wire_call(&f, request).await.1["outcome"],
-        "ability_grant_required"
-    );
+    // The permission ended, but the agent still learns that the email went out.
+    // Otherwise it could send it again after the person allows Mail again.
+    let sent = json!({
+        "ability": MAIL_DRAFTS, "version": reply["version"], "action": "send",
+        "result": {"status": "sent"},
+    });
+    assert_eq!(reply, sent);
+    assert_eq!(wire_call(&f, request.clone()).await.1, sent);
+    seed(&f);
+    assert_eq!(wire_call(&f, request).await.1, sent);
+    f.store().revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
+    // Another agent or another key learns nothing about it.
+    let request = command("send", INPUT, "", Some("running"));
+    let (ty, other) = exchange(&f, raw(CHANNEL + 1, 8, request)).await;
+    assert_eq!(ty, FrameType::Error, "{other}");
+    assert!(!other.to_string().contains("sent"), "{other}");
+    f.service.report_features(Some(CingulateFeatures {
+        card_picks: true,
+        card_presence: false,
+        ..Default::default()
+    }));
+    let (_, new_key) = wire_call(&f, command("send", INPUT, "", Some("new-key"))).await;
+    assert_eq!(new_key["outcome"], "ability_card_unsupported", "{new_key}");
     assert_eq!(sends.load(Ordering::SeqCst), 1);
     let rows = audit(&f).await;
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["command"], "send");
     assert_eq!(rows[0]["outcome"], "sent");
+    assert_eq!(rows[1]["outcome"], "ability_card_unsupported");
 }
 
 #[tokio::test]

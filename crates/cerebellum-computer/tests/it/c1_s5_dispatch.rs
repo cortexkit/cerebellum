@@ -1,4 +1,4 @@
-use cerebellum_computer::audit::ComputerAudit;
+use cerebellum_computer::audit::{ActuationAudit, ComputerAudit};
 use cerebellum_computer::capture_custody::{
     CaptureCustody, CustodyBounds, InMemoryCustodyStorage, InMemoryGrantAuthority,
 };
@@ -236,6 +236,8 @@ struct RecordingDriver {
     /// to name the numbers rather than accept the ones this driver derives.
     global_abort: Option<AbortDecision>,
     cancellation_posts: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// How the per-process, global or unbracketed fronted path fails.
+    synthetic_failure: Option<DriverError>,
 }
 
 impl Default for RecordingDriver {
@@ -289,6 +291,7 @@ impl Default for RecordingDriver {
             panic_during_semantic_dispatch: false,
             global_abort: None,
             cancellation_posts: None,
+            synthetic_failure: None,
         }
     }
 }
@@ -355,7 +358,16 @@ impl PlatformDriver for RecordingDriver {
             }));
         }
         self.per_pid_calls += 1;
+        if let Some(failure) = &self.synthetic_failure {
+            return Err(failure.clone());
+        }
         Ok(self.per_pid_result.clone())
+    }
+    /// Only a seat-wide keyboard reports a sequence that failed without a
+    /// bracket.
+    #[cfg(target_os = "linux")]
+    fn uses_x11_seat_keyboard(&self) -> bool {
+        self.fronted_result.is_none() && self.synthetic_failure.is_some()
     }
     fn dispatch_fronted(
         &mut self,
@@ -363,9 +375,11 @@ impl PlatformDriver for RecordingDriver {
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<BracketReport, DriverError> {
         self.fronted_bounds.push(request.maximum_interval_ms);
-        self.fronted_result
-            .clone()
-            .ok_or(DriverError::Unsupported("fronted dispatch"))
+        self.fronted_result.clone().ok_or_else(|| {
+            self.synthetic_failure
+                .clone()
+                .unwrap_or(DriverError::Unsupported("fronted dispatch"))
+        })
     }
 
     fn dispatch_global(
@@ -375,6 +389,9 @@ impl PlatformDriver for RecordingDriver {
     ) -> Result<cerebellum_computer::platform::DispatchResult, DriverError> {
         if let Some(abort) = self.global_abort {
             return Err(DriverError::ObservedDispatchAborted(abort));
+        }
+        if let Some(failure) = &self.synthetic_failure {
+            return Err(failure.clone());
         }
         let reason = if self
             .input
@@ -2560,5 +2577,213 @@ fn the_audit_writer_can_serve_another_application_during_a_platform_post() {
             .wait(None)
             .unwrap(),
         0
+    );
+}
+
+/// An audit whose journal takes the intent and then no outcome.
+struct UnrecordedOutcomes(
+    ComputerAudit<TestRedactor, ValidatedSeverityTaxonomy, InMemoryJournalStorage>,
+);
+
+impl ActuationAudit for UnrecordedOutcomes {
+    fn reserve_actuation(
+        &mut self,
+        identity: JournalIdentity,
+        descriptor: cerebellum_computer::audit::ComputerPlaneDescriptor,
+    ) -> Result<
+        cerebellum_core::journal::ReservationHandle,
+        cerebellum_computer::audit::ComputerAuditError,
+    > {
+        self.0.reserve_actuation(identity, descriptor)
+    }
+    fn begin_mutation(&self) -> bool {
+        true
+    }
+    fn mutation_stopped(&self) -> bool {
+        false
+    }
+    fn commit_intent(
+        &mut self,
+        handle: cerebellum_core::journal::ReservationHandle,
+        descriptor: &cerebellum_computer::audit::ComputerPlaneDescriptor,
+        intent: &cerebellum_computer::audit::ActuationIntent,
+    ) -> Result<
+        cerebellum_core::journal::DispatchCommitmentToken,
+        cerebellum_computer::audit::ComputerAuditError,
+    > {
+        self.0.commit_intent(handle, descriptor, intent)
+    }
+    fn finalize_outcome(
+        &mut self,
+        _: cerebellum_core::journal::DispatchCommitmentToken,
+        _: &cerebellum_computer::audit::ActuationOutcome,
+        _: &cerebellum_computer::platform::input_route::InputRouteEvidence,
+    ) -> Result<(), cerebellum_computer::audit::ComputerAuditError> {
+        Err(cerebellum_computer::audit::ComputerAuditError::BindingUnavailable)
+    }
+    fn finalize_no_action(
+        &mut self,
+        _: cerebellum_core::journal::ReservationHandle,
+        _: &DispatchError,
+    ) -> Result<(), cerebellum_computer::audit::ComputerAuditError> {
+        Err(cerebellum_computer::audit::ComputerAuditError::BindingUnavailable)
+    }
+}
+
+fn observed_move_request() -> DispatchRequest {
+    DispatchRequest::new(
+        FrozenDispatchRow::for_capability("computer.takeover_move").unwrap(),
+        DispatchMode::Observed,
+        target(),
+        ExpectedPostCondition::new(
+            "effect-v1",
+            PostCondition::ElementEnabledIs {
+                element: AccessibilityElementName::identifier("element-1"),
+                expected: true,
+            },
+        ),
+        AttendanceContext::observed("conversation-1", target(), "process-1", 0, 0, true),
+        0,
+    )
+    .with_synthetic(SyntheticAction::move_pointer(SyntheticPoint {
+        x: 10.0,
+        y: 20.0,
+    }))
+    .with_focus_plan(FocusCheckPlan::immediate(0))
+    .with_once_dispatch_token(once_dispatch_token())
+}
+
+#[test]
+fn a_journal_failure_after_sending_keeps_what_every_sending_path_left_held() {
+    use cerebellum_computer::platform::process_event::{ProcessEventRefusal, SequencePostFailure};
+
+    let bracket = |stop| BracketReport {
+        previous_frontmost: Some(99),
+        chunks: 1,
+        units_posted: 0,
+        posts_returned: 1,
+        generation_verifications: 1,
+        longest_fronted_interval_ms: 1,
+        slowest_unit_ms: 1,
+        slowest_restore_ms: 0,
+        restore: RestoreStatus::Restored,
+        stop,
+        waiting_out_slow_post: false,
+        waiting_out_slow_restore: false,
+        restore_calibrated: false,
+        restore_started_by_cutoff: false,
+    };
+    let error_with = |driver: RecordingDriver, request: DispatchRequest| {
+        Dispatcher::new(
+            driver,
+            &cerebellum_computer::platform::process_event::never_cancelled,
+        )
+        .dispatch(&mut UnrecordedOutcomes(audit()), audit_identity(), request)
+        .expect_err("the outcome was not recorded")
+    };
+    let abort = AbortDecision {
+        reason: AbortReason::UserSeizedControl,
+        stopped_action_index: 0,
+        detection_latency_ms: Some(1),
+        platform_delivery_latency_ms: None,
+        sourced_input_kind: None,
+        maximum_detection_latency_ms: 50,
+        queued_posts_cancelled: 1,
+    };
+
+    for held_state in [
+        HeldStateDisposition::NoneHeld,
+        HeldStateDisposition::Released { posts_returned: 1 },
+        HeldStateDisposition::Unknown,
+    ] {
+        for refusal in [
+            ProcessEventRefusal::Cancelled,
+            ProcessEventRefusal::ProcessGone,
+        ] {
+            let failure = SequencePostFailure {
+                posts_returned: 1,
+                refusal,
+                held_state,
+            };
+            let failing = |failure| RecordingDriver {
+                synthetic_failure: Some(failure),
+                ..RecordingDriver::default()
+            };
+            let sent = DriverError::SyntheticDispatchFailed(failure.clone());
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut paths = vec![
+                (
+                    "per process",
+                    error_with(failing(sent.clone()), typing_request("x")),
+                ),
+                (
+                    "global",
+                    error_with(failing(sent.clone()), observed_move_request()),
+                ),
+                (
+                    "global, stopped by the person",
+                    error_with(
+                        failing(DriverError::ObservedSequenceFailed {
+                            abort,
+                            failure: Box::new(failure.clone()),
+                        }),
+                        observed_move_request(),
+                    ),
+                ),
+                (
+                    "bracket",
+                    error_with(
+                        RecordingDriver {
+                            fronted_result: Some(bracket(Some(
+                                cerebellum_computer::dispatch::BracketStop::PostFailed(failure),
+                            ))),
+                            ..RecordingDriver::default()
+                        },
+                        typing_request("x").with_fronting_bracket(200),
+                    ),
+                ),
+            ];
+            #[cfg(target_os = "linux")]
+            paths.push((
+                "seat keyboard without a bracket",
+                error_with(
+                    failing(sent),
+                    typing_request("x").with_fronting_bracket(200),
+                ),
+            ));
+            for (path, error) in paths {
+                assert_eq!(
+                    error,
+                    DispatchError::AuditUnavailable { held_state },
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    // A sequence that ended well released everything it pressed.
+    for (driver, request) in [
+        (RecordingDriver::default(), typing_request("x")),
+        (RecordingDriver::default(), observed_move_request()),
+        (
+            RecordingDriver {
+                fronted_result: Some(bracket(None)),
+                ..RecordingDriver::default()
+            },
+            typing_request("x").with_fronting_bracket(200),
+        ),
+    ] {
+        assert_eq!(
+            error_with(driver, request),
+            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD
+        );
+    }
+    // The state stays in memory: the serialized error is the one it always was.
+    assert_eq!(
+        serde_json::to_value(DispatchError::AuditUnavailable {
+            held_state: HeldStateDisposition::Unknown,
+        })
+        .unwrap(),
+        json!({"reason": "audit_unavailable"})
     );
 }

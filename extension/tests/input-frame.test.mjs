@@ -659,7 +659,7 @@ test("a guarded press refuses if the hit changes during the live group query", a
   t.after(() => f.agent.popupNavigationRules.active?.close());
   const query = f.chrome.tabs.query;
   f.chrome.tabs.query = async options => {
-    if (options.groupId === f.tabs.group.id) {
+    if (options.groupId === f.tabs.groups.latest().id) {
       await turn();
       replacement = true;
     }
@@ -674,7 +674,7 @@ for (const membershipChange of ["joined tab", "repeated hint", "single hint"]) {
     const { f, run } = await checkedPress();
     t.after(() => f.agent.popupNavigationRules.active?.close());
     new BrowserEvents(f.chrome, f.tabs, f.epochs, f.agent).listen();
-    const group = f.tabs.group;
+    const group = f.tabs.groups.latest();
     const joining = { id: 3, windowId: group.windowId, groupId: -1 };
     f.chrome.tabData.set(3, joining);
     const query = f.chrome.tabs.query;

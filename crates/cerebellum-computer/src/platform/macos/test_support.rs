@@ -41,6 +41,7 @@ pub fn post_observed_pointer(
             error: None,
             observed_abort: None,
         }),
+        keys: None,
     };
     host.post_observed_unit(0, observation)
 }

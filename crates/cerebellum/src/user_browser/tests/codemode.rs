@@ -8,6 +8,8 @@ use subc_protocol::call_mode::CallMode;
 use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
 use subc_protocol::{Flags, FrameType, Priority};
 
+mod carrier_restart;
+mod program_card;
 mod replay_release;
 
 /// The run route's channel. The fixture binds its head routes on channels 1
@@ -62,6 +64,25 @@ async fn release_tab_shares_the_head_claim_but_refuses_a_foreign_session() {
             .count(),
         1
     );
+}
+
+/// A program that shows the person a tab goes on at once. No late answer
+/// follows in their Chrome, so a held reply would park the program for good.
+#[tokio::test]
+async fn a_program_goes_on_after_presenting_a_tab() {
+    for held in [true, false] {
+        let fixture = Fixture::new();
+        let tab = fixture.claim(1).await;
+        bind_run(&fixture, held).await;
+        for (action, outcome) in [("present", "presented"), ("resume", "resumed")] {
+            let args = json!({"browser":"user","action":action,"tab":tab});
+            let reply = fixture
+                .finish(start_run(&fixture, args, Some(action)))
+                .await;
+            assert_eq!(reply.get("held"), None, "{reply}");
+            assert_eq!(structured(&reply)["outcome"], outcome, "{reply}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -125,6 +146,11 @@ fn core() -> subc_protocol::Principal {
 /// Bind a Basal codemode run on channel 9 under the fixture's head scope.
 /// `held` declares the held-reply reader on the run's bind.
 async fn bind_run(fixture: &Fixture, held: bool) {
+    bind_run_under(fixture, held, "card-tests", 1).await;
+}
+
+/// Bind the run under the head scope `head_ref` at `head_epoch`.
+async fn bind_run_under(fixture: &Fixture, held: bool, head_ref: &str, head_epoch: u64) {
     let stamp = ScopeStamp::new(core(), "run", 1, ScopeKind::Ephemeral)
         .with_attributes(
             ScopeAttributes::new()
@@ -132,7 +158,7 @@ async fn bind_run(fixture: &Fixture, held: bool) {
                 .with_run_id(Some("run-test".into())),
         )
         .with_owner_authorized(true)
-        .with_parent(Some(ScopeParent::new(core(), "card-tests", 1)))
+        .with_parent(Some(ScopeParent::new(core(), head_ref, head_epoch)))
         .with_parent_state(Some(ParentState::Linked));
     let mut capabilities =
         vec![cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()];
@@ -947,17 +973,10 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
         crate::website_access::WebsiteAccessMode::FullSite;
     bind_run(&fixture, true).await;
     let open = json!({"browser":"user","action":"open_tab","url":"https://example.com/start"});
-    script
-        .then(
-            wire::CONSENT_REQUEST,
-            Reply::Result(json!({"elicitation_id":"el_site_run"})),
-        )
-        .then(
-            wire::CONSENT_DETACH,
-            Reply::Result(
-                json!({"elicitation_id":"el_site_run","state":"pending","detached":true}),
-            ),
-        );
+    script.then(
+        wire::CONSENT_REQUEST,
+        Reply::Result(json!({"elicitation_id":"el_site_run"})),
+    );
     let tabs = fixture.state.lock().unwrap().tabs.len();
     let held = fixture
         .finish(start_run(&fixture, open.clone(), Some("run-open")))
@@ -966,16 +985,15 @@ async fn held_approval_and_an_ordinary_next_browser_call_do_not_deadlock() {
     assert_eq!(held["held"]["detail"]["ask_id"], "el_site_run", "{held}");
     assert_eq!(held["held"]["detail"]["origin"], "https://example.com");
     assert_ne!(held["isError"], true, "{held}");
-    // Raised to the head's session and detached at once: never parked.
-    assert_eq!(
-        script.methods(),
-        [wire::CONSENT_REQUEST, wire::CONSENT_DETACH]
-    );
+    // Raised to the head's session and never waited on in place. The program
+    // resumes on the answer, so the card isn't detached and says so.
+    assert_eq!(script.methods(), [wire::CONSENT_REQUEST]);
     let saved = crate::cingulate_client::desk::RegistryStore::load(&FileRegistryStore::new(
         fixture.registry.join("registry.json"),
     ))
     .unwrap();
-    assert!(saved[0].lifecycle.user_browser_detached);
+    assert!(!saved[0].lifecycle.user_browser_detached);
+    assert!(saved[0].lifecycle.program_waits);
     let intent = saved[0].lifecycle.user_browser_grant.as_ref().unwrap();
     assert_eq!(intent.severity, Severity::new(4, true, true));
     assert_eq!(intent.hazards, BTreeSet::from(HazardClass::ALL));
@@ -1413,7 +1431,8 @@ async fn a_run_route_goodbye_cancels_its_hanging_plan_and_keeps_the_heads_claims
 async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
     let script = ScriptedCingulate::new();
     let fixture = Fixture::scripted(&script);
-    bind_run(&fixture, true).await;
+    // Only a caller that can't suspend still has its card detached at once.
+    bind_run(&fixture, false).await;
     let id = "el_site_settled";
     script
         .then(
@@ -1429,7 +1448,7 @@ async fn a_codemode_site_answer_that_beats_detach_does_not_prove_recovery() {
     let held = fixture
         .finish(start_run(&fixture, open, Some("settled-card")))
         .await;
-    assert_eq!(held["held"]["detail"]["ask_id"], id, "{held}");
+    assert_eq!(held["errorCode"], "held_unsupported", "{held}");
     let live = fixture.planes.consent.raised(id).unwrap();
     assert!(
         live.lifecycle.user_browser_grant.is_some(),
@@ -1719,12 +1738,10 @@ mod waiting_site_card {
             let (fixture, request) = waiting_fixture(&script, case).await;
             bind_run(&fixture, true).await;
             let id = "el_site_held";
-            script
-                .then(
-                    wire::CONSENT_REQUEST,
-                    Reply::Result(json!({"elicitation_id":id})),
-                )
-                .then(wire::CONSENT_DETACH, detached(id));
+            script.then(
+                wire::CONSENT_REQUEST,
+                Reply::Result(json!({"elicitation_id":id})),
+            );
             for key in ["waiting-run", "waiting-run-again"] {
                 if key == "waiting-run-again" {
                     no_answers_yet(&script);

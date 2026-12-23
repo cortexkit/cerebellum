@@ -558,7 +558,7 @@ pub(crate) fn modifier_chord_refusal() -> Value {
     json!({
         "outcome": "modifier_chord_needs_foreground",
         "reason": "modifier_chord_needs_foreground",
-        "remedy": "background applications do not reliably receive shortcut modifiers; use the equivalent accessibility action or ask for takeover",
+        "remedy": "An app in the background doesn't reliably get shortcuts, so nothing was sent. Use the app's own button or menu item with press_element, or ask the person to press the shortcut.",
     })
 }
 
@@ -801,6 +801,61 @@ pub(crate) fn dispatch_refusal_reply(
         reply["remedy"] = json!(remedy);
     }
     reply
+}
+
+/// The reply for a key that was not sent because a menu is
+/// open, or because of what it types in the keyboard layout in use. `None` for
+/// every other refusal. The macOS driver names these causes in the reason of
+/// `WindowServerUnreadable`, as the drivers of the other platforms do.
+pub(crate) fn key_refusal(
+    refusal: &DispatchError,
+    bracket: Option<&BracketReport>,
+    chord: Option<&str>,
+) -> Option<Value> {
+    use cerebellum_computer::platform::blocked_chord::{BlockedChordPlatform, BLOCKED_CHORDS};
+    use cerebellum_computer::platform::{key_layout::LAYOUT_UNREADABLE, open_menu::MENU_OPEN};
+    let DispatchError::SyntheticSequenceFailed {
+        posts_returned,
+        refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
+        held_state,
+    } = refusal
+    else {
+        return None;
+    };
+    if reason == MENU_OPEN {
+        let remedy = "A menu is open in this application, so no further key was sent. Press the \
+                      item with press_element, or send escape to close the menu";
+        return Some(json!({
+            "outcome": match held_state {
+                HeldStateDisposition::Unknown => "held_state_unknown",
+                _ => "dispatch_failed",
+            },
+            "reason": reason,
+            "posts_returned": posts_returned,
+            "remedy": if post_call_made(refusal, bracket) == Some(true) {
+                format!("{INPUT_MAY_HAVE_REACHED} {remedy}")
+            } else {
+                remedy.to_owned()
+            },
+        }));
+    }
+    let remedy = if reason == LAYOUT_UNREADABLE {
+        "the keyboard layout could not be read, so it is not known which letter this shortcut \
+         would be. One letter ends the session with these modifiers, so nothing was sent. Press \
+         the equivalent menu item with press_element"
+    } else if BLOCKED_CHORDS
+        .iter()
+        .any(|blocked| blocked.platform == BlockedChordPlatform::MacOs && blocked.reason == reason)
+    {
+        "in the keyboard layout in use, the key for this shortcut is also the key of one that \
+         ends the session, which no grant admits, so nothing was sent. Press the equivalent menu \
+         item with press_element"
+    } else {
+        return None;
+    };
+    let mut reply = super::chord_blocked_refusal(chord?, reason);
+    reply["remedy"] = json!(remedy);
+    Some(reply)
 }
 
 /// The fronting bracket stopped before its first front, with nothing posted,
@@ -1252,8 +1307,70 @@ mod tests {
         }
     }
 
+    fn stopped_by(reason: &str, posts_returned: u64) -> DispatchError {
+        DispatchError::SyntheticSequenceFailed {
+            posts_returned,
+            refusal: ProcessEventRefusal::WindowServerUnreadable {
+                reason: reason.into(),
+            },
+            held_state: HeldStateDisposition::NoneHeld,
+        }
+    }
+
+    /// The reply names the way on, says how far a text got, and is one that
+    /// the frozen result schemas of both keyboard actions allow.
+    #[test]
+    fn a_key_stopped_by_an_open_menu_says_so_and_how_much_was_sent() {
+        use cerebellum_computer::platform::vocabulary::validate_capability_result;
+        for (posts, bracket) in [
+            (0, None),
+            (0, Some(bracket_stopped_before_front(0, 0))),
+            (4, None),
+            (4, Some(bracket_stopped_before_front(1, 4))),
+        ] {
+            let refusal = stopped_by("menu_open", posts);
+            let mut reply = key_refusal(&refusal, bracket.as_ref(), None).unwrap();
+            assert_eq!(reply["reason"], "menu_open", "{reply}");
+            assert_eq!(reply["posts_returned"], posts, "{reply}");
+            let remedy = reply["remedy"].as_str().unwrap().to_owned();
+            for part in ["menu is open", "press_element", "escape"] {
+                assert!(remedy.contains(part), "{remedy}");
+            }
+            let sent = posts > 0;
+            assert_eq!(post_call_made(&refusal, bracket.as_ref()), Some(sent));
+            assert_eq!(remedy.starts_with(INPUT_MAY_HAVE_REACHED), sent, "{remedy}");
+            if !sent {
+                reply = refused_before_posting(reply);
+            }
+            let wire = super::super::synthetic_wire_envelope(reply);
+            for capability in ["computer.type", "computer.keys"] {
+                validate_capability_result(capability, &wire).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_shortcut_refused_for_its_key_in_this_layout_says_which_rule_stopped_it() {
+        use cerebellum_computer::platform::vocabulary::validate_capability_result;
+        for (reason, said) in [
+            ("logout", "also the key of one that ends the session"),
+            ("keyboard_layout_unreadable", "layout could not be read"),
+        ] {
+            let refusal = stopped_by(reason, 0);
+            let reply = key_refusal(&refusal, None, Some("command+shift+a")).unwrap();
+            assert_eq!(reply["outcome"], "chord_blocked", "{reply}");
+            assert_eq!(reply["reason"], reason, "{reply}");
+            assert_eq!(reply["chord"], "command+shift+a", "{reply}");
+            assert!(reply["remedy"].as_str().unwrap().contains(said), "{reply}");
+            let wire = super::super::synthetic_wire_envelope(refused_before_posting(reply));
+            validate_capability_result("computer.keys", &wire).unwrap();
+        }
+        let unrelated = stopped_by("the window list did not arrive within 1s", 0);
+        assert_eq!(key_refusal(&unrelated, None, Some("command+a")), None);
+    }
+
     /// A target the window server does not list gets a remedy that names that
-    /// cause and says to read the state before retrying.
+    /// cause and says to read the state first.
     #[test]
     fn a_target_the_window_server_does_not_list_gets_a_remedy_to_read_and_retry() {
         let refusal = DispatchError::SyntheticSequenceFailed {

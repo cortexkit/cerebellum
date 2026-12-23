@@ -5,9 +5,11 @@ mod change_replay;
 pub(crate) mod host_command;
 #[cfg(any(test, organizer_changes_reviewed))]
 pub(crate) mod organizer;
+mod release;
 #[cfg(test)]
 mod tests;
 mod values;
+pub(crate) use release::{send_replay, DeliveryGrant};
 
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -41,6 +43,13 @@ pub(super) fn is_request(frame: &Frame) -> bool {
 pub struct KeptGrant {
     ability: String,
     stamp: Stamp,
+    /// The call was a command to another app, such as sending an email, or a
+    /// change to the person's calendar, contacts or reminders. Its reply says
+    /// what was done, never anything read from the app.
+    command: bool,
+    /// What the call had done, so that a refusal in place of its reply can say
+    /// so. Set once the call finished.
+    progress: Progress,
     /// The opt-in generation, for a change to Calendar, Reminders or Contacts.
     #[cfg(any(test, organizer_changes_reviewed))]
     change: Option<u64>,
@@ -61,15 +70,26 @@ pub(super) enum Replay {
     OutcomeUnknown,
 }
 
-/// A finished call's reply can contain data read under the agent's grant.
-/// Never repeat it after that grant stops covering.
-///
-/// `kept` decides which grant that is, not the reply: a failed call's reply
-/// names no ability, but its message can still repeat what the ability read.
-/// A reply without a kept grant is a refusal with a fixed text.
-///
-/// `body` is absent for an error frame, and `state` is what the call record
-/// says. A change never gets a new refusal here; see `change_replay`.
+#[cfg(test)]
+impl KeptGrant {
+    /// The grant of an installed ability that acted once.
+    pub(crate) fn after_an_action(ability: &str, stamp: Stamp) -> Self {
+        Self {
+            ability: ability.into(),
+            stamp,
+            change: None,
+            command: false,
+            progress: Progress {
+                host_calls: 1,
+                acted: true,
+            },
+        }
+    }
+}
+
+/// What a resend of a finished call gets. `body` is absent for an error frame,
+/// and `state` is what the call record says. A change never gets a new refusal
+/// here; see `change_replay`.
 pub(super) async fn check_replay(
     planes: &Planes,
     agent: &str,
@@ -89,25 +109,57 @@ pub(super) async fn check_replay(
     let Some(body) = body else {
         return Ok(Replay::Kept);
     };
+    Ok(match check_delivery(planes, agent, body, kept).await? {
+        Some(refusal) => Replay::Refused(refusal),
+        None => Replay::Kept,
+    })
+}
+
+/// A finished call's reply can contain data read under the agent's grant.
+/// Never deliver it after that grant stops covering: neither when it is first
+/// sent, because the read takes time, nor when it is repeated.
+///
+/// `kept` decides which grant that is, not the reply: a failed call's reply
+/// names no ability, but its message can still repeat what the ability read.
+/// A reply without a kept grant is a refusal with a fixed text.
+///
+/// The reply of a command or a change is delivered whether or not the grant
+/// still covers it. Hiding that an email went out could make the agent send it
+/// again.
+pub(super) async fn check_delivery(
+    planes: &Planes,
+    agent: &str,
+    body: &Value,
+    kept: Option<&KeptGrant>,
+) -> Result<Option<Value>, subc_protocol::ErrorBody> {
+    if kept.is_some_and(|kept| kept.command) {
+        return Ok(None);
+    }
+    let body = body.get("structuredContent").unwrap_or(body);
     let stamp = kept.map(|kept| kept.stamp);
     let Some(name) = kept
         .map(|kept| kept.ability.as_str())
         .or_else(|| body.get("ability").and_then(Value::as_str))
     else {
-        return Ok(Replay::Kept);
+        return Ok(None);
     };
     if !reconcile::builtin(name) {
         crate::ability_catalog::reconcile_in_call(planes).await;
     }
     let refusal = match covering_row(planes, agent, name, stamp) {
-        Ok(Some(_)) => return Ok(Replay::Kept),
+        Ok(Some(_)) => return Ok(None),
         Ok(None) => grant_required(),
         Err(error) => error.into(),
     };
     match refusal {
-        Failure::Reply(reply) => Ok(Replay::Refused(reply)),
+        Failure::Reply(mut reply) => {
+            if let Some(kept) = kept {
+                kept.progress.annotate_failure(&mut reply);
+            }
+            Ok(Some(reply))
+        }
         Failure::CommitInProgress => Err(reconcile::retryable_error()),
-        Failure::Stopped => unreachable!("replay refusals carry a reply"),
+        Failure::Stopped => unreachable!("delivery refusals carry a reply"),
     }
 }
 
@@ -188,7 +240,17 @@ pub(super) async fn handle(
         )),
     };
     let mut audit = Audit::default();
-    let result = call.run(arguments, &mut audit).await;
+    let mut result = call.run(arguments, &mut audit).await;
+    // What a built-in ability read must not leave after its permission ended.
+    // Check before the audit row is written too, so the row names the refusal.
+    // An installed ability made the same check when its program finished, and
+    // every reply is checked once more as it is sent. The reply of a command or
+    // a change says what was done, so it must arrive even then.
+    let read = matches!(&result, Ok(reply)
+        if !audit.host_work() && reply["ability"].as_str().is_some_and(reconcile::builtin));
+    if read {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
+    }
     #[cfg(all(test, ability_package_host_reviewed))]
     let _ = OBSERVED_PROGRESS.try_with(|progress| {
         progress.set(Some((audit.progress.host_calls, audit.progress.acted)));
@@ -199,6 +261,8 @@ pub(super) async fn handle(
         Err(Failure::CommitInProgress) => "unavailable",
         Err(Failure::Stopped) => "stopped",
     };
+    #[cfg(test)]
+    let _ = AROUND_AUDIT_ROW.try_with(|at| at(false));
     let recorded = if audit.worker_owns {
         Ok(())
     } else {
@@ -211,6 +275,8 @@ pub(super) async fn handle(
             )
             .await
     };
+    #[cfg(test)]
+    let _ = AROUND_AUDIT_ROW.try_with(|at| at(true));
     let suppress = if audit.host_work() {
         call.gate.has_chosen()
     } else {
@@ -222,6 +288,10 @@ pub(super) async fn handle(
     };
     if suppress {
         return Ok(());
+    }
+    // Writing the audit row takes time.
+    if read && recorded.is_ok() {
+        result = Box::pin(call.recheck(result, audit.grant.as_ref())).await;
     }
     let mut reply = match result {
         Ok(reply) if recorded.is_ok() => reply,
@@ -245,18 +315,21 @@ pub(super) async fn handle(
     let kept = audit
         .grant
         .take()
-        .filter(|grant| !refused || !reconcile::builtin(&grant.ability));
+        .filter(|grant| !refused || !reconcile::builtin(&grant.ability))
+        .map(|grant| KeptGrant {
+            progress: audit.progress,
+            ..grant
+        });
     let key = if audit.host_work() {
         call.ingress.key.map(str::to_owned)
     } else {
         crate::call_context::current_call_key()
     };
-    if let (Some(kept), Some(key)) = (kept, key) {
-        planes.calls.bind_ability_grant(
-            crate::journal::call_records::principal_label(facts.principal.as_ref()),
-            key,
-            kept,
-        );
+    let principal = crate::journal::call_records::principal_label(facts.principal.as_ref());
+    if let (Some(kept), Some(key)) = (&kept, &key) {
+        planes
+            .calls
+            .bind_ability_grant(principal.clone(), key.clone(), kept.clone());
     }
     if refused {
         audit.progress.annotate_failure(&mut reply);
@@ -267,6 +340,17 @@ pub(super) async fn handle(
         });
     }
     let h = &frame.header;
+    let address = (h.ver, h.channel, h.epoch, h.corr);
+    // Only these replies can hold what was read. The other refusals are fixed
+    // texts, and tell more than that the permission ended.
+    let may_hold_a_reading = !refused || reply["outcome"] == "ability_failed";
+    if let Some(kept) = kept.filter(|kept| !kept.command && may_hold_a_reading) {
+        let record = key.map(|key| (principal, key));
+        return Box::pin(release::send(
+            planes, facts, writer, address, reply, kept, record,
+        ))
+        .await;
+    }
     crate::send_tool_response(writer, h.ver, h.channel, h.epoch, h.corr, reply).await
 }
 
@@ -278,6 +362,8 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static HOST_DECODED_AT: Instant;
+    /// Runs when a call finished, with whether its audit row was written.
+    pub(crate) static AROUND_AUDIT_ROW: Box<dyn Fn(bool) + Send>;
 }
 
 struct Call<'a> {
@@ -467,6 +553,8 @@ impl Call<'_> {
             stamp,
             #[cfg(any(test, organizer_changes_reviewed))]
             change: None,
+            command: command.is_some(),
+            progress: Progress::default(),
         });
         let guard = InvocationGuard::bind(
             store,
@@ -512,6 +600,22 @@ impl Call<'_> {
             .original
             .filter(|_| self.arbitrated)
             .ok_or_else(|| refusal("internal_error"))
+    }
+
+    /// Replace a finished read with a refusal if the grant it ran under ended
+    /// or was replaced in the meantime.
+    async fn recheck(
+        &self,
+        result: Result<Value, Failure>,
+        kept: Option<&KeptGrant>,
+    ) -> Result<Value, Failure> {
+        let reply = result?;
+        let agent = agent(self.facts).expect("a call that read a store has an agent");
+        match check_delivery(self.planes, agent, &reply, kept).await {
+            Ok(None) => Ok(reply),
+            Ok(Some(refusal)) => Err(Failure::Reply(refusal)),
+            Err(_) => Err(Failure::CommitInProgress),
+        }
     }
 
     fn unknown_ability(
@@ -716,7 +820,10 @@ impl Call<'_> {
             CallAnswer::Desk(InCall::Pending { ask_id }) => {
                 Err(Failure::Reply(desk::pending_reply(&ask_id)))
             }
-            CallAnswer::Desk(InCall::Settled(ending)) => Err(desk_failure(ending)),
+            // No program's call is ever suspended on an ability card.
+            CallAnswer::Desk(InCall::Settled(ending) | InCall::LeftToProgram(ending)) => {
+                Err(desk_failure(ending))
+            }
             CallAnswer::Desk(InCall::Cancelled | InCall::RouteClosed) => Err(Failure::Stopped),
             CallAnswer::Denied(_) => unreachable!("denials carry a reply"),
         }

@@ -301,6 +301,11 @@ fn attach_consent(mut planes: Planes, consent: &tests::ScriptedConsent) -> Plane
 
 pub(crate) fn detach(consent: &tests::ScriptedConsent, id: &str) {
     consent.raises(id);
+    detached(consent, id);
+}
+
+/// Cingulate detaches the open card `id`.
+pub(crate) fn detached(consent: &tests::ScriptedConsent, id: &str) {
     consent.script.then(
         cingulate_client::wire::CONSENT_DETACH,
         cingulate_client::Reply::Result(

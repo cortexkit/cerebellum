@@ -33,11 +33,16 @@ impl ScopedUia {
         self.source.element_bool(&item, 6).map(Some)
     }
 
+    /// This and the other actions run `sending` right before the call that
+    /// gives the provider the action. An error returned without it means the
+    /// provider was never asked; one returned after it can come from a provider
+    /// that did act.
     pub fn invoke_at<E: From<Failure>>(
         &self,
         window: u32,
         runtime_id: &[i32],
         before: impl FnOnce(&UiaElementRef) -> Result<(), E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         let (element, pattern) = self.pattern_at(
             window,
@@ -45,7 +50,7 @@ impl ScopedUia {
             UIA_InvokePatternId,
             &IID_IUI_AUTOMATION_INVOKE_PATTERN,
         )?;
-        self.call_action(&element, &pattern, INVOKE_PATTERN_INVOKE, before)
+        self.call_action(&element, &pattern, INVOKE_PATTERN_INVOKE, before, sending)
     }
 
     pub fn toggle_at<E: From<Failure>>(
@@ -53,10 +58,11 @@ impl ScopedUia {
         window: u32,
         runtime_id: &[i32],
         before: impl FnOnce(&UiaElementRef) -> Result<(), E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         let (element, pattern) =
             self.pattern_at(window, runtime_id, UIA_TogglePatternId, &IID_TOGGLE)?;
-        self.call_action(&element, &pattern, 3, before)
+        self.call_action(&element, &pattern, 3, before, sending)
     }
 
     pub fn select_item_at<E: From<Failure>>(
@@ -64,6 +70,7 @@ impl ScopedUia {
         window: u32,
         runtime_id: &[i32],
         before: impl FnOnce(&UiaElementRef) -> Result<(), E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         let (element, pattern) = self.pattern_at(
             window,
@@ -71,7 +78,7 @@ impl ScopedUia {
             UIA_SelectionItemPatternId,
             &IID_SELECTION_ITEM,
         )?;
-        self.call_action(&element, &pattern, 3, before)
+        self.call_action(&element, &pattern, 3, before, sending)
     }
 
     /// Pass the element's current ExpandCollapse state to the caller. Its
@@ -81,6 +88,7 @@ impl ScopedUia {
         window: u32,
         runtime_id: &[i32],
         direction: impl FnOnce(&UiaElementRef, i32) -> Result<bool, E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         let (element, pattern) = self.pattern_at(
             window,
@@ -91,7 +99,8 @@ impl ScopedUia {
         self.prepare()?;
         let state = self.source.element_i32(&pattern, 5)?;
         let expand = direction(&element, state)?;
-        self.call_action(&element, &pattern, if expand { 3 } else { 4 }, |_| Ok(()))
+        let slot = if expand { 3 } else { 4 };
+        self.call_action(&element, &pattern, slot, |_| Ok(()), sending)
     }
 
     pub fn set_value_at<E: From<Failure>>(
@@ -100,6 +109,7 @@ impl ScopedUia {
         runtime_id: &[i32],
         value: &str,
         before: impl FnOnce(&UiaElementRef, bool) -> Result<(), E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         let (element, pattern) =
             self.pattern_at(window, runtime_id, UIA_ValuePatternId, &IID_VALUE)?;
@@ -115,6 +125,7 @@ impl ScopedUia {
         before(&element, read_only)?;
         self.deadline.remaining()?;
         type Method = unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT;
+        sending();
         // SAFETY: Slot 3 is IUIAutomationValuePattern::SetValue. The wide
         // string and queried pattern object both outlive the call.
         let result = unsafe {
@@ -179,11 +190,13 @@ impl ScopedUia {
         pattern: &ComPtr,
         slot: usize,
         before: impl FnOnce(&UiaElementRef) -> Result<(), E>,
+        sending: &dyn Fn(),
     ) -> Result<(), E> {
         self.prepare()?;
         before(element)?;
         self.deadline.remaining()?;
         type Method = unsafe extern "system" fn(*mut c_void) -> HRESULT;
+        sending();
         // SAFETY: Each caller queries the fixed interface whose action slot
         // it supplies. These action methods take only the live COM receiver.
         let result = unsafe {

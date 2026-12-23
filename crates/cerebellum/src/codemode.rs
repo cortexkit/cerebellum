@@ -169,6 +169,19 @@ pub(crate) fn call_detail(
     Some(detail)
 }
 
+/// Whether a late answer follows this reply once the person has signed in. The
+/// agent's own browser watches the login page and sends one. In the person's
+/// Chrome nothing watches: `presented` there is the final answer, and the agent
+/// reads or resumes when it likes. Marking it as held would park the program
+/// until its limit for waiting on a person.
+pub(crate) fn awaits_login(reply: &Value) -> bool {
+    match reply["outcome"].as_str() {
+        Some("login_pending") => true,
+        Some("presented") => reply["browser"] != "user",
+        _ => false,
+    }
+}
+
 /// The route bind's consumer capabilities choose the held reader, not call_mode.
 /// The validated envelope call_key addresses the promised durable late answer.
 pub(crate) fn held(reply: &Value) -> Option<cortexkit_role_tool_provider::result::HeldReply> {
@@ -178,7 +191,7 @@ pub(crate) fn held(reply: &Value) -> Option<cortexkit_role_tool_provider::result
     }
     let reason = match reply["outcome"].as_str()? {
         "consent_pending" => "consent",
-        "login_pending" | "presented" => "login_handoff",
+        _ if awaits_login(reply) => "login_handoff",
         "capture_pending" => "login_capture",
         _ => return None,
     };
@@ -208,9 +221,41 @@ pub(crate) fn accepts_held() -> bool {
             .unwrap_or(false)
 }
 
+/// Whether a program's call ends with its pending reply: its caller cannot
+/// suspend, so nothing resumes when the person answers and the card must be
+/// detached at once, as for any other call that stops waiting.
+pub(crate) fn ends_on_card() -> bool {
+    active() && !accepts_held()
+}
+
+/// Whether a program's call is still suspended on this card. False outside a
+/// tool call, where no call records are in scope.
+pub(crate) fn program_holds(ask_id: &str) -> bool {
+    CALL_RECORDS
+        .try_with(|calls| calls.holds_consent(ask_id))
+        .unwrap_or(false)
+}
+
+/// Settle every program's call still suspended on a card that can no longer
+/// be answered, so its program goes on now instead of at its own time limit.
+pub(crate) fn end_program_holds(ask_id: &str, ending: crate::journal::call_records::ConsentEnding) {
+    let _ =
+        CALL_RECORDS.try_with(|calls| calls.finish_consent(ask_id, ending, crate::wall_clock_ms()));
+}
+
+/// Give a suspended program the same next step whatever card it waits for.
+/// The flows word their pending replies for a call that is over: the agent is
+/// woken and calls again. A held call does neither, it goes on by itself.
+pub(crate) fn word_held_consent(reply: &mut Value) {
+    if reply["outcome"] == "consent_pending" && reply["remedy"].is_string() {
+        reply["remedy"] = json!(crate::management::website_offer::WEBSITE_PENDING_REMEDY);
+    }
+}
+
 /// Called while the consent desk's session lock is held, including when joining
 /// an existing card. A competing inbound drain cannot acknowledge the answer
-/// before this call's durable obligation exists.
+/// before this call's durable obligation exists. Callers go through
+/// `DeskSession::hold_for_program`, which also accounts for the card's detach.
 pub(crate) async fn prepare_consent(
     ask_id: &str,
     kind: crate::cingulate_client::card::CardKind,
@@ -241,16 +286,18 @@ pub(crate) async fn prepare_consent(
 /// Older carriers cannot suspend on a domain pending reply. Preserve their
 /// terminal refusal until the route declares the held-reply reader.
 pub(crate) fn unsupported(reply: Value) -> Value {
-    let pending = reply["outcome"]
-        .as_str()
-        .is_some_and(|outcome| outcome.ends_with("_pending") || outcome == "presented");
+    let login = awaits_login(&reply);
+    let pending = login
+        || reply["outcome"]
+            .as_str()
+            .is_some_and(|outcome| outcome.ends_with("_pending"));
     if !active() || !pending {
         return reply;
     }
     let mut detail =
         CALL_DETAIL.with(|detail| detail.borrow().clone().expect("active codemode call"));
     detail["step"] = json!(match reply["outcome"].as_str() {
-        Some("login_pending" | "presented") => "login_handoff",
+        _ if login => "login_handoff",
         Some("capture_pending") => "login_capture",
         _ => "consent",
     });
@@ -261,7 +308,7 @@ pub(crate) fn unsupported(reply: Value) -> Value {
         detail["ask_id"] = ask.clone();
     }
     json!({"outcome":"held_unsupported", "detail":detail,
-        "remedy":"this codemode step needs a person; the carrier cannot suspend until held-reply is supported"})
+        "remedy":"This step needs the person, and this program can't wait for them. Make this call directly, outside the program."})
 }
 
 #[derive(Debug, PartialEq, Eq)]

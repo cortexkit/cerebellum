@@ -29,7 +29,7 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
 1. `attach`: `{type:"attach", route:{channel,epoch}, command:<plan>}`.
    Route channel is u16; route epoch is u32. The extension validates the **whole**
    plan, checks that the named tab is claimed by the route and belongs to the
-   recorded Agent group, and attaches a debugger for CDP plans only. It
+   recorded Fonso groups, and attaches a debugger for CDP plans only. It
    does not run any CDP commands or input in this phase.
 2. `attached`: `{type:"attached", extension_revision:<positive integer>}` as
    of revision 20. For a guarded plan or `release_tab`, cerebellum cancels and waits for cleanup
@@ -40,6 +40,8 @@ Goodbye uses `id:0`. Bodies follow `user_browser_bridge.rs`:
    will not happen. Terminal replies report whether a modifying step was sent.
 5. One terminal result: `completed`, `refused`, `cancelled`, or chunked completion.
    Each terminal acknowledgement has `input_dispatched` and `detached:true`.
+   A plan whose attachment is kept (see Focus holds) reports `detached:true`
+   too: nothing of the plan still runs, and the extension ends the hold itself.
 
 `cancel` stops attaching, further commands/input and chunk production; it never
 undoes input. A dispatched mouse press or key-down has a release-only cleanup
@@ -49,7 +51,7 @@ matching key-up without text, on the original debugger target. It never sends
 another press or resumes the plan. The matching key-up is owed without a new
 focus check, including on an interrupted path. The terminal reply still reports
 `input_dispatched:true` when cleanup succeeds after input.
-For guarded input, the extension queries the live Agent group before the final
+For guarded input, the extension queries the live Fonso groups before the final
 renderer hit test and dispatch. A mismatch with the installed inventory refreshes
 the session rules and repeats the input checks. A mismatch with recorded handovers
 invalidates blocked-destination details even when the installed rules are current.
@@ -62,7 +64,7 @@ the group check, hit test and command atomic: an unobserved membership change
 can still race dispatch.
 A matching release owed during cleanup refreshes a stale guard before sending.
 If the refresh fails or its live check is invalidated, the extension tries to
-apply the same rules without exempting already-open tabs outside the Agent group
+apply the same rules without exempting already-open tabs outside the Fonso groups
 and popup tree. It sends the release even if Chrome cannot confirm that update
 and does not reuse that scope for more input.
 The extension tries to mark an owed cleanup release with the observer. If the
@@ -86,8 +88,9 @@ their `remedy` distinguishes another debugger, a missing tab, a restricted page,
 an error page and an unknown Chrome rejection. Chrome also rejects the attach if
 any document in the tab is a browser page or belongs to another extension. If the
 tab itself shows an HTTP(S) page by then, that is a passing state
-(`page_changing`, `extension_frame`), and the remedy is to retry shortly. An unknown rejection quotes at most 200
-characters of Chrome's message. The attach deadline remains `attach_deadline`,
+(`page_changing`, `extension_frame`), and the remedy is to take a snapshot shortly. The remedy
+of an unknown rejection never quotes Chrome, whose text can hold an address;
+`chrome_message` keeps at most 200 characters of it inside the refusal JSON. The attach deadline remains `attach_deadline`,
 and its remedy names the 5-second deadline rather than suggesting DevTools is
 open. Refusal JSON also carries `attach_failure` (`rejection` or `deadline`) and
 `attach_reason`; cerebellum currently forwards only the reason and remedy.
@@ -118,22 +121,25 @@ Native option selection requires revision 8; other operations still accept revis
 unsupported lower revision refuses as `extension_outdated` and a higher one as
 `extension_newer`, both with a remedy
 asking the person to reload the extension in `chrome://extensions`. Guarded plans
-require revision 37 at Attach, before Dispatch; `release_tab` requires revision
-36. Raise both
+require revision 38 at Attach, before Dispatch; `release_tab` requires revision
+36, and `focus_hold` and `release_focus` require revision 39. Raise both
 constants together whenever a plan, reply
-or refusal shape in this document changes; a test compares them. The manifest
+or refusal shape in this document changes, or a fix must reach the person's
+Chrome; a test compares them. `scripts/extension-revision-check.sh` fails when
+the files Chrome runs change without a raise. The manifest
 `version` is not this revision: Chrome keeps running whichever unpacked copy it
 loaded, and that copy's `version` says nothing about the reply shapes it sends.
 The result tables below omit `extension_revision`.
 
 | action | fields besides version/action | result |
 | --- | --- | --- |
-| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch}], connection_epoch}` |
+| `status` | none | `{tabs:[{tab, claimed, handed, interaction_epoch, site?:string or null}], connection_epoch}` |
 | `open_tab` | optional `url` (HTTP(S), default `about:blank`), optional `opener_tab` (claimed handle from this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `claim_tab` | required `tab` (unclaimed handed handle, or already claimed by this route) | `{tab, interaction_epoch, connection_epoch}` |
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
+| `release_focus` | required `tab` | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
 
 `tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
 extension load and six random characters, all lowercase base32 (`a`-`z`,
@@ -146,15 +152,40 @@ or retired, and each tab's current handle in `storage.session`, so a restarted
 worker keeps every tab's handle and never mints a retired one; a draw that
 repeats one is drawn again. A handle is handed out only after it is stored. If
 the extension cannot store its load count or a new handle, it mints none and
-refuses with `extension_error`; an agent-opened tab whose handle cannot be
-rotated on close leaves custody instead. Lookup is by exact match only.
-Revision 34 and earlier minted UUIDs. Status lists only this route's
+refuses with `extension_error`; an agent-opened tab that Chrome won't ungroup on
+close keeps its group and gets a new handle, or leaves custody if none can be
+stored. Lookup is by exact match only.
+Revision 34 and earlier minted UUIDs.
+
+Chrome can give an open tab a new id. It does so when it discards a background
+tab to save memory. The handle, the kind (handed or opened) and the claim then
+move to the new id, once Chrome confirms that it is in a recorded group;
+otherwise the tab is withdrawn. Everything about the old page ends: an action in
+progress, its debugger attachment, and saved reads. A read of a discarded tab
+first loads it in the background from the tab's history, as Chrome does when the
+person opens the tab, so the page may be a cached copy. A form is never sent
+again: if its answer isn't cached, the read reports Chrome's "Confirm Form
+Resubmission" page as an error page. Chrome can also discard a page and keep the
+tab's id (its `WebContentsDiscard` feature, off by default in Chrome 159). The
+history can't load such a tab, so the read reloads it. Limit: if its page came
+from a sent form, Chrome then brings the tab and its window to the front. A tab replaced while no worker ran is adopted
+as an unclaimed handed tab with a new handle, because the stored record names
+only its old id.
+
+Status lists only this route's
 claims and unclaimed handed tabs, not another route's claims or unclaimed
-agent-opened tabs. Closing drops/rotates old handles. Agent-opened tabs remain in
-the group; handed tabs are ungrouped. No close path closes Chrome or a tab.
+agent-opened tabs. From revision 39, `site` is the host of the tab's page as
+Chrome spells it, with the port if it isn't the default one, such as `github.com`
+or `localhost:3000`. It is null for a page without a host (blank, `file:`,
+Chrome's own pages). It is left out if Chrome withholds the address, as for a
+site the person closed to the extension. No other part of an address is sent.
+Closing drops old handles and ungroups both the route's handed
+tabs and its agent-opened tabs. Goodbye ungroups only the agent-opened ones; handed
+tabs stay grouped, unclaimed and with their handles. No close path closes Chrome or
+a tab.
 
 `release_tab` leaves the named tab open and returns only that route's claim on
-that handed tab. The extension checks the exact handle and Agent group membership
+that handed tab. The extension checks the exact handle and Fonso group membership
 before checking route ownership, then checks whether the tab was handed over.
 It uses no debugger and dispatches no page input. A rejected ungroup with the
 original tab still in custody reports `tab_release_refused` without a remedy.
@@ -170,7 +201,9 @@ whether it happened in the main frame or a child frame, or `navigation.main`
 for a main-frame navigation the agent did not start. The page a click opens
 and that page's own client redirect are not counted, but one is if Chrome
 reports a browser action (address bar, bookmark, back, reload), or if the page it
-left had input or nothing watched it for a while. It never carries page
+left had input or nothing watched it for a while. A changed address without a
+new page counts only if Chrome reports the address bar or back and forward, not
+for the page's own `pushState` or link to an anchor. The code never carries page
 text, URLs or field values; cerebellum passes on only codes from this
 vocabulary and names them in a `state_changed_by_person` refusal's `detail`.
 `observer_available:false` never means no interaction occurred; its numeric counter
@@ -219,7 +252,7 @@ An unscoped `Page.getFrameTree` returns a composite tree including OOPIF trees.
 Its `cdp` reply also includes `frame_mappings:[{frame_id, parent_id?, loader_id,
 session_id, url, web_navigation_frame_id?, document_id?, unreadable_reason?, remote_ip_address?}]`.
 Revision 12 adds `remote_ip_address`, a literal server IP, when an unambiguous
-HTTP(S) document request was observed while the tab belonged to the Agent group.
+HTTP(S) document request was observed while the tab belonged to a Fonso group.
 The extension binds the address at commit to the Chrome document id, discards
 it on tab withdrawal, and does not persist it. Missing addresses (including
 older extensions, cache hits, and responses without a peer) mean unknown.
@@ -254,8 +287,41 @@ An iframe owner in the parent AX tree whose child was not included (including
 undiscovered, failed, empty or bounded captures) is also marked unreadable and
 cannot retain an actionable ref, even if discovery returned no child entry.
 Only descendants of this attachment are addressable; caller-supplied raw sessions
-or target attach commands are not admitted. Detaching the tab after every plan
+or target attach commands are not admitted. Detaching the tab after a plan
 detaches its children too; nothing is retained across actions except ref identity.
+
+### Focus holds
+
+Focus emulation ends with the debugger attachment. If every plan had its own, a
+background page would lose focus and become hidden after each plan, and get both
+back with the next one, the last time just before the input. Pages that load
+their data again on `focus` or `visibilitychange` then replace the element that
+was just checked. From revision 39 the plans of one click or typing call can
+share an attachment, so the page gets focus once:
+
+- `focus_hold:"begin"` attaches as usual. The adapter sends it with the plan that
+  only enables focus emulation. The settle wait after it counts every request
+  the page starts, instead of tolerating one that stays open.
+- `focus_hold:"keep"` runs on the kept attachment and keeps it further.
+- `focus_hold:"end"` runs on it too and detaches afterwards. The adapter sends it
+  with the call's last plan, the one with the press and release.
+
+A plan's `Fetch` guard, network watch, popup attribution and input marks end with
+that plan, as they do without a hold. Only the attachment, its child sessions and
+focus emulation stay. Every check still runs for each plan. A `keep` or `end`
+plan without a matching hold refuses as `fresh_read_required` before any command;
+it never attaches again, because that would change the page's focus after it was
+checked. The adapter may then start over with `begin`, once.
+
+A CDP error entry in the results does not end the hold, because the adapter looks
+for a replaced element in the same view of the page. A refused or cancelled plan
+does. So do a plan on that tab without `focus_hold`, `release_focus`, returning
+or withdrawing the tab, closing it, `close`, Goodbye, connection loss, and Chrome
+reporting the debugger detached. Another tab's plans do not, because agents can
+work side by side. `release_focus` is how the adapter ends a call that stopped
+between two plans; without it a hold ends after two seconds without a plan, and
+at the latest twenty seconds after the first one. No hold spans an approval card:
+the adapter has every approval before it sends `begin`.
 
 Frame-aware `DOM.getNodeForLocation` returns an additional `frame_point:{x,y}`
 in the resolved frame session's input coordinates. From revision 13, it uses
@@ -277,15 +343,18 @@ and fixed protocol message (for example `-32000`, "DOM agent hasn't been
 enabled"), which name the failure and carry no page content. Chrome's `data`
 field is dropped. A message over 200 characters or containing control
 characters, and any rejection that is not a CDP error object, becomes "Chrome
-debugger command failed". Cerebellum reports the failing method, code and
-message as the `detail` of its `cdp_error` refusal. Group/claim,
+debugger command failed"; one that says the debugger is gone becomes "The debugger
+was detached from the tab". Cerebellum reports the failing method, code and
+message as the `detail` of its `cdp_error` refusal, without addresses and quoted
+text other than Chrome's own names. If a command that the extension sent on its
+own fails while it sets up the navigation guard, the `cdp_error` refusal carries
+`command_error:{method,code,message}`. Group/claim,
 stale interaction, method allowlist and debugger-busy failures are **plan-level
 refusals**, never a successful result containing an error entry.
 
 ### Result references within one attachment
 
-To use a node/object resolved by an earlier command without keeping the debugger
-attached between plans, a parameter value may be
+To use a node/object resolved by an earlier command of the same plan, a parameter value may be
 `{"$result":<earlier zero-based command index>,"path":[<string or integer>,...]}`.
 It is substituted from that entry's `result` before dispatch. It cannot refer
 forward, traverse a prototype, or include other fields. For example:
@@ -346,7 +415,7 @@ that frame and returns `{result:{value:<boolean>}}` without sending any input.
 Only a focused document whose active element in the node's root is that exact
 node can confirm focus. The caller cannot supply a world, object ID or function.
 
-Guarded plans require `extension_revision:37` on `attached`. Older or missing
+Guarded plans require `extension_revision:38` on `attached`. Older or missing
 revisions are refused as `extension_outdated` and newer revisions as
 `extension_newer`, in both cases before `Dispatch` with `input_dispatched:false`.
 A guarded `char`, `Input.insertText`, or key-down includes the intended node as
@@ -432,7 +501,7 @@ and its iframe targets before dispatch. Each redirect hop is checked
 independently. On cancellation the guard fails paused requests it has not
 already approved until the debugger detaches, without waiting for settle.
 Revision 17 also installs Chrome session rules for popup and frame document
-requests. They exclude existing tabs outside the Agent group and the handed
+requests. They exclude existing tabs outside the Fonso groups and the handed
 tab's opener-descendant chain, and match initiator hosts
 from the tab's frame inventory, granted hosts and continued document requests.
 The rules allow exact origins, HTTPS domain grants and sites covered by the
@@ -441,7 +510,7 @@ size limit forces a conservative bound on DNS label length for public-sites
 rules. Revision 18 removes the DNS root dot from domain match keys, not exact
 grants. The five-second input activation window does not require the debugger
 to stay attached. Membership checks and reuse wait for a pending rule write.
-Reuse requires the same policy and tab and frame inventory, including Agent group
+Reuse requires the same policy and tab and frame inventory, including Fonso group
 membership, as the rules Chrome confirmed. Otherwise the plan waits for Chrome
 to confirm removal, or refuses with `navigation_guard_busy` at its deadline.
 The extension refuses if a required web initiator cannot be represented as a
@@ -467,7 +536,7 @@ found during navigation finish or cleanup:
 
 A block raised before a settle poll or focus refusal still stops the plan.
 When a block is reported, only if the route holds the tab's claim and the tab
-is still handed over in the Agent group does the refusal include its HTTP(S)
+is still handed over in a Fonso group does the refusal include its HTTP(S)
 `origin` (never its path) or use `granted_navigation_blocked` for a covered
 destination Chrome blocked. A named `navigation_blocked` refusal also carries
 `approval`, the level the destination lacked: `load` or `action`. Chrome's
@@ -578,7 +647,8 @@ const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { 
 
 `Emulation.setFocusEmulationEnabled` emulates document focus for clicking and
 typing, not tab/window activation. A mouse gesture's plan enables it before the
-press/release pair; the debugger detaches between plans. `DOM.focus` focuses the typed element;
+press/release pair. The debugger detaches between plans unless a focus hold keeps
+it. `DOM.focus` focuses the typed element;
 both methods are input-guarded. The browser adapter's `scroll` action is also a
 `cdp` plan, not a separate extension action: a ref scroll sends
 `DOM.scrollIntoViewIfNeeded` for that node in its verified frame, and a page
@@ -595,7 +665,13 @@ responsibility, not raw-CDP permission conferred by a plan.
 
 ## Group and interaction boundaries
 
-Membership is the extension's recorded **group id**, not a matching title. A
+Membership is one of the extension's recorded **group ids**, not a matching
+title. The extension makes at most one group in each window, for the tabs handed
+over there, and never moves a handed tab to another window. A membership event is
+a reason to look the tab up, not a verdict: a tab found in any recorded group
+stays handed over with its handle and claim, and one found in none is withdrawn,
+even if it then lands in another recorded group. Plans wait for such a lookup. A
+group the person moves to another window keeps its id and stays recorded. A
 new background tab remains ineligible until `tabs.group` succeeds. The extension
 rechecks group and route before attach, before every modifying step, after every
 command, before returning content, and before every reply chunk. Withdrawal
@@ -809,8 +885,15 @@ epochs happen to coincide. Snapshot/ref scoping must also include route, tab,
 user-browser target and `connection_epoch` in cerebellum's user-browser adapter.
 
 Plan refusals use the bridge's `refused` message. Its `reason` string encodes JSON
-`{"reason":<machine reason>,"remedy":<human remedy>,...}`; stale/continuity failures
-say `read again`. The enclosing terminal frame carries prior-input and detach
+`{"reason":<machine reason>,"remedy":<human remedy>,...}`. `remedy` is present only
+when it says more than the reason: for every other reason cerebellum has one text
+in `crates/cerebellum/src/tool_result/refusal_text.rs`, and a test fails for a reason
+without one. `cancelled` names the event that ended the plan as `cancel_cause`, if
+it is known: `tab_closed`, `tab_left_group`, `tab_replaced`,
+`debugging_ended_by_person`, `debugger_detached` or `tabs_released`. An
+`extension_error` from a command that the extension sent on its own carries
+`command_error`, like `cdp_error`.
+The enclosing terminal frame carries prior-input and detach
 metadata; partial results are never returned on a plan refusal.
 
 ## Popup disposition and explicit limitation
@@ -818,17 +901,20 @@ metadata; partial results are never returned on a plan refusal.
 Prefer `open_tab` with `url` and `opener_tab` for links known to open a new tab.
 It uses `tabs.create({active:false,openerTabId,windowId})` followed by
 `tabs.group({groupId,tabIds})`; `groupId` is not a tabs.create property. This path
-does not activate a tab/window.
+does not activate a tab/window. The group is the opener's. Without `opener_tab` it is
+the group of the tab this route used last, else the group used last by anyone. If no
+group is recorded, Chrome picks the window and the tab gets a new group there.
 
 Script-created popups that an agent's input on a claimed opener causes are caught
-through `tabs.onCreated`/`webNavigation.onCreatedNavigationTarget`, grouped
-immediately, and inherit the claim of the route whose input opened them, only
+through `tabs.onCreated`/`webNavigation.onCreatedNavigationTarget`, put into the opener's
+group immediately, which moves a popup in a window of its own to the opener's
+window, and inherit the claim of the route whose input opened them, only
 while that route still holds the opener. The extension attributes a new tab to
 the agent only when Chrome reports it while a CDP plan from the claiming route
 has dispatched input to the opener and is still attached. A tab the person opens
 from a group member (a link click, "open in new tab") never inherits a claim and
 is not grouped, activated or restored by the extension; if Chrome itself places
-it in the Agent group, it is adopted as an unclaimed handed tab, and an agent
+it in a Fonso group, it is adopted as an unclaimed handed tab, and an agent
 must `claim_tab` it. If a popup activates, the extension restores the
 remembered active **tab/window ids only** and returns
 `popup_activated_briefly:true` on the opener's next CDP reply. It remembers the
@@ -848,4 +934,5 @@ The complete escaped native JSON envelope must fit 1 MiB. Larger results use
 UTF-8 data, are split at Unicode scalar boundaries, and their **escaped envelope**
 is checked against 1 MiB too. Aggregate result JSON is at most 16 MiB. Transfer
 yields between chunks so Cancel/withdrawal can stop it; no partial reply is valid
-without reply_end. The debugger is detached before reply transfer.
+without reply_end. The debugger is detached before reply transfer, unless a focus
+hold keeps it.

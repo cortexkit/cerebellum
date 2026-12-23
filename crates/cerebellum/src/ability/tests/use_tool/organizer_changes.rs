@@ -596,6 +596,40 @@ async fn a_matching_standing_rule_allows_the_change_until_it_is_removed() {
 }
 
 #[tokio::test]
+async fn a_change_that_was_handed_over_is_answered_after_its_access_is_withdrawn() {
+    for (outcome, status) in [
+        (Some(Outcome::Created), "created"),
+        (Some(Outcome::Uncertain), "uncertain"),
+    ] {
+        let mut rig = rig();
+        let management = rig.planes.management.clone();
+        let outcome = Mutex::new(outcome);
+        // The fixture's own planes hold the hook, so it must not hold them.
+        let (changes, grants) = (
+            management.ability_changes.clone().unwrap(),
+            management.ability_grants.clone().unwrap(),
+        );
+        drop(management);
+        rig.finish_with(move |admitted| {
+            let grant = grants.snapshot(AGENT, REMINDERS).unwrap().row;
+            let locked = changes.load(|| true).unwrap();
+            let handed_over = locked.hand_over(admitted.admission.attempt, grant.as_ref());
+            assert!(handed_over.is_ok());
+            drop(locked);
+            turn_off(&changes);
+            grants.revoke(AGENT, REMINDERS).unwrap().unwrap();
+            outcome.lock().unwrap().take().unwrap()
+        });
+        rig.list(&[reminder("1", &[])]).await;
+        rig.inspect_replies(inspected_task("1"));
+        let reply = rig.complete("1").await;
+        assert_eq!(reply["result"]["status"], status, "{reply}");
+        assert_eq!(reply["action"], COMPLETE);
+        rig.assert_refused("1", "writes_not_allowed").await;
+    }
+}
+
+#[tokio::test]
 async fn an_admitted_change_is_refused_for_now_and_audited_once_without_content() {
     let rig = rig();
     rig.list(&[reminder("1", &[])]).await;

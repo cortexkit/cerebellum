@@ -353,10 +353,14 @@ async fn windows_automatic_checks_deadline_and_cancellation_before_creation() {
     assert_eq!(launch_ms, 20_000);
     assert!(launch_ms <= crate::budgets::BROWSER_LAUNCH_MS);
     for (cancel_at_gate, expected) in [
-        (true, json!({"outcome":"launch_cancelled"})),
+        (
+            true,
+            json!({"outcome":"launch_cancelled", "stage":"before_spawn"}),
+        ),
         (
             false,
-            json!({"outcome":"identity_unverifiable", "reason_code":"executable_probe_failed"}),
+            json!({"outcome":"identity_unverifiable", "reason_code":"deadline_expired", "stage":"before_spawn",
+                "remedy":"Try starting the browser again. If it still times out, ask an operator to check Browser and Computer Use health."}),
         ),
     ] {
         let fixture = Fixture::new();
@@ -754,7 +758,7 @@ async fn windows_browser_real_automatic_refuses_final_image_mismatch_before_resu
     };
     assert_eq!(
         refusal,
-        json!({"outcome": "identity_unverifiable", "reason_code": "final_image_mismatch_undisclosed"})
+        json!({"outcome": "identity_unverifiable", "reason_code": "final_image_mismatch_undisclosed", "stage": "verify_image"})
     );
     assert_eq!(spawn_attempts_for_test(), before + 1);
     assert_eq!(

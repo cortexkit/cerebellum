@@ -364,14 +364,20 @@ impl Source {
         self.same_epoch(open.live.epoch)
     }
 
-    pub fn bound_display_name(&self, grant: &ProcessGrant) -> Result<String, &'static str> {
+    /// What `describe` makes of the grant's proven program and the name it
+    /// registered. The name is given as the application chose it.
+    pub fn bound_display_name(
+        &self,
+        grant: &ProcessGrant,
+        describe: impl FnOnce(&VerifiedApp, Option<&str>) -> String,
+    ) -> Result<String, &'static str> {
         let deadline = Instant::now() + QUERY_LIMIT;
         let open = self.open(grant, deadline)?;
         let name = atspi::bounded(deadline, open.live.bus.name(&open.root))
             .ok()
             .filter(|name| !name.trim().is_empty());
         self.same_epoch(open.live.epoch)?;
-        Ok(open.app.display_name(name.as_deref()))
+        Ok(describe(&open.app, name.as_deref()))
     }
 
     pub fn token_grant(element: &ElementHandle) -> Option<&ProcessGrant> {

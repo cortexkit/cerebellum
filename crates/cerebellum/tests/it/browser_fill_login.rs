@@ -1803,7 +1803,7 @@ async fn a_navigation_between_the_check_and_the_insertion_inserts_nothing() {
     assert!(!reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert!(
         !fixture
             .planes
@@ -2103,7 +2103,7 @@ async fn adopted_owner_frame_is_refused_before_insertion() {
     assert!(!reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert!(
         !fixture
             .planes
@@ -2138,7 +2138,7 @@ async fn refused_live_field_checks_never_ask_the_vault_or_protect_the_page() {
         assert!(!reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("some values may have reached it"));
+            .contains("some of it may be on the page"));
         assert!(
             !fixture
                 .planes
@@ -2214,7 +2214,7 @@ async fn partial_fill_with_failed_cleanup_keeps_protection() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("some values may have reached it"));
+        .contains("some of it may be on the page"));
     assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD);
     assert!(
         fixture
@@ -2708,6 +2708,163 @@ async fn a_late_approval_fills_nothing_until_the_agent_calls_again() {
     assert_eq!(filled["outcome"], "ok", "{filled}");
     assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD);
     assert_eq!(fixture.carrier().questions().len(), 1, "no second card");
+}
+
+/// Bind a program's run route under the fixture's head scope, declaring that
+/// its caller suspends on a held reply.
+#[cfg(not(windows))]
+async fn bind_program(planes: &Planes) {
+    use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeParent, ScopeStamp};
+    let head = stamp(AGENT);
+    let bind = ModuleControlRequest::RouteBind {
+        role_versions: None,
+        call_mode: Some(subc_protocol::call_mode::CallMode::Codemode),
+        route_channel: PROGRAM,
+        epoch: EPOCH,
+        target: RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+        identity: BindIdentity::new("run", "program-session"),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "basal".into(),
+        }),
+        consumer_capabilities: Some(vec![
+            cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
+            cortexkit_role_tool_provider::HELD_REPLY_V1.into(),
+        ]),
+        admission_facts: None,
+        scope: Some(
+            ScopeStamp::new(head.owner.clone(), "program", 1, ScopeKind::Ephemeral)
+                .with_attributes(
+                    ScopeAttributes::new()
+                        .with_agent_id(Some(AGENT.into()))
+                        .with_run_id(Some("program-run".into())),
+                )
+                .with_owner_authorized(true)
+                .with_parent(Some(ScopeParent::new(
+                    head.owner,
+                    head.scope_ref,
+                    head.scope_epoch,
+                )))
+                .with_parent_state(Some(ParentState::Linked)),
+        ),
+    };
+    let reply = program_exchange(planes, 0, serde_json::to_value(bind).unwrap()).await;
+    assert_eq!(reply.header.ty, FrameType::Response);
+}
+
+#[cfg(not(windows))]
+const PROGRAM: u16 = 10;
+
+#[cfg(not(windows))]
+async fn program_exchange(planes: &Planes, channel: u16, body: Value) -> Frame {
+    // The resumed fill keeps its request's correlation id, so a poll beside it
+    // needs another one.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(900);
+    let corr = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut frame = tool_frame(corr, body);
+    frame.header.channel = channel;
+    if channel == 0 {
+        frame.header.epoch = 0;
+    }
+    let (tx, mut rx) = mpsc::channel(8);
+    cerebellum::handle_frame_for_test(frame, &tx, planes)
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, rx.recv())
+        .await
+        .expect("the request replies")
+        .unwrap()
+}
+
+/// A program suspended on a saved-login approval fills once when the person
+/// approves, without the agent being told. When the program ends first, the
+/// open card is handed to the agent instead.
+#[tokio::test]
+#[cfg(not(windows))] // Needs Windows fill_login.
+async fn a_programs_saved_login_card_is_detached_only_when_the_program_ends() {
+    for ended in [false, true] {
+        let fixture = fixture(
+            Page::default(),
+            VaultState {
+                needs_approval: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        bind_program(&fixture.planes).await;
+        let mut arguments = fixture.fill_arguments(false).await;
+        arguments["action"] = json!("fill_login");
+        let held = program_exchange(
+            &fixture.planes,
+            PROGRAM,
+            json!({"name":"browser_use","call_key":"fill","arguments":arguments}),
+        )
+        .await;
+        let held: Value = serde_json::from_slice(&held.body).unwrap();
+        assert_eq!(held["held"]["reason"], "consent", "{held}");
+        assert_eq!(
+            held["structuredContent"]["remedy"],
+            "Wait for the person's answer. If the request was stopped, re-read before acting."
+        );
+        let ask_id = held["held"]["detail"]["ask_id"].as_str().unwrap();
+        let detaches = || {
+            fixture
+                .carrier()
+                .calls()
+                .iter()
+                .filter(|(method, _)| method == "consent.detach")
+                .count()
+        };
+        assert_eq!(detaches(), 0);
+        if ended {
+            let withdrawn = program_exchange(
+                &fixture.planes,
+                PROGRAM,
+                json!({"name":"tool.withdraw","arguments":{"call_key":"fill"}}),
+            )
+            .await;
+            assert_eq!(reply_body(&withdrawn)["answer"], "withdrawn");
+            assert_eq!(detaches(), 1);
+        }
+        assert!(fixture
+            .carrier()
+            .answer_id(ask_id, vault_approval_answer("req_vault_1", "allow")));
+        fixture.vault.0.lock().unwrap().approved = true;
+        let entry = tokio::time::timeout(HANG_GUARD, async {
+            loop {
+                let results = program_exchange(
+                    &fixture.planes,
+                    PROGRAM,
+                    json!({"name":"late_results","arguments":{"since":null}}),
+                )
+                .await;
+                let results: Value = serde_json::from_slice(&results.body).unwrap();
+                let entries = results["entries"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("late results: {results}"));
+                if let [entry] = entries.as_slice() {
+                    break entry.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the program's call settles");
+        assert_eq!(entry["call_key"], "fill", "{entry}");
+        if ended {
+            assert_eq!(entry["detail"]["consent"], "withdrawn", "{entry}");
+            assert_eq!(fixture.page.insertions(), 0);
+        } else {
+            assert_eq!(
+                entry["result"]["structuredContent"]["outcome"], "ok",
+                "{entry}"
+            );
+            assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD);
+        }
+        assert_eq!(detaches(), usize::from(ended));
+        assert_eq!(fixture.carrier().questions().len(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------

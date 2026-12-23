@@ -1,3 +1,4 @@
+import { commandRefusal, debuggerError } from "./command-errors.mjs";
 import { observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
@@ -12,18 +13,23 @@ import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
 import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
-import { isMember, notInGroup } from "./tabs.mjs";
+import { notInGroup } from "./tabs.mjs";
 
+// How long a read waits for a discarded tab's page. It is part of the time
+// cerebellum waits for the plan's attachment, so it stays well below that.
+const DISCARDED_LOAD_MS = 2500;
+// How long Chrome may take to begin a load from the tab's history. It took
+// under 50 ms in Chrome 159.
+const HISTORY_LOAD_MS = 250;
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 
-// chrome.debugger.sendCommand rejects with an Error whose message is Chrome's
-// CDP error object serialized as JSON, for example
-// {"code":-32000,"message":"DOM agent hasn't been enabled"}. Relay only that
-// code and its fixed protocol message, so cerebellum can say which command
-// failed and why. Chrome's optional `data` field is dropped, and any other
-// rejection, or a message that is long or multi-line, keeps the generic text.
-const MAX_CDP_ERROR_MESSAGE = 200;
+// How long an attachment with emulated focus waits for the next plan of its
+// call, and how long the plans of one call may keep it. Cerebellum ends it
+// itself; these only bound a call that stopped without saying so.
+const FOCUS_HOLD_IDLE_MS = 2000;
+const FOCUS_HOLD_TOTAL_MS = 20000;
+const focusLost = () => new Refusal("fresh_read_required", "The page lost the focus it was given for this action, so nothing more was sent. Take a new snapshot, then try again.");
 
 // The release a press or key-down owes, keyed by the button or key it holds,
 // or null for any other command.
@@ -67,35 +73,26 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function debuggerError(error) {
-  try {
-    const cdp = JSON.parse(error?.message);
-    if (Number.isSafeInteger(cdp?.code) && typeof cdp.message === "string" && cdp.message.length <= MAX_CDP_ERROR_MESSAGE && !/[\u0000-\u001f\u007f]/.test(cdp.message)) {
-      return { code: cdp.code, message: cdp.message };
-    }
-  } catch { /* Not a CDP error object. */ }
-  return { code: Number.isInteger(error?.code) ? error.code : -32000, message: "Chrome debugger command failed" };
-}
-
 export function validatePlan(plan) {
-  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"]) || plan.version !== 2) throw new Refusal("invalid_plan", "update cerebellum and the extension together");
+  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
-    release_tab: ["version", "action", "tab"],
+    release_tab: ["version", "action", "tab"], release_focus: ["version", "action", "tab"],
     present: ["version", "action", "tab"],
-    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard"],
+    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"],
   }[plan.action];
-  if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan", "use a supported extension action");
-  if (["claim_tab", "present", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
+  if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan");
+  if (["claim_tab", "present", "release_focus", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "release_tab" && (typeof plan.tab !== "string" || !plan.tab)) throw new Refusal("invalid_plan");
   if ("url" in plan && typeof plan.url !== "string" || "opener_tab" in plan && typeof plan.opener_tab !== "string") throw new Refusal("invalid_plan");
   if (plan.action === "cdp") {
+    if ("focus_hold" in plan && !["begin", "keep", "end"].includes(plan.focus_hold)) throw new Refusal("invalid_plan");
     if (!Array.isArray(plan.commands) || !plan.commands.length || plan.commands.length > 256) throw new Refusal("invalid_plan");
     for (const [index, command] of plan.commands.entries()) {
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
-      if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan", "provide the complete verified frame scope");
+      if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan");
       classifyCommand(command);
       const { method, params } = command;
       if (method === PREPARE_TYPE_CLEAR_METHOD && !plan.navigation_guard) throw new Refusal("invalid_command");
@@ -143,15 +140,22 @@ export class Agent {
     this.active = new Set();
     this.connectionEpoch = null;
     this.navigation = new Map();
-    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, (members, groupId) => this.observeGroupMembers(members, groupId));
+    // Each route's most recently used tab, so a tab it opens lands beside it.
+    this.lastUsed = new Map();
+    this.groupInventory = new Map();
+    // Opened tabs this extension is taking out of their group right now.
+    this.returning = new Set();
+    this.popupNavigationRules = new PopupNavigationRules(chrome, undefined, members => this.observeGroupMembers(members));
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
+    this.focusHolds = new Map();
   }
 
   connect(epoch) {
     this.connectionEpoch = epoch;
     for (const state of this.active) state.cancelWait?.();
     this.clearClaims();
+    this.lastUsed.clear();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "connected", baselineCount: this.baselines.size });
     this.baselines.clear();
@@ -166,10 +170,10 @@ export class Agent {
     }
     await Promise.all(active.map(state => this.detach(state)));
     // A dropped native port ends claims, not handovers. Handed tabs stay in
-    // the recorded Agent group with their handles, so a reconnect lists them
+    // their recorded Agent group with their handles, so a reconnect lists them
     // as unclaimed and an agent re-claims. Only the person gives tabs back
-    // (drag-out, close, toolbar toggle), or a tab whose recorded group no
-    // longer resolves is withdrawn on its next membership check.
+    // (drag-out, close, toolbar toggle), or a tab that is no longer in any
+    // recorded group is withdrawn on its next membership check.
     this.clearClaims();
     this.blankNavigations.clear();
     probeReadDiagnostic("baseline_cleared", { reason: "disconnected", baselineCount: this.baselines.size });
@@ -180,6 +184,11 @@ export class Agent {
     if (this.claims.get(tabId) === owner) return;
     this.claims.set(tabId, owner);
     this.tabs.custodyChanged();
+  }
+
+  noteUse(route, tabId, record) {
+    this.lastUsed.set(route, tabId);
+    this.tabs.groups.use(this.tabs.groups.get(record.groupId));
   }
 
   dropClaim(tabId) {
@@ -203,20 +212,44 @@ export class Agent {
       // The ungroup can trigger withdrawal before Chrome acknowledges it.
       // Only that record's release gets to continue to the confirmation read.
       if (record && state.pendingRelease?.record === record) continue;
+      state.cancelCause ??= "tab_left_group";
       state.cancelled = true;
       void this.detach(state).catch(() => {});
     }
     void this.epochs.disable(tabId);
   }
 
+  // Chrome gave the tab a new id (see AgentTabs.replace). What belonged to its
+  // old page ends as on a withdrawal; only the claim moves on.
+  replace(addedId, removedId, record) {
+    const owner = this.claims.get(removedId);
+    this.epochs.replace(addedId, removedId);
+    this.noteStop(removedId, "tab_replaced");
+    this.withdraw(removedId, record);
+    this.baselines.delete(addedId);
+    if (owner !== undefined) this.claim(addedId, owner);
+    for (const [route, tabId] of this.lastUsed) if (tabId === removedId) this.lastUsed.set(route, addedId);
+  }
+
+  // The id and record of a tab whose record was read earlier. Chrome can give
+  // the tab a new id meanwhile, and the handle then still names it.
+  current(tabId, record) {
+    if (!record || this.tabs.tabs.get(tabId) === record) return [tabId, record];
+    return [...this.tabs.tabs].find(([, { handle }]) => handle === record.handle) ?? [tabId, record];
+  }
+
   async release(key) {
     // A close can release claims while another call on the route is attached.
     // Cancel and detach that work before rotating handles or returning tabs.
     const active = [...this.active].filter(state => state.route === key && state.tabId !== undefined);
-    for (const state of active) state.cancelled = true;
+    for (const state of active) {
+      state.cancelCause ??= "tabs_released";
+      state.cancelled = true;
+    }
     await Promise.all(active.map(state => this.detach(state)));
     const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
-    for (const [tabId, record] of records) {
+    for (const [listedId, listed] of records) {
+      const [tabId, record] = this.current(listedId, listed);
       if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
@@ -224,15 +257,12 @@ export class Agent {
       this.baselines.delete(tabId);
       if (!record) continue;
       if (record.kind === "handed") {
-        const group = this.tabs.group;
         this.tabs.withdraw(tabId, record);
         // Only a still-eligible handed tab is ungrouped. An externally withdrawn
         // tab is already the person's tab and must not be driven during cleanup.
         const tab = await this.chrome.tabs.get(tabId).catch(() => null);
-        if (!this.tabs.tabs.has(tabId) && this.tabs.group === group && isMember(tab, group)) await this.chrome.tabs.ungroup(tabId);
-      } else {
-        await this.rotateHandle(tabId, record);
-      }
+        if (!this.tabs.tabs.has(tabId) && this.tabs.groups.of(tab)) await this.chrome.tabs.ungroup(tabId);
+      } else await this.returnOpened(tabId, record);
     }
     await this.tabs.save();
   }
@@ -242,20 +272,46 @@ export class Agent {
     for (const state of this.active) if (state.route === key) state.cancelled = true;
     await Promise.all([...this.active].filter(state => state.route === key).map(state => this.detach(state)));
     // A route close ends that route's claims, not the person's handovers.
-    // Handed tabs stay in the recorded Agent group with their handles, so a
+    // Handed tabs stay in their recorded Agent group with their handles, so a
     // reconnecting route lists them as unclaimed and claims them again.
-    // Agent-opened tabs stay grouped too, with rotated handles, matching
-    // the explicit close action's release() behaviour.
+    // Tabs the agent opened leave the group, as they do on the close action:
+    // no other route could use them, and a tab the person closes while it is
+    // still grouped leaves a saved group behind in Chrome's bookmarks bar.
     const records = [...this.claims.keys()].map(tabId => [tabId, this.tabs.tabs.get(tabId)]);
-    for (const [tabId, record] of records) {
+    for (const [listedId, listed] of records) {
+      const [tabId, record] = this.current(listedId, listed);
       if (this.claims.get(tabId) !== key || this.tabs.tabs.get(tabId) !== record) continue;
       this.dropClaim(tabId);
       this.blankNavigations.delete(tabId);
       probeReadDiagnostic("baseline_cleared", { tabId, reason: "released", baselinePresent: this.baselines.has(tabId) });
       this.baselines.delete(tabId);
-      if (record && record.kind !== "handed") await this.rotateHandle(tabId, record);
+      if (record && record.kind !== "handed") await this.returnOpened(tabId, record);
     }
+    this.lastUsed.delete(key);
     await this.tabs.save();
+  }
+
+  // Takes a released agent-opened tab out of its group and out of custody. It
+  // stays recorded until Chrome confirms: a tab that is in a recorded group
+  // without a record would be adopted as one the person handed over. If Chrome
+  // refuses, the tab stays as an unclaimed opened tab that no route can use.
+  async returnOpened(tabId, record) {
+    this.returning.add(tabId);
+    try {
+      const replaced = () => {
+        const [id, moved] = this.current(tabId, record);
+        return id !== tabId && this.returnOpened(id, moved);
+      };
+      try { await this.tabs.eligible(tabId, record); } catch { return await replaced(); } // Else it has left already.
+      try { await this.chrome.tabs.ungroup(tabId); }
+      catch { return await (replaced() || this.rotateHandle(tabId, record)); }
+      this.tabs.withdraw(tabId, record);
+    } finally { this.returning.delete(tabId); }
+  }
+
+  // Whether this extension, not the person, is taking the tab out of its group.
+  isReturning(tabId) {
+    return this.returning.has(tabId) || [...this.active].some(state => state.tabId === tabId && state.pendingRelease);
   }
 
   // Gives a released agent-opened tab a new handle, so the old one no longer
@@ -359,7 +415,19 @@ export class Agent {
   }
 
   alive(state) {
-    if (state.cancelled || this.connectionEpoch !== state.epoch) throw new Refusal("cancelled");
+    if (state.cancelled || this.connectionEpoch !== state.epoch) throw this.stopped(state);
+  }
+
+  // `cancelled` alone doesn't say what ended the action, and several unrelated
+  // events do. cerebellum words the recorded cause for the agent.
+  stopped(state) {
+    return new Refusal("cancelled", undefined, state.cancelCause ? { cancel_cause: state.cancelCause } : {});
+  }
+
+  // Chrome reports the loss of a tab in several events, in no fixed order. An
+  // event that names what happened to the tab replaces an earlier, vaguer cause.
+  noteStop(tabId, cause) {
+    for (const state of this.active) if (state.tabId === tabId) state.cancelCause = cause;
   }
 
   releaseTarget(state) {
@@ -367,7 +435,7 @@ export class Agent {
     if (this.tabs.tabs.get(tabId) !== tabRecord || tabRecord.handle !== state.plan.tab) throw notInGroup();
     const owner = this.claims.get(tabId);
     if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
-    if (owner !== state.route) throw new Refusal("tab_not_claimed", "claim the tab before using it");
+    if (owner !== state.route) throw new Refusal("tab_not_claimed");
     if (tabRecord.kind !== "handed") throw new Refusal("tab_not_handed");
     this.alive(state);
   }
@@ -380,9 +448,9 @@ export class Agent {
   async releaseTab(state) {
     this.alive(state);
     const { tabId, tabRecord } = state;
-    const group = this.tabs.group;
     const member = await this.tabs.eligible(tabId, tabRecord);
-    if (this.tabs.group !== group || !isMember(member, group)) throw notInGroup();
+    const group = this.tabs.groups.of(member);
+    if (!group) throw notInGroup();
     this.releaseTarget(state);
 
     let settle;
@@ -401,10 +469,12 @@ export class Agent {
       const current = this.tabs.tabs.get(tabId);
       if (current && (current !== tabRecord || current.handle !== state.plan.tab)) throw releaseUnconfirmed();
 
-      const stillMember = isMember(tab, group) || isMember(tab, this.tabs.group);
-      if (!acknowledged && current && this.tabs.group === group && stillMember) {
+      // A tab the person meanwhile dragged to another Agent group is still
+      // handed over, so that isn't a return either.
+      const stillMember = tab?.groupId === group.id || !!this.tabs.groups.of(tab);
+      if (!acknowledged && current && this.tabs.groups.keeps(group) && stillMember) {
         this.alive(state);
-        throw new Refusal("tab_release_refused", null);
+        throw new Refusal("tab_release_refused");
       }
       const outside = tab && Number.isInteger(tab.groupId) && Number.isInteger(tab.windowId) && !stillMember;
       if (!tab || outside) {
@@ -427,10 +497,47 @@ export class Agent {
     if (state.tabId !== undefined) {
       tab = await this.tabs.eligible(state.tabId, state.tabRecord);
       if (state.tabRecord && (this.tabs.tabs.get(state.tabId) !== state.tabRecord || state.plan.tab && state.tabRecord.handle !== state.plan.tab)) throw notInGroup();
-      if (this.claims.get(state.tabId) !== state.route) throw new Refusal("tab_not_claimed", "claim the tab before using it");
+      if (this.claims.get(state.tabId) !== state.route) throw new Refusal("tab_not_claimed");
     }
     this.alive(state);
     return tab;
+  }
+
+  // A tab that Chrome discarded has no page until it is loaded again, and
+  // Chrome does that on its own only when the person opens the tab. A read
+  // loads it in the background. Input needs an earlier read of the same page,
+  // so it never does; that read can't have happened.
+  //
+  // The page comes from the tab's history, as when the person opens the tab,
+  // so it may be the copy in Chrome's cache. tabs.reload would ask before it
+  // sends a form again, and Chrome brings the tab forward for that question.
+  // It is only used where the history can't load the page. With its
+  // WebContentsDiscard feature, Chrome 159 keeps an empty frame in a discarded
+  // tab. Asked to load such a tab from its history, it loads nothing, and the
+  // tab then stays empty even after it comes forward, so don't ask.
+  async loadDiscarded(state, tab) {
+    if (!tab?.discarded || state.plan.interaction_epoch !== undefined) return;
+    const until = performance.now() + DISCARDED_LOAD_MS;
+    const poll = async (waiting, end) => {
+      do {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        tab = await this.guard(state);
+      } while (waiting() && performance.now() < end);
+    };
+    const ask = answer => bounded(answer, "attach", DISCARDED_LOAD_MS / 3);
+    const send = (method, params) => ask(this.chrome.debugger.sendCommand({ tabId: state.tabId }, method, params));
+    const frames = await ask(this.chrome.webNavigation.getAllFrames({ tabId: state.tabId })).catch(() => null);
+    const history = frames?.length === 0 && await send("Page.getNavigationHistory", {}).catch(() => null);
+    const entry = history && history.entries?.[history.currentIndex];
+    // The person may have opened the tab meanwhile, which loads it too.
+    tab = await this.guard(state);
+    if (tab.discarded && entry && entry.url === tab.url) {
+      await send("Page.navigateToHistoryEntry", { entryId: entry.id }).catch(() => {});
+      await poll(() => tab.discarded, performance.now() + HISTORY_LOAD_MS);
+    }
+    if (tab.discarded) await bounded(this.chrome.tabs.reload(state.tabId), "attach", Math.max(1, until - performance.now()));
+    // A page still loading at the end is read as it is, like any other.
+    if (tab.discarded || tab.status !== "complete") await poll(() => tab.discarded || tab.status !== "complete", until);
   }
 
   async prepare(route, command, epoch) {
@@ -445,14 +552,20 @@ export class Agent {
         state.tabId = tabId;
         state.tabRecord = record;
         this.releaseTarget(state);
+        await this.endFocus(tabId);
       } else if (plan.action === "cdp") {
         const { tabId, record } = await this.tabs.resolve(plan.tab);
         state.tabId = tabId;
         state.tabRecord = record;
         await this.guard(state);
-        if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "wait for debugger cleanup, then read again");
+        if (["keep", "end"].includes(plan.focus_hold)) {
+          this.adoptFocus(state);
+          return state;
+        }
+        await this.endFocus(tabId);
+        if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "Chrome is still disconnecting from the previous call. Wait a few seconds, then take a snapshot.");
         state.attachSettled = false;
-        // Attach is not dispatch: no Page, Runtime or Input commands run here.
+        // Attach is not dispatch: none of the plan's commands run here.
         // A late attach completion still detaches even after timeout/cancellation.
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
         const pending = this.attach(state).then(async () => {
@@ -474,16 +587,74 @@ export class Agent {
           if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
           throw attachRefusal(error);
         }
-        await this.guard(state);
+        await this.loadDiscarded(state, await this.guard(state));
       }
       return state;
     } catch (error) {
       state.cancelled = true;
+      if (plan.focus_hold && state.tabId !== undefined) await this.endFocus(state.tabId);
       try { await this.detach(state); } catch { /* Cleanup is unconfirmed; retain the state for disconnect cleanup. */ }
       error.detached = state.attachSettled !== false && !state.attached;
       if (error.detached) this.active.delete(state);
       throw error;
     }
+  }
+
+  // Chrome ends focus emulation with the attachment. A background page then
+  // loses focus and gets it again with the next plan, and many pages reload
+  // their data each time. The plans of one click or typing call therefore
+  // share an attachment: "begin" starts it, "keep" continues it and "end" is
+  // its last plan. Everything else a plan set up is still undone after it.
+  keepsFocus(state) {
+    return ["begin", "keep"].includes(state.plan.focus_hold) && state.completed && state.attached && !state.cancelled
+      && !state.held?.size && this.connectionEpoch === state.epoch && this.claims.get(state.tabId) === state.route
+      && this.tabs.tabs.get(state.tabId) === state.tabRecord;
+  }
+
+  async parkFocus(state) {
+    state.navigationNetwork?.close();
+    // A page opened between two plans is not this plan's popup.
+    state.popupAttributionEnded = true;
+    try {
+      await state.navigationGuard?.finish();
+      await state.navigationGuard?.close();
+    } catch { return this.detach(state); }
+    this.epochs.endAction(state.inputAction);
+    const left = (state.focusHeldSince ??= performance.now()) + FOCUS_HOLD_TOTAL_MS - performance.now();
+    if (!this.keepsFocus(state) || left <= 0) return this.detach(state);
+    // The state stays in `active`, so everything that stops a running plan on
+    // this tab also ends the hold.
+    this.focusHolds.set(state.tabId, state);
+    state.focusTimer = setTimeout(() => { void this.endFocus(state.tabId); }, Math.min(FOCUS_HOLD_IDLE_MS, left));
+  }
+
+  adoptFocus(state) {
+    const held = this.focusHolds.get(state.tabId);
+    if (!held || held.cancelled || !held.attached || held.detaching || held.epoch !== state.epoch
+        || held.route !== state.route || held.tabRecord !== state.tabRecord) throw focusLost();
+    this.forgetFocus(held);
+    held.attached = false;
+    state.attached = true;
+    state.focusHeldSince = held.focusHeldSince;
+    state.frames = held.frames;
+    state.frames?.continueWith(() => this.guard(state));
+    state.inputAction = this.epochs.beginAction(state.tabId);
+  }
+
+  forgetFocus(held) {
+    clearTimeout(held.focusTimer);
+    if (this.focusHolds.get(held.tabId) !== held) return;
+    this.focusHolds.delete(held.tabId);
+    this.active.delete(held);
+  }
+
+  async endFocus(tabId) {
+    const held = this.focusHolds.get(tabId);
+    if (!held) return;
+    held.cancelled = true;
+    // If Chrome keeps the attachment, the next attach takes back our own.
+    try { await this.detach(held); } catch { /* Nothing of the plan still runs. */ }
+    finally { this.forgetFocus(held); }
   }
 
   async attach(state) {
@@ -553,6 +724,7 @@ export class Agent {
             state.attached = false;
             state.frames?.close();
             this.epochs.endAction(state.inputAction);
+            this.forgetFocus(state);
             if (state.cancelled) this.active.delete(state);
             return state.navigationGuard?.close();
           });
@@ -602,7 +774,7 @@ export class Agent {
           finally { mark?.close(); popups?.noteInput(); }
         }
       }
-      if (unconfirmed) throw new Refusal("input_release_unconfirmed", "read again", { input_dispatched: true });
+      if (unconfirmed) throw new Refusal("input_release_unconfirmed", undefined, { input_dispatched: true });
     })();
     return state.releasing;
   }
@@ -660,29 +832,24 @@ export class Agent {
     catch { /* Chrome may reject even the fallback; still release the held input. */ }
   }
 
-  observeGroupMembers(members, groupId) {
-    // The rules can agree with Chrome even when the group differs from our
+  observeGroupMembers(members) {
+    // The rules can agree with Chrome even when the groups differ from our
     // recorded tabs. Do not disclose a blocked destination in that case.
     const recorded = this.tabs.tabs;
     if (members.length !== recorded.size || members.some(tab => !recorded.has(tab.id))) this.tabs.custodyChanged();
-    const group = this.tabs.group;
-    if (group?.id === groupId) this.groupInventory = { group, ids: new Set(members.map(tab => tab.id)) };
+    this.groupInventory = new Map(members.map(tab => [tab.id, this.tabs.groups.of(tab)]));
   }
 
   isGroupHintTab(tabId) {
     // Inventories can see group members before the extension records them.
     // Use those IDs only to invalidate custody, never to authorize input.
-    const inventory = this.groupInventory;
-    return this.tabs.tabs.has(tabId) || (!!inventory && inventory.group === this.tabs.group && inventory.ids.has(tabId));
+    return this.tabs.tabs.has(tabId) || this.tabs.groups.keeps(this.groupInventory.get(tabId));
   }
 
   observeGroupTab(tabId, tab) {
     // The settle poll can see a withdrawal between eligibility checks. A
     // single-tab sample says nothing about the other recorded members.
-    const group = this.tabs.group;
-    if (this.tabs.tabs.has(tabId) && (!tab || !group || tab.groupId !== group.id || tab.windowId !== group.windowId)) {
-      this.tabs.custodyChanged();
-    }
+    if (this.tabs.tabs.has(tabId) && !this.tabs.groups.of(tab)) this.tabs.custodyChanged();
   }
 
   async cancel(state) {
@@ -691,6 +858,10 @@ export class Agent {
   }
 
   async finish(state) {
+    if (this.keepsFocus(state)) {
+      try { await this.parkFocus(state); } finally { if (!state.attached) this.active.delete(state); }
+      return;
+    }
     try { await this.detach(state); } finally {
       if (!state.attached) this.active.delete(state);
     }
@@ -701,7 +872,7 @@ export class Agent {
     let timer;
     try {
       await new Promise((resolve, reject) => {
-        state.cancelWait = () => reject(new Refusal("cancelled"));
+        state.cancelWait = () => reject(this.stopped(state));
         // Keep the debugger attached while the renderer draws, without sending
         // a command to the page. Cleanup wakes the wait without a polling delay.
         timer = setTimeout(resolve, Math.max(0, Math.min(milliseconds, 2000)));
@@ -720,24 +891,26 @@ export class Agent {
     const p = state.plan;
     if (p.action === "release_tab") return this.releaseTab(state);
     await this.guard(state);
+    if (p.action === "cdp") this.noteUse(state.route, state.tabId, state.tabRecord);
     if (p.action === "present") {
       const { tabId, record } = await this.tabs.resolve(p.tab);
       state.tabId = tabId;
       state.tabRecord = record;
       await this.guard(state);
+      this.noteUse(state.route, tabId, record);
       // Only explicit present and popup focus restore (events.mjs) may
       // activate a tab or focus a window. Reads and page input stay in the background.
       state.input = true;
       try {
         await bounded(this.chrome.tabs.update(state.tabId, { active: true }), "reply");
       } catch {
-        throw new Refusal("present_failed", "call present");
+        throw new Refusal("present_failed");
       }
       const tab = await this.guard(state);
       try {
         await bounded(this.chrome.windows.update(tab.windowId, { focused: true }), "reply");
       } catch {
-        throw new Refusal("present_failed", "call present");
+        throw new Refusal("present_failed");
       }
       this.alive(state);
       return { tab: p.tab, connection_epoch: state.epoch };
@@ -752,9 +925,15 @@ export class Agent {
         if (this.tabs.tabs.get(tab.tabId)?.handle !== tab.tab) continue;
         const owner = this.claims.get(tab.tabId);
         if (owner && owner !== state.route || !owner && tab.kind !== "handed") continue;
-        visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch });
+        visible.push({ tab: tab.tab, claimed: owner === state.route, handed: tab.kind === "handed", interaction_epoch: this.epochs.record(tab.tabId).epoch, ...(tab.site !== undefined && { site: tab.site }) });
       }
       return { tabs: visible, connection_epoch: state.epoch };
+    }
+    if (p.action === "release_focus") {
+      for (const held of [...this.focusHolds.values()]) {
+        if (held.route === state.route && held.plan.tab === p.tab) await this.endFocus(held.tabId);
+      }
+      return { tab: p.tab, connection_epoch: state.epoch };
     }
     if (p.action === "close") {
       await this.release(state.route);
@@ -765,12 +944,13 @@ export class Agent {
         const opener = await this.tabs.resolve(p.opener_tab);
         if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
       }
-      const tab = await this.tabs.open(p);
+      const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
       state.tabId = tab.tabId;
       state.tabRecord = tab.record;
       this.alive(state);
       if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       this.claim(tab.tabId, state.route);
+      this.noteUse(state.route, tab.tabId, tab.record);
       if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
       await this.guard(state);
       await this.epochs.install(tab.tabId);
@@ -783,9 +963,10 @@ export class Agent {
       if (this.tabs.tabs.get(tab.tabId) !== tab.record || tab.record.handle !== p.tab) throw notInGroup();
       const owner = this.claims.get(tab.tabId);
       if (owner && owner !== state.route) throw new Refusal("tab_claimed_by_other_route");
-      if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed", "hand the tab over using the extension");
+      if (!owner && tab.kind !== "handed") throw new Refusal("tab_not_handed");
       this.alive(state);
       this.claim(tab.tabId, state.route);
+      this.noteUse(state.route, tab.tabId, tab.record);
       state.tabId = tab.tabId;
       state.tabRecord = tab.record;
       await this.guard(state);
@@ -794,7 +975,9 @@ export class Agent {
       if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
-    return this.executeCommands(state);
+    const result = await this.executeCommands(state);
+    state.completed = true;
+    return result;
   }
 
   async executeCommands(state) {
@@ -820,13 +1003,13 @@ export class Agent {
 
   captureNavigationCustody(state, tabId) {
     const record = this.tabs.tabs.get(tabId);
-    const group = this.tabs.group;
+    const group = this.tabs.groups.get(record?.groupId);
     // A tab can leave and return with the same route holding it again. A new
     // handover does not restore permission to describe an earlier action.
     const stillHeld = () => this.tabs.custodyGeneration === state.custodyGeneration
-      && this.connectionEpoch === state.epoch && this.tabs.group === group
+      && this.connectionEpoch === state.epoch && this.tabs.groups.keeps(group)
       && this.tabs.tabs.get(tabId) === record && this.claims.get(tabId) === state.route;
-    if (!record || !group || !stillHeld()) return null;
+    if (!record || !stillHeld()) return null;
     return {
       current: stillHeld,
       verify: async () => {
@@ -849,7 +1032,7 @@ export class Agent {
         if (remaining <= 0) throw navigationGuardBusy();
         try {
           const cancelled = new Promise((_, reject) => {
-            state.cancelWait = () => reject(new Refusal("cancelled"));
+            state.cancelWait = () => reject(this.stopped(state));
           });
           await bounded(Promise.race([changed, cancelled]), "reply", remaining);
           this.alive(state);
@@ -857,7 +1040,7 @@ export class Agent {
           if (error.reason === "reply_deadline") throw navigationGuardBusy();
           throw error;
         } finally { delete state.cancelWait; }
-      }, this.tabs.group?.id);
+      }, () => this.tabs.groups.ids());
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
         tabId => this.captureNavigationCustody(state, tabId),
@@ -865,12 +1048,14 @@ export class Agent {
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
-      state.navigationNetwork = watchNetwork(this.chrome, root, true);
+      // The first plan of a call exists to see what the page does when it gets
+      // focus. A single request it starts then is what the wait is for.
+      state.navigationNetwork = watchNetwork(this.chrome, root, true, state.plan.focus_hold === "begin" ? 0 : 1);
       await state.navigationNetwork.ready();
       state.navigationGuard.check();
     } catch (error) {
       if (error instanceof Refusal) throw error;
-      throw new Refusal("cdp_error");
+      throw commandRefusal(error);
     }
   }
 
@@ -925,7 +1110,7 @@ export class Agent {
     let errorPage;
     let previousCapture;
     if (state.plan.commands.some(command => command.frame_id || ["Page.getFrameTree", "DOM.getNodeForLocation", FRAME_RECTS_METHOD].includes(command.method))) {
-      state.frames = new Frames(this.chrome, state, () => this.guard(state), this.peers);
+      state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await state.frames.start();
     }
     let readObservation = null;

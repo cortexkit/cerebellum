@@ -2,7 +2,46 @@
 
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
-use crate::consent_card::ConsentOption;
+use crate::consent_card::{ConsentOption, Fact};
+use cerebellum_ability::label::{clean_app_identifier, clean_publisher};
+
+/// What an app's card says about it that the app can't choose for itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppProvenance {
+    /// Who published the app, taken from a verified signature or package
+    /// record only. `None` is shown as unknown.
+    pub publisher: Option<String>,
+    /// Which program it is. `None` shows the identity the grant is kept under.
+    pub identifier: Option<String>,
+}
+
+impl AppProvenance {
+    /// The two facts for the card. They stand apart from the app's name, so a
+    /// name can neither imitate them nor push them out of sight, and from each
+    /// other, so a publisher's name can't show an app that isn't this one. The
+    /// publisher comes first, because a program can be started from any path it
+    /// likes.
+    pub(crate) fn facts(&self, identity: &str) -> [Fact; 2] {
+        let publisher = self
+            .publisher
+            .as_deref()
+            .and_then(clean_publisher)
+            .unwrap_or_else(|| "unknown".into());
+        let app = self
+            .identifier
+            .as_deref()
+            .and_then(clean_app_identifier)
+            .or_else(|| clean_app_identifier(identity))
+            .unwrap_or_else(|| "unknown".into());
+        [Fact::new("Publisher", publisher), Fact::new("App", app)]
+    }
+
+    /// The values of [`Self::facts`]: the publisher, then the app.
+    #[cfg(test)]
+    pub(crate) fn shown(&self, identity: &str) -> [String; 2] {
+        self.facts(identity).map(|fact| fact.value)
+    }
+}
 
 impl ComputerGrants {
     pub(crate) fn offered_choices(

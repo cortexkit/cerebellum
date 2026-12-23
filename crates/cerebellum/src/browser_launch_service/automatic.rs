@@ -9,6 +9,7 @@ use crate::browser_choice::{
 };
 #[cfg(all(test, target_os = "macos"))]
 use crate::browser_crash_reports::test_support::ScriptedQuery;
+use crate::browser_launch::diagnostics::Stage;
 use crate::browser_launch::{
     commit_barred_observing_intent, AttestedLaunchError, AttestedLaunchRequest,
     BarredLaunchProcess, BarredProcessLauncher, BrowserProcessGeneration, ExecutableIdentityChain,
@@ -201,14 +202,19 @@ impl<'a> Attempt<'a> {
         verified.map_err(|()| Refusal::LateMismatch)
     }
 
-    fn before_creation(&self, executable: &dyn VerifiedLauncher) -> Result<(), Refusal> {
-        self.policy.check()?;
-        self.verify_install(executable)?;
+    fn before_creation(&self, executable: &dyn VerifiedLauncher) -> Result<(), (Stage, Refusal)> {
+        self.policy
+            .check()
+            .map_err(|why| (Stage::BEFORE_SPAWN, why))?;
+        self.verify_install(executable)
+            .map_err(|why| (Stage::VERIFY_INSTALL, why))?;
         #[cfg(test)]
         if let Some(gate) = self.hooks.and_then(|hooks| hooks.before_creation.as_ref()) {
             gate();
         }
-        self.policy.check()
+        self.policy
+            .check()
+            .map_err(|why| (Stage::BEFORE_SPAWN, why))
     }
 }
 
@@ -250,18 +256,21 @@ impl Attempt<'_> {
                 Err(error) => {
                     let error = spawn_failure.take().unwrap_or(error);
                     if matches!(error, AttestedLaunchError::TerminationOrReapFailed) {
-                        return Err(reap_failure());
+                        return Err(Stage::REAP.refusal(reap_failure()));
                     }
-                    let primary = refusal
-                        .get()
-                        .map_or_else(|| map_attestation_failure(error), Refusal::as_json);
-                    if let Err(stage) = rollback.after_reap() {
-                        return Err(json!({"outcome": "cleanup_failure", "stage": stage.as_str()}));
+                    let (stage, primary) = match refusal.get() {
+                        Some((stage, refusal)) => (stage, refusal.as_json()),
+                        None => (Stage::from(&error), map_attestation_failure(error)),
+                    };
+                    if let Err(cleanup) = rollback.after_reap() {
+                        return Err(stage.refusal(
+                            json!({"outcome": "cleanup_failure", "stage": cleanup.as_str()}),
+                        ));
                     }
                     if intent.is_some_and(|handle| !journal.settle_unreleased_attempt(handle)) {
-                        return Err(journal_failure());
+                        return Err(stage.refusal(journal_failure()));
                     }
-                    return Err(primary);
+                    return Err(stage.refusal(primary));
                 }
             };
 
@@ -270,14 +279,22 @@ impl Attempt<'_> {
         let pre_release = self
             .policy
             .check()
-            .and_then(|_| self.verify_install(executable));
-        if let Err(refusal) = pre_release {
-            child.terminate_and_reap().map_err(|_| reap_failure())?;
+            .map_err(|why| (Stage::BEFORE_RELEASE, why))
+            .and_then(|_| {
+                self.verify_install(executable)
+                    .map_err(|why| (Stage::VERIFY_INSTALL, why))
+            });
+        if let Err((stage, refusal)) = pre_release {
+            child
+                .terminate_and_reap()
+                .map_err(|_| Stage::REAP.refusal(reap_failure()))?;
             return Err(settle_cancelled_or_unreleased(
-                journal, request, rollback, refusal,
+                journal, request, rollback, stage, refusal,
             ));
         }
-        let process = child.release().map_err(|_| reap_failure())?;
+        let process = child
+            .release()
+            .map_err(|_| Stage::RELEASE.refusal(reap_failure()))?;
         let released = ReleasedAttestedBrowser {
             observed_executable_identity_chain: attestation.executable_identity_chain.clone(),
             attestation,
@@ -298,25 +315,31 @@ impl Attempt<'_> {
                 journal,
                 request,
                 rollback,
+                Stage::HANDSHAKE_CANCELLED,
                 Refusal::Cancelled,
             )),
             Err(error) => {
+                let stage = Stage::from(&error);
                 if let LaunchReadinessError::ProfileStartupIndeterminate(failure) = &error {
                     if journal
                         .finalize_startup_failure(&request.launch_attempt_id, failure)
                         .is_err()
                     {
-                        return Err(map_readiness_error(AttestedReadinessError::Readiness(
-                            LaunchReadinessError::CleanupFailed {
-                                primary: Some(failure.clone()),
-                                stage: ReadinessCleanupStage::JournalFinalization,
-                            },
+                        return Err(stage.refusal(map_readiness_error(
+                            AttestedReadinessError::Readiness(
+                                LaunchReadinessError::CleanupFailed {
+                                    primary: Some(failure.clone()),
+                                    stage: ReadinessCleanupStage::JournalFinalization,
+                                },
+                            ),
                         )));
                     }
                 }
-                Err(map_readiness_error(AttestedReadinessError::Readiness(
-                    error,
-                )))
+                Err(
+                    stage.refusal(map_readiness_error(AttestedReadinessError::Readiness(
+                        error,
+                    ))),
+                )
             }
         }
     }
@@ -342,10 +365,12 @@ fn settle_cancelled_or_unreleased(
     journal: &mut ProductionLaunchJournal,
     request: &AttestedLaunchRequest,
     rollback: &mut impl LaunchRollback,
+    failure_stage: Stage,
     refusal: Refusal,
 ) -> Value {
     if let Err(stage) = rollback.after_reap() {
-        return json!({"outcome": "cleanup_failure", "stage": stage.as_str()});
+        return failure_stage
+            .refusal(json!({"outcome": "cleanup_failure", "stage": stage.as_str()}));
     }
     if journal
         .finalize_session(
@@ -354,16 +379,16 @@ fn settle_cancelled_or_unreleased(
         )
         .is_err()
     {
-        return journal_failure();
+        return failure_stage.refusal(journal_failure());
     }
-    refusal.as_json()
+    failure_stage.refusal(refusal.as_json())
 }
 
 struct GuardedLauncher<'a> {
     executable: &'a dyn VerifiedLauncher,
     fds: ChildFds,
     attempt: &'a Attempt<'a>,
-    refusal: &'a Cell<Option<Refusal>>,
+    refusal: &'a Cell<Option<(Stage, Refusal)>>,
     spawn_failure: &'a Cell<Option<AttestedLaunchError>>,
 }
 
@@ -384,7 +409,7 @@ impl<'a> BarredProcessLauncher for GuardedLauncher<'a> {
             .spawn_barred(request, self.fds, self.attempt.policy.budget())
             .map_err(|error| {
                 if let Err(refusal) = self.attempt.policy.check() {
-                    self.refusal.set(Some(refusal));
+                    self.refusal.set(Some((Stage::SPAWN, refusal)));
                 }
                 self.spawn_failure.set(Some(error));
                 PlatformLaunchError::Spawn
@@ -400,7 +425,7 @@ impl<'a> BarredProcessLauncher for GuardedLauncher<'a> {
 struct GuardedChild<'a> {
     child: Box<dyn VerifiedChild + 'a>,
     attempt: &'a Attempt<'a>,
-    refusal: &'a Cell<Option<Refusal>>,
+    refusal: &'a Cell<Option<(Stage, Refusal)>>,
 }
 
 impl BarredLaunchProcess for GuardedChild<'_> {
@@ -417,7 +442,7 @@ impl BarredLaunchProcess for GuardedChild<'_> {
             verified.map_err(|()| Refusal::LateMismatch)
         });
         verified.map_err(|refusal| {
-            self.refusal.set(Some(refusal));
+            self.refusal.set(Some((Stage::VERIFY_IMAGE, refusal)));
             // Use the attestation failure arm, which requires a successful
             // reap before reporting a refusal for the image.
             PlatformLaunchError::ImageIdentity

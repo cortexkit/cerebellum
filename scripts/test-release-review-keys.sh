@@ -24,6 +24,11 @@ cp "$here/release/check-cargo-config.rs" "$here/release/clean-env.sh" scripts/re
 cp "$here/../crates/release-cargo-config.rs" crates/
 cat > scripts/check-repo-path-deps.sh <<'EOF'
 #!/usr/bin/env bash
+if [[ ${LANG:-} == POSIX ]]; then
+  # What the build sees of every identifier, whoever set it.
+  env | sed -n 's/^\(CEREBELLUM_[A-Z0-9_]*=\)/build-sees \1/p' | LC_ALL=C sort
+  exit 0
+fi
 if [[ ${LANG:-} == C ]]; then
   for name in RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS RUSTFLAGS CARGO_PROFILE_RELEASE_OPT_LEVEL; do
     [[ ${!name+x} != x ]] || { printf 'inherited %s\n' "$name"; exit 1; }
@@ -53,7 +58,8 @@ git commit --allow-empty -qm 'Build commit'
 build_commit=$(git rev-parse HEAD)
 later_commit=$(git commit-tree 'HEAD^{tree}' -p "$build_commit" -m 'Unreviewed descendant')
 
-key=CEREBELLUM_LINUX_LAUNCH_REVIEW_REVISION
+# The release workflow passes this key in the environment.
+key=CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION
 agent_key=CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION
 takeover_key=CEREBELLUM_TAKEOVER_TIMED_APPROVAL_REVIEW_REVISION
 readers_key=CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION
@@ -103,23 +109,48 @@ refuses() {
 }
 
 accepts 'preflight-reached (<unset>)'
-accepts 'preflight-reached (<unset>)' "$key=linux-launch-review/v1@$build_commit"
-refuses "$key (linux-launch-review/v1@$later_commit) does not name an ancestor" \
-  "$key=linux-launch-review/v1@$later_commit"
-refuses "$key (linux-launch-review/v1) must end in @<commit sha>" "$key=linux-launch-review/v1"
-refuses "$key (linux-launch-review/v1@0000000000000000000000000000000000000000) names an unknown" \
-  "$key=linux-launch-review/v1@0000000000000000000000000000000000000000"
-refuses "$agent_key (windows-browser-ci) must end in @<commit sha>" "$agent_key=windows-browser-ci"
-accepts "preflight-reached (windows-agent-browser-review/v1@$review_commit)" \
-  "$agent_key=windows-agent-browser-review/v1@$review_commit"
-refuses "$agent_key (windows-agent-browser-review/v1@$later_commit) does not name an ancestor" \
-  "$agent_key=windows-agent-browser-review/v1@$later_commit"
-refuses "$takeover_key (takeover-timed-approval-ci) must end in @<commit sha>" \
-  "$takeover_key=takeover-timed-approval-ci"
-accepts 'preflight-reached (<unset>)' \
-  "$takeover_key=takeover-timed-approval-review/v1@$review_commit"
-refuses "$takeover_key (takeover-timed-approval-review/v1@$later_commit) does not name an ancestor" \
-  "$takeover_key=takeover-timed-approval-review/v1@$later_commit"
+accepts 'preflight-reached (<unset>)' "$key=linux-user-browser-review/v1@$build_commit"
+refuses "$key (linux-user-browser-review/v1@$later_commit) does not name an ancestor" \
+  "$key=linux-user-browser-review/v1@$later_commit"
+refuses "$key (linux-user-browser-review/v1) must end in @<commit sha>" \
+  "$key=linux-user-browser-review/v1"
+refuses "$key (linux-user-browser-review/v1@0000000000000000000000000000000000000000) names an unknown" \
+  "$key=linux-user-browser-review/v1@0000000000000000000000000000000000000000"
+
+# Every other identifier counts only when it is written in release-build.sh. The
+# list is the one the launcher itself uses, so a new identifier is covered here.
+caller_keys=(CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION)
+is_caller_key() { [[ $1 == "${caller_keys[0]}" || $1 == "${caller_keys[1]}" ]]; }
+ambient_all=() caller_only=()
+for name in "${ATTESTATIONS[@]}"; do
+  ambient_all+=("$name=ambient-review/v1@$build_commit")
+  if is_caller_key "$name"; then caller_only+=("$name=ambient-review/v1@$build_commit"); fi
+done
+checks=$((checks + 1))
+if [[ ${#caller_only[@]} != 2 || ${#ambient_all[@]} -lt 30 ]]; then
+  printf 'Expected both Chrome keys and the full list of identifiers, got %s and %s\n' \
+    "${#caller_only[@]}" "${#ambient_all[@]}" >&2
+  failures=$((failures + 1))
+fi
+source_owned=$(preflight LANG=POSIX "${caller_only[@]}" 2>&1)
+if [[ $source_owned != *"build-sees $key=ambient-review/v1@$build_commit"* ]]; then
+  printf 'Expected the build to see the Chrome keys of the caller, got:\n%s\n' "$source_owned" >&2
+  failures=$((failures + 1))
+fi
+accepts "$source_owned" LANG=POSIX "${ambient_all[@]}"
+
+set_macos_exports "export $agent_key=windows-browser-ci" ''
+refuses "$agent_key (windows-browser-ci) must end in @<commit sha>"
+set_macos_exports "export $agent_key=windows-agent-browser-review/v1@$review_commit" ''
+accepts "preflight-reached (windows-agent-browser-review/v1@$review_commit)"
+set_macos_exports "export $agent_key=windows-agent-browser-review/v1@$later_commit" ''
+refuses "$agent_key (windows-agent-browser-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports "export $takeover_key=takeover-timed-approval-ci" ''
+refuses "$takeover_key (takeover-timed-approval-ci) must end in @<commit sha>"
+set_macos_exports "export $takeover_key=takeover-timed-approval-review/v1@$review_commit" ''
+accepts 'preflight-reached (<unset>)'
+set_macos_exports "export $takeover_key=takeover-timed-approval-review/v1@$later_commit" ''
+refuses "$takeover_key (takeover-timed-approval-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports "export $readers_key=macos-ability-readers-review/v1@$later_commit" ''
 refuses "$readers_key (macos-ability-readers-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' "export $picture_key=macos-picture-text-review/v1@$review_commit"
@@ -178,7 +209,8 @@ for function_name in cargo builtin; do
   fi
 done
 
-for name in "$readers_key" "$picture_key"; do
+for name in "${ATTESTATIONS[@]}"; do
+  if is_caller_key "$name"; then continue; fi
   checks=$((checks + 1))
   status=0
   output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" "$name=" \

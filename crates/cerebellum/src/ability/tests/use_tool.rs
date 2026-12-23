@@ -22,6 +22,7 @@ mod native;
 mod organizer_changes;
 mod organizer_resends;
 mod packaged;
+mod permission_ended;
 mod runner;
 
 const AGENT: &str = "fixture-alfonso";

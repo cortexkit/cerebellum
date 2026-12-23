@@ -167,6 +167,59 @@ fn assert_refuses_all_mutations(store: &AbilityGrants) {
     assert_unavailable(&remove_ability(store).unwrap_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_new_grant_in_a_folder_others_can_write_is_not_read_or_changed() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    assert!(snapshot(&store).row.is_none());
+
+    let bytes = serde_json::to_vec(&json!({"format": 1, "rows": [row_json()]})).unwrap();
+    home.seed(&bytes);
+    let path = home.path();
+    let directory = path.parent().unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o777)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert!(matches!(
+        store.snapshot(AGENT, ABILITY),
+        Err(StoreError::Read(_))
+    ));
+    assert_refuses_all_mutations(&store);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+}
+
+#[test]
+#[ignore = "manual timing on a normal local folder"]
+fn measure_permission_check_per_lookup() {
+    use std::time::Instant;
+
+    const LOOKUPS: u32 = 2000;
+    let home = DataHome::new();
+    let store = home.store(Some(MACHINE));
+    save(&store, row());
+    let path = home.path();
+    let measure = |read: fn(&std::path::Path) -> std::io::Result<Vec<u8>>| {
+        let started = Instant::now();
+        for _ in 0..LOOKUPS {
+            let bytes = read(&path).unwrap();
+            std::hint::black_box(
+                storage::Filesystem::decode(&bytes, crate::ability::platform()).unwrap(),
+            );
+        }
+        started.elapsed() / LOOKUPS
+    };
+    let plain = measure(|path| fs::read(path));
+    let checked = measure(crate::permission_files::read);
+    eprintln!(
+        "{LOOKUPS} reads and decodes each; plain {plain:?}, checked {checked:?}, added {:?}",
+        checked.saturating_sub(plain)
+    );
+}
+
 #[test]
 fn document_rejects_duplicate_pairs_and_unknown_or_missing_members() {
     let home = DataHome::new();

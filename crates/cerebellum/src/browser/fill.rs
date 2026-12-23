@@ -338,13 +338,13 @@ impl FillRefusal {
             Self::Origin { .. } => "a saved login goes only into fields whose frames are https and share one origin; choose the fields of such a form from a fresh snapshot",
             Self::LoginUnavailable => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
-            Self::Aborted { insertion_attempted: false, .. } => "the login was not filled and no values were sent to the page; take a fresh snapshot before retrying",
-            Self::Aborted { insertion_attempted: true, .. } => "the login could not be completely filled; the page remains protected because some values may have reached it; reload or navigate the page itself before retrying",
+            Self::Aborted { insertion_attempted: false, .. } => "The login wasn't filled, and nothing was typed into the page. Take a new snapshot before you call fill_login again.",
+            Self::Aborted { insertion_attempted: true, .. } => "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
             Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
-            Self::ApprovalServiceRefused(_) => "the dedicated vault approval could not be filed; update Cingulate or report the refusal before retrying",
+            Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
         }
     }
 

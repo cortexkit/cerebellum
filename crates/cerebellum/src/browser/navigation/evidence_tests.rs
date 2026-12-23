@@ -187,7 +187,7 @@ async fn page_navigate_error_text_is_a_named_refusal_not_an_ok_reply() {
         result,
         json!({
             "outcome": "navigation_failed",
-            "remedy": "inspect detail.error_text and choose a reachable destination or retry when that browser error is transient",
+            "remedy": "Chrome couldn't open the page: see detail.error_text. Check the address. If it's right, the site may be down: tell the person.",
             "detail": {"error_text": "net::ERR_NAME_NOT_RESOLVED"},
             "context": {
                 "profile_uuid": null,

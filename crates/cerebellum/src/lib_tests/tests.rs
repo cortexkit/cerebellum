@@ -1691,7 +1691,7 @@ async fn a_wire_built_plane_names_the_undisclosed_target_hazard() {
     // No classification was captured, so the next step must capture it;
     // choosing another ref cannot repair missing document facts.
     let remedy = unknown["remedy"].as_str().unwrap();
-    assert!(remedy.contains("capture target classification"));
+    assert!(remedy.contains("Take a new snapshot"));
     assert!(!remedy.contains("enclosing element"));
 }
 

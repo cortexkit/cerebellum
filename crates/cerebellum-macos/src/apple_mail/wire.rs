@@ -12,13 +12,23 @@ pub(super) const ID: Code = code(b"ID  ");
 pub(super) const SENDER: Code = code(b"sndr");
 pub(super) const SUBJECT: Code = code(b"subj");
 pub(super) const CONTENT: Code = code(b"ctnt");
+pub(super) const NAME: Code = code(b"pnam");
 const VISIBLE: Code = code(b"pvis");
-const SIGNATURE: Code = code(b"tnrg");
+/// The class of the person's signatures.
+pub(super) const SIGNATURE: Code = code(b"situ");
+/// The property of an outgoing message that names one of them.
+pub(super) const MESSAGE_SIGNATURE: Code = code(b"tnrg");
 pub(super) const ADDRESS: Code = code(b"radd");
 pub(super) const TO: Code = code(b"trcp");
 pub(super) const CC: Code = code(b"crcp");
 pub(super) const BCC: Code = code(b"brcp");
-pub(super) const ATTACHMENT: Code = code(b"attc");
+/// The class that the To, Cc and Bcc recipients share.
+#[cfg(feature = "desk-probe")]
+pub(super) const RECIPIENT: Code = code(b"rcpt");
+/// A file attached to an outgoing message. A received mail's attachments are of
+/// another class, `attc`, and Mail answers with an error when an outgoing
+/// message is asked for those.
+pub(super) const ATTACHMENT: Code = code(b"atts");
 pub(super) const SAVE: (Code, Code) = (code(b"core"), code(b"save"));
 pub(super) const SEND: (Code, Code) = (code(b"emsg"), code(b"send"));
 pub(super) const DELETE: (Code, Code) = (code(b"core"), code(b"delo"));
@@ -72,6 +82,12 @@ pub(super) fn message(id: i32) -> Result<Desc, i32> {
     )
 }
 
+/// A signature by its whole name. A position could name one of the person's own
+/// signatures as soon as the list changes.
+pub(super) fn signature(name: &str) -> Result<Desc, i32> {
+    Desc::object(SIGNATURE, root()?, code(b"name"), Desc::text(name)?)
+}
+
 pub(super) fn made_message(reply: &Desc) -> Option<i32> {
     // The integer id alone is not enough: only Mail's root outgoing-message
     // specifier by unique id can become a message handle. Never turn a name,
@@ -109,6 +125,16 @@ pub(super) fn count(pid: i32, subject: Desc, class: Code) -> Result<Desc, i32> {
     Ok(ae)
 }
 
+/// Counts the objects that `subject` names, not what is in them. `each` is the
+/// class of objects to count, for an application that needs to be told.
+#[cfg(feature = "desk-probe")]
+pub(super) fn count_named(pid: i32, subject: Desc, each: Option<Code>) -> Result<Desc, i32> {
+    match each {
+        Some(class) => count(pid, subject, class),
+        None => subject_event(pid, CORE, COUNT, subject),
+    }
+}
+
 fn create(pid: i32, kind: Code, properties: Desc) -> Result<Desc, i32> {
     let mut ae = Desc::event(pid, CORE, CREATE)?;
     ae.put(OBJECT_CLASS, &Desc::tagged(TYPE, kind)?)?;
@@ -143,8 +169,19 @@ pub(super) fn set_text(pid: i32, id: i32, field: Code, value: &str) -> Result<De
     set(pid, id, field, Desc::text(value)?)
 }
 
-pub(super) fn clear_signature(pid: i32, id: i32) -> Result<Desc, i32> {
-    set(pid, id, SIGNATURE, Desc::tagged(TYPE, code(b"msng"))?)
+pub(super) fn make_signature(pid: i32, name: &str, content: &str) -> Result<Desc, i32> {
+    let mut properties = Desc::record()?;
+    properties.put(NAME, &Desc::text(name)?)?;
+    properties.put(CONTENT, &Desc::text(content)?)?;
+    create(pid, SIGNATURE, properties)
+}
+
+pub(super) fn set_message_signature(pid: i32, id: i32, name: &str) -> Result<Desc, i32> {
+    set(pid, id, MESSAGE_SIGNATURE, signature(name)?)
+}
+
+pub(super) fn delete_signature(pid: i32, name: &str) -> Result<Desc, i32> {
+    subject_event(pid, DELETE.0, DELETE.1, signature(name)?)
 }
 
 pub(super) fn command(pid: i32, id: i32, (class, event): (Code, Code)) -> Result<Desc, i32> {
@@ -170,6 +207,18 @@ pub(super) fn reply_status(reply: &Desc) -> Result<(), MailError> {
 pub(super) fn send_confirmed(reply: &Desc) -> bool {
     reply_status(reply).is_ok()
         && reply.get(DIRECT).ok().and_then(|value| value.as_bool()) == Some(true)
+}
+
+/// The texts that a question about every object of a class got back. Mail says
+/// that it can't find the objects when there is none.
+pub(super) fn texts_of_every(reply: Result<Desc, MailError>) -> Result<Vec<String>, MailError> {
+    match reply {
+        Err(MailError::ObjectGone) => Ok(Vec::new()),
+        reply => {
+            let list = reply?.get(DIRECT).map_err(|_| MailError::BadReply)?;
+            text_list(&list).ok_or(MailError::BadReply)
+        }
+    }
 }
 
 pub(super) fn text_list(desc: &Desc) -> Option<Vec<String>> {

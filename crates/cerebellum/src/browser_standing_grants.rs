@@ -24,7 +24,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -411,15 +411,8 @@ impl FilesystemStandingGrantStorage {
 
 impl StandingGrantStorage for FilesystemStandingGrantStorage {
     fn load(&self) -> Result<StandingGrantStoreState, StandingGrantStoreError> {
-        let mut bytes = Vec::new();
-        match File::open(&self.path) {
-            Ok(mut file) => {
-                file.read_to_end(&mut bytes).map_err(|error| {
-                    StandingGrantStoreError::Unreadable {
-                        detail: error.to_string(),
-                    }
-                })?;
-            }
+        let bytes = match crate::permission_files::read(&self.path) {
+            Ok(bytes) => bytes,
             // Never written: no standing answer has been given on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(StandingGrantStoreState::default())
@@ -429,7 +422,7 @@ impl StandingGrantStorage for FilesystemStandingGrantStorage {
                     detail: error.to_string(),
                 })
             }
-        }
+        };
         let value: Value =
             serde_json::from_slice(&bytes).map_err(|error| StandingGrantStoreError::Corrupt {
                 detail: error.to_string(),
@@ -454,6 +447,7 @@ impl StandingGrantStorage for FilesystemStandingGrantStorage {
         let failed = |error: std::io::Error| StandingGrantStoreError::WriteFailed {
             detail: error.to_string(),
         };
+        crate::permission_files::check(&self.path).map_err(failed)?;
         // Before anything is written: a store in this format on disk with no
         // floor naming it would let staging pass a build that cannot read it.
         self.floor

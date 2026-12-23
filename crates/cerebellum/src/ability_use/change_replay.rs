@@ -30,6 +30,8 @@ impl KeptGrant {
         Self {
             ability,
             stamp,
+            command: true,
+            progress: super::Progress::default(),
             change: Some(generation.0),
         }
     }

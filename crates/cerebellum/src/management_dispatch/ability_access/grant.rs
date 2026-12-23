@@ -15,7 +15,7 @@ use crate::ability_grants::{
 };
 use crate::management_dispatch::operator_confirmation::{self, Check, Subject};
 use crate::{AcceptedBindFacts, Planes, TerminalArbiter};
-use cerebellum_ability::package::Package;
+use cerebellum_ability::{package::Package, tokens::TOKENS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -78,6 +78,7 @@ impl Checked {
             title: title(package),
             changes: self.changes,
             withdraws_all_changes: self.withdraws_all_changes(),
+            all_chats: picks_every_chat(&self.picks),
         }
     }
 }
@@ -90,6 +91,8 @@ struct Listed<'a> {
     /// without that choice.
     changes: Option<bool>,
     withdraws_all_changes: bool,
+    /// Whether the picks open every chat.
+    all_chats: bool,
 }
 
 /// One `items` entry that passed its checks, held until the confirmation.
@@ -746,23 +749,42 @@ fn items_that_fit(items: &[Listed<'_>], name: Option<&str>) -> usize {
         .count()
 }
 
+/// Whether the picks open every chat, now and later.
+fn picks_every_chat(picks: &Picks) -> bool {
+    TOKENS.iter().any(|info| {
+        info.scope_check.covering_id().is_some_and(|all| {
+            picks
+                .stores
+                .get(info.token.as_str())
+                .is_some_and(|ids| ids.iter().any(|id| id == all))
+        })
+    })
+}
+
+const ALL_CHATS_PICKED: &str = " (all chats)";
+
 /// The confirmation summary, naming every ability: "Turn on Calendar,
 /// Contacts and Reminders for Lin". It never stands in a count for the names:
 /// the person must see what they turn on. It also never leaves out that a Fonso
-/// can make changes, or that the save withdraws every Fonso's changes.
+/// can make changes, that every chat was picked ("Turn on Messages for Lin (all
+/// chats)", or next to the title when it names several abilities), or that the
+/// save withdraws every Fonso's changes.
 fn summary(items: &[Listed<'_>], name: Option<&str>) -> String {
-    let titles: Vec<_> = items
-        .iter()
-        .map(|item| match item.changes {
-            Some(changes) => card_text::title_with_access(item.title, changes),
-            None => item.title.into(),
-        })
-        .collect();
-    let listed = match titles.as_slice() {
-        [] | [_] => titles.concat(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    let title = |item: &Listed<'_>| match item.changes {
+        Some(changes) => card_text::title_with_access(item.title, changes),
+        None => item.title.into(),
     };
-    let mut summary = card_text::summary(&listed, name);
+    let note = |item: &Listed<'_>| if item.all_chats { ALL_CHATS_PICKED } else { "" };
+    let mut summary = if let [item] = items {
+        card_text::summary(&title(item), name) + note(item)
+    } else {
+        let titles: Vec<_> = items.iter().map(|item| title(item) + note(item)).collect();
+        let listed = match titles.as_slice() {
+            [] => String::new(),
+            [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        };
+        card_text::summary(&listed, name)
+    };
     if items.iter().any(|item| item.withdraws_all_changes) {
         summary.push_str(card_text::ALL_CHANGES_OFF);
     }
@@ -780,8 +802,27 @@ mod tests {
                 title,
                 changes: None,
                 withdraws_all_changes: false,
+                all_chats: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_summary_says_when_every_chat_was_picked() {
+        let calendar = listed(&["Calendar"])[0];
+        let messages = Listed {
+            title: "Messages",
+            all_chats: true,
+            ..calendar
+        };
+        assert_eq!(
+            summary(&[messages], Some("Lin")),
+            "Turn on Messages for Lin (all chats)"
+        );
+        assert_eq!(
+            summary(&[calendar, messages, calendar], Some("Lin")),
+            "Turn on Calendar, Messages (all chats) and Calendar for Lin"
+        );
     }
 
     #[test]
@@ -817,6 +858,7 @@ mod tests {
     #[test]
     fn a_summary_says_what_each_fonso_can_do_and_never_drops_the_notice() {
         let item = |title, changes, withdraws_all_changes| Listed {
+            all_chats: false,
             title,
             changes,
             withdraws_all_changes,

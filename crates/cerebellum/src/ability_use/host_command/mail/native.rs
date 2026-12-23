@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 use cerebellum_macos::apple_mail::{
     self, EventWindow, MailError as NativeError, MailProcess, OutgoingMessage,
@@ -53,6 +56,10 @@ impl Window {
         let mut window = EventWindow::new(self.deadline.into_std(), self.budget);
         let result = read(&mut window);
         self.spent = window.spent();
+        #[cfg(feature = "desk-probe")]
+        if let Err(error) = &result {
+            self.detail = Some(format!("{error:?}"));
+        }
         result.map_err(MailError::from)
     }
 }
@@ -60,11 +67,16 @@ impl Window {
 impl Adapter for Native {
     type Message = OutgoingMessage;
     const MAKE_TIMEOUT: Duration = apple_mail::MAKE_TIMEOUT;
-    const DELETE_TIMEOUT: Duration = apple_mail::DELETE_TIMEOUT;
-    const SET_TIMEOUT: Duration = apple_mail::SET_TIMEOUT;
+    const EVENT_TIMEOUT: Duration = apple_mail::EVENT_TIMEOUT;
     const READ_BACK_TIMEOUT: Duration = apple_mail::READ_BACK_TIMEOUT;
     const ACCOUNTS_TIMEOUT: Duration = apple_mail::ACCOUNTS_TIMEOUT;
-    const SEND_TIMEOUT: Duration = apple_mail::SEND_TIMEOUT;
+    const COMMIT_TIMEOUT: Duration = apple_mail::SEND_TIMEOUT;
+
+    fn text_lock(&self) -> Arc<Mutex<()>> {
+        // There is one Mail and one list of signatures for the whole process.
+        static TEXT: LazyLock<Arc<Mutex<()>>> = LazyLock::new(Arc::default);
+        Arc::clone(&TEXT)
+    }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let process = self.process(time)?;
@@ -94,10 +106,52 @@ impl Adapter for Native {
         time.native(|window| match field {
             Set::Sender(sender) => process.set_sender(target, window, sender),
             Set::Subject(subject) => process.set_subject(target, window, subject),
-            Set::Content(content) => process.set_content(target, window, content),
             Set::Recipient(address) => process.add_to(target, window, address),
-            Set::SignatureNone => process.clear_signature(target, window),
         })
+    }
+
+    fn signature_names(&mut self, time: &mut Window) -> Result<Vec<String>, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.signature_names(window))
+    }
+
+    fn make_signature(
+        &mut self,
+        time: &mut Window,
+        name: &str,
+        text: &str,
+    ) -> Result<(), MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.make_signature(window, name, text))
+    }
+
+    fn signature_text(&mut self, time: &mut Window, name: &str) -> Result<String, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.signature_content(window, name))
+    }
+
+    fn delete_signature(&mut self, time: &mut Window, name: &str) -> Result<(), MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.delete_signature(window, name))
+    }
+
+    fn set_message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+        name: &str,
+    ) -> Result<(), MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.set_message_signature(target, window, name))
+    }
+
+    fn message_signature(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+    ) -> Result<String, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.message_signature_name(target, window))
     }
 
     fn read_back(
@@ -116,6 +170,15 @@ impl Adapter for Native {
             subject: result.subject,
             content: result.content,
         })
+    }
+
+    fn save_before_send(
+        &mut self,
+        time: &mut Window,
+        target: &mut Self::Message,
+    ) -> Result<(), MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.save_before_send(target, window))
     }
 
     fn save(
@@ -164,11 +227,6 @@ impl Adapter for Native {
         let process = self.process(time)?;
         time.native(|window| process.read_id(target, window))
             .map(drop)
-    }
-
-    fn delete(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError> {
-        let process = self.process(time)?;
-        time.native(|window| process.delete(target, window))
     }
 }
 
@@ -219,6 +277,8 @@ mod tests {
             deadline,
             budget: Duration::from_secs(5),
             spent: Duration::ZERO,
+            #[cfg(feature = "desk-probe")]
+            detail: None,
         };
         let mut adapter = Native::default();
         assert!(matches!(

@@ -14,6 +14,9 @@
 //! fixed anchor comment. The anchor itself is compared like every other line,
 //! so it stays where the review saw it.
 //!
+//! The Mail commands key follows the same rules with its own anchor
+//! (`app_commands_review.rs`), so the comparison takes the key as a [`Binding`].
+//!
 //! Kept free of Git and of any dependency so the integration tests can call it
 //! with plain text: build.rs reads each version of the script and passes it in.
 
@@ -22,69 +25,122 @@
 #[allow(dead_code, reason = "read by build.rs, not by the integration tests")]
 pub(crate) const RELEASE_SCRIPT: &str = "scripts/release-build.sh";
 
-/// The whole comment line in release-build.sh that the binding line must sit
-/// directly below. Each version of the script must carry it exactly once.
+/// The whole comment line in release-build.sh that the readers binding line
+/// must sit directly below. Each version of the script must carry it exactly
+/// once.
 pub(crate) const ANCHOR: &str = "# The readers binding line goes directly below this line.";
 
-/// Any line starting with this text is either the binding line in its one
-/// accepted form and position or a reason to treat the script as changed.
-const EXPORT: &str = "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+pub(crate) const READERS: Binding = Binding {
+    key: "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION",
+    name: "macos-ability-readers-review/v1@",
+    anchor: ANCHOR,
+};
 
-/// The accepted binding line is this prefix followed by 7 to 40 lowercase hex
-/// digits and nothing else: no quotes, comment, command separator or
+/// One review key's line in the release script.
+///
+/// The accepted line is `export <key>=<name>` followed by 7 to 40 lowercase
+/// hex digits and nothing else: no quotes, comment, command separator or
 /// substitution. A new key name (a v2 review, for example) is refused until
-/// this prefix is updated.
-const BINDING_PREFIX: &str =
-    "export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@";
+/// `name` is updated.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Binding {
+    pub(crate) key: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) anchor: &'static str,
+}
 
-/// Compare the release script at the reviewed commit with a later version,
-/// ignoring only the readers binding line on each side. Each side must carry
-/// the anchor exactly once and may carry at most one binding line, directly
-/// below it; any other line beginning with the readers export makes the
-/// scripts differ.
+impl Binding {
+    /// The commit a revision of this key names, if it has the accepted form.
+    pub(crate) fn reviewed_commit<'a>(&self, revision: &'a str) -> Option<&'a str> {
+        revision.strip_prefix(self.name).filter(|sha| {
+            (7..=40).contains(&sha.len())
+                && sha
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+    }
+
+    /// Compare the release script at the reviewed commit with a later version,
+    /// ignoring only this key's binding line on each side. Each side must carry
+    /// the anchor exactly once and may carry at most one binding line, directly
+    /// below it; any other line beginning with this key's export makes the
+    /// scripts differ.
+    pub(crate) fn script_matches_review(
+        &self,
+        reviewed: &str,
+        current: &str,
+    ) -> Result<(), &'static str> {
+        if self.without_binding_line(reviewed)? == self.without_binding_line(current)? {
+            Ok(())
+        } else {
+            Err("lines other than the binding line differ")
+        }
+    }
+
+    fn without_binding_line(&self, script: &str) -> Result<String, &'static str> {
+        let export = format!("export {}", self.key);
+        let below = self.line_below_anchor(script)?;
+        let mut kept = Vec::new();
+        for (index, line) in script.split('\n').enumerate() {
+            if index == below && self.is_binding_line(line) {
+                continue;
+            }
+            if line.trim_start().starts_with(&export) {
+                return Err(
+                    "an export line of the key is not the accepted binding line directly below the anchor",
+                );
+            }
+            kept.push(line);
+        }
+        Ok(kept.join("\n"))
+    }
+
+    /// The script without this key's binding line, when that line binds
+    /// exactly `revision`. Another key's check uses it to set aside the line of
+    /// a key bound in the same build. Any other line of this key stays, and
+    /// then differs from the reviewed script.
+    pub(crate) fn without_bound_line(
+        &self,
+        script: &str,
+        revision: &str,
+    ) -> Result<String, &'static str> {
+        let below = self.line_below_anchor(script)?;
+        let bound = format!("export {}={revision}", self.key);
+        let kept: Vec<_> = script
+            .split('\n')
+            .enumerate()
+            .filter(|(index, line)| {
+                !(*index == below && *line == bound && self.is_binding_line(line))
+            })
+            .map(|(_, line)| line)
+            .collect();
+        Ok(kept.join("\n"))
+    }
+
+    fn line_below_anchor(&self, script: &str) -> Result<usize, &'static str> {
+        let mut anchors = script
+            .split('\n')
+            .enumerate()
+            .filter(|(_, line)| *line == self.anchor)
+            .map(|(index, _)| index);
+        match (anchors.next(), anchors.next()) {
+            (Some(anchor), None) => Ok(anchor + 1),
+            _ => Err("the script does not carry the binding anchor line exactly once"),
+        }
+    }
+
+    fn is_binding_line(&self, line: &str) -> bool {
+        line.strip_prefix("export ")
+            .and_then(|line| line.strip_prefix(self.key))
+            .and_then(|line| line.strip_prefix('='))
+            .is_some_and(|revision| self.reviewed_commit(revision).is_some())
+    }
+}
+
+/// [`Binding::script_matches_review`] for the readers key.
 pub(crate) fn release_script_matches_review(
     reviewed: &str,
     current: &str,
 ) -> Result<(), &'static str> {
-    let reviewed = without_binding_line(reviewed)?;
-    let current = without_binding_line(current)?;
-    if reviewed == current {
-        Ok(())
-    } else {
-        Err("lines other than the readers binding line differ")
-    }
-}
-
-fn without_binding_line(script: &str) -> Result<String, &'static str> {
-    let lines: Vec<&str> = script.split('\n').collect();
-    let mut anchors = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| **line == ANCHOR)
-        .map(|(index, _)| index);
-    let (Some(anchor), None) = (anchors.next(), anchors.next()) else {
-        return Err("the script does not carry the readers binding anchor line exactly once");
-    };
-    let mut kept = Vec::with_capacity(lines.len());
-    for (index, line) in lines.into_iter().enumerate() {
-        if index == anchor + 1 && is_binding_line(line) {
-            continue;
-        }
-        if line.trim_start().starts_with(EXPORT) {
-            return Err(
-                "a readers export line is not the accepted binding line directly below the anchor",
-            );
-        }
-        kept.push(line);
-    }
-    Ok(kept.join("\n"))
-}
-
-fn is_binding_line(line: &str) -> bool {
-    line.strip_prefix(BINDING_PREFIX).is_some_and(|sha| {
-        (7..=40).contains(&sha.len())
-            && sha
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    READERS.script_matches_review(reviewed, current)
 }

@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use super::open_menu::{menu_open_refusal, OpenMenus};
+
 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
 use cerebellum_macos::keyboard_probe_timing::{self, Phase};
 
@@ -142,6 +144,12 @@ pub trait PerProcessEventTransport {
     }
     fn process_generation(&mut self, pid: u32) -> ProcessGenerationReading;
     fn window_server_visibility(&mut self, pid: u32) -> WindowServerVisibility;
+    /// Whether the application shows an open menu now; an unreadable state
+    /// answers `true`. The default is for transports whose platform has no
+    /// session-ending commands in an application's menus.
+    fn menu_is_open(&mut self, _pid: u32) -> bool {
+        false
+    }
     fn post_to_pid(
         &mut self,
         pid: u32,
@@ -179,7 +187,13 @@ pub fn route_event_to_process<T: PerProcessEventTransport>(
     event: T::Event,
     transport: &mut T,
 ) -> Result<(PostCallMade, u64), ProcessEventRefusal> {
-    route_event_with_visibility(target, event, transport, &mut VisibilityMemo::uncached())
+    route_event_with_visibility(
+        target,
+        event,
+        transport,
+        &mut VisibilityMemo::uncached(),
+        OpenMenus::Allow,
+    )
 }
 
 /// How long one input sequence may rely on an earlier reading that the window
@@ -278,9 +292,24 @@ fn route_event_with_visibility<T: PerProcessEventTransport>(
     event: T::Event,
     transport: &mut T,
     visibility: &mut VisibilityMemo,
+    menus: OpenMenus,
 ) -> Result<(PostCallMade, u64), ProcessEventRefusal> {
     require_listed_generation(target, transport, visibility)?;
+    require_no_menu(target, transport, menus)?;
     post_listed_target(target, event, transport, 1)
+}
+
+/// Read whether a menu is open, never from memory: one can open between two
+/// characters of a text. It follows the listing read, which may be slow.
+fn require_no_menu<T: PerProcessEventTransport>(
+    target: ProcessEventTarget,
+    transport: &mut T,
+    menus: OpenMenus,
+) -> Result<(), ProcessEventRefusal> {
+    if menus == OpenMenus::Refuse && transport.menu_is_open(target.pid) {
+        return Err(menu_open_refusal());
+    }
+    Ok(())
 }
 
 /// The post that follows a listing read: the post-time generation check, then
@@ -346,6 +375,7 @@ pub fn post_event_sequence_with_visibility<T: PerProcessEventTransport>(
         Duration::ZERO,
         transport,
         visibility,
+        OpenMenus::Allow,
         cancelled,
     )
 }
@@ -361,12 +391,34 @@ pub fn post_event_sequence_paced<T: PerProcessEventTransport>(
     transport: &mut T,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SequencePostReport, SequencePostFailure> {
+    post_action_sequence(
+        target,
+        steps,
+        character_interval,
+        OpenMenus::Allow,
+        transport,
+        cancelled,
+    )
+}
+
+/// [`post_event_sequence_paced`] that also says what an open menu means for
+/// the action. The menu is read before every press, so a text stops at the
+/// character before which a menu opened. Releases are never held back.
+pub fn post_action_sequence<T: PerProcessEventTransport>(
+    target: ProcessEventTarget,
+    steps: Vec<SyntheticStep<T::Event>>,
+    character_interval: Duration,
+    menus: OpenMenus,
+    transport: &mut T,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SequencePostReport, SequencePostFailure> {
     post_paced_with_visibility(
         target,
         steps,
         character_interval,
         transport,
         &mut VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
+        menus,
         cancelled,
     )
 }
@@ -377,17 +429,21 @@ fn post_paced_with_visibility<T: PerProcessEventTransport>(
     character_interval: Duration,
     transport: &mut T,
     visibility: &mut VisibilityMemo,
+    menus: OpenMenus,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<SequencePostReport, SequencePostFailure> {
-    let character_starts: Vec<bool> = steps
-        .iter()
-        .map(|step| step.role == SyntheticStepRole::Press)
-        .collect();
+    let roles: Vec<SyntheticStepRole> = steps.iter().map(|step| step.role).collect();
     post_guarded_event_sequence(steps, cancelled, |index, event, recovery| {
         transport.set_recovery(recovery);
         match event {
             Some(event) => {
-                let route = || route_event_with_visibility(target, event, transport, visibility);
+                let menus = if recovery || roles[index] == SyntheticStepRole::Release {
+                    OpenMenus::Allow
+                } else {
+                    menus
+                };
+                let route =
+                    || route_event_with_visibility(target, event, transport, visibility, menus);
                 #[cfg(all(target_os = "macos", feature = "desk-probe"))]
                 let routed = keyboard_probe_timing::attempt(target.pid, recovery, route);
                 #[cfg(not(all(target_os = "macos", feature = "desk-probe")))]
@@ -395,7 +451,10 @@ fn post_paced_with_visibility<T: PerProcessEventTransport>(
                 routed.map(|(_, checks)| checks)
             }
             None => {
-                if index > 0 && character_starts[index] && !character_interval.is_zero() {
+                if index > 0
+                    && roles[index] == SyntheticStepRole::Press
+                    && !character_interval.is_zero()
+                {
                     transport.wait_between_characters(character_interval);
                 }
                 Ok(0)
@@ -446,8 +505,8 @@ pub trait FrontedKeyGuard {
 
 /// [`post_event_sequence_with_visibility`] for a unit posted while its
 /// target is temporarily in front. Before every press and self-contained
-/// post, all preparation comes first: the blocking listing read and the
-/// transport's own preparation. Then `guard` reads focus, revalidates the
+/// post, all preparation comes first: the blocking listing read, the open-menu
+/// read that `menus` asks for and the transport's own preparation. Then `guard` reads focus, revalidates the
 /// process generation, checks cancellation and the bracket's absolute deadline
 /// and commits the post, immediately before the OS post call (see
 /// [`PerProcessEventTransport::post_to_pid_after`]). Releases are not held
@@ -458,6 +517,7 @@ pub fn post_event_sequence_fronted<T: PerProcessEventTransport>(
     steps: Vec<SyntheticStep<T::Event>>,
     transport: &mut T,
     visibility: &mut VisibilityMemo,
+    menus: OpenMenus,
     cancelled: &dyn Fn() -> bool,
     guard: &mut dyn FrontedKeyGuard,
 ) -> Result<SequencePostReport, SequencePostFailure> {
@@ -475,6 +535,7 @@ pub fn post_event_sequence_fronted<T: PerProcessEventTransport>(
             }
             let press = role == SyntheticStepRole::Press;
             require_listed_generation(target, transport, visibility)
+                .and_then(|()| require_no_menu(target, transport, menus))
                 .and_then(|()| {
                     transport.post_to_pid_after(target.pid, event, &mut |generation| {
                         guard.before_post(press, cancelled, &mut || {
@@ -484,7 +545,7 @@ pub fn post_event_sequence_fronted<T: PerProcessEventTransport>(
                 })
                 .map(|made| (made, 2))
         } else {
-            route_event_with_visibility(target, event, transport, visibility)
+            route_event_with_visibility(target, event, transport, visibility, OpenMenus::Allow)
         }
         .map(|(_, checks)| checks);
         if routed.is_ok() {
@@ -841,6 +902,10 @@ impl PerProcessEventTransport for MacOsPerProcessEventTransport {
             }
             Err(reason) => WindowServerVisibility::Unreadable(reason),
         }
+    }
+
+    fn menu_is_open(&mut self, pid: u32) -> bool {
+        super::open_menu::shows_menu(cerebellum_macos::on_screen_window_layers(pid).as_deref())
     }
 
     fn post_to_pid(

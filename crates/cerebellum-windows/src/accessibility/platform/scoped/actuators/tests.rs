@@ -6,6 +6,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 static PRESSED: AtomicU32 = AtomicU32::new(0);
+/// The control whose press closes the fixture window, as Send or OK does.
+const CLOSE: u32 = 5;
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -14,7 +16,16 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_COMMAND && wparam >> 16 == 0 {
-        PRESSED.store((wparam & 0xffff) as u32, Ordering::Release);
+        let control = (wparam & 0xffff) as u32;
+        PRESSED.store(control, Ordering::Release);
+        if control == CLOSE {
+            // SAFETY: This runs on the thread that created this window.
+            unsafe {
+                DestroyWindow(hwnd);
+                PostQuitMessage(0);
+            }
+            return 0;
+        }
     }
     // SAFETY: Forward the owning thread's unmodified message to Windows.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -29,6 +40,7 @@ struct Controls {
     buttons: [u32; 2],
     checkbox: u32,
     edit: u32,
+    close: u32,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -95,9 +107,10 @@ impl Controls {
                 ];
                 let checkbox = child("Button", "Check", BS_AUTOCHECKBOX, 3, 90);
                 let edit = child("Edit", "before", ES_AUTOHSCROLL, 4, 130);
+                let close = child("Button", "Close", BS_PUSHBUTTON, CLOSE as usize, 170);
                 ShowWindow(window, SW_SHOWNOACTIVATE);
                 if tx
-                    .send((window as usize as u32, buttons, checkbox, edit))
+                    .send((window as usize as u32, buttons, checkbox, edit, close))
                     .is_ok()
                 {
                     let mut message = MSG::default();
@@ -111,7 +124,7 @@ impl Controls {
                 DestroyWindow(window);
             }
         });
-        let (window, buttons, checkbox, edit) = rx
+        let (window, buttons, checkbox, edit, close) = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("receive fixture window handles");
         Self {
@@ -119,6 +132,7 @@ impl Controls {
             buttons,
             checkbox,
             edit,
+            close,
             thread: Some(gui),
         }
     }
@@ -195,6 +209,7 @@ fn exercise_owned_controls() {
     let end = Instant::now() + Duration::from_secs(5);
     let [first, second] = controls.buttons;
     let (window, checkbox, edit) = (controls.window, controls.checkbox, controls.edit);
+    let close = controls.close;
     let result = with_scoped_uia(pid, generation, end, move |uia| {
         // Foreground belongs to the desktop, not to an addressed UIA call.
         // Check the refound child and its effects, not the runner's foreground.
@@ -221,22 +236,36 @@ fn exercise_owned_controls() {
         let left = id(first, "identify first button")?;
         let right = id(second, "identify second button")?;
         assert_ne!(left, right);
+        let sent = std::cell::Cell::new(0);
+        let sending = || sent.set(sent.get() + 1);
         // This control exposes Invoke; requesting Toggle must not fall back to it.
         let rejected = uia
-            .toggle_at(window, &right, |_| Ok::<_, Failure>(()))
+            .toggle_at(window, &right, |_| Ok::<_, Failure>(()), &sending)
             .is_err();
         diagnostic::clear();
         assert!(rejected, "Toggle accepted an Invoke-only button");
+        let refused = uia.invoke_at(window, &right, |_| Err(Failure::TargetGone), &sending);
+        assert_eq!(refused, Err(Failure::TargetGone));
         assert_eq!(PRESSED.load(Ordering::Acquire), 0);
-        uia.invoke_at(window, &right, |found| check_target(found, second))
-            .map_err(|error| error.in_step("invoke second button"))?;
+        assert_eq!(sent.get(), 0, "a refused action counted as sent");
+        uia.invoke_at(
+            window,
+            &right,
+            |found| check_target(found, second),
+            &sending,
+        )
+        .map_err(|error| error.in_step("invoke second button"))?;
         while PRESSED.load(Ordering::Acquire) == 0 && Instant::now() < end {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(PRESSED.load(Ordering::Acquire), 2);
-        uia.toggle_at(window, &id(checkbox, "identify checkbox")?, |found| {
-            check_target(found, checkbox)
-        })
+        assert_eq!(sent.get(), 1);
+        uia.toggle_at(
+            window,
+            &id(checkbox, "identify checkbox")?,
+            |found| check_target(found, checkbox),
+            &sending,
+        )
         .map_err(|error| error.in_step("toggle checkbox"))?;
         let mut checked = 0;
         // SAFETY: BM_GETCHECK takes no input pointers; checked is writable and
@@ -266,6 +295,7 @@ fn exercise_owned_controls() {
                 assert!(!read_only);
                 check_target(found, edit)
             },
+            &sending,
         )
         .map_err(|error| error.in_step("set edit value"))?;
         let edit_element = element(edit).map_err(|error| error.in_step("read back edit value"))?;
@@ -277,6 +307,21 @@ fn exercise_owned_controls() {
             "read back edit value{}",
             detail_suffix()
         );
+        assert_eq!(sent.get(), 3);
+        // Whatever the provider answers when a press closes its own window,
+        // the action counts as sent.
+        let _: Result<(), Failure> = uia.invoke_at(
+            window,
+            &id(close, "identify close button")?,
+            |_| Ok(()),
+            &sending,
+        );
+        assert_eq!(sent.get(), 4);
+        while crate::root_window_number(close).is_some() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(PRESSED.load(Ordering::Acquire), CLOSE);
+        assert_eq!(crate::root_window_number(close), None);
         Ok::<(), FixtureFailure>(())
     });
     if let Err(error) = result {

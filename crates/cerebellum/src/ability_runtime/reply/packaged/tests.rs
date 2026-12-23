@@ -44,6 +44,14 @@ fn frozen_vocabulary_outcomes_partition_into_success_consent_and_refusal() {
                         ..
                     })
                 )),
+                "authorization_denied" | "consent_unavailable" | "action_deadline_exceeded"
+                    if matches!(vocabulary, Vocabulary::Browser) =>
+                {
+                    assert!(matches!(
+                        answer, Answer::Abort(Ending { code, failure: Failure::Reply(value) })
+                            if code == word && value["outcome"] == word && value["remedy"].is_string()
+                    ))
+                }
                 _ => assert!(
                     matches!(answer, Answer::Error(error) if error == json!({"code":word,"message":word})),
                     "{word}"
@@ -112,6 +120,30 @@ fn inner_errors_keep_only_the_code_and_a_bounded_message() {
     assert_eq!(
         too_large.bytes().unwrap_err().code,
         "ability_output_too_large"
+    );
+}
+
+#[test]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    all(windows, windows_agent_browser_reviewed)
+))]
+fn browser_launch_budget_expiry_reads_as_a_host_deadline_not_an_unverified_install() {
+    let launch = crate::browser_choice::attempt::Refusal::Deadline.as_json();
+    let Failure::Reply(reply) = Ending::browser_launch(&launch).failure else {
+        panic!("expected a refusal");
+    };
+    let wire: Value = serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap();
+    let text = wire["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("The ability's browser did not start in time.\n"),
+        "{text}"
+    );
+    assert!(text.contains("If it still times out"), "{text}");
+    assert_eq!(
+        wire["structuredContent"]["detail"]["reason_code"],
+        "deadline_expired"
     );
 }
 

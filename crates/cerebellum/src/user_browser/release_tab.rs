@@ -114,7 +114,7 @@ pub(super) async fn release(context: &Context<'_>, tab: &str) -> Result<Value, V
             if reply["outcome"] == "outcome_unknown" {
                 reply["outcome"] = json!("refused");
                 reply["remedy"] = json!(
-                    "Call status in Your Chrome to check whether the extension is connected."
+                    "Call status in Your Chrome to check whether the Alfonso extension is connected."
                 );
             }
             reply["input_dispatched"] = json!(false);
