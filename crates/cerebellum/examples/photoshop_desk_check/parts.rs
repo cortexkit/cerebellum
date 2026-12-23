@@ -767,7 +767,7 @@ impl Check {
         self.report
             .row(left.sets == 0, "no Action of the check is left", &seen)?;
         if left != Left::default() {
-            self.report.to_do(format!(
+            self.report.add_task(format!(
                 "if Photoshop shows a window, close it, and if a document whose name begins with \
                  “desk-” or the set “{OWN_SET}” in the Actions panel is still there after that, \
                  close the document without saving and delete the set."

@@ -155,7 +155,7 @@ impl Report {
     }
 
     /// What the check couldn't put back.
-    pub fn to_do(&mut self, task: String) {
+    pub fn add_task(&mut self, task: String) {
         self.tasks.push(task);
     }
 
