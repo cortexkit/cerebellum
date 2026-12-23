@@ -54,6 +54,9 @@ mod reply;
 #[path = "mail_inbox_probe/run.rs"]
 mod run;
 #[cfg(target_os = "macos")]
+#[path = "mail_inbox_probe/soak.rs"]
+mod soak;
+#[cfg(target_os = "macos")]
 #[path = "mail_inbox_probe/source.rs"]
 mod source;
 #[cfg(any(target_os = "macos", test))]

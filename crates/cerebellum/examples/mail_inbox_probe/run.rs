@@ -48,6 +48,7 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   wait-exactly COUNT SECONDS     the same, but not one mail may be missing
   measure                        all speed measurements
   parallel                       one mail for each event, several events at a time
+  soak COUNT AT-ONCE             the reader's questions, and what happened around slow answers
   filters                        what Mail's own filters over the inbox cost
   order                          how Mail orders the inbox
   save-ids NAME                  remember the ids of the newest and oldest mails
@@ -139,6 +140,10 @@ fn checked_run() -> Outcome<()> {
         }
         ["measure"] => Step::Measure,
         ["parallel"] => Step::Parallel,
+        ["soak", count, at_once] => match (count.parse(), at_once.parse()) {
+            (Ok(count @ 1..), Ok(at_once @ 1..=16)) => Step::Soak(count, at_once),
+            _ => return refuse(USAGE),
+        },
         ["filters"] => Step::Filters,
         ["order"] => Step::Order,
         ["save-ids", name] => match id_file(name) {
@@ -192,6 +197,7 @@ fn checked_run() -> Outcome<()> {
         } => probe.wait_synced(count, limit, exactly),
         Step::Measure => probe.measure_all(),
         Step::Parallel => probe.measure_parallel(),
+        Step::Soak(count, at_once) => probe.soak(count, at_once),
         Step::Filters => probe.measure_filters(),
         Step::Order => probe.describe_order(),
         Step::SaveIds(path) => probe.save_ids(&path),
@@ -217,6 +223,7 @@ enum Step<'a> {
     },
     Measure,
     Parallel,
+    Soak(usize, usize),
     Filters,
     Order,
     SaveIds(PathBuf),
