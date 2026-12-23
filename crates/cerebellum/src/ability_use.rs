@@ -857,7 +857,7 @@ struct Audit {
     residual_message: bool,
     review_id: Option<String>,
     /// What the card told the person about an email that is being answered.
-    card_note: Option<&'static str>,
+    card_notes: Option<Vec<&'static str>>,
     setup_feature: Option<crate::permission_setup::Feature>,
     /// Set once Mail is about to be asked for one address.
     asked_mail: bool,
@@ -898,8 +898,8 @@ impl Audit {
         if let Some(review_id) = &self.review_id {
             detail["review_id"] = json!(review_id);
         }
-        if let Some(note) = self.card_note {
-            detail["card_note"] = json!(note);
+        if let Some(notes) = self.card_notes.as_ref().filter(|notes| !notes.is_empty()) {
+            detail["card_notes"] = json!(notes);
         }
         if self.residual_message {
             detail["residual_message"] = json!(true);

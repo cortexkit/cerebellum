@@ -316,7 +316,7 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
     assert_eq!(entry["command"], "reply");
     assert_eq!(entry["review_id"], card["requester_ref"]);
     assert_eq!(entry["host_calls"], 1);
-    assert_eq!(entry.get("card_note"), None);
+    assert_eq!(entry.get("card_notes"), None);
 }
 
 #[tokio::test]
@@ -328,17 +328,17 @@ async fn the_card_says_what_the_person_should_know_about_the_email() {
         (
             Box::new(move |mail| mail.headers = Some(forwarded.clone())),
             "not_proven",
-            "This sender isn't proven.",
+            "Alfonso can't tell whether this email really comes from this address.",
         ),
         (
             Box::new(|mail| mail.server = None),
             "not_proven",
-            "This sender isn't proven.",
+            "Alfonso can't tell whether this email really comes from this address.",
         ),
         (
             Box::new(move |mail| mail.headers = Some(listed.clone())),
             "automatic",
-            "This looks like an automatic email.",
+            "This looks like an automatic email. Maybe nobody reads the answer.",
         ),
         (
             Box::new(|mail| mail.replied_to = Some(true)),
@@ -348,7 +348,7 @@ async fn the_card_says_what_the_person_should_know_about_the_email() {
         (
             Box::new(|mail| mail.replied_to = None),
             "unchecked",
-            "This email couldn't be checked.",
+            "Alfonso couldn't check this email. It may be faked or already answered.",
         ),
     ];
     for (change, code, text) in cases {
@@ -366,9 +366,138 @@ async fn the_card_says_what_the_person_should_know_about_the_email() {
             assert_eq!(shown.card["facts"], json!(facts), "{code}");
             // It only informs the person, who still decides.
             assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-            assert_eq!(rig.journal().await[0]["card_note"], code);
+            assert_eq!(rig.journal().await[0]["card_notes"], json!([code]));
         }
     }
+}
+
+#[tokio::test]
+async fn every_note_that_applies_is_one_note_fact_in_order() {
+    const ANSWERED: &str = "This email was already answered.";
+    const UNCHECKED: &str =
+        "Alfonso couldn't check this email. It may be faked or already answered.";
+    const NOT_PROVEN: &str =
+        "Alfonso can't tell whether this email really comes from this address.";
+    const AUTOMATIC: &str = "This looks like an automatic email. Maybe nobody reads the answer.";
+
+    let failed = HEADERS.replace("dmarc=pass", "dmarc=fail");
+    let failed_answered = failed.clone();
+    let failed_auto = failed.clone();
+    let failed_unknown = failed.clone();
+    type Change = Box<dyn Fn(&mut Message)>;
+    let cases: [(Change, &[&str], &[&str]); 5] = [
+        (
+            Box::new(move |mail| {
+                mail.headers = Some(failed_answered.clone());
+                mail.replied_to = Some(true);
+            }),
+            &["answered", "not_proven"],
+            &[ANSWERED, NOT_PROVEN],
+        ),
+        (
+            Box::new(move |mail| {
+                mail.headers = Some(format!("List-Id: <news.example.com>\n{failed_auto}"));
+            }),
+            &["not_proven", "automatic"],
+            &[NOT_PROVEN, AUTOMATIC],
+        ),
+        (
+            Box::new(|mail| {
+                mail.replied_to = Some(true);
+                mail.headers = Some(format!("Precedence: bulk\n{HEADERS}"));
+            }),
+            &["answered", "automatic"],
+            &[ANSWERED, AUTOMATIC],
+        ),
+        (
+            // Whether it was answered can't be found out, so `not_proven` stays
+            // out even though DMARC failed.
+            Box::new(move |mail| {
+                mail.headers = Some(format!("List-Id: <news.example.com>\n{failed_unknown}"));
+                mail.replied_to = None;
+            }),
+            &["unchecked", "automatic"],
+            &[UNCHECKED, AUTOMATIC],
+        ),
+        (
+            Box::new(move |mail| {
+                mail.headers = Some(format!("List-Id: <news.example.com>\n{failed}"));
+                mail.replied_to = Some(true);
+            }),
+            &["answered", "not_proven", "automatic"],
+            &[ANSWERED, NOT_PROVEN, AUTOMATIC],
+        ),
+    ];
+    for (change, codes, sentences) in cases {
+        for quoted in [false, true] {
+            let rig = Replies::new();
+            rig.mail.change(&*change);
+            rig.mail.set_quoted(quoted);
+            let shown = rig.shown().await;
+            let mut facts = vec![json!({"label": "Note", "value": sentences.join(" ")})];
+            if quoted {
+                facts.push(
+                    json!({"label": "Original email", "value": "Mail adds it below the reply."}),
+                );
+            }
+            assert_eq!(shown.card["facts"], json!(facts), "{codes:?}");
+            assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
+            assert_eq!(
+                rig.journal().await[0]["card_notes"],
+                json!(codes),
+                "{codes:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answered_email_at_an_unknown_provider_shows_both_answered_and_not_proven() {
+    const VALUE: &str = concat!(
+        "This email was already answered. ",
+        "Alfonso can't tell whether this email really comes from this address."
+    );
+    // Mail itself marks the email as answered.
+    let rig = Replies::new();
+    rig.mail.change(|mail| {
+        mail.server = Some("imap.example.net".into());
+        mail.replied_to = Some(true);
+    });
+    let shown = rig.shown().await;
+    assert_eq!(
+        shown.card["facts"],
+        json!([{"label": "Note", "value": VALUE}])
+    );
+    assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
+    assert_eq!(
+        rig.journal().await[0]["card_notes"],
+        json!(["answered", "not_proven"])
+    );
+
+    // Or Mail doesn't mark it, and only Alfonso's own record of the first
+    // answer knows. A second answer is still told both.
+    let rig = Replies::new();
+    rig.mail
+        .change(|mail| mail.server = Some("imap.example.net".into()));
+    let first = rig.shown().await;
+    assert_eq!(
+        first.card["facts"],
+        json!([{"label": "Note", "value": "Alfonso can't tell whether this email really comes from this address."}])
+    );
+    assert_eq!(first.answer("approve").await["result"]["status"], "sent");
+
+    let input = json!({"id": rig.id().await, "text": BODY});
+    let second = rig
+        .shown_by(rig.start_with(input, "another-reply-key"))
+        .await;
+    assert_eq!(
+        second.card["facts"],
+        json!([{"label": "Note", "value": VALUE}])
+    );
+    assert_eq!(second.answer("approve").await["result"]["status"], "sent");
+    let journal = rig.journal().await;
+    assert_eq!(journal.len(), 2);
+    assert_eq!(journal[1]["card_notes"], json!(["answered", "not_proven"]));
 }
 
 #[tokio::test]

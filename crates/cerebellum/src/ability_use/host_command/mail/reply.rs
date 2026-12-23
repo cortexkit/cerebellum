@@ -54,7 +54,7 @@ pub(super) struct Reply {
     /// for it now.
     original: Original,
     recipient: String,
-    sign: Option<Sign>,
+    signs: Vec<Sign>,
     noted: Option<Noted>,
 }
 
@@ -86,7 +86,7 @@ impl Request for ReplyRequest {
             &self.text,
         )
         .map_err(|_| Refusal::new("internal_error"))?;
-        let sign = mail_reply::sign(
+        let signs = mail_reply::signs(
             original.headers.as_deref(),
             original.server.as_deref().unwrap_or_default(),
             &recipient,
@@ -97,7 +97,7 @@ impl Request for ReplyRequest {
             guard,
             original,
             recipient,
-            sign,
+            signs,
             noted: None,
         };
         Ok((draft, reply))
@@ -132,19 +132,23 @@ impl Kind for Reply {
     }
 
     fn card(&self) -> Card {
-        let note = self.sign.map(|sign| {
-            let (code, text) = match sign {
-                Sign::Unchecked => ("unchecked", texts::NOTE_UNCHECKED),
-                Sign::NotProven => ("not_proven", texts::NOTE_NOT_PROVEN),
-                Sign::Automatic => ("automatic", texts::NOTE_AUTOMATIC),
-                Sign::Answered => ("answered", texts::NOTE_ANSWERED),
-            };
-            Note {
-                code,
-                label: texts::REPLY_NOTE,
-                text,
-            }
-        });
+        let note = self
+            .signs
+            .iter()
+            .map(|sign| {
+                let (code, text) = match sign {
+                    Sign::Unchecked => ("unchecked", texts::NOTE_UNCHECKED),
+                    Sign::NotProven => ("not_proven", texts::NOTE_NOT_PROVEN),
+                    Sign::Automatic => ("automatic", texts::NOTE_AUTOMATIC),
+                    Sign::Answered => ("answered", texts::NOTE_ANSWERED),
+                };
+                Note {
+                    code,
+                    label: texts::REPLY_NOTE,
+                    text,
+                }
+            })
+            .collect();
         let quoted = (texts::REPLY_ORIGINAL, texts::REPLY_ORIGINAL_BELOW);
         Card {
             title: texts::REPLY_TITLE,

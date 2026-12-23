@@ -71,6 +71,16 @@ async fn replies_and_their_cards_match_the_recorded_samples() {
     filed("reply.card.not-proven", shown.card.clone());
     finish("uncertain", &mut shown.choose("approve")).await;
 
+    // Two notes on one card: already answered, at an unknown provider.
+    let rig = Sampled::new(Fake::default());
+    rig.0.mail.change(|mail| {
+        mail.server = Some("imap.example.net".into());
+        mail.replied_to = Some(true);
+    });
+    let shown = rig.shown().await;
+    filed("reply.card.two-notes", shown.card.clone());
+    assert_eq!(shown.answer("deny").await["outcome"], "declined");
+
     let rig = Sampled::new(Fake::default());
     let shown = rig.shown().await;
     rig.0.mail.change(|mail| mail.inbox = false);

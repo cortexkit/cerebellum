@@ -40,8 +40,8 @@ pub(in super::super) struct Services {
     live: Option<Arc<LiveCall>>,
     agent: String,
     pub(in super::super) review_id: Arc<OnceLock<String>>,
-    /// Which note the filed card had, for the journal.
-    pub(in super::super) card_note: Arc<OnceLock<&'static str>>,
+    /// Which notes the filed card had, in their order, for the journal.
+    pub(in super::super) card_notes: Arc<OnceLock<Vec<&'static str>>>,
 }
 
 impl Services {
@@ -61,7 +61,7 @@ impl Services {
                 .expect("host command resolved for an admitted agent")
                 .to_owned(),
             review_id: Arc::default(),
-            card_note: Arc::default(),
+            card_notes: Arc::default(),
         }
     }
 
@@ -150,8 +150,9 @@ impl Services {
             _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
             opened = card::open(&self.desk, live) => opened?,
         };
-        if let Some(note) = card.note {
-            let _ = self.card_note.set(note.code);
+        if !card.note.is_empty() {
+            let codes: Vec<&'static str> = card.note.iter().map(|note| note.code).collect();
+            let _ = self.card_notes.set(codes);
         }
         let (decision, expires) = card::file(
             route,

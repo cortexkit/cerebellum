@@ -3,7 +3,7 @@
 
 use cerebellum_ability::{
     app_command::{decode, AppCommand},
-    mail_reply::{recipient, sign, subject, Sign, Unclear},
+    mail_reply::{recipient, signs, subject, Sign, Unclear},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -22,15 +22,17 @@ struct Examples {
 #[serde(deny_unknown_fields)]
 struct Example {
     name: String,
-    headers: String,
+    /// None when the mail source has no readable headers; `recipient` is then
+    /// given in the example instead of read from the headers.
+    headers: Option<String>,
     shown: String,
     own: String,
     server: String,
     answered: Option<bool>,
     recipient: Option<String>,
     refusal: Option<String>,
-    sign: Option<String>,
-    decided_by: Option<String>,
+    signs: Option<Vec<String>>,
+    decided_by: Vec<Option<String>>,
 }
 
 fn refusal(unclear: Unclear) -> &'static str {
@@ -52,7 +54,7 @@ fn word(sign: Sign) -> &'static str {
 }
 
 #[test]
-fn every_example_has_its_recipient_and_sign() {
+fn every_example_has_its_recipient_and_signs() {
     let file: Examples = serde_json::from_str(EXAMPLES).unwrap();
     assert_eq!(
         (file.format.as_str(), file.version),
@@ -61,26 +63,50 @@ fn every_example_has_its_recipient_and_sign() {
     assert!(file.examples.len() >= 40);
     let mut wrong = Vec::new();
     for example in &file.examples {
-        let found = recipient(&example.headers, &example.shown, &example.own);
-        let expected = match (&example.recipient, &example.refusal) {
-            (Some(address), None) => Ok(address.as_str()),
-            (None, Some(refusal)) => Err(refusal.as_str()),
-            _ => panic!("{}: a recipient or a refusal", example.name),
+        let call = match &example.headers {
+            Some(headers) => {
+                let found = recipient(headers, &example.shown, &example.own);
+                let expected = match (&example.recipient, &example.refusal) {
+                    (Some(address), None) => Ok(address.as_str()),
+                    (None, Some(refusal)) => Err(refusal.as_str()),
+                    _ => panic!("{}: a recipient or a refusal", example.name),
+                };
+                if found.as_deref().map_err(|unclear| refusal(*unclear)) != expected {
+                    wrong.push(format!("{}: {found:?}", example.name));
+                }
+                let Ok(address) = expected else {
+                    assert_eq!(example.signs, None, "{}", example.name);
+                    assert!(example.decided_by.len() <= 1, "{}", example.name);
+                    continue;
+                };
+                (Some(headers.as_str()), address)
+            }
+            None => {
+                // Without readable headers the example names the recipient.
+                assert!(example.refusal.is_none(), "{}", example.name);
+                let address = example
+                    .recipient
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{}: a recipient", example.name));
+                (None, address)
+            }
         };
-        if found.as_deref().map_err(|unclear| refusal(*unclear)) != expected {
-            wrong.push(format!("{}: {found:?}", example.name));
-        }
-        let Ok(address) = expected else {
-            assert_eq!(example.sign, None, "{}", example.name);
-            continue;
-        };
-        let found = sign(
-            Some(&example.headers),
-            &example.server,
-            address,
-            example.answered,
+        let (headers, address) = call;
+        let found = signs(headers, &example.server, address, example.answered);
+        let expected: Vec<&str> = example
+            .signs
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            example.decided_by.len(),
+            expected.len(),
+            "decided_by: {}",
+            example.name
         );
-        if found.map(word) != example.sign.as_deref() {
+        if found.iter().map(|sign| word(*sign)).collect::<Vec<_>>() != expected {
             wrong.push(format!(
                 "{}: {found:?}, decided by {:?}",
                 example.name, example.decided_by

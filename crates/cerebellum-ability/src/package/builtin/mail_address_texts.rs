@@ -31,12 +31,15 @@ pub const REPLY_TITLE: &str = "Reply to this email?";
 pub const REPLY_PROMPT: &str = "Send this reply with Apple Mail?";
 pub const REPLY_SEND: &str = "Reply";
 pub const REPLY_DECLINE: &str = "Don't reply";
-/// Facts on that card, each a label and a value. At most one of the notes is
-/// shown.
+/// Facts on that card, each a label and a value. All the notes that apply share
+/// one fact with this label, their sentences joined by one space.
 pub const REPLY_NOTE: &str = "Note";
-pub const NOTE_UNCHECKED: &str = "This email couldn't be checked.";
-pub const NOTE_NOT_PROVEN: &str = "This sender isn't proven.";
-pub const NOTE_AUTOMATIC: &str = "This looks like an automatic email.";
+pub const NOTE_UNCHECKED: &str =
+    "Alfonso couldn't check this email. It may be faked or already answered.";
+pub const NOTE_NOT_PROVEN: &str =
+    "Alfonso can't tell whether this email really comes from this address.";
+pub const NOTE_AUTOMATIC: &str =
+    "This looks like an automatic email. Maybe nobody reads the answer.";
 pub const NOTE_ANSWERED: &str = "This email was already answered.";
 pub const REPLY_ORIGINAL: &str = "Original email";
 pub const REPLY_ORIGINAL_BELOW: &str = "Mail adds it below the reply.";

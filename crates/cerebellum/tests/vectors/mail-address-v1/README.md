@@ -80,15 +80,23 @@ A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
 operations give them.
 
-`reply.card` and `reply.card.not-proven` are the requests to Approvals for the
-card, `consent.request` with its `params`. The preview is the complete email as
-it goes out. `facts` is there only if there is something to say: at most one
-`Note`, always first, and `Original email` if Mail's setting adds the original
-below a reply. The other notes are "This email couldn't be checked.", "This
-looks like an automatic email." and "This email was already answered." No answer
-saves a rule. `requester_ref`, a new random name for each card, and
-`expires_in_ms`, at most 30 minutes and never longer than the call, are replaced
-by fixed values.
+`reply.card`, `reply.card.not-proven` and `reply.card.two-notes` are the requests
+to Approvals for the card, `consent.request` with its `params`. The preview is
+the complete email as it goes out. `facts` is there only if there is something
+to say: at most one `Note`, always first, and `Original email` if Mail's setting
+adds the original below a reply. `Note` holds every note that applies, its
+sentences joined with one space, in this order: "This email was already
+answered."; then "Alfonso couldn't check this email. It may be faked or already
+answered." (when the headers can't be read or it isn't known whether it was
+answered) or, never beside it, "Alfonso can't tell whether this email really
+comes from this address." (when the check for the sender didn't pass); then
+"This looks like an automatic email. Maybe nobody reads the answer." (only when
+the headers can be read). `reply.card` has no notes, `reply.card.not-proven`
+only the not-proven sentence, and `reply.card.two-notes` the answered and
+not-proven sentences (an email already answered on an account at an unknown
+provider). No answer saves a rule. `requester_ref`, a new random name for each
+card, and `expires_in_ms`, at most 30 minutes and never longer than the call,
+are replaced by fixed values.
 
 ## Checking and recording
 

@@ -8,7 +8,7 @@ fn note(card: &Value) -> Option<&str> {
 }
 
 const ANSWERED: &str = "This email was already answered.";
-const UNCHECKED: &str = "This email couldn't be checked.";
+const UNCHECKED: &str = "Alfonso couldn't check this email. It may be faked or already answered.";
 
 fn failing_at(step: Step, change: Change) -> Fake {
     hooked(move |at| (at == step).then_some(change))
@@ -62,7 +62,7 @@ async fn a_lost_or_damaged_file_is_said_on_the_card_before_the_reply_goes_out() 
         let shown = rig.shown().await;
         assert_eq!(note(&shown.card), Some(UNCHECKED));
         assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
-        assert_eq!(rig.journal().await[0]["card_note"], "unchecked");
+        assert_eq!(rig.journal().await[0]["card_notes"], json!(["unchecked"]));
     }
 }
 
