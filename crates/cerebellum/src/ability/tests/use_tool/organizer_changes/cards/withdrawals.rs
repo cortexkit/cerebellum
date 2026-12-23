@@ -17,6 +17,8 @@ use crate::{
     test_support::HANG_GUARD,
 };
 
+mod deleted_fonso;
+
 pub(super) const SETTINGS: u16 = 61;
 const PERMISSIONS: u16 = 62;
 const PLACES: [&str; 2] = ["home", "work"];

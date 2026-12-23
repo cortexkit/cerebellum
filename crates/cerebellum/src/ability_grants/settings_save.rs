@@ -364,7 +364,10 @@ impl AbilityGrants {
             .map(|item| {
                 let pair = Pair::from(&item.row);
                 // An ability still owed cleanup was removed after its stamp was taken.
-                if state.removal_owed(&pair.ability) || state.stamp(&pair) != item.stamp {
+                if state.removal_owed(&pair.ability)
+                    || state.stamp(&pair) != item.stamp
+                    || state.ended(&pair.agent_id)
+                {
                     return true;
                 }
                 let supported = self.organizer_changes_supported(&pair.ability);

@@ -23,6 +23,10 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
         {
             known.extend(agents);
         }
+        #[cfg(any(test, organizer_changes_reviewed))]
+        if let Some(store) = &management.ability_grants {
+            known.extend(store.agents_with_changes());
+        }
         if let Ok(Some(catalog)) = reconcile::installations(planes) {
             known.extend(catalog.agents_with_markers().unwrap_or_default());
         }
@@ -42,6 +46,13 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
 /// others from being cleared.
 pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) -> bool {
     let management = &planes.management;
+    // First of all, because a standing approval lets the Fonso change items
+    // without anybody being asked. If the process stops after this, the grants
+    // it was bound to are still there. They allow only reading then, and they
+    // name the Fonso, so the next start goes on. This also doesn't wait for
+    // the catalog of installed abilities, whose failure keeps the grants.
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let (changes, started_changes) = off_worker(|| remove_changes(planes, agent, counts));
     let grants = off_worker(|| management.agent_grants().remove_agent(agent, counts)).is_ok();
     #[cfg(takeover_timed_approval_reviewed)]
     management
@@ -65,7 +76,34 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
     };
     // Perhaps no later call removes the text of an earlier email.
     management.email_rules.leftovers.try_now();
-    grants && abilities && rules
+    let removed = grants && abilities && rules;
+    #[cfg(any(test, organizer_changes_reviewed))]
+    let removed = {
+        // Like an email: a change that the helper already has can't be stopped.
+        let _ = started_changes.wait().await;
+        removed && changes
+    };
+    removed
+}
+
+/// The opt-ins to changes in Calendar, Contacts and Reminders with their
+/// standing approvals. Returns whether they are durably gone, and the changes
+/// that were already handed to the helper.
+#[cfg(any(test, organizer_changes_reviewed))]
+fn remove_changes(
+    planes: &Planes,
+    agent: &str,
+    counts: &mut Counts,
+) -> (bool, crate::ability_changes::store::withdrawals::Drain) {
+    let Some(store) = &planes.management.ability_grants else {
+        return (true, Default::default());
+    };
+    let (removed, started) = store.remove_changes_of(agent);
+    if let Ok(removed) = &removed {
+        counts.add("change_opt_ins", removed.opt_ins);
+        counts.add("change_approvals", removed.rules);
+    }
+    (removed.is_ok(), started)
 }
 
 /// An email or draft that was already handed to Apple Mail can't be taken back.

@@ -15,6 +15,13 @@ pub(crate) fn is_rule_id(id: &str) -> bool {
     id.starts_with(RULE_PREFIX)
 }
 
+/// How many rows of one Fonso were removed.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct AgentRows {
+    pub(crate) opt_ins: usize,
+    pub(crate) rules: usize,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum RuleSaveError {
     StaleGrant,
@@ -132,6 +139,36 @@ impl<Live: Fn() -> bool> LockedStore<'_, Live> {
         let _ = self.withdraw_grants(pairs, void);
         self.registry.rules_removed(&self.drain, mark);
         remove_grants()
+    }
+
+    /// Durably withdraw every opt-in and rule of a Fonso that no longer exists,
+    /// for each ability and whether or not its grant is still there. Returns how
+    /// many there were.
+    ///
+    /// Like `revoke_grants`, this refuses its waiting attempts and captures its
+    /// handoffs even if the withdrawal can't be saved. The caller then removes
+    /// the grants, without which the rules that are left allow nothing.
+    pub(crate) fn remove_agent(&mut self, agent: &str) -> Result<AgentRows, SaveError> {
+        let pairs = StoredAbility::ALL.map(|ability| (agent, ability));
+        let rows = self.image().map_or_else(AgentRows::default, |image| {
+            let opt_ins = image.opt_ins.iter().filter(|row| row.agent_id == agent);
+            let rules = image.rules.iter();
+            AgentRows {
+                opt_ins: opt_ins.count(),
+                rules: rules
+                    .filter(|rule| rule.key.caller.agent_id == agent)
+                    .count(),
+            }
+        });
+        let mark = self.drain.mark();
+        let withdrawn = self.withdraw_grants(&pairs, || {});
+        self.registry.rules_removed(&self.drain, mark);
+        match withdrawn {
+            // Finish the interrupted write now. The next load would do it too,
+            // but then nobody would count these rows.
+            Err(SaveError::Unconfirmed) if self.proves_opted_out(&pairs) => Ok(rows),
+            withdrawn => withdrawn.map(|()| rows),
+        }
     }
 
     /// Keep the removed rules in Permissions' list while the changes captured

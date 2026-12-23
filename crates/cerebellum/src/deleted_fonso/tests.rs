@@ -1,6 +1,7 @@
 //! Every file lives in a folder of its own, and Agents and Projects is a script
 //! of its recorded replies.
 
+mod changes;
 mod formats;
 mod replies;
 
@@ -49,8 +50,7 @@ impl Drop for Home {
 }
 
 impl Home {
-    /// Two Fonsos with a row in every file and a saved browser each.
-    async fn new() -> Self {
+    fn empty() -> Self {
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let home = Self(std::env::temp_dir().join(format!(
             "ck-deleted-fonso-{}-{}",
@@ -60,6 +60,12 @@ impl Home {
         for folder in ["journal", "browser"] {
             cerebellum_core::private_fs::create_dir_all(&home.0.join(folder)).unwrap();
         }
+        home
+    }
+
+    /// Two Fonsos with a row in every file and a saved browser each.
+    async fn new() -> Self {
+        let home = Self::empty();
         let of_both = |row: fn(&str) -> Value| json!([row(GONE), row(OTHER)]);
         home.write(
             "journal/agent-grants.json",

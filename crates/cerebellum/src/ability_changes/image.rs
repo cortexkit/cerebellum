@@ -17,6 +17,8 @@ pub(crate) enum StoredAbility {
 }
 
 impl StoredAbility {
+    pub(crate) const ALL: [Self; 3] = [Self::Calendar, Self::Contacts, Self::Reminders];
+
     pub(crate) fn for_grant(name: &str) -> Option<Self> {
         match name {
             "@cortexkit/ability-calendar" => Some(Self::Calendar),
