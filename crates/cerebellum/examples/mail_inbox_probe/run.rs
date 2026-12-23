@@ -21,6 +21,7 @@ use crate::answers::Answers;
 use crate::decode::{self, Reply, Value};
 use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
+use crate::limit_case::has_room;
 use crate::order::{direction, newest_end, End, Tag};
 use crate::signatures::Signatures;
 use crate::source;
@@ -45,6 +46,8 @@ const WATCHING: Duration = Duration::from_secs(20);
 const REFUSED: u8 = 2;
 /// mail-kit.sh stops at this instead of starting Mail again.
 const PERMISSION_ASKED: u8 = 3;
+/// mail-kit.sh starts Mail again: it has made too many messages for programs.
+const USED_UP: u8 = 4;
 const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.log COMMAND
   accounts                       check that only the made-up account exists
   wait-synced COUNT SECONDS      wait until Mail shows the whole inbox
@@ -79,6 +82,9 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   signatures message NAME        send a new message that the commands didn't make
   signatures reply NAME          the same for a reply to the made-up mail of this case
   signatures back                put the signatures back as they were
+  limit NAME                     fill Mail up to its limit of messages, and ask the
+                                 commands and the reader what they say then
+  room COUNT                     whether COUNT more messages keep Mail far from it
   quit-mail                      ask Mail to quit";
 
 pub enum Stop {
@@ -86,6 +92,8 @@ pub enum Stop {
     Refused(String),
     /// macOS waits for a person to allow the events, so none reaches Mail.
     PermissionAsked,
+    /// Mail has to be started again before a program makes more messages.
+    UsedUp(String),
     Failed(String),
 }
 
@@ -111,6 +119,7 @@ pub fn run() -> ExitCode {
              this program may control Mail"
                 .into(),
         ),
+        Err(Stop::UsedUp(text)) => (ExitCode::from(USED_UP), text),
         Err(Stop::Failed(text)) => (ExitCode::FAILURE, format!("FAILED: {text}")),
     };
     let _ = writeln!(io::stderr(), "{text}");
@@ -190,6 +199,14 @@ fn checked_run() -> Outcome<()> {
             Some(signatures) => Step::Signatures(signatures),
             None => return refuse(USAGE),
         },
+        #[cfg(mail_address_reviewed)]
+        ["limit", name] if simple_name(name) => Step::Limit(name),
+        #[cfg(not(mail_address_reviewed))]
+        ["limit", _] => return refuse("this program was built without messages.reply"),
+        ["room", count] => match count.parse() {
+            Ok(count) => Step::Room(count),
+            Err(_) => return refuse(USAGE),
+        },
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -211,6 +228,10 @@ fn checked_run() -> Outcome<()> {
         Err(error) => return failed(format!("Mail could not be identified: {error:?}")),
     };
     let mut probe = Probe { process, report };
+    // Answered without asking Mail, which may answer nobody.
+    if let Step::Room(count) = command {
+        return probe.check_room(count);
+    }
     probe.events_reach_mail()?;
     probe.only_the_made_up_account()?;
     match command {
@@ -238,6 +259,9 @@ fn checked_run() -> Outcome<()> {
         #[cfg(mail_address_reviewed)]
         Step::Answers(answers) => probe.answers(&answers),
         Step::Signatures(signatures) => probe.signatures(&signatures),
+        #[cfg(mail_address_reviewed)]
+        Step::Limit(name) => probe.limit_case(name),
+        Step::Room(count) => probe.check_room(count),
         Step::Quit => probe.quit_mail(),
     }
 }
@@ -268,6 +292,9 @@ enum Step<'a> {
     #[cfg(mail_address_reviewed)]
     Answers(Answers<'a>),
     Signatures(Signatures<'a>),
+    #[cfg(mail_address_reviewed)]
+    Limit(&'a str),
+    Room(u32),
     Quit,
 }
 
@@ -417,15 +444,45 @@ impl Probe {
         }
     }
 
-    /// Refuse to go on when macOS holds the events back to ask for permission.
-    /// Any other problem is left to the first question that needs its answer.
+    /// Whether a step that makes this many messages keeps Mail far enough from
+    /// the number after which it answers no program any more.
+    fn check_room(&mut self, more: u32) -> Outcome<()> {
+        let Some(made) = mail_desk::made_by_programs(&self.process) else {
+            return failed("macOS doesn't tell how many messages programs made in Mail");
+        };
+        if has_room(made.messages, more) {
+            return Ok(());
+        }
+        self.line(format!(
+            "Programs made {} messages since Mail's start",
+            made.messages
+        ))?;
+        Err(Stop::UsedUp("Mail has no room for more messages".into()))
+    }
+
+    fn used_up(&self) -> bool {
+        mail_desk::made_by_programs(&self.process).is_some_and(|made| made.used_up)
+    }
+
+    /// Refuse to go on when macOS holds the events back to ask for permission, or
+    /// when programs made so many messages that Mail answers none any more. Both
+    /// leave Mail at rest without an answer, and only its worker threads tell them
+    /// apart. Any other problem is left to the first question that needs its
+    /// answer.
     fn events_reach_mail(&self) -> Outcome<()> {
         let unanswered = |patience| {
             let answer = self.process.ask(Question::AppName, patience);
             answer.result.is_err_and(late)
         };
-        if !unanswered(PATIENT) {
+        // At the limit no answer will come, however long this waits.
+        let patience = if self.used_up() { WATCHING } else { PATIENT };
+        if !unanswered(patience) {
             return Ok(());
+        }
+        if self.used_up() {
+            return Err(Stop::UsedUp(
+                "Mail answers no program any more until it is started again".into(),
+            ));
         }
         let (started, before) = (Instant::now(), self.process.processor_time());
         let still = unanswered(WATCHING);

@@ -236,9 +236,22 @@ def stand_in(args):
         file.write(" ".join(command) + "\n")
     if not (home / "mail-runs").exists():
         return 1
+    made = home / "made"
     if command == ["quit-mail"]:
         (home / "mail-runs").unlink()
+        made.unlink(missing_ok=True)
         return 0
+    number = int(made.read_text()) if made.exists() else 0
+    # The scripts must start Mail again before it made this many messages.
+    limit = int(os.environ.get("STAND_IN_LIMIT", "40"))
+    if command[0] == "room":
+        return 4 if number + int(command[1]) >= limit else 0
+    if command[0] == "product" or command[:2] in (
+        ["signatures", "message"], ["signatures", "reply"], ["answers", "reply"], ["answers", "ready"]
+    ):
+        made.write_text(str(number + 1))
+        if number + 1 >= limit:
+            return 1
     mail = Mail(os.environ["XDG_DATA_HOME"], home / "mails-settings")
     # A Mail that runs reads new mails from the server by itself.
     mails = mail.inbox()
@@ -293,6 +306,18 @@ class ScriptTest(test_mail_answers.ScriptTest):
         (report,) = self.desk.iterdir()
         self.assertIn("What the control says:", report.read_text(encoding="utf-8"))
         self.assertFalse((self.folder / "mail-runs").exists())
+
+    def test_mail_is_started_again_before_it_made_too_many_messages(self):
+        code, screen = self.start(STAND_IN_LIMIT="10")
+        self.assertEqual(code, 0, screen)
+        self.assertIn("Every email of ours was right.", screen)
+        self.assertGreater(screen.count("Mail is started again"), 2)
+        asked = self.asked()
+        self.assertGreater(asked.count("quit-mail"), 3)
+        for before, after in zip(asked, asked[1:]):
+            # Mail deletes an old text of ours only through the email that follows it.
+            if before == "signatures plant":
+                self.assertRegex(after, "^(signatures (message|reply)|product|answers reply) ")
 
     def test_a_setting_that_can_t_be_made_runs_none_of_its_emails(self):
         code, screen = self.start(STAND_IN_FAULT="signatures choose own")

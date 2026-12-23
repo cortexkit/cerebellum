@@ -5,7 +5,9 @@
 //! to compare with what the made-up server sent, and `messages.reply` answer, for
 //! `mail_answers.py` next to it to compare with what that server got. For
 //! `mail_signatures.py` it chooses signatures in Mail's settings and makes messages
-//! without the commands, to see which signature Mail adds by itself.
+//! without the commands, to see which signature Mail adds by itself. And it makes
+//! messages until Mail answers no program any more, to see what the commands and
+//! the reader say then.
 //!
 //! It runs only on a test Mac that is a virtual machine, and only while the
 //! made-up account of `scripts/desk/mail-speed/mail_lab.py` is the only account
@@ -15,8 +17,8 @@
 //!
 //! `scripts/desk-build-mail-speed.sh` builds and signs it, and
 //! `scripts/desk/mail-speed/run-mail-speed.sh`, and `run-mail-reply.sh`,
-//! `run-mail-source.sh`, `run-mail-answers.sh` and `run-mail-signatures.sh` next to
-//! it, start it for each step.
+//! `run-mail-source.sh`, `run-mail-answers.sh`, `run-mail-signatures.sh` and
+//! `run-mail-limit.sh` next to it, start it for each step.
 //! Workers build it but never run it.
 //!
 //! Requires CK_DESK_PROBE_APPROVED=1 and a private XDG_DATA_HOME under
@@ -48,6 +50,12 @@ mod guard;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/ids.rs"]
 mod ids;
+#[cfg(all(target_os = "macos", mail_address_reviewed))]
+#[path = "mail_inbox_probe/limit.rs"]
+mod limit;
+#[cfg(any(target_os = "macos", test))]
+#[path = "mail_inbox_probe/limit_case.rs"]
+mod limit_case;
 #[cfg(any(target_os = "macos", test))]
 #[path = "mail_inbox_probe/order.rs"]
 mod order;

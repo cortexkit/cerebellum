@@ -230,7 +230,7 @@ impl Probe {
         let result = self.whole_plain_message(name, original, &mut signature, end);
         let why = match &result {
             Ok(()) => None,
-            Err(Stop::Failed(why) | Stop::Refused(why)) => Some(why.as_str()),
+            Err(Stop::Failed(why) | Stop::Refused(why) | Stop::UsedUp(why)) => Some(why.as_str()),
             Err(Stop::PermissionAsked) => Some("macOS asks for permission"),
         };
         let seen = json!({"signature": signature, "why": why});

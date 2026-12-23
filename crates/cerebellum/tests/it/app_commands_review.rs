@@ -171,6 +171,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "the made-up mail server for that",
     ),
     (
+        "scripts/desk/mail-speed/mail_signatures.py",
+        "judges the signatures on a test computer",
+    ),
+    (
         "scripts/desk/mail-speed/mail_source.py",
         "judges the reader for one address on a test computer",
     ),
@@ -179,8 +183,16 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "checks the replies on a test computer",
     ),
     (
+        "scripts/desk/mail-speed/run-mail-limit.sh",
+        "fills Mail up to its limit on a test computer",
+    ),
+    (
         "scripts/desk/mail-speed/run-mail-reply.sh",
         "measures Mail on a test computer",
+    ),
+    (
+        "scripts/desk/mail-speed/run-mail-signatures.sh",
+        "checks the signatures on a test computer",
     ),
     (
         "scripts/desk/mail-speed/run-mail-source.sh",
@@ -197,6 +209,14 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     (
         "scripts/desk/mail-speed/test_mail_lab.py",
         "tests the made-up mail server",
+    ),
+    (
+        "scripts/desk/mail-speed/test_mail_limit.py",
+        "tests the script for that limit",
+    ),
+    (
+        "scripts/desk/mail-speed/test_mail_signatures.py",
+        "tests the judge of the signatures",
     ),
     (
         "scripts/desk/mail-speed/test_mail_source.py",
