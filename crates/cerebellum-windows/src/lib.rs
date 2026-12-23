@@ -72,6 +72,8 @@ macro_rules! desk_note {
 mod devtools_pipe;
 #[cfg(windows)]
 mod dll_search;
+#[cfg(all(windows, any(test, all(feature = "desk-probe", debug_assertions))))]
+mod extended_attributes;
 #[cfg(windows)]
 mod file_identity;
 #[cfg(windows)]
@@ -211,6 +213,9 @@ pub use devtools_pipe::{
 };
 #[cfg(windows)]
 pub use dll_search::search_dlls_in_system32_only;
+#[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+#[doc(hidden)]
+pub use extended_attributes::extended_attributes;
 #[cfg(all(windows, debug_assertions))]
 pub use file_identity::set_file_times;
 #[cfg(windows)]

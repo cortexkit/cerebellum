@@ -370,6 +370,35 @@ impl ImageStamp {
     }
 }
 
+/// Note a program file's stamp and extended attributes in the desk check's
+/// trace. Windows can change both while nobody writes to the file, for example
+/// when it caches a signature check, and two notes show what moved. An
+/// attribute's value is noted as the start of its SHA-256.
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+pub(in crate::platform::windows) fn trace_image_stamp(step: &'static str, file: &LockedImageFile) {
+    if cerebellum_windows::desk_trace::Context::capture().is_none() {
+        return;
+    }
+    desk_note!(step, "{}", image_stamp_text(file.read_only_handle()));
+}
+
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+fn image_stamp_text(file: &File) -> String {
+    let attributes = cerebellum_windows::extended_attributes(file).map(|attributes| {
+        attributes
+            .into_iter()
+            .map(|(name, value)| {
+                let digest = format!("{:x}", Sha256::digest(&value));
+                format!("{name} length={} sha256={digest:.12}", value.len())
+            })
+            .collect::<Vec<_>>()
+    });
+    format!(
+        "{:?} extended_attributes={attributes:?}",
+        ImageStamp::read(file)
+    )
+}
+
 fn read_image_with(
     file: &LockedImageFile,
     hash: &mut ImageHash,
@@ -1376,6 +1405,61 @@ mod tests {
         assert_eq!(
             classic_principal(None, "fixture.exe", &image).unwrap().to_string(),
             "win-unsigned:d05093a1b459fcbe0cb36b797fbe2924662ca14216bfc514c95acb8954793e32/fixture.exe"
+        );
+    }
+
+    /// Character Map has no signature of its own: a Windows catalog lists its
+    /// hash. Starting it must not change who signed it.
+    #[test]
+    fn windows_catalog_signed_program_keeps_its_identity_across_a_start() {
+        let path = cerebellum_windows::system_windows_directory()
+            .unwrap()
+            .join(r"System32\charmap.exe");
+        let file = lock_image_file(&path).unwrap();
+        let namespace = file.device_namespace().unwrap();
+        assert!(matches!(
+            namespace.embedded_facts(),
+            Ok(AuthenticodeFacts::EmbeddedAbsent)
+        ));
+        assert!(!namespace.catalog_matches().unwrap().is_empty());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let principal = || {
+            // The check of the catalog's folder needs a signed-in person.
+            let signature =
+                read_signature(&namespace, |_| Ok(()), || remaining(deadline).map(drop)).unwrap();
+            let image = read_image(&file, deadline).unwrap();
+            classic_principal(signature, "charmap.exe", &image).unwrap()
+        };
+        let before = principal();
+        let Principal::Signed {
+            cn,
+            organization,
+            program,
+            ..
+        } = &before
+        else {
+            panic!("a catalog signs Character Map: {before}");
+        };
+        assert_eq!(cn, "Microsoft Windows");
+        assert_eq!(organization, "Microsoft Corporation");
+        assert!(program.eq_ignore_ascii_case("charmap.exe"), "{program}");
+
+        let stamp = ImageStamp::read(file.read_only_handle()).unwrap();
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        println!(
+            "before the start: {}",
+            image_stamp_text(file.read_only_handle())
+        );
+        // The process never runs: it is created suspended and ends with `child`.
+        let mut child = None;
+        cerebellum_windows::suspended_process(&path, &mut child).unwrap();
+        let mapped = mapped_id(child.as_ref().unwrap().process(), &file).unwrap();
+        assert_eq!(mapped, stamp.id);
+        assert_eq!(principal(), before);
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        println!(
+            "after the start: {}",
+            image_stamp_text(file.read_only_handle())
         );
     }
 

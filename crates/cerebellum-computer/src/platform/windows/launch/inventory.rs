@@ -1,3 +1,5 @@
+#[cfg(all(feature = "desk-probe", debug_assertions))]
+use super::super::identity::trace_image_stamp;
 use super::super::identity::{
     installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp, Principal,
 };
@@ -1225,19 +1227,25 @@ fn inspect_with(
     .map_err(unreadable)?;
     let final_path =
         desk_step!("installed.inspect.final_path", lock.final_path()).map_err(unreadable)?;
+    let stamp = desk_step!(
+        "installed.inspect.file_stamp",
+        ImageStamp::read(lock.read_only_handle())
+    )
+    .map_err(unreadable)?;
     if !local_executable(&final_path)
         || final_path != candidate.image.path
-        || desk_step!(
-            "installed.inspect.file_stamp",
-            ImageStamp::read(lock.read_only_handle())
-        )
-        .map_err(unreadable)?
-            != candidate.image.stamp
+        || stamp != candidate.image.stamp
     {
         desk_note!(
             "installed.inspect",
-            "final path is not a local executable or image path or stamp changed"
+            "not the listed file: local_executable={} listed_path={} listed_stamp={} listed={:?}",
+            local_executable(&final_path),
+            final_path == candidate.image.path,
+            stamp == candidate.image.stamp,
+            candidate.image.stamp
         );
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        trace_image_stamp("installed.inspect.stamp_now", &lock);
         return Err(IdentityError::ReadingUnavailable);
     }
     if script_host(&final_path) {
