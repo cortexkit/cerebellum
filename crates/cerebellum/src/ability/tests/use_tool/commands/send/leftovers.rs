@@ -730,9 +730,14 @@ async fn a_try_waits_for_a_running_call_and_removes_an_older_text_after_it() {
         let reply = withdraw_mail_ability(&module.f, AGENT, 60).await;
         assert_eq!(reply, json!({"result": {"state": "none"}}));
         // The try is there: it has its copy of Mail and of the lock.
-        while fake.lock_users() < users + 2 {
+        // Time stands still here, so count the turns instead of waiting for ever.
+        for _ in 0..100_000 {
+            if fake.lock_users() >= users + 2 {
+                break;
+            }
             tokio::task::yield_now().await;
         }
+        assert!(fake.lock_users() >= users + 2, "no try waits for the lock");
         assert_eq!(fake.steps().len(), events, "the try waits");
         assert_eq!(fake.signatures().len(), 2);
         release.send(()).unwrap();
