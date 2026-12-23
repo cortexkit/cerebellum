@@ -365,6 +365,31 @@ mod unix {
         assert!(named.is_symlink());
         assert_eq!(fs::read_to_string(outside.join("letter")).unwrap(), "stays");
     }
+
+    #[test]
+    fn deleted_profile_loses_everything_but_what_cannot_be_removed() {
+        let home = Home::new();
+        // The removal doesn't go down this far.
+        let nest = "n/".repeat(80);
+        let folder = home.folder(GONE);
+        fs::create_dir_all(folder.join(&nest)).unwrap();
+        fs::write(folder.join(&nest).join("letter"), "too deep").unwrap();
+        // The listing has no order, so there is something on both sides.
+        for name in 0..20 {
+            fs::write(folder.join(format!("file {name}")), GONE).unwrap();
+        }
+
+        assert_eq!(home.delete().unwrap(), DurableDeletion::FolderLeft);
+        assert_eq!(home.registry.finish_deletions().unwrap(), 1);
+
+        assert_eq!(home.record(GONE), None);
+        let [left] = &home.moved()[..] else {
+            panic!("one folder is left")
+        };
+        let files = every_file(&home.path.join(left));
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert!(files.keys().all(|path| path.ends_with("n/letter")));
+    }
 }
 
 #[cfg(windows)]
@@ -395,6 +420,29 @@ mod windows {
         home.start_again();
         assert_eq!(home.delete().unwrap(), DurableDeletion::Deleted);
         home.assert_only_the_other_is_left();
+    }
+
+    #[test]
+    fn windows_deleted_profile_loses_everything_but_what_cannot_be_removed() {
+        let home = Home::new();
+        let folder = home.path.join(format!(".deleted-{}", "0f".repeat(16)));
+        fs::create_dir_all(folder.join("Default/Network")).unwrap();
+        for name in ["a", "Default/Network/Cookies", "Default/letter", "z"] {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let open = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_AND_WRITE)
+            .open(folder.join("Default/letter"))
+            .unwrap();
+
+        assert_eq!(home.registry.finish_deletions().unwrap(), 1);
+        let left: Vec<_> = every_file(&folder).into_keys().collect();
+        assert_eq!(left, [folder.join("Default").join("letter")]);
+
+        drop(open);
+        assert_eq!(home.registry.finish_deletions().unwrap(), 0);
+        assert!(!folder.exists());
     }
 
     #[test]

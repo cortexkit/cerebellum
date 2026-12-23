@@ -1069,35 +1069,53 @@ fn win32_result(code: u32) -> io::Result<()> {
     }
 }
 
+/// Empty `directory`. An entry that can't be removed stays and the others go all
+/// the same, because the cookies may come after it. The first error is returned
+/// at the end.
 fn remove_children(directory: &File, after_listing: impl FnOnce()) -> Result<(), OpenError> {
     // Keep each directory open without share-delete until its own children
     // are gone. Use an explicit stack: browser-created nesting is unbounded.
     let mut stack = Vec::<(File, std::vec::IntoIter<std::ffi::OsString>)>::new();
     let mut entries = directory_entries(directory)?.into_iter();
     after_listing();
+    let mut first_error = None;
     loop {
         let (parent, next) = match stack.last_mut() {
             Some((parent, entries)) => (&*parent, entries.next()),
             None => (directory, entries.next()),
         };
-        if let Some(name) = next {
-            let entry =
-                open_relative(parent, &name, REMOVE_ACCESS, SHARE_HELD, FILE_OPEN, 0, None)?;
-            let flags = attributes(&entry)?;
-            if flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-                == FILE_ATTRIBUTE_DIRECTORY
-            {
-                let children = directory_entries(&entry)?.into_iter();
-                stack.push((entry, children));
-            } else {
-                dispose(&entry)?;
+        let removed = if let Some(name) = next {
+            match open_for_removal(parent, &name) {
+                Ok((entry, Some(children))) => {
+                    stack.push((entry, children.into_iter()));
+                    Ok(())
+                }
+                Ok((entry, None)) => dispose(&entry).map_err(OpenError::from),
+                Err(error) => Err(error),
             }
         } else if let Some((parent, _)) = stack.pop() {
-            dispose(&parent)?;
+            // A folder that kept something isn't empty and stays too.
+            dispose(&parent).map_err(OpenError::from)
         } else {
-            return Ok(());
+            return first_error.map_or(Ok(()), Err);
+        };
+        if let Err(error) = removed {
+            first_error.get_or_insert(error);
         }
     }
+}
+
+/// The entry `name`, with the names in it when it is a folder. A link counts as
+/// a file: it is removed itself and never followed.
+fn open_for_removal(
+    parent: &File,
+    name: &std::ffi::OsStr,
+) -> Result<(File, Option<Vec<std::ffi::OsString>>), OpenError> {
+    let entry = open_relative(parent, name, REMOVE_ACCESS, SHARE_HELD, FILE_OPEN, 0, None)?;
+    let folder = attributes(&entry)? & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+        == FILE_ATTRIBUTE_DIRECTORY;
+    let children = folder.then(|| directory_entries(&entry)).transpose()?;
+    Ok((entry, children))
 }
 
 fn directory_entries(file: &File) -> io::Result<Vec<std::ffi::OsString>> {
