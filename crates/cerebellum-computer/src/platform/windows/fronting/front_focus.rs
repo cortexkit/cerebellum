@@ -20,6 +20,8 @@ const STEADY_LOOKS: usize = 3;
 pub(super) enum Refusal {
     /// A check failed, for the reason with this name.
     Failed(&'static str),
+    /// Somebody stopped the call. Running out of time is a failed check, so
+    /// that the agent isn't told that it was interrupted.
     Cancelled,
     /// Every check passed, but the conversation doesn't know this field.
     NotKnown(ElementHandle),
@@ -72,6 +74,9 @@ pub(super) fn known_field<A: FrontedApp>(
     }
     let (element, reading) = app.read().map_err(Refusal::Failed)?;
     app.undisturbed()?;
+    if app.now() >= end {
+        return Err(Refusal::Failed("focus_unreadable"));
+    }
     match known {
         Some(known)
             if !known
@@ -99,7 +104,8 @@ mod tests {
         start: Instant,
         at: Cell<u64>,
         focus: Vec<Option<u32>>,
-        disturbed_at: Option<u64>,
+        disturbed_at: Option<(u64, fn() -> Refusal)>,
+        read_takes: u64,
         read: Result<u64, &'static str>,
         steps: RefCell<Vec<&'static str>>,
     }
@@ -111,6 +117,7 @@ mod tests {
                 at: Cell::new(0),
                 focus,
                 disturbed_at: None,
+                read_takes: 0,
                 read,
                 steps: RefCell::default(),
             }
@@ -140,10 +147,9 @@ mod tests {
             self.at.set(self.at.get() + 1);
         }
         fn undisturbed(&self) -> Result<(), Refusal> {
-            if self.disturbed_at.is_some_and(|at| self.at.get() >= at) {
-                Err(Refusal::Failed("person_active"))
-            } else {
-                Ok(())
+            match self.disturbed_at {
+                Some((at, why)) if self.at.get() >= at => Err(why()),
+                _ => Ok(()),
             }
         }
         fn focus_window(&self) -> Option<u32> {
@@ -152,6 +158,7 @@ mod tests {
         }
         fn read(&self) -> Result<(ElementHandle, ()), &'static str> {
             self.steps.borrow_mut().push("read");
+            self.at.set(self.at.get() + self.read_takes);
             self.read.map(|number| (field(number), ()))
         }
     }
@@ -215,11 +222,31 @@ mod tests {
     #[test]
     fn windows_front_focus_stops_waiting_when_the_person_comes_back() {
         let mut app = App::new(vec![None], Ok(1));
-        app.disturbed_at = Some(3);
+        app.disturbed_at = Some((3, || Refusal::Failed("person_active")));
         assert!(matches!(
             app.decide(Some(&[field(1)])),
             Err(Refusal::Failed("person_active"))
         ));
         assert_eq!((app.at.get(), app.reads()), (3, 0));
+    }
+
+    #[test]
+    fn windows_front_focus_tells_running_out_of_time_from_a_cancel() {
+        // The read ends when the app has to go back.
+        let mut app = App::new(vec![Some(9)], Ok(1));
+        app.read_takes = 150;
+        assert!(matches!(
+            app.decide(Some(&[field(1)])),
+            Err(Refusal::Failed("focus_unreadable"))
+        ));
+        assert_eq!(app.reads(), 1);
+
+        app = App::new(vec![Some(9)], Ok(1));
+        app.disturbed_at = Some((1, || Refusal::Cancelled));
+        assert!(matches!(
+            app.decide(Some(&[field(1)])),
+            Err(Refusal::Cancelled)
+        ));
+        assert_eq!(app.reads(), 0);
     }
 }

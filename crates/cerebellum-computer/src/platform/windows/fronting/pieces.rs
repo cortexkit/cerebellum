@@ -552,7 +552,7 @@ impl FrontedApp for InFront<'_> {
     }
     fn undisturbed(&self) -> Result<(), front_focus::Refusal> {
         let failed = |reason| Err(front_focus::Refusal::Failed(reason));
-        if (self.bound.cancelled)() || Instant::now() >= self.bound.end {
+        if (self.bound.cancelled)() {
             Err(front_focus::Refusal::Cancelled)
         } else if let Err(reason) = recipient(self.target, self.bound.deadline) {
             failed(reason)
