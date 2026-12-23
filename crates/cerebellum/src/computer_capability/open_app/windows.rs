@@ -201,6 +201,7 @@ impl From<CreateError> for OpenAppError {
             CreateError::Failed => Self::Failed,
             CreateError::Stopped => Self::StoppedBeforeResume,
             CreateError::TimedOut => Self::TimedOut,
+            CreateError::ProgramUnconfirmed => Self::IdentityMismatch,
         }
     }
 }
@@ -281,7 +282,13 @@ impl ResumeGate {
 impl WindowsLaunchGate for ResumeGate {
     fn begin_creation(&self) -> bool {
         match &self.authority {
-            Authority::InJob(launch) => launch.begin_creation(),
+            Authority::InJob(launch) => {
+                let begun = launch.begin_creation();
+                if !begun {
+                    let _ = self.refusal.set(launch.refusal());
+                }
+                begun
+            }
             Authority::Daemon(_) => false,
         }
     }
@@ -313,7 +320,13 @@ impl WindowsLaunchGate for ResumeGate {
                     None
                 }
             },
-            Authority::InJob(launch) => launch.resume(run),
+            Authority::InJob(launch) => {
+                let resumed = launch.resume(run);
+                if resumed.is_none() {
+                    let _ = self.refusal.set(launch.refusal());
+                }
+                resumed
+            }
         }
     }
 

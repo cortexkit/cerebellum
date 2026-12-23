@@ -14,10 +14,10 @@ mod store_version;
 mod website_lease;
 mod write;
 pub(crate) use enforcement::classification::{ClassificationUpgrade, ClassificationUse};
-#[cfg(any(windows, test))]
-pub(crate) use enforcement::LaunchRowProof;
 pub(crate) use enforcement::WebsiteReleaseUse;
 pub use enforcement::{GrantDemand, GrantUse};
+#[cfg(any(windows, test))]
+pub(crate) use enforcement::{GrantLapse, LaunchRowProof};
 #[cfg(test)]
 pub(crate) use website_lease::TestWebsiteClock;
 pub(crate) use website_lease::{WebsiteDeadline, WebsiteTime};

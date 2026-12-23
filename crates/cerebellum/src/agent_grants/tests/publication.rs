@@ -178,7 +178,7 @@ fn a_temporary_website_grant_never_proves_a_launch() {
     store.seed_grant(website.clone(), now).unwrap();
     let timed = store.authorize(&holder, demand.clone()).unwrap();
     assert!(timed.is_live());
-    assert!(timed.prove_for_launch().is_none());
+    assert!(timed.prove_for_launch().is_err());
 
     let permanent = AgentGrant {
         expires_at_ms: None,
@@ -186,5 +186,5 @@ fn a_temporary_website_grant_never_proves_a_launch() {
     };
     store.upsert(permanent, now).unwrap();
     let permanent = store.authorize(&holder, demand).unwrap();
-    assert!(permanent.prove_for_launch().is_some());
+    assert!(permanent.prove_for_launch().is_ok());
 }
