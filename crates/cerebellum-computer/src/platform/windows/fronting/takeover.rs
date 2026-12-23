@@ -353,6 +353,19 @@ impl Native<'_> {
     }
 }
 
+/// Whether the observer still works and the person has used neither keyboard,
+/// mouse nor screen since it started. An app that handles touch itself gives
+/// the hooks no mouse event for it, so the touch is asked for separately.
+fn left_alone(observer: &NativeObserver) -> Result<(), Stop> {
+    if observer.lost() {
+        Err(Stop::Observer)
+    } else if observer.person() || observer.held() || observer.touched() {
+        Err(Stop::Person)
+    } else {
+        Ok(())
+    }
+}
+
 impl Transport for Native<'_> {
     fn pause(&self, interval: Duration, release: bool) {
         let end = (Instant::now() + interval).min(self.deadline);
@@ -364,12 +377,8 @@ impl Transport for Native<'_> {
     fn stopped(&self) -> Result<(), Stop> {
         if (self.cancelled)() || Instant::now() >= self.deadline {
             Err(Stop::Cancelled)
-        } else if self.observer.lost() {
-            Err(Stop::Observer)
-        } else if self.observer.person() || self.observer.held() {
-            Err(Stop::Person)
         } else {
-            Ok(())
+            left_alone(self.observer)
         }
     }
 
