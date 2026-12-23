@@ -192,6 +192,8 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
         ));
     }
 
+    // Only a start on macOS or Linux closes folders and remembers it.
+    #[cfg(unix)]
     if let Some(entry) = crate::permission_files::recently_open(&doctor.module_root()) {
         output.push(diagnosed(
             PERMISSIONS_WERE_OPEN,
