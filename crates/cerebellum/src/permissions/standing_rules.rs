@@ -9,7 +9,7 @@ use crate::ability_changes::{
     store::withdrawals::{unconfirmed_withdrawal, Settlement},
 };
 use crate::ability_grants::{
-    card_text::standing_rule_labels,
+    card_text::{standing_rule_labels, ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE},
     standing_rules::{ListedRules, Removal},
 };
 use crate::{Planes, TerminalArbiter};
@@ -46,7 +46,7 @@ pub(super) fn add_rows(
 /// An unreadable list is not an empty one, so say that these rows are missing.
 pub(super) fn mark_incomplete(mut reply: Value, incomplete: bool) -> Value {
     if incomplete {
-        reply["incomplete"] = json!(["ability_changes"]);
+        reply["incomplete"] = json!(true);
     }
     reply
 }
@@ -92,7 +92,8 @@ pub(super) async fn revoke(planes: &Planes, id: &str) -> Result<RevokeOutcome, S
     }
 }
 
-/// The reply to `permissions.revoke`.
+/// The reply to `permissions.revoke`. A message replaces the app's own sentence
+/// about the removal.
 pub(super) async fn revoke_reply(planes: &Planes, id: &str) -> Result<Value, StoreError> {
     let (removal, settlement) = remove(planes, id).await?;
     let mut reply = match (settlement, removal) {
@@ -103,7 +104,10 @@ pub(super) async fn revoke_reply(planes: &Planes, id: &str) -> Result<Value, Sto
         }
     };
     if removal == Removal::AllRemoved {
-        reply["all_changes_off"] = json!(true);
+        reply["message"] = json!(match settlement {
+            Settlement::Unsettled => ALL_CHANGES_NOW_OFF_BUT_ONE,
+            Settlement::Settled => ALL_CHANGES_NOW_OFF,
+        });
     }
     Ok(reply)
 }

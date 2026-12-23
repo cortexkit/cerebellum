@@ -169,6 +169,16 @@ pub(crate) fn title_with_access(ability_title: &str, changes: bool) -> String {
 pub(crate) const ALL_CHANGES_OFF: &str =
     ". It first turns off changes and standing approvals for every Fonso on this computer.";
 
+/// The apps show these after a removal in Permissions that turned off all
+/// changes, because the one standing approval couldn't be removed alone. The
+/// wording is not final. Permissions takes at most 200 characters.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) const ALL_CHANGES_NOW_OFF: &str =
+    "The saved approvals couldn't be read, so no Fonso on this computer can change Calendar, Contacts or Reminders now. You can turn it on again for each.";
+/// The same while a change is still running or ended with an unknown result.
+#[cfg(any(test, organizer_changes_reviewed))]
+pub(crate) const ALL_CHANGES_NOW_OFF_BUT_ONE: &str = "The saved approvals couldn't be read, so no Fonso on this computer can change Calendar, Contacts or Reminders now. One change already handed over may still be saved.";
+
 /// The settings reply when the computer can't tell whether a permission to
 /// make changes was withdrawn or saved. This wording is not final.
 #[cfg(any(test, organizer_changes_reviewed))]

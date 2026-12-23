@@ -7,6 +7,7 @@ use super::*;
 use crate::ability_changes::{
     image::Rule, store::withdrawals::unconfirmed_withdrawal, Phase, SaveError, Step,
 };
+use crate::ability_grants::card_text::{ALL_CHANGES_NOW_OFF, ALL_CHANGES_NOW_OFF_BUT_ONE};
 use crate::ability_helper::change_turn::{Handoff, HandoffEnd};
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::grant_revokes::mail_test_feed::deliver;
@@ -95,8 +96,14 @@ fn not_found() -> Value {
     json!({"outcome": "not_found"})
 }
 
+/// The reply with the sentence that all changes are off.
 fn all_off(mut reply: Value) -> Value {
-    reply["all_changes_off"] = json!(true);
+    let sentence = match reply["outcome"].as_str() {
+        Some("revoked") => ALL_CHANGES_NOW_OFF,
+        _ => ALL_CHANGES_NOW_OFF_BUT_ONE,
+    };
+    assert!(sentence.chars().count() <= 200);
+    reply["message"] = json!(sentence);
     reply
 }
 
@@ -244,11 +251,7 @@ async fn a_store_that_cannot_be_edited_lists_the_rest_and_is_emptied_by_a_remova
             let waiting = r.begin_attempt(CALENDAR);
             broken.apply(&r);
             let reply = list_for(&r, json!({})).await;
-            assert_eq!(
-                reply["incomplete"],
-                json!(["ability_changes"]),
-                "{broken:?}"
-            );
+            assert_eq!(reply["incomplete"], json!(true), "{broken:?}");
             assert_eq!(ids(&reply), std::slice::from_ref(&email));
             assert_eq!(r.calendar_rules().err(), Some(SaveError::Unavailable));
 
@@ -278,7 +281,7 @@ async fn a_failed_emptying_is_never_reported_as_a_removal() {
         ]);
         assert_unavailable(&r, &rule).await;
         let reply = list_for(&r, json!({})).await;
-        assert_eq!(reply["incomplete"], json!(["ability_changes"]));
+        assert_eq!(reply["incomplete"], json!(true));
         assert_eq!(r.calendar_on(), Err(SaveError::Unavailable));
         r.changes.fail_at(&[]);
         match broken {
@@ -369,7 +372,7 @@ async fn an_incomplete_list_still_shows_a_removed_rule_with_a_running_change() {
     assert_eq!(remove(&r, &rule).await, unconfirmed_withdrawal());
     Broken::Unreadable.apply(&r);
     let reply = list_for(&r, json!({})).await;
-    assert_eq!(reply["incomplete"], json!(["ability_changes"]));
+    assert_eq!(reply["incomplete"], json!(true));
     assert_eq!(ids(&reply), [json!(rule.id)]);
     running.ended(HandoffEnd::Done);
     assert!(ids(&list_for(&r, json!({})).await).is_empty());

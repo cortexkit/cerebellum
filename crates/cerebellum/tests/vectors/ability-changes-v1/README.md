@@ -40,10 +40,11 @@ A standing approval for one kind of change in one place is a row with
 fixed one. `scope_label` names the action, the place and its account.
 
 - When the approvals can't be read, the list still has every other permission
-  and `incomplete: ["ability_changes"]`. None of the missing approvals is in
+  and `incomplete: true`. None of the missing approvals is in
   force. The member is absent in every other list.
 - A removal then turns off changes and standing approvals for every Fonso on
-  that computer. The reply says so with `all_changes_off: true`.
+  that computer. The reply is `revoked` with a `message` that says so.
+  Show that message instead of your own sentence about the removal.
 - `save_unconfirmed` means that the approval is removed, but a change it allowed
   is still running or ended with an unknown result. The row stays in the list
   until that change has ended, though it allows nothing.

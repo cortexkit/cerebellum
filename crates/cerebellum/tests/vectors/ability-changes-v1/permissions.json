@@ -53,9 +53,7 @@
     "case": "the rules can't be read",
     "reply": {
       "grants": [],
-      "incomplete": [
-        "ability_changes"
-      ]
+      "incomplete": true
     },
     "request": {
       "method": "permissions.list",
@@ -67,7 +65,7 @@
   {
     "case": "a removal turns all changes off",
     "reply": {
-      "all_changes_off": true,
+      "message": "The saved approvals couldn't be read, so no Fonso on this computer can change Calendar, Contacts or Reminders now. You can turn it on again for each.",
       "outcome": "revoked"
     },
     "request": {
