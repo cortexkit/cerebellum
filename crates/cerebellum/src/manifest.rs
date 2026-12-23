@@ -1115,6 +1115,7 @@ mod tests {
             tools
                 .iter()
                 .map(|tool| tool.name.as_str())
+                .filter(|name| *name != crate::mail_address::tool::NAME)
                 .collect::<Vec<_>>(),
             [
                 "ability_use",
@@ -1555,10 +1556,7 @@ mod tests {
             panic!("expected tool provider");
         };
         assert_eq!(
-            tools
-                .iter()
-                .filter(|tool| tool.name != "ability_use")
-                .count(),
+            browser_tool_count(tools),
             11,
             "three controls, navigate, screenshot, snapshot, click, type, the coordinate \
              click, and browser_use"
