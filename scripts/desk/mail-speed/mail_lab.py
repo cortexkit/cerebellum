@@ -3,8 +3,8 @@
 
 `serve` runs a small IMAP server and an SMTP sink. The other commands talk to
 that running server through a Unix socket: they fill the inbox, add one mail,
-move one out and back, give every mail a new number, or load the mails that Mail
-is asked to reply to. Every name and address is invented and belongs to
+move one out and back, give every mail a new number, load the mails that Mail
+is asked to reply to, or write down what a reader should say about each mail. Every name and address is invented and belongs to
 example.com. The SMTP side stores what it gets in a local folder and never passes
 anything on. It can refuse a recipient, and it can be switched off and on. Drafts
 that Mail saves are also stored in a local folder.
@@ -26,6 +26,7 @@ import email.utils
 import functools
 import hashlib
 import hmac
+import html
 import html.parser
 import json
 import math
@@ -232,9 +233,254 @@ def _render(seed, number, kind, to, cc, date):
 
 
 def render(plan):
-    return _render(
-        plan.seed, plan.number, plan.kind, tuple(plan.to), tuple(plan.cc), plan.date
+    draw = _render_source if isinstance(plan, SourcePlan) else _render
+    return draw(plan.seed, plan.number, plan.kind, tuple(plan.to), tuple(plan.cc), plan.date)
+
+
+# ---------------------------------------------------------------------------
+# Mail for the check of the reader for one address
+# ---------------------------------------------------------------------------
+
+# `run-mail-source.sh` compares what the reader says about these mails with what
+# is written down here, so each kind is one way of writing a mail that a reader
+# can get wrong.
+SOURCE_KINDS = (
+    "plain",
+    "html",
+    # The same mail as plain text and as HTML, with a different text in each.
+    "alternative",
+    # Both of these and two files, one with an encoded name.
+    "files",
+    # One file of 1 MB.
+    "attach",
+    # A subject in UTF-8 that takes several encoded words.
+    "subject",
+    # More text than a reply may have.
+    "long",
+    # Subject and text in ISO-8859-1.
+    "latin",
+    # Subject and text in KOI8-R.
+    "cyrillic",
+    # UTF-8 sent as it is, without quoted-printable or base64.
+    "eightbit",
+)
+SUBJECT_STARTS = {
+    "subject": (
+        "utf-8",
+        "Pr\u00fcfung der Rechnung \U0001f9fe f\u00fcr das B\u00fcro in K\u00f6ln, bitte bis Freitag zur\u00fcck:",
+    ),
+    "latin": ("iso-8859-1", "Gr\u00fc\u00dfe aus K\u00f6ln:"),
+    "cyrillic": ("koi8-r", "\u0421\u0447\u0451\u0442 \u0437\u0430 \u0434\u0435\u043a\u0430\u0431\u0440\u044c:"),
+}
+TEXT_ENDS = {
+    "html": "Total: 7 < 12 & 5 \u20ac for \u00c4pfel.",
+    "alternative": "This is the plain text.",
+    "long": "Ende der gro\u00dfen \u00dcbersicht.",
+    "latin": "Sch\u00f6ne Gr\u00fc\u00dfe, \u00c4pfel und N\u00fcsse.",
+    "cyrillic": "\u041e\u043f\u043b\u0430\u0442\u0438\u0442\u0435 \u0441\u0447\u0451\u0442 \u0434\u043e \u043f\u044f\u0442\u043d\u0438\u0446\u044b.",
+    "eightbit": "Zwei \u00c4pfel f\u00fcr 3 \u20ac. \u8acb\u6c42\u66f8 \U0001f9fe",
+}
+# A reply holds at most 256 KiB of text.
+LONG_TEXT = 320 * 1024
+
+
+class SourcePlan(Plan):
+    __slots__ = ()
+
+
+def source_kind(number):
+    if number % 100 == 17:
+        return "long"
+    if number % 100 == 7:
+        return "attach"
+    others = {
+        1: "alternative", 3: "files", 5: "subject", 8: "latin", 9: "cyrillic", 12: "eightbit",
+        14: "html", 15: "html", 16: "html",
+    }
+    return others.get(number % 20, "plain")
+
+
+def _unrepeated(second):
+    """The same second, or two hours earlier if it is in the hour that this
+    computer's clock shows twice when summer time ends.
+
+    Mail says when a mail was received in local time only, so nobody who asks
+    Mail can tell these two hours apart.
+    """
+
+    def shown(second):
+        return time.localtime(second)[:6]
+
+    twice = shown(second) in (shown(second - 3600), shown(second + 3600))
+    return second - 7200 if twice else second
+
+
+def plan_source_mail(seed, number, total, now):
+    """Mail `number` with the addresses, the age and the flags of plan_mail()."""
+    plan = plan_mail(seed, number, total, now)
+    kind, to, cc = source_kind(number), plan.to, plan.cc
+    if kind in ("long", "attach"):
+        # There are few of these, so none may be lost to another address.
+        to, cc = [OURS[number // 100 % len(OURS)]], []
+    date = _unrepeated(plan.date)
+    return SourcePlan(seed, number, kind, to, cc, date, plan.flags)
+
+
+def source_subject(seed, number, kind):
+    """The number at the end tells which mail a reader is talking about."""
+    rng = random.Random("%d:%d:subject" % (seed, number))
+    words = [rng.choice(WORDS) for _ in range(rng.randrange(2, 8))]
+    if kind in SUBJECT_STARTS:
+        words.insert(0, SUBJECT_STARTS[kind][1])
+    return "%s No. %06d" % (" ".join(words), number)
+
+
+def source_sender(seed, number):
+    return random.Random("%d:%d:sender" % (seed, number)).choice(SENDERS)
+
+
+@functools.lru_cache(maxsize=64)
+def source_text(seed, number, kind):
+    """The text a reader should show, with one line break between lines."""
+    rng = random.Random("%d:%d:body" % (seed, number))
+    size = LONG_TEXT if kind == "long" else _size(rng, 2500, 0.9, 300, 60000)
+    lines = _words(rng, size).split("\r\n")
+    if kind == "long":
+        # Wherever the text is cut, a character of two bytes is near.
+        lines = [line + " \u00fc\u00fc\u00fc" for line in lines]
+    if kind in TEXT_ENDS:
+        lines.append(TEXT_ENDS[kind])
+    return "\n".join(lines)
+
+
+def source_files(number, kind):
+    return {
+        "attach": ["sample-%d.bin" % number],
+        "files": ["report-%d.pdf" % number, "\u00dcbersicht %d.txt" % number],
+    }.get(kind, [])
+
+
+def _page(text):
+    """An HTML page that shows `text`, and hides a title and a style."""
+    rows = "".join(
+        '<tr><td><p style="font-size:14px">%s</p></td></tr>\r\n' % html.escape(line)
+        for line in text.split("\n")
     )
+    page = (
+        "<html><head><title>Hidden title</title><style>p { color: #333; margin: 8px }</style>"
+        '</head><body><table width="600">\r\n%s</table></body></html>' % rows
+    )
+    return page.encode("ascii", "xmlcharrefreplace")
+
+
+def _source_part(kind, data, encoding, extra=""):
+    if encoding == "base64":
+        data = base64.encodebytes(data)
+    elif encoding == "quoted-printable":
+        data = binascii.b2a_qp(data)
+    data = re.sub(rb"\r?\n", b"\r\n", data)
+    head = "Content-Type: %s\r\nContent-Transfer-Encoding: %s\r\n%s\r\n" % (kind, encoding, extra)
+    return head.encode() + data
+
+
+def _joined(kind, edge, parts):
+    head = 'Content-Type: multipart/%s; boundary="%s"\r\n\r\n' % (kind, edge)
+    body = b"".join(b"--%s\r\n%s\r\n" % (edge.encode(), part) for part in parts)
+    return head.encode() + body + b"--%s--\r\n" % edge.encode()
+
+
+def _source_file(name, data):
+    if not name.isascii():
+        name = email.header.Header(name, "utf-8").encode()
+    where = 'Content-Disposition: attachment; filename="%s"\r\n' % name
+    return _source_part('application/octet-stream; name="%s"' % name, data, "base64", where)
+
+
+def _source_body(seed, number, kind):
+    """Everything from the Content-Type on."""
+    text = source_text(seed, number, kind)
+    names = source_files(number, kind)
+    if kind == "html":
+        return _source_part("text/html; charset=utf-8", _page(text), "quoted-printable")
+    if kind == "latin":
+        data = text.encode("iso-8859-1")
+        return _source_part("text/plain; charset=iso-8859-1", data, "quoted-printable")
+    if kind == "cyrillic":
+        return _source_part("text/plain; charset=koi8-r", text.encode("koi8-r"), "base64")
+    encoding = {"eightbit": "8bit", "long": "base64"}.get(kind, "7bit")
+    plain = _source_part("text/plain; charset=utf-8", text.encode(), encoding)
+    if kind in ("alternative", "files"):
+        page = _page("This is the page, not the plain text.")
+        page = _source_part("text/html; charset=utf-8", page, "quoted-printable")
+        plain = _joined("alternative", "texts-%06d" % number, [plain, page])
+    if kind == "files":
+        files = [_source_file(name, b"Made-up file.\n" * 50) for name in names]
+        return _joined("mixed", "parts-%06d" % number, [plain] + files)
+    if kind == "attach":
+        # The data of the other generated mails, which is already encoded.
+        head = _source_file(names[0], b"")
+        return _joined("mixed", "parts-%06d" % number, [plain, head + _attachment(seed)])
+    return plain
+
+
+@functools.lru_cache(maxsize=64)
+def _render_source(seed, number, kind, to, cc, date):
+    name, local = source_sender(seed, number)
+    when = email.utils.formatdate(date)
+    subject = source_subject(seed, number, kind)
+    if kind in SUBJECT_STARTS:
+        subject = email.header.Header(subject, SUBJECT_STARTS[kind][0], header_name="Subject")
+        subject = subject.encode(linesep="\r\n")
+    head = [
+        "Return-Path: <%s@example.com>" % local,
+        "Received: from out.example.com (out.example.com [127.0.0.1])",
+        "\tby in.example.com with ESMTP id %08x; %s" % (number, when),
+        "From: %s" % ("%s <%s@example.com>" % (name, local) if name else local + "@example.com"),
+        "To: " + ",\r\n ".join(to),
+    ]
+    if cc:
+        head.append("Cc: " + ", ".join(cc))
+    head += [
+        "Subject: " + subject,
+        "Date: " + when,
+        "Message-ID: <%s.%06d.s%d@example.com>" % (kind, number, seed),
+        "MIME-Version: 1.0\r\n",
+    ]
+    return "\r\n".join(head).encode() + _source_body(seed, number, kind)
+
+
+def _person(entry):
+    """The name and the address of one entry as a person reads them."""
+    ((name, address),) = email.utils.getaddresses([entry])
+    name = str(email.header.make_header(email.header.decode_header(name)))
+    return {"name": name or None, "address": address}
+
+
+def source_facts(uid, mail, with_text):
+    """What a reader should say about a mail in the inbox, from how it was made
+    and from the flags it has on the server now."""
+    plan = mail.plan
+    name, local = source_sender(plan.seed, plan.number)
+    facts = {
+        "number": plan.number,
+        "uid": uid,
+        "message_id": plan.message_id.strip("<>"),
+        "kind": plan.kind,
+        "date": plan.date,
+        "from": _person("%s <%s@example.com>" % (name, local) if name else local + "@example.com"),
+        "to": [_person(entry) for entry in plan.to],
+        "cc": [_person(entry) for entry in plan.cc],
+        # Known from how the mail was made, not worked out from its addresses.
+        "ours": any(entry in OURS for entry in plan.to + plan.cc),
+        "junk": "$Junk" in mail.flags,
+        "read": "\\Seen" in mail.flags,
+        "subject": source_subject(plan.seed, plan.number, plan.kind),
+        "files": source_files(plan.number, plan.kind),
+        "state": "html" if plan.kind == "html" else "ok",
+    }
+    if with_text:
+        facts["text"] = source_text(plan.seed, plan.number, plan.kind)
+    return facts
 
 
 # ---------------------------------------------------------------------------
@@ -923,7 +1169,7 @@ class Store:
         self.validity += 1
         return self.validity
 
-    def load(self, count, now=None):
+    def load(self, count, now=None, plan_one=plan_mail):
         now = int(now or time.time())
         version = self.changed()
         self.generation += 1
@@ -931,11 +1177,11 @@ class Store:
         self.boxes = {name: Box(name, use, self._next_validity()) for name, use in FOLDERS}
         inbox = self.boxes["INBOX"]
         for number in range(1, count + 1):
-            inbox.put(Stored(plan_mail(self.seed, number, count, now)), version)
+            inbox.put(Stored(plan_one(self.seed, number, count, now)), version)
         # Unwanted mail that is already in its own folder and must never show
         # up in an answer about the inbox.
         for extra in range(count // 50):
-            plan = plan_mail(self.seed, count + 1000000 + extra, count + 1000000, now)
+            plan = plan_one(self.seed, count + 1000000 + extra, count + 1000000, now)
             plan.date = now - extra * 3600
             plan.flags.add("$Junk")
             self.boxes["Junk"].put(Stored(plan), version)
@@ -987,9 +1233,28 @@ class Store:
         self.boxes["INBOX"].put(Stored(plan), self.changed())
         return plan.message_id
 
-    def move_out(self):
+    def add_three(self):
+        """Two mails to our address, once in Cc, and one to somebody else."""
+        for to, cc in (([OURS[2]], []), ([OTHERS[0]], []), ([OTHERS[1]], [OURS[1]])):
+            self.last_number += 1
+            now = int(time.time())
+            plan = SourcePlan(self.seed, self.last_number, "plain", to, cc, now, set())
+            self.boxes["INBOX"].put(Stored(plan), self.changed())
+
+    def source_truth(self, with_text=()):
+        """What a reader should say about each mail of load_source() in the inbox."""
         inbox = self.boxes["INBOX"]
-        uid = max(uid for uid, mail in inbox.mails.items() if mail.plan)
+        plans = [(uid, mail) for uid, mail in inbox.mails.items() if mail.plan]
+        return {
+            "validity": inbox.validity,
+            "kinds": SOURCE_KINDS,
+            "mails": [source_facts(uid, m, m.plan.number in with_text) for uid, m in plans],
+        }
+
+    def move_out(self, number=None):
+        inbox = self.boxes["INBOX"]
+        generated = {uid: mail.plan.number for uid, mail in inbox.mails.items() if mail.plan}
+        uid = max(uid for uid in generated if number in (None, generated[uid]))
         mail = inbox.mails.pop(uid)
         self.moved = self.boxes["Archive"].put(mail, self.changed())
         return mail.plan.message_id
@@ -1936,8 +2201,18 @@ class Lab:
                 self.store.load(int(request["count"]))
             elif command == "add":
                 self.store.add(request.get("kind", "small"))
+            elif command == "load-source":
+                self.store.load(int(request["count"]), plan_one=plan_source_mail)
+            elif command == "add-three":
+                self.store.add_three()
+            elif command == "source-truth":
+                # As a file, because it can be larger than an answer may be.
+                truth = self.store.source_truth(set(request.get("texts") or ()))
+                path = truth_path(self.folder, request["name"])
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump(truth, file)
             elif command == "move-out":
-                self.store.move_out()
+                self.store.move_out(request.get("number"))
             elif command == "move-back":
                 self.store.move_back()
             elif command == "renumber":
@@ -1965,6 +2240,12 @@ class Lab:
             self._close_smtp()
         self.control.close()
         os.unlink(self.socket_path)
+
+
+def truth_path(folder, name):
+    if not re.fullmatch(r"[a-z0-9-]+", name):
+        raise ValueError("a name has only small letters, digits and hyphens")
+    return os.path.join(folder, "truth-%s.json" % name)
 
 
 def ask(folder, request):
@@ -2234,9 +2515,20 @@ def main():
     load.add_argument("count", type=int)
     add = commands.add_parser("add", help="let one new mail arrive")
     add.add_argument("--kind", choices=("small", "html", "attach"), default="small")
-    commands.add_parser("move-out", help="move the newest mail to Archive")
+    out = commands.add_parser("move-out", help="move the newest mail to Archive")
+    out.add_argument("--number", type=int, help="move the mail with this number instead")
     commands.add_parser("move-back", help="move that mail back to the inbox")
     commands.add_parser("renumber", help="give every mail in the inbox a new number")
+    source = commands.add_parser(
+        "load-source", help="replace the inbox with COUNT mails for run-mail-source.sh"
+    )
+    source.add_argument("count", type=int)
+    commands.add_parser("add-three", help="let two mails to our address and another one arrive")
+    truth = commands.add_parser(
+        "source-truth", help="write what a reader should say into truth-NAME.json"
+    )
+    truth.add_argument("name")
+    truth.add_argument("--texts", type=int, nargs="*", help="numbers of mails to add the text of")
     commands.add_parser("load-replies", help="replace the inbox with the mails to reply to")
     commands.add_parser("reply-names", help="print the names of these mails")
     commands.add_parser("load-texts", help="replace the inbox with the mails the texts answer")
@@ -2312,7 +2604,7 @@ def main():
     request = {
         key: value
         for key, value in vars(args).items()
-        if key in ("command", "count", "kind", "state", "address")
+        if key in ("command", "count", "kind", "state", "address", "number", "name", "texts")
     }
     answer = ask(args.folder, request)
     if "error" in answer:

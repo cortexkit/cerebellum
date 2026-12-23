@@ -643,8 +643,7 @@ fn one_unanswered_event_leaves_mail_alone_for_every_question() {
     assert_eq!(rig.newest(9).err(), Some(SourceError::OsStatus(-1712)));
     let sent = rig.events();
     let facts = sent.iter().filter(|event| matches!(event, Event::Fact(..)));
-    // At most the three others that were already on their way follow it.
-    assert!((7..=10).contains(&facts.count()));
+    assert_eq!(facts.count(), 7);
     assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
 
     rig.change(|mail| mail.hook = None);
@@ -670,11 +669,7 @@ fn events_get_their_own_limit_and_none_is_sent_without_time_for_it() {
     let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
     rig.newest(9).unwrap();
     for (event, limit) in rig.raw.limits.lock().unwrap().iter() {
-        let most = match event {
-            Event::Numbers(_) | Event::Dates(_) => 5,
-            Event::Inboxes | Event::Fact(..) => 2,
-        };
-        assert_eq!(*limit, Duration::from_secs(most), "{event:?}");
+        assert_eq!(*limit, Duration::from_secs(5), "{event:?}");
     }
     rig.events();
     let all = query(Direction::NewestFirst, 9);
@@ -690,6 +685,28 @@ fn events_get_their_own_limit_and_none_is_sent_without_time_for_it() {
     assert_eq!(result.err(), Some(SourceError::Deadline));
     assert_eq!(rig.events(), [Event::Inboxes]);
     assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+}
+
+/// Mail is only left alone if it had enough time to answer.
+#[test]
+fn an_event_cut_short_by_the_questions_own_time_starts_no_pause() {
+    let mut rig = rig((1..=9)
+        .map(|number| letter("a", number, 10 + number as i64))
+        .collect());
+    let all = query(Direction::NewestFirst, 9);
+    for (unanswered, looked_at) in [
+        (Event::Inboxes, None),
+        (Event::Fact(8, Fact::Junk), Some(1)),
+    ] {
+        rig.hook(move |event, _| (*event == unanswered).then_some(EventError::TimedOut));
+        let page = rig
+            .source
+            .page(all, Instant::now() + Duration::from_millis(2_900));
+        assert_eq!(page.as_ref().ok().map(Page::looked_at), looked_at);
+        assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+    }
+    assert!(rig.newest(9).is_err());
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
 }
 
 #[test]

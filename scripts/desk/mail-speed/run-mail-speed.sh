@@ -59,18 +59,6 @@ done
 refuse_unless_ready
 start_report mail-speed
 
-# How long Mail gets to read an inbox of this size from the server. Afterwards it
-# gets as long again to become quiet.
-minutes_for() {
-  if [ "$1" -le 1000 ]; then
-    echo 10
-  elif [ "$1" -le 10000 ]; then
-    echo 45
-  else
-    echo 180
-  fi
-}
-
 load_inbox() {
   local size="$1"
   progress "Loading $size mails"

@@ -5,6 +5,8 @@ Run: python3 scripts/desk/mail-speed/test_mail_lab.py
 """
 
 import email
+import email.policy
+import email.utils
 import html
 import imaplib
 import json
@@ -305,6 +307,48 @@ class LabTest(unittest.TestCase):
                 uid = re.search(rb"UID (\d+)", part[0]).group(1)
                 found[uid] = part[1].strip()
         return found
+
+    # -- mail for the reader of one address
+
+    def truth(self, name, **extra):
+        self.steer("source-truth", name=name, **extra)
+        with open(os.path.join(self.folder, "truth-%s.json" % name), encoding="utf-8") as file:
+            return json.load(file)
+
+    def test_the_server_says_what_a_reader_should_answer_now(self):
+        self.steer("load-source", count=COUNT)
+        truth = self.truth("first", texts=[COUNT])
+        self.assertEqual(truth["kinds"], list(mail_lab.SOURCE_KINDS))
+        mails = {mail["number"]: mail for mail in truth["mails"]}
+        self.assertEqual(sorted(mails), list(range(1, COUNT + 1)))
+        self.assertEqual([number for number, mail in mails.items() if "text" in mail], [COUNT])
+        unread = next(mail for mail in mails.values() if not mail["read"])
+        client = self.client()
+        self.ok(client.uid("STORE", str(unread["uid"]), "+FLAGS", "(\\Seen $Junk)"))
+        now = {mail["number"]: mail for mail in self.truth("second")["mails"]}
+        self.assertEqual(now[unread["number"]], dict(unread, read=True, junk=True))
+        self.assertIn("error", self.steer("source-truth", name="../other"))
+
+    def test_three_mails_arrive_two_of_them_to_our_address(self):
+        self.steer("load-source", count=COUNT)
+        self.assertEqual(self.steer("add-three")["inbox"], COUNT + 3)
+        added = self.truth("three")["mails"][-3:]
+        self.assertEqual([mail["number"] for mail in added], [COUNT + 1, COUNT + 2, COUNT + 3])
+        self.assertEqual([mail["ours"] for mail in added], [True, False, True])
+        self.assertEqual([len(mail["cc"]) for mail in added], [0, 0, 1])
+        self.assertFalse(any(mail["read"] or mail["junk"] for mail in added))
+
+    def test_a_named_mail_moves_out_and_back(self):
+        self.steer("load-source", count=COUNT)
+        before = {mail["number"]: mail["uid"] for mail in self.truth("before")["mails"]}
+        self.steer("move-out", number=150)
+        out = {mail["number"]: mail["uid"] for mail in self.truth("out")["mails"]}
+        self.assertEqual(set(before) - set(out), {150})
+        self.steer("move-back")
+        back = {mail["number"]: mail["uid"] for mail in self.truth("back")["mails"]}
+        self.assertEqual(set(back), set(before))
+        self.assertGreater(back[150], max(before.values()))
+        self.assertIn("error", self.steer("move-out", number=COUNT + 9))
 
     # -- sending
 
@@ -686,6 +730,68 @@ class GeneratorTest(unittest.TestCase):
         self.assertIn("Pr\u00fcfung", mail_lab.shown_header(mail("7d")["Subject"]))
         self.assertIn(mail_lab.REFUSED, mail("8a")["From"])
 
+    def source(self, count, now=2000000000):
+        plans = [mail_lab.plan_source_mail(7, number, count, now) for number in range(1, count + 1)]
+        return [(plan, mail_lab.source_facts(1, mail_lab.Stored(plan), True)) for plan in plans]
+
+    def test_the_smallest_inbox_has_mails_of_every_kind_to_our_address(self):
+        kinds = {}
+        for plan, facts in self.source(200):
+            if facts["ours"] and not facts["junk"]:
+                kinds.setdefault(facts["kind"], []).append(facts["read"])
+        self.assertEqual(set(kinds), set(mail_lab.SOURCE_KINDS))
+        for kind, states in kinds.items():
+            self.assertGreaterEqual(len(states), 2, kind)
+        self.assertEqual({state for states in kinds.values() for state in states}, {True, False})
+
+    def test_what_a_reader_should_say_is_in_the_mail_that_was_sent(self):
+        for plan, facts in self.source(200):
+            mail = email.message_from_bytes(mail_lab.render(plan), policy=email.policy.default)
+            self.assertEqual(mail.defects, [])
+            self.assertEqual(str(mail["Subject"]), facts["subject"])
+            self.assertEqual(mail["Message-ID"], "<%s>" % facts["message_id"])
+            sent = email.utils.mktime_tz(email.utils.parsedate_tz(mail["Date"]))
+            self.assertEqual(sent, facts["date"])
+            for field in ("to", "cc"):
+                sent = mail[field].addresses if mail[field] else ()
+                sent = [(one.display_name or None, one.addr_spec) for one in sent]
+                self.assertEqual(sent, [(one["name"], one["address"]) for one in facts[field]])
+            self.assertEqual(facts["ours"], self.to_us(facts))
+            body = mail.get_body(("plain", "html"))
+            text = body.get_content().replace("\r\n", "\n")
+            if facts["state"] == "html":
+                self.assertEqual(body.get_content_type(), "text/html")
+                shown = re.sub(r"<title>.*</title>|<style>.*</style>|<[^>]*>", " ", text)
+                self.assertEqual(html.unescape(shown).split(), facts["text"].split())
+            else:
+                self.assertEqual(text.rstrip("\n"), facts["text"])
+            names = [part.get_filename() for part in mail.walk() if part.get_filename()]
+            self.assertEqual(names, facts["files"])
+            if facts["kind"] == "long":
+                self.assertGreater(len(facts["text"]), 256 * 1024)
+
+    @staticmethod
+    def to_us(facts):
+        return any(one["address"].lower() == ADDRESS for one in facts["to"] + facts["cc"])
+
+    def test_no_mail_is_dated_in_an_hour_that_the_clock_shows_twice(self):
+        before = os.environ.get("TZ")
+        self.addCleanup(self.time_zone, before)
+        self.time_zone("CET-1CEST,M3.5.0,M10.5.0/3")
+        end_of_summer = 1445734800  # 25 October 2015, 01:00 UTC, when 3:00 became 2:00
+        for second in (end_of_summer - 3600, end_of_summer - 1, end_of_summer, end_of_summer + 3599):
+            self.assertEqual(mail_lab._unrepeated(second), second - 7200)
+        for second in (end_of_summer - 3601, end_of_summer + 3600, end_of_summer + 86400):
+            self.assertEqual(mail_lab._unrepeated(second), second)
+
+    @staticmethod
+    def time_zone(name):
+        if name is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = name
+        time.tzset()
+
     def test_every_address_is_under_example_com(self):
         generated = [
             mail_lab.render(mail_lab.plan_mail(7, number, 100000, 2000000000))
@@ -693,6 +799,7 @@ class GeneratorTest(unittest.TestCase):
         ]
         generated += [mail_lab.reply_mail(name, 7, 1000000000) for name in mail_lab.REPLY_MAILS]
         generated += [mail_lab.reply_mail(name, 7, 1000000000) for name in mail_lab.TEXT_MAILS]
+        generated += [mail_lab.render(plan) for plan, _ in self.source(200)]
         for raw in generated:
             header = raw.split(b"\r\n\r\n", 1)[0]
             for address in re.findall(rb"@([\w.-]+)", header):

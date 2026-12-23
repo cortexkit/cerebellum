@@ -153,8 +153,16 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
         "the made-up mail server for that",
     ),
     (
+        "scripts/desk/mail-speed/mail_source.py",
+        "judges the reader for one address on a test computer",
+    ),
+    (
         "scripts/desk/mail-speed/run-mail-reply.sh",
         "measures Mail on a test computer",
+    ),
+    (
+        "scripts/desk/mail-speed/run-mail-source.sh",
+        "checks the reader for one address on a test computer",
     ),
     (
         "scripts/desk/mail-speed/run-mail-speed.sh",
@@ -163,6 +171,10 @@ const NOT_IN_A_BUILD: &[(&str, &str)] = &[
     (
         "scripts/desk/mail-speed/test_mail_lab.py",
         "tests the made-up mail server",
+    ),
+    (
+        "scripts/desk/mail-speed/test_mail_source.py",
+        "tests the judge of that reader",
     ),
     (
         "scripts/lib/fast-gate-plan.sh",

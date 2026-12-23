@@ -79,7 +79,7 @@ pub(crate) enum EventError {
 
 /// Each question sends one event and waits for its answer at most `limit`. None
 /// starts Mail, changes anything in it or makes macOS ask the person whether
-/// this program may control it. Up to four threads ask at the same time.
+/// this program may control it.
 pub(crate) trait RawMail: Send + Sync + 'static {
     /// One run of Mail.
     type Process: Copy + Eq + Send + Sync;

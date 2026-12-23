@@ -1,9 +1,9 @@
-# Shared by the measurements of Apple Mail (run-mail-speed.sh and
-# run-mail-reply.sh): the checks, the made-up server, starting and ending Mail,
-# the report and the cleanup. Source it from a script that has set `kit` to its own
-# folder and `keep_account` to yes or no. A script that must put something right
-# while Mail and the server still run defines `before_cleanup`. Runs on macOS's own
-# bash 3.2.
+# Shared by the scripts that try out Apple Mail (run-mail-speed.sh,
+# run-mail-reply.sh and run-mail-source.sh): the checks, the made-up server,
+# starting and ending Mail, the report and the cleanup. Source it from a script that
+# has set `kit` to its own folder and `keep_account` to yes or no. A script that must
+# put something right while Mail and the server still run defines `before_cleanup`.
+# Runs on macOS's own bash 3.2.
 # shellcheck shell=bash disable=SC2154
 
 root=/tmp/cereb-desk
@@ -194,6 +194,18 @@ start_server() {
     fi
     sleep 1
   done
+}
+
+# How long Mail gets to read an inbox of this size from the server. Afterwards it
+# gets as long again to become quiet.
+minutes_for() {
+  if [ "$1" -le 1000 ]; then
+    echo 10
+  elif [ "$1" -le 10000 ]; then
+    echo 45
+  else
+    echo 180
+  fi
 }
 
 # Wait until Mail has the whole inbox. The server counts the mails that Mail
