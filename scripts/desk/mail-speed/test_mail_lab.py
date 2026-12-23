@@ -6,6 +6,7 @@ Run: python3 scripts/desk/mail-speed/test_mail_lab.py
 
 import email
 import email.policy
+import email.utils
 import html
 import imaplib
 import json
@@ -749,7 +750,8 @@ class GeneratorTest(unittest.TestCase):
             self.assertEqual(mail.defects, [])
             self.assertEqual(str(mail["Subject"]), facts["subject"])
             self.assertEqual(mail["Message-ID"], "<%s>" % facts["message_id"])
-            self.assertEqual(mail["Date"].datetime.timestamp(), facts["date"])
+            sent = email.utils.mktime_tz(email.utils.parsedate_tz(mail["Date"]))
+            self.assertEqual(sent, facts["date"])
             for field in ("to", "cc"):
                 sent = mail[field].addresses if mail[field] else ()
                 sent = [(one.display_name or None, one.addr_spec) for one in sent]
