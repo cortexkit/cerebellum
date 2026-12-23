@@ -12,10 +12,9 @@ pub(crate) mod page;
 pub(crate) mod reads;
 pub(crate) mod tool;
 pub(crate) mod visible;
-pub(crate) mod wording;
 mod worker;
 
-#[cfg(test)]
+#[cfg(any(test, app_commands_test_support))]
 pub(crate) mod fake;
 #[cfg(test)]
 mod list_tests;
@@ -30,7 +29,10 @@ mod visible_tests;
 
 use std::time::Instant;
 
-use cerebellum_ability::items::{Address, BodyState};
+use cerebellum_ability::{
+    items::{Address, BodyState},
+    package::mail_address_texts as texts,
+};
 use serde_json::{json, Value};
 
 use page::{Page, PageQuery, Position};
@@ -86,6 +88,14 @@ impl Unavailable {
             Self::Timeout => "timeout",
         }
     }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotRunning => texts::NOT_RUNNING,
+            Self::NotPermitted => texts::NOT_PERMITTED,
+            Self::Timeout => texts::TIMEOUT,
+        }
+    }
 }
 
 impl SourceError {
@@ -99,7 +109,7 @@ impl SourceError {
         json!({
             "outcome": "mail_unavailable",
             "reason": unavailable.reason(),
-            "message": wording::unavailable(unavailable),
+            "message": unavailable.message(),
         })
     }
 }

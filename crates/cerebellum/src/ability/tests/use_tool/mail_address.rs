@@ -27,6 +27,7 @@ use cerebellum_ability::{
 };
 use subc_protocol::call_mode::CallMode;
 
+mod guide;
 mod notice;
 
 const ADDRESS: &str = "invoices@example.com";
@@ -294,9 +295,9 @@ async fn without_a_permission_mail_is_not_asked() {
 
 #[tokio::test]
 async fn a_closed_or_refused_mail_gives_its_reason_and_only_its_state_is_read() {
-    let open = "Open Mail on this computer and try again.";
+    let open = "Mail is closed on this computer: ask the person to open it, then try again.";
     // One sentence for a person macOS never asked and for one who refused.
-    let allow = "Allow Alfonso to control Mail when macOS asks or in System Settings if you refused before.";
+    let allow = "macOS doesn't let Alfonso control Mail: ask the person to allow it when macOS asks, or in System Settings if they refused before.";
     for (state, reason, message) in [
         (State::NotRunning, "not_running", open),
         (State::Refused, "not_permitted", allow),

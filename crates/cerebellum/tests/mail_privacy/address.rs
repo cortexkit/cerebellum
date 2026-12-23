@@ -1,0 +1,241 @@
+//! What a run of Mail to one address leaves in the journal, the call records
+//! and the diagnostics: how each call ended, never what was read or typed.
+
+use super::*;
+use cerebellum::test_support::mail_privacy::address::{
+    Fixture, ADDRESS, AGENT, COORDINATION, FLOW, FLOW_SCOPE, HEAD, HEAD_SCOPE, MAIL_ADDRESS,
+    MARKERS, OTHER_ADDRESS, SETTINGS,
+};
+
+const TYPED: &str = "typed-text-marker";
+const READ_KEY: &str = "reader-read-key";
+const CHECK_KEY: &str = "reader-check-key";
+const LATE_CONTROL: &str = "mail-address-trace-control";
+
+/// Sends one request and returns its reply. A confirmation asked for on the way
+/// is given.
+async fn call(f: &Fixture, channel: u16, body: Value) -> (FrameType, Value) {
+    let (writer, mut outgoing) = mpsc::channel(8);
+    let frame = Frame::build(
+        FrameType::Request,
+        control_flags(),
+        channel,
+        1,
+        7,
+        serde_json::to_vec(&body).unwrap(),
+    )
+    .unwrap();
+    handle_frame_for_test(frame, &writer, &f.planes)
+        .await
+        .unwrap();
+    loop {
+        let reply = tokio::time::timeout(HANG_GUARD, outgoing.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if reply.header.channel != 0 {
+            return (
+                reply.header.ty,
+                serde_json::from_slice(&reply.body).unwrap(),
+            );
+        }
+        assert!(String::from_utf8_lossy(&reply.body).contains("operator.confirm"));
+        f.confirm(reply.header.corr);
+    }
+}
+
+async fn settings(f: &Fixture, method: &str, params: Value) -> Value {
+    let body = json!({"method": format!("ability_access.{method}"), "params": params});
+    call(f, SETTINGS, body).await.1
+}
+
+async fn read(f: &Fixture, action: &str, input: Value, key: Option<&str>) -> (FrameType, Value) {
+    let arguments = json!({"ability": MAIL_ADDRESS, "action": action, "input": input});
+    let mut body = json!({"name": "ability_use", "arguments": arguments});
+    if let Some(key) = key {
+        body["call_key"] = json!(key);
+    }
+    call(f, HEAD, body).await
+}
+
+async fn check(f: &Fixture, arguments: Value, key: Option<&str>) -> Value {
+    let mut body = json!({"name": "mail_address_new", "arguments": arguments});
+    if let Some(key) = key {
+        body["call_key"] = json!(key);
+    }
+    call(f, FLOW, body).await.1
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().expect("text").to_owned()
+}
+
+pub(super) async fn scan(log: &Log) {
+    let Some(f) = Fixture::new() else { return };
+    let named = |agent: &str| json!({"agent_id": agent, "ability": MAIL_ADDRESS});
+    let mut refusals = Vec::new();
+
+    // The settings page: a wrong address, a save, and the same address for
+    // another Fonso.
+    let offer = settings(&f, "choices", named(AGENT)).await;
+    let save = |agent: &str, address: &str| {
+        let mut params = named(agent);
+        params["reach_digest"] = offer["result"]["reach_digest"].clone();
+        params["picks"] = json!({"address": [address]});
+        params
+    };
+    let mistyped = format!("{TYPED} <{TYPED}@example.net>");
+    let refused = settings(&f, "grant", save(AGENT, &mistyped)).await;
+    assert_eq!(refused["detail"]["reason"], "address_invalid");
+    refusals.push(refused);
+    let saved = json!({"result": {"state": "granted"}});
+    assert_eq!(settings(&f, "grant", save(AGENT, ADDRESS)).await, saved);
+    let refused = settings(&f, "grant", save("another-reader", ADDRESS)).await;
+    assert_eq!(refused["outcome"], "address_taken");
+    refusals.push(refused);
+
+    // The automation's first check, two new mails, and the lost reply again.
+    let first = check(&f, json!({}), None).await;
+    assert_eq!(first["count"], 0, "{first}");
+    f.receive(2);
+    let next = json!({"cursor": first["cursor"]});
+    let two = check(&f, next.clone(), Some(CHECK_KEY)).await;
+    assert_eq!(two["count"], 2, "{two}");
+    assert_eq!(check(&f, next, Some(CHECK_KEY)).await, two);
+    refusals.push(check(&f, json!({"cursor": 7, TYPED: TYPED}), None).await);
+
+    // The Fonso lists and reads.
+    let (_, listed) = read(&f, "messages.list", json!({"limit": 1}), Some(READ_KEY)).await;
+    let id = text(&listed["result"]["items"][0]["id"]);
+    let (_, full) = read(&f, "messages.get", json!({"id": id}), None).await;
+    let shown = [&listed, &full, &two].map(Value::to_string).concat();
+    for marker in MARKERS.iter().filter(|marker| {
+        // Neither the next address, the account nor a Message-ID is ever shown.
+        ![OTHER_ADDRESS, "private-inbox-account", "private-message-id"].contains(marker)
+    }) {
+        assert!(shown.contains(marker), "the run never showed {marker}");
+    }
+    for (action, input) in [
+        ("messages.get", json!({"id": TYPED})),
+        ("messages.get", json!({"id": 7, TYPED: TYPED})),
+        ("messages.list", json!({"cursor": TYPED})),
+    ] {
+        refusals.push(read(&f, action, input, None).await.1);
+    }
+    let (ty, gone) = read(&f, "messages.list", json!({"limit": 1}), Some(READ_KEY)).await;
+    assert_eq!(ty, FrameType::Error);
+    assert_eq!(gone["code"], "call_result_not_retained");
+    refusals.push(gone);
+
+    // Another address, a closed Mail, and the permission taken away.
+    assert_eq!(
+        settings(&f, "grant", save(AGENT, OTHER_ADDRESS)).await,
+        saved
+    );
+    let reset = check(&f, json!({"cursor": two["cursor"]}), None).await;
+    assert_eq!(reset["reset"], true, "{reset}");
+    f.close_mail();
+    let choices = settings(&f, "choices", named(AGENT)).await;
+    assert_eq!(choices["result"]["source_state"]["reason"], "not_running");
+    refusals.push(check(&f, json!({}), None).await);
+    refusals.push(read(&f, "messages.list", json!({}), None).await.1);
+    let list = json!({"method": "ability_access.automations", "params": {}});
+    let (_, automations) = call(&f, COORDINATION, list).await;
+    assert_eq!(automations["result"]["items"][0]["agent_id"], AGENT);
+    refusals.push(automations);
+    settings(&f, "revoke", named(AGENT)).await;
+    refusals.push(check(&f, json!({}), None).await);
+
+    tracing::debug!("{LATE_CONTROL}");
+    let logs = log.0.lock().unwrap().clone();
+    assert!(String::from_utf8_lossy(&logs).contains(LATE_CONTROL));
+    let journal = f.planes.browser.journal_export_for_test().await;
+    let calls = f.call_file.contents().unwrap();
+    check_journal(&journal);
+    let records = String::from_utf8(calls.clone()).unwrap();
+    for identity in [
+        READ_KEY,
+        CHECK_KEY,
+        "reserved:prefrontal",
+        "reserved:basal",
+        HEAD_SCOPE,
+        FLOW_SCOPE,
+    ] {
+        assert!(records.contains(identity), "{identity} is gone: {records}");
+    }
+
+    let given = [
+        id,
+        text(&listed["result"]["next_cursor"]),
+        text(&first["cursor"]),
+        text(&two["cursor"]),
+        text(&reset["cursor"]),
+    ];
+    let given: Vec<_> = given.iter().map(String::as_str).collect();
+    for (surface, bytes) in [
+        ("journal", journal.into_bytes()),
+        ("call records", calls),
+        ("tracing output", logs),
+        (
+            "refusals and what Agent Coordination reads",
+            serde_json::to_vec(&refusals).unwrap(),
+        ),
+    ] {
+        mail_privacy::excludes(surface, &bytes, MARKERS);
+        mail_privacy::excludes(surface, &bytes, &given);
+        mail_privacy::excludes(surface, &bytes, &[TYPED]);
+    }
+}
+
+/// Each line about the ability says how one call ended and nothing else.
+fn check_journal(journal: &str) {
+    const SAID: [&str; 10] = [
+        "ability",
+        "count",
+        "duration_ms",
+        "event",
+        "host_calls",
+        "more",
+        "operation",
+        "outcome",
+        // Which build of the ability ran, the same for every Fonso.
+        "package_digest",
+        "version",
+    ];
+    let mut ended = Vec::new();
+    for line in journal.lines() {
+        let detail = serde_json::from_str::<Value>(line).unwrap()["detail"].take();
+        if detail["ability"] != MAIL_ADDRESS {
+            continue;
+        }
+        let members = detail.as_object().unwrap().keys();
+        let other: Vec<_> = members
+            .filter(|key| !SAID.contains(&key.as_str()))
+            .collect();
+        assert!(other.is_empty(), "{other:?} in {detail}");
+        assert!(detail["duration_ms"].is_u64(), "{detail}");
+        let operation = detail["operation"].as_str().unwrap_or("check");
+        let count = match detail["count"].as_u64() {
+            Some(count) => format!(" {count}"),
+            None => String::new(),
+        };
+        ended.push(format!("{operation}: {}{count}", text(&detail["outcome"])));
+    }
+    assert_eq!(
+        ended,
+        [
+            "check: ok 0",
+            "check: ok 2",
+            "check: ability_args_invalid",
+            "messages.list: ok",
+            "messages.get: ok",
+            "messages.get: mail_not_found",
+            "messages.get: ability_input_invalid",
+            "messages.list: ability_args_invalid",
+            "check: ok 0",
+            "check: mail_unavailable",
+            "messages.list: mail_unavailable",
+            "check: mail_address_off",
+        ]
+    );
+}

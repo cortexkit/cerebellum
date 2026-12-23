@@ -1,0 +1,1 @@
+{"method":"ability_access.grant","params":{"ability":"@cortexkit/ability-mail-address","agent_id":"settings-agent","picks":{"address":["Orders@example.com"]},"reach_digest":"sha256:a6ed42af660dc6a40a9d6bd6c60fe53c7ae5196a1168b48f797f1d30dc7a68fe"}}

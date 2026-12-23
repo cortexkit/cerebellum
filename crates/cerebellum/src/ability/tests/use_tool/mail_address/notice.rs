@@ -15,6 +15,7 @@ use subc_protocol::{
 };
 
 mod resend;
+mod samples;
 
 const NAME: &str = "mail_address_new";
 const FLOW: u16 = CHANNEL + 5;
@@ -60,13 +61,18 @@ fn route(
 }
 
 async fn send(f: &Fixture, channel: u16, body: &Value) -> (FrameType, Value) {
+    let (ty, reply) = send_bytes(f, channel, serde_json::to_vec(body).unwrap()).await;
+    (ty, serde_json::from_slice(&reply).unwrap())
+}
+
+async fn send_bytes(f: &Fixture, channel: u16, body: Vec<u8>) -> (FrameType, Vec<u8>) {
     let frame = Frame::build(
         FrameType::Request,
         crate::control_flags(),
         channel,
         1,
         7,
-        serde_json::to_vec(body).unwrap(),
+        body,
     )
     .unwrap();
     let (writer, mut outgoing) = mpsc::channel(8);
@@ -78,10 +84,7 @@ async fn send(f: &Fixture, channel: u16, body: &Value) -> (FrameType, Value) {
         .unwrap()
         .unwrap();
     assert!(outgoing.try_recv().is_err(), "one terminal reply");
-    (
-        reply.header.ty,
-        serde_json::from_slice(&reply.body).unwrap(),
-    )
+    (reply.header.ty, reply.body)
 }
 
 async fn bind_flow(f: &Fixture, channel: u16, stamp: ScopeStamp) {
