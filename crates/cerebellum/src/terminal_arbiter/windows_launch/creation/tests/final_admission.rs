@@ -664,6 +664,111 @@ async fn a_launch_without_the_service_rechecks_its_grant_before_resume() {
     }
 }
 
+/// An approved program whose identity can stop being readable, while its
+/// approval stays as it was.
+struct Program(Arc<AtomicBool>);
+
+impl crate::computer_grants::AppCode for Program {
+    fn identity(
+        &self,
+    ) -> Result<crate::computer_grants::AppIdentity, crate::computer_grants::AppIdentityUnreadable>
+    {
+        crate::computer_grants::SignedByFixtureTeam.identity()
+    }
+
+    fn satisfies(
+        &self,
+        requirement: &str,
+    ) -> Result<bool, crate::computer_grants::AppIdentityUnreadable> {
+        if self.0.load(Ordering::Acquire) {
+            crate::computer_grants::SignedByFixtureTeam.satisfies(requirement)
+        } else {
+            Err(crate::computer_grants::AppIdentityUnreadable::Failed {
+                detail: "the file changed".into(),
+            })
+        }
+    }
+}
+
+/// Nobody stops these launches, so neither route may report a stop.
+#[tokio::test]
+async fn a_launch_whose_program_is_no_longer_confirmed_is_not_reported_as_stopped() {
+    let grant_for = |readable: &Arc<AtomicBool>| {
+        let app = app_grant();
+        app.store
+            .authorize(
+                &app.row.holder,
+                GrantDemand::App {
+                    bundle: "com.example.Editor".into(),
+                    code: Arc::new(Program(readable.clone())),
+                },
+            )
+            .unwrap()
+    };
+    let cancel = cancel_for(None);
+    grant_enforcement::scope(cancel.clone(), async {
+        let readable = Arc::new(AtomicBool::new(true));
+        grant_enforcement::track(&grant_for(&readable));
+        let latch = Arc::default();
+        let deadline = Instant::now() + crate::test_support::HANG_GUARD;
+        let in_job = InJobLaunch::capture(None, cancel.clone(), latch, deadline).unwrap();
+        assert!(in_job.begin_creation());
+        let (daemon, waiter) = capture(None, &cancel);
+        let lost = readable.clone();
+        let (in_job, daemon) = std::thread::spawn(move || {
+            lost.store(false, Ordering::Release);
+            assert_eq!(in_job.resume(|| panic!("the program is unconfirmed")), None);
+            let daemon = daemon.handoff(
+                || Some(()),
+                |_, _| -> Result<(), _> { panic!("the program is unconfirmed") },
+            );
+            (in_job.refusal(), daemon.map(drop))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(in_job, CreateError::ProgramUnconfirmed);
+        assert_eq!(daemon, Err(CreateError::ProgramUnconfirmed));
+        assert!(waiter.latch.stopped());
+        assert!(!cancel.is_cancelled());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_launch_without_the_service_names_a_stop_and_an_expired_deadline() {
+    for (expired, stopped, expected) in [
+        (true, false, CreateError::TimedOut),
+        (false, true, CreateError::Stopped),
+        (true, true, CreateError::Stopped),
+    ] {
+        for created in [false, true] {
+            let cancel = cancel_for(None);
+            let app = app_grant();
+            grant_enforcement::scope(cancel.clone(), async {
+                grant_enforcement::track(&app.grant);
+                let now = Instant::now();
+                let deadline = if expired {
+                    now
+                } else {
+                    now + crate::test_support::HANG_GUARD
+                };
+                let launch =
+                    InJobLaunch::capture(None, cancel.clone(), Arc::default(), deadline).unwrap();
+                if stopped {
+                    cancel.cancel();
+                }
+                if created {
+                    assert_eq!(launch.resume(|| panic!("the launch had ended")), None);
+                } else {
+                    assert!(!launch.begin_creation());
+                }
+                assert_eq!(launch.refusal(), expected);
+            })
+            .await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_launch_without_the_service_needs_a_grant_that_is_still_valid() {
     let deadline = Instant::now() + crate::test_support::HANG_GUARD;
