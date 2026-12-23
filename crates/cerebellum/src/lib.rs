@@ -849,7 +849,7 @@ fn computer_tool(id: &str) -> Option<subc_protocol::manifest::Tool> {
     let description = if id == "computer.takeover_scroll" {
         format!(
             "Computer-plane capability {id}. {}",
-            flat_tools::TAKEOVER_SCROLL_NOTE
+            flat_tools::takeover_scroll_note(false, flat_tools::System::THIS)
         )
     } else {
         format!("Computer-plane capability {id}.")
@@ -1117,7 +1117,8 @@ fn browser_build_admits() -> bool {
 const WINDOWS_AGENT_BROWSER_REVIEW: Option<&str> =
     option_env!("CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION");
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_desktop;
 #[cfg(windows)]
 mod windows_withheld;

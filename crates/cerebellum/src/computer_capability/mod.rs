@@ -157,6 +157,9 @@ mod windows_desk_source;
 pub(crate) mod windows_identity;
 #[cfg(any(windows, test))]
 pub(crate) mod windows_identity_card;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_input_field;
 #[cfg(windows)]
 mod windows_source;
 #[doc(hidden)]
@@ -636,6 +639,9 @@ where
     launch_history: Arc<crate::open_app_history::LaunchHistory>,
     #[cfg(windows)]
     launch_route: std::sync::OnceLock<crate::registration::LaunchRoute>,
+    /// The text field each conversation was told that its typing goes to.
+    #[cfg(windows)]
+    named_fields: windows_input_field::NamedFields,
     #[cfg(all(windows, test))]
     launch_script: StdMutex<Option<open_app::LaunchScript>>,
     image_freshness_source: Arc<dyn ImageFreshnessSource>,
@@ -771,6 +777,8 @@ where
             launch_history: Arc::new(crate::open_app_history::LaunchHistory::in_memory()),
             #[cfg(windows)]
             launch_route: std::sync::OnceLock::new(),
+            #[cfg(windows)]
+            named_fields: Default::default(),
             #[cfg(all(windows, test))]
             launch_script: StdMutex::new(None),
             image_freshness_source: Arc::new(NativeImageFreshnessSource),
@@ -1730,8 +1738,17 @@ where
         // active. The Linux driver checks it before each post instead.
         #[cfg(target_os = "linux")]
         let check_focus = check_focus && self.linux_session.is_none();
+        // Windows hides the focus of an app that is behind. There the driver
+        // reads it in front instead, before the first key.
+        #[cfg(windows)]
+        let checked_in_front = D::checks_focus_in_front()
+            .filter(|_| self.app_state_source.frontmost_pid() != Some(grant.pid));
         let focus = tokio::task::spawn_blocking(move || {
             if !check_focus {
+                return Ok(None);
+            }
+            #[cfg(windows)]
+            if checked_in_front.is_some() {
                 return Ok(None);
             }
             let _ax = focus_work.bound_ax();
@@ -1921,7 +1938,17 @@ where
                 Ok(parts) => {
                     #[cfg(windows)]
                     let hooks = if D::uses_windows_input_bracket() {
-                        fronting::CellHooks::windows_input(parts, self.fronting_lock.clone())
+                        fronting::CellHooks::windows_input(
+                            parts,
+                            self.fronting_lock.clone(),
+                            check_focus.then(|| {
+                                self.named_fields.known(
+                                    management.app_state_sessions(),
+                                    &identity.conversation_key,
+                                    &grant,
+                                )
+                            }),
+                        )
                     } else {
                         fronting::CellHooks::new(parts)
                     };
@@ -2064,6 +2091,9 @@ where
                         && admission.commit()
                 },
             );
+            // The driver reads the focus again itself, once the app is in front.
+            #[cfg(windows)]
+            let check_focus = check_focus && checked_in_front.is_none();
             if check_focus {
                 second = second.unless_focus_is_secure(
                     self.app_state_source.clone(),
@@ -2333,6 +2363,31 @@ where
             chord_names.is_some(),
             typed_text,
         );
+        #[cfg(windows)]
+        if let Some(field) = chord_hooks
+            .as_ref()
+            .and_then(fronting::CellHooks::take_input_field)
+            .filter(|_| windows_input_field::tells_the_field(&reply))
+        {
+            self.named_fields
+                .remember(&conversation_key, &grant, field.clone());
+            let source = self.app_state_source.clone();
+            let sessions = management.app_state_sessions().clone();
+            let conversation = conversation_key.clone();
+            let target = grant.clone();
+            let name = tokio::task::spawn_blocking(move || {
+                windows_input_field::describe(
+                    source.as_ref(),
+                    &sessions,
+                    &conversation,
+                    &target,
+                    &field,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| "the field that has the focus".into());
+            windows_input_field::name_in_reply(&mut reply, &name, chord_names.is_some());
+        }
         // The agent's turn ended while the badge was on its way: nothing was
         // posted, and the call reads as cancelled before it ran.
         if badge_gate.refused_for_end() {

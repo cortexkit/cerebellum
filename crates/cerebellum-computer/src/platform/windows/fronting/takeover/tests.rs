@@ -88,25 +88,117 @@ fn absolute_coordinates_round_trip_on_a_negative_origin_virtual_desktop() {
     assert_eq!(physical_pointer_pixel((-0.1, 5.9)), Some((-1, 5)));
 }
 
+const WHEEL: Step = Step::Wheel {
+    delta: 120,
+    horizontal: false,
+};
+/// A frame whose content comes from a second process, as for packaged apps.
+const ADDRESSED: Addressed = Addressed {
+    window: 5,
+    processes: [42, 43],
+};
+
+fn wheel(window: u32, root: u32, pid: u32) -> Option<WheelRecipient> {
+    Some(WheelRecipient {
+        window,
+        root: Some(root),
+        pid,
+    })
+}
+
 #[test]
 fn capture_and_wheel_routes_name_the_exact_hwnd_not_just_the_root() {
     let mut route = Route {
         root: 5,
         capture: None,
-        wheel: Some(5),
+        wheel: wheel(5, 5, 42),
     };
-    let wheel = Step::Wheel {
-        delta: 120,
-        horizontal: false,
-    };
-    assert_eq!(route.recipient(wheel, false), Some(5));
-    route.wheel = Some(6);
-    assert_eq!(route.recipient(wheel, false), Some(6));
+    assert_eq!(route.recipient(WHEEL, false), Some(5));
+    route.wheel = wheel(6, 5, 42);
+    assert_eq!(route.recipient(WHEEL, false), Some(6));
     route.capture = Some(6);
     assert_eq!(route.recipient(Step::Move(START), false), None);
     assert_eq!(route.recipient(Step::Move(START), true), Some(6));
     assert_eq!(route.recipient(Step::Up, true), Some(6));
     assert_eq!(route.recipient(Step::Down(START), false), None);
+}
+
+#[test]
+fn a_wheel_turn_reaches_a_control_of_the_addressed_window_and_no_other() {
+    // `root` is the window under the pointer. The recipient is that window's
+    // control, or with the focus setting the control that has the focus.
+    let accepted = |root, wheel, capture| {
+        Route {
+            root,
+            capture,
+            wheel,
+        }
+        .accepted(WHEEL, false, ADDRESSED)
+    };
+    assert_eq!(accepted(5, wheel(5, 5, 42), None), Ok(5));
+    assert_eq!(accepted(5, wheel(6, 5, 42), None), Ok(6), "a child control");
+    assert_eq!(accepted(5, wheel(6, 5, 43), None), Ok(6), "hosted content");
+    assert_eq!(
+        accepted(7, wheel(8, 7, 42), None),
+        Err(Stop::Route),
+        "a control of the app's second window"
+    );
+    assert_eq!(
+        accepted(5, wheel(6, 5, 99), None),
+        Err(Stop::ForeignRecipient),
+        "another program's control inside the window"
+    );
+    assert_eq!(
+        accepted(5, wheel(8, 7, 99), None),
+        Err(Stop::Route),
+        "the focus is in another app"
+    );
+    assert_eq!(accepted(5, None, None), Err(Stop::Route));
+    assert_eq!(accepted(5, wheel(6, 5, 42), Some(6)), Ok(6));
+    assert_eq!(
+        accepted(5, wheel(6, 5, 42), Some(5)),
+        Err(Stop::Route),
+        "a capture elsewhere, even in the same window"
+    );
+}
+
+#[test]
+fn mouse_events_still_need_the_addressed_window_itself() {
+    let route = |capture| Route {
+        root: 5,
+        capture,
+        wheel: None,
+    };
+    for (step, held) in [
+        (Step::Move(START), false),
+        (Step::Down(START), false),
+        (Step::Move(END), true),
+        (Step::Up, true),
+    ] {
+        assert_eq!(route(None).accepted(step, held, ADDRESSED), Ok(5));
+        assert_eq!(
+            route(Some(6)).accepted(step, held, ADDRESSED),
+            Err(Stop::Route)
+        );
+    }
+}
+
+#[test]
+fn a_recipient_that_changes_during_the_checks_is_refused() {
+    let read = |answers: Vec<Result<u32, Stop>>| {
+        let mut answers = answers.into_iter();
+        same_recipient_around(move || answers.next().unwrap(), || Ok(()))
+    };
+    assert_eq!(read(vec![Ok(6), Ok(6)]), Ok(()));
+    assert_eq!(read(vec![Ok(6), Ok(7)]), Err(Stop::Route));
+    assert_eq!(
+        read(vec![Ok(6), Err(Stop::ForeignRecipient)]),
+        Err(Stop::ForeignRecipient)
+    );
+    assert_eq!(
+        same_recipient_around(|| Ok(6), || Err(Stop::Route)),
+        Err(Stop::Route)
+    );
 }
 
 struct Covered {

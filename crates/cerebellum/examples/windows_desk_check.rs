@@ -47,6 +47,10 @@ mod readback;
 mod input_cues;
 
 #[cfg(all(feature = "desk-probe", any(windows, test)))]
+#[path = "support/windows_desk_check/input_rules.rs"]
+mod input_rules;
+
+#[cfg(all(feature = "desk-probe", any(windows, test)))]
 #[path = "support/windows_desk_check/lock_order.rs"]
 mod lock_order;
 

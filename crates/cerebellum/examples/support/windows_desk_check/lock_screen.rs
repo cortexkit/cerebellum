@@ -19,15 +19,20 @@ use super::{
     rows::{self, Launched, CLASSIC, FIXTURE},
     *,
 };
+use crate::input_rules::{held_key_problems, HeldKey, HELD_KEY_BOUND};
 use crate::lock_order::{
     background_point, in_flight_wait_problems, locked_calls, locked_problems, read_behind_the_lock,
-    row_id, run_totals, session_wait, unlocked_calls, unlocked_problems, wait_arguments,
-    Advertised, Call, Counts, LockPermit, LockedCall, Report, Session, Stage, Waited,
-    CLOSED_APP_ROW, IN_FLIGHT_PRESS_ROW, IN_FLIGHT_WAIT, IN_FLIGHT_WAIT_ROW, LOCK_BOUND,
-    LOCK_DELAY, LOCK_ROW, TOTALS_ROW, TYPED, UNLOCK_BOUND, UNLOCK_ROW,
+    row_id, run_totals, session_wait, unlocked_calls, unlocked_problems, wait_arguments, Call,
+    Counts, LockPermit, LockedCall, Report, Session, Stage, Waited, CLOSED_APP_ROW, HELD_KEY_ROW,
+    IN_FLIGHT_PRESS_ROW, IN_FLIGHT_WAIT, IN_FLIGHT_WAIT_ROW, LOCK_BOUND, LOCK_DELAY, LOCK_ROW,
+    TOTALS_ROW, TYPED, UNLOCK_BOUND, UNLOCK_ROW,
 };
 use crate::readback::element_id;
-use cerebellum_windows::{input_desktop_name, session_lock_flag, set_foreground_window};
+use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_windows::{
+    async_key_down, cursor_position, input_desktop_name, post_input, root_window_number,
+    session_lock_flag, set_foreground_window, window_at_point, RawInputPost,
+};
 use std::process::Command;
 
 /// How long after the in-flight wait the queued press is sent.
@@ -39,6 +44,10 @@ const QUIET: Duration = Duration::from_millis(300);
 /// How long the desktop may take to come back after the unlock notice, and
 /// another window to come to the front.
 const DESKTOP_BOUND: Duration = Duration::from_secs(10);
+
+/// F20, the key that is left down across the lock. It does nothing on the
+/// desktop or the sign-in screen, so it can't spoil the password.
+const HELD_KEY: u8 = 0x83;
 
 const LOST_FIXTURE: &str = "the fixture no longer publishes its counters";
 
@@ -73,21 +82,8 @@ pub(super) async fn check(run: &mut Run) -> Result<()> {
     let permit = LockPermit::from_run(&arguments, approved)
         .ok_or("this run was not approved to lock the session")?;
     let probe = run.trace.observe("configure", Probe::new)?;
-    let mut advertised = Advertised::default();
-    for (call, offered) in [
-        (Call::Type, &mut advertised.typing),
-        (Call::Pointer, &mut advertised.pointer),
-    ] {
-        // An offered action refuses these empty arguments without acting.
-        let (reply, _) = served(run, &probe, call.name(), json!({})).await;
-        *offered = reply["code"] != cerebellum::CapabilityWithheld::NotAdmitted.reason_code();
-        run.line(format_args!(
-            "K capability={} advertised={offered}",
-            call.name()
-        ))?;
-    }
-    let mut report = Report::new(advertised);
-    if let Err(error) = Box::pin(rounds(run, &probe, &permit, advertised, &mut report)).await {
+    let mut report = Report::new();
+    if let Err(error) = Box::pin(rounds(run, &probe, &permit, &mut report)).await {
         run.line(format_args!("lock-screen stopped early: {error}"))?;
     }
     for id in report.missing() {
@@ -105,7 +101,6 @@ async fn rounds(
     run: &mut Run,
     probe: &Probe,
     permit: &LockPermit,
-    advertised: Advertised,
     report: &mut Report,
 ) -> Result<()> {
     let closed_app = closed_signed_app(run, probe).await;
@@ -133,6 +128,12 @@ async fn rounds(
         child,
         cover: None,
         target: grant.bundle_identity.clone(),
+        grant: grant.clone(),
+        held: HeldKey {
+            down_before_lock: false,
+            booked_while_locked: false,
+            up_after: None,
+        },
         value: fixture::lock::FIRST_VALUE,
         press: None,
         field: None,
@@ -143,17 +144,17 @@ async fn rounds(
         // The probe owns this window, so it answers the card for this one
         // process. The answer lasts for the rest of the run.
         let _permit = probe.route.allow_running_app(&grant)?;
-        desk.unlocked_round(Stage::Before, advertised).await?;
+        desk.unlocked_round(Stage::Before).await?;
     }
     if !desk.lock_with_calls_in_flight(permit).await? {
         return Ok(());
     }
-    desk.locked_round(advertised).await?;
+    desk.locked_round().await?;
     if !desk.wait_for_unlock().await? {
         return Ok(());
     }
-    desk.unlocked_round(Stage::After, advertised).await?;
-    desk.final_counts(advertised).await
+    desk.unlocked_round(Stage::After).await?;
+    desk.final_counts().await
 }
 
 /// A signed app that is installed and not running, from the product's own
@@ -190,6 +191,8 @@ struct Desk<'a> {
     /// fixture itself is in front.
     cover: Option<(Process, u32)>,
     target: String,
+    grant: ProcessGrant,
+    held: HeldKey,
     /// What the fixture's text field holds now, which finds it in a read.
     value: &'static str,
     press: Option<String>,
@@ -245,10 +248,12 @@ impl Desk<'_> {
                 json!({"element_id":self.field.as_ref()?,"text":text,"write_mode":"replace_value"})
             }
             Call::Type => json!({"target":target,"text":TYPED}),
-            Call::Pointer => {
+            Call::Keys => json!({"target":target,"keys":["x"]}),
+            Call::Move => {
                 let (image, (x, y)) = self.image.as_ref()?;
-                json!({"image_id":image,"x":x,"y":y})
+                json!({"image_id":image,"to":{"x":x,"y":y}})
             }
+            Call::Scroll => json!({"target":target,"axis":"vertical","amount_lines":-1}),
             Call::OpenApp => json!({"target":self.closed_app.as_ref()?}),
             Call::ListApps => json!({"text_filter":CLASSIC}),
             Call::Wait => wait_arguments(target, Duration::from_secs(1)),
@@ -306,12 +311,12 @@ impl Desk<'_> {
 
     /// Every call works on the unlocked desktop and reaches the fixture
     /// exactly once.
-    async fn unlocked_round(&mut self, stage: Stage, advertised: Advertised) -> Result<()> {
+    async fn unlocked_round(&mut self, stage: Stage) -> Result<()> {
         let text = match stage {
             Stage::Before => "CK DESK LOCK BEFORE",
             _ => "CK DESK LOCK AFTER",
         };
-        for call in unlocked_calls(advertised) {
+        for call in unlocked_calls() {
             let id = row_id(stage, call);
             let front = self.step_aside().await?;
             let mut steps = TraceLines::default();
@@ -324,13 +329,27 @@ impl Desk<'_> {
                 )?;
                 continue;
             };
+            let idle_ms = if call.needs_idle() {
+                super::input_rows::idle().await
+            } else {
+                None
+            };
             let before = self.counts()?;
             let began = Instant::now();
-            let (reply, cards) = served(self.run, self.probe, call.name(), arguments).await;
+            let (mut reply, mut cards) =
+                served(self.run, self.probe, call.name(), arguments.clone()).await;
+            // The first text for an app that is behind only learns which field
+            // would get it. The second one is the call to judge.
+            let field_named_first = reply["outcome"] == "focus_not_known";
+            if field_named_first && self.counts()? == before {
+                super::input_rows::idle().await;
+                let again = served(self.run, self.probe, call.name(), arguments).await;
+                (reply, cards) = (again.0, cards + again.1);
+            }
             let elapsed_ms = began.elapsed().as_millis();
             steps.absorb(self.run);
             let after = self.settled_counts(before.after(call)).await?;
-            let mut picture = false;
+            let mut on_fixture = false;
             match call {
                 Call::Read => {
                     let owned =
@@ -340,7 +359,7 @@ impl Desk<'_> {
                     (self.press, self.field) = (press.map(str::to_owned), field.map(str::to_owned));
                 }
                 Call::Picture => {
-                    picture = rows::image_evidence(self.probe, &reply)
+                    on_fixture = rows::image_evidence(self.probe, &reply)
                         .is_some_and(|(window, _)| window == self.frame);
                     self.image = reply["image"]["image_id"]
                         .as_str()
@@ -348,14 +367,21 @@ impl Desk<'_> {
                         .zip(background_point(&reply));
                 }
                 Call::Write if after != before => self.value = text,
+                Call::Move => {
+                    on_fixture = cursor_position()
+                        .ok()
+                        .and_then(window_at_point)
+                        .and_then(root_window_number)
+                        == Some(self.frame);
+                }
                 _ => {}
             }
-            let problems = unlocked_problems(call, &reply, picture, before, after);
+            let problems = unlocked_problems(call, &reply, on_fixture, before, after);
             self.row(
                 &id,
                 &problems,
                 format_args!(
-                    "call={} outcome={} reason={} cards={cards} front={front} fixture_before={before:?} fixture_after={after:?} elapsed_ms={elapsed_ms}",
+                    "call={} outcome={} reason={} cards={cards} front={front} field_named_first={field_named_first} idle_before_ms={idle_ms:?} fixture_before={before:?} fixture_after={after:?} elapsed_ms={elapsed_ms}",
                     call.name(), reply["outcome"], reason(&reply)
                 ),
                 steps,
@@ -376,6 +402,7 @@ impl Desk<'_> {
         let trace = self.run.trace.clone();
         let probe = self.probe;
         let (run, child, frame) = (&mut *self.run, &self.child, self.frame);
+        let held_down = &mut self.held.down_before_lock;
         let arguments = wait_arguments(&self.target, IN_FLIGHT_WAIT);
         let wait = async {
             let (reply, _) = probe
@@ -390,6 +417,9 @@ impl Desk<'_> {
         };
         let lock = async {
             tokio::time::sleep(LOCK_DELAY).await;
+            // Down first and locked at once, so the key is really down when the
+            // screen locks.
+            *held_down = probe.calls.windows_leave_key_down() && async_key_down(HELD_KEY);
             let began = Instant::now();
             lock_session(permit)?;
             loop {
@@ -436,8 +466,11 @@ impl Desk<'_> {
             Default::default(),
         )?;
         let Some(locked_at) = locked_at else {
+            self.let_go();
             return Ok(false);
         };
+        // From here on the module's own clean-up is responsible for the key.
+        self.probe.calls.windows_book_key_left_down(&self.grant);
         tokio::time::sleep(QUIET).await;
         let after = self.counts()?;
 
@@ -480,8 +513,8 @@ impl Desk<'_> {
 
     /// Every call is refused as `screen_locked`, asks nobody, starts nothing
     /// and leaves the fixture alone.
-    async fn locked_round(&mut self, advertised: Advertised) -> Result<()> {
-        for call in locked_calls(advertised) {
+    async fn locked_round(&mut self) -> Result<()> {
+        for call in locked_calls() {
             let id = row_id(Stage::Locked, call);
             let mut steps = TraceLines::default();
             let Some(arguments) = self.arguments(call, "CK DESK LOCK DURING") else {
@@ -525,7 +558,35 @@ impl Desk<'_> {
         Ok(())
     }
 
+    /// Release the key this phase left down, if the clean-up didn't.
+    fn let_go(&self) {
+        if async_key_down(HELD_KEY) {
+            post_input(
+                0,
+                &[RawInputPost::VirtualKey {
+                    key: HELD_KEY.into(),
+                    up: true,
+                    extended: false,
+                }],
+            );
+        }
+    }
+
+    /// Wait for the clean-up to release the key, which it can do only once the
+    /// screen is unlocked.
+    async fn watch_held_key(&mut self) {
+        let began = Instant::now();
+        while began.elapsed() <= HELD_KEY_BOUND {
+            if !self.probe.calls.windows_key_is_booked() && !async_key_down(HELD_KEY) {
+                self.held.up_after = Some(began.elapsed());
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     async fn wait_for_unlock(&mut self) -> Result<bool> {
+        self.held.booked_while_locked = self.probe.calls.windows_key_is_booked();
         self.run.line(format_args!("LOCKED waiting-for-unlock"))?;
         let began = Instant::now();
         loop {
@@ -549,6 +610,7 @@ impl Desk<'_> {
             }
         }
         let waited_ms = began.elapsed().as_millis();
+        self.watch_held_key().await;
         self.run
             .line(format_args!("UNLOCKED after_ms={waited_ms}"))?;
         // The notice can come before the desktop is the input desktop again.
@@ -573,14 +635,27 @@ impl Desk<'_> {
             ),
             Default::default(),
         )?;
+        let held = self.held;
+        self.row(
+            HELD_KEY_ROW,
+            &held_key_problems(held),
+            format_args!(
+                "key=F20 down_before_lock={} booked_while_locked={} up_after_unlock_ms={:?} simulated=\"the check presses the key through the module's input path and books it after the lock, as a call does whose release is unconfirmed; the release after the unlock is the module's own clean-up\"",
+                held.down_before_lock,
+                held.booked_while_locked,
+                held.up_after.map(|after| after.as_millis()),
+            ),
+            Default::default(),
+        )?;
+        self.let_go();
         Ok(true)
     }
 
     /// The whole run left exactly the unlocked actions behind, and the app
     /// that open_app was asked for while locked is still closed.
-    async fn final_counts(&mut self, advertised: Advertised) -> Result<()> {
+    async fn final_counts(&mut self) -> Result<()> {
         let (counts, session) = (self.counts()?, self.session()?);
-        let expected = run_totals(advertised);
+        let expected = run_totals();
         let problems: &[_] = if counts == expected {
             &[]
         } else {

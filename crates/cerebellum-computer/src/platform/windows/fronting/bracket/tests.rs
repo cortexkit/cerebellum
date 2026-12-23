@@ -277,6 +277,64 @@ fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     assert_eq!(report.stop, None);
 }
 
+/// Every reason for which the focus found in front stops the input.
+#[test]
+fn windows_refused_focus_in_front_sends_nothing_and_puts_the_window_back() {
+    for reason in [
+        "focus_not_known",
+        "secure_field_focused",
+        "focus_unreadable",
+        "caret_unavailable",
+        "person_active",
+    ] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let desk = Arc::new(Desk {
+                screen: Mutex::new(Screen::default()),
+                start: crate::fronting_clock::now(),
+            });
+            let observer = Arc::new(Echo::default());
+            let units = std::cell::Cell::new(0);
+            let report = run_pieces(
+                3,
+                &mut Hooks::default(),
+                || None,
+                |_, hooks| {
+                    run(
+                        Arc::clone(&desk),
+                        || Ok(TARGET),
+                        Some(observer.clone()),
+                        BracketPlan {
+                            target_pid: desk.pid(&TARGET),
+                            units: 1,
+                            maximum_interval_ms: 300,
+                            maximum_seize_detection_latency_ms: 50,
+                        },
+                        hooks,
+                        &|| false,
+                        Work::Dispatch(&mut |_, _| {
+                            assert_eq!(desk.screen.lock().unwrap().front, Some(TARGET));
+                            units.set(units.get() + 1);
+                            Err(super::super::pieces::failure(reason))
+                        }),
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(units.get(), 1, "no further piece brings it forward");
+            assert_eq!(report.posts_returned, 0, "{reason}");
+            assert_eq!(report.restore, RestoreStatus::Restored, "{reason}");
+            assert_eq!(desk.screen.lock().unwrap().front, Some(ORIGINAL));
+            assert!(matches!(
+                report.stop,
+                Some(BracketStop::PostFailed(failure))
+                    if matches!(&failure.refusal,
+                        ProcessEventRefusal::WindowServerUnreadable { reason: stopped }
+                            if stopped == reason)
+            ));
+        });
+    }
+}
+
 #[test]
 fn windows_failed_restore_names_the_pieces_sent_and_prevents_another_front() {
     let (report, writes) = scripted_pieces(true, false);

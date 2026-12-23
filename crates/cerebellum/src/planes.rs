@@ -528,7 +528,9 @@ impl Planes {
                         context.permissions.clone(),
                         self.computer_admitted
                             .contains(crate::windows_desktop::LAUNCH_ROW),
-                        self.computer_admitted.contains("computer.press_element")
+                        self.computer_admitted
+                            .iter()
+                            .any(|name| crate::windows_desktop::needs_person_watch(name))
                             && computer::platform::windows::picture::fronting_flags(
                                 &context.inputs,
                                 context.startup.windows_elevation,
