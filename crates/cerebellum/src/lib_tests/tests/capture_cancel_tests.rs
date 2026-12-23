@@ -132,6 +132,35 @@ async fn a_cancel_during_the_browser_launch_ends_the_capture_before_presenting()
     assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 1);
 }
 
+/// The person agreed, and then deleted the Fonso while its browser started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_capture_of_a_deleted_fonso_ends_without_storing_a_login() {
+    let fixture = fixture();
+    let gate = Arc::new(BlockingGate::default());
+    *fixture.launcher.launch_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let cingulate = ScriptedConsent::new();
+    cingulate
+        .raises("el_cap_deleted")
+        .answered_in_call("el_cap_deleted", "allow");
+    let planes = cingulate.planes(&fixture);
+    let (tx, _rx) = mpsc::channel(8);
+    handle_frame_for_test(
+        capture_request_frame(363, ollama_capture_params()),
+        &tx,
+        &planes,
+    )
+    .await
+    .unwrap();
+    wait_until("the launch to start", || gate.entered()).await;
+
+    let agent = planes.routes.get(4, 1).unwrap().identity.agent_project_id;
+    crate::deleted_fonso::remove_for_test(&planes, &agent).await;
+    gate.open();
+
+    assert_eq!(capture_audit_outcome(&planes).await, "cancelled");
+    assert_nothing_stored_and_profile_gone(&fixture);
+}
+
 /// Call records that hold the first write saving a capture's hold until the
 /// test releases it.
 struct HoldCaptureSave {
