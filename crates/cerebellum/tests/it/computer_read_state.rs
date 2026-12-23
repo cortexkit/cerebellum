@@ -760,6 +760,7 @@ async fn partial_reads_name_every_limit_and_unreadable_part_in_the_header() {
                 elements,
                 depth,
                 time,
+                ..Default::default()
             };
             raw.unreadable_subtrees = unreadable;
         }

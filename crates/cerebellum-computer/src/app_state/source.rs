@@ -135,6 +135,11 @@ pub struct ReadLimitsHit {
     pub elements: Option<usize>,
     pub depth: Option<usize>,
     pub time: bool,
+    /// The application gave no answer about whether some element has the
+    /// focus, or about which elements there are. Only a caller that has to
+    /// know that nothing has the focus asks for it, so [`Self::any`] doesn't
+    /// count it.
+    pub focus: bool,
 }
 
 #[derive(Default)]
@@ -153,6 +158,7 @@ impl ReadLimitsHit {
         self.elements = self.elements.or(other.elements);
         self.depth = self.depth.or(other.depth);
         self.time |= other.time;
+        self.focus |= other.focus;
     }
 }
 

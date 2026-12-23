@@ -1432,6 +1432,7 @@ async fn a_single_thread_runtime_can_interrupt_a_posting_computer_action() {
 // The secure-field check, background targets and honest delivery
 // ---------------------------------------------------------------------------
 
+use cerebellum_computer::app_state::source::ReadLimitsHit;
 use support::computer::{relayed, Desk, DeskFocus, ScriptedCarrier};
 
 /// A plane over `desk` that withholds any reply its row does not declare, in
@@ -1658,16 +1659,36 @@ async fn an_unreadable_focus_refuses_keystrokes() {
 
 #[tokio::test]
 async fn a_failed_fallback_focus_read_refuses_type_and_keys_before_dispatch() {
-    assert_fallback_focus_refuses(true, false, 0).await;
+    assert_fallback_focus_refuses(true, ReadLimitsHit::default(), 0).await;
 }
 
 #[tokio::test]
 async fn an_incomplete_fallback_focus_read_refuses_type_and_keys_before_dispatch() {
-    assert_fallback_focus_refuses(false, true, 0).await;
-    assert_fallback_focus_refuses(false, false, 1).await;
+    let cut = ReadLimitsHit {
+        time: true,
+        ..Default::default()
+    };
+    assert_fallback_focus_refuses(false, cut, 0).await;
+    assert_fallback_focus_refuses(false, ReadLimitsHit::default(), 1).await;
 }
 
-async fn assert_fallback_focus_refuses(failed: bool, cut: bool, unreadable_subtrees: usize) {
+/// The application gave no answer for one element's focus, or for one list of
+/// children, and that is all that says so.
+#[tokio::test]
+async fn a_focus_that_got_no_answer_refuses_type_and_keys_before_dispatch() {
+    let unanswered = ReadLimitsHit {
+        focus: true,
+        ..Default::default()
+    };
+    assert!(!unanswered.any(), "a read that is only shown is unchanged");
+    assert_fallback_focus_refuses(false, unanswered, 0).await;
+}
+
+async fn assert_fallback_focus_refuses(
+    failed: bool,
+    limits_hit: ReadLimitsHit,
+    unreadable_subtrees: usize,
+) {
     let shared = Shared::handle();
     let desk = focused_text_desk();
     {
@@ -1678,7 +1699,7 @@ async fn assert_fallback_focus_refuses(failed: bool, cut: bool, unreadable_subtr
         state.roots[0].children.clear();
         state.read_error =
             failed.then_some(cerebellum_computer::app_state::source::AppStateReadError::Unreadable);
-        state.limits_hit.time = cut;
+        state.limits_hit = limits_hit;
         state.unreadable_subtrees = unreadable_subtrees;
     }
     let plane = plane_on(&shared, &desk, true);
