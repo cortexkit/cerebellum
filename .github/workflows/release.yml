@@ -808,7 +808,10 @@ jobs:
   publish:
     name: Verify draft and publish release
     needs: [gate, verify, preflight, build]
-    if: github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}'
+    # Without a Linux or Windows bridge key the signing-preflight job above
+    # `build` is skipped, and a skipped ancestor skips every job below it unless
+    # the job tests its own needs.
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.verify.result == 'success' && needs.preflight.result == 'success' && needs.build.result == 'success' && github.event_name == 'push' && needs.preflight.outputs.open_platforms == '{}' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

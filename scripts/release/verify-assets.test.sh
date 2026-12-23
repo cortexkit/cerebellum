@@ -152,7 +152,16 @@ import textwrap
 from pathlib import Path
 
 workflow, out = Path(sys.argv[1]).read_text(encoding="utf-8"), Path(sys.argv[2])
-steps = re.split(r"(?m)^      - ", workflow.partition("\n  publish:\n")[2])
+job = workflow.partition("\n  publish:\n")[2]
+# A job whose condition names no status function also needs every job further up
+# to have run, and signing-preflight is skipped in a release without bridge keys.
+condition = re.search(r"(?m)^    if: (.*)$", job)[1]
+needs = re.search(r"(?m)^    needs: \[(.*)\]$", job)[1].split(", ")
+required = ["!cancelled()", "github.event_name == 'push'", "needs.preflight.outputs.open_platforms == '{}'"]
+required += [f"needs.{need}.result == 'success'" for need in needs]
+if sorted(condition.removeprefix("${{ ").removesuffix(" }}").split(" && ")) != sorted(required):
+    sys.exit(f"The publish job must test its own needs, not every job above them: {condition}")
+steps = re.split(r"(?m)^      - ", job)
 for file, name in (
     ("draft.sh", "Verify packaged assets, then upload as a draft"),
     ("publish.sh", "Verify the bytes stored on the draft, then publish"),
