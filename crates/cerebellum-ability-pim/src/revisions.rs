@@ -2,12 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cerebellum_ability::{page::build_organizer_page, pim_revision};
 use cerebellum_macos::ability_store::{
-    AlertReading, ContactDetails, EventDetails, EventOccurrence, MembershipPlace,
-    ParticipantReading, ReminderDetails, StructuredLocationReading,
+    AlertReading, ContactDetails, EventDetails, MembershipPlace, ParticipantReading,
+    ReminderDetails, StructuredLocationReading,
 };
 use serde_json::json;
 
 use super::*;
+use crate::framework::EventOccurrence;
 
 type Revisions = BTreeMap<String, String>;
 

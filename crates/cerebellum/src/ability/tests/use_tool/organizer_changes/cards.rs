@@ -1,6 +1,6 @@
 //! The card for one change, its answers and the standing approval that an
 //! answer can add. Approvals and the steps after the answer are scripted. The
-//! tests in [`sent`] and [`samples`] use the real steps.
+//! tests in the modules below use the real steps.
 
 use std::future::Future;
 
@@ -15,8 +15,11 @@ use crate::{
 };
 
 mod privacy;
+#[cfg(organizer_changes_reviewed)]
+mod real_helper;
 mod samples;
 mod sent;
+mod whole;
 
 const REQUEST: &str = wire::CONSENT_REQUEST;
 const AWAIT: &str = wire::CONSENT_AWAIT;

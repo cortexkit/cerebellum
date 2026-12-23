@@ -3,8 +3,7 @@ use cerebellum_ability::helper_server::pim_changes::{
     ReminderDue as WireDue, ReminderValues, WholeSecondMs,
 };
 use cerebellum_macos::ability_store::{
-    AlertReading, CalendarDetails, EventCalendar, EventDetails, EventOccurrence, ReminderDetails,
-    ReminderItem, ReminderList,
+    AlertReading, CalendarDetails, EventDetails, ReminderDetails,
 };
 
 use super::{
@@ -16,6 +15,7 @@ use super::{
     readback::NativeItem,
     *,
 };
+use crate::framework::{EventCalendar, EventOccurrence, ReminderItem, ReminderList};
 
 pub(super) enum EventKitTarget<'store> {
     Event(EventOccurrence<'store>),

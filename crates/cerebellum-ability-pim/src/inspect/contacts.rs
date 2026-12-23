@@ -3,9 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cerebellum_ability::helper_server::pim_changes::{
     postal_addresses_fit_request, Address, ContactValues, GroupDisplay, LabeledValue,
 };
-use cerebellum_macos::ability_store::{
-    ContactDetails, ContactItem, MembershipPlace, PostalAddressReading,
-};
+use cerebellum_macos::ability_store::{ContactDetails, MembershipPlace, PostalAddressReading};
 use serde_json::{json, Value};
 
 use super::{
@@ -13,6 +11,7 @@ use super::{
     readback::NativeItem,
     *,
 };
+use crate::framework::ContactItem;
 
 /// The object to change, or where to create a contact.
 pub(super) enum ContactTarget<T> {

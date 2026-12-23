@@ -31,7 +31,7 @@ async fn ready_with(prepare: impl FnOnce(&mut Rig)) -> Rig {
 }
 
 impl Rig {
-    fn applies(&self) -> Vec<Value> {
+    pub(super) fn applies(&self) -> Vec<Value> {
         let frames = self.helper.frames.lock().unwrap();
         let applies = frames.iter().filter(|frame| frame["method"] == "apply");
         applies.cloned().collect()
@@ -41,7 +41,7 @@ impl Rig {
         *self.helper.on_apply.lock().unwrap() = on_apply;
     }
 
-    fn helpers_started(&self) -> usize {
+    pub(super) fn helpers_started(&self) -> usize {
         self.helper.starts.load(Ordering::SeqCst)
     }
 

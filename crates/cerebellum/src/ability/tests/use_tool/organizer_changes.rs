@@ -2,7 +2,7 @@
 //! decision whether they need a card. The helper process that opens the stores is
 //! a fake.
 
-use std::{io, path::Path};
+use std::{io, path::Path, sync::atomic::AtomicBool};
 
 use cerebellum_ability::changes::{
     approval::{Decision, RuleKey, SaveExpectation},
@@ -33,7 +33,7 @@ use crate::{
             Admitted,
         },
     },
-    journal::call_records::{CallState, Lookup},
+    journal::call_records::{CallRecords, CallState, InMemoryCallRecordStorage, Lookup},
 };
 
 mod cards;
@@ -55,6 +55,8 @@ struct Helper {
     /// The requests of all helper processes.
     frames: Mutex<Vec<Value>>,
     starts: AtomicUsize,
+    /// No helper process runs any more, and none starts.
+    gone: AtomicBool,
 }
 
 /// What the helper does with an `apply`.
@@ -82,22 +84,31 @@ impl Launcher for HelperLauncher {
         _: &'a Path,
     ) -> HelperFuture<'a, io::Result<Box<dyn Process>>> {
         Box::pin(async {
+            if self.0.gone.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
             self.0.starts.fetch_add(1, Ordering::SeqCst);
             let (host, helper) = tokio::io::duplex(4096);
             tokio::spawn(serve(helper, self.0.clone()));
-            Ok(Box::new(HelperProcess(Some(host))) as Box<dyn Process>)
+            Ok(Box::new(HelperProcess::new(host, self.0.clone())) as Box<dyn Process>)
         })
     }
 }
 
-struct HelperProcess(Option<DuplexStream>);
+struct HelperProcess(Option<DuplexStream>, Arc<Helper>);
+
+impl HelperProcess {
+    fn new(host: DuplexStream, helper: Arc<Helper>) -> Self {
+        Self(Some(host), helper)
+    }
+}
 
 impl Process for HelperProcess {
     fn channel(&mut self) -> &mut dyn Channel {
         self.0.as_mut().unwrap()
     }
     fn has_exited(&mut self) -> io::Result<bool> {
-        Ok(false)
+        Ok(self.1.gone.load(Ordering::SeqCst))
     }
     fn kill(&mut self) -> io::Result<()> {
         Ok(())
@@ -180,21 +191,26 @@ fn rig() -> Rig {
 
 impl Rig {
     fn with_changes_off() -> Self {
-        let home = ScratchDir::new("organizer-changes-call");
-        let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
         let helper = Arc::new(Helper {
             inspect: Mutex::new(refused("item_not_found")),
             ..Default::default()
         });
+        let launcher = Arc::new(HelperLauncher(helper.clone()));
+        Self::with_helper(launcher, helper, &["family", "team"])
+    }
+
+    /// `helper` writes down what `launcher` and its processes do.
+    fn with_helper(launcher: Arc<dyn Launcher>, helper: Arc<Helper>, groups: &[&str]) -> Self {
+        let home = ScratchDir::new("organizer-changes-call");
+        let f = Fixture::with_source(Platform::MacOs, FakeStore::default());
         let mut rig = Self { f, home, helper };
-        let launcher = Arc::new(HelperLauncher(rig.helper.clone()));
         rig.management().abilities.helpers =
             Some(Helpers::new("build".into(), launcher).past_startup());
         rig.management().ability_access_fixture.serve_changes = true;
         // A store that knows about changes takes grants only from a save.
         rig.management().ability_grants = Some(Arc::new(rig.grants_on_disk()));
         rig.seed_picks(AGENT, Token::Reminders, &["home", "work"]);
-        rig.seed_picks(AGENT, Token::Contacts, &["family", "team"]);
+        rig.seed_picks(AGENT, Token::Contacts, groups);
         rig.seed_picks(AGENT, Token::Calendar, &["first"]);
         rig.attach_stores();
         rig.head();
@@ -216,6 +232,14 @@ impl Rig {
             .with_organizer_changes(changes.clone());
         self.management().ability_grants = Some(Arc::new(grants));
         self.management().ability_changes = changes;
+    }
+
+    /// Read the call records as after a restart. Kept replies are gone.
+    fn restart_records(&mut self, storage: &InMemoryCallRecordStorage) {
+        self.f.planes.calls = Arc::new(CallRecords::open(
+            Box::new(storage.clone()),
+            crate::wall_clock_ms(),
+        ));
     }
 
     fn changes(&self) -> &Arc<Store> {

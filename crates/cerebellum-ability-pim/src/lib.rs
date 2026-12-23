@@ -18,20 +18,25 @@ use cerebellum_ability::{
 };
 use cerebellum_macos::{
     ability_store::{
-        event_date_bounds, AccessCompletion, CalendarReading, ContactReading, ContactsStore,
-        ContainerReading, DueDateComponents, EventReading, EventStore, GroupReading,
-        LabeledValue as LabeledReading, ReminderReading,
+        event_date_bounds, AccessCompletion, CalendarReading, ContactReading, ContainerReading,
+        DueDateComponents, EventReading, GroupReading, LabeledValue as LabeledReading,
+        ReminderReading,
     },
     system_time_zone_name,
 };
 use serde_json::Value;
 
+use framework::{ContactsStore, EventStore};
+
+mod framework;
 #[cfg(organizer_changes_reviewed)]
 mod inspect;
 #[cfg(organizer_changes_reviewed)]
 pub use inspect::readback;
 #[cfg(organizer_changes_reviewed)]
 mod revisions;
+#[cfg(feature = "test-support")]
+pub mod synthetic;
 
 type Result<T> = std::result::Result<T, ErrorCode>;
 const FAILED: ErrorCode = ErrorCode::AbilitySourceFailed;
