@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cerebellum_ability::label::{app_name_or_identity, clean_app_name};
+use cerebellum_ability::label::{app_name_or_identity, clean_app_identifier, clean_app_name};
 use cerebellum_computer::app_state::image::ImageUnavailable;
 use cerebellum_computer::app_state::source::{AppStateSource, ElementActionError, ElementHandle};
 use cerebellum_computer::audit::ComputerCapability;
@@ -1560,7 +1560,7 @@ pub(crate) fn provenance(
     crate::computer_grants::AppProvenance {
         identifier: match &package {
             Some(_) => None,
-            None => path.map(|path| path.to_string_lossy().into_owned()),
+            None => path.and_then(|path| clean_app_identifier(&path.to_string_lossy())),
         },
         publisher: package,
     }
@@ -3218,6 +3218,9 @@ mod tests {
             "Files dpkg nautilus"
         );
         assert_eq!(shown(&unverified), ["unknown", "/opt/editor"]);
+        // A hidden character shows as a digest behind the path.
+        let hidden = shown(&app("sha256:00", "\u{200b}editor"));
+        assert!(hidden[1].starts_with("/opt/editor…"), "{}", hidden[1]);
         for (subject, publisher) in [
             ("dpkg:editor", "the installed deb package editor"),
             ("rpm:editor", "the installed RPM package editor"),

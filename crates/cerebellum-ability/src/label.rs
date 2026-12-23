@@ -13,6 +13,8 @@
 
 mod marks;
 
+use sha2::{Digest, Sha256};
+
 pub use marks::without_stray_marks;
 
 pub const MAX_LABEL_BYTES: usize = 200;
@@ -490,19 +492,46 @@ pub fn clean_publisher(name: &str) -> Option<String> {
 }
 
 /// The identifier or path of an application as one visible line of at most
-/// [`MAX_APP_IDENTIFIER_BYTES`]. A long one loses its middle, because both ends
-/// tell the person something: where a program is, and its file name.
+/// [`MAX_APP_IDENTIFIER_BYTES`], with a digest when that isn't exactly
+/// `identifier` (see [`marked_if_changed`]).
 pub fn clean_app_identifier(identifier: &str) -> Option<String> {
-    let line = clean_app_description(identifier)?;
-    if line.len() <= MAX_APP_IDENTIFIER_BYTES {
-        return Some(line);
+    let line = clean_app_description(&identifier.replace('…', ""))?;
+    Some(marked_if_changed(
+        identifier,
+        &line,
+        MAX_APP_IDENTIFIER_BYTES,
+    ))
+}
+
+/// `line`, the cleaned form of `text`, in at most `max` bytes for a card.
+///
+/// A person who knows a program by its path or its publisher must not take
+/// another one for it. So a line that isn't exactly `text` carries a digest of
+/// `text` between two "…": a character that nobody sees, or one that cleaning
+/// took away, then still tells two texts apart. A line that is too long loses
+/// its middle, because both ends say something: where a program is, and its
+/// file name. The digest then stands in the gap.
+///
+/// `line` must hold no "…" of its own, or a text could bring its own digest.
+/// `max` must leave room for the digest.
+pub fn marked_if_changed(text: &str, line: &str, max: usize) -> String {
+    if line == text && line.len() <= max {
+        return line.to_owned();
     }
-    let half = (MAX_APP_IDENTIFIER_BYTES - "…".len()) / 2;
-    let mut tail = line.len() - half;
+    let digest: String = Sha256::digest(text)[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let mark = format!("…{digest}…");
+    if line.len() + mark.len() <= max {
+        return format!("{line}{mark}");
+    }
+    let mut tail = line.len() - max / 4;
     while !line.is_char_boundary(tail) {
         tail += 1;
     }
-    Some(format!("{}…{}", cut_label(&line, half), &line[tail..]))
+    let head = cut_label(line, max - mark.len() - (line.len() - tail));
+    format!("{head}{mark}{}", &line[tail..])
 }
 
 /// [`clean_app_name`], or the application's identity when nothing visible is
@@ -945,14 +974,51 @@ mod tests {
         assert_eq!(clean_publisher("\u{200b}"), None);
         assert!(clean_publisher(&"é".repeat(300)).unwrap().len() <= MAX_APP_NAME_BYTES);
         assert_eq!(
-            clean_app_identifier("C:\\Tools\\a\u{2028}b\u{200b}.exe").as_deref(),
+            clean_app_identifier("C:\\Tools\\a b.exe").as_deref(),
             Some("C:\\Tools\\a b.exe")
         );
+        assert_eq!(clean_app_identifier("\u{200b}…"), None);
         let long = format!("/start/{}/end.exe", "é".repeat(300));
         let shown = clean_app_identifier(&long).unwrap();
         assert!(shown.len() <= MAX_APP_IDENTIFIER_BYTES, "{shown}");
         assert!(shown.starts_with("/start/") && shown.ends_with("/end.exe"));
-        assert!(shown.contains('…'));
+        assert_eq!(shown.matches('…').count(), 2, "{shown}");
+        let other = format!("/start/{}a{}/end.exe", "é".repeat(150), "é".repeat(149));
+        assert_ne!(clean_app_identifier(&other).unwrap(), shown);
+    }
+
+    #[test]
+    fn an_identifier_that_cleaning_changed_never_looks_like_another() {
+        for known in ["/opt/firefox/firefox", "com.apple.Notes", "/opt/My App/app"] {
+            assert_eq!(clean_app_identifier(known).as_deref(), Some(known));
+            let mut shown = std::collections::BTreeSet::from([known.to_owned()]);
+            let forgeries = [
+                known.replacen('p', "p\u{200b}", 1),
+                known.replacen('p', "\u{202e}p", 1),
+                format!("{known}\n"),
+                format!(" {known}"),
+                format!("{known}  "),
+                format!("{known}…"),
+            ];
+            for forged in &forgeries {
+                let line = clean_app_identifier(forged).unwrap();
+                let digest = line
+                    .strip_prefix(known)
+                    .and_then(|rest| rest.strip_prefix('…'))
+                    .and_then(|rest| rest.strip_suffix('…'))
+                    .unwrap_or_else(|| panic!("{forged:?} is shown as {line}"));
+                assert_eq!(digest.len(), 16, "{line}");
+                assert!(shown.insert(line), "{forged:?}");
+            }
+            // A path that spells out another one's digest gets its own.
+            let copied = clean_app_identifier(&forgeries[0]).unwrap();
+            assert_ne!(clean_app_identifier(&copied).unwrap(), copied);
+        }
+        // Whatever its length, the line stays within the limit.
+        for length in MAX_APP_IDENTIFIER_BYTES - 30..MAX_APP_IDENTIFIER_BYTES + 30 {
+            let line = clean_app_identifier(&format!("\u{200b}{}", "x".repeat(length))).unwrap();
+            assert!(line.len() <= MAX_APP_IDENTIFIER_BYTES, "{length}: {line}");
+        }
     }
 
     #[test]

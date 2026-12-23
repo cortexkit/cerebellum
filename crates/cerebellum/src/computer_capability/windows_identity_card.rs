@@ -13,11 +13,11 @@
 
 use crate::computer_grants::AppProvenance;
 use cerebellum_ability::label::{
-    app_name_or_identity, clean_app_description, clean_app_name, cut_label, is_colon, is_word_sign,
-    replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES, MAX_APP_NAME_BYTES,
+    app_name_or_identity, clean_app_description, clean_app_name, is_colon, is_word_sign,
+    marked_if_changed, replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES,
+    MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::Principal;
-use sha2::{Digest, Sha256};
 
 /// A signer's name on the card, which leaves room for the longest words behind
 /// it within [`MAX_APP_NAME_BYTES`].
@@ -27,11 +27,10 @@ const ANY_SIGNED_PROGRAM: &str = "any program this publisher signs as ";
 
 /// `text` as the publisher or the app of a card in at most `max` bytes, or
 /// `None` when it shows nothing. It loses every colon but a drive letter's, so
-/// that it can't read like a further fact, and the "…" that marks a shortened
-/// fact. A sign that looks like a colon stays where it only spells a word, and a
-/// combining mark only on a letter, a digit or a symbol. A
-/// shortened fact names a digest of the whole, so another fact with the same
-/// beginning and end never looks the same.
+/// that it can't read like a further fact, and every "…". A sign that looks like
+/// a colon stays where it only spells a word, and a combining mark only on a
+/// letter, a digit or a symbol. A fact that lost anything carries a digest of
+/// `text` instead (see [`marked_if_changed`]).
 fn fact(text: &str, max: usize) -> Option<String> {
     let mut rest = text.chars().peekable();
     let mut kept = String::new();
@@ -43,21 +42,7 @@ fn fact(text: &str, max: usize) -> Option<String> {
     }
     let line = clean_app_description(&kept)?;
     let line = clean_app_description(&without_stray_marks(&replace_word_signs(&line, "")))?;
-    if line.len() <= max {
-        return Some(line);
-    }
-    let digest = Sha256::digest(&line);
-    let digest: String = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let mut tail = line.len() - max / 4;
-    while !line.is_char_boundary(tail) {
-        tail += 1;
-    }
-    let middle = format!("…{digest}…");
-    let head = cut_label(&line, max - middle.len() - (line.len() - tail));
-    Some(format!("{head}{middle}{}", &line[tail..]))
+    Some(marked_if_changed(text, &line, max))
 }
 
 /// The value of the only common name (`CN`) in a certificate subject such as
@@ -345,32 +330,62 @@ mod tests {
                 image_name: file.clone(),
             };
             let path = format!(r"C:\Tools\{file}");
+            // The digest says that the line isn't the whole text.
+            let marked = |text: &str, line: &str| marked_if_changed(text, line, usize::MAX);
+            let shown_path = marked(&path, r"C:\Tools\x. App Microsoft.WindowsCalculator");
+            let shown_file = marked(&file, "x. App Microsoft.WindowsCalculator");
+            assert!(shown_path.starts_with(r"C:\Tools\x. App Microsoft.WindowsCalculator…"));
             assert_eq!(
                 program_shown(&unsigned, &path, false),
-                ["unknown", r"C:\Tools\x. App Microsoft.WindowsCalculator"]
+                ["unknown", shown_path.as_str()]
             );
             let contoso = signed("Contoso", "", &file);
             assert_eq!(
                 program_shown(&contoso, &path, false),
                 [
-                    "Contoso",
-                    "any program this publisher signs as x. App Microsoft.WindowsCalculator"
+                    "Contoso".to_owned(),
+                    format!("any program this publisher signs as {shown_file}")
                 ]
             );
             assert_eq!(
                 program_shown(&contoso, &path, true),
-                ["Contoso", r"C:\Tools\x. App Microsoft.WindowsCalculator"]
+                ["Contoso", shown_path.as_str()]
             );
             // Not even a signer whose own name holds both facts.
             let copied = format!("Microsoft Corporation. App{colon} Microsoft.WindowsCalculator");
             assert_eq!(
                 program_shown(&signed(&copied, "", "x.exe"), &path, false),
                 [
-                    "Microsoft Corporation. App Microsoft.WindowsCalculator",
-                    "any program this publisher signs as x.exe"
+                    marked(
+                        &copied,
+                        "Microsoft Corporation. App Microsoft.WindowsCalculator"
+                    ),
+                    "any program this publisher signs as x.exe".to_owned()
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_path_or_a_signer_with_hidden_characters_never_looks_like_the_known_one() {
+        let path = r"C:\Tools\x.exe";
+        let contoso = |cn: &str| signed(cn, "", "x.exe");
+        let known = program_shown(&contoso("Contoso Ltd"), path, true);
+        assert_eq!(known, ["Contoso Ltd", path]);
+        for hidden in ["\u{307}", "\u{200b}", "…", ":", " \u{202e}"] {
+            let forged = program_shown(
+                &contoso(&format!("Contoso {hidden}Ltd")),
+                &format!(r"C:\{hidden}Tools\x.exe"),
+                true,
+            );
+            for (known, forged) in known.iter().zip(&forged) {
+                assert_ne!(known, forged, "{hidden:?}");
+                assert_eq!(forged.matches('…').count(), 2, "{forged}");
+            }
+        }
+        let package = package_shown(WHATSAPP, "CN=Contoso\u{200b} Ltd", true);
+        assert!(package[0].starts_with("Contoso Ltd…"), "{}", package[0]);
+        assert!(package[0].ends_with("…, part of Windows"));
     }
 
     #[test]
