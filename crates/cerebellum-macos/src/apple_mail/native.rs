@@ -111,6 +111,21 @@ pub(super) fn events_open() -> bool {
     EVENTS_OPEN.load(Ordering::Acquire)
 }
 
+/// How an event is sent. `may_ask` says whether macOS may ask the person if this
+/// program may control the application.
+pub(super) const fn send_mode(may_ask: bool) -> i32 {
+    // Wait for a reply, without requesting interaction, switching layers, reconnecting,
+    // or recording the event in a script recorder.
+    const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+    // kAEDoNotPromptForUserConsent: the send fails with -1744 instead.
+    const DO_NOT_ASK: i32 = 0x0002_0000;
+    if may_ask {
+        MODE
+    } else {
+        MODE | DO_NOT_ASK
+    }
+}
+
 pub(super) struct Desc(RawDesc);
 
 impl Drop for Desc {
@@ -259,11 +274,9 @@ impl Desc {
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
+        may_ask: bool,
         on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<Self, MailError> {
-        // Wait for a reply, without requesting interaction, switching layers, reconnecting,
-        // or recording the event in a script recorder.
-        const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
         if !events_open() {
             return Err(MailError::EventsClosed);
         }
@@ -271,7 +284,7 @@ impl Desc {
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        let result = unsafe { AESendMessage(&self.0, &mut reply.0, MODE, timeout.0) };
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, send_mode(may_ask), timeout.0) };
         drop(handoff);
         status(result).map_err(|status| {
             if status == -1728 {

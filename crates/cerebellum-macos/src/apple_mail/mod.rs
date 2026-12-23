@@ -132,6 +132,7 @@ pub struct ReadBack {
 pub struct MailProcess {
     pid: i32,
     started: u64,
+    may_ask: bool,
 }
 
 /// A Make reply's root outgoing-message specifier by unique id. Only `make` can
@@ -165,9 +166,23 @@ impl MailProcess {
         ) {
             return Err(MailError::IdentityChanged);
         }
-        let process = Self { pid, started };
+        let process = Self {
+            pid,
+            started,
+            may_ask: true,
+        };
         process.same_process()?;
         Ok(process)
+    }
+
+    /// The same process for work that the person isn't waiting for. When macOS
+    /// would have to ask them whether this program may control Mail, it refuses
+    /// the event instead.
+    pub fn never_asking(self) -> Self {
+        Self {
+            may_ask: false,
+            ..self
+        }
     }
 
     fn same_process(&self) -> Result<(), MailError> {
@@ -607,7 +622,7 @@ impl MailProcess {
             return Err(MailError::Expired);
         }
         let ticks = Ticks::within(available.min(timeout)).ok_or(MailError::Expired)?;
-        let reply = event.send(ticks, prepare()?);
+        let reply = event.send(ticks, self.may_ask, prepare()?);
         window.spent += started.elapsed();
         let reply = reply?;
         wire::reply_status(&reply)?;

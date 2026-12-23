@@ -66,9 +66,10 @@ impl Command {
 // constant and of `add_text_may_remain` yet.
 const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
 
-/// Say that the text of the email may still be in the person's signatures.
+/// Say that the text of the email may still be in the person's signatures under
+/// the name `signature`, or without a name, that the text of an earlier one may.
 /// `reply` belongs to a call that ended with `outcome`.
-pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: &str) {
+pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: Option<&str>) {
     let done = match outcome {
         "created" => "The draft was created. ".to_owned(),
         "sent" => "The email was sent. ".to_owned(),
@@ -77,7 +78,11 @@ pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: &
             .map(|message| format!("{message} "))
             .unwrap_or_default(),
     };
-    reply["message"] = json!(format!("{done}Its text may still be in Mail's list of signatures as “{signature}”. Alfonso removes it as soon as it can. Tell the person, who can also delete it in Mail's settings under Signatures."));
+    let left = match signature {
+        Some(name) => format!("Its text may still be in Mail's list of signatures as “{name}”."),
+        None => format!("The text of an earlier email may still be in Mail's list of signatures, under a name that begins with “{}”.", text::PREFIX.trim_end()),
+    };
+    reply["message"] = json!(format!("{done}{left} Alfonso removes it as soon as it can. Tell the person, who can also delete it in Mail's settings under Signatures."));
 }
 
 pub(crate) struct Refusal {
@@ -706,12 +711,15 @@ pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
 }
 
 /// Remove what an earlier run of the module left in Mail's list of signatures,
-/// and have it done after calls and withdrawals from now on.
+/// and have it done after calls and withdrawals from now on. As long as
+/// something may be left, this goes on until Mail is open and names none.
 #[cfg(all(target_os = "macos", app_commands_reviewed, not(test)))]
 pub(crate) fn remove_leftovers_at_start(planes: &crate::Planes) {
     let leftovers = &planes.management.email_rules.leftovers;
-    leftovers.connect(Arc::new(|leftovers| {
-        removal::remove_leftovers(&mut native::Native::default(), leftovers)
+    leftovers.connect(Arc::new(|leftovers, named_none| {
+        // Nobody asked for this try, so macOS must not ask the person anything.
+        let mut mail = native::Native::never_asking();
+        removal::remove_leftovers(&mut mail, leftovers, named_none)
     }));
     leftovers.try_now();
 }
