@@ -121,7 +121,10 @@ fn split_text(text: &str) -> Result<Vec<Piece>, &'static str> {
             units = 0;
         }
         units += length;
-        if grapheme.ends_with('\n') {
+        // An app can take a Tab as a move to its next field, which may be a
+        // password field. The focus is read before each piece, so nothing that
+        // follows the Tab is sent before the field was looked at again.
+        if grapheme.ends_with(['\n', '\t']) {
             let end = index + grapheme.len();
             pieces.push(text_piece(&text[start..end]));
             start = end;
@@ -892,6 +895,21 @@ mod tests {
             assert_eq!(matches_advance(15 - width, 10, text, Some(width)), None);
             assert_eq!(matches_advance(12, 10, text, None), None);
         }
+    }
+
+    #[test]
+    fn windows_tab_ends_its_piece_so_that_the_field_is_read_again() {
+        let pieces = split_text("user\tsecret\t\tx").unwrap();
+        let bodies: Vec<_> = pieces
+            .iter()
+            .map(|piece| piece.text.unwrap().body)
+            .collect();
+        assert_eq!(bodies, [5, 7, 1, 1]);
+        assert!(pieces.iter().all(|piece| !piece.text.unwrap().newline));
+        assert_eq!(
+            pieces[0].events[8],
+            RawInputPost::Unicode { unit: 9, up: false }
+        );
     }
 
     #[test]
