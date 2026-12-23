@@ -86,7 +86,13 @@ impl Diagnostics {
         let _ = self.consumed.set(phase);
     }
 
-    pub(super) fn finish(&self, callback_slow: bool, observer_lost: bool, fallback_accepted: bool) {
+    pub(super) fn finish(
+        &self,
+        callback_slow: bool,
+        (longest_callback, callbacks_over_2ms): (std::time::Duration, u64),
+        observer_lost: bool,
+        fallback_accepted: bool,
+    ) {
         let Ok(mut events) = self.events.lock() else {
             return;
         };
@@ -104,6 +110,11 @@ impl Diagnostics {
             } else {
                 cerebellum_windows::desk_note!("input_observer.liveness", "stage=not_attempted callback_slow={callback_slow} observer_lost={observer_lost}");
             }
+            cerebellum_windows::desk_note!(
+                "input_observer.callbacks",
+                "longest={longest_callback:?} over_2ms={callbacks_over_2ms} limit={:?} too_slow={callback_slow}",
+                super::super::super::observer_pace::CALLBACK_LIMIT
+            );
             for line in samples.lines(self.consumed.get().copied(), fallback_accepted) {
                 cerebellum_windows::desk_note!("input_observer.hook", "{line}");
             }

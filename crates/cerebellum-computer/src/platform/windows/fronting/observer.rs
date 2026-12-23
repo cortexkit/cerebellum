@@ -11,6 +11,7 @@
 use super::super::held_keys::{is_button_release, HeldKeys};
 use super::super::input_trail::InputTrail;
 use super::super::observer_heartbeat::Window;
+use super::super::observer_pace::{CallbackPace, ECHO_MS};
 use super::super::observer_pointer_echo::{PointerSlot, Untagged, WM_MOUSEMOVE};
 use super::super::person_input::{
     count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, persons_last_input,
@@ -38,8 +39,6 @@ mod desk;
 use super::super::observer_desk_events::Use;
 
 pub(super) const PUMP_START: Duration = Duration::from_millis(150);
-const ECHO_MS: u64 = 30;
-const CALLBACK_BUDGET: Duration = Duration::from_millis(2);
 const UNASSIGNED: u16 = 0xE8;
 const NEVER: u64 = u64::MAX;
 
@@ -93,6 +92,7 @@ struct Record {
     route_hwnd: AtomicU32,
     automation_held: HeldKeys,
     callback_slow: AtomicBool,
+    pace: CallbackPace,
     /// The sequence is over and the hooks only watch: they keep nothing from
     /// the person any more.
     only_watching: AtomicBool,
@@ -148,6 +148,7 @@ impl Record {
             route_hwnd: AtomicU32::new(0),
             automation_held: HeldKeys::default(),
             callback_slow: AtomicBool::new(false),
+            pace: CallbackPace::default(),
             only_watching: AtomicBool::new(false),
             pointer: Mutex::default(),
             pointer_passed: AtomicBool::new(false),
@@ -474,7 +475,7 @@ impl NativeObserver {
         let hooks = InputHooks::start(Some(pid), PUMP_START, move |event| {
             let started = Instant::now();
             let swallow = observer.observe(event);
-            if started.elapsed() > CALLBACK_BUDGET {
+            if !observer.pace.note(started.elapsed()) {
                 observer.callback_slow.store(true, Release);
             }
             swallow
@@ -867,6 +868,7 @@ impl Drop for NativeObserver {
         if let Some(desk) = &self.record.desk {
             desk.finish(
                 self.record.callback_slow.load(Acquire),
+                self.record.pace.slowest(),
                 self.lost(),
                 self.record.fallback_accepted.load(Acquire),
             );

@@ -9,7 +9,10 @@ use std::thread;
 use std::time::Duration;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::SystemInformation::GetTickCount,
+    System::{
+        SystemInformation::GetTickCount,
+        Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL},
+    },
     UI::{
         Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
         Input::KeyboardAndMouse::{
@@ -148,6 +151,12 @@ impl InputHooks {
             .name("windows-input-events".into())
             .spawn(move || {
                 subc_os::protect_current_thread().unwrap_or_else(|_| std::process::abort());
+                // Every key press and mouse move of the session waits for this
+                // thread, and it does almost nothing with each. On a busy
+                // machine it has to run before the programs that keep the
+                // machine busy. Without the priority it is only slower.
+                // SAFETY: The pseudo handle names this very thread.
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
                 INPUT_CALLBACK.replace(Some(Box::new(callback)));
                 // SAFETY: All callbacks have the system ABI. LL hooks execute
                 // on this thread, with callbacks in the current executable.
