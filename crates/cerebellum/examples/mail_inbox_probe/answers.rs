@@ -270,6 +270,8 @@ impl Probe {
         }
         if let Some(id) = other {
             seen[0]["other_after"] = self.whole_message(id, end);
+            // The later cases must not depend on it.
+            self.act("close the other message", Change::Close(id), end)?;
         }
         Ok(())
     }
