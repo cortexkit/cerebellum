@@ -10,15 +10,32 @@ use cerebellum_macos::apple_mail::{
 use super::{Account, Adapter, MailError, ReadBack, Set, Window};
 
 #[derive(Default)]
-pub(super) struct Native(Option<MailProcess>);
+pub(super) struct Native {
+    process: Option<MailProcess>,
+    never_asks: bool,
+}
 
 impl Native {
+    /// For events that no command needs. If the person hasn't let this program
+    /// control Mail, macOS refuses them without a question.
+    #[cfg(all(mail_reviewed, not(test)))]
+    pub(super) fn never_asking() -> Self {
+        Self {
+            process: None,
+            never_asks: true,
+        }
+    }
+
     fn process(&mut self, time: &Window) -> Result<MailProcess, MailError> {
-        if let Some(process) = self.0 {
+        if let Some(process) = self.process {
             return Ok(process);
         }
-        let process = MailProcess::running(time.deadline.into_std()).map_err(MailError::from)?;
-        self.0 = Some(process);
+        let mut process =
+            MailProcess::running(time.deadline.into_std()).map_err(MailError::from)?;
+        if self.never_asks {
+            process = process.never_asking();
+        }
+        self.process = Some(process);
         Ok(process)
     }
 }

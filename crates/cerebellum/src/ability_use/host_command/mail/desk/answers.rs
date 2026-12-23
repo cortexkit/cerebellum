@@ -125,6 +125,7 @@ pub struct Answered {
     pub reply: Value,
     /// The card, or None if none was shown.
     pub card: Option<Value>,
+    #[cfg_attr(test, allow(dead_code, reason = "only the attended program prints it"))]
     pub took: Duration,
 }
 
@@ -378,7 +379,7 @@ mod in_mail {
         /// see.
         pub fn remove_left_signatures(&self) {
             let leftovers = &self.planes.management.email_rules.leftovers;
-            let _ = removal::remove_leftovers(&mut Native::default(), leftovers);
+            let _ = removal::remove_leftovers(&mut Native::default(), leftovers, false);
         }
     }
 }

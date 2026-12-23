@@ -9,6 +9,7 @@ fn allow(hooks: &CellHooks, rig_lock: &FrontingLock, approved: bool) -> Arc<Atom
     let count = Arc::clone(&asked);
     hooks.allow_second_front(super::super::fronting::SecondFront::retaking(
         rig_lock.clone(),
+        Arc::default(),
         move || {
             count.fetch_add(1, Ordering::SeqCst);
             approved
@@ -98,6 +99,61 @@ async fn a_lock_another_call_took_or_an_ended_approval_refuses_and_keeps_nothing
     // A caller that never offered one gets none.
     let (mut hooks, _) = measured(&screen, &lock, true).await;
     assert!(!hooks.prepare_second_front());
+}
+
+/// Another call can take the lock between the two fronts and leave a key down.
+#[tokio::test]
+async fn a_key_that_may_be_down_refuses_the_second_front() {
+    use super::super::held_input::{HeldInput, HeldPress};
+    let action = cerebellum_computer::platform::SyntheticAction::key_combination(
+        cerebellum_computer::platform::SyntheticKey::C,
+        cerebellum_computer::platform::SyntheticKeyModifiers::NONE,
+    );
+    for held_state in [
+        HeldStateDisposition::NoneHeld,
+        HeldStateDisposition::Unknown,
+    ] {
+        let lock = FrontingLock::isolated();
+        let screen = Screen::new(&mail_desk());
+        let (mut hooks, _) = measured(&screen, &lock, true).await;
+        let held = Arc::new(HeldInput::default());
+        hooks.allow_second_front(super::super::fronting::SecondFront::retaking(
+            lock.clone(),
+            Arc::clone(&held),
+            || true,
+        ));
+        let released = held_state == HeldStateDisposition::NoneHeld;
+        let press = HeldPress::per_process(&support::grant(), &action).unwrap();
+        held.begin_send(press, None).settle(held_state, |_| false);
+        assert_eq!(hooks.prepare_second_front(), released);
+        assert_eq!(lock.held(), released);
+    }
+}
+
+/// A password manager moves the focus into its password field as it comes
+/// forward for the first time.
+#[tokio::test]
+async fn a_password_field_focused_by_the_first_front_refuses_the_second() {
+    const FIELD: u64 = 20;
+    for (role, allowed) in [("AXTextField", true), ("AXSecureTextField", false)] {
+        let lock = FrontingLock::isolated();
+        let desk = mail_desk().with_element(
+            FIELD,
+            support::DeskElement {
+                facts: support::facts(role, &[]),
+                ..support::DeskElement::default()
+            },
+        );
+        let screen = Screen::new(&desk);
+        let (mut hooks, _) = measured(&screen, &lock, true).await;
+        hooks.allow_second_front(
+            super::super::fronting::SecondFront::retaking(lock.clone(), Arc::default(), || true)
+                .unless_focus_is_secure(Arc::new(desk.clone()), support::grant()),
+        );
+        desk.state().focus = support::DeskFocus::Element(FIELD);
+        assert_eq!(hooks.prepare_second_front(), allowed, "{role}");
+        assert_eq!(lock.held(), allowed, "{role}");
+    }
 }
 
 /// An activation the first front never saw land can still arrive: its late

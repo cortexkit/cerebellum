@@ -205,7 +205,9 @@ Automations run with nobody there to answer a card, so a flow can use only appro
 No approval allows these:
 
 - **Key combinations that end or lock your session.**
-  - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added. Also Control-F2 and Control-F8, with any other modifier keys, because they put the keyboard into the menus. What counts is the letter your keyboard layout types, so this also holds on a French keyboard, for example. If the layout can't be read, every letter with the modifier keys of the first four is refused.
+  - macOS: Control-Command-Q, Shift-Command-Q, Option-Command-Esc, Shift-Command-Delete, and the same with Option and Shift added. Also Control-F2 and Control-F8, with any other modifier keys, because they put the keyboard into the menus. What counts is what a key types, not where it is. This is checked in every keyboard layout in your input menu. If you use an input method such as Pinyin, its layouts are checked too.
+  - macOS, shortcuts that could turn into another one: macOS can switch the keyboard layout by itself when an app comes to the front. While that is turned on, a shortcut is refused if its key means a different shortcut in another of these layouts. If a layout can't be read, every shortcut with a letter, a number or a sign is refused.
+  - macOS, shortcuts you gave to a command in the Apple menu, such as Sleep. If an app doesn't make its Apple menu readable in time, this can't be checked, and the shortcut is sent.
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
@@ -233,6 +235,8 @@ Browser and Computer Use checks the current user's Windows registration. It requ
 Refusals include `package_not_store_signed`, `package_status_bad`, `package_external_location` (also for a program outside the registered install folder) and `package_files_writable` (a declared mutable folder, as in some Store games). Before each action, the package, application and publisher must still match the approval. A Store update that preserves that identity does not require a new approval.
 
 Protected targets include the Start menu, taskbar, lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog and AccountsControl), Windows Hello enrollment, SmartScreen's app-reputation prompt, family safety controls, the assigned-access lock screen, Take a Test, Windows Security on Windows 10 and 11, Search and the touch keyboard host. Approval does not override these exclusions.
+
+**A power cut on Windows.** Windows doesn't confirm that a new folder has reached the disk. If the power fails within seconds of your very first approval, that approval can be gone afterwards, and you're asked again.
 
 **Keyboard and mouse input on Windows.** If another program intercepts a key press or mouse action first, Browser and Computer Use may not see it. That input cannot be relied on to stop a Fonso’s action.
 

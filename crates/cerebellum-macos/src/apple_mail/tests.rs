@@ -557,7 +557,11 @@ fn a_filter_can_name_the_recipients_and_be_counted() {
 #[cfg(feature = "desk-probe")]
 #[test]
 fn processor_time_grows_with_work_and_is_unknown_without_a_process() {
-    let process = |pid| MailProcess { pid, started: 0 };
+    let process = |pid| MailProcess {
+        pid,
+        started: 0,
+        may_ask: true,
+    };
     let own = process(std::process::id() as i32);
     let before = own.processor_time().unwrap();
     let started = Instant::now();
@@ -976,11 +980,13 @@ fn stale_handles_and_exhausted_windows_do_not_reach_the_issue_notification() {
     let mail = MailProcess {
         pid: PID,
         started: 12,
+        may_ask: true,
     };
     let mut stale = OutgoingMessage {
         process: MailProcess {
             pid: PID,
             started: 11,
+            may_ask: true,
         },
         id: FIRST,
         is_reply: false,
@@ -1033,7 +1039,7 @@ fn a_test_build_cannot_open_mail_events_or_issue_one() {
     let hook = || -> Result<(), MailError> { panic!("a closed event reached its issue hook") };
     let ticks = Ticks::within(Duration::from_secs(1)).unwrap();
     assert!(matches!(
-        event.send(ticks, Prompt::Allowed, hook),
+        event.send(ticks, true, hook),
         Err(MailError::EventsClosed)
     ));
 }
@@ -1194,7 +1200,22 @@ fn a_test_build_cannot_read_or_ask_for_the_permission() {
     let mail = MailProcess {
         pid: std::process::id() as i32,
         started: 0,
+        may_ask: true,
     };
     assert_eq!(mail.permission(), Err(MailError::EventsClosed));
     assert_eq!(mail.ask_permission(), Err(MailError::EventsClosed));
+}
+
+#[test]
+fn only_work_that_nobody_waits_for_forbids_macos_to_ask_the_person() {
+    // The values of kAEWaitReply, kAENeverInteract, kAEDontReconnect and
+    // kAEDontRecord, and of kAEDoNotPromptForUserConsent.
+    assert_eq!(native::send_mode(true), 0x1093);
+    assert_eq!(native::send_mode(false), 0x2_1093);
+    let mail = MailProcess {
+        pid: PID,
+        started: 12,
+        may_ask: true,
+    };
+    assert!(!mail.never_asking().may_ask);
 }

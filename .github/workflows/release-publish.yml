@@ -16,6 +16,10 @@ concurrency:
   group: release-candidate-promotion
   cancel-in-progress: false
 
+env:
+  # As in release.yml.
+  FIRST_VERSION: "0.1.0"
+
 jobs:
   source:
     name: Require the default-branch workflow revision
@@ -99,7 +103,7 @@ jobs:
             echo '::error::Release tag no longer points to the authorized source revision'
             exit 1
           fi
-          printf '%s\n' "run_id=$run_id" "attempt=$attempt" "tag=$tag" "revision=$revision" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "run_id=$run_id" "attempt=$attempt" "tag=$tag" "version=${tag#v}" "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -161,7 +165,8 @@ jobs:
           fi
           bash "$checker" --verify-trailers "$assets" "$open" "$PEER_TRAILER" "$PEER_KEY_LIST"
 
-      - name: Stage the authorized bytes as a draft
+      - name: Fetch the changes of this version from the released commit
+        if: steps.run.outputs.version != env.FIRST_VERSION
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_COMMIT: ${{ steps.run.outputs.revision }}
@@ -169,11 +174,33 @@ jobs:
         shell: bash
         run: |
           gh api --method GET -H 'Accept: application/vnd.github.raw+json' \
-            "repos/$GITHUB_REPOSITORY/contents/.cortexkit/release-notes/$RELEASE_TAG.md" -f ref="$RELEASE_COMMIT" > release-notes.md
-          test -s release-notes.md
+            "repos/$GITHUB_REPOSITORY/contents/.cortexkit/release-notes/$RELEASE_TAG.md" -f ref="$RELEASE_COMMIT" > changes.md
+
+      # The page and the manifest are part of the authorized inventory.
+      - name: Write the release's title and text
+        id: release-text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244 # untagged, 23 Dec 2026
+        with:
+          module-id: cerebellum
+          version: ${{ steps.run.outputs.version }}
+          page: candidate/assets/module-cerebellum.md
+          manifest: candidate/assets/release-manifest.json
+          first-version: ${{ env.FIRST_VERSION }}
+          changes: changes.md
+          check-docs: true
+
+      - name: Stage the authorized bytes as a draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_COMMIT: ${{ steps.run.outputs.revision }}
+          RELEASE_TAG: ${{ steps.run.outputs.tag }}
+          TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
+          TITLE: ${{ steps.release-text.outputs.title }}
+        shell: bash
+        run: |
           [[ $(bash trusted/scripts/release/verify-assets.sh --tag-revision "$RELEASE_TAG") == "$RELEASE_COMMIT" ]]
           gh release create "$RELEASE_TAG" candidate/assets/* --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --title "$RELEASE_TAG" --notes-file release-notes.md
+            --draft --verify-tag --title "$TITLE" --notes-file "$TEXT_FILE"
 
       - name: Verify the uploaded draft bytes and publish without rebuilding
         env:

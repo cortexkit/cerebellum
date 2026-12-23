@@ -1,5 +1,6 @@
 //! Remove temporary signatures from Mail when no call does it: some time after a
-//! call, at the module's start and after a withdrawal.
+//! call, at the module's start, after a withdrawal, and every two minutes for as
+//! long as one may be left.
 
 use std::time::Duration;
 
@@ -17,8 +18,13 @@ const TRY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a try waits for calls that are putting their text in.
 const TRY_WAIT: Duration = Duration::from_secs(20);
 
-/// Remove every temporary signature of a running Mail now.
-pub(super) fn remove_leftovers<A: Adapter>(adapter: &mut A, leftovers: &Leftovers) -> Attempt {
+/// Remove every temporary signature of a running Mail now. `named_none` says
+/// that Mail named none a few seconds ago.
+pub(super) fn remove_leftovers<A: Adapter>(
+    adapter: &mut A,
+    leftovers: &Leftovers,
+    named_none: bool,
+) -> Attempt {
     let lock = adapter.text_lock();
     let Ok(_held) = hold(&lock, Instant::now() + TRY_WAIT, &|| Ok(())) else {
         return Attempt::Failed;
@@ -31,23 +37,28 @@ pub(super) fn remove_leftovers<A: Adapter>(adapter: &mut A, leftovers: &Leftover
         deadline: Instant::now() + TRY_TIMEOUT,
         remaining: TRY_TIMEOUT,
     };
-    let removed = (|| {
-        let mut left = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
-        if !left.is_empty() {
-            for name in &left {
-                let deleted = budget.event(|time| adapter.delete_signature(time, name));
-                if deleted == Err(MailError::AutomationDenied) {
-                    return Err(MailError::AutomationDenied);
-                }
-            }
-            // What Mail names afterwards decides, not what it answered above.
-            left = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
+    let tried = (|| {
+        // A Mail that isn't open gets no event: the adapter first looks for its
+        // process.
+        let found = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
+        if found.is_empty() {
+            return Ok(match named_none {
+                true if leftovers.confirm(&found) => Attempt::Removed,
+                // A call that runs now still needs the note.
+                true => Attempt::Failed,
+                false => Attempt::NamedNone,
+            });
         }
-        Ok(leftovers.confirm(&left))
+        for name in &found {
+            let _ = budget.event(|time| adapter.delete_signature(time, name));
+        }
+        // What Mail names afterwards decides, not what it answered above.
+        let left = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
+        if left.is_empty() {
+            return Ok(Attempt::NamedNone);
+        }
+        leftovers.confirm(&left);
+        Ok::<_, MailError>(Attempt::Failed)
     })();
-    match removed {
-        Ok(true) => Attempt::Removed,
-        Err(MailError::AutomationDenied) => Attempt::Refused,
-        Ok(false) | Err(_) => Attempt::Failed,
-    }
+    tried.unwrap_or(Attempt::Failed)
 }

@@ -2056,13 +2056,19 @@ where
         if let Some(hooks) = &chord_hooks {
             let gate = badge_gate.clone();
             let admission = admission.clone();
-            hooks.allow_second_front(fronting::SecondFront::retaking(
+            let mut second = fronting::SecondFront::retaking(
                 self.fronting_lock.clone(),
+                Arc::clone(&self.held_input),
                 move || {
                     cerebellum_computer::dispatch::MutationGate::begin_mutation(gate.as_ref())
                         && admission.commit()
                 },
-            ));
+            );
+            if check_focus {
+                second =
+                    second.unless_focus_is_secure(self.app_state_source.clone(), grant.clone());
+            }
+            hooks.allow_second_front(second);
         }
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();

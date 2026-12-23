@@ -72,6 +72,16 @@ async fn labels(
     rows: Vec<AgentGrant>,
     programs: Vec<(&'static str, &'static str, Arc<Program>)>,
 ) -> BTreeMap<String, (String, String)> {
+    let (planes, running) = planes_with(rows, programs);
+    let labels = listed(&planes).await;
+    assert_eq!(running.readings.load(Ordering::SeqCst), 1);
+    labels
+}
+
+fn planes_with(
+    rows: Vec<AgentGrant>,
+    programs: Vec<(&'static str, &'static str, Arc<Program>)>,
+) -> (Planes, Arc<Running>) {
     let (mut planes, store, _, _) = fixture(rows);
     let running = Arc::new(Running {
         readings: AtomicU64::new(0),
@@ -80,9 +90,12 @@ async fn labels(
     planes.management = Arc::new(
         management::ManagementPlane::new(running.clone()).with_agent_grants(store.clone()),
     );
-    let (kind, listed) = call(&planes, aggregator(), LIST, json!({})).await;
+    (planes, running)
+}
+
+async fn listed(planes: &Planes) -> BTreeMap<String, (String, String)> {
+    let (kind, listed) = call(planes, aggregator(), LIST, json!({})).await;
     assert_eq!(kind, FrameType::Response);
-    assert_eq!(running.readings.load(Ordering::SeqCst), 1);
     let text = |row: &Value, field: &str| row[field].as_str().unwrap().to_owned();
     listed["grants"]
         .as_array()
@@ -170,4 +183,38 @@ async fn a_signature_check_that_does_not_finish_costs_a_name_and_not_the_list() 
     assert_eq!(labels["grt_05"], shown("Preview", PREVIEW));
     assert_eq!(labels["grt_01"], shown(TEXT_EDIT, TEXT_EDIT));
     drop(release);
+}
+
+/// The apps ask again and again while their Permissions page is open.
+#[tokio::test]
+async fn a_check_that_hangs_gets_no_second_one_beside_it() {
+    let (release, stalled) = std::sync::mpsc::channel();
+    let stalled = Arc::new(Program {
+        signer: "fixture signer",
+        checks: AtomicU64::new(0),
+        stalled: Some(Mutex::new(stalled)),
+    });
+    let programs = vec![
+        (PREVIEW, "Preview", program("fixture signer")),
+        (TEXT_EDIT, "TextEdit", stalled.clone()),
+    ];
+    let (planes, running) = planes_with(corpus_rows(), programs);
+    listed(&planes).await;
+    for _ in 0..3 {
+        let labels = listed(&planes).await;
+        assert_eq!(labels["grt_05"], shown(PREVIEW, PREVIEW));
+        assert_eq!(labels["grt_01"], shown(TEXT_EDIT, TEXT_EDIT));
+    }
+    assert_eq!(running.readings.load(Ordering::SeqCst), 1);
+    assert_eq!(stalled.checks.load(Ordering::SeqCst), 1);
+
+    // Once the first check has ended, the next list has names again.
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, async {
+        while listed(&planes).await["grt_01"] != shown("TextEdit", TEXT_EDIT) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a finished check lets the next one start");
 }

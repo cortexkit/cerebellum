@@ -13,7 +13,7 @@ use std::{
 
 use tokio::time::Instant;
 
-use crate::mail_leftovers::Leftovers;
+use crate::mail_leftovers::{Leftovers, Remains};
 
 use super::{Adapter, Kind, MailError, Outcome, Refusal, Work};
 
@@ -101,16 +101,16 @@ impl Temporary {
         self.leftovers.making(name);
     }
 
-    /// Say in the reply when the text may still be in the person's list, and
-    /// see to it that it doesn't stay there.
+    /// Say in the reply when the text of this call or of an earlier one may
+    /// still be in the person's list, and see to it that it doesn't stay there.
     pub(in super::super) fn end(&self, outcome: Outcome) -> Outcome {
-        self.leftovers.try_later();
-        match self.name.get() {
-            Some(name) if self.leftovers.may_remain(name) => Outcome::TextMayRemain {
-                outcome: Box::new(outcome),
-                signature: name.clone(),
-            },
-            _ => outcome,
+        let name = self.name.get();
+        let Some(remains) = self.leftovers.call_ended(name.map(String::as_str)) else {
+            return outcome;
+        };
+        Outcome::TextMayRemain {
+            outcome: Box::new(outcome),
+            signature: name.filter(|_| remains == Remains::Own).cloned(),
         }
     }
 }

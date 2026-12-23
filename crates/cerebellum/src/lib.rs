@@ -100,6 +100,7 @@ mod call_context;
 mod call_mode_tests;
 mod call_queue;
 mod call_record_supervisor;
+mod cancel_handle;
 pub mod capability;
 pub mod cdp;
 pub mod cingulate_client;
@@ -272,6 +273,7 @@ pub use browser_type::{
     JournalError, JournalEvent, RecordingAuthorizer, RecordingJournal, StaleReason,
     TypeDriverError, TypeGeometry, TypeTarget, BROWSER_EVIDENCE_ELIGIBILITY_SHA256,
 };
+pub use cancel_handle::{CancelHandle, CancelSignal};
 pub use capability::{handle_browser_status, handle_browser_status_for_identity};
 pub use cerebellum_core::config::{parse_config, Config, ConfigError, HealthConfig};
 pub use cerebellum_core::health::HealthState;
@@ -3083,98 +3085,6 @@ fn decode_hello_ack(
 #[cfg(test)]
 type RouteTestHandler =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
-
-/// A caller-owned interrupt signal; firing it never aborts the task that must
-/// release held input and finalize the journal.
-#[derive(Clone, Debug)]
-pub struct CancelHandle(Arc<CancelSignal>);
-
-/// The flag a polling loop reads, and a notifier for a call that waits on
-/// something else (a person's answer) and must stop at once when cancelled.
-#[derive(Debug, Default)]
-pub struct CancelSignal {
-    cancelled: std::sync::atomic::AtomicBool,
-    notify: tokio::sync::Notify,
-    terminal: std::sync::Mutex<Option<std::sync::Weak<TerminalArbiter>>>,
-    standalone_launch:
-        std::sync::Mutex<Option<std::sync::Weak<cerebellum_computer::app_state::LaunchLatch>>>,
-}
-
-impl CancelHandle {
-    pub fn pending() -> Self {
-        Self(Arc::new(CancelSignal::default()))
-    }
-    pub fn for_uninterruptible_probe() -> Self {
-        Self::pending()
-    }
-    pub fn cancel(&self) {
-        self.stop_terminal(TerminalCause::Cancelled);
-        self.0
-            .cancelled
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(latch) = self
-            .0
-            .standalone_launch
-            .lock()
-            .unwrap()
-            .take()
-            .and_then(|latch| latch.upgrade())
-        {
-            latch.stop();
-        }
-        self.0.notify.notify_waiters();
-    }
-
-    fn arm_standalone_launch(&self) -> Arc<cerebellum_computer::app_state::LaunchLatch> {
-        let latch = Arc::<cerebellum_computer::app_state::LaunchLatch>::default();
-        let mut registered = self.0.standalone_launch.lock().unwrap();
-        if self.is_cancelled() {
-            latch.stop();
-        }
-        *registered = Some(Arc::downgrade(&latch));
-        latch
-    }
-    fn stop_terminal(&self, cause: TerminalCause) {
-        if let Some(terminal) = self
-            .0
-            .terminal
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
-            terminal.stop(cause);
-        }
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(std::sync::atomic::Ordering::Acquire)
-    }
-    /// The agent whose cursor badge this request drew, if it was a computer
-    /// call that drew one.
-    fn cursor_agent(&self) -> Option<String> {
-        self.0
-            .terminal
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .and_then(|terminal| terminal.cursor_agent())
-    }
-    /// Resolve once the handle is cancelled, immediately if it already is.
-    pub async fn cancelled(&self) {
-        loop {
-            // Registered before the flag is read, so a cancel landing between
-            // the read and the wait still wakes this.
-            let notified = self.0.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
 
 /// The long-lived state a running module serves requests from.
 ///

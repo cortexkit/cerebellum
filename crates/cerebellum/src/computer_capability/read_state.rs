@@ -903,6 +903,7 @@ where
                     let admission = admission.clone();
                     hooks.allow_second_front(fronting::SecondFront::retaking(
                         self.fronting_lock.clone(),
+                        Arc::clone(&self.held_input),
                         move || gate.begin_mutation() && admission.commit(),
                     ));
                     image_hooks = Some(hooks);

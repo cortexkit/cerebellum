@@ -433,16 +433,17 @@ fn show_ruler(state: &mut support::DeskState) {
 }
 
 /// The application rebuilds its Help menu as it comes to the front, and the
-/// command's effect shows only after the person's application is back, while
-/// the person types in it.
+/// command's effect shows only after the person's application is back, once
+/// the person has stopped typing in it.
 #[tokio::test]
 async fn an_effect_after_the_return_is_reported_and_a_rebuilt_menu_is_not() {
     let (rig, command, old_help) = help_rig(|since_return, state| {
         set_help(state, help_menu(true));
-        if since_return > 0 {
+        if (1..=2).contains(&since_return) {
             state.input.push((0, std::time::Instant::now()));
         }
-        if since_return > 2 {
+        // Input a moment before a look can count for the next one, too.
+        if since_return > 4 {
             show_ruler(state);
         }
     })
@@ -569,6 +570,99 @@ async fn the_person_in_the_target_after_the_return_ends_the_wait() {
     assert!(text.contains("No change confirmed yet"), "{reply}");
     let next = press(&rig, json!({"element_id": command})).await;
     assert_eq!(next["outcome"], "state_changed_by_person", "{next}");
+}
+
+/// A press whose reply must not name the ruler, because the person put it there,
+/// and a next press that must notice them by the focus they moved.
+async fn assert_left_to_the_person(rig: &Rig, command: &str) -> Value {
+    let reply = press(rig, json!({"element_id": command})).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(text.contains("No change confirmed yet"), "{reply}");
+    assert!(!text.contains("ruler"), "{reply}");
+    let next = press(rig, json!({"element_id": command})).await;
+    assert_eq!(next["outcome"], "state_changed_by_person", "{next}");
+    assert_eq!(rig.desk.state().presses, [EDIT, SELECT_ALL]);
+    reply
+}
+
+/// The person presses a key in the target after the last look in front, before
+/// the module asks for their application or while that is still on its way.
+#[tokio::test]
+async fn a_key_in_the_target_just_before_the_return_is_not_the_commands_effect() {
+    for on_its_way in [false, true] {
+        let screen = Arc::new(std::sync::OnceLock::<Screen>::new());
+        let pressed_in = screen.clone();
+        let (rig, command, _) = help_rig(move |since_return, state| {
+            set_help(state, help_menu(true));
+            if since_return > 0 {
+                show_ruler(state);
+            } else if !on_its_way {
+                let mut screen = pressed_in.get().unwrap().state();
+                screen.last_input_ms = Some(screen.now + 1);
+                screen.now += 2;
+            }
+        })
+        .await;
+        assert!(screen.set(rig.screen.clone()).is_ok());
+        let desk = rig.desk.clone();
+        rig.screen.state().pointer.after_restore = Some(support::DeskHook(Arc::new(move || {
+            let mut state = desk.state();
+            state.focus = support::DeskFocus::Element(10);
+            if on_its_way {
+                state.input.push((0, std::time::Instant::now()));
+            }
+        })));
+        let reply = assert_left_to_the_person(&rig, &command).await;
+        assert_eq!(
+            reply["fronting"]["person_input_during_fronting"] == true,
+            !on_its_way,
+            "{reply}"
+        );
+    }
+}
+
+/// The person clicks into the target and back to their application, or scrolls
+/// in the target behind it, while the module reads. Their application is in
+/// front whenever the module looks.
+#[tokio::test]
+async fn input_while_the_target_is_read_after_the_return_is_not_the_commands_effect() {
+    for reads_with_input in [1, usize::MAX] {
+        let (rig, command, _) = help_rig(move |since_return, state| {
+            set_help(state, help_menu(true));
+            if since_return > 0 {
+                show_ruler(state);
+                state.focus = support::DeskFocus::Element(10);
+                if since_return <= reads_with_input {
+                    state.input.push((0, std::time::Instant::now()));
+                }
+            }
+        })
+        .await;
+        assert_left_to_the_person(&rig, &command).await;
+    }
+}
+
+#[tokio::test]
+async fn an_application_the_person_switches_to_after_the_return_is_not_an_effect() {
+    let (rig, command, _) = help_rig(|since_return, state| {
+        set_help(state, help_menu(true));
+        if since_return > 0 {
+            state.frontmost = Some(300);
+            state.running = Some(vec![cerebellum_computer::app_state::source::RunningApp {
+                name: "Notes".into(),
+                bundle_identity: "com.example.notes".into(),
+                pid: 300,
+                frontmost: true,
+            }]);
+        }
+    })
+    .await;
+    let reply = press(&rig, json!({"element_id": command})).await;
+    assert_eq!(reply["outcome"], "completed", "{reply}");
+    let text = reply["state_text"].as_str().unwrap();
+    assert!(!text.contains("came to the front"), "{reply}");
 }
 
 #[tokio::test]

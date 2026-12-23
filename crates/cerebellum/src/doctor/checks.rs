@@ -87,10 +87,19 @@ const WORDING: &[Wording] = &[
     // Provisional wording: the product owner hasn't approved it yet.
     Wording {
         id: MAIL_TEXT_LEFT,
-        summary: "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail and run `ck module restart cerebellum`, or delete it in Mail's settings under Signatures.",
+        summary: mail_text_left(cfg!(mail_reviewed)),
         step: None,
     },
 ];
+
+/// Only a build with the Mail commands ever removes the text itself.
+const fn mail_text_left(mail_commands: bool) -> &'static str {
+    if mail_commands {
+        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail, and Alfonso removes it within a few minutes, or delete it in Mail's settings under Signatures."
+    } else {
+        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Delete it in Mail's settings under Signatures."
+    }
+}
 
 fn wording(id: &str) -> &'static Wording {
     WORDING
@@ -306,18 +315,23 @@ fn interrupted_grant_finding(doctor: &Doctor) -> Option<Finding> {
 }
 
 /// The Mail commands remove this note once Mail no longer names a temporary
-/// signature. What it says doesn't matter, so an unreadable one counts too.
+/// signature. What it says doesn't matter, so an unreadable one counts too. A
+/// folder on the way to it that can't be opened says nothing about a note.
 #[cfg(any(target_os = "macos", all(test, unix)))]
 fn mail_text_finding(doctor: &Doctor) -> Option<Finding> {
-    let relative = Path::new("journal").join(crate::mail_leftovers::FILE);
-    let read = read_module_file(doctor, &relative, SMALL_STORE_LIMIT);
-    (!not_found(&read)).then(|| {
-        diagnosed(
-            MAIL_TEXT_LEFT,
-            Severity::Warning,
-            vec![data_path(doctor.module_root().join(relative))],
-        )
-    })
+    let note = doctor
+        .module_root()
+        .join("journal")
+        .join(crate::mail_leftovers::FILE);
+    // Like the reads of the other files, this doesn't follow a link to a folder
+    // elsewhere.
+    let reached = note
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(&doctor.data_home))
+        .all(|folder| std::fs::symlink_metadata(folder).is_ok_and(|folder| folder.is_dir()));
+    (reached && std::fs::symlink_metadata(&note).is_ok())
+        .then(|| diagnosed(MAIL_TEXT_LEFT, Severity::Warning, vec![data_path(note)]))
 }
 
 fn profile_finding(doctor: &Doctor, report: &crate::profile::ActiveRebindReport) -> Finding {

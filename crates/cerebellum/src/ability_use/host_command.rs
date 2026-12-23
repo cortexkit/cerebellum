@@ -85,11 +85,12 @@ pub(crate) enum Outcome {
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     MailRefused(mail::Refusal),
     /// The call ended with `outcome`, and the text of its email may still be in
-    /// Mail's list of signatures under the name `signature`.
+    /// Mail's list of signatures under the name `signature`. Without a name, it
+    /// is the text of an earlier email.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     TextMayRemain {
         outcome: Box<Outcome>,
-        signature: String,
+        signature: Option<String>,
     },
 }
 
@@ -144,7 +145,7 @@ impl Outcome {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::TextMayRemain { outcome, signature } => {
                 let (mut reply, refused) = outcome.body();
-                mail::add_text_may_remain(&mut reply, code, &signature);
+                mail::add_text_may_remain(&mut reply, code, signature.as_deref());
                 (reply, refused)
             }
         }

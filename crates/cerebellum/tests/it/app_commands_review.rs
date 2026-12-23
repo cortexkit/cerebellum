@@ -54,6 +54,18 @@ fn only_the_exact_form_binds_an_optimised_build() {
     }
 }
 
+/// release-build.sh without the lines of the keys that these tests bind. A
+/// release branch already has some of them.
+fn unbound_script() -> String {
+    let keys = [READERS, picture_text_review::BINDING, BINDING].map(|binding| binding.key);
+    let bound = |line: &&str| {
+        keys.iter()
+            .any(|key| line.starts_with(&format!("export {key}=")))
+    };
+    let lines = RELEASE_SCRIPT.split_inclusive('\n');
+    lines.filter(|line| !bound(line)).collect()
+}
+
 /// `script` with a line for `binding` directly below its anchor.
 fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str) -> String {
     let anchor = format!("{}\n", binding.anchor);
@@ -64,19 +76,20 @@ fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str
 
 #[test]
 fn the_release_script_may_gain_only_the_line_below_the_anchor() {
-    let check = |current: &str| BINDING.script_matches_review(RELEASE_SCRIPT, current);
-    let with_key = bound(RELEASE_SCRIPT, &BINDING, REVISION);
-    assert_eq!(check(RELEASE_SCRIPT), Ok(()));
+    let script = unbound_script();
+    let check = |current: &str| BINDING.script_matches_review(&script, current);
+    let with_key = bound(&script, &BINDING, REVISION);
+    assert_eq!(check(&script), Ok(()));
     assert_eq!(check(&with_key), Ok(()));
     let line = format!("export {}={REVISION}", BINDING.key);
     for changed in [
         format!("{with_key}echo unreviewed\n"),
-        format!("{RELEASE_SCRIPT}{line}\n"),
+        format!("{script}{line}\n"),
         with_key.replace(&line, &format!("{line}; echo unreviewed")),
         with_key.replace(&line, &format!("{line}\n{line}")),
         with_key.replace(&line, &format!("export {}=app-commands-ci", BINDING.key)),
         with_key.replace(&line, &format!("export {}=\"{REVISION}\"", BINDING.key)),
-        RELEASE_SCRIPT.replace(BINDING.anchor, "# another anchor"),
+        script.replace(BINDING.anchor, "# another anchor"),
     ] {
         assert!(check(&changed).is_err());
     }
@@ -91,9 +104,10 @@ fn keys_bound_together_do_not_make_each_other_stale() {
         (picture_text_review::BINDING, picture),
         (BINDING, REVISION),
     ];
+    let unbound = unbound_script();
     let script = all
         .iter()
-        .fold(RELEASE_SCRIPT.to_owned(), |script, (binding, revision)| {
+        .fold(unbound.clone(), |script, (binding, revision)| {
             bound(&script, binding, revision)
         });
     // The Mail commands were reviewed before the other two keys were bound.
@@ -103,23 +117,20 @@ fn keys_bound_together_do_not_make_each_other_stale() {
             binding.without_bound_line(&script, revision)
         })
         .unwrap();
-    assert_eq!(
-        BINDING.script_matches_review(RELEASE_SCRIPT, &alone),
-        Ok(())
-    );
+    assert_eq!(BINDING.script_matches_review(&unbound, &alone), Ok(()));
     // And the other two pass their common check with the Mail line set aside.
     let pair = BINDING.without_bound_line(&script, REVISION).unwrap();
     assert_eq!(
-        picture_text_review::paired_script_matches_review(RELEASE_SCRIPT, &pair, readers, picture),
+        picture_text_review::paired_script_matches_review(&unbound, &pair, readers, picture),
         Ok(())
     );
 
     // Only the line this build is bound with is set aside, only in its place.
     let other = "macos-app-commands-review/v1@7654321";
     assert_eq!(BINDING.without_bound_line(&script, other).unwrap(), script);
-    let moved = format!("{RELEASE_SCRIPT}export {}={REVISION}\n", BINDING.key);
+    let moved = format!("{unbound}export {}={REVISION}\n", BINDING.key);
     assert_eq!(BINDING.without_bound_line(&moved, REVISION).unwrap(), moved);
-    let tampered = bound(RELEASE_SCRIPT, &BINDING, "$(echo unreviewed)");
+    let tampered = bound(&unbound, &BINDING, "$(echo unreviewed)");
     let kept = BINDING.without_bound_line(&tampered, "$(echo unreviewed)");
     assert_eq!(kept.unwrap(), tampered);
 }

@@ -87,11 +87,23 @@ async fn witness<T>(
     None
 }
 
+/// A pointer call that was cancelled between its first and its last post. The
+/// call is answered at once: with the count of its posts if it had just ended,
+/// or, while it still ends, with what is certain: something was sent, and no
+/// button is held.
 fn cancelled_midstream(reply: &Value, full_posts: u64) -> bool {
-    reply["outcome"] == "cancelled"
-        && reply["posts_returned"]
+    match reply["outcome"].as_str() {
+        Some("cancelled") => reply["posts_returned"]
             .as_u64()
-            .is_some_and(|posts| (1..full_posts).contains(&posts))
+            .is_some_and(|posts| (1..full_posts).contains(&posts)),
+        Some("dispatch_outcome_unknown") => {
+            let detail = &reply["detail"];
+            detail["reason"] == "cancelled"
+                && detail["dispatched"] == true
+                && detail["held_state"] == "none_held"
+        }
+        _ => false,
+    }
 }
 
 /// A typing call that ended as stopped, with `chars` of the text in the
@@ -804,6 +816,16 @@ mod tests {
             );
         }
         assert!(!cancelled_midstream(&json!({"outcome": "cancelled"}), 3));
+        for (reason, dispatched, held, expected) in [
+            ("cancelled", true, "none_held", true),
+            ("cancelled", true, "unknown", false),
+            ("cancelled", false, "none_held", false),
+            ("application_did_not_answer", true, "none_held", false),
+        ] {
+            let reply = json!({"outcome": "dispatch_outcome_unknown", "detail": {
+                "reason": reason, "dispatched": dispatched, "held_state": held}});
+            assert_eq!(cancelled_midstream(&reply, 3), expected, "{reply}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ use cerebellum_computer::app_state::source::{
 use cerebellum_computer::platform::ProcessGrant;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CONVERSATION: &str = "menu-settle";
 const VIEW: u64 = 10;
@@ -429,8 +429,10 @@ fn what_really_changed_in_another_menu_is_named_last() {
             bound,
             ..Press::new(SHOW_RULER, script)
         };
-        let (reply, reads) = press(SHORT, vec![after]).reply_then_nothing(after);
-        assert!(reads > 2, "it doesn't end the wait");
+        let began = Instant::now();
+        let (reply, _) = press(SHORT, vec![after]).reply_then_nothing(after);
+        // How many reads fit in depends on the computer.
+        assert!(began.elapsed() >= SHORT, "it doesn't end the wait");
         if named {
             assert!(text(&reply).contains("menu item Editor Guide\n"), "{reply}");
             assert!(!text(&reply).contains(MORE_MAY_FOLLOW), "{reply}");
