@@ -297,7 +297,7 @@ where
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     let review = send
         .as_ref()
-        .map(|send| (Arc::clone(&send.review_id), Arc::clone(&send.card_note)));
+        .map(|send| (Arc::clone(&send.review_id), Arc::clone(&send.card_notes)));
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     let temporary = Arc::new(mail::Temporary::new(Arc::clone(
         &call.planes.management.email_rules.leftovers,
@@ -351,7 +351,7 @@ where
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
                 review_id: review.as_ref().and_then(|(id, _)| id.get().cloned()),
                 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-                card_note: review.and_then(|(_, note)| note.get().copied()),
+                card_notes: review.and_then(|(_, notes)| notes.get().cloned()),
                 ..worker_audit
             };
             let recorded = worker_audit

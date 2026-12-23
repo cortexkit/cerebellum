@@ -84,45 +84,58 @@ pub fn subject(original: &str) -> String {
     subject.trim_end().to_owned()
 }
 
-/// What the card says about the original, the first that applies.
+/// Something the card says about the original. One email can call for several.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sign {
-    /// "This email couldn't be checked."
+    /// It couldn't be checked: the headers can't be read, or it isn't known
+    /// whether the email was answered already.
     Unchecked,
-    /// "This sender isn't proven."
+    /// The provider's check for the sender didn't pass.
     NotProven,
-    /// "This looks like an automatic email."
+    /// A header or the sender's name says a program sent it.
     Automatic,
-    /// "This email was already answered."
+    /// It is known to be answered already.
     Answered,
 }
 
-/// What the person is told about the original, or None if nothing stands out.
+/// Everything that applies to the original, in a fixed order: `Answered`, then
+/// `Unchecked` or `NotProven` (never both), then `Automatic`.
+///
+/// `Automatic` needs readable headers, even when it comes from the sender's
+/// name. `NotProven` is left out whenever `Unchecked` is given: one says the
+/// check couldn't be made, the other that it was made and didn't pass.
 ///
 /// `headers` are the email's headers as received (None if they can't be read),
 /// `server` is the server name of the account that holds the email,
 /// `recipient` the address from [`recipient`], and `answered` whether the email
 /// is known to be answered already (None if that can't be found out).
-pub fn sign(
+pub fn signs(
     headers: Option<&str>,
     server: &str,
     recipient: &str,
     answered: Option<bool>,
-) -> Option<Sign> {
-    let (Some(Ok(headers)), Some((local, domain)), Some(answered)) = (
-        headers.map(mime::raw_headers),
-        address_parts(recipient),
-        answered,
-    ) else {
-        return Some(Sign::Unchecked);
-    };
-    if !checked::proven(&headers, server, domain) {
-        Some(Sign::NotProven)
-    } else if automatic(&headers) || automatic_name(local) {
-        Some(Sign::Automatic)
-    } else {
-        answered.then_some(Sign::Answered)
+) -> Vec<Sign> {
+    let mut signs = Vec::new();
+    if answered == Some(true) {
+        signs.push(Sign::Answered);
     }
+    let headers = headers.map(mime::raw_headers).and_then(Result::ok);
+    let parts = address_parts(recipient);
+    if headers.is_none() || answered.is_none() || parts.is_none() {
+        signs.push(Sign::Unchecked);
+    }
+    if let Some(headers) = &headers {
+        let proven = parts
+            .filter(|_| answered.is_some())
+            .is_some_and(|(_, domain)| checked::proven(headers, server, domain));
+        if !signs.contains(&Sign::Unchecked) && !proven {
+            signs.push(Sign::NotProven);
+        }
+        if automatic(headers) || parts.is_some_and(|(local, _)| automatic_name(local)) {
+            signs.push(Sign::Automatic);
+        }
+    }
+    signs
 }
 
 /// The values of all headers with this name, the topmost first.
@@ -193,17 +206,101 @@ mod tests {
     const ADA: &str = "ada@example.com";
 
     #[test]
-    fn anything_that_cannot_be_found_out_is_unchecked() {
-        assert_eq!(sign(Some(HEADERS), GOOGLE, ADA, Some(false)), None);
+    fn a_plain_personal_email_needs_no_note() {
+        assert_eq!(signs(Some(HEADERS), GOOGLE, ADA, Some(false)), vec![]);
+    }
+
+    #[test]
+    fn unchecked_excludes_not_proven_and_automatic_needs_readable_headers() {
+        assert_eq!(
+            signs(Some(HEADERS), GOOGLE, ADA, None),
+            vec![Sign::Unchecked]
+        );
         for (headers, recipient, answered) in [
             (None, ADA, Some(false)),
             (Some(""), ADA, Some(false)),
-            (Some("no header"), ADA, Some(true)),
+            (Some("no header"), ADA, Some(false)),
             (Some(HEADERS), "ada", Some(false)),
-            (Some(HEADERS), ADA, None),
         ] {
-            let sign = sign(headers, GOOGLE, recipient, answered);
-            assert_eq!(sign, Some(Sign::Unchecked), "{headers:?} {recipient}");
+            let found = signs(headers, GOOGLE, recipient, answered);
+            assert_eq!(found, vec![Sign::Unchecked], "{headers:?} {recipient}");
+        }
+        assert_eq!(
+            signs(Some("no header"), GOOGLE, ADA, Some(true)),
+            vec![Sign::Answered, Sign::Unchecked]
+        );
+        // Neither a sender's name nor an unknown provider adds a note when the
+        // headers themselves can't be read.
+        assert_eq!(
+            signs(None, "imap.example.net", "noreply@example.com", Some(true)),
+            vec![Sign::Answered, Sign::Unchecked]
+        );
+    }
+
+    #[test]
+    fn every_sign_that_applies_stands_in_order() {
+        use Sign::{Answered, Automatic, NotProven, Unchecked};
+        let listed = format!("List-Id: <news.example.com>\r\n{HEADERS}");
+        let unknown = "imap.example.net";
+        for (headers, server, recipient, answered, expected) in [
+            (Some(HEADERS), GOOGLE, ADA, Some(true), vec![Answered]),
+            (Some(HEADERS), unknown, ADA, Some(false), vec![NotProven]),
+            // An account at an unknown provider whose email was answered.
+            (
+                Some(HEADERS),
+                unknown,
+                ADA,
+                Some(true),
+                vec![Answered, NotProven],
+            ),
+            (
+                Some(listed.as_str()),
+                GOOGLE,
+                ADA,
+                Some(false),
+                vec![Automatic],
+            ),
+            (
+                Some(listed.as_str()),
+                GOOGLE,
+                ADA,
+                Some(true),
+                vec![Answered, Automatic],
+            ),
+            (
+                Some(listed.as_str()),
+                unknown,
+                ADA,
+                Some(false),
+                vec![NotProven, Automatic],
+            ),
+            (
+                Some(listed.as_str()),
+                unknown,
+                ADA,
+                Some(true),
+                vec![Answered, NotProven, Automatic],
+            ),
+            (
+                Some(listed.as_str()),
+                unknown,
+                ADA,
+                None,
+                vec![Unchecked, Automatic],
+            ),
+            (
+                Some(HEADERS),
+                unknown,
+                "noreply@example.com",
+                Some(false),
+                vec![NotProven, Automatic],
+            ),
+        ] {
+            assert_eq!(
+                signs(headers, server, recipient, answered),
+                expected,
+                "{answered:?}"
+            );
         }
     }
 

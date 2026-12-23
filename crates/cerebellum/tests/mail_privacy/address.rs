@@ -239,8 +239,8 @@ pub(super) async fn scan(log: &Log) {
 fn check_journal(journal: &str) {
     const SAID: [&str; 13] = [
         "ability",
-        // Which note the card for a reply had.
-        "card_note",
+        // Which notes the card for a reply had, in their order.
+        "card_notes",
         "command",
         "count",
         "duration_ms",
@@ -267,6 +267,11 @@ fn check_journal(journal: &str) {
             .collect();
         assert!(other.is_empty(), "{other:?} in {detail}");
         assert!(detail["duration_ms"].is_u64(), "{detail}");
+        if let Some(notes) = detail.get("card_notes") {
+            let list = notes.as_array().expect("card_notes is a list");
+            assert!(!list.is_empty(), "{detail}");
+            assert!(list.iter().all(|code| code.is_string()), "{detail}");
+        }
         let operation = detail["operation"].as_str().unwrap_or("check");
         let count = match detail["count"].as_u64() {
             Some(count) => format!(" {count}"),

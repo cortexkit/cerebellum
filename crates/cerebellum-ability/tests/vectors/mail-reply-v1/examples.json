@@ -10,8 +10,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a personal email from Gmail",
@@ -21,8 +21,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a personal email from Outlook, received by iCloud",
@@ -32,8 +32,8 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a reply to our own email",
@@ -43,8 +43,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "the address without a name",
@@ -54,8 +54,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a capital letter in the domain",
@@ -65,8 +65,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@Example.COM",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "the old form with the name in a comment",
@@ -76,8 +76,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a folded From header",
@@ -87,8 +87,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a name in encoded words",
@@ -98,8 +98,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "a comma and an address in a quoted name",
@@ -109,8 +109,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "an address in the name isn't the sender",
@@ -120,8 +120,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "evil@example.org",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "Reply-To and Sender are never used",
@@ -131,8 +131,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "the account's server is imap.mail.me.com",
@@ -142,8 +142,8 @@
    "server": "imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "two From headers",
@@ -153,7 +153,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "two equal From headers, written differently",
@@ -163,7 +165,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "no From header",
@@ -173,7 +177,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "an empty From header",
@@ -183,7 +189,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "two addresses",
@@ -193,7 +201,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a second address behind an encoded word",
@@ -203,7 +213,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "two addresses in angle brackets without a comma",
@@ -213,7 +225,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a group",
@@ -223,7 +237,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a group with one address",
@@ -233,7 +249,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "an empty group",
@@ -243,7 +261,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "the address the email came to",
@@ -253,7 +273,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "own_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "Mail shows the address from the name",
@@ -263,7 +285,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_what_mail_shows",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "Mail shows another address",
@@ -273,7 +297,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_what_mail_shows",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "Mail shows an address with other capital letters",
@@ -283,7 +309,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_what_mail_shows",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a quoted name that never ends",
@@ -293,7 +321,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a comment that never ends",
@@ -303,7 +333,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "an angle bracket that never closes",
@@ -313,7 +345,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "an address only in an encoded word",
@@ -323,7 +357,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a name without an address",
@@ -333,7 +369,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a control character in the From header",
@@ -343,7 +381,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a line break that only some programs know",
@@ -353,7 +393,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a line that is no header",
@@ -363,7 +405,7 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": null
+   "decided_by": []
   },
   {
    "name": "the headers end in the middle of a name",
@@ -373,7 +415,7 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": null
+   "decided_by": []
   },
   {
    "name": "the headers end in the middle of the address",
@@ -383,7 +425,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a very long From header",
@@ -393,7 +437,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "unreadable",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "From stands only in the body",
@@ -403,7 +449,9 @@
    "server": "imap.gmail.com",
    "answered": false,
    "refusal": "not_one_address",
-   "decided_by": "From"
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "no result at all",
@@ -413,8 +461,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "Google wrote no DMARC result",
@@ -424,8 +476,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "DMARC failed",
@@ -435,8 +491,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "DMARC failed and the comment says it passed",
@@ -446,8 +506,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass only in a comment",
@@ -457,8 +521,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass only in a reason",
@@ -468,8 +536,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass only in the value of a property",
@@ -479,8 +551,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass only in an encoded word",
@@ -490,8 +566,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a quoted sender address that ends the comment",
@@ -501,8 +581,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "two DMARC results in one header",
@@ -512,8 +596,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass for another domain",
@@ -523,8 +611,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a comment that never ends in the result",
@@ -534,8 +626,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a result of another server",
@@ -545,8 +641,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "a server name that begins like Google's",
@@ -556,8 +656,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "Google's name in a comment",
@@ -567,8 +671,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "the sender's own result below Google's",
@@ -578,8 +686,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "the sender's own result below one that can't be read",
@@ -589,8 +701,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "another server's result above Google's doesn't count",
@@ -600,8 +716,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "the sender's result below Google's changes nothing",
@@ -611,8 +727,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "Google's name in capital letters and quotation marks",
@@ -622,8 +738,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "Google's result in an account at iCloud",
@@ -633,8 +749,12 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "an iCloud result without DMARC",
@@ -644,8 +764,12 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "DMARC failed at iCloud",
@@ -655,8 +779,12 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a pass under iCloud's name for another check",
@@ -666,8 +794,12 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": "Authentication-Results"
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "a provider that isn't known",
@@ -677,8 +809,12 @@
    "server": "imap.example.net",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "a server name that only ends like Google's",
@@ -688,19 +824,31 @@
    "server": "imap.gmail.com.example.org",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
-   "name": "not proven comes before automatic and answered",
+   "name": "an unproven list email that was already answered",
    "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id a1si1\r\n        for <billing@example.net>;\r\n        Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nList-Id: <news.example.com>\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
    "shown": "Ada Lovelace <ada@example.com>",
    "own": "billing@example.net",
    "server": "imap.gmail.com",
    "answered": true,
    "recipient": "ada@example.com",
-   "sign": "not_proven",
-   "decided_by": null
+   "signs": [
+    "answered",
+    "not_proven",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    null,
+    "List-Id"
+   ]
   },
   {
    "name": "an automatic answer",
@@ -710,8 +858,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Auto-Submitted"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Auto-Submitted"
+   ]
   },
   {
    "name": "an automatic answer with a comment",
@@ -721,8 +873,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Auto-Submitted"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Auto-Submitted"
+   ]
   },
   {
    "name": "Auto-Submitted says no",
@@ -732,8 +888,8 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": null,
-   "decided_by": "Authentication-Results"
+   "signs": [],
+   "decided_by": []
   },
   {
    "name": "Precedence bulk",
@@ -743,8 +899,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Precedence"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Precedence"
+   ]
   },
   {
    "name": "Precedence list",
@@ -754,8 +914,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Precedence"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Precedence"
+   ]
   },
   {
    "name": "Precedence junk",
@@ -765,8 +929,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Precedence"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Precedence"
+   ]
   },
   {
    "name": "Precedence auto_reply",
@@ -776,8 +944,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Precedence"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Precedence"
+   ]
   },
   {
    "name": "a mailing list",
@@ -787,8 +959,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "List-Id"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "List-Id"
+   ]
   },
   {
    "name": "a mailing list that names only its address",
@@ -798,8 +974,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "List-Post"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "List-Post"
+   ]
   },
   {
    "name": "a newsletter",
@@ -809,8 +989,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "List-Unsubscribe"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "List-Unsubscribe"
+   ]
   },
   {
    "name": "an empty Return-Path",
@@ -820,8 +1004,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Return-Path"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "Return-Path"
+   ]
   },
   {
    "name": "a sender that can't be answered",
@@ -831,8 +1019,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "no-reply@example.com",
-   "sign": "automatic",
-   "decided_by": "From"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a returned email",
@@ -842,8 +1034,12 @@
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "Mailer-Daemon@example.com",
-   "sign": "automatic",
-   "decided_by": "From"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "From"
+   ]
   },
   {
    "name": "a bounce address, received by iCloud",
@@ -853,19 +1049,29 @@
    "server": "p42-imap.mail.me.com",
    "answered": false,
    "recipient": "bounces.42@example.com",
-   "sign": "automatic",
-   "decided_by": "From"
+   "signs": [
+    "automatic"
+   ],
+   "decided_by": [
+    "From"
+   ]
   },
   {
-   "name": "automatic comes before answered",
+   "name": "an automatic email that was already answered",
    "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id a1si1\r\n        for <billing@example.net>;\r\n        Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nAuthentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=sel1 header.b=\"aB3/xY9=\";\r\n       spf=pass (google.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com\r\nPrecedence: bulk\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
    "shown": "Ada Lovelace <ada@example.com>",
    "own": "billing@example.net",
    "server": "imap.gmail.com",
    "answered": true,
    "recipient": "ada@example.com",
-   "sign": "automatic",
-   "decided_by": "Precedence"
+   "signs": [
+    "answered",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    "Precedence"
+   ]
   },
   {
    "name": "already answered",
@@ -875,8 +1081,12 @@
    "server": "imap.gmail.com",
    "answered": true,
    "recipient": "ada@example.com",
-   "sign": "answered",
-   "decided_by": null
+   "signs": [
+    "answered"
+   ],
+   "decided_by": [
+    null
+   ]
   },
   {
    "name": "no one knows whether it was answered",
@@ -886,8 +1096,165 @@
    "server": "imap.gmail.com",
    "answered": null,
    "recipient": "ada@example.com",
-   "sign": "unchecked",
-   "decided_by": null
+   "signs": [
+    "unchecked"
+   ],
+   "decided_by": [
+    null
+   ]
+  },
+  {
+   "name": "already answered at an unknown provider",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuthentication-Results: mx.example.net; dmarc=pass header.from=example.com\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.example.net",
+   "answered": true,
+   "recipient": "ada@example.com",
+   "signs": [
+    "answered",
+    "not_proven"
+   ],
+   "decided_by": [
+    null,
+    null
+   ]
+  },
+  {
+   "name": "already answered and DMARC failed",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuthentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": true,
+   "recipient": "ada@example.com",
+   "signs": [
+    "answered",
+    "not_proven"
+   ],
+   "decided_by": [
+    null,
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "not proven and automatic from a list",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuthentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nList-Id: <news.example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven",
+    "automatic"
+   ],
+   "decided_by": [
+    "Authentication-Results",
+    "List-Id"
+   ]
+  },
+  {
+   "name": "not proven without a result and automatically generated",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuto-Submitted: auto-generated\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    "Auto-Submitted"
+   ]
+  },
+  {
+   "name": "already answered and an automatic sender name",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <no-reply@example.com>\r\nAuthentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Example <no-reply@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Example <no-reply@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": true,
+   "recipient": "no-reply@example.com",
+   "signs": [
+    "answered",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    "From"
+   ]
+  },
+  {
+   "name": "unreadable headers and already answered",
+   "headers": null,
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": true,
+   "recipient": "ada@example.com",
+   "signs": [
+    "answered",
+    "unchecked"
+   ],
+   "decided_by": [
+    null,
+    null
+   ]
+  },
+  {
+   "name": "unreadable headers and not known to be answered",
+   "headers": null,
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.example.net",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "unchecked"
+   ],
+   "decided_by": [
+    null
+   ]
+  },
+  {
+   "name": "not known to be answered and automatic, never also not proven",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuthentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nList-Id: <news.example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": null,
+   "recipient": "ada@example.com",
+   "signs": [
+    "unchecked",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    "List-Id"
+   ]
+  },
+  {
+   "name": "already answered, not proven and automatic with a failed DMARC",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nAuthentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nPrecedence: bulk\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10]) by mx.google.com with ESMTPS id a1si1 for <billing@example.net>; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": true,
+   "recipient": "ada@example.com",
+   "signs": [
+    "answered",
+    "not_proven",
+    "automatic"
+   ],
+   "decided_by": [
+    null,
+    "Authentication-Results",
+    "Precedence"
+   ]
   }
  ]
 }

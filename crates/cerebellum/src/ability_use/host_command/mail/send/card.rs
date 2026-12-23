@@ -42,8 +42,9 @@ pub(in super::super) struct Card {
     pub(in super::super) decline: &'static str,
     /// The end of the call can come first.
     pub(in super::super) lifetime: Duration,
-    /// It stands in front of the other facts, so that a small screen shows it.
-    pub(in super::super) note: Option<Note>,
+    /// All of them go into one fact in front of the other facts, so that a small
+    /// screen shows it. Empty when there is nothing to say.
+    pub(in super::super) note: Vec<Note>,
     /// Labels and values.
     pub(in super::super) facts: Vec<(&'static str, &'static str)>,
 }
@@ -65,7 +66,7 @@ impl Card {
         send: "Send",
         decline: "Don't send",
         lifetime: Duration::from_secs(10 * 60),
-        note: None,
+        note: Vec::new(),
         facts: Vec::new(),
     };
 }
@@ -95,12 +96,20 @@ impl Preview {
             "requester_ref": self.review_id, "expires_in_ms": expires_in_ms,
             "transient_preview": {"label": "Email", "complete": true, "text": self.text},
         });
-        let note = card.note.map(|note| (note.label, note.text));
-        let facts: Vec<_> = note
+        let mut facts: Vec<_> = card
+            .facts
             .iter()
-            .chain(&card.facts)
             .map(|(label, value)| json!({"label": label, "value": value}))
             .collect();
+        if let Some(first) = card.note.first() {
+            let value = card
+                .note
+                .iter()
+                .map(|note| note.text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            facts.insert(0, json!({"label": first.label, "value": value}));
+        }
         if !facts.is_empty() {
             request["facts"] = json!(facts);
         }
@@ -275,4 +284,58 @@ fn complete_preview_never_truncates() {
         panic!("a preview one byte over the cap must be refused");
     };
     assert_eq!(refusal.code, "internal_error");
+}
+
+#[cfg(test)]
+#[test]
+fn every_note_goes_into_one_fact_that_approvals_accepts() {
+    use cerebellum_ability::package::mail_address_texts as texts;
+
+    // Answered, unchecked and automatic are the three longest sentences that
+    // can apply at once: `unchecked` and `not_proven` never stand together.
+    let card = Card {
+        note: vec![
+            Note {
+                code: "answered",
+                label: texts::REPLY_NOTE,
+                text: texts::NOTE_ANSWERED,
+            },
+            Note {
+                code: "unchecked",
+                label: texts::REPLY_NOTE,
+                text: texts::NOTE_UNCHECKED,
+            },
+            Note {
+                code: "automatic",
+                label: texts::REPLY_NOTE,
+                text: texts::NOTE_AUTOMATIC,
+            },
+        ],
+        facts: vec![("Original email", "Mail adds it below the reply.")],
+        ..Card::SEND
+    };
+    let preview = Preview {
+        review_id: "00000000000000000000000000000001".into(),
+        text: "body".into(),
+    };
+    let mut params = preview.render(&card, 10_000);
+    let value = format!(
+        "{} {} {}",
+        texts::NOTE_ANSWERED,
+        texts::NOTE_UNCHECKED,
+        texts::NOTE_AUTOMATIC
+    );
+    assert_eq!(
+        params["facts"],
+        json!([
+            {"label": "Note", "value": value},
+            {"label": "Original email", "value": "Mail adds it below the reply."},
+        ])
+    );
+    // The longest possible Note value is 171 characters. Neither the consent
+    // code nor Approvals' recorded request contract sets a length or count cap
+    // on facts (unlike the 200-character option label cap).
+    assert_eq!(value.chars().count(), 171);
+    params.as_object_mut().unwrap().remove("transient_preview");
+    assert_eq!(crate::consent_card::core_verdict(&params), Ok(()));
 }
