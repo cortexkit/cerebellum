@@ -1211,26 +1211,19 @@ fn every_declared_setting_has_a_heading_in_the_module_page() {
     );
     let coverage = subc_config::settings_coverage(&schema_declaration(), page)
         .expect("the settings schema root is an object");
-    // The setting for permission notices exists only in builds with its review
-    // key (see build.rs). As long as only tests set that key, the public page
-    // doesn't name the setting. A build with a real key needs the heading.
-    let unshipped =
-        option_env!("CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION") == Some("permission-notice-ci");
-    let missing: Vec<_> = coverage
-        .missing
-        .iter()
-        .filter(|key| !unshipped || *key != PERMISSION_NOTICES)
-        .collect();
     assert!(
-        missing.is_empty(),
-        "docs/module/cerebellum.md has no `### `<key>`` heading for {missing:?}"
+        coverage.missing.is_empty(),
+        "docs/module/cerebellum.md has no `### `<key>`` heading for {:?}",
+        coverage.missing
     );
     let unknown: Vec<String> = coverage
         .unknown
         .into_iter()
         .filter(|heading| {
+            // Two settings exist only in builds with their review keys.
             heading != WINDOWS_ONLY_KEY
                 && (cfg!(takeover_timed_approval_reviewed) || heading != TAKEOVER_APPROVAL)
+                && (cfg!(permission_notice_reviewed) || heading != PERMISSION_NOTICES)
         })
         .collect();
     assert!(
