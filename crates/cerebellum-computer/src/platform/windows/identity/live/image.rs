@@ -18,7 +18,7 @@ type RunningImages = ImageTable<FileIdentity, ImageStamp, ImageFacts, ImageHash>
 
 static RUNNING_IMAGES: RunningImages = ImageTable::new();
 
-/// What the bytes of a program file decide.
+/// What was read from a program file, and the signature Windows found for it.
 #[derive(Clone)]
 struct ImageFacts {
     image: ReadImage,
@@ -113,6 +113,14 @@ impl ImageReads for LiveImage<'_> {
         // Remember only a reading that names the program.
         classic_principal(signature.clone(), self.image_name, &image)?;
         Ok(ImageFacts { image, signature })
+    }
+
+    fn contents_of(facts: ImageFacts) -> ReadImage {
+        facts.image
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
     }
 
     fn recheck_logon(&mut self) -> Result<(), IdentityError> {

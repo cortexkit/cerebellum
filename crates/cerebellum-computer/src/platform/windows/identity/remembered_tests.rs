@@ -32,6 +32,7 @@ struct Program {
     signatures: usize,
     folders: usize,
     rechecks: usize,
+    now: Instant,
 }
 
 impl Program {
@@ -51,6 +52,7 @@ impl Program {
             signatures: 0,
             folders: 0,
             rechecks: 0,
+            now: Instant::now(),
         }
     }
 
@@ -104,6 +106,14 @@ impl ImageReads for Program {
         self.signature.map(|()| contents)
     }
 
+    fn contents_of(facts: &'static str) -> &'static str {
+        facts
+    }
+
+    fn now(&self) -> Instant {
+        self.now
+    }
+
     fn recheck_logon(&mut self) -> Result<(), Failure> {
         self.rechecks += 1;
         self.logon
@@ -133,6 +143,37 @@ fn a_second_proof_of_the_same_program_reads_no_bytes_but_the_folder_and_logon_ag
         Err(Failure::Unreadable),
         "an entry hid a changed logon"
     );
+}
+
+#[test]
+fn a_signature_is_read_again_after_ten_minutes_and_the_hash_is_kept() {
+    let table = Table::new();
+    let mut program = Program::new(1);
+    program.prove(&table).unwrap();
+    assert!(program.read_bytes());
+    let minute = Duration::from_secs(60);
+    program.now += 10 * minute - Duration::from_millis(1);
+    program.prove(&table).unwrap();
+    assert_eq!((program.blocks, program.signatures), (0, 0));
+
+    // The certificate was withdrawn. The program loses its name, also when it
+    // is asked for again.
+    program.now += Duration::from_millis(1);
+    for failure in [Failure::Unreadable, Failure::Deadline] {
+        program.signature = Err(failure);
+        assert_eq!(program.prove(&table), Err(failure));
+    }
+    assert_eq!((program.blocks, program.signatures), (0, 2));
+
+    // A signature that is proven again counts for another ten minutes.
+    program.signature = Ok(());
+    assert_eq!(program.prove(&table), Ok(("first", true)));
+    program.now += 9 * minute;
+    assert_eq!(program.prove(&table), Ok(("first", true)));
+    assert_eq!((program.blocks, program.signatures), (0, 3));
+    program.now += minute;
+    program.prove(&table).unwrap();
+    assert_eq!((program.blocks, program.signatures), (0, 4));
 }
 
 #[test]
@@ -254,6 +295,12 @@ fn a_file_that_changes_while_it_is_read_is_not_remembered() {
         fn signature(&mut self, contents: &'static str) -> Result<&'static str, Failure> {
             self.0.change_number = self.0.change_number.map(|number| number + 1);
             self.0.signature(contents)
+        }
+        fn contents_of(facts: &'static str) -> &'static str {
+            facts
+        }
+        fn now(&self) -> Instant {
+            self.0.now
         }
         fn recheck_logon(&mut self) -> Result<(), Failure> {
             self.0.recheck_logon()

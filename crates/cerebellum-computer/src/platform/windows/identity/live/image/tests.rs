@@ -53,6 +53,14 @@ impl ImageReads for WithoutLogon<'_> {
         })
     }
 
+    fn contents_of(facts: ImageFacts) -> ReadImage {
+        LiveImage::contents_of(facts)
+    }
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
     fn recheck_logon(&mut self) -> Result<(), IdentityError> {
         Ok(())
     }
