@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 
 use crate::login_capture::vault::{BoxFuture, ClaustrumVault, CookieVault, VaultReachError};
 
-/// The product owner hasn't approved these two texts yet.
 const TITLE: &str = "Your Mac asks for a permission";
 const WHAT_TO_DO: &str = " Answer it at the Mac. Work that needs it waits until then.";
 

@@ -361,6 +361,9 @@ async fn the_next_window_is_posted_only_after_the_last_notice_was_taken_back() {
         test.mac.close(1);
         test.mac.open(2, OTHER);
         test.at(posted - 2).await;
+        // Something else happens meanwhile, so that everything is decided anew.
+        test.mac.open(3, "Disk not ejected properly");
+        test.settle().await;
         assert!(!test
             .phone
             .sent
