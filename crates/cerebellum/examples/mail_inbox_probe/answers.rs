@@ -35,7 +35,8 @@ const MOVED: Duration = Duration::from_secs(120);
 const QUESTION: Duration = Duration::from_secs(15);
 /// Mail lists the inbox of its only account first.
 const ONLY_INBOX: i32 = 1;
-/// `mail_answers.py` finds the kit's own messages by these.
+/// Subjects of the messages that this program makes besides the replies.
+/// `mail_answers.py` tells them from the replies by these.
 const THROWN_AWAY: &str = "Kit message to throw away";
 const OPEN: &str = "Kit message that stays open";
 

@@ -1,11 +1,11 @@
 #!/bin/bash
 # Lets the finished `messages.reply` answer made-up mails in the real Apple Mail, and
 # compares each reply with what the made-up server sent and got, by mail_answers.py.
-# The kit approves each card itself; everything else is the code of the module. Only
-# for a test Mac that is a virtual machine without private data. It asks nobody
-# anything: the made-up account must already be in Mail, as
-# `run-mail-speed.sh --keep-account` leaves it, and mail_inbox_probe must already be
-# allowed to control Mail.
+# No person sees the question whether to send a reply: the probe says yes to it. All
+# else is the code of the module. Only for a test Mac that is a virtual machine
+# without private data. It asks nobody anything: the made-up account must already be
+# in Mail, as `run-mail-speed.sh --keep-account` leaves it, and mail_inbox_probe must
+# already be allowed to control Mail.
 #
 # Usage: ./run-mail-answers.sh [--remove-account]
 #
