@@ -131,8 +131,9 @@ mod tests {
     fn events_that_come_one_after_the_other_are_not_held_up() {
         // Windows gives a hook the events of one SendInput call as it gives a
         // window the messages of another thread: the next one only after this
-        // one was answered. A piece of text is 65 events, and a pause of a
-        // millisecond before each would cost more than those milliseconds.
+        // one was answered. Thirty-two characters are 65 events: a press and a
+        // release for each, and a marker at the end. A pause of a millisecond
+        // before each event would add up to at least 65 milliseconds.
         const EVENTS: u32 = 65;
         with_pump(|window, _, _| {
             assert_ne!(window, 0);

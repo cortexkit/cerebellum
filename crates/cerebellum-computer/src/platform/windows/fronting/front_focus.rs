@@ -44,14 +44,10 @@ pub(super) trait FrontedApp {
     fn read(&self) -> Result<(ElementHandle, Self::Reading), &'static str>;
 }
 
-/// Wait for the focus and read the field that has it. `known` holds the fields
-/// the conversation has been told about; None means that this key can't enter
-/// or change text, so any field may get it.
-pub(super) fn known_field<A: FrontedApp>(
-    app: &A,
-    known: Option<&[ElementHandle]>,
-    end: Instant,
-) -> Result<(ElementHandle, A::Reading), Refusal> {
+/// Wait until an app that has just come forward says steadily which window has
+/// the focus. Windows clears it whenever the app goes back, so every piece that
+/// brings the app forward again needs this, not only the first.
+pub(super) fn wait_for_focus<A: FrontedApp>(app: &A, end: Instant) -> Result<(), Refusal> {
     let wait_end = end.min(app.now() + FOCUS_WAIT);
     let mut last = None;
     let mut looks = 0;
@@ -65,13 +61,24 @@ pub(super) fn known_field<A: FrontedApp>(
         };
         last = focus;
         if looks == STEADY_LOOKS {
-            break;
+            return Ok(());
         }
         if app.now() >= wait_end {
             return Err(Refusal::Failed("focus_unreadable"));
         }
         app.pause();
     }
+}
+
+/// Wait for the focus and read the field that has it. `known` holds the fields
+/// the conversation has been told about; None means that this key can't enter
+/// or change text, so any field may get it.
+pub(super) fn known_field<A: FrontedApp>(
+    app: &A,
+    known: Option<&[ElementHandle]>,
+    end: Instant,
+) -> Result<(ElementHandle, A::Reading), Refusal> {
+    wait_for_focus(app, end)?;
     let (element, reading) = app.read().map_err(Refusal::Failed)?;
     app.undisturbed()?;
     if app.now() >= end {
@@ -209,6 +216,21 @@ mod tests {
         assert!(app.decide(Some(&[field(1)])).is_ok());
         assert_eq!(app.reads(), 1);
         assert_eq!(app.at.get(), 4);
+    }
+
+    #[test]
+    fn windows_front_focus_is_waited_for_again_without_another_choice_of_field() {
+        let app = App::new(vec![None, None, Some(5), Some(9)], Ok(1));
+        let end = app.start + Duration::from_millis(400);
+        assert!(wait_for_focus(&app, end).is_ok());
+        assert_eq!((app.at.get(), app.reads()), (5, 0));
+
+        let mut app = App::new(vec![None], Ok(1));
+        app.disturbed_at = Some((3, || Refusal::Failed("person_active")));
+        assert!(matches!(
+            wait_for_focus(&app, end),
+            Err(Refusal::Failed("person_active"))
+        ));
     }
 
     #[test]

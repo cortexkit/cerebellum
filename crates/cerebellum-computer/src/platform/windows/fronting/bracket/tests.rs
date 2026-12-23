@@ -444,7 +444,7 @@ fn windows_piece_has_time_on_a_slow_machine_and_takes_none_on_a_fast_one() {
     let (report, sent, stays) = timed_pieces(slow, 500);
     assert_eq!((report.stop, sent), (None, 3));
     assert_eq!(stays, [230; 3]);
-    // The same piece doesn't fit into the bound for a picture.
+    // The same piece doesn't fit into a bound of 200 ms.
     let (report, sent, _) = timed_pieces(slow, 200);
     assert!(report.stop.is_some());
     assert_eq!(sent, 0);

@@ -24,7 +24,7 @@ const _: () = assert!(
         && CALLBACK_LIMIT.as_millis() as u64 + ECHO_MS <= FRONT_SEIZE_LATENCY_MS as u64
 );
 
-/// The callbacks of one observer. The desk check reports the slow ones.
+/// How long the hook callbacks of one observer took.
 #[derive(Debug, Default)]
 pub(super) struct CallbackPace {
     #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]

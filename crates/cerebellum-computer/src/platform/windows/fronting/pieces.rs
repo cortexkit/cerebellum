@@ -11,7 +11,7 @@ use crate::platform::process_event::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
-use crate::platform::windows::front_focus::{self, known_field, FrontedApp};
+use crate::platform::windows::front_focus::{self, known_field, wait_for_focus, FrontedApp};
 use crate::platform::windows::held_keys::{
     held_after_batch, release_late, release_until_up, SessionKeys, UnlockLooks,
 };
@@ -469,6 +469,8 @@ impl Plan {
 /// before the first bracket. One that is behind shows none, so it is read
 /// inside the first bracket, before the first key.
 pub(super) struct Input {
+    /// The app comes forward for each piece and goes back after it.
+    comes_forward: bool,
     waiting: Option<Plan>,
     sequence: Option<Sequence>,
     /// See [`crate::platform::FrontedDispatchHooks::known_input_fields`].
@@ -484,6 +486,7 @@ impl Input {
         end: Instant,
     ) -> Result<Self, &'static str> {
         Ok(Self {
+            comes_forward: false,
             waiting: None,
             sequence: Some(plan.aim(target, end)?),
             known: None,
@@ -493,6 +496,7 @@ impl Input {
 
     pub(super) fn behind(plan: Plan, known: Option<Vec<ElementHandle>>) -> Self {
         Self {
+            comes_forward: true,
             waiting: Some(plan),
             sequence: None,
             known,
@@ -502,6 +506,22 @@ impl Input {
 
     pub(super) fn sent(&self) -> Option<&Sequence> {
         self.sequence.as_ref()
+    }
+
+    /// Why this piece isn't sent. A field that the conversation doesn't know is
+    /// kept for the reply.
+    fn refused(&mut self, refusal: front_focus::Refusal) -> SequencePostFailure {
+        match refusal {
+            front_focus::Refusal::Failed(reason) => failure(reason),
+            front_focus::Refusal::Cancelled => SequencePostFailure {
+                refusal: ProcessEventRefusal::Cancelled,
+                ..failure("cancelled")
+            },
+            front_focus::Refusal::NotKnown(element) => {
+                self.found = Some(element);
+                failure("focus_not_known")
+            }
+        }
     }
 
     pub(super) fn post(
@@ -527,19 +547,22 @@ impl Input {
             #[cfg(all(feature = "desk-probe", debug_assertions))]
             app.desk
                 .note(self.known.as_ref().map(Vec::len), found.as_ref().err());
-            let (element, focus) = found.map_err(|refusal| match refusal {
-                front_focus::Refusal::Failed(reason) => failure(reason),
-                front_focus::Refusal::Cancelled => SequencePostFailure {
-                    refusal: ProcessEventRefusal::Cancelled,
-                    ..failure("cancelled")
-                },
-                front_focus::Refusal::NotKnown(element) => {
-                    self.found = Some(element);
-                    failure("focus_not_known")
-                }
-            })?;
+            let (element, focus) = found.map_err(|refusal| self.refused(refusal))?;
             self.found = Some(element);
             self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
+        } else if self.comes_forward {
+            let app = InFront {
+                target,
+                observer,
+                bound: &bound,
+                text: false,
+                #[cfg(all(feature = "desk-probe", debug_assertions))]
+                desk: DeskLooks::default(),
+            };
+            let steady = wait_for_focus(&app, bound.end);
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            app.desk.note(None, steady.as_ref().err());
+            steady.map_err(|refusal| self.refused(refusal))?;
         }
         self.sequence
             .as_mut()
