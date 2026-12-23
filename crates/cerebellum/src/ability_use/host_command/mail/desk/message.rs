@@ -5,7 +5,7 @@
 use std::sync::MutexGuard;
 
 use cerebellum_ability::app_command::{decode, AppCommand, CommandArgs};
-use cerebellum_macos::apple_mail::OutgoingMessage;
+use cerebellum_macos::apple_mail::{MailProcess, OutgoingMessage};
 
 use crate::mail_handoffs::{Registry, Signal};
 
@@ -90,6 +90,10 @@ impl Adapter for Logged {
 
     fn text_lock(&self) -> Arc<Mutex<()>> {
         self.native.text_lock()
+    }
+
+    fn worker_threads(&mut self, deadline: Instant) -> Option<Threads> {
+        self.native.worker_threads(deadline)
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
@@ -258,6 +262,33 @@ pub enum SignatureNamed {
     Other(String),
 }
 
+/// What programs made in one run of Mail, by the reading that the commands use.
+pub struct Made {
+    /// How many messages. Only Mail's restart brings it back to 0.
+    pub messages: u32,
+    /// Whether a silent Mail is silent because of them.
+    pub used_up: bool,
+}
+
+/// If macOS doesn't tell, the error is how long this tried to get the reading that
+/// is missing. This sends Mail nothing. It reads twice and takes the lower number,
+/// because Mail's own work raises it for a moment.
+pub fn made_by_programs(mail: &MailProcess) -> Result<Made, Duration> {
+    let read = || {
+        let started = std::time::Instant::now();
+        // Longer than a reading ever tries.
+        let read = mail.worker_threads(started + Duration::from_secs(1));
+        read.map(Threads::from).ok_or_else(|| started.elapsed())
+    };
+    let first = read()?;
+    std::thread::sleep(BETWEEN_READINGS);
+    let second = read()?;
+    Ok(Made {
+        messages: first.blocked.min(second.blocked),
+        used_up: first.used_up() && second.used_up(),
+    })
+}
+
 /// How many temporary signatures Mail has now.
 pub fn temporary_signatures() -> Result<usize, String> {
     let mut mail = Native::default();
@@ -275,6 +306,7 @@ pub fn temporary_signatures() -> Result<usize, String> {
 pub struct CommandMessage {
     work: Work<Logged>,
     sender: Option<Sender>,
+    refused: Option<Value>,
 }
 
 fn why(refusal: Refusal) -> String {
@@ -305,18 +337,31 @@ impl CommandMessage {
         Ok(Self {
             work: Work::new(Logged::default(), draft, command, deadline, temporary),
             sender: None,
+            refused: None,
         })
     }
 
     /// Read the accounts, make the message with its text and read it back.
     pub fn build(&mut self) -> Result<(), String> {
+        self.try_to_build().map_err(|refusal| {
+            self.refused = Some(refusal.reply());
+            why(refusal)
+        })
+    }
+
+    fn try_to_build(&mut self) -> Result<(), Refusal> {
         let work = &mut self.work;
-        let accounts = work.reread_accounts().map_err(why)?;
-        let sender = Sender::resolve(&accounts, work.draft.from()).map_err(why)?;
+        work.check_can_make()?;
+        let accounts = work.reread_accounts()?;
+        let sender = Sender::resolve(&accounts, work.draft.from())?;
         let sender = self.sender.insert(sender);
-        work.make_and_set(sender, || Ok(()), |_| Ok(()), || Ok(()))
+        work.make_and_set(sender, || Ok(()), Work::check_can_make, || Ok(()))
             .and_then(|()| work.read_back(sender))
-            .map_err(why)
+    }
+
+    /// What the Fonso would get after `build` failed, if nothing was made yet.
+    pub fn refusal(&self) -> Option<&Value> {
+        self.refused.as_ref().filter(|_| !self.may_be_left())
     }
 
     /// Everything else before the last event: the second reading of the

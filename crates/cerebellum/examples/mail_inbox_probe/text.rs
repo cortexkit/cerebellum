@@ -85,7 +85,7 @@ impl Probe {
             Ok(ended) => ended,
             // Until a person has answered, no case gets anything from Mail.
             Err(Stop::PermissionAsked) => return Err(Stop::PermissionAsked),
-            Err(Stop::Failed(why) | Stop::Refused(why)) => {
+            Err(Stop::Failed(why) | Stop::Refused(why) | Stop::UsedUp(why)) => {
                 self.line(format!("  The case ended early: {why}"))?;
                 run.notes.insert(0, why);
                 "stopped"

@@ -21,7 +21,9 @@ mod message;
 #[cfg(all(mail_address_reviewed, not(test)))]
 pub use answers::{Answered, InMail, Replies};
 #[cfg(not(test))]
-pub use message::{temporary_signatures, CommandMessage, Email, SignatureNamed};
+pub use message::{
+    made_by_programs, temporary_signatures, CommandMessage, Email, Made, SignatureNamed,
+};
 
 #[cfg(test)]
 use self::tests::{draft_probe, env, owner, scratch_root, send_probe};

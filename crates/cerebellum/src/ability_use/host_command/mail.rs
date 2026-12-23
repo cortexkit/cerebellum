@@ -27,7 +27,7 @@ use std::{
 
 use cerebellum_ability::{
     app_command::{address_eq, address_parts, MailDraft},
-    package::mail_address_texts::DRAFT_MAY_BE_LEFT,
+    package::mail_address_texts::{DRAFT_MAY_BE_LEFT, NO_MORE_ANSWERS, NO_MORE_EMAILS},
 };
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -36,6 +36,7 @@ use crate::{
     email_rules::{LiveAccount, ReviewedAccount},
     mail_handoffs::Token,
     mail_rule_save,
+    mail_threads::{Threads, BETWEEN_READINGS, RESTART_NEEDED},
 };
 
 use super::{Context, Outcome};
@@ -50,7 +51,7 @@ pub(super) use send::Services as SendServices;
 use text::hold;
 pub(super) use text::Temporary;
 
-const ADAPTER_BUDGET: Duration = Duration::from_secs(30);
+const ADAPTER_BUDGET: Duration = Duration::from_secs(31);
 /// Event time for the sender, the subject and all recipients together, so that
 /// 50 recipients can't add up to 50 times the limit of one event.
 const FIELDS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,8 +77,6 @@ impl Command {
     }
 }
 
-// Provisional wording: the product owner hasn't approved the texts of these two
-// constants and of `add_text_may_remain` yet.
 const NOTE_NOT_WRITTEN: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
 const NOT_CLEANED_UP: &str = "No draft was created and no email was sent in Apple Mail, because Alfonso couldn't make sure that Mail's list of signatures holds no text of an earlier email. Mail could have put that text into this email. Try again in a minute.";
 
@@ -143,6 +142,14 @@ impl Refusal {
         }
     }
 
+    /// Only a restart of Mail lets it make emails for programs again.
+    fn restart_needed() -> Self {
+        Self {
+            told: Some(NO_MORE_EMAILS),
+            ..Self::new(RESTART_NEEDED)
+        }
+    }
+
     pub(super) fn residual_message(&self) -> bool {
         self.residual.is_some()
     }
@@ -175,6 +182,11 @@ impl Refusal {
         } else if let Some(command) = self.residual {
             reply["residual_message"] = json!(true);
             reply["message"] = match self.told {
+                // Mail went silent after it began the message, so the text of
+                // this refusal, that nothing was drafted, isn't true.
+                _ if self.code == RESTART_NEEDED => {
+                    json!(format!("{} {NO_MORE_ANSWERS}", command.left_behind()))
+                }
                 Some(told) => json!(format!("{told} {DRAFT_MAY_BE_LEFT}")),
                 None => json!(command.left_behind()),
             };
@@ -199,6 +211,8 @@ enum MailError {
     BuildFailed,
     AutomationDenied,
     ObjectGone,
+    /// No answer came in time.
+    NotAnswered,
     Failed,
     IssueRefused(&'static str),
 }
@@ -210,7 +224,9 @@ impl MailError {
             Self::IdentityChanged => "mail_identity_refused",
             Self::Expired => "expired",
             Self::AutomationDenied => "automation_permission_required",
-            Self::BuildFailed | Self::ObjectGone | Self::Failed => "mail_failed",
+            Self::BuildFailed | Self::ObjectGone | Self::NotAnswered | Self::Failed => {
+                "mail_failed"
+            }
             Self::IssueRefused(code) => code,
         })
     }
@@ -219,7 +235,7 @@ impl MailError {
     fn may_have_issued(self) -> bool {
         matches!(
             self,
-            Self::Failed | Self::ObjectGone | Self::AutomationDenied
+            Self::Failed | Self::NotAnswered | Self::ObjectGone | Self::AutomationDenied
         )
     }
 }
@@ -408,6 +424,10 @@ trait Adapter: Send + 'static {
     /// call's own is deleted and Mail was asked again, and while they are
     /// removed outside a call. Everything that uses the same Mail shares it.
     fn text_lock(&self) -> Arc<Mutex<()>>;
+    /// Of the Mail process that this adapter talks to. This sends Mail nothing.
+    /// `None` when it can't be read. `deadline` is for finding the process and
+    /// for asking again when the kernel refuses.
+    fn worker_threads(&mut self, deadline: Instant) -> Option<Threads>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
     /// Make the reply to the received mail that Mail gave this number. Mail sets
@@ -465,6 +485,19 @@ trait Adapter: Send + 'static {
         prepare: impl FnOnce() -> Result<I, MailError>,
     ) -> Result<bool, MailError>;
     fn id(&mut self, time: &mut Window, target: &mut Self::Message) -> Result<(), MailError>;
+
+    /// The refusal for an event that failed with `error`.
+    fn refusal(&mut self, deadline: Instant, error: MailError) -> Refusal {
+        self.restart_needed(deadline, error)
+            .unwrap_or_else(|| error.refusal())
+    }
+
+    /// A refusal only if Mail is silent because it answers no program any more.
+    fn restart_needed(&mut self, deadline: Instant, error: MailError) -> Option<Refusal> {
+        let silent = error == MailError::NotAnswered
+            && self.worker_threads(deadline).is_some_and(Threads::used_up);
+        silent.then(Refusal::restart_needed)
+    }
 }
 
 struct Window {
@@ -578,15 +611,47 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     fn resolve_sender(&mut self, context: &Context) -> Result<Sender, Refusal> {
         context.check_pre_make()?;
+        self.check_can_make()?;
         let accounts = self
             .budget
             .event(|time| self.adapter.accounts(time))
-            .map_err(MailError::refusal)?;
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         Sender::resolve(&accounts, self.draft.from())
     }
 
+    /// Refuse while Mail can't make many more messages for programs.
+    ///
+    /// Asked before the person is asked about an email, and again by the call
+    /// that has its turn to make one, because a card can be open for half an
+    /// hour and other programs make messages, too. A message that is refused
+    /// here would bring Mail nearer to answering no program at all.
+    fn check_can_make(&mut self) -> Result<(), Refusal> {
+        if !self.nearly_used_up() {
+            return Ok(());
+        }
+        if self.budget.available(Duration::ZERO) <= BETWEEN_READINGS {
+            return Err(Refusal::new("expired"));
+        }
+        // This runs on a thread for blocking work. The wait counts as event time,
+        // which the reserves for the events after it rely on.
+        std::thread::sleep(BETWEEN_READINGS);
+        self.budget.remaining = self.budget.remaining.saturating_sub(BETWEEN_READINGS);
+        if self.nearly_used_up() {
+            Err(Refusal::restart_needed())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn nearly_used_up(&mut self) -> bool {
+        self.adapter
+            .worker_threads(self.budget.deadline)
+            .is_some_and(Threads::nearly_used_up)
+    }
+
     /// `before_make` runs once no other call or try uses Mail's signatures. Only
-    /// after it has succeeded is anything written in Mail.
+    /// after it has succeeded is anything written in Mail. It has to ask
+    /// [`Self::check_can_make`], and before it saves anything itself.
     fn construct(
         &mut self,
         context: &Context,
@@ -641,7 +706,8 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             .as_ref()
             .err()
             .is_none_or(|error| error.may_have_issued());
-        self.message = Some(made.map_err(MailError::refusal)?);
+        self.message =
+            Some(made.map_err(|error| self.adapter.refusal(self.budget.deadline, error))?);
         let recipients = K::ADDS_RECIPIENTS.then(|| self.draft.to());
         let fields = [
             Set::Sender(&sender.address),
@@ -662,7 +728,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                 .event_in(&mut left, Duration::ZERO, |time| {
                     self.adapter.set(time, target, field)
                 })
-                .map_err(MailError::refusal)?;
+                .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?;
         }
         // After the sender, because Mail may put in the signature of the
         // sender's account when the sender changes.
@@ -686,14 +752,14 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     fn reread_accounts(&mut self) -> Result<Vec<Account>, Refusal> {
         self.budget
             .event(|time| self.adapter.accounts(time))
-            .map_err(MailError::refusal)
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))
     }
 
     fn read_back(&mut self, sender: &Sender) -> Result<(), Refusal> {
         let target = self.message.as_mut().expect("constructed message");
         self.budget
             .event(|time| self.adapter.read_back(time, target))
-            .map_err(MailError::refusal)?
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?
             .compare(sender, &self.draft)
     }
 
@@ -776,7 +842,7 @@ async fn create_draft(context: Context, draft: MailDraft, adapter: impl Adapter)
     let (work, sender_and_accounts) = match tokio::task::spawn_blocking(move || {
         let mut work = work;
         let prepared = work.resolve_sender(&prepare_context).and_then(|sender| {
-            let accounts = work.construct(&prepare_context, &sender, |_| Ok(()))?;
+            let accounts = work.construct(&prepare_context, &sender, Work::check_can_make)?;
             Ok((sender, accounts))
         });
         (work, prepared)

@@ -160,3 +160,12 @@ fn a_call_stopped_after_its_action_was_sent_doesnt_invite_a_repeat() {
     assert!(!text.contains("retrying"), "{text}");
     assert_eq!(result["structuredContent"]["remedy"], reply["remedy"]);
 }
+
+#[test]
+fn a_mail_that_has_to_be_restarted_keeps_the_sentence_of_its_reply() {
+    use cerebellum_ability::package::mail_address_texts::{NO_MORE_ANSWERS, NO_MORE_EMAILS};
+    for message in [NO_MORE_EMAILS, NO_MORE_ANSWERS] {
+        let text = told(json!({"outcome": "mail_restart_needed", "message": message}));
+        assert!(text.contains(message), "{text}");
+    }
+}

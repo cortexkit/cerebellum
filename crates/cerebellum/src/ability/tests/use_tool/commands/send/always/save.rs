@@ -278,7 +278,7 @@ fn not_saved() -> Value {
 }
 
 /// Nothing was saved, made or sent.
-async fn assert_nothing_happened(f: &Fixture, fake: &Fake, outcome: &str) {
+pub(super) async fn assert_nothing_happened(f: &Fixture, fake: &Fake, outcome: &str) {
     assert_eq!(fake.steps(), [Accounts, ReReadAccounts]);
     evidence(fake, false, false);
     let row = audited(f).await;

@@ -2,6 +2,7 @@
 //! with the message that Mail made.
 
 use super::*;
+use crate::mail_address::SourceError;
 
 fn outcome(code: &str, message: &str) -> Value {
     json!({"outcome": code, "message": message})
@@ -181,4 +182,31 @@ async fn only_an_id_and_a_text_are_taken_and_only_with_a_call_key() {
     }
     assert_eq!(rig.mail.questions(), asked);
     assert_eq!(rig.f.service.opens(), 0, "no card");
+}
+
+/// One sentence for every call that would make an email in Mail.
+const NO_MORE_EMAILS: &str = "Apple Mail can't make more emails for programs until it's restarted. That's a fault of Apple Mail: each email costs it something that only a restart gives back. Nothing was drafted or sent. Ask the person to quit Apple Mail and open it again, then try again.";
+
+#[tokio::test]
+async fn a_mail_at_its_limit_gets_no_card_and_no_reply() {
+    let refusal = outcome("mail_restart_needed", NO_MORE_EMAILS);
+    let rig = Replies::new();
+    rig.fake.blocks(&[48]);
+    assert_eq!(rig.refused().await, refusal);
+    rig.assert_nothing_made();
+
+    // Mail reaches the limit while the person looks at the card.
+    let rig = Replies::new();
+    rig.fake.blocks(&[20, 48]);
+    assert_eq!(rig.approved().await, refusal);
+    rig.assert_nothing_made();
+
+    // Mail is silent already when the email is read for the reply.
+    let rig = Replies::new();
+    let id = rig.id().await;
+    rig.mail.fail_original(SourceError::RestartNeeded);
+    let input = json!({"id": id, "text": BODY});
+    let mut outgoing = rig.start_with(input, REPLY_KEY).await;
+    assert_eq!(receive(&mut outgoing).await, refusal);
+    assert_eq!(rig.fake.steps(), []);
 }

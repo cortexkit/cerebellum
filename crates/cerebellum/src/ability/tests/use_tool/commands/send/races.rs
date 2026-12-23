@@ -1032,7 +1032,7 @@ async fn flow_sends_without_borrowing_a_session_only_when_covered() {
 #[tokio::test]
 async fn a_spent_adapter_budget_ends_the_send_and_only_a_made_message_is_left() {
     for (stage, change, made) in [
-        (Accounts, Change::Spend(Duration::from_secs(29)), false),
+        (Accounts, Change::Spend(Duration::from_secs(30)), false),
         (MakeSignature, Change::SpendBudget, true),
         (ReadBack, Change::SpendBudget, true),
         (ReReadAccounts, Change::SpendBudget, true),

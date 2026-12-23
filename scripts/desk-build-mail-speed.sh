@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Build the kit that measures Apple Mail on a test Mac: the signed probe
 # (crates/cerebellum/examples/mail_inbox_probe.rs), the launcher that makes the
-# probe responsible for its own permission, the made-up mail server and the five
+# probe responsible for its own permission, the made-up mail server and the six
 # scripts that run them: for the speed of the inbox, for replies and texts, for the
-# reader of the mail to one address, for the replies to that mail, and for the
-# signatures that Mail adds by itself. Copy the printed folder to the test Mac.
+# reader of the mail to one address, for the replies to that mail, for the
+# signatures that Mail adds by itself, and for the number of messages after which
+# Mail answers no program any more. Copy the printed folder to the test Mac.
 #
 # This only builds and signs. It starts no program of the kit and sends Mail
 # nothing, so it is safe on a Mac with private mail.
@@ -50,10 +51,11 @@ cp -- "$target_dir/debug/examples/disclaim_launch" \
   "$repo_root/scripts/desk/mail-speed/run-mail-reply.sh" \
   "$repo_root/scripts/desk/mail-speed/run-mail-source.sh" \
   "$repo_root/scripts/desk/mail-speed/run-mail-answers.sh" \
-  "$repo_root/scripts/desk/mail-speed/run-mail-signatures.sh" "$desk_dir/"
+  "$repo_root/scripts/desk/mail-speed/run-mail-signatures.sh" \
+  "$repo_root/scripts/desk/mail-speed/run-mail-limit.sh" "$desk_dir/"
 chmod 700 "$desk_dir/run-mail-speed.sh" "$desk_dir/run-mail-reply.sh" \
   "$desk_dir/run-mail-source.sh" "$desk_dir/run-mail-answers.sh" \
-  "$desk_dir/run-mail-signatures.sh"
+  "$desk_dir/run-mail-signatures.sh" "$desk_dir/run-mail-limit.sh"
 
 printf '\nKit: %s\n' "$desk_dir"
 desk_signature_lines "$desk_dir/mail_inbox_probe"
@@ -71,4 +73,6 @@ printf 'or the check of messages.reply:\n'
 printf '  ./%s/run-mail-answers.sh\n' "$(basename -- "$desk_dir")"
 printf 'or what Mail does with the signatures of its settings:\n'
 printf '  ./%s/run-mail-signatures.sh\n' "$(basename -- "$desk_dir")"
+printf 'or what the commands say when Mail can make no more messages:\n'
+printf '  ./%s/run-mail-limit.sh\n' "$(basename -- "$desk_dir")"
 printf 'They refuse on a Mac that is not a virtual machine.\n'

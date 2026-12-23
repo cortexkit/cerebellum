@@ -78,7 +78,7 @@ impl Probe {
         ))?;
         let why = match &result {
             Ok(()) => "",
-            Err(Stop::Failed(why) | Stop::Refused(why)) => why,
+            Err(Stop::Failed(why) | Stop::Refused(why) | Stop::UsedUp(why)) => why,
             Err(Stop::PermissionAsked) => "macOS asks for permission",
         };
         let path = private_folder()?.join(format!("seen-{name}.json"));

@@ -9,6 +9,8 @@ use super::{
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
 
+use crate::mail_threads::Threads;
+
 pub(in crate::mail_address) struct Native;
 
 /// For finding Mail outside a question with a deadline of its own.
@@ -60,6 +62,10 @@ impl RawMail for Native {
 
     fn process(&self, deadline: Instant) -> Result<MailProcess, EventError> {
         Ok(MailProcess::running(deadline)?)
+    }
+
+    fn worker_threads(&self, mail: MailProcess, deadline: Instant) -> Option<Threads> {
+        mail.worker_threads(deadline).map(Threads::from)
     }
 
     fn inboxes(&self, mail: MailProcess, limit: Duration) -> Result<Vec<Inbox>, EventError> {

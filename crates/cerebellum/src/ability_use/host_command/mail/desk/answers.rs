@@ -344,7 +344,7 @@ mod in_mail {
     pub struct InMail {
         /// A line for each event, without any text or address.
         pub events: Vec<String>,
-        /// How long Mail needed for all of them. A command gives it 30 seconds.
+        /// How long Mail needed for all of them. A command gives it 31 seconds.
         pub time: Duration,
         /// How many files Mail counted in the reply when it was read back last.
         pub files: Option<u32>,

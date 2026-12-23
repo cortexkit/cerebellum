@@ -12,6 +12,7 @@ mod always;
 mod leftovers;
 mod order;
 mod races;
+mod restart;
 mod review;
 mod text;
 

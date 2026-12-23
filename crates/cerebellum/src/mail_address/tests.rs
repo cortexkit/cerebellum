@@ -230,6 +230,11 @@ async fn whole_question_error_discards_earlier_accounts_and_uses_fixed_replies()
         let message = reply["message"].as_str().unwrap();
         assert!(message.ends_with('.') && !message.contains('@'));
     }
+    let restart = "Apple Mail doesn't answer programs any more until it's restarted. Ask the person to quit Apple Mail and open it again.";
+    assert_eq!(
+        SourceError::RestartNeeded.reply(),
+        json!({"outcome": "mail_restart_needed", "message": restart})
+    );
     for error in [SourceError::Internal, SourceError::OsStatus(-1)] {
         assert_eq!(error.reply(), json!({"outcome":"internal_error"}));
     }

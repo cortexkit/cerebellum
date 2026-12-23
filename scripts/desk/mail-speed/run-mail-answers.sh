@@ -29,6 +29,7 @@ limit=40
 # Mail saves an open message within 30 seconds, so a draft of ours shows by then.
 seconds_after_last=40
 loaded=no
+count=0
 table_printed=no
 watchdog=
 # shellcheck source=mail-kit.sh
@@ -70,10 +71,17 @@ stop_watchdog() {
   watchdog=
 }
 
+# What Mail has to do after each start before the replies go on.
+after_restart() {
+  wait_for_mail "$count" 2
+  probe wait-exactly "$count" 300 || note "Mail does not show all of the made-up mails"
+  progress "Waiting until Mail makes messages quickly"
+  probe answers ready || note "Mail was NOT quick when the replies went on"
+}
+
 # Mail with the made-up mails, nothing open and nothing in the outbox. A message that
 # Mail keeps in its list after closing it goes only with a new start.
 start_mail() {
-  local count
   count="$(judge load)" || stop "the made-up server does not answer"
   loaded=yes
   quit_mail
@@ -97,6 +105,7 @@ run_steps() {
       note "Not run, because $minutes minutes were over: $step"
       continue
     fi
+    make_room 2
     progress "Case ${step#* }"
     # Without its own input the probe would take the other steps' lines.
     # shellcheck disable=SC2086

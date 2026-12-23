@@ -14,6 +14,7 @@ use std::path::PathBuf;
 
 mod offer;
 mod races;
+mod restart;
 mod save;
 
 const TO_ZOE: &str = r#"{"from":"From@example.net","to":["zoe@example.com"],"subject":"private-message-marker","body":"private-body-marker"}"#;
