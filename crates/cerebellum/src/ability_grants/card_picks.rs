@@ -147,6 +147,12 @@ impl OfferedPicks {
             })
     }
 
+    /// Whether app commands are all the ability offers.
+    pub(crate) fn offers_only_app_commands(&self) -> bool {
+        let mut targets = self.targets.values().flat_map(BTreeMap::values).peekable();
+        targets.peek().is_some() && targets.all(|target| matches!(target, Target::AppCommand(_)))
+    }
+
     /// Whether commands for Photoshop are offered, which only macOS does.
     pub(crate) fn commands_photoshop(&self) -> bool {
         self.targets

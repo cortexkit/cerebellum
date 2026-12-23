@@ -213,7 +213,8 @@ pub fn ability_turn_on(
         .expect("validated ability version");
     let (publisher, _) = ability.split_once('/').expect("validated publisher scope");
     let acts = ability_acts(package);
-    let mut prompt = card_text::prompt(publisher, version, acts);
+    let shown_acts = (!offer.offers_only_app_commands()).then_some(acts);
+    let mut prompt = card_text::prompt(publisher, version, shown_acts);
     if offer.covers_a_whole_store() {
         prompt.push(card_text::specific_picks_line(title));
     }

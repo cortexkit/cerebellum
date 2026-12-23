@@ -1090,7 +1090,7 @@ async fn a_card_with_app_commands_names_its_own_app() {
             assert_eq!(
                 request.params["prompt"],
                 format!(
-                    "@cortexkit · version {}\nIt can read, and press, fill and type.{more}",
+                    "@cortexkit · version {}{more}",
                     package.manifest()["version"].as_str().unwrap()
                 )
             );

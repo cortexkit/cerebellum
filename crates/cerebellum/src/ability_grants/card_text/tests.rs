@@ -69,11 +69,11 @@ async fn a_name_loses_characters_the_operator_confirmation_refuses() {
 #[test]
 fn publisher_and_authority_lines_have_exact_wording() {
     assert_eq!(
-        prompt("@cortexkit", "1.2.3", false),
+        prompt("@cortexkit", "1.2.3", Some(false)),
         ["@cortexkit · version 1.2.3", "It can read."]
     );
     assert_eq!(
-        prompt("@another", "2.0.0", true),
+        prompt("@another", "2.0.0", Some(true)),
         [
             "@another · version 2.0.0",
             "Not audited by CortexKit.",
