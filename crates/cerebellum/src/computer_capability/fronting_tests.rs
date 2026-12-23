@@ -457,12 +457,13 @@ use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy
 mod background_pictures;
 #[cfg(target_os = "macos")]
 mod dock_samples;
-// The Windows driver reads the focus in front itself.
+// The Windows driver reads the focus itself, here and for typed text below.
 #[cfg(not(windows))]
 mod focus_in_front;
 mod menu_commands;
 mod screen_lock;
 mod second_front;
+#[cfg(not(windows))]
 mod typed_text;
 mod unrecorded_press;
 
@@ -479,6 +480,7 @@ struct ScreenState {
     /// Lock it as soon as an application is brought forward.
     lock_on_front: bool,
     pointer: pointer_tests::Script,
+    #[cfg(not(windows))]
     typing: typed_text::Script,
     now: u64,
     idle_ms: u64,
@@ -595,6 +597,7 @@ impl Screen {
                 lock_after_readings: None,
                 lock_on_front: false,
                 pointer: pointer_tests::Script::default(),
+                #[cfg(not(windows))]
                 typing: typed_text::Script::default(),
                 now: 0,
                 idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
@@ -1124,8 +1127,17 @@ impl PlatformDriver for FakeDriver {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
         self.screen.state().log.push("post".into());
-        if let Some(mut guard) = self.typed_text_guard.take() {
-            return typed_text::post(&self.screen, &request.action, guard.as_mut(), cancelled);
+        if let Some(guard) = self.typed_text_guard.take() {
+            #[cfg(windows)]
+            {
+                drop(guard);
+                panic!("Windows needs no guard, because its driver reads the focus itself");
+            }
+            #[cfg(not(windows))]
+            {
+                let mut guard = guard;
+                return typed_text::post(&self.screen, &request.action, guard.as_mut(), cancelled);
+            }
         }
         Ok(DispatchResult {
             accepted_by_platform: true,
