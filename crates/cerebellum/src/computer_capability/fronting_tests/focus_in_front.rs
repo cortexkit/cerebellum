@@ -166,8 +166,9 @@ async fn an_ordinary_focus_is_read_once_in_front_and_gets_the_shortcut() {
 }
 
 /// In foreground mode the application stays in front, and the text goes out
-/// once the badge has arrived. The password field can come up in between, after
-/// the focus was read for the first time in front.
+/// once the badge, the agent's cursor on the screen, has moved to the field. The
+/// password field can come up meanwhile, after the focus was read for the first
+/// time in front.
 #[tokio::test]
 async fn text_is_not_typed_into_a_password_field_that_came_up_behind_the_front() {
     for moves in [false, true] {

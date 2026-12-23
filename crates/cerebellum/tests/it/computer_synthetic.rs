@@ -1673,7 +1673,7 @@ async fn an_incomplete_fallback_focus_read_refuses_type_and_keys_before_dispatch
 }
 
 /// The application gave no answer for one element's focus, or for one list of
-/// children, and that is all that says so.
+/// children. Only `limits_hit.focus` tells: the read counts as complete.
 #[tokio::test]
 async fn a_focus_that_got_no_answer_refuses_type_and_keys_before_dispatch() {
     let unanswered = ReadLimitsHit {
