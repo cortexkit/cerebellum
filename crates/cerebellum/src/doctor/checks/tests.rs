@@ -291,15 +291,15 @@ fn a_folder_that_cant_be_opened_is_no_note_about_an_emails_text() {
 }
 
 #[test]
-fn only_a_build_with_the_mail_commands_offers_a_restart_for_an_emails_text() {
+fn only_a_build_with_the_mail_commands_says_that_it_removes_an_emails_text() {
     assert_eq!(
         wording(MAIL_TEXT_LEFT).summary,
         mail_text_left(cfg!(app_commands_reviewed))
     );
     let settings = "elete it in Mail's settings under Signatures.";
-    assert!(mail_text_left(true).contains("ck module restart cerebellum"));
+    assert!(mail_text_left(true).contains("Alfonso removes it"));
     assert!(mail_text_left(true).ends_with(settings));
-    assert!(!mail_text_left(false).contains("restart"));
+    assert!(!mail_text_left(false).contains("removes"));
     assert!(mail_text_left(false).ends_with(settings));
     assert!(mail_text_left(true).chars().count() <= 200);
     assert!(mail_text_left(false).chars().count() <= 200);

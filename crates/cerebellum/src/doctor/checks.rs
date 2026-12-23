@@ -95,7 +95,7 @@ const WORDING: &[Wording] = &[
 /// Only a build with the Mail commands ever removes the text itself.
 const fn mail_text_left(mail_commands: bool) -> &'static str {
     if mail_commands {
-        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail and run `ck module restart cerebellum`, or delete it in Mail's settings under Signatures."
+        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail, and Alfonso removes it within a few minutes, or delete it in Mail's settings under Signatures."
     } else {
         "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Delete it in Mail's settings under Signatures."
     }
