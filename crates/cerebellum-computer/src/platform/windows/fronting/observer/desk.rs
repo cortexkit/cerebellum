@@ -62,6 +62,7 @@ impl Diagnostics {
                 flags,
                 injected,
                 event_tick,
+                ..
             } => HookReading {
                 hook: Hook::Mouse,
                 message,

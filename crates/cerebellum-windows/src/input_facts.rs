@@ -42,6 +42,8 @@ pub enum RawInputEvent {
         tag: usize,
         message: u32,
         point: (i32, i32),
+        /// `mouseData`: the wheel amount or the side button, in the high word.
+        data: u32,
         flags: u32,
         injected: bool,
         event_tick: u32,
@@ -96,6 +98,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
             tag: event.dwExtraInfo,
             message: message as u32,
             point: (event.pt.x, event.pt.y),
+            data: event.mouseData,
             flags: event.flags,
             injected: event.flags & 1 != 0,
             event_tick: event.time,

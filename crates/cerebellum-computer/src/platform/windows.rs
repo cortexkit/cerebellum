@@ -30,6 +30,10 @@ mod observer_desk_events;
 #[cfg(any(windows, test))]
 #[path = "windows/fronting/observer/heartbeat.rs"]
 mod observer_heartbeat;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/observer/pointer_echo.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod observer_pointer_echo;
 #[cfg(windows)]
 mod person_input;
 #[cfg(any(windows, test))]

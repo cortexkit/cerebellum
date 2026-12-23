@@ -75,11 +75,16 @@ impl Step {
                 if horizontal { HWHEEL } else { WHEEL },
             ),
         };
+        let wheel = match self {
+            Self::Wheel { delta, .. } => Some(delta),
+            _ => None,
+        };
         Some((
             event,
             PointerEcho {
                 message,
                 point,
+                wheel,
                 release,
             },
         ))
@@ -506,34 +511,18 @@ impl Transport for Native<'_> {
             }
         };
         let before = self.observer.counts();
-        let submitted = self.observer.post_pointer(event, echo);
-        if !submitted {
-            return Post {
-                submitted,
-                passed_hook: false,
-                result: Err(Stop::Uncertain),
-            };
-        }
-        if !self.safe_desktop()
-            || self.recipient(step, held, echo.point).is_err()
-            || Instant::now() >= self.deadline
-        {
+        let sent = self.observer.post_pointer(event, echo);
+        let submitted = sent != 0;
+        if sent != 2 {
             return Post {
                 submitted,
                 passed_hook: self.observer.pointer_passed(),
-                result: Err(Stop::Route),
+                result: Err(Stop::Uncertain),
             };
         }
-        let fenced = self.observer.post(&[super::observer::MARKER]) == 1
-            && self.observer.fence(
-                before,
-                1,
-                now_ms().saturating_add(
-                    self.deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64,
-                ),
-            );
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let until = now_ms().saturating_add(left.as_millis() as u64);
+        let fenced = self.observer.fence(before, 1, until);
         let result = if !fenced || self.observer.lost() {
             Err(Stop::Observer)
         } else if !release && self.observer.person() {
@@ -541,7 +530,9 @@ impl Transport for Native<'_> {
         } else if !self.observer.pointer_passed()
             || (!release && self.observer.route_changed())
             || cursor_position().ok() != Some(echo.point)
+            || !self.safe_desktop()
             || self.recipient(step, held, echo.point).is_err()
+            || Instant::now() >= self.deadline
         {
             Err(Stop::Route)
         } else {

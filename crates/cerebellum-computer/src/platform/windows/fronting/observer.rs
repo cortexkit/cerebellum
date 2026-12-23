@@ -11,6 +11,7 @@
 use super::super::held_keys::{is_button_release, HeldKeys};
 use super::super::input_trail::InputTrail;
 use super::super::observer_heartbeat::Window;
+use super::super::observer_pointer_echo::{PointerSlot, Untagged, WM_MOUSEMOVE};
 use super::super::person_input::{
     count_touches, is_person_input_heartbeat, note_swallowed_foreign_input, post_own,
     process_input_tag, PUMP_LAG,
@@ -40,8 +41,9 @@ pub(super) const PUMP_START: Duration = Duration::from_millis(150);
 const ECHO_MS: u64 = 30;
 const CALLBACK_BUDGET: Duration = Duration::from_millis(2);
 const UNASSIGNED: u16 = 0xE8;
-const WM_MOUSEMOVE: u32 = 0x0200;
 const NEVER: u64 = u64::MAX;
+
+pub(super) use super::super::observer_pointer_echo::PointerEcho;
 
 static UNTAGGED_MOUSE_ECHO_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -94,7 +96,7 @@ struct Record {
     /// The sequence is over and the hooks only watch: they keep nothing from
     /// the person any more.
     only_watching: AtomicBool,
-    pointer: Mutex<Option<PointerEcho>>,
+    pointer: Mutex<PointerSlot>,
     pointer_passed: AtomicBool,
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     desk: Option<desk::Diagnostics>,
@@ -104,13 +106,6 @@ struct PendingMove {
     arrived_ms: u64,
     delivery: (u32, u32),
     first: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct PointerEcho {
-    pub(super) message: u32,
-    pub(super) point: (i32, i32),
-    pub(super) release: bool,
 }
 
 impl Record {
@@ -154,7 +149,7 @@ impl Record {
             automation_held: HeldKeys::default(),
             callback_slow: AtomicBool::new(false),
             only_watching: AtomicBool::new(false),
-            pointer: Mutex::new(None),
+            pointer: Mutex::default(),
             pointer_passed: AtomicBool::new(false),
             #[cfg(all(feature = "desk-probe", debug_assertions))]
             desk: desk::Diagnostics::capture(),
@@ -201,6 +196,52 @@ impl Record {
         true
     }
 
+    /// Our own move or wheel turn, if another program took our tag off it.
+    /// Returns whether to swallow it, or `None` for anyone else's event.
+    fn untagged_pointer(&self, event: RawInputEvent) -> Option<bool> {
+        let RawInputEvent::Mouse {
+            message,
+            point,
+            data,
+            injected,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        // While the posting thread fills the slot nothing of ours is on its
+        // way, so an event that finds it locked is the person's.
+        let expected = self.pointer.try_lock().ok()?.take_untagged(Untagged {
+            message,
+            point,
+            data,
+            injected,
+            after_person: self.person.load(Acquire) != NEVER,
+        })?;
+        #[cfg(all(feature = "desk-probe", debug_assertions))]
+        self.desk_hook(event, Some(Use::PointerEchoUntagged));
+        Some(self.route_pointer(expected, message, point))
+    }
+
+    /// Let our own pointer event through if it is the expected one and its
+    /// window is still in front. Returns whether to swallow it.
+    fn route_pointer(&self, expected: PointerEcho, message: u32, point: (i32, i32)) -> bool {
+        let foreground = self.route_hwnd.load(Acquire);
+        let matches = message == expected.message
+            && point == expected.point
+            && foreground != 0
+            && foreground_window_number() == Some(foreground);
+        if !matches {
+            self.route_changed.store(true, Release);
+        }
+        let pass = matches
+            && (expected.release
+                || (self.person.load(Acquire) == NEVER && !self.route_changed.load(Acquire)));
+        self.pointer_passed.store(pass, Release);
+        self.payload.fetch_add(1, Release);
+        !pass
+    }
+
     fn finish_heartbeat(&self, posted: usize) -> Option<()> {
         let window = self.heartbeat.lock().ok()?.take()?;
         if let Some((pending, accepted)) = window.finish(posted) {
@@ -211,6 +252,7 @@ impl Record {
                 #[cfg(any(test, all(feature = "desk-probe", debug_assertions)))]
                 self.fallback_accepted.store(true, Release);
                 UNTAGGED_MOUSE_ECHO_COUNT.fetch_add(1, Relaxed);
+                self.pointer.lock().ok()?.tags_are_replaced();
             } else {
                 if pending.first {
                     let _ = self.first_rejected_move.set(pending.delivery);
@@ -284,6 +326,10 @@ impl Record {
                 if up && key == u32::from(UNASSIGNED) {
                     #[cfg(all(feature = "desk-probe", debug_assertions))]
                     self.desk_hook(event, Some(Use::MarkerEcho));
+                    match self.pointer.try_lock() {
+                        Ok(mut pointer) => pointer.close(),
+                        Err(_) => self.callback_slow.store(true, Release),
+                    }
                     self.marker.fetch_add(1, Release);
                     true
                 } else {
@@ -319,24 +365,14 @@ impl Record {
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 self.desk_hook(
                     event,
-                    (pointer.is_none() && message == WM_MOUSEMOVE).then_some(Use::MouseEcho),
+                    match message {
+                        _ if pointer.awaits() => Some(Use::PointerEcho),
+                        WM_MOUSEMOVE => Some(Use::MouseEcho),
+                        _ => None,
+                    },
                 );
-                if let Some(expected) = pointer.take() {
-                    let foreground = self.route_hwnd.load(Acquire);
-                    let matches = message == expected.message
-                        && point == expected.point
-                        && foreground != 0
-                        && foreground_window_number() == Some(foreground);
-                    if !matches {
-                        self.route_changed.store(true, Release);
-                    }
-                    let pass = matches
-                        && (expected.release
-                            || (self.person.load(Acquire) == NEVER
-                                && !self.route_changed.load(Acquire)));
-                    self.pointer_passed.store(pass, Release);
-                    self.payload.fetch_add(1, Release);
-                    return !pass;
+                if let Some(expected) = pointer.take_tagged() {
+                    return self.route_pointer(expected, message, point);
                 }
                 if message == WM_MOUSEMOVE {
                     self.mouse.fetch_add(1, Release);
@@ -353,6 +389,9 @@ impl Record {
             }
             RawInputEvent::Keyboard { event_tick, .. }
             | RawInputEvent::Mouse { event_tick, .. } => {
+                if let Some(swallow) = self.untagged_pointer(event) {
+                    return swallow;
+                }
                 // The person may have pressed this key or button before the
                 // hooks started. Swallowing its release would leave it down.
                 let release = match event {
@@ -679,6 +718,7 @@ impl NativeObserver {
                     tag: if tagged { self.record.tag } else { 0 },
                     message: WM_MOUSEMOVE,
                     point: ProbeFixture::START,
+                    data: 0,
                     flags: 1,
                     injected: true,
                     event_tick: 0,
@@ -689,6 +729,7 @@ impl NativeObserver {
                     tag: 0,
                     message: WM_MOUSEMOVE,
                     point: ProbeFixture::START,
+                    data: 0,
                     flags: 1,
                     injected: true,
                     event_tick: 0,
@@ -741,15 +782,18 @@ impl NativeObserver {
         )
     }
 
-    pub(super) fn post_pointer(&self, event: RawInputPost, echo: PointerEcho) -> bool {
+    /// Send one pointer event and the marker behind it. Both go in one
+    /// `SendInput` call, because Windows lets no other input in between.
+    /// Returns how many of the two Windows took.
+    pub(super) fn post_pointer(&self, event: RawInputPost, echo: PointerEcho) -> usize {
         self.record.pointer_passed.store(false, Relaxed);
         {
             let Ok(mut pointer) = self.record.pointer.lock() else {
-                return false;
+                return 0;
             };
-            *pointer = Some(echo);
+            pointer.expect(echo);
         }
-        self.post(&[event]) == 1
+        self.post(&[event, MARKER])
     }
 
     pub(super) fn pointer_passed(&self) -> bool {
@@ -1052,6 +1096,7 @@ mod tests {
                     tag: 0,
                     message,
                     point: (1, 1),
+                    data: 0,
                     flags: 0,
                     injected: false,
                     event_tick: 0,
@@ -1161,5 +1206,62 @@ mod tests {
             assert!(!observer.record.fallback_accepted.load(Acquire));
             assert!(observer.person());
         });
+    }
+
+    #[test]
+    fn windows_own_move_without_its_tag_is_ours_only_after_this_observers_own_proof() {
+        let there = (120, 140);
+        let moved = |injected| RawInputEvent::Mouse {
+            tag: 0,
+            message: WM_MOUSEMOVE,
+            point: there,
+            data: 0,
+            flags: 0,
+            injected,
+            event_tick: 0,
+        };
+        let marker = |tag| RawInputEvent::Keyboard {
+            tag,
+            key: u32::from(UNASSIGNED),
+            #[cfg(all(feature = "desk-probe", debug_assertions))]
+            message: 0x0101,
+            flags: 0,
+            up: true,
+            injected: true,
+            event_tick: 0,
+        };
+        // On a machine that keeps tags, an event without ours is the person's.
+        for tags_kept in [false, true] {
+            for (injected, after_marker) in [(true, false), (false, false), (true, true)] {
+                crate::fronting_clock::FakeClock::frozen().run(|| {
+                    let observer = NativeObserver::probe_for_test(ProbeFixture {
+                        posts: Arc::default(),
+                        mouse_tagged: Some(tags_kept),
+                        foreign_move: false,
+                        after: None,
+                        touched: false,
+                        last_input: Arc::default(),
+                    });
+                    observer.probe();
+                    observer.record.pointer.lock().unwrap().expect(PointerEcho {
+                        message: WM_MOUSEMOVE,
+                        point: there,
+                        wheel: None,
+                        release: false,
+                    });
+                    if after_marker {
+                        observer.record.observe(marker(observer.record.tag));
+                    }
+                    observer.record.observe(moved(injected));
+                    let ours = !tags_kept && injected && !after_marker;
+                    assert_eq!(observer.person(), !ours);
+                    assert_eq!(observer.counts().1, usize::from(ours));
+                    // A second one is the person's in any case.
+                    observer.record.observe(moved(injected));
+                    assert!(observer.person());
+                    assert_eq!(observer.counts().1, usize::from(ours));
+                });
+            }
+        }
     }
 }

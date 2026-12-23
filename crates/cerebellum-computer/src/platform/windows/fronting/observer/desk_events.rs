@@ -31,6 +31,10 @@ pub(in crate::platform::windows) enum Use {
     MouseEcho,
     MouseEchoPending,
     MouseEchoUntagged,
+    /// Our own move or wheel turn, with our tag.
+    PointerEcho,
+    /// The same after another program replaced our tag.
+    PointerEchoUntagged,
     MarkerEcho,
 }
 
