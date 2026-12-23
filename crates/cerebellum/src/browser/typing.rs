@@ -3,7 +3,7 @@ use crate::browser_type::{BrowserTypeResult, TypeDispatch};
 
 pub(super) fn type_not_ready_remedy(reason_code: &str, command_sent: Option<bool>) -> String {
     if reason_code != "type_clear_not_ready" {
-        return "the typing step in detail.reason_code was not ready; snapshot again and inspect the field before retrying, because earlier input may have reached the page".into();
+        return "The field wasn't ready, or lost the keyboard focus, so it isn't certain what was typed. Take a snapshot to see what the field holds before you type again.".into();
     }
     if command_sent == Some(false) {
         return crate::browser_type::CLEAR_NOT_SENT_REMEDY.into();

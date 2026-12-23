@@ -9,7 +9,7 @@ const VALID_WASM: &[u8] = include_bytes!(
 );
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
-use crate::ability_runtime::test_guest::STORE_GUEST;
+use crate::ability_runtime::test_guest::{scripted_returning, STORE_GUEST};
 
 fn write_package(folder: &Path, name: &str, manifest: &[u8], module: &[u8]) {
     let path = folder.join(name);
@@ -215,6 +215,11 @@ async fn platform_input_and_coverage_checks_precede_module_loading() {
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 fn prepare_store_guest(folder: &Path) -> Value {
+    prepare_guest(folder, STORE_GUEST)
+}
+
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+fn prepare_guest(folder: &Path, module: &[u8]) -> Value {
     let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
     let operation = &mut manifest["operations"][0];
     operation["input"] = json!({
@@ -234,7 +239,7 @@ fn prepare_store_guest(folder: &Path) -> Value {
         folder,
         NAME,
         &serde_json::to_vec(&manifest).unwrap(),
-        STORE_GUEST,
+        module,
     );
     json!({"args":{"from_ms":0,"to_ms":10}})
 }
@@ -351,6 +356,18 @@ async fn packaged_guest_resumes_after_a_source_refusal() {
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
 }
 
+/// [`reading_fixture`] for an ability whose result may name each event.
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+fn reading_fixture_with_titles(folder: &Path, envelope: &Value) -> (Fixture, Value) {
+    let (fixture, input) = reading_fixture(folder, envelope);
+    let path = folder.join(NAME).join("ability.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["operations"][0]["output"]["properties"]["items"]["items"]["properties"] =
+        json!({"title":{"type":"string"}});
+    fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    (fixture, input)
+}
+
 /// The guest reads a calendar holding one event, then sends `envelope`.
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]
 fn reading_fixture(folder: &Path, envelope: &Value) -> (Fixture, Value) {
@@ -382,7 +399,7 @@ fn reading_fixture(folder: &Path, envelope: &Value) -> (Fixture, Value) {
 async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdrawn() {
     let folder = ScratchDir::new("packaged-failure-withdrawn");
     let error = json!({"error":{"code":"guest_gave_up","message":"private title"}});
-    let (mut fixture, input) = reading_fixture(folder.path(), &error);
+    let (fixture, input) = reading_fixture(folder.path(), &error);
     let key = Some("failed-ability-withdrawn");
     let (_, first) = fixture
         .call(CHANNEL, NAME, "echo", input.clone(), key)
@@ -399,6 +416,122 @@ async fn a_failed_installed_call_is_not_repeated_after_its_permission_was_withdr
         seed(&fixture);
     }
     assert_eq!(*fixture.source.steps.lock().unwrap(), ["status", "read"]);
+}
+
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Withdrawn {
+    ProgramEnded,
+    AuditRowWritten,
+    WaitingInTheQueue,
+}
+
+/// An installed ability's own text can hold what it read, as a result or as
+/// the message of a failure. Neither leaves once the permission has ended.
+#[cfg(all(feature = "test-support", ability_package_host_reviewed))]
+#[tokio::test]
+async fn an_installed_answer_is_withheld_whenever_its_permission_ends_before_it_leaves() {
+    use crate::ability_use::AROUND_AUDIT_ROW;
+
+    for envelope in [
+        json!({"ok":{"items":[{"title":"private title"}]}}),
+        json!({"error":{"code":"guest_gave_up","message":"private title"}}),
+    ] {
+        for withdrawn in [
+            None,
+            Some(Withdrawn::ProgramEnded),
+            Some(Withdrawn::AuditRowWritten),
+            Some(Withdrawn::WaitingInTheQueue),
+        ] {
+            let folder = ScratchDir::new("packaged-answer-withheld");
+            let (fixture, input) = reading_fixture_with_titles(folder.path(), &envelope);
+            let arguments = json!({"ability":NAME,"action":"echo","input":input});
+            let frame = Frame::build(
+                FrameType::Request,
+                crate::control_flags(),
+                CHANNEL,
+                1,
+                7,
+                serde_json::to_vec(&json!({"name":ABILITY_USE,"arguments":arguments})).unwrap(),
+            )
+            .unwrap();
+            let facts = fixture.planes.routes.get(CHANNEL, 1).unwrap();
+            // The queue has one place, and another reply is in it.
+            let (writer, mut outgoing) = mpsc::channel(1);
+            writer.try_send(frame.clone()).unwrap();
+
+            let management = Arc::clone(&fixture.planes.management);
+            let at_audit_row = Box::new(move |written| {
+                let moment = if written {
+                    Withdrawn::AuditRowWritten
+                } else {
+                    Withdrawn::ProgramEnded
+                };
+                if withdrawn == Some(moment) {
+                    let store = management.ability_grants.as_ref().unwrap();
+                    assert!(store.revoke(AGENT, NAME).unwrap().unwrap().row_removed);
+                }
+            });
+            let deadline = tokio::time::Instant::now() + crate::test_support::HANG_GUARD;
+            let call = AROUND_AUDIT_ROW.scope(
+                at_audit_row,
+                crate::call_context::CALL_DEADLINE.scope(
+                    deadline,
+                    crate::ability_use::handle(
+                        &frame,
+                        &writer,
+                        &facts,
+                        &fixture.planes,
+                        Some(&arguments),
+                        Default::default(),
+                    ),
+                ),
+            );
+            tokio::pin!(call);
+            let queued = async {
+                loop {
+                    let export = fixture.planes.browser.journal_export_for_test().await;
+                    if export.contains(NAME) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                // Let the call go from its audit row to the full queue.
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::select! {
+                result = &mut call => panic!("the queue is full: {result:?}"),
+                () = queued => {}
+            }
+            if withdrawn == Some(Withdrawn::WaitingInTheQueue) {
+                let revoked = fixture.store().revoke(AGENT, NAME).unwrap().unwrap();
+                assert!(revoked.row_removed, "the withdrawal is confirmed");
+            }
+            outgoing.recv().await.unwrap();
+            call.await.unwrap();
+            let reply: Value =
+                serde_json::from_slice(&outgoing.recv().await.unwrap().body).unwrap();
+            if withdrawn.is_none() {
+                assert!(reply.to_string().contains("private title"), "{reply}");
+                continue;
+            }
+            assert_eq!(
+                reply["outcome"], "ability_grant_required",
+                "{withdrawn:?}: {reply}"
+            );
+            assert!(
+                !reply.to_string().contains("private title"),
+                "{withdrawn:?}: {reply}"
+            );
+            assert_eq!(
+                reply["ability_progress"],
+                json!({"host_calls":1,"acted":false}),
+                "{withdrawn:?}: {reply}"
+            );
+        }
+    }
 }
 
 #[cfg(all(feature = "test-support", ability_package_host_reviewed))]

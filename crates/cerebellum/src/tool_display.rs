@@ -882,7 +882,8 @@ fn outcome(body: &Value, error_frame: bool) -> (&'static str, Option<&str>) {
     }
     match code {
         Some("consent_pending") => ("held", Some("consent")),
-        Some("login_pending" | "presented" | "capture_pending") => ("held", Some("login_handoff")),
+        Some("capture_pending") => ("held", Some("login_handoff")),
+        _ if crate::codemode::awaits_login(body) => ("held", Some("login_handoff")),
         Some("installed_list_partial") => ("partial", None),
         Some(code) if crate::tool_result::is_success(code) => ("success", None),
         _ => (

@@ -1,0 +1,377 @@
+//! What a press on an item inside a menu changed, apart from that menu itself.
+//!
+//! Such a press comes with a menu that opens, or was open, and then closes.
+//! None of that is what the command did, so the menu that holds the item is
+//! left out: out of the wait for an effect, out of what the reply reports, and
+//! out of what the next read is compared with. The menu is everything beneath
+//! the outermost menu or menu title that holds the item, and that title.
+//!
+//! Two things in there do count. The item itself, when what it says has
+//! changed: its title, its value or its check mark, but not whether it is
+//! highlighted or enabled, which only follows its menu. And the submenu that a
+//! press on the item opened.
+
+use super::*;
+
+/// Whether a role is a menu, a menu's title or an item of a menu. A Linux
+/// application calls both a menu and its title `menu`.
+pub(super) fn is_menu_part(role: &str) -> bool {
+    matches!(
+        role,
+        "AXMenu" | "AXMenuItem" | "AXMenuBarItem" | "menu" | "popup menu"
+    )
+}
+
+/// Whether the element says that its menu is open.
+pub(super) fn shows_open_menu(element: &RawElement) -> bool {
+    match element.role.as_deref() {
+        Some("AXMenu" | "popup menu") => element.menu_visible,
+        Some("AXMenuBarItem" | "menu") => element.selected || element.expanded == Some(true),
+        _ => false,
+    }
+}
+
+/// A menu item's line without the states that follow its menu: an item is
+/// highlighted and has the focus only while the menu is open, and many
+/// applications enable it only then.
+pub fn menu_item_line(element: &RawElement) -> String {
+    let mut description = describe(element);
+    // For a Linux submenu, `selected` is what says that it is open.
+    let submenu = element.role.as_deref() == Some("menu");
+    description.markers.retain(|marker| match *marker {
+        "disabled" | "focused" => false,
+        "selected" => submenu,
+        _ => true,
+    });
+    description.signature()
+}
+
+/// An item inside a menu that is about to be pressed, or just was, as the
+/// session knew it before.
+#[derive(Debug, Clone)]
+pub struct MenuPress {
+    item: u64,
+    top: u64,
+    /// [`menu_item_line`] of the item before the press.
+    pub line: String,
+}
+
+/// One read after a press on a menu item, seen without the item's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuPressRead {
+    /// Something outside the menu differs from the baseline.
+    pub differs: bool,
+    /// Every element outside the menu with its line, in reading order.
+    pub lines: Vec<(u64, String)>,
+    /// [`menu_item_line`] of the pressed item, when the read reached it.
+    pub item_line: Option<String>,
+    /// The menu is open.
+    pub open: bool,
+    /// The submenu that belongs to the pressed item is open.
+    pub submenu_open: bool,
+}
+
+struct Look<'a> {
+    session: &'a Session,
+    press: &'a MenuPress,
+    seen: HashSet<u64>,
+    closed_menus: HashSet<u64>,
+    read: MenuPressRead,
+}
+
+impl Look<'_> {
+    fn node(&mut self, element: &RawElement, mut in_menu: bool) {
+        let number = self.session.find(&element.handle);
+        if let Some(number) = number {
+            self.seen.insert(number);
+            if element.closed_menu_children > 0 {
+                self.closed_menus.insert(number);
+            }
+        }
+        if number == Some(self.press.item) {
+            self.read.item_line = Some(menu_item_line(element));
+            for child in &element.children {
+                let opened = is_open_menu(child);
+                self.read.submenu_open |= opened;
+                self.node(child, !opened);
+            }
+            return;
+        }
+        if number == Some(self.press.top) {
+            in_menu = true;
+            self.read.open |= shows_open_menu(element) || element.children.iter().any(is_open_menu);
+        }
+        if !in_menu {
+            let signature = element_signature(element);
+            self.read.differs |= number.is_none_or(|number| {
+                let entry = &self.session.entries[&number];
+                !entry.in_baseline || entry.differs_from(element, &signature)
+            });
+            self.read
+                .lines
+                .push((element.handle.identity_hash(), signature));
+        }
+        for child in &element.children {
+            self.node(child, in_menu);
+        }
+    }
+}
+
+fn element_role(element: &RawElement) -> &str {
+    element.role.as_deref().unwrap_or("")
+}
+
+fn is_open_menu(element: &RawElement) -> bool {
+    element_role(element) == "AXMenu" && shows_open_menu(element)
+}
+
+fn find<'a>(nodes: &'a [ObservedNode], id: &str) -> Option<&'a ObservedNode> {
+    nodes.iter().find_map(|node| {
+        if node.element_id.as_deref() == Some(id) {
+            Some(node)
+        } else {
+            find(&node.children, id)
+        }
+    })
+}
+
+fn collect_ids(node: &ObservedNode, ids: &mut HashSet<String>) {
+    ids.extend(node.element_id.clone());
+    for child in &node.children {
+        collect_ids(child, ids);
+    }
+}
+
+/// Show a menu, and every menu beneath it, as closed.
+fn close(nodes: &mut [ObservedNode], top: &str, inside: bool) {
+    for node in nodes {
+        let inside = inside || node.element_id.as_deref() == Some(top);
+        if inside {
+            node.menu_open = false;
+            node.description
+                .markers
+                .retain(|marker| !matches!(*marker, "selected" | "focused" | "expanded"));
+        }
+        close(&mut node.children, top, inside);
+    }
+}
+
+impl AppStateSessions {
+    /// The press on `element_id`, when the element is an item inside a menu.
+    /// `None` for every other element, a menu's title and a pop-up button
+    /// among them: what those open is what the press did.
+    pub fn menu_press(
+        &self,
+        conversation_key: &str,
+        target: &ProcessGrant,
+        element_id: &str,
+    ) -> Option<MenuPress> {
+        let (_, item) = parse_element_id(element_id)?;
+        let state = self.lock();
+        let entry = state
+            .sessions
+            .get(&SessionKey::new(conversation_key, target))?
+            .entries
+            .get(&item)?;
+        Some(MenuPress {
+            item,
+            top: entry.menu_top?,
+            line: entry.menu_line.clone()?,
+        })
+    }
+
+    /// Compare a read with the baseline without moving it, as
+    /// [`Self::differs_from_baseline`] does, but without the pressed item's
+    /// menu.
+    pub fn look_beside_menu(
+        &self,
+        conversation_key: &str,
+        target: &ProcessGrant,
+        read: &RawAppState,
+        press: &MenuPress,
+    ) -> MenuPressRead {
+        let state = self.lock();
+        let nothing = MenuPressRead {
+            differs: true,
+            lines: Vec::new(),
+            item_line: None,
+            open: false,
+            submenu_open: false,
+        };
+        let Some(session) = state
+            .sessions
+            .get(&SessionKey::new(conversation_key, target))
+        else {
+            return nothing;
+        };
+        let mut look = Look {
+            session,
+            press,
+            seen: HashSet::new(),
+            closed_menus: HashSet::new(),
+            read: MenuPressRead {
+                differs: false,
+                ..nothing
+            },
+        };
+        for root in &read.roots {
+            look.node(root, false);
+        }
+        let Look {
+            seen,
+            closed_menus,
+            read: mut beside,
+            ..
+        } = look;
+        beside.differs |= read.is_complete()
+            && session.entries.values().any(|entry| {
+                entry.in_baseline
+                    && !entry.menu_closed
+                    && entry.number != press.top
+                    && entry.menu_top != Some(press.top)
+                    && !seen.contains(&entry.number)
+                    && !entry
+                        .menu_ancestors
+                        .iter()
+                        .any(|menu| closed_menus.contains(menu))
+            });
+        beside
+            .lines
+            .push((read.unreadable_subtrees as u64, String::new()));
+        beside
+    }
+
+    /// Make a read after a press on a menu item the baseline, and report what
+    /// changed apart from the item's menu. `item_line` is what the item says
+    /// now, where that could be read.
+    ///
+    /// `closes` says that the menu is closed once the press is over, even if
+    /// this read still shows it open: the baseline then has it closed. A menu
+    /// that stays open, for the submenu the press opened, stays open in the
+    /// baseline.
+    pub fn observe_menu_press(
+        &self,
+        conversation_key: &str,
+        target: &ProcessGrant,
+        read: &RawAppState,
+        press: &MenuPress,
+        item_line: Option<&str>,
+        closes: bool,
+    ) -> SessionRead {
+        let before = self.latest(conversation_key, target);
+        let mut observed = self.observe(conversation_key, target, read);
+        let mut state = self.lock();
+        let Some(session) = state
+            .sessions
+            .get_mut(&SessionKey::new(conversation_key, target))
+        else {
+            return observed;
+        };
+        let id = |number| session_element_id(&self.run_tag, number);
+        let item_id = id(press.item);
+        let top_id = id(press.top);
+        let mut submenu = HashSet::new();
+        if let Some(item) = find(&observed.roots, &item_id) {
+            for child in item.children.iter().filter(|child| {
+                child.menu_open && child.description.role.as_deref() == Some("AXMenu")
+            }) {
+                collect_ids(child, &mut submenu);
+            }
+        }
+        let mut baseline_roots = observed.roots.clone();
+        if closes {
+            close(&mut baseline_roots, &top_id, false);
+            if submenu.is_empty() {
+                observed.roots = baseline_roots.clone();
+            }
+        }
+        // An item in a menu that is closed by now has no line to point at.
+        let item_shown = item_line.is_some_and(|line| line != press.line)
+            && element_lines(&observed.roots).contains_key(&item_id);
+        let mut left_out = HashSet::new();
+        for entry in session.entries.values_mut() {
+            if entry.number != press.top && entry.menu_top != Some(press.top) {
+                continue;
+            }
+            entry.menu_closed |= closes;
+            let entry_id = id(entry.number);
+            if entry.number == press.item {
+                if let Some(line) = item_line {
+                    entry.menu_line = Some(line.to_owned());
+                }
+                if item_shown {
+                    continue;
+                }
+            }
+            let in_submenu = submenu.contains(&entry_id);
+            if closes || !in_submenu {
+                session.pressed_menus.insert(entry.number);
+            }
+            if !in_submenu {
+                left_out.insert(entry_id);
+            }
+        }
+        for ids in [
+            &mut observed.diff.changed,
+            &mut observed.diff.added,
+            &mut observed.diff.removed,
+        ] {
+            ids.retain(|id| !left_out.contains(id));
+        }
+        if closes
+            && observed
+                .focused_element_id
+                .as_ref()
+                .is_some_and(|focused| left_out.contains(focused))
+        {
+            observed.focused_element_id = None;
+        }
+        observed.replacement = before
+            .is_some_and(|before| mostly_replaced(&before.roots, &observed.roots, &observed.diff));
+        session.latest = Some(SessionRead {
+            roots: baseline_roots,
+            ..observed.clone()
+        });
+        observed
+    }
+
+    /// The conversation's last read, from which a batch of presses reports its
+    /// changes with [`Self::changes_since`].
+    pub fn latest_before_batch(
+        &self,
+        conversation_key: &str,
+        target: &ProcessGrant,
+    ) -> Option<SessionRead> {
+        let mut state = self.lock();
+        let session = state
+            .sessions
+            .get_mut(&SessionKey::new(conversation_key, target))?;
+        session.pressed_menus.clear();
+        session.latest.clone()
+    }
+
+    /// `after` with everything that changed since `before`, the read from
+    /// [`Self::latest_before_batch`], apart from the menus that held an item
+    /// the batch pressed.
+    pub fn changes_since(
+        &self,
+        conversation_key: &str,
+        target: &ProcessGrant,
+        before: &SessionRead,
+        after: SessionRead,
+    ) -> SessionRead {
+        let menus = self
+            .lock()
+            .sessions
+            .get(&SessionKey::new(conversation_key, target))
+            .map(|session| {
+                session
+                    .pressed_menus
+                    .iter()
+                    .map(|number| session_element_id(&self.run_tag, *number))
+                    .collect()
+            })
+            .unwrap_or_default();
+        after.compared_with(before, &menus)
+    }
+}

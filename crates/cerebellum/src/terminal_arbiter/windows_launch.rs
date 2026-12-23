@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 pub(crate) mod creation;
+pub(crate) mod in_job;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WindowsLaunch {
@@ -58,7 +59,7 @@ pub(crate) fn image_refusal_reply() -> Value {
     json!({
         "outcome": "launch_failed",
         "detail": {"reason": "identity_indeterminate", "dispatched": false},
-        "remedy": "The application identity could not be confirmed. This launch did not run the application."
+        "remedy": "It couldn't be confirmed that this is the approved app, so it wasn't started. Ask the person to open it."
     })
 }
 
@@ -66,7 +67,7 @@ pub(crate) fn resume_failure_reply() -> Value {
     json!({
         "outcome": "launch_failed",
         "detail": {"dispatched": false, "step": "dispatch"},
-        "remedy": "The initial thread could not be resumed. This launch did not run the application."
+        "remedy": "Windows didn't let the app start, so it isn't running. Ask the person to open it."
     })
 }
 
@@ -102,7 +103,7 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
             *body = json!({
                 "outcome": "dispatch_outcome_unknown",
                 "detail": {"dispatched": false, "exit_confirmed": false, "reason": cause.name(), "step": "dispatch"},
-                "remedy": "The application was not resumed, but cleanup could not be confirmed; read the state before retrying."
+                "remedy": "The application was not resumed, but cleanup could not be confirmed. Call list_apps before you try again."
             });
         });
     }
@@ -112,6 +113,28 @@ pub(super) fn finalize_stop(state: &mut TerminalState, deadline: Option<Instant>
 /// acknowledgment must not update a later block's handshake.
 #[derive(Clone, Copy)]
 pub(crate) struct LaunchPermit(u64);
+
+/// Resume once `admit` passes, at the call's own terminal boundary or, for a
+/// call without a terminal, on its `latch` alone. Whatever `admit` returns is
+/// held only until the latch has started.
+fn resume_admitted<G>(
+    terminal: Option<&(Arc<TerminalArbiter>, LaunchPermit)>,
+    latch: &LaunchLatch,
+    admit: impl FnOnce() -> Option<G>,
+    native: impl FnOnce() -> Result<(), WindowsResumeFailure>,
+) -> Option<Result<(), WindowsResumeFailure>> {
+    if let Some((terminal, permit)) = terminal {
+        return terminal.resume_at_boundary(*permit, admit, native);
+    }
+    let held = admit()?;
+    if !latch.start() {
+        return None;
+    }
+    drop(held);
+    let result = native();
+    latch.complete();
+    Some(result)
+}
 
 impl TerminalArbiter {
     pub(crate) fn prepare_windows_launch(&self) -> LaunchPermit {
@@ -211,6 +234,7 @@ impl TerminalArbiter {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resume_windows_launch(
         &self,
         permit: LaunchPermit,

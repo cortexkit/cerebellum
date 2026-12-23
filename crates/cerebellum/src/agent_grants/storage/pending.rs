@@ -87,13 +87,9 @@ impl PendingMarker {
         // confirmed; they refuse version 2 outright. Builds that know the
         // marker but only version 1 refuse the store if either image is
         // version 2, and leave both files as they are.
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Err(corrupt_marker("marker is not a regular file")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(unreadable(error)),
-        }
-        let bytes = std::fs::read(path).map_err(unreadable)?;
+        let Some(bytes) = read_optional(path).map_err(unreadable)? else {
+            return Ok(None);
+        };
         let marker: Self = serde_json::from_slice(&bytes).map_err(corrupt_marker)?;
         if marker.checksum != marker.checksum() {
             return Err(corrupt_marker("marker does not match its checksum"));
@@ -228,6 +224,7 @@ impl FilesystemAgentGrantStorage {
     }
 
     fn remove_marker(&self) -> Result<(), AgentGrantStoreError> {
+        crate::permission_files::check(&self.path).map_err(write_failed)?;
         check_fault(FaultPoint::Cleanup).map_err(write_failed)?;
         remove_durable(&self.marker_path(), FaultPoint::CleanupSync).map_err(write_failed)
     }

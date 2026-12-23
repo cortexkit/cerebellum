@@ -505,7 +505,10 @@ async fn busy_snapshot_timeout_names_step_and_recovers_through_dispatch() {
         assert_eq!(refused["outcome"], "command_timeout", "{step}: {refused}");
         assert_eq!(refused["detail"]["step"], step);
         assert_eq!(refused["detail"]["command_sent"], true);
-        assert!(refused["remedy"].as_str().unwrap().contains("settle"));
+        assert!(refused["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("Take a snapshot"));
         let fresh = plane
             .dispatch(&route, BrowserCapability::Snapshot, &request)
             .await;
@@ -892,7 +895,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
         assert!(reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("download was blocked"));
+            .contains("Downloads aren't allowed"));
         assert!(reply["lifecycle"]["events"]
             .as_array()
             .unwrap()
@@ -904,7 +907,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
         assert!(navigated["remedy"]
             .as_str()
             .unwrap()
-            .contains("download was blocked"));
+            .contains("Downloads aren't allowed"));
         assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
         let commands = commands.lock().unwrap();
         let deny = commands
@@ -1014,7 +1017,10 @@ async fn assert_snapshot_step_and_recovery(
     assert_eq!(refused["outcome"], "internal_error", "{step}: {refused}");
     assert_eq!(refused["detail"]["reason_code"], "cdp_failure", "{refused}");
     assert_eq!(refused["detail"]["step"], step, "{refused}");
-    assert!(refused["remedy"].as_str().unwrap().contains("detail.step"));
+    assert!(refused["remedy"]
+        .as_str()
+        .unwrap()
+        .contains("Chrome didn't carry out a step"));
     assert!(
         refused.get("state_text").is_none(),
         "failed capture leaked content: {refused}"

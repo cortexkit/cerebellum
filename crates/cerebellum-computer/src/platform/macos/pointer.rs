@@ -79,7 +79,9 @@ pub(super) fn post_pointer_unit<O: PointerOperations>(
             let live = operations.refresh_observer(index);
             // Every post, including recovery, re-reads exact window and sensitivity.
             // Accessibility (AX), generation and focus reads can block; the last drain and deadline
-            // check follow them. No blocking work separates that check from the post.
+            // check follow them. Only the stop check separates that check from the
+            // post. It may ask the window server whether the screen is locked, one
+            // short round trip like the post itself; nothing else there can block.
             // These are best-effort snapshots, not atomic WindowServer containment:
             // physical input, a Space change or a window reorder can still race us.
             let contained = operations.contained();
@@ -349,6 +351,7 @@ mod tests {
                     error: None,
                     observed_abort: None,
                 }),
+                keys: None,
                 pointer_primitives: Some(TestPrimitives {
                     observation_at,
                     live_at: if mode == "stale" {

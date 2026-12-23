@@ -57,24 +57,47 @@ impl CallPermissions {
         &self,
         capability: ComputerCapability,
         _permits: &PermitPool,
+        _cancel: &crate::CancelHandle,
     ) -> Option<Value> {
         let services = match required_services(capability) {
             Ok(services) => services,
             Err(reply) => return Some(reply),
         };
-        #[cfg(any(test, target_os = "macos"))]
-        if let Some(refresh) = &self.refresh {
-            refresh.recheck(&self.startup, &services, _permits).await;
-            let recovered = refresh.recovered.lock().unwrap();
-            return refuse_missing(services, |service| {
-                if recovered.contains(&service) {
-                    PermissionLiveness::Live
-                } else {
-                    self.startup.state(service)
+        let missing = {
+            #[cfg(any(test, target_os = "macos"))]
+            let recovered = match &self.refresh {
+                Some(refresh) => {
+                    refresh.recheck(&self.startup, &services, _permits).await;
+                    Some(refresh.recovered.lock().unwrap())
                 }
-            });
-        }
-        refuse_missing(services, |service| self.startup.state(service))
+                None => None,
+            };
+            select_missing(services, |service| {
+                #[cfg(any(test, target_os = "macos"))]
+                if recovered
+                    .as_ref()
+                    .is_some_and(|recovered| recovered.contains(&service))
+                {
+                    return PermissionLiveness::Live;
+                }
+                self.startup.state(service)
+            })
+        };
+        let (service, state) = missing?;
+        #[cfg(target_os = "macos")]
+        let state = match (state, self.setup_attribution(), passive_service(service)) {
+            (state, Some(attribution), Some(permission))
+                if state != PermissionLiveness::GrantedPendingRelaunch =>
+            {
+                if fresh_copy_allows(_cancel, attribution, permission).await {
+                    PermissionLiveness::GrantedPendingRelaunch
+                } else {
+                    state
+                }
+            }
+            _ => state,
+        };
+        Some(render_missing(service, state))
     }
 
     #[cfg(any(test, target_os = "macos"))]
@@ -168,7 +191,8 @@ pub(super) fn refusal(
     report: &PermissionLivenessReport,
 ) -> Option<Value> {
     match required_services(capability) {
-        Ok(services) => refuse_missing(services, |service| report.state(service)),
+        Ok(services) => select_missing(services, |service| report.state(service))
+            .map(|(service, state)| render_missing(service, state)),
         Err(reply) => Some(reply),
     }
 }
@@ -179,7 +203,7 @@ fn required_services(capability: ComputerCapability) -> Result<Vec<PermissionSer
         Err(_) => {
             return Err(json!({
                 "outcome": "not_servable",
-                "remedy": "this capability's permission requirements cannot be read; report it",
+                "remedy": "This build of the tool can't do this action. Repeating the call won't help. Ask the person to do this step.",
             }))
         }
     };
@@ -260,37 +284,44 @@ pub(crate) fn setup_observation(
     }
 }
 
-fn refuse_missing(
+fn select_missing(
     services: Vec<PermissionService>,
     state: impl Fn(PermissionService) -> PermissionLiveness,
-) -> Option<Value> {
+) -> Option<(PermissionService, PermissionLiveness)> {
     services.into_iter().find_map(|service| {
         let state = state(service);
-        if state == PermissionLiveness::Live {
-            return None;
+        (state != PermissionLiveness::Live).then_some((service, state))
+    })
+}
+
+fn render_missing(service: PermissionService, state: PermissionLiveness) -> Value {
+    let (permission, _label) = match service {
+        PermissionService::Accessibility | PermissionService::PostEvent => {
+            ("accessibility", running_accessibility_pane_name())
         }
-        let (permission, _label) = match service {
-            PermissionService::Accessibility | PermissionService::PostEvent => {
-                ("accessibility", running_accessibility_pane_name())
-            }
-            PermissionService::ScreenRecording => ("screen_recording", "Screen Recording"),
-            PermissionService::InputMonitoring | PermissionService::RawHidObservation => {
-                ("input_monitoring", "Input Monitoring")
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
-        let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
-            "restart cerebellum to use the permission already granted to ck-cerebellum".to_string()
-        } else {
-            missing_permission_remedy(service, _label)
-        };
-        #[cfg(target_os = "linux")]
-        let remedy = missing_permission_remedy(service);
-        Some(json!({
+        PermissionService::ScreenRecording => ("screen_recording", "Screen Recording"),
+        PermissionService::InputMonitoring | PermissionService::RawHidObservation => {
+            ("input_monitoring", "Input Monitoring")
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
+        crate::permission_setup::restart::REMEDY.to_string()
+    } else {
+        missing_permission_remedy(service, _label)
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
+        "restart cerebellum to use the permission already granted to ck-cerebellum".to_string()
+    } else {
+        missing_permission_remedy(service, _label)
+    };
+    #[cfg(target_os = "linux")]
+    let remedy = missing_permission_remedy(service);
+    json!({
             "outcome": "permission_missing",
             "detail": {"permission": permission, "state": state},
             "remedy": remedy,
-        }))
     })
 }
 
@@ -406,18 +437,79 @@ use cerebellum_computer::platform::native::{
 };
 
 #[cfg(target_os = "macos")]
+fn passive_service(service: PermissionService) -> Option<SetupPermission> {
+    match service {
+        PermissionService::Accessibility => Some(SetupPermission::Accessibility),
+        PermissionService::ScreenRecording => Some(SetupPermission::ScreenRecording),
+        PermissionService::InputMonitoring => Some(SetupPermission::InputMonitoring),
+        // A grant for listening is not a grant for posting or observing raw HID.
+        PermissionService::PostEvent | PermissionService::RawHidObservation => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn fresh_copy_allows(
+    cancel: &crate::CancelHandle,
+    attribution: &str,
+    permission: SetupPermission,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        copy = crate::permission_setup::restart::fresh_grants(attribution) => {
+            copy.is_some_and(|grants| grants.allows(permission))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl super::RunningComputerPlane {
+    pub(crate) fn setup_attribution(&self) -> Option<&str> {
+        self.permissions.setup_attribution()
+    }
+
+    /// Some permissions can fail during the operation, after the admission
+    /// check (for example, reading an app's Accessibility tree).
+    pub(crate) async fn explain_late_permission_refusal(
+        &self,
+        capability: ComputerCapability,
+        reply: &mut Value,
+        cancel: &crate::CancelHandle,
+    ) -> bool {
+        // Admission refusals already checked their exact permission service.
+        if reply["outcome"] == "permission_missing" {
+            return false;
+        }
+        let Some(Observation::Missing(permission)) = setup_observation(capability, reply) else {
+            return false;
+        };
+        let need = match permission {
+            Permission::Accessibility => SetupPermission::Accessibility,
+            Permission::ScreenRecording => SetupPermission::ScreenRecording,
+            Permission::InputMonitoring => SetupPermission::InputMonitoring,
+            _ => return false,
+        };
+        let Some(attribution) = self.setup_attribution() else {
+            return false;
+        };
+        if !fresh_copy_allows(cancel, attribution, need).await {
+            return false;
+        }
+        // A partially successful read can report absent pixels without a
+        // remedy field. Keep that result shape; just don't open a guide.
+        if let Some(remedy) = reply.get_mut("remedy") {
+            *remedy = crate::permission_setup::restart::REMEDY.into();
+        }
+        true
+    }
+
     /// Settings must never reuse the positive action cache. Look up only the
     /// requested services and hold the work slot even if the caller goes away.
     pub(crate) async fn setup_readings(
         &self,
         needs: Vec<SetupPermission>,
     ) -> Result<std::collections::BTreeMap<SetupPermission, SetupPermissionStatus>, ()> {
-        let attribution = self
-            .permissions
-            .refresh
-            .as_ref()
-            .map(|r| r.attribution.responsible_process.clone());
+        let attribution = self.setup_attribution().map(str::to_owned);
         let permit = self.serializer.permits.try_resolution().ok_or(())?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -425,6 +517,15 @@ impl super::RunningComputerPlane {
         })
         .await
         .map_err(|_| ())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl CallPermissions {
+    fn setup_attribution(&self) -> Option<&str> {
+        self.refresh
+            .as_ref()
+            .map(|refresh| refresh.attribution.responsible_process.as_str())
     }
 }
 

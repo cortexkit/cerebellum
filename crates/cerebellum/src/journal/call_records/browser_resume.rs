@@ -211,7 +211,9 @@ impl CallRecords {
         Ok(entry.browser_resume.take())
     }
 
-    pub(crate) fn abandon_browser_request(
+    /// Settle a call its caller gave up on: drop a retained browser request
+    /// and end a hold on a consent card. The card itself is left alone.
+    pub(crate) fn abandon_held_call(
         &self,
         principal: &str,
         call_key: &str,
@@ -219,10 +221,14 @@ impl CallRecords {
     ) -> Result<(), CallRecordError> {
         let mut inner = self.lock();
         let key = (principal.into(), call_key.into());
-        let Some(entry) = inner
-            .entries
-            .get_mut(&key)
-            .filter(|entry| entry.browser_resume.is_some() || entry.browser_hold.is_some())
+        let Some(entry) =
+            inner.entries.get_mut(&key).filter(|entry| {
+                entry.browser_resume.is_some()
+                    || entry.browser_hold.is_some()
+                    || entry.record.handoff.as_ref().is_some_and(|held| {
+                        held.is_consent() && matches!(held.phase, Phase::Pending)
+                    })
+            })
         else {
             return Ok(());
         };
@@ -312,7 +318,7 @@ impl CallRecords {
             .map(|(key, _)| key.clone())
             .collect();
         for (principal, key) in keys {
-            let _ = self.abandon_browser_request(&principal, &key, now);
+            let _ = self.abandon_held_call(&principal, &key, now);
         }
         self.latch.lock().0.remove(&(channel, epoch, corr));
     }

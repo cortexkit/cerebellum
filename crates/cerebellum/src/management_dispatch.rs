@@ -1495,7 +1495,7 @@ pub(super) async fn complete_login_import(
             }
             if matches!(&answer.ending, cingulate_client::desk::Ending::Declined { choice_id } if choice_id != "deny")
             {
-                return json!({"outcome":"unrecognized_answer","remedy":"The answer could not be read; retry this call to ask again."});
+                return json!({"outcome":"unrecognized_answer","remedy":"The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person."});
             }
             if answer.ending == cingulate_client::desk::Ending::Withdrawn
                 && planes.draining.load(std::sync::atomic::Ordering::Acquire)
@@ -1505,7 +1505,7 @@ pub(super) async fn complete_login_import(
             if answer.ending == cingulate_client::desk::Ending::Withdrawn
                 && !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
             {
-                return json!({"outcome":"question_withdrawn","remedy":"retry this call to ask again"});
+                return json!({"outcome":"question_withdrawn","remedy":"The question to the person was taken back before they answered, so nothing was done. Call again to ask once more."});
             }
             if answer.taken_approval {
                 execution = Some(answer.clone());
@@ -1715,23 +1715,23 @@ pub(super) async fn present_browser_handoff(
     let presented = match presented {
         Ok(presented) => presented,
         Err(browser_session::PresentRefusal::NoSession) => {
-            return json!({"outcome":"no_session","remedy":"launch the browser"})
+            return json!({"outcome":"no_session","remedy":"No Fonso browser is open. Call navigate with the page's address: it starts the browser."})
         }
         Err(browser_session::PresentRefusal::OriginMismatch { current_origin }) => {
             return json!({
                 "outcome":"origin_mismatch",
                 "current_origin":current_origin,
-                "remedy":"call navigate",
+                "remedy":"The browser shows another site than the one you named. Call navigate to open the page you want the person to see, then call present again.",
             })
         }
         Err(browser_session::PresentRefusal::HandoffOpen) => {
-            return json!({"outcome":"handoff_open","remedy":"call resume"})
+            return json!({"outcome":"handoff_open","remedy":"The person already has the browser after an earlier present. Wait until they are done, then call resume."})
         }
         Err(browser_session::PresentRefusal::PresentFailed { error_text }) => {
             return json!({
                 "outcome":"present_failed",
                 "error_text":error_text,
-                "remedy":"call present",
+                "remedy":"The browser window didn't come to the front. Call present once more. If that fails too, ask the person to open the browser window.",
             })
         }
     };
@@ -1823,7 +1823,7 @@ pub(super) async fn resume_browser_handoff(planes: &Planes, identity: &RouteIden
     let close = match resumed {
         Ok(Ok(close)) => close,
         Ok(Err(browser_session::ResumeRefusal::NoHandoff)) => {
-            return json!({"outcome":"no_handoff","remedy":"call present"})
+            return json!({"outcome":"no_handoff","remedy":"The browser isn't with the person now, so there is nothing to resume. Go on, or call present to bring it to them."})
         }
         Err(_) => return json!({"outcome":"internal_failure"}),
     };

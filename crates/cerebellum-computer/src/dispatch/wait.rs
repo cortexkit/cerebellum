@@ -22,6 +22,9 @@ use crate::platform::{
 /// or evidence, once `AXObserver` notifications are wired into this crate.
 pub const WAIT_POLL_INTERVAL_MS: u64 = 50;
 
+/// The reason a platform's scoped read gives when it met a locked screen.
+const SCREEN_LOCKED: &str = "screen_locked";
+
 /// Match the full-tree reader's four-second bound while remaining inside the wait deadline.
 const MAX_SCOPED_READ_MS: u64 = 4_000;
 
@@ -55,6 +58,9 @@ pub enum WaitOutcome {
     TimedOut,
     Indeterminate,
     Cancelled,
+    /// The screen locked during the wait. The reading taken across the lock
+    /// was discarded.
+    ScreenLocked,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +70,8 @@ pub struct WaitResult {
     pub attempts: u64,
 }
 
-/// Clock, scoped read, and sleep seam used by the bounded polling engine.
+/// Clock, scoped read, lock state, and sleep seam used by the bounded polling
+/// engine.
 pub trait PredicatePoller {
     fn elapsed(&self) -> Duration;
     fn read(
@@ -73,21 +80,30 @@ pub trait PredicatePoller {
         deadline_ms: u32,
     ) -> Result<ObservedElement, String>;
     fn sleep(&mut self, duration: Duration);
+    /// Whether the screen is known to be locked. A state that cannot be read
+    /// is not a lock, as at the start of a call.
+    fn screen_locked(&mut self) -> bool;
 }
+
+/// Asks whether the screen is known to be locked; supplied by the caller, so
+/// a wait and the call it belongs to never disagree about it.
+pub type ScreenLockCheck = Box<dyn FnMut() -> bool>;
 
 /// Production poller backed by one platform driver and one authorized target.
 pub struct PlatformPredicatePoller<D> {
     driver: D,
     target: ProcessGrant,
     started: Instant,
+    screen_locked: ScreenLockCheck,
 }
 
 impl<D> PlatformPredicatePoller<D> {
-    pub fn new(driver: D, target: ProcessGrant) -> Self {
+    pub fn new(driver: D, target: ProcessGrant, screen_locked: ScreenLockCheck) -> Self {
         Self {
             driver,
             target,
             started: Instant::now(),
+            screen_locked,
         }
     }
 }
@@ -122,6 +138,10 @@ impl<D: PlatformDriver> PredicatePoller for PlatformPredicatePoller<D> {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn screen_locked(&mut self) -> bool {
+        (self.screen_locked)()
     }
 }
 
@@ -166,6 +186,10 @@ fn readback_failure_reason(error: &DriverError) -> &'static str {
 
 /// Poll one shared predicate until it settles, times out, cannot be read, or is cancelled.
 ///
+/// The screen lock is looked at before each read and again after it, so a
+/// reading taken across the lock never decides the wait: a locked session can
+/// hide the interface, and an element missing from it is not absent.
+///
 /// Cancellation is observed before each read and before sleeping. A cancel during
 /// a read therefore waits at most one in-flight scoped read (500 ms), not another
 /// polling interval. A cancel during sleep waits at most the 50 ms interval.
@@ -203,15 +227,22 @@ pub fn wait_until_predicate<P: PredicatePoller>(
                 last_read_failure,
             );
         }
+        if poller.screen_locked() {
+            return locked_result(predicate, attempts);
+        }
         let remaining = timeout.saturating_sub(poller.elapsed());
         let read_budget_ms = u64::try_from(remaining.as_millis())
             .unwrap_or(u64::MAX)
             .clamp(1, MAX_SCOPED_READ_MS);
         attempts = attempts.saturating_add(1);
-        let observed = match poller.read(
+        let read = poller.read(
             &predicate,
             u32::try_from(read_budget_ms).expect("the scoped read cap fits u32"),
-        ) {
+        );
+        if poller.screen_locked() || matches!(&read, Err(reason) if reason == SCREEN_LOCKED) {
+            return locked_result(predicate, attempts);
+        }
+        let observed = match read {
             Ok(observed) => {
                 ever_read = true;
                 last_read_failure = None;
@@ -230,10 +261,7 @@ pub fn wait_until_predicate<P: PredicatePoller>(
             // read reports that it could not look.
             Err(reason) => {
                 #[cfg(target_os = "linux")]
-                if matches!(
-                    reason.as_str(),
-                    "stale_reference" | "no_supported_session" | "screen_locked"
-                ) {
+                if matches!(reason.as_str(), "stale_reference" | "no_supported_session") {
                     return WaitResult {
                         outcome: WaitOutcome::Indeterminate,
                         evidence: WaitEvidence::Indeterminate {
@@ -359,6 +387,18 @@ fn deadline_result(
     }
 }
 
+fn locked_result(predicate: PostCondition, attempts: u64) -> WaitResult {
+    WaitResult {
+        outcome: WaitOutcome::ScreenLocked,
+        evidence: WaitEvidence::Indeterminate {
+            predicate,
+            readback: None,
+            reason: SCREEN_LOCKED.to_string(),
+        },
+        attempts,
+    }
+}
+
 fn cancelled_result(
     predicate: PostCondition,
     readback: ObservedElement,
@@ -401,6 +441,8 @@ mod tests {
         sleep_count: u64,
         cancel_on_sleep: Option<Rc<Cell<bool>>>,
         advance_sleep: bool,
+        /// Successive lock readings; unlocked once they run out.
+        locks: VecDeque<bool>,
     }
 
     impl FakePoller {
@@ -419,6 +461,7 @@ mod tests {
                 sleep_count: 0,
                 cancel_on_sleep: None,
                 advance_sleep: true,
+                locks: VecDeque::new(),
             }
         }
 
@@ -432,6 +475,7 @@ mod tests {
                 sleep_count: 0,
                 cancel_on_sleep: None,
                 advance_sleep: true,
+                locks: VecDeque::new(),
             }
         }
     }
@@ -461,6 +505,10 @@ mod tests {
             if self.advance_sleep {
                 self.elapsed += duration;
             }
+        }
+
+        fn screen_locked(&mut self) -> bool {
+            self.locks.pop_front().unwrap_or(false)
         }
     }
 
@@ -683,6 +731,63 @@ mod tests {
                 readback
             }
         );
+    }
+
+    /// The person locks the screen during a wait. Whatever is read from then on
+    /// may come from an interface the lock hides, so it never decides the
+    /// wait: not the reading the lock fell into, and not a later one.
+    #[test]
+    fn a_reading_taken_across_a_screen_lock_never_decides_the_wait() {
+        let predicate = focused("AXTextField", "Account");
+        for (name, locks, reads, attempts) in [
+            ("before the first read", vec![true], 0, 0),
+            ("during the first read", vec![false, true], 1, 1),
+            ("between two reads", vec![false, false, true], 1, 1),
+            (
+                "during the second read",
+                vec![false, false, false, true],
+                2,
+                2,
+            ),
+        ] {
+            // The predicate holds from the read the lock falls into, so using
+            // that reading would report a match.
+            let mut poller = FakePoller::repeating(Ok(observed_focus(true)));
+            if locks.len() > 2 {
+                poller.reads.push_back(Ok(observed_focus(false)));
+            }
+            poller.locks = locks.into();
+
+            let result =
+                wait_until_predicate(&mut poller, predicate.clone(), 1_000, &never_cancelled);
+
+            assert_eq!(result.outcome, WaitOutcome::ScreenLocked, "{name}");
+            assert_eq!(result.attempts, attempts, "{name}");
+            assert_eq!(poller.read_count.get(), reads, "{name}");
+            assert!(
+                matches!(
+                    result.evidence,
+                    WaitEvidence::Indeterminate { readback: None, .. }
+                ),
+                "{name}: the reading was kept"
+            );
+        }
+    }
+
+    /// A lock that ends the last read allowed by the timeout is still a lock,
+    /// not a timeout, and so is one the platform's own read reports.
+    #[test]
+    fn a_lock_at_the_deadline_or_reported_by_the_read_is_not_a_timeout() {
+        let predicate = focused("AXTextField", "Account");
+        let mut poller = FakePoller::repeating(Err("read_deadline_exceeded".to_string()));
+        poller.locks = vec![false, true].into();
+        let result = wait_until_predicate(&mut poller, predicate.clone(), 0, &never_cancelled);
+        assert_eq!(result.outcome, WaitOutcome::ScreenLocked);
+
+        let mut poller = FakePoller::repeating(Err("screen_locked".to_string()));
+        let result = wait_until_predicate(&mut poller, predicate, 1_000, &never_cancelled);
+        assert_eq!(result.outcome, WaitOutcome::ScreenLocked);
+        assert_eq!(result.attempts, 1);
     }
 
     #[test]

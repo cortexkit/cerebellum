@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     dispatch::{
         post_condition::{ObservedElement, PostCondition},
-        PredicatePoller,
+        PredicatePoller, ScreenLockCheck,
     },
     platform::{AccessibilityElementName, AccessibilityReadbackAttribute},
 };
@@ -13,14 +13,20 @@ pub struct WindowsAppStatePoller {
     source: WindowsAppStateSource,
     grant: ProcessGrant,
     started: Instant,
+    screen_locked: ScreenLockCheck,
 }
 
 impl WindowsAppStatePoller {
-    pub fn new(source: WindowsAppStateSource, grant: ProcessGrant) -> Self {
+    pub fn new(
+        source: WindowsAppStateSource,
+        grant: ProcessGrant,
+        screen_locked: ScreenLockCheck,
+    ) -> Self {
         Self {
             source,
             grant,
             started: Instant::now(),
+            screen_locked,
         }
     }
 }
@@ -105,6 +111,10 @@ impl PredicatePoller for WindowsAppStatePoller {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn screen_locked(&mut self) -> bool {
+        (self.screen_locked)()
     }
 }
 

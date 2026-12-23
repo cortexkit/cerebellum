@@ -1095,6 +1095,165 @@ async fn live_daemon_fences_every_operator_directory() {
     daemon.stop().await;
 }
 
+/// Run Windows' own tool for access lists on `path`.
+#[cfg(windows)]
+fn change_access(path: &Path, arguments: &[&str]) -> bool {
+    use std::process::{Command, Stdio};
+    let icacls = cerebellum_windows::windows_system_directory()
+        .unwrap()
+        .join("icacls.exe");
+    let mut command = Command::new(icacls);
+    command
+        .arg(path)
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cerebellum_windows::spawn::spawn_command(&mut command).unwrap();
+    child.wait().unwrap().success()
+}
+
+/// Let the user write to `folder` but not change its access list, while every
+/// account can read it. The entry for the owner replaces the owner's own right to
+/// change that list; it isn't inherited, so files made inside can be protected.
+#[cfg(windows)]
+fn keep_from_being_made_private(folder: &Path) {
+    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+    let user = format!("*{user}:(OI)(CI)M");
+    let others = "*S-1-1-0:(OI)(CI)RX";
+    let access = ["/inheritance:r", "/grant:r", &user, "*S-1-3-4:RX", others];
+    assert!(change_access(folder, &access), "{}", folder.display());
+}
+
+/// How many folders and files the module says it couldn't make private.
+#[cfg(windows)]
+async fn private_state_failures(client: &mut TcpStream) -> Value {
+    // Until the module can bind a route, its health reply has no metrics.
+    managed_settings::record_phase("waiting for the module to bind a route");
+    open_live_route(client).await;
+    managed_settings::record_phase("reading health");
+    let request = ClientControlRequest::SupervisorHealthProbe {
+        module_id: MODULE_ID.into(),
+    };
+    let frame = send_control_request(client, 1 << 33, request).await;
+    let health: Value = serde_json::from_slice(&frame.body).unwrap();
+    health["metrics"]["privateStateTightenFailures"].clone()
+}
+
+/// A module that can't make its folders private must still start, because one
+/// that doesn't can't tell anyone what is wrong. Its stores refuse to write.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_module_starts_and_reports_folders_it_cannot_make_private() {
+    use cerebellum::agent_grants::{
+        AgentGrantStorage, AgentGrantStoreState, FilesystemAgentGrantStorage,
+    };
+
+    let Some(home) = managed_settings::fenced_home(
+        "live_module_starts_and_reports_folders_it_cannot_make_private",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let data_home = cortexkit_test_support::fenced_subc_env_dir(&home, "XDG_DATA_HOME");
+    let module = cerebellum_core::format_floor::module_directory(&data_home);
+    let folders = [
+        module.clone(),
+        module.join("journal"),
+        module.join("browser"),
+    ];
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for folder in &folders {
+        keep_from_being_made_private(folder);
+    }
+
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
+    let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
+    wait_for_cerebellum_catalog(&mut client).await;
+    let failures = private_state_failures(&mut client).await;
+    // An elevated user can still make some of them private, so look at the
+    // folders themselves for the number that health must give.
+    let open = folders
+        .iter()
+        .filter(|folder| cortexkit_lease::verify_private(folder).is_err())
+        .count();
+    assert!(open > 0, "the setup must keep a folder from being private");
+    assert_eq!(failures, open);
+
+    managed_settings::record_phase("saving a permission");
+    let store = FilesystemAgentGrantStorage::production().unwrap();
+    assert!(store.path().starts_with(&module), "{:?}", store.path());
+    let error = store.save(&AgentGrantStoreState::default()).unwrap_err();
+    assert!(
+        error.to_string().contains("create directory"),
+        "the folder check must be what refuses: {error}"
+    );
+    assert!(!store.path().exists());
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The module takes a start lock before it registers. A lock file that an
+/// elevated start left behind belongs to Administrators, and the user may not be
+/// allowed to change that. The module must start with it and report it.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_module_starts_with_a_start_lock_it_cannot_make_private() {
+    let Some(home) = managed_settings::fenced_home(
+        "live_module_starts_with_a_start_lock_it_cannot_make_private",
+        HANG_GUARD,
+    )
+    .await
+    else {
+        return;
+    };
+    let data_home = cortexkit_test_support::fenced_subc_env_dir(&home, "XDG_DATA_HOME");
+    let browser = cerebellum_core::format_floor::module_directory(&data_home).join("browser");
+    fs::create_dir_all(&browser).unwrap();
+    let lock = browser.join(".ck-cerebellum-module.flock");
+    fs::write(&lock, b"").unwrap();
+
+    let given = change_access(&lock, &["/setowner", "*S-1-5-32-544"]);
+    assert!(
+        given || std::env::var_os("GITHUB_ACTIONS").is_none(),
+        "the hosted runner must be able to change the owner"
+    );
+    let user = cerebellum_windows::current_process_token_user_sid().unwrap();
+    let user = format!("*{user}:M");
+    let access = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
+    assert!(change_access(&lock, &access));
+    if !given {
+        managed_settings::record_phase(&format!(
+            "{}NOT VERIFIED: a start lock owned by Administrators, which needs an elevated token",
+            managed_settings::DIAGNOSTIC_PREFIX
+        ));
+    }
+    // An owner may always change the list, and an elevated user counts as one for
+    // a file that belongs to Administrators. This entry takes that right away.
+    assert!(change_access(&lock, &["/grant", "*S-1-3-4:RX"]));
+
+    let (mut daemon, connection) = start_live_daemon_with_browser(false, home).await;
+    let mut client = connect_client(&connection).await;
+    managed_settings::record_phase("waiting for module registration in the catalog");
+    wait_for_cerebellum_catalog(&mut client).await;
+    let failures = private_state_failures(&mut client).await;
+    // An elevated user can have ways left to make the file private. Then health
+    // has nothing to report, so read the file itself for the number to expect.
+    let open = cortexkit_lease::verify_private(&lock).is_err();
+    assert!(
+        open || given,
+        "the setup must keep the lock from being private"
+    );
+    assert_eq!(failures, usize::from(open));
+    drop(client);
+    daemon.stop().await;
+}
+
 struct LiveDaemonGuard {
     task: Option<JoinHandle<Result<(), subc_daemon::bootstrap::BootstrapError>>>,
     directory: PathBuf,
@@ -1462,7 +1621,7 @@ async fn start_live_daemon_with_browser(
     // Same reasoning as `wait_for_cerebellum_catalog`: this is a startup race
     // against a real daemon process, not a network operation, so the bound is
     // generous and only decides how long a genuinely broken boot takes to fail.
-    let connection = timeout(HANG_GUARD, async {
+    let connection = timeout(managed_settings::remaining_wait(HANG_GUARD), async {
         loop {
             if let Ok(connection) = connection_file::read(&connection_file_path) {
                 break connection;
@@ -1646,11 +1805,14 @@ async fn send_control_request(
     write_frame(stream, &frame)
         .await
         .expect("write control request to real subc");
-    timeout(HANG_GUARD, read_frame(stream))
-        .await
-        .expect("real subc response deadline")
-        .expect("read real subc response")
-        .expect("real subc connection remains open")
+    timeout(
+        managed_settings::remaining_wait(HANG_GUARD),
+        read_frame(stream),
+    )
+    .await
+    .expect("real subc response deadline")
+    .expect("read real subc response")
+    .expect("real subc connection remains open")
 }
 
 /// Poll until cerebellum registers, not just until its installed entry appears.
@@ -1663,7 +1825,7 @@ async fn send_control_request(
 /// (the loop returns as soon as the module registers) and still fails a genuinely
 /// unregistrable module, just later.
 async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlResponse {
-    let deadline = std::time::Instant::now() + HANG_GUARD;
+    let deadline = std::time::Instant::now() + managed_settings::remaining_wait(HANG_GUARD);
     for corr in 10.. {
         if std::time::Instant::now() >= deadline {
             break;
@@ -1693,7 +1855,7 @@ async fn wait_for_cerebellum_catalog(stream: &mut TcpStream) -> ClientControlRes
 async fn open_live_route(stream: &mut TcpStream) -> (u16, u32) {
     // Registration makes the module visible in the catalog before it has
     // installed managed settings. Retry only that startup refusal.
-    let response = timeout(HANG_GUARD, async {
+    let response = timeout(managed_settings::remaining_wait(HANG_GUARD), async {
         // Use a separate correlation-ID range from wait_for_cerebellum_catalog.
         const FIRST_BIND_CORR: u64 = 1_u64 << 32;
         let mut corr = FIRST_BIND_CORR;
@@ -1816,11 +1978,14 @@ async fn send_live_tool_request(
     write_frame(stream, &frame)
         .await
         .expect("write live capability request");
-    timeout(HANG_GUARD, read_frame(stream))
-        .await
-        .expect("live capability response deadline")
-        .expect("read live capability response")
-        .expect("real subc connection remains open")
+    timeout(
+        managed_settings::remaining_wait(HANG_GUARD),
+        read_frame(stream),
+    )
+    .await
+    .expect("live capability response deadline")
+    .expect("read live capability response")
+    .expect("real subc connection remains open")
 }
 
 #[cfg(feature = "test-observer")]

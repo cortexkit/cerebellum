@@ -3521,7 +3521,7 @@ impl BrowserSessions {
             return json!({
                 "outcome": "blocking_capacity_exhausted",
                 "detail": {"dispatched": false, "step": "preflight", "call": BROWSER_CLOSE},
-                "remedy": "another close is ending a stuck browser session; retry",
+                "remedy": "Another close is still ending a browser, so this one wasn't started. Wait a few seconds, then call close again.",
             });
         };
         {

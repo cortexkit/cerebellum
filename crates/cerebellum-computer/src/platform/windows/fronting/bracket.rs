@@ -660,21 +660,7 @@ pub(in crate::platform::windows) fn run_native(
     let report = run_pieces(
         sequence.len(),
         hooks,
-        || {
-            if cancelled() {
-                Some(BracketStop::Cancelled)
-            } else if observer.lost() {
-                Some(BracketStop::PostFailed(super::pieces::failure(
-                    "observer_lost",
-                )))
-            } else if observer.person() {
-                Some(BracketStop::PostFailed(super::pieces::failure(
-                    "person_active",
-                )))
-            } else {
-                None
-            }
-        },
+        || stop_between_pieces(&observer, cancelled),
         |index, hooks| {
             run(
                 Arc::clone(&desk),
@@ -705,6 +691,23 @@ pub(in crate::platform::windows) fn run_native(
         person_input_swallowed: observer.person() && !observer.lost(),
     });
     Ok(report)
+}
+
+/// Why no further piece may bring the target forward.
+fn stop_between_pieces(
+    observer: &NativeObserver,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<BracketStop> {
+    let failed = |reason| Some(BracketStop::PostFailed(super::pieces::failure(reason)));
+    if cancelled() {
+        Some(BracketStop::Cancelled)
+    } else if observer.lost() {
+        failed("observer_lost")
+    } else if observer.person() || observer.touched() {
+        failed("person_active")
+    } else {
+        None
+    }
 }
 
 fn run_pieces(

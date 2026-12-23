@@ -108,6 +108,7 @@ extern "C" {
     fn SecCodeCheckValidity(code: SecCodeRef, flags: u32, requirement: SecRequirementRef) -> i32;
     fn SecCertificateGetTypeID() -> usize;
     fn SecCertificateCopyData(certificate: CfTypeRef) -> CfTypeRef;
+    fn SecCertificateCopyCommonName(certificate: CfTypeRef, common_name: *mut CfStringRef) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -182,6 +183,10 @@ pub struct CodeSigningIdentity {
     /// must satisfy to count as the same program. Absent only for unsigned
     /// code, which has no signature to state one.
     pub designated_requirement: Option<String>,
+    /// The common name of the certificate that signed the code, exactly as the
+    /// certificate gives it. A certificate that Apple didn't issue can hold any
+    /// name, so check the code against `anchor apple generic` before using it.
+    pub leaf_common_name: Option<String>,
 }
 
 /// Why a signature could not be read or checked. Framework failures carry the
@@ -279,10 +284,38 @@ pub fn current_process_leaf_sha1(timeout: Duration) -> Result<[u8; 20], CodeSign
     })
 }
 
+/// The certificate that signed the code, borrowed from `information`.
+fn leaf_certificate(information: &Owned) -> Option<CfTypeRef> {
+    // SAFETY: the key is a framework constant. The dictionary owns the borrowed
+    // certificate chain and its elements for as long as `information` lives.
+    unsafe {
+        let chain = CFDictionaryGetValue(information.get(), kSecCodeInfoCertificates);
+        if chain.is_null() || CFGetTypeID(chain) != CFArrayGetTypeID() || CFArrayGetCount(chain) < 1
+        {
+            return None;
+        }
+        // Security.framework returns the chain leaf first.
+        let certificate = CFArrayGetValueAtIndex(chain, 0);
+        (!certificate.is_null() && CFGetTypeID(certificate) == SecCertificateGetTypeID())
+            .then_some(certificate)
+    }
+}
+
+fn leaf_common_name(information: &Owned) -> Option<String> {
+    let leaf = leaf_certificate(information)?;
+    let mut name: CfStringRef = std::ptr::null();
+    // SAFETY: `information` keeps the leaf alive; the output slot receives one
+    // owned string.
+    let status = unsafe { SecCertificateCopyCommonName(leaf, &mut name) };
+    let name = Owned::adopt(name).filter(|_| status == 0)?;
+    // SAFETY: `name` owns the CFString that the call returned.
+    unsafe { string_value(name.get()) }
+}
+
 fn leaf_sha1(information: &Owned) -> Result<[u8; 20], CodeSigningError> {
-    // SAFETY: the keys are framework constants. The dictionary owns the borrowed
-    // flags, certificate chain and its elements for the duration of these reads.
-    let leaf = unsafe {
+    // SAFETY: the key is a framework constant. The dictionary owns the borrowed
+    // flags for the duration of this read.
+    unsafe {
         let flags = CFDictionaryGetValue(information.get(), kSecCodeInfoFlags);
         if flags.is_null() || CFGetTypeID(flags) != CFNumberGetTypeID() {
             return Err(CodeSigningError::SigningInformation(0));
@@ -296,19 +329,8 @@ fn leaf_sha1(information: &Owned) -> Result<[u8; 20], CodeSigningError> {
         if bits & SEC_CODE_SIGNATURE_ADHOC != 0 {
             return Err(CodeSigningError::AdHoc);
         }
-
-        let chain = CFDictionaryGetValue(information.get(), kSecCodeInfoCertificates);
-        if chain.is_null() || CFGetTypeID(chain) != CFArrayGetTypeID() || CFArrayGetCount(chain) < 1
-        {
-            return Err(CodeSigningError::LeafCertificateUnavailable);
-        }
-        // Security.framework returns the chain leaf first.
-        let certificate = CFArrayGetValueAtIndex(chain, 0);
-        if certificate.is_null() || CFGetTypeID(certificate) != SecCertificateGetTypeID() {
-            return Err(CodeSigningError::LeafCertificateUnavailable);
-        }
-        certificate
-    };
+    }
+    let leaf = leaf_certificate(information).ok_or(CodeSigningError::LeafCertificateUnavailable)?;
     // SAFETY: the leaf is live; the Copy call returns owned certificate bytes.
     let der = Owned::adopt(unsafe { SecCertificateCopyData(leaf) })
         .ok_or(CodeSigningError::LeafCertificateUnavailable)?;
@@ -476,6 +498,7 @@ fn identity_of_code(code: Owned) -> Result<CodeSigningIdentity, CodeSigningError
         ad_hoc,
         team_id: team_id.filter(|team| !team.is_empty()),
         designated_requirement,
+        leaf_common_name: leaf_common_name(&information),
     })
 }
 
@@ -589,6 +612,20 @@ pub fn bundle_code_signing_identity(
         }
         identity_of_code(code)
     })
+}
+
+/// Validate the installed code and read its signing identifier and code hash.
+/// This synchronous framework call belongs on a bounded worker.
+pub fn installed_image_identity(path: &Path) -> Option<crate::ExecutedImageIdentity> {
+    let code = static_code(path).ok()?;
+    // SAFETY: the code object is live. A null requirement checks its signature
+    // against its contents without applying an additional caller policy.
+    let status = unsafe { SecStaticCodeCheckValidity(code.get(), 0, std::ptr::null()) };
+    if status != 0 {
+        return None;
+    }
+    // SAFETY: the live code object passed static validation above.
+    unsafe { crate::launch::image_signing_information(code.get()) }.ok()
 }
 
 pub fn bundle_code_satisfies_requirement(
@@ -792,6 +829,10 @@ mod tests {
         let identity = code_signing_identity(finder, BOUND).expect("Finder's signature reads");
         assert!(identity.signed);
         assert!(!identity.ad_hoc);
+        assert!(identity
+            .leaf_common_name
+            .as_deref()
+            .is_some_and(|name| !name.is_empty()));
         let requirement = identity
             .designated_requirement
             .clone()

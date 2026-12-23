@@ -122,7 +122,7 @@ Messages offers one section, `conversation` ("Chats it may read"), with
 "All chats" first (in `default` and `exclusive`), then one option per participant
 address, sorted by name. `label` names the matching Contacts cards and `detail`
 shows the address. An address on no card is labelled with itself, and its
-`detail` is "Not in Contacts". If Contacts couldn't be read in full or in time,
+`detail` is "No matching contact". If Contacts couldn't be read in full or in time,
 an address without a name has no `detail`, because it may be on a card after
 all. Two addresses
 on one card are separate choices. Saved Contacts card ids (`p:`) must be picked

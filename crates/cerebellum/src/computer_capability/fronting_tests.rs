@@ -455,6 +455,9 @@ use cerebellum_computer::platform::{
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 
 mod background_pictures;
+mod menu_commands;
+mod screen_lock;
+mod unrecorded_press;
 
 const TARGET: u32 = 4242;
 const PREVIOUS: u32 = 100;
@@ -462,6 +465,12 @@ const THIRD: u32 = 300;
 const OUR_PID: i64 = 7;
 
 struct ScreenState {
+    /// The person locked the screen.
+    locked: bool,
+    /// Lock it once it has been read this many more times.
+    lock_after_readings: Option<usize>,
+    /// Lock it as soon as an application is brought forward.
+    lock_on_front: bool,
     pointer: pointer_tests::Script,
     now: u64,
     idle_ms: u64,
@@ -516,6 +525,8 @@ struct ScreenState {
     /// These elements of the desk read enabled while the target is
     /// fronted, and disabled again once another application is.
     enable_on_front: Vec<u64>,
+    /// The target's focused element can't be read any more once it is in front.
+    focus_unreadable_on_front: bool,
     /// A chord's post stays in flight, with its keys down, until this call's
     /// terminal is chosen, and then fails with them possibly held.
     hold_until_stopped: Option<Arc<crate::TerminalArbiter>>,
@@ -571,6 +582,9 @@ impl Screen {
         desk.state().frontmost = Some(PREVIOUS);
         Self {
             state: Arc::new(StdMutex::new(ScreenState {
+                locked: false,
+                lock_after_readings: None,
+                lock_on_front: false,
                 pointer: pointer_tests::Script::default(),
                 now: 0,
                 idle_ms: OBSERVED_DISPATCH_IDLE_MS + 500,
@@ -604,6 +618,7 @@ impl Screen {
                 panic_during_release: false,
                 release_ok: true,
                 enable_on_front: Vec::new(),
+                focus_unreadable_on_front: false,
                 hold_until_stopped: None,
                 posting: None,
                 releasing: None,
@@ -638,20 +653,28 @@ impl Screen {
     }
 
     fn front(&self, who: &str, pid: u32) -> bool {
-        let (comes_forward, enable) = {
+        let (comes_forward, enable, focus_unreadable) = {
             let mut state = self.state();
             state.log.push(format!("{who}:{pid}"));
             if pid == TARGET {
+                state.locked |= state.lock_on_front;
                 if let Some(delay) = state.front_delay_ms {
                     state.pending_front_at = Some(state.now + delay);
                     return true;
                 }
             }
-            (state.comes_forward, state.enable_on_front.clone())
+            (
+                state.comes_forward,
+                state.enable_on_front.clone(),
+                state.focus_unreadable_on_front && pid == TARGET,
+            )
         };
         if comes_forward {
             let mut desk = self.desk.state();
             desk.frontmost = Some(pid);
+            if focus_unreadable {
+                desk.focus = support::DeskFocus::Unreadable;
+            }
             for token in enable {
                 if let Some(element) = desk.elements.get_mut(&token) {
                     element.enabled = Some(pid == TARGET);
@@ -1308,7 +1331,13 @@ impl PlatformDriver for FakeDriver {
         })
     }
     fn session_locked(&self) -> Option<bool> {
-        Some(false)
+        let mut state = self.screen.state();
+        match state.lock_after_readings {
+            Some(0) => state.locked = true,
+            Some(left) => state.lock_after_readings = Some(left - 1),
+            None => {}
+        }
+        Some(state.locked)
     }
 }
 
@@ -1935,7 +1964,7 @@ async fn frame_loop_takeover_chord_registers_cleanup_and_posts_through_the_brack
     assert!(reply.get("errorCode").is_none(), "{reply}");
     assert!(reply["content"].as_array().unwrap().iter().any(|part| {
         part["text"].as_str().is_some_and(|text| text.contains(
-            "Keys were sent to the app, but their effect couldn't be confirmed.\nRead the app again before retrying."
+            "Keys were sent to the app, but their effect couldn't be confirmed.\nCall read_state to see the result before you send them again."
         ))
     }), "{reply}");
     assert_eq!(screen.log(), ["front:4242", "post", "restore:100"]);
@@ -2346,6 +2375,46 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
         1,
         "the lock was released once"
     );
+}
+
+/// A bracket refused before it asks for a front still says why: without the
+/// reason, a caller cannot tell a person who is typing from a build that
+/// cannot bring applications forward.
+#[test]
+fn a_front_refused_while_the_person_is_active_says_so() {
+    let screen = Screen::new(&mail_desk());
+    screen.state().idle_ms = 200;
+    let hooks = CellHooks::new(ObligationParts {
+        terminal: under_terminal(),
+        lock: None,
+        target_name: "Mail".into(),
+        mode: crate::terminal_arbiter::FrontingMode::Background,
+        purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+        restore_fallback: true,
+    });
+    let outcome = FakeClock::frozen().run(|| {
+        cerebellum_computer::platform::run_hooked_fronted(
+            &mut FakeBracket(screen.clone()),
+            &mut UserIdleEstimator::new(),
+            cerebellum_computer::dispatch::BracketPlan {
+                target_pid: TARGET,
+                units: 1,
+                maximum_interval_ms: 100,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            &|| false,
+            &mut hooks.clone(),
+            None,
+        )
+    });
+    assert!(screen.log().is_empty(), "{:?}", screen.log());
+    assert_eq!(outcome.report.units_posted, 0);
+    let fronting = hooked_fronting(AppUse::Background, Purpose::NeedsFront, &hooks.end());
+    assert_eq!(
+        fronting.not_fronted_reason,
+        Some(NotFrontedReason::PersonActive)
+    );
+    assert!(!fronting.to_value()["fronted"].as_bool().unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -4134,8 +4203,9 @@ async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
     rig.read().await;
     let rig = rig.with_mode(AppUse::Foreground);
     // The keystrokes are refused once the front is done, when the focused
-    // element they would go to cannot be read.
-    rig.desk.state().focus = support::DeskFocus::Unreadable;
+    // element they would go to cannot be read. Unreadable from the start, it
+    // would end the call on Windows before anything is fronted.
+    rig.screen.state().focus_unreadable_on_front = true;
     let before = journal_results(&rig).len();
     let reply = rig
         .call(
@@ -4290,6 +4360,9 @@ async fn person_input_requests_restore_before_a_slow_settle_read() {
                 state.now += 4_000;
             }
             self.desk.read_app_state(target, bounds)
+        }
+        fn visible_window_numbers(&self, target: &ProcessGrant) -> Option<Vec<u32>> {
+            self.desk.visible_window_numbers(target)
         }
         fn element_facts(&self, e: &ElementHandle) -> Result<ElementFacts, ElementActionError> {
             self.desk.element_facts(e)

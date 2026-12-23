@@ -114,6 +114,8 @@ fn ordinary_review_keeps_the_installed_digest_and_name_rules() {
     for name in builtin_names() {
         ordinary["name"] = json!(name);
         refused_value(&ordinary, "/name", BuiltinName);
+        let bytes = serde_json::to_vec(&ordinary).unwrap();
+        refused(load_bytes(&bytes, MODULE.into()), "/name", BuiltinName);
     }
     ordinary["name"] = json!(reserved);
     let bytes = serde_json::to_vec(&ordinary).unwrap();

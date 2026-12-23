@@ -116,7 +116,7 @@ fn website_card_can_rows_keep_their_wording() {
 
 fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Duration)> {
     use crate::authorization::{HazardClass, Severity};
-    use crate::computer_grants::{AppIdentity, GrantNeed, NoIdentityReader};
+    use crate::computer_grants::{AppIdentity, GrantNeed};
     use crate::consent_card::{Urgency, LOGIN_CARD_LIFETIME};
     use crate::management::{browser_grant_question, PHONE_CONSENT_DEADLINE};
 
@@ -161,7 +161,7 @@ fn cards_with_standing(standing: bool) -> Vec<(CardKind, &'static str, Value, Du
     let app = GrantNeed::App {
         bundle_identity: "com.example.Editor".into(),
         display_name: "Editor".into(),
-        code: Arc::new(NoIdentityReader),
+        code: Arc::new(crate::computer_grants::SignedByFixtureTeam),
     };
     let team = AppIdentity {
         team_id: Some("ABCDE12345".into()),

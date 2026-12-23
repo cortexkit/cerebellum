@@ -1514,6 +1514,9 @@ pub(crate) struct TerminalState {
     reply_finalized: bool,
     step: CallStep,
     release: Option<ReleaseJob>,
+    /// Reported by this call's background typing or key worker; see
+    /// [`TerminalArbiter::report_stopped_typing`].
+    stopped_typing: Option<u64>,
     /// A temporary front's restore obligation. Kept apart from `release`, so
     /// a chord holding Command owes both; `held_state` is derived from
     /// `release` alone.
@@ -1656,6 +1659,7 @@ impl TerminalArbiter {
                 reply_finalized: false,
                 step: CallStep::Admission,
                 release: None,
+                stopped_typing: None,
                 restore: None,
                 settlement: None,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -2316,6 +2320,11 @@ impl TerminalState {
     }
 }
 
+/// The remedy of a call that was stopped after its action was sent. Its bytes
+/// are fixed in `docs/contracts/turn-stop-cancel-v1.md`, so they stay. The text an
+/// agent reads is worded in `tool_result::refusal_text` instead.
+pub(crate) const STOPPED_DISPATCH_REMEDY: &str = "read the state before retrying";
+
 fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release: bool) -> Value {
     let step = match step {
         CallStep::Admission | CallStep::Queue | CallStep::Consent | CallStep::Preflight => {
@@ -2327,7 +2336,7 @@ fn unknown_dispatch_reply(cause: Option<TerminalCause>, step: CallStep, release:
         "effect_status":"effect_indeterminate", "detail":{
             "dispatched":true, "step":step.name(),
             "held_state":if release { "unknown" } else { "none_held" }},
-        "remedy":"read the state before retrying"});
+        "remedy":STOPPED_DISPATCH_REMEDY});
     if let Some(cause) = cause {
         body["detail"]["reason"] = json!(cause.name());
     }
@@ -2590,6 +2599,7 @@ pub(crate) async fn run_arbitrated_route(
         let suffix_end =
             tokio::time::Instant::now() + Duration::from_millis(budgets::RELEASE_BUDGET_MS);
         let mut held = None;
+        let mut stopped_typing = None;
         // A release still running when its window ends. With a restore
         // obligation, the owner still restores once it settles; the reply
         // only says the restore failed for now.
@@ -2598,7 +2608,13 @@ pub(crate) async fn run_arbitrated_route(
             let mut release_job = tokio::spawn(release);
             held = Some(
                 match tokio::time::timeout_at(suffix_end, &mut release_job).await {
-                    Ok(Ok(held)) => held,
+                    Ok(Ok(held)) => {
+                        // The worker reports its count before it settles the
+                        // release, so reading it here waits for nothing. A
+                        // release that ran out of time leaves it unread.
+                        stopped_typing = terminal.stopped_typing_remedy(held);
+                        held
+                    }
                     Ok(Err(_)) => HeldState::Unknown,
                     Err(_) => {
                         unsettled_release = Some(release_job);
@@ -2626,6 +2642,9 @@ pub(crate) async fn run_arbitrated_route(
             chosen = rebuild_body(chosen, |body| {
                 if body["outcome"] == "dispatch_outcome_unknown" {
                     body["detail"]["held_state"] = json!(held.name());
+                    if let Some(remedy) = stopped_typing {
+                        body["remedy"] = json!(remedy);
+                    }
                 }
             });
         }

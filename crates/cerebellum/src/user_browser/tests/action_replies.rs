@@ -86,7 +86,7 @@ async fn user_click_reports_a_private_navigation_block_without_origin_or_retry_g
     assert_eq!(reply["reason"], "navigation_blocked", "{reply}");
     assert_eq!(
         reply["remedy"],
-        "Chrome stopped a navigation. Read the tab again. Don't repeat an action that was already sent."
+        "Chrome stopped a navigation. Take a snapshot to see what the tab shows. Don't repeat an action that was already sent."
     );
     assert_eq!(reply["input_dispatched"], true, "{reply}");
     assert_eq!(reply["effect_status"], "effect_indeterminate", "{reply}");
@@ -189,6 +189,85 @@ async fn user_click_reports_checkbox_changes_and_masks_field_values() {
         "{again}"
     );
     println!("{read}\n{again}");
+}
+
+/// The snapshot folds the field, so its ref first appears in the click report.
+#[tokio::test]
+async fn a_click_report_gives_a_folded_element_a_usable_ref() {
+    let fixture = Fixture::new();
+    let tab = fixture.claim(1).await;
+    let page = |focused: &str| {
+        let mut page = ax();
+        let nodes = page["nodes"].as_array_mut().unwrap();
+        nodes[0]["childIds"] = json!(["button", "main"]);
+        nodes.retain(|node| node["nodeId"] != "secret" && node["nodeId"] != "foreign");
+        nodes[2]["properties"] = json!([{"name":"focused","value":{"value":focused}}]);
+        let mut children = Vec::new();
+        for line in 0..20_u8 {
+            let id = format!("line-{line}");
+            nodes.push(json!({"nodeId":id,"ignored":false,"role":{"value":"StaticText"},
+                "name":{"value":format!("Paragraph {} about the options further down the page", char::from(b'a' + line))},
+                "backendDOMNodeId":100 + u64::from(line)}));
+            children.push(json!(id));
+        }
+        children.push(json!("text"));
+        nodes.push(
+            json!({"nodeId":"main","ignored":false,"role":{"value":"main"},
+            "name":{"value":"Contact"},"backendDOMNodeId":90,"childIds":children}),
+        );
+        page
+    };
+    fixture.state.lock().unwrap().ax_override = Some(page("false"));
+    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
+    let outline = snapshot["state_text"].as_str().unwrap();
+    assert!(outline.contains("more lines"), "{outline}");
+    assert!(!outline.contains("Message"), "{outline}");
+
+    fixture.state.lock().unwrap().ax_override = Some(page("true"));
+    let click = json!({"browser":"user","action":"click","tab":tab,"snapshot_id":snapshot["snapshot_id"],"ref":reference(&snapshot,"Go"),"intent":"open the form","severity":{"tier":2,"credential":false,"financial":false}});
+    let (clicked, _) = fixture.call(1, click, "allow_30m").await;
+    let text = clicked["state_text"].as_str().unwrap();
+    println!("{text}");
+    let changed: Vec<_> = text.lines().skip(1).collect();
+    assert_eq!(changed.len(), 2, "{text}");
+    assert_eq!(
+        changed[0],
+        format!("  {} main Contact", reference(&snapshot, "Contact")),
+        "{text}"
+    );
+    let field = changed[1]
+        .strip_prefix("~   ")
+        .and_then(|line| line.strip_suffix(" textbox (focused) Message"))
+        .expect("the field is a change, not a new element");
+
+    let retained = |reference: &str| {
+        let state = fixture.planes.user_browser.target().state();
+        state
+            .snapshots
+            .values()
+            .any(|snapshot| snapshot.refs.contains_key(reference))
+    };
+    assert!(retained(field), "{text}");
+    let hidden = fixture
+        .planes
+        .user_browser
+        .target()
+        .state()
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.outline_refs.iter())
+        .flat_map(|(_, elements)| elements)
+        .find(|(backend, _)| *backend == 119)
+        .map(|(_, number)| format!("e{number}"))
+        .expect("the last paragraph was captured");
+    assert!(!retained(&hidden), "{text}");
+    let act = |target: &str| json!({"browser":"user","action":"click","tab":tab,"snapshot_id":clicked["snapshot_id"],"ref":target,"intent":"use the form","severity":{"tier":2,"credential":false,"financial":false}});
+    let (refused, _) = fixture.call(1, act(&hidden), "").await;
+    assert_ne!(refused["input_dispatched"], true, "{refused}");
+    assert_eq!(refused["outcome"], "refused", "{refused}");
+    fixture.state.lock().unwrap().hit_backend = Some(4);
+    let (used, _) = fixture.call(1, act(field), "allow_30m").await;
+    assert_eq!(used["input_dispatched"], true, "{used}");
 }
 
 #[tokio::test]

@@ -27,7 +27,12 @@ impl BrowserPlane {
         .unwrap_or(false)
     }
 
-    pub(super) async fn action_readback(&self, identity: &RouteIdentity, reply: &mut Value) {
+    pub(super) async fn action_readback(
+        &self,
+        identity: &RouteIdentity,
+        args: &Value,
+        reply: &mut Value,
+    ) {
         if !matches!(
             reply["outcome"].as_str(),
             Some("ok" | "not_settled" | "javascript_dialog_dismissed")
@@ -57,6 +62,7 @@ impl BrowserPlane {
                     before,
                     navigated,
                     input_sent: true,
+                    acted: args["ref"].as_str().map(str::to_owned),
                 },
                 self.capture_snapshot(
                     identity,

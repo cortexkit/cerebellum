@@ -9,6 +9,7 @@
 //! Read here instead, so a reused target directory reports the commit it was
 //! actually compiled from.
 
+mod app_commands_review;
 #[path = "../build-provenance.rs"]
 mod build_provenance;
 // The build script reads only the keys, not the package metadata.
@@ -23,12 +24,29 @@ mod release_cargo_config;
 #[path = "../windows-program-linking.rs"]
 mod windows_program_linking;
 
-const READERS_REVIEW_KEY: &str = "CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION";
+use readers_review_binding::Binding;
+
+const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
 
 struct MacReviewRevisions {
     readers: Option<String>,
     picture: Option<String>,
+    commands: Option<String>,
 }
+
+impl MacReviewRevisions {
+    /// The Mail commands key, when it names a reviewed commit.
+    fn reviewed_commands(&self) -> Option<&str> {
+        let revision = self.commands.as_deref()?;
+        app_commands_review::BINDING
+            .reviewed_commit(revision)
+            .map(|_| revision)
+    }
+}
+
+/// The lines of the other keys bound in this build. Each key is reviewed on
+/// its own, so its line must not make another key's review stale.
+type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 
 fn main() {
     refuse_release_desk_probe();
@@ -40,11 +58,12 @@ fn main() {
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
     bind_host_builtin_reviews();
-    bind_app_commands_review();
     let mac_reviews = MacReviewRevisions {
         readers: review_env(READERS_REVIEW_KEY),
         picture: review_env(picture_text_review::KEY),
+        commands: review_env(app_commands_review::BINDING.key),
     };
+    bind_app_commands_review(&mac_reviews);
     bind_macos_ability_readers_review(&mac_reviews);
     bind_macos_picture_text_review(&mac_reviews);
 
@@ -68,20 +87,22 @@ fn bind_host_builtin_reviews() {
     );
 }
 
-fn bind_app_commands_review() {
-    const KEY: &str = "CEREBELLUM_APP_COMMANDS_REVIEW_REVISION";
+fn bind_app_commands_review(revisions: &MacReviewRevisions) {
+    use app_commands_review::{parse, Revision, BINDING};
+
+    let key = BINDING.key;
     println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
     println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
     println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
-    let revision = std::env::var(KEY).unwrap_or_default();
-    let revision = revision.trim();
+    let revision = revisions.commands.as_deref().unwrap_or_default();
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
+    let bound = parse(revision, release).unwrap_or_else(|message| panic!("{key}: {message}"));
     let fixture = app_commands_fixture(
         revision,
         std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
         release,
     )
-    .unwrap_or_else(|message| panic!("{KEY}: {message}"));
+    .unwrap_or_else(|message| panic!("{key}: {message}"));
     if fixture {
         println!("cargo:rustc-cfg=app_commands_test_support");
     }
@@ -89,13 +110,36 @@ fn bind_app_commands_review() {
     if fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-cfg=mail_command_worker");
     }
-    if !revision.is_empty() {
-        assert!(
-            revision != "app-commands-ci" || !release,
-            "{KEY}=app-commands-ci is for tests only and must not be used in a release build"
-        );
+    if let Revision::Reviewed(sha) = bound {
+        watch_reviewed_tree(release);
+        if let Err(message) = check_reviewed_commands_commit(sha, revisions) {
+            panic!("{key} ({revision}): {message}");
+        }
+    }
+    if bound != Revision::Unbound {
         println!("cargo:rustc-cfg=app_commands_reviewed");
     }
+}
+
+/// The rules are those of the readers key: the reviewed commit must be an
+/// ancestor of the commit being built, and none of the reviewed paths may
+/// differ from it apart from the binding lines in release-build.sh.
+fn check_reviewed_commands_commit(sha: &str, revisions: &MacReviewRevisions) -> Result<(), String> {
+    let commit = reviewed_ancestor(sha)?;
+    check_reviewed_tree(&commit, "app-commands")?;
+    let mut others = OtherBindings::new();
+    if let Some(readers) = &revisions.readers {
+        others.push((readers_review_binding::READERS, readers));
+    }
+    if let Some(picture) = &revisions.picture {
+        others.push((picture_text_review::BINDING, picture));
+    }
+    check_reviewed_release_script(
+        &commit,
+        "app-commands binding line",
+        &others,
+        |reviewed, current| app_commands_review::BINDING.script_matches_review(reviewed, current),
+    )
 }
 
 fn app_commands_fixture(
@@ -158,9 +202,11 @@ fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
         check_reviewed_release_script(
             &commit,
             "picture-text binding line",
-            revisions,
+            &beside_readers_and_picture(revisions),
             |reviewed, current| {
-                picture_text_review::release_script_matches_review(reviewed, current, sha)
+                paired_or(revisions, reviewed, current, |reviewed, current| {
+                    picture_text_review::release_script_matches_review(reviewed, current, sha)
+                })
             },
         )
     })();
@@ -201,35 +247,40 @@ fn bind_macos_ability_readers_review(revisions: &MacReviewRevisions) {
         "{READERS_REVIEW_KEY}: desk-check-only/ values must not be used in a release build"
     );
     if !revision.is_empty() && !revision.starts_with("desk-check-only/") {
-        // Cargo runs in crates/cerebellum, while the review paths below are
-        // relative to the workspace root, just as they are for Git.
-        for path in readers_review_paths::reviewed_paths() {
-            println!("cargo:rerun-if-changed=../../{path}");
-        }
-        if release {
-            // Cargo cannot watch a glob. An untracked toolchain file can
-            // appear at the root, so releases watch the directory as well.
-            println!("cargo:rerun-if-changed=../..");
-        } else {
-            // Keep incremental development builds cacheable. Git's index and
-            // HEAD watches below catch newly staged/committed toolchain files.
-            for entry in std::fs::read_dir("../..").expect("read workspace root") {
-                let entry = entry.expect("read workspace entry");
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX))
-                {
-                    println!("cargo:rerun-if-changed={}", entry.path().display());
-                }
-            }
-        }
+        watch_reviewed_tree(release);
         if let Err(message) = check_reviewed_readers_commit(revision, revisions) {
             panic!("{READERS_REVIEW_KEY} ({revision}): {message}");
         }
     }
     if !revision.is_empty() {
         println!("cargo:rustc-cfg=macos_ability_readers_reviewed");
+    }
+}
+
+/// Rerun the build script when a path covered by a review changes.
+fn watch_reviewed_tree(release: bool) {
+    // Cargo runs in crates/cerebellum, while the review paths below are
+    // relative to the workspace root, just as they are for Git.
+    for path in readers_review_paths::reviewed_paths() {
+        println!("cargo:rerun-if-changed=../../{path}");
+    }
+    if release {
+        // Cargo cannot watch a glob. An untracked toolchain file can
+        // appear at the root, so releases watch the directory as well.
+        println!("cargo:rerun-if-changed=../..");
+        return;
+    }
+    // Keep incremental development builds cacheable. Git's index and
+    // HEAD watches catch newly staged/committed toolchain files.
+    for entry in std::fs::read_dir("../..").expect("read workspace root") {
+        let entry = entry.expect("read workspace entry");
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(readers_review_paths::TOOLCHAIN_PREFIX))
+        {
+            println!("cargo:rerun-if-changed={}", entry.path().display());
+        }
     }
 }
 
@@ -256,6 +307,49 @@ fn check_reviewed_readers_commit(
         .map(|(_, sha)| sha)
         .ok_or("must have the form <name>@<commit sha>")?;
     let commit = reviewed_ancestor(sha)?;
+    check_reviewed_tree(&commit, "reader")?;
+    check_reviewed_release_script(
+        &commit,
+        "readers binding line",
+        &beside_readers_and_picture(revisions),
+        |reviewed, current| {
+            paired_or(
+                revisions,
+                reviewed,
+                current,
+                readers_review_binding::release_script_matches_review,
+            )
+        },
+    )
+}
+
+/// The readers and picture-text checks know each other's line already
+/// ([`paired_or`]). Only the Mail commands line is another key's to them.
+fn beside_readers_and_picture(revisions: &MacReviewRevisions) -> OtherBindings<'_> {
+    revisions
+        .reviewed_commands()
+        .map(|revision| (app_commands_review::BINDING, revision))
+        .into_iter()
+        .collect()
+}
+
+/// A build with both the readers and the picture-text key must pass their
+/// common comparison. With one of them, `matches_review` decides.
+fn paired_or(
+    revisions: &MacReviewRevisions,
+    reviewed: &str,
+    current: &str,
+    matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
+        picture_text_review::paired_script_matches_review(reviewed, current, reader, picture)
+    } else {
+        matches_review(reviewed, current)
+    }
+}
+
+/// Whether the paths of `readers_review_paths` are still those of `commit`.
+fn check_reviewed_tree(commit: &str, subject: &str) -> Result<(), String> {
     let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
     let exclusions: Vec<_> = readers_review_paths::EXCLUDED
         .iter()
@@ -266,13 +360,7 @@ fn check_reviewed_readers_commit(
     for path in readers_review_paths::reviewed_paths() {
         paths.push(path);
     }
-    check_reviewed_paths(&commit, &paths, "reader")?;
-    check_reviewed_release_script(
-        &commit,
-        "readers binding line",
-        revisions,
-        readers_review_binding::release_script_matches_review,
-    )
+    check_reviewed_paths(commit, &paths, subject)
 }
 
 fn reviewed_ancestor(sha: &str) -> Result<String, String> {
@@ -337,12 +425,12 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
 }
 
 /// Every copy of the release script (HEAD, index and working tree) must keep
-/// the reviewed file mode and match the reviewed text. A combined build must
-/// pass the same two-line comparison under each review's own path checks.
+/// the reviewed file mode and match the reviewed text. The lines of `others`
+/// are set aside in both texts first.
 fn check_reviewed_release_script(
     commit: &str,
     exception: &str,
-    revisions: &MacReviewRevisions,
+    others: &OtherBindings<'_>,
     matches_review: impl Fn(&str, &str) -> Result<(), &'static str>,
 ) -> Result<(), String> {
     let script = readers_review_binding::RELEASE_SCRIPT;
@@ -396,13 +484,15 @@ fn check_reviewed_release_script(
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
+    let alone = |text: String| {
+        others.iter().try_fold(text, |text, (binding, revision)| {
+            binding.without_bound_line(&text, revision)
+        })
+    };
+    let reviewed = alone(reviewed).map_err(stale)?;
     for current in [head, index, working] {
-        if let (Some(reader), Some(picture)) = (&revisions.readers, &revisions.picture) {
-            picture_text_review::paired_script_matches_review(&reviewed, &current, reader, picture)
-                .map_err(stale)?;
-        } else {
-            matches_review(&reviewed, &current).map_err(stale)?;
-        }
+        let current = alone(current).map_err(stale)?;
+        matches_review(&reviewed, &current).map_err(stale)?;
     }
     Ok(())
 }

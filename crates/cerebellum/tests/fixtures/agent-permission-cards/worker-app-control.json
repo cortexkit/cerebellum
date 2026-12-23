@@ -3,6 +3,14 @@
   "expires_in_ms": 1800000,
   "facts": [
     {
+      "label": "Publisher",
+      "value": "Fixture Publisher"
+    },
+    {
+      "label": "App",
+      "value": "com.example.Editor"
+    },
+    {
       "label": "Covers",
       "value": "Reading and acting inside this app."
     }

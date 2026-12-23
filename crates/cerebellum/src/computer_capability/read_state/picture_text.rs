@@ -723,7 +723,13 @@ mod tests {
             .await;
         assert_eq!(fixture.passes.text_calls.load(Ordering::Relaxed), 1);
         assert_eq!(fixture.passes.outline_calls.load(Ordering::Relaxed), 0);
-        assert_eq!(fixture.permit.available_permits(), 1);
+        // On a slow computer the wait ends at its deadline while the pass still
+        // panics; the permit comes back only after that.
+        let _permit =
+            tokio::time::timeout(crate::test_support::HANG_GUARD, fixture.permit.acquire())
+                .await
+                .unwrap()
+                .unwrap();
     }
 
     enum EndWait {

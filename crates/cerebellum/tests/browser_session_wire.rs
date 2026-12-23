@@ -3163,7 +3163,7 @@ async fn present_fronts_then_marks_human_in_control() {
     let blocked: Value = serde_json::from_slice(&blocked.body).unwrap();
     assert_eq!(blocked["outcome"], "human_in_control", "{blocked}");
     assert_eq!(
-        blocked["remedy"], "resume, then retry the browser action",
+        blocked["remedy"], "The person is using this page after you called present. Wait until they are done, then call resume before you act on it.",
         "{blocked}"
     );
     assert_eq!(
@@ -3256,7 +3256,12 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://example.test",
     )
     .await;
-    check("no_session", &reply, "no_session", "launch the browser");
+    check(
+        "no_session",
+        &reply,
+        "no_session",
+        "No Fonso browser is open. Call navigate with the page's address: it starts the browser.",
+    );
 
     // A live session on another origin: the agent navigates there instead.
     let launcher = Arc::new(RecordingLauncher::default());
@@ -3277,7 +3282,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "origin_mismatch",
         &reply,
         "origin_mismatch",
-        "call navigate",
+        "The browser shows another site than the one you named. Call navigate to open the page you want the person to see, then call present again.",
     );
 
     // An open handoff: the agent resumes it instead of presenting again.
@@ -3294,7 +3299,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://landed.example:8443",
     )
     .await;
-    check("handoff_open", &reply, "handoff_open", "call resume");
+    check("handoff_open", &reply, "handoff_open", "The person already has the browser after an earlier present. Wait until they are done, then call resume.");
 
     // A front the browser refuses: the agent presents again once it can.
     let launcher = Arc::new(RecordingLauncher {
@@ -3314,7 +3319,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         "https://landed.example:8443",
     )
     .await;
-    check("present_failed", &reply, "present_failed", "call present");
+    check("present_failed", &reply, "present_failed", "The browser window didn't come to the front. Call present once more. If that fails too, ask the person to open the browser window.");
 
     // No handoff was ever presented: the agent presents one first.
     let planes = permission_support::planes(
@@ -3323,7 +3328,7 @@ async fn present_and_resume_refusals_name_flat_actions() {
         cerebellum::JournalPersistence::Isolated,
     );
     let reply = cerebellum::resume_browser_handoff_for_test(&planes, &route_identity()).await;
-    check("no_handoff", &reply, "no_handoff", "call present");
+    check("no_handoff", &reply, "no_handoff", "The browser isn't with the person now, so there is nothing to resume. Go on, or call present to bring it to them.");
 
     assert_eq!(remedies.len(), 5);
     for (name, remedy) in remedies {
@@ -6811,7 +6816,7 @@ async fn a_call_on_a_quarantined_session_is_a_target_busy_result_recorded_refuse
         refusal["remedy"]
             .as_str()
             .unwrap()
-            .contains("nothing was dispatched"),
+            .contains("this call wasn't started"),
         "{refusal}"
     );
     let stored = String::from_utf8(storage.contents().unwrap()).unwrap();
@@ -9174,7 +9179,7 @@ async fn flow_scope_admission_refuses_flat_calls_before_dispatch_and_records_ref
         .ty,
         FrameType::Response
     );
-    let expected = json!({"outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"open the flow route through authorized reserved:basal"});
+    let expected = json!({"outcome":"consent_unavailable", "detail":{"reason":"flow_carrier_not_admitted"}, "remedy":"This runs without a person, and it isn't registered as one of their own automations, so it has no permission. Stop here and report this."});
     let (tx, mut rx) = mpsc::channel(8);
     // A build with no computer plane (Linux, Windows today) refuses
     // `computer_use` as a disabled tool before any route is consulted, so only
@@ -10730,9 +10735,9 @@ async fn navigate_unanswered(method: &'static str, code: &str, sent: bool) {
     let remedy = reply["remedy"].as_str().unwrap();
     assert!(
         if sent {
-            remedy.contains("snapshot first")
+            remedy.contains("Take a snapshot")
         } else {
-            remedy.contains("Page.navigate was not sent")
+            remedy.contains("the navigation wasn't sent")
         },
         "{reply}"
     );

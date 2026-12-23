@@ -642,6 +642,16 @@ fn is_plain_container(node: &ObservedNode) -> bool {
         && !description.secure
 }
 
+/// Whether the element is a separator line between menu items, which macOS
+/// reports as a disabled menu item with no title, value or children. A caller
+/// can neither press it nor learn anything from it.
+fn is_menu_separator(node: &ObservedNode) -> bool {
+    raw_role(node) == "AXMenuItem"
+        && one_line(&node.description.label).is_empty()
+        && node.description.value.is_none()
+        && node.children.is_empty()
+}
+
 /// Whether the outline treats the element as a region: a landmark, a
 /// container of many like things, a dialog, or a group the application
 /// named.
@@ -707,7 +717,8 @@ fn region_priority(node: &ObservedNode) -> u8 {
 ///   element above it: it is that element's own text a second time;
 /// * an unlabelled plain container that is the only thing its parent holds,
 ///   whose children are printed in its place: it adds a level and nothing
-///   else.
+///   else;
+/// * a separator between menu items.
 ///
 /// `inherited_label` is the one-line label of the nearest labelled ancestor.
 /// `keep_root` keeps the element itself whatever it is, for the element a
@@ -758,6 +769,9 @@ fn build<'a>(
         children = children.pop().map(|only| only.children).unwrap_or_default();
     }
     if !keep_root {
+        if is_menu_separator(node) {
+            return Vec::new();
+        }
         if raw_role(node) == "AXStaticText" && !label.is_empty() && label == inherited_label {
             return children;
         }

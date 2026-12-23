@@ -226,6 +226,26 @@ impl InvocationGuard {
     }
 }
 
+impl AbilityGrants {
+    /// Run a nonblocking `step` with whether the pair's permission is still the
+    /// one `stamp` was read with. Every mutation advances the stamp under the
+    /// process lock, so none can complete while `step` runs. An unreadable
+    /// store counts as a permission that ended.
+    pub(crate) fn with_current_stamp<T>(
+        &self,
+        agent_id: &str,
+        ability: &str,
+        stamp: Stamp,
+        step: impl FnOnce(bool) -> T,
+    ) -> T {
+        let state = self.lock();
+        let live = state.as_ref().is_ok_and(|state| {
+            state.stamp(&Pair::new(agent_id, ability)) == stamp && !state.removal_owed(ability)
+        });
+        step(live)
+    }
+}
+
 #[cfg(test)]
 impl AbilityGrants {
     /// Lets a test read-lock the store, as an ordinary reader does, while a

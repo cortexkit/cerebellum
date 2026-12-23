@@ -3,6 +3,8 @@ use super::*;
 pub(crate) mod click_regressions;
 mod press_key;
 mod prompts;
+mod redraw_on_focus;
+mod refusal_texts;
 mod release_tab;
 mod tool_call;
 mod unconfirmed_read;
@@ -112,6 +114,7 @@ const CLEARED_TYPING: [&str; 6] = [
 #[derive(Default)]
 pub(crate) struct DoubleState {
     release: release_tab::Script,
+    redraw: redraw_on_focus::Script,
     settled: bool,
     attempted_navigation_after_click: Option<action_replies::BlockedNavigation>,
     click_landing: Option<String>,
@@ -257,6 +260,8 @@ pub(crate) struct DoubleState {
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
+    /// The `site` the double's status sends for a tab; none for any other tab.
+    status_sites: BTreeMap<String, Value>,
 }
 
 /// Page reactions and intervening person input after the agent focuses a field.
@@ -496,7 +501,7 @@ impl Fixture {
                             },
                         });
                         let body = match result {
-                            Ok(_) if input && state.after_click.refusal.is_some() => state.after_click.refuse(&state),
+                            Ok(_) if input && state.after_click.refuses(&command) => state.after_click.refuse(&state),
                              Ok(_) if input && action_replies::blocked_by_policy(&state, &command) =>
                                  action_replies::blocked_reply(&state),
                             Ok(_) if input && state.observer_unavailable && state.observer_refusal_after_click => MessageBody::Refused {
@@ -777,7 +782,7 @@ fn execute(
     state.commands.push(command.clone());
     let name = command["action"].as_str().unwrap();
     if name == "status" {
-        let tabs: Vec<_> = state.tabs.iter().filter(|(_, tab)| tab.group && (tab.owner == Some(route) || (tab.owner.is_none() && tab.handed))).map(|(handle, tab)| json!({"tab":handle,"claimed":tab.owner == Some(route),"handed":tab.handed,"interaction_epoch":tab.interaction})).collect();
+        let tabs: Vec<_> = state.tabs.iter().filter(|(_, tab)| tab.group && (tab.owner == Some(route) || (tab.owner.is_none() && tab.handed))).map(|(handle, tab)| json!({"tab":handle,"claimed":tab.owner == Some(route),"handed":tab.handed,"interaction_epoch":tab.interaction})).map(|row| status_site::with_site(&state.status_sites, row)).collect();
         return Ok((json!({"tabs":tabs,"connection_epoch":epoch}), false));
     }
     if name == "close" {
@@ -807,7 +812,7 @@ fn execute(
         ));
     }
     let handle = command["tab"].as_str().unwrap();
-    let tab = state.tabs.get_mut(handle).ok_or("tab_not_visible")?;
+    let tab = state.tabs.get_mut(handle).ok_or("unknown_tab")?;
     if !tab.group {
         return Err("outside_agent_group".into());
     }
@@ -1971,7 +1976,10 @@ async fn cold_snapshots_after_unsettled_navigation_refuse_empty_or_missing_ax_ch
         let (snapshot, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
         assert!(cards.is_empty());
         assert_eq!(snapshot["reason"], "snapshot_not_ready", "{snapshot}");
-        assert_eq!(snapshot["remedy"], "read again");
+        assert!(snapshot["remedy"]
+            .as_str()
+            .unwrap()
+            .contains("still loading"));
         assert!(snapshot.get("state_text").is_none());
         assert!(snapshot.get("snapshot_id").is_none());
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
@@ -2198,15 +2206,15 @@ async fn classification_failure_is_quiet_until_input_uses_the_ref() {
         .await;
     assert_eq!(reply["reason"], "classification_unavailable", "{reply}");
     assert!(
-        reply["remedy"]
+        reply["detail"]["problem"]
             .as_str()
             .unwrap()
             .contains("target_not_in_document"),
         "{reply}"
     );
-    assert!(
-        reply["remedy"].as_str().unwrap().contains("snapshot"),
-        "{reply}"
+    assert_eq!(
+        reply["remedy"],
+        "The page changed, and this element isn't on it any more. No further input was sent. Take a new snapshot and use a ref from it. The old ref won't work again."
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
 }
@@ -2403,11 +2411,11 @@ async fn observer_loss_after_a_delivered_click_reports_unknown_and_requires_a_fr
         assert!(clicked["remedy"]
             .as_str()
             .unwrap()
-            .contains("Do not repeat"));
+            .contains("Don't repeat it"));
         assert!(clicked["remedy"]
             .as_str()
             .unwrap()
-            .contains("message port closed"));
+            .contains("part of the page closed before it answered"));
         assert!(cards.is_empty());
         let sent = fixture.state.lock().unwrap().inputs.clone();
         assert_eq!(
@@ -2436,6 +2444,15 @@ fn a_post_dispatch_refusal_is_unknown_without_discarding_the_reason() {
     assert_eq!(
         dispatched_outcome(observer::unavailable(None))["outcome"],
         "refused"
+    );
+    // Without the field nothing says that a plan ran.
+    assert_eq!(
+        dispatched_outcome(json!({"outcome":"refused"}))["outcome"],
+        "refused"
+    );
+    assert_eq!(
+        dispatched_outcome(json!({"outcome":"refused","input_dispatched":null}))["outcome"],
+        "outcome_unknown"
     );
 }
 
@@ -2657,7 +2674,10 @@ async fn human_input_before_click_and_between_typing_steps_stops_all_further_inp
         assert_eq!(reply["reason"], "state_changed_by_person", "{reply}");
         if before {
             assert_eq!(reply["outcome"], "refused");
-            assert_eq!(reply["remedy"], "read again");
+            assert_eq!(
+                reply["remedy"],
+                "The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now."
+            );
         } else {
             // Only the focus step ran before the person intervened; the text
             // itself was never inserted, and the remedy says so.
@@ -2882,7 +2902,7 @@ async fn own_success_and_refusal_bytes_match_omitted_and_explicit_own() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("open_tab or claim_tab"));
+        .contains("use open_tab for a new tab or claim_tab"));
 }
 
 #[tokio::test]
@@ -3863,6 +3883,7 @@ mod observer_wait;
 mod permission_cards;
 mod person_check;
 mod site_cingulate;
+mod status_site;
 mod type_combobox;
 mod type_replacement;
 pub(crate) mod website_reader;
@@ -4030,9 +4051,10 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
         assert_eq!(reply["reason"], "classification_unavailable", "{reply}");
         assert_eq!(reply["detail"]["step"], "input.classify_flattened_document");
         let remedy = reply["remedy"].as_str().unwrap();
-        assert!(remedy.contains("frame_url_scheme=https"), "{reply}");
+        let problem = reply["detail"]["problem"].as_str().unwrap();
+        assert!(problem.contains("frame_url_scheme=https"), "{reply}");
         assert!(
-            remedy.contains(if missing {
+            problem.contains(if missing {
                 "node_resolved_in_capture=no"
             } else {
                 "node_resolved_in_capture=yes"
@@ -4040,14 +4062,24 @@ async fn child_classification_failure_names_step_scheme_node_resolution_and_reme
             "{reply}"
         );
         assert!(
-            remedy.contains(if missing {
+            problem.contains(if missing {
                 "target_not_in_document"
             } else {
                 "attributes_missing"
             }),
             "{reply}"
         );
-        assert!(remedy.contains("fresh frame-aware snapshot"));
+        // The agent reads what happened and what to do, not our diagnostic.
+        assert!(
+            remedy.contains(if missing {
+                "this element isn't on it any more"
+            } else {
+                "couldn't be checked what this element does"
+            }),
+            "{reply}"
+        );
+        assert!(remedy.contains("Take a new snapshot"), "{reply}");
+        assert!(!remedy.contains("node_resolved"), "{reply}");
         assert!(!reply.to_string().contains("private"));
         assert!(fixture.state.lock().unwrap().inputs.is_empty());
     }
@@ -4182,7 +4214,7 @@ async fn user_slow_type_and_hanging_last_plan_end_at_the_shared_action_deadline(
         assert_eq!(reply["detail"]["dispatched"], true);
         assert_eq!(
             reply["remedy"],
-            "The action may already have taken effect, so don't repeat it. Read the page again."
+            "The action may already have taken effect, so don't repeat it. Take a snapshot to see what happened."
         );
         assert_eq!(f.state.lock().unwrap().plan_count, 10);
         assert!(start.elapsed() >= Duration::from_millis(allowance));
@@ -4984,7 +5016,7 @@ async fn status_reports_an_outdated_or_newer_extension_before_any_action() {
     assert!(reply["remedy"]
         .as_str()
         .unwrap()
-        .contains("newer than this cerebellum"));
+        .contains("newer than Browser and Computer Use"));
     assert_eq!(
         reply["detail"]["extension_revision"],
         EXTENSION_REVISION + 1

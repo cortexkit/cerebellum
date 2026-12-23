@@ -252,6 +252,21 @@ fn scripted_pieces(deny_restore: bool, cancel_after_one: bool) -> (BracketReport
 }
 
 #[test]
+fn windows_touch_between_pieces_stops_them_like_the_persons_own_input() {
+    let idle = NativeObserver::keyboard_only_probe_for_test(Arc::default());
+    assert_eq!(stop_between_pieces(&idle, &|| false), None);
+    let touched = NativeObserver::touched_for_test();
+    // The hooks report nothing for a touch.
+    assert!(!touched.person());
+    assert_eq!(
+        stop_between_pieces(&touched, &|| false),
+        Some(BracketStop::PostFailed(super::super::pieces::failure(
+            "person_active"
+        )))
+    );
+}
+
+#[test]
 fn windows_each_piece_fronts_only_after_the_previous_piece_restored() {
     let (report, writes) = scripted_pieces(false, false);
     assert_eq!(

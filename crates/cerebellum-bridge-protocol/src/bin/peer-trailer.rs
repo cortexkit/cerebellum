@@ -29,7 +29,7 @@ mod rehearsal;
 mod tests;
 
 const MAX_PEM_LEN: usize = 4096;
-const USAGE: &str = "usage: peer-trailer trust-root | newest-key-list OUT FILE... | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
+const USAGE: &str = "usage: peer-trailer trust-root | check-bundled-list | newest-key-list OUT FILE... | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -63,6 +63,8 @@ struct Root<'a> {
     name: &'static str,
     key: io::Result<TrustRoot>,
     bundled: &'a [&'a [u8]],
+    /// The lowest list number a release may use.
+    minimum_list: u64,
 }
 
 impl Root<'_> {
@@ -70,6 +72,16 @@ impl Root<'_> {
         self.key
             .as_ref()
             .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    fn require_minimum(&self, list: &str, number: u64) -> io::Result<()> {
+        if number < self.minimum_list {
+            return Err(io::Error::other(format!(
+                "{list} has number {number}, but this release needs number {} or newer",
+                self.minimum_list
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -83,6 +95,7 @@ fn root() -> Root<'static> {
             )
         }),
         bundled: peer_trust::BUNDLED_LISTS,
+        minimum_list: peer_trust::MINIMUM_RELEASE_LIST_NUMBER,
     }
 }
 
@@ -92,6 +105,7 @@ fn root() -> Root<'static> {
         name: "throwaway",
         key: rehearsal::root(),
         bundled: &[],
+        minimum_list: 0,
     }
 }
 
@@ -107,6 +121,7 @@ fn run(
     };
     match (cmd.to_str(), args) {
         (Some("trust-root"), []) => writeln!(stdout, "{}", root.name),
+        (Some("check-bundled-list"), []) => check_bundled_list(root),
         (Some("newest-key-list"), [out, files @ ..]) if !files.is_empty() => {
             newest_key_list(root, Path::new(out), files, stderr)
         }
@@ -151,6 +166,24 @@ fn run(
     }
 }
 
+/// Refuse a program whose own list is older than this release allows. That list
+/// is the one a computer starts from, so it would accept a key withdrawn since.
+fn check_bundled_list(root: &Root<'_>) -> io::Result<()> {
+    let mut newest = 0;
+    for bytes in root.bundled {
+        let list = verify(bytes, root.trusted_key()?)
+            .map_err(|error| io::Error::other(format!("bundled key list check failed: {error}")))?;
+        newest = newest.max(list.seq());
+    }
+    if newest == 0 && root.minimum_list > 0 {
+        return Err(io::Error::other(format!(
+            "this program has no built-in key list, but this release needs number {} or newer",
+            root.minimum_list
+        )));
+    }
+    root.require_minimum("the built-in key list", newest)
+}
+
 fn newest_key_list(
     root: &Root<'_>,
     out: &Path,
@@ -187,6 +220,7 @@ fn newest_key_list(
     let (_, newest) = verified
         .last_key_value()
         .ok_or_else(|| input_error("no downloaded key list verified"))?;
+    root.require_minimum("the newest downloaded key list", newest.seq())?;
     // Installed programs must be able to advance from the list shipped with them.
     for bytes in root.bundled {
         verify(bytes, trusted_key)

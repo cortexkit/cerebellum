@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -301,14 +301,8 @@ impl FilesystemGrantStorage {
 
 impl GrantStorage for FilesystemGrantStorage {
     fn load(&self) -> Result<GrantStoreState, GrantStoreError> {
-        let mut bytes = Vec::new();
-        match File::open(&self.path) {
-            Ok(mut file) => {
-                file.read_to_end(&mut bytes)
-                    .map_err(|error| GrantStoreError::Unreadable {
-                        detail: error.to_string(),
-                    })?;
-            }
+        let bytes = match crate::permission_files::read(&self.path) {
+            Ok(bytes) => bytes,
             // Never written: no "always" answer has been given on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(GrantStoreState::default())
@@ -318,7 +312,7 @@ impl GrantStorage for FilesystemGrantStorage {
                     detail: error.to_string(),
                 })
             }
-        }
+        };
         Self::decode_snapshot(&bytes)
     }
 
@@ -326,6 +320,7 @@ impl GrantStorage for FilesystemGrantStorage {
         let failed = |error: std::io::Error| GrantStoreError::WriteFailed {
             detail: error.to_string(),
         };
+        crate::permission_files::check(&self.path).map_err(failed)?;
         // Before anything is written: a store in this format on disk with no
         // floor naming it would let staging pass a build that cannot read it.
         self.floor
@@ -598,6 +593,12 @@ pub trait AppCode: Send + Sync {
     /// earlier: `Ok(false)` when it was read and does not.
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable>;
 
+    /// Who published the application and where it comes from, for its card. An
+    /// unknown publisher when that can't be read.
+    fn provenance(&self) -> AppProvenance {
+        AppProvenance::default()
+    }
+
     /// The exact running process an approval can cover when it cannot outlive
     /// the app. No binding means ordinary signer-based grant policy applies.
     #[cfg(any(windows, test))]
@@ -649,6 +650,12 @@ impl AppCode for SignedByFixtureTeam {
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(designated_requirement == self.identity()?.designated_requirement)
     }
+    fn provenance(&self) -> AppProvenance {
+        AppProvenance {
+            publisher: Some("Fixture Publisher".into()),
+            identifier: None,
+        }
+    }
 }
 
 /// Which grant a call needs.
@@ -658,7 +665,9 @@ pub enum GrantNeed {
     App {
         bundle_identity: String,
         /// What the person sees the application called: its running name, or
-        /// the bundle identity when no name could be read.
+        /// the bundle identity when no name could be read. The application
+        /// chooses its name, so this is always the cleaned one, without
+        /// anything added to it.
         display_name: String,
         /// The code of the process the call resolved, which a grant is
         /// recorded against and checked against.
@@ -900,7 +909,7 @@ impl ConsentContext {
             crate::ability_runtime::CommitRefusals::current().record_before_input(refusal);
             ConsentRefusal::Unavailable {
                 reason: "app_identity_unreadable",
-                remedy: "the application changed before dispatch; retry",
+                remedy: "The app restarted or changed just before the action, so nothing was sent. Call read_state, then try again with its new ids.",
             }
         })
     }
@@ -1126,17 +1135,17 @@ impl ConsentRefusal {
                 "remedy": remedy,
             }),
             Self::MissingFlowGrant { detail } => {
-                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"an unattended flow cannot ask a person; configure its owner's persistent app grant"})
+                json!({"outcome":"consent_unavailable", "reason":"unattended_flow", "detail":detail, "remedy":"This runs without a person, so nobody can be asked. Stop here and report that a lasting permission for this app is missing: the person can give it in the settings of Browser and Computer Use."})
             }
             Self::Draining => json!({
                 "outcome": "module_draining",
-                "remedy": "retry after the module restarts",
+                "remedy": "This tool is restarting, so nothing was done. Wait a few seconds, then call again.",
             }),
             Self::RouteClosed => json!({"outcome": "route_closed"}),
             Self::Cancelled => json!({"outcome": "cancelled"}),
             Self::QueueWaitExpired => json!({
                 "outcome": "queue_wait_expired",
-                "remedy": "an earlier action in this conversation is still running; nothing was dispatched for this call; retry",
+                "remedy": "An earlier action in this conversation is still running, so this call wasn't started. Wait a few seconds, then call again.",
             }),
         };
         if let (Some(bundle_identity), Self::Denied { grant_kind, .. }) = (bundle_identity, self) {
@@ -1752,7 +1761,7 @@ impl ComputerGrants {
         if context.agent_run {
             return Err(ConsentRefusal::Unavailable {
                 reason: "agent_run",
-                remedy: "an agent run cannot ask a person; configure standing grants in an attended session",
+                remedy: "This run can't ask the person. Stop here and report which permission is missing, so that the person can give it beforehand.",
             });
         }
         if context.unattended {
@@ -1814,7 +1823,8 @@ impl ComputerGrants {
                 GrantNeed::App { .. } => CardKind::AppControl,
                 GrantNeed::Takeover => CardKind::Takeover,
             };
-            crate::codemode::prepare_consent(&waiter.ask_id, kind)
+            session
+                .hold_for_program(&waiter.ask_id, kind)
                 .await
                 .map_err(|ending| card_refusal(&ending))?;
             crate::codemode::app(match need {
@@ -1910,7 +1920,7 @@ impl ComputerGrants {
                     );
                     return Err(ConsentRefusal::Unavailable {
                         reason: "grant_not_recorded",
-                        remedy: "retry this call",
+                        remedy: "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.",
                     });
                 };
                 crate::grant_enforcement::track(&used);
@@ -1935,12 +1945,13 @@ impl ComputerGrants {
             Ending::Settled(Settlement::Login { .. }, _) | Ending::Withdrawn => {
                 Err(ConsentRefusal::Unavailable {
                     reason: "question_withdrawn",
-                    remedy: "retry this call to ask again",
+                    remedy: ASK_AGAIN,
                 })
             }
             Ending::TimedOut => Err(ConsentRefusal::Pending {
                 ask_id: waiter.ask_id.clone(),
             }),
+            Ending::LeftToProgram(ending) => Err(card_refusal(&ending)),
             Ending::Draining => {
                 self.leave(waiter, true);
                 Err(ConsentRefusal::Draining)
@@ -2089,7 +2100,7 @@ impl ComputerGrants {
                     let decline = Some(card.decline_id.clone());
                     let ask_id = match desk.open_card_for(live.session(), &key) {
                         Some(card) => card.elicitation_id,
-                        None => match if crate::codemode::active() {
+                        None => match if crate::codemode::ends_on_card() {
                             session.raise_detached(card, &key).await
                         } else {
                             session.raise(card, &key).await
@@ -2135,7 +2146,7 @@ impl ComputerGrants {
                     LoginCapability::ImportLogin => CardKind::LoginImport,
                     LoginCapability::CaptureLogin => CardKind::LoginCapture,
                 };
-                if let Err(ending) = crate::codemode::prepare_consent(&waiter.ask_id, kind).await {
+                if let Err(ending) = session.hold_for_program(&waiter.ask_id, kind).await {
                     return failed(ending);
                 }
                 return LoginConsent::Pending {
@@ -2193,6 +2204,7 @@ impl ComputerGrants {
                     }
                     return LoginConsent::Ended(outcome);
                 }
+                Ending::LeftToProgram(ending) => return failed(ending),
                 Ending::TimedOut => {
                     return LoginConsent::Pending {
                         ask_id: waiter.ask_id.clone(),
@@ -2296,6 +2308,7 @@ impl ComputerGrants {
             Some(InCall::Pending { .. }) => return Ending::TimedOut,
             Some(InCall::Cancelled) => return Ending::Cancelled,
             Some(InCall::RouteClosed) => return Ending::Cancelled,
+            Some(InCall::LeftToProgram(ending)) => return Ending::LeftToProgram(ending),
             None => {}
         }
         let result = settled.borrow().clone();
@@ -2427,7 +2440,12 @@ impl ComputerGrants {
                 .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
                 .with_device_check(device_check);
             session
-                .raise_grant(card, &key, &self.agent_grants, crate::codemode::active())
+                .raise_grant(
+                    card,
+                    &key,
+                    &self.agent_grants,
+                    crate::codemode::ends_on_card(),
+                )
                 .await
                 .map_err(|ending| card_refusal(&ending))?
         };
@@ -2558,7 +2576,7 @@ impl ComputerGrants {
             CardEnding::NoAnswer => {
                 return Settlement::Ended {
                     reason: "no_answer",
-                    remedy: "The person did not answer in time; retry this call to ask again.",
+                    remedy: "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
                 }
             }
             CardEnding::NotPutToAnyone => {
@@ -2579,13 +2597,13 @@ impl ComputerGrants {
             CardEnding::Withdrawn => {
                 return Settlement::Ended {
                     reason: "question_withdrawn",
-                    remedy: "retry this call to ask again",
+                    remedy: ASK_AGAIN,
                 }
             }
             CardEnding::NoCard(why) => {
                 return Settlement::Ended {
                     reason: why.reason().unwrap_or("cancelled"),
-                    remedy: why.remedy().unwrap_or("retry this call"),
+                    remedy: why.remedy().unwrap_or(NOT_ASKED),
                 }
             }
         };
@@ -2608,7 +2626,7 @@ impl ComputerGrants {
                 }
                 _ => Settlement::Ended {
                     reason: "unrecognized_answer",
-                    remedy: "The answer could not be read; retry this call to ask again.",
+                    remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
                 },
             },
             Some(ALLOW_ONCE) => Settlement::Once,
@@ -2631,7 +2649,7 @@ impl ComputerGrants {
             }
             _ => Settlement::Ended {
                 reason: "unrecognized_answer",
-                remedy: "The answer could not be read; retry this call to ask again.",
+                remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
             },
         }
     }
@@ -2680,11 +2698,11 @@ impl ComputerGrants {
     }
 
     /// Take a waiting call off its question, and withdraw the question when
-    /// asked to and no other call is waiting on it.
+    /// asked to and no other call is waiting on it, in place or suspended.
     fn leave(&self, waiter: Waiter<'_>, withdraw: bool) {
         let ask_id = waiter.ask_id.clone();
         drop(waiter);
-        if !withdraw {
+        if !withdraw || crate::codemode::program_holds(&ask_id) {
             return;
         }
         let mut state = lock(&self.state);
@@ -2890,13 +2908,24 @@ fn question_body_for_scope(
         vec![]
     };
     match need {
-        GrantNeed::App { .. } => {
+        GrantNeed::App {
+            bundle_identity,
+            code,
+            ..
+        } => {
+            facts.extend(code.provenance().facts(bundle_identity));
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
         }
         GrantNeed::Takeover => {
             const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
             #[cfg(not(takeover_timed_approval_reviewed))]
             let covers = WHOLE_SCREEN.to_owned();
+            #[cfg(takeover_timed_approval_reviewed)]
+            facts.extend(
+                timed_takeover
+                    .into_iter()
+                    .flat_map(timed_takeover::Question::provenance),
+            );
             #[cfg(takeover_timed_approval_reviewed)]
             let covers = timed_takeover
                 .map(timed_takeover::Question::disclosure)
@@ -2936,7 +2965,7 @@ fn question_body_for_scope(
 /// process that still satisfies the signing identity read at ask time, so the
 /// signer is named too: `team_id` as an "always" record stores it, or
 /// `apple_anchored: true` for Apple's own applications, which have no Team ID.
-/// The display name stays in the card's label.
+/// The display name stays in the card's label, and the publisher in a fact.
 /// A takeover grant hands over the machine's real pointer and keyboard.
 fn grant_scope(need: &GrantNeed, identity: Option<&AppIdentity>) -> crate::consent_card::Scope {
     use crate::consent_card::Scope;
@@ -2991,6 +3020,9 @@ enum Ending {
     TimedOut,
     Draining,
     Cancelled,
+    /// This call ends unanswered. The question stays, since a program's call
+    /// is still suspended on it.
+    LeftToProgram(CardEnding),
 }
 
 #[cfg(test)]
@@ -3063,10 +3095,13 @@ impl ConsentEffects for ComputerGrants {
     }
 }
 
+const ASK_AGAIN: &str = "The question to the person was taken back before they answered, so nothing was done. Call again to ask once more.";
+const NOT_ASKED: &str = "The person couldn't be asked, so nothing was done. Call again once. If it's refused again, tell the person what you need.";
+
 fn no_card(why: NoCard) -> ConsentRefusal {
     ConsentRefusal::Unavailable {
         reason: why.reason().unwrap_or("cancelled"),
-        remedy: why.remedy().unwrap_or("retry this call"),
+        remedy: why.remedy().unwrap_or(NOT_ASKED),
     }
 }
 
@@ -3075,20 +3110,20 @@ fn card_refusal(ending: &CardEnding) -> ConsentRefusal {
         CardEnding::NoCard(why) => return no_card(*why),
         CardEnding::NoAnswer => (
             "no_answer",
-            "The person did not answer in time; retry this call to ask again.",
+            "The person didn't answer in time, so nothing was done. Call again to ask once more when they are available.",
         ),
         CardEnding::NotPutToAnyone => (
             "not_put_to_anyone",
-            "Nobody could be asked; repair the consent answering surface before retrying.",
+            "Nobody could be asked, and asking again reaches no one either. Don't repeat the call. Tell the person what you need.",
         ),
         CardEnding::DeliveryFailed => (
             "undeliverable",
             "The question could not be sent; retry this call.",
         ),
-        CardEnding::Withdrawn => ("question_withdrawn", "retry this call to ask again"),
+        CardEnding::Withdrawn => ("question_withdrawn", ASK_AGAIN),
         CardEnding::Granted { .. } | CardEnding::Declined { .. } => (
             "unrecognized_answer",
-            "The answer could not be read; retry this call to ask again.",
+            "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
         ),
     };
     ConsentRefusal::Unavailable { reason, remedy }
@@ -3209,10 +3244,13 @@ pub(crate) mod tests;
 
 mod agent_enforcement;
 mod cards;
+pub use cards::AppProvenance;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) use timed_takeover::TimedApp;
 
 /// While a newly raised card is being added to the in-memory pending map,
 /// a concurrent answer drain must not mistake it for a record lost on restart.

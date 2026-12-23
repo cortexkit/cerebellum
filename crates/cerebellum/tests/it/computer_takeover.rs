@@ -24,8 +24,9 @@ use cerebellum::computer_capability::{
 use cerebellum::computer_grants::{AppCode, ConsentContext, GrantNeed};
 use cerebellum::management::{ManagementPlane, TargetResolver};
 use cerebellum_computer::app_state::image::ImageMapping;
+use cerebellum_computer::app_state::menu::MenuShortcut;
 use cerebellum_computer::app_state::session::RegisteredImage;
-use cerebellum_computer::app_state::source::RawElement;
+use cerebellum_computer::app_state::source::{ElementFacts, RawElement};
 use cerebellum_computer::capture::InMemoryCaptureBackend;
 use cerebellum_computer::dispatch::{
     begin_observed_sequence, dispatch_observed_post_in_order, HeartbeatMarker,
@@ -48,8 +49,8 @@ use cerebellum_core::clock::{FakeClock, MonotonicClock};
 use cerebellum_core::journal::{InMemoryJournalStorage, ValidatedSeverityTaxonomy};
 use serde_json::{json, Value};
 use support::computer::{
-    audit, grant, grant_app, identity, no_relay, relayed, Desk, InjectedCode, ScriptedCarrier,
-    TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
+    audit, facts, grant, grant_app, identity, no_relay, relayed, Desk, DeskElement, InjectedCode,
+    ScriptedCarrier, TestRedactor, GRANTEE, TARGET_BUNDLE_ID,
 };
 
 /// A second application, with no grant unless a test gives it one.
@@ -739,6 +740,89 @@ async fn a_move_on_an_image_registered_without_its_window_posts_nothing() {
     assert_eq!(reply["outcome"], "point_in_another_window", "{reply}");
     assert!(rig.dispatched().is_empty());
     assert!(rig.posts().is_empty());
+}
+
+/// The fixture window with a menu in it, and a menu bar with an Apple menu.
+/// Every title is translated. The point (400, 450) hits `hit`.
+fn put_menus_on(desk: &Desk, hit: u64) {
+    let item = |token| RawElement::fixture(token, "AXMenuItem");
+    let menu = |token, items| RawElement::fixture(token, "AXMenu").with_children(items);
+    let mut state = desk.state();
+    state.menus.present = true;
+    state.roots = vec![
+        RawElement::fixture(1, "AXWindow").with_children(vec![
+            RawElement::fixture(60, "AXGroup"),
+            menu(61, vec![item(EMPTY_TRASH), item(NEW_FOLDER)]),
+        ]),
+        RawElement::fixture(50, "AXMenuBar").with_children(vec![RawElement::fixture(
+            51,
+            "AXMenuBarItem",
+        )
+        .with_children(vec![menu(52, vec![item(LOCK)])])]),
+    ];
+    for (token, title) in MENU_TITLES {
+        state.elements.insert(
+            token,
+            DeskElement {
+                facts: ElementFacts {
+                    title: Some(title.into()),
+                    ..facts("AXMenuItem", &["AXPress"])
+                },
+                ..DeskElement::default()
+            },
+        );
+    }
+    // Shift-Command-Delete, as macOS reports it for a key with no printable
+    // character.
+    state.menus.shortcuts.insert(
+        EMPTY_TRASH,
+        MenuShortcut {
+            virtual_key: Some(51),
+            glyph: Some(0x17),
+            modifiers: Some(1),
+            ..MenuShortcut::default()
+        },
+    );
+    state.application_hits_at = vec![((400.0, 450.0), (hit, Some(grant().pid)))];
+}
+
+const LOCK: u64 = 53;
+const EMPTY_TRASH: u64 = 62;
+const NEW_FOLDER: u64 = 63;
+const MENU_TITLES: [(u64, &str); 3] = [
+    (LOCK, "Bildschirm sperren"),
+    (EMPTY_TRASH, "Papierkorb entleeren …"),
+    (NEW_FOLDER, "Neuer Ordner"),
+];
+
+/// Without a temporary front, a move or a drag that would end on a menu command
+/// that is never pressed posts nothing. An Apple menu item is known by its place
+/// and an Empty Trash item by its shortcut, so their translated titles don't
+/// matter. An ordinary item is moved and dragged onto.
+#[tokio::test]
+async fn a_move_or_drag_onto_a_translated_forbidden_menu_command_posts_nothing() {
+    for (hit, title) in MENU_TITLES {
+        for action in ["computer.takeover_move", "computer.takeover_drag"] {
+            let rig = granted_rig().await;
+            put_menus_on(&rig.desk, hit);
+            let to = json!({"x": 300, "y": 400});
+            let arguments = if action == "computer.takeover_move" {
+                json!({"image_id": rig.image_id, "to": to})
+            } else {
+                json!({"image_id": rig.image_id, "from": {"x": 10, "y": 20}, "to": to})
+            };
+            let reply = serve(&rig, action, arguments).await;
+            if hit == NEW_FOLDER {
+                assert_eq!(reply, json!({"outcome": "completed"}), "{action}");
+                continue;
+            }
+            assert!(rig.dispatched().is_empty(), "{action} onto {title}");
+            assert!(rig.posts().is_empty(), "{action} onto {title}");
+            assert_eq!(reply["outcome"], "target_not_frontmost", "{reply}");
+            assert_eq!(reply["reason"], "blocked_menu_item", "{reply}");
+            assert!(reply["remedy"].as_str().unwrap().contains(title), "{reply}");
+        }
+    }
 }
 
 /// A drag that starts and ends in one application presses, moves and

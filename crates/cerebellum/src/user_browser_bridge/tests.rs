@@ -102,7 +102,7 @@ async fn dispatch_deadline_never_resends_the_command() {
     assert_eq!(result.terminal, Terminal::OutcomeUnknown);
     assert_eq!(result.reason, Some(Reason::DispatchDeadline));
     assert_eq!(result.input_dispatched, Some(true));
-    assert!(outgoing.try_recv().is_err());
+    assert!(outgoing.try_recv().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -536,7 +536,7 @@ mod wire {
         let result = task.await.unwrap();
         assert_eq!(result.terminal, Terminal::OutcomeUnknown);
         assert_eq!(result.input_dispatched, None);
-        assert!(result.remedy.unwrap().contains("again"));
+        assert!(result.remedy.unwrap().contains("don't repeat it"));
         let (mut new_extension, new_epoch) = fixture.connect().await;
         assert_ne!(old_epoch, new_epoch);
         assert!(
@@ -838,7 +838,7 @@ async fn oversized_command_is_refused_before_attachment() {
     assert_eq!(result.reason, Some(Reason::CommandTooLarge));
     assert_eq!(result.phases, [ActionPhase::Queued]);
     assert_eq!(result.input_dispatched, Some(false));
-    assert!(outgoing.try_recv().is_err());
+    assert!(outgoing.try_recv().is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -991,7 +991,7 @@ async fn queue_deadline_refuses_without_attaching_or_dispatching() {
     assert_eq!(result.reason, Some(Reason::QueueDeadline));
     assert_eq!(result.phases, [ActionPhase::Queued]);
     assert_eq!(result.input_dispatched, Some(false));
-    assert!(outgoing.try_recv().is_err());
+    assert!(outgoing.try_recv().is_none());
 }
 
 #[tokio::test]

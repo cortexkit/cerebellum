@@ -572,7 +572,10 @@ fn mark_windows(roots: &mut [AxStateElement], application: Option<&AxRetainedEle
     }
 }
 
-fn elements_of(value: Option<CFRetained<CFType>>, limit: usize) -> Vec<AxRetainedElement> {
+pub(crate) fn elements_of(
+    value: Option<CFRetained<CFType>>,
+    limit: usize,
+) -> Vec<AxRetainedElement> {
     value
         .and_then(|value| value.downcast::<CFArray>().ok())
         .map(|array| {
@@ -630,7 +633,7 @@ fn attribute_value_count(element: &AxRetainedElement, name: &CFString) -> Result
     usize::try_from(count).map_err(|_| AX_ERROR_CANNOT_COMPLETE)
 }
 
-fn copy_attribute_prefix(
+pub(crate) fn copy_attribute_prefix(
     element: &AxRetainedElement,
     name: &CFString,
     limit: usize,

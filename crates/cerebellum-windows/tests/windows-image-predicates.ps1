@@ -25,6 +25,12 @@ function Invoke-PredicateTest([string] $Filter, [bool] $Ignored, [string] $Packa
 if ((Get-Service CryptSvc).Status -ne 'Running') {
     throw 'The Windows Cryptographic Services catalog service must be running.'
 }
+# Compiling can take minutes on a slow runner. The time limit of each test is
+# there for a signature check that hangs, so compile before the first one starts.
+foreach ($package in 'cerebellum-windows', 'cerebellum-bridge-protocol') {
+    cargo test --release --locked -p $package --lib --no-run
+    if ($LASTEXITCODE -ne 0) { throw "Could not compile the tests of $package." }
+}
 Invoke-PredicateTest 'browser_image::' $false 'cerebellum-windows'
 Invoke-PredicateTest 'windows::tests' $false
 Invoke-PredicateTest 'native_system_and_chrome_signers_are_isolated' $true

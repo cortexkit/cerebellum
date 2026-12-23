@@ -1,6 +1,6 @@
 use super::{
-    rebuild_body, unknown_dispatch_reply, Frame, FrameType, Planes, TerminalCause, TerminalState,
-    Value,
+    rebuild_body, unknown_dispatch_reply, Frame, FrameType, HeldState, Planes, TerminalArbiter,
+    TerminalCause, TerminalState, Value,
 };
 use crate::{computer::audit::ComputerCapability, computer_capability::Servable, flat_tools};
 
@@ -42,6 +42,66 @@ impl TerminalState {
             return uncertain_open_app_reply(reply);
         }
         reply
+    }
+}
+
+impl TerminalArbiter {
+    /// Record that this call's background typing or key worker stopped at a
+    /// cancellation, after `posts_returned` of its post calls had returned.
+    ///
+    /// Call it before settling the call's held-input release: a stopped call
+    /// waits for that release anyway, so its reply can then say how far the
+    /// input got without waiting for the worker to return. A report made
+    /// after that wait has ended changes nothing.
+    pub(crate) fn report_stopped_typing(&self, posts_returned: u64) {
+        self.state.lock().unwrap().stopped_typing = Some(posts_returned);
+    }
+
+    /// The remedy of a stopped typing or key call whose worker reported how
+    /// far it got, with `held` as its settled release left the keys. `None`
+    /// keeps the ordinary remedy: without a report nobody knows the count, and
+    /// a call of another kind can hold several actions, so one count could
+    /// not describe it.
+    pub(super) fn stopped_typing_remedy(&self, held: HeldState) -> Option<String> {
+        let posts = self.state.lock().unwrap().stopped_typing?;
+        let request = serde_json::from_slice::<Value>(&self.request.body).ok()?;
+        let (input, again) = match computer_stop_capability(&request)?.capability() {
+            ComputerCapability::Type => ("typing", "type"),
+            ComputerCapability::Keys => ("key input", "send keys"),
+            _ => return None,
+        };
+        let held = match held {
+            HeldState::NoneHeld => "No key is still held.",
+            HeldState::Released => "Every key it was holding was released.",
+            HeldState::Unknown => {
+                "A key may still be held down, because its release could not be confirmed."
+            }
+        };
+        // Post calls that returned, which is neither a number of characters
+        // nor proof that the application took any of them.
+        let (sent, received) = match posts {
+            0 => (
+                format!("The {input} was stopped before any key event was sent."),
+                "",
+            ),
+            1 => (
+                format!(
+                    "The {input} was stopped after 1 key event was sent, counting presses and \
+                     releases, not characters."
+                ),
+                " The app may have received it.",
+            ),
+            _ => (
+                format!(
+                    "The {input} was stopped after {posts} key events were sent, counting \
+                     presses and releases, not characters."
+                ),
+                " The app may have received some of them.",
+            ),
+        };
+        Some(format!(
+            "{sent} {held}{received} Read the app before you {again} again."
+        ))
     }
 }
 

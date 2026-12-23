@@ -13,15 +13,17 @@ use crate::{
     cingulate_client::{desk::ConsentDesk, live_call::LiveCall},
     email_rules::{
         computer_self_on,
-        matching::{Evaluation, MarkedRules, Path, Refusal as RuleRefusal, Review, SendScope},
+        matching::{
+            CommitRules, Evaluation, MarkedRules, Path, Refusal as RuleRefusal, Review, SendScope,
+        },
         ComputerId, Store,
     },
     management::ManagementPlane,
 };
 
 use super::{
-    authority::AuthorizedCommit, Adapter, Context, MailDraft, MailError, Outcome, Refusal, Sender,
-    Work, DELETE_START_MARGIN,
+    authority::AuthorizedCommit, text::TEXT_TIMEOUT, Adapter, Command, Context, MailDraft,
+    MailError, Outcome, Refusal, Sender, Work, FIELDS_TIMEOUT,
 };
 
 pub(in super::super) struct Services {
@@ -63,6 +65,26 @@ impl Services {
             sender: &sender.address,
             recipients: draft.to(),
         }
+    }
+
+    /// Lock the rules and check the call and its grant. Until the lock is
+    /// released, no rule can change.
+    async fn lock_rules(
+        &self,
+        context: &Arc<Context>,
+        cutoff: Instant,
+    ) -> Result<(CommitRules<'_>, Option<ComputerId>), Refusal> {
+        let rules = self
+            .management
+            .email_rules
+            .lock_commit_rules(cutoff)
+            .await
+            .map_err(rule_refusal)?;
+        let current_self = tokio::time::timeout_at(cutoff, self.computer())
+            .await
+            .map_err(|_| Refusal::new("expired"))?;
+        context.commit.check_call(context, cutoff).await?;
+        Ok((rules, current_self))
     }
 
     async fn evaluate(
@@ -171,15 +193,16 @@ fn rule_refusal(reason: RuleRefusal) -> Refusal {
 }
 
 fn reserve<A: Adapter>(recipients: usize) -> Duration {
-    // Three fields, one per recipient, and signature none. Both read-backs
-    // and the commit-time account read may use their full event budgets.
+    // Sender, subject and one per recipient. Both read-backs and the account
+    // read before the commit may use their full event budgets.
+    let fields = A::EVENT_TIMEOUT * (2 + recipients as u32);
     A::MAKE_TIMEOUT
-        + A::SET_TIMEOUT * (4 + recipients as u32)
+        + fields.min(FIELDS_TIMEOUT)
+        + TEXT_TIMEOUT
         + A::READ_BACK_TIMEOUT * 2
         + A::ACCOUNTS_TIMEOUT
-        + A::SEND_TIMEOUT
-        + A::DELETE_TIMEOUT
-        + DELETE_START_MARGIN
+        + A::EVENT_TIMEOUT // the Save before the commit
+        + Work::<A>::COMMIT_RESERVE
 }
 
 pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter: A) -> Outcome {
@@ -200,7 +223,7 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
     let context = Arc::new(context);
     let services = context.send.as_ref().expect("send services");
     let prepare_context = Arc::clone(&context);
-    let mut work = Work::new(adapter, draft, deadline);
+    let mut work = Work::new(adapter, draft, Command::Send, deadline);
     let Ok((work, sender)) = spawn_blocking(move || {
         let sender = work.resolve_sender(&prepare_context);
         (work, sender)
@@ -216,7 +239,7 @@ pub(super) async fn run<A: Adapter>(context: Context, draft: MailDraft, adapter:
     let evaluated = tokio::select! {
         biased;
         _ = &mut stop => Err(stopped(&context)),
-        evaluated = services.evaluate(&work.draft, &sender, work.cutoff_for_cleanup()) => evaluated,
+        evaluated = services.evaluate(&work.draft, &sender, work.commit_cutoff()) => evaluated,
     };
     let mut evaluation = match evaluated {
         Ok(evaluation) if matches!(evaluation.path, Path::Blocked) => {
@@ -268,7 +291,7 @@ async fn construct_and_send<A: Adapter>(
     stop: &mut oneshot::Receiver<()>,
 ) -> Outcome {
     let prepare_context = Arc::clone(context);
-    let (work, sender, accounts) = match spawn_blocking(move || {
+    let (mut work, sender, accounts) = match spawn_blocking(move || {
         let accounts = prepare_context
             .guard
             .check()
@@ -285,58 +308,85 @@ async fn construct_and_send<A: Adapter>(
     {
         Ok(joined) => joined,
         // The blocking worker owned the message. A JoinError cannot establish
-        // that Make was never issued or that delete-only cleanup ran.
-        Err(_) => return Outcome::MailRefused(Refusal::possible_residual()),
+        // that Make was never issued.
+        Err(_) => return Outcome::MailRefused(Refusal::possible_residual(Command::Send)),
     };
-    let cutoff = work.cutoff_for_cleanup();
+    let cutoff = work.commit_cutoff();
+    let approved = tokio::select! {
+        biased;
+        _ = &mut *stop => Err(stopped(context)),
+        approved = async {
+            sender.check(&accounts?)?;
+            let (rules, current_self) = services.lock_rules(context, cutoff).await?;
+            rules.authorize(
+                services.scope(&sender, &work.draft),
+                evaluation,
+                current_self.as_ref(),
+                &services.management.agent_grants().revoke_drain,
+            ).map_err(rule_refusal)
+        } => approved,
+    };
+    let marked_rules = match approved {
+        Ok(rules) => rules,
+        Err(refusal) => return work.give_up(refusal),
+    };
+    // Mail saves open messages every 30 seconds, and an email sent just before
+    // that leaves a draft of itself. A saved one doesn't. The Save changes
+    // nothing for the recipient, so a withdrawal doesn't wait for it, and the
+    // rules lock is released meanwhile. Everything is checked again below.
+    let save_context = Arc::clone(context);
+    let saved = spawn_blocking(move || {
+        let saved = work.save_before_send(&save_context);
+        (work, saved)
+    });
+    let saved = match saved.await {
+        Ok((returned, saved)) => {
+            work = returned;
+            saved
+        }
+        Err(_) => return Outcome::MailRefused(Refusal::possible_residual(Command::Send)),
+    };
+    let cutoff = work.commit_cutoff();
     // Both read-backs compare the same immutable draft and sender the card
     // showed. The reply to the card supplies only the decision, not content.
     let mark = tokio::select! {
         biased;
         _ = stop => Err(stopped(context)),
         marked = async {
-            sender.check(&accounts?)?;
-            let rules = services.management.email_rules.lock_commit_rules(cutoff).await.map_err(rule_refusal)?;
-            let current_self = tokio::time::timeout_at(cutoff, services.computer()).await
-                .map_err(|_| Refusal::new("expired"))?;
-            context.commit.check_call(context, cutoff).await?;
-            let drain = &services.management.agent_grants().revoke_drain;
-            let marked_rules = rules.authorize(
+            saved?;
+            let (rules, current_self) = services.lock_rules(context, cutoff).await?;
+            rules.authorize_issue(
                 services.scope(&sender, &work.draft),
-                evaluation,
+                &marked_rules,
                 current_self.as_ref(),
-                drain,
             ).map_err(rule_refusal)?;
+            let drain = &services.management.agent_grants().revoke_drain;
             let mark = context.commit.claim_and_mark(context, cutoff, || {
                 // Revocation delivery from another device can start draining
                 // during the desk check, even with the rule lock held.
-                if matches!(evaluation.path, Path::Covered(_)) && !drain.ready() {
+                if marked_rules.covered() && !drain.ready() {
                     return Err(Refusal::new("withdrawn"));
                 }
                 Ok(())
             }).await;
             drop(rules);
-            Ok((mark?, marked_rules))
+            mark
         } => marked,
     };
     let authorized = match mark {
-        Ok((mark, rules)) => mark
-            .recheck_grants(context, cutoff)
-            .await
-            .map(|mark| (mark, rules)),
+        Ok(mark) => mark.recheck_grants(context, cutoff).await,
         Err(refusal) => Err(refusal),
+    };
+    let mark = match authorized {
+        Ok(mark) => mark,
+        Err(refusal) => return work.give_up(refusal),
     };
     // This also keeps the agent's call counted as running until the native
     // work ends, even if the call itself has already answered `uncertain`.
     let send_context = Arc::clone(context);
-    let worker = spawn_blocking(move || match authorized {
-        Ok((mark, rules)) => work.send(
-            &sender,
-            mark,
-            &rules,
-            send_context.send.as_ref().expect("send services"),
-        ),
-        Err(refusal) => work.cleanup(refusal),
+    let worker = spawn_blocking(move || {
+        let services = send_context.send.as_ref().expect("send services");
+        work.send(&sender, mark, &marked_rules, services)
     });
     let result = tokio::select! {
         biased;
@@ -347,11 +397,24 @@ async fn construct_and_send<A: Adapter>(
         _ if context.handoff.is_unknown() => Outcome::SendUncertain,
         Ok(outcome) => outcome,
         Err(_) if context.terminal.witness.committed() => Outcome::SendUncertain,
-        Err(_) => Outcome::MailRefused(Refusal::possible_residual()),
+        Err(_) => Outcome::MailRefused(Refusal::possible_residual(Command::Send)),
     }
 }
 
 impl<A: Adapter> Work<A> {
+    fn save_before_send(&mut self, context: &Context) -> Result<(), Refusal> {
+        context.check_before_write()?;
+        self.issue_save_before_send()
+    }
+
+    /// The caller has checked that the message may still be written.
+    pub(super) fn issue_save_before_send(&mut self) -> Result<(), Refusal> {
+        let target = self.message.as_mut().expect("constructed message");
+        self.budget
+            .event(|time| self.adapter.save_before_send(time, target))
+            .map_err(MailError::refusal)
+    }
+
     fn send(
         mut self,
         sender: &Sender,
@@ -360,9 +423,9 @@ impl<A: Adapter> Work<A> {
         services: &Services,
     ) -> Outcome {
         if let Err(refusal) = self.read_back(sender) {
-            return self.cleanup(refusal);
+            return self.give_up(refusal);
         }
-        let cutoff = self.cutoff_for_cleanup();
+        let cutoff = self.commit_cutoff();
         let authority = tokio::runtime::Handle::current().block_on(async {
             let rules = Store::lock_issue_rules(
                 &services.management,
@@ -385,12 +448,12 @@ impl<A: Adapter> Work<A> {
         });
         let (rules, issue, scope) = match authority {
             Ok(authorized) => authorized,
-            Err(refusal) => return self.cleanup(refusal),
+            Err(refusal) => return self.give_up(refusal),
         };
         let drain = &services.management.agent_grants().revoke_drain;
         let mut issued = false;
         let target = self.message.as_mut().expect("constructed message");
-        let result = self.budget.event(A::DELETE_TIMEOUT, |time| {
+        let result = self.budget.event(|time| {
             let deadline = time.deadline;
             let issued = &mut issued;
             self.adapter.send(time, target, move || {
@@ -414,9 +477,8 @@ impl<A: Adapter> Work<A> {
             })
         });
         if !issued {
-            let refusal =
-                Self::message_error(&mut self.message, result.err().unwrap_or(MailError::Failed));
-            return self.cleanup(refusal);
+            let error = result.err().unwrap_or(MailError::Failed);
+            return self.give_up(error.refusal());
         }
         match result {
             Ok(true) => Outcome::Sent,

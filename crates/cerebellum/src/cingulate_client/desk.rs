@@ -9,6 +9,12 @@
 //!   (`consent.detach`) at the moment the call stops holding it, so a later
 //!   answer reaches the agent through Cingulate's notice to core and is read
 //!   by cerebellum on the agent's next call, never twice.
+//! - A program's call answered with a held reply is not over: the program is
+//!   suspended on it and gets its result once the person answers. Its card is
+//!   not detached, or the agent would be told about an answer its program
+//!   already used. The call record's durable hold stands in for the detach
+//!   (see [`DeskSession::hold_for_program`]). The card is detached only when
+//!   every such call ended while it was still open.
 //! - Every answer cerebellum acts on belongs to a card cerebellum raised on
 //!   the same session, found in its registry by elicitation id. An answer in
 //!   the feed for any other card is ignored.
@@ -31,7 +37,10 @@ use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
+use crate::journal::call_records::ConsentEnding;
 
+mod program;
+use program::Waiting;
 mod website;
 pub(crate) use website::agent_answer_precedes;
 pub(crate) use website::WebsiteEffect;
@@ -290,8 +299,14 @@ pub enum InCall {
     /// The call was cancelled while it waited; the card was detached or
     /// withdrawn as the cancel asked (see [`LetGo`]).
     Cancelled,
-    /// The call's route unbound while it waited; the card was withdrawn.
+    /// The call's route unbound while it waited; the card was withdrawn, or
+    /// left open for a program that still waits for it.
     RouteClosed,
+    /// This call could not learn the answer, for example because the consent
+    /// service was lost, but a program's call is still suspended on the open
+    /// card. The call replies as for this ending and settles nothing, so the
+    /// answer still finds what it is about.
+    LeftToProgram(Ending),
 }
 
 /// What a cancelled call does with the card it holds, chosen by whoever
@@ -304,7 +319,8 @@ pub enum LetGo {
     Detach,
     /// Nobody is left to want the answer (the conversation is gone, the
     /// session said goodbye, or the module is draining): the card is
-    /// withdrawn.
+    /// withdrawn. A card a program's call is still suspended on is left open
+    /// instead.
     Withdraw,
 }
 
@@ -400,10 +416,18 @@ pub struct CardLifecycle {
         skip_serializing_if = "Option::is_none"
     )]
     pub user_browser_grant: Option<UserBrowserGrant>,
-    /// Only a pending Your Chrome card whose detach was confirmed may carry
-    /// a grant intent across a restart.
+    /// Only a pending Your Chrome card whose detach was confirmed, or one with
+    /// `program_waits`, may carry a grant intent across a restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) user_browser_detached: bool,
+    /// The card was raised or joined by a program's call that resumes by
+    /// itself on the answer, so Cingulate has not been told that nobody waits
+    /// for it. Once no call record holds such a call any more, for example
+    /// after a restart, the session's next call detaches the card. It says
+    /// nothing about a detach that happened. Older builds ignore it: they see
+    /// a Your Chrome card with no confirmed detach and drop its grant intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) program_waits: bool,
     /// When the card was raised, by the desk's clock. An answer to it came no
     /// earlier, which bounds a 30-minute choice whose record carries no answer
     /// time. Absent from cards raised by older builds, which ignore it.
@@ -464,12 +488,18 @@ impl RaisedCard {
         self.lifecycle.deferred_use = false;
         self.lifecycle.user_browser_grant = None;
         self.lifecycle.user_browser_detached = false;
+        self.lifecycle.program_waits = false;
     }
 
+    /// A grant intent may outlive this process only once no call can cancel
+    /// the card any more: it was detached, or it belongs to a program's call.
+    /// Cancelling that call leaves the card answerable, so its answer may
+    /// still grant.
     fn discard_unproven_website_recovery(&mut self) {
         if self.kind == CardKind::UserBrowserSite
             && !self.applied
             && !self.lifecycle.user_browser_detached
+            && !self.lifecycle.program_waits
         {
             // Still read the feed for this card, without checking its remote
             // state first. No grant can be applied without the retained offer.
@@ -615,7 +645,7 @@ impl FileRegistryStore {
 
 impl RegistryStore for FileRegistryStore {
     fn load(&self) -> Result<Vec<RaisedCard>, String> {
-        let bytes = match std::fs::read(&self.path) {
+        let bytes = match crate::permission_files::read(&self.path) {
             Ok(bytes) => bytes,
             // Never written: no card has been raised on this machine.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -639,6 +669,7 @@ impl RegistryStore for FileRegistryStore {
     fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
         use std::io::Write;
 
+        crate::permission_files::check(&self.path).map_err(|error| error.to_string())?;
         // The format floor is raised here, before the first write, not at
         // startup: until a card is raised no file in this format exists, so
         // rolling back to a build without it stays a plain binary swap. Once
@@ -776,6 +807,8 @@ pub struct ConsentDesk {
     saving: Mutex<()>,
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     website: Mutex<WebsiteState>,
+    /// How many calls wait in place on each card right now, by elicitation id.
+    waiting: Mutex<HashMap<String, usize>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The grant store's suspend-inclusive clock, read when each reply from
     /// the consent service arrives. A timed website answer is bounded by that
@@ -815,6 +848,7 @@ impl ConsentDesk {
             saving: Mutex::new(()),
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
+            waiting: Mutex::new(HashMap::new()),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
         }
@@ -838,6 +872,7 @@ impl ConsentDesk {
             saving: Mutex::new(()),
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
+            waiting: Mutex::new(HashMap::new()),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
         };
@@ -1188,6 +1223,7 @@ impl ConsentDesk {
                     card.lifecycle.user_browser_detached = false;
                 }
                 card.applied = true;
+                card.lifecycle.program_waits = false;
                 if card.lifecycle.final_report.is_none() {
                     card.lifecycle.final_report = report;
                 }
@@ -1671,6 +1707,10 @@ impl DeskSession<'_> {
                         deferred_use: card.kind.single_use()
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
+                        // Set with the card's first save, so a call that
+                        // stops before it stored its hold still leaves the
+                        // detach owed.
+                        program_waits: crate::codemode::accepts_held(),
                         #[cfg(windows)]
                         rebind_raise_sequence: (card.kind == CardKind::ProfileReidentification)
                             .then(|| {
@@ -1770,6 +1810,36 @@ impl DeskSession<'_> {
         park: Duration,
         cancelled: impl Future<Output = LetGo>,
     ) -> (InCall, Option<Record>) {
+        let (ended, record) = Box::pin(self.park_on_card(elicitation_id, park, cancelled)).await;
+        match ended {
+            // The answers feed may never list this card, and no answer can
+            // come any more, so programs suspended on it are told now.
+            InCall::Settled(ending @ (Ending::NoAnswer | Ending::Withdrawn)) => {
+                crate::codemode::end_program_holds(
+                    elicitation_id,
+                    if ending == Ending::Withdrawn {
+                        ConsentEnding::Withdrawn
+                    } else {
+                        ConsentEnding::Expired
+                    },
+                );
+                (InCall::Settled(ending), record)
+            }
+            InCall::Settled(ending)
+                if record.is_none() && crate::codemode::program_holds(elicitation_id) =>
+            {
+                (InCall::LeftToProgram(ending), None)
+            }
+            ended => (ended, record),
+        }
+    }
+
+    async fn park_on_card(
+        &mut self,
+        elicitation_id: &str,
+        park: Duration,
+        cancelled: impl Future<Output = LetGo>,
+    ) -> (InCall, Option<Record>) {
         let Some(card) = self.desk.raised(elicitation_id) else {
             // Never wait on, and never act on, a card this desk did not raise.
             // Being asked to is a defect on this side.
@@ -1784,6 +1854,7 @@ impl DeskSession<'_> {
         if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
             terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
         }
+        let _waiting = Waiting::enter(self.desk, elicitation_id);
         // Keep the timeout and cancellation futures out of the park future's
         // inline state so nested polling uses less of the route's stack.
         let read = match Box::pin(self.wait_on(elicitation_id, park, cancelled)).await {
@@ -1794,14 +1865,11 @@ impl DeskSession<'_> {
                 return (InCall::Cancelled, None);
             }
             Woke::Cancelled(LetGo::Withdraw) => {
-                let _ = self.withdraw(elicitation_id).await;
+                self.withdraw_unless_held(&card).await;
                 return (InCall::Cancelled, None);
             }
             Woke::RouteClosed => {
-                if card.kind == CardKind::UserBrowserSite {
-                    self.desk.void_grant_intent(elicitation_id);
-                }
-                let _ = self.withdraw(elicitation_id).await;
+                self.withdraw_unless_held(&card).await;
                 return (InCall::RouteClosed, None);
             }
         };
@@ -1855,14 +1923,9 @@ impl DeskSession<'_> {
         wait: Duration,
         cancelled: impl Future<Output = ()>,
     ) -> (InCall, Option<Record>) {
-        let desk = self.desk;
         let result = self
             .park_recording(elicitation_id, wait, async {
                 cancelled.await;
-                // Void the card's grant intent before the withdrawal is even
-                // sent, so neither a failed withdrawal nor a crash during it
-                // leaves a cancelled card able to grant.
-                desk.void_grant_intent(elicitation_id);
                 LetGo::Withdraw
             })
             .await;
@@ -1878,7 +1941,10 @@ impl DeskSession<'_> {
                 // and acknowledges its answer without granting.
                 let settlement = self.desk.settlement_lock(self.live.session());
                 let _pass = settlement.lock().await;
-                self.desk.void_grant_intent(elicitation_id);
+                // A program that still waits for the card needs its intent.
+                if !crate::codemode::program_holds(elicitation_id) {
+                    self.desk.void_grant_intent(elicitation_id);
+                }
             }
             _ => {}
         }
@@ -1894,7 +1960,11 @@ impl DeskSession<'_> {
         let reply = self
             .record(wire::CONSENT_DETACH, wire::id_params(elicitation_id))
             .await;
-        Detach::of_reply(reply)
+        let detach = Detach::of_reply(reply)?;
+        if matches!(detach, Detach::Detached(_)) {
+            self.desk.note_program_card_detached(elicitation_id);
+        }
+        Ok(detach)
     }
 
     /// Detach `elicitation_id`, and withdraw it if it could not be detached:
@@ -1944,14 +2014,14 @@ impl DeskSession<'_> {
                 // would ever clear it from the registry otherwise. A card that
                 // settled first stays, for the feed to apply.
                 if record.state == CardState::Withdrawn {
-                    self.desk.forget(&[elicitation_id.to_string()]);
+                    self.forget_unanswerable(elicitation_id);
                 }
                 Ok(record)
             }
             Err(error) => {
                 if let CallError::Refused(refusal) = &error {
                     if matches!(refusal.code, RefusalCode::NotOwner | RefusalCode::NotFound) {
-                        self.desk.forget(&[elicitation_id.to_string()]);
+                        self.forget_unanswerable(elicitation_id);
                     }
                 }
                 Err(Ending::of_refusal(&error))
@@ -2462,10 +2532,10 @@ impl DeskSession<'_> {
     }
 }
 
-/// The reply a call gives when it stops holding an unsettled card. A card
-/// is reported pending only once `consent.detach` detached it (see
+/// The reply a call gives when it stops holding an unsettled card. A card is
+/// reported pending only once `consent.detach` detached it (see
 /// [`Detach::Detached`]), so Cingulate's notice will wake the agent when it
-/// settles.
+/// settles, or once the call is held for a program that resumes on the answer.
 pub fn pending_reply(ask_id: &str) -> Value {
     let remedy = "The person has been asked and hasn't answered yet. You'll be woken when they \
                   answer; then call this tool again with the same arguments.";

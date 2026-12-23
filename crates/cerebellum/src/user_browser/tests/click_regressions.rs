@@ -184,9 +184,10 @@ async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads(
         Some(34),
         Some(35),
         Some(36),
+        Some(37),
         Some(EXTENSION_REVISION + 1),
         None,
-        Some(37),
+        Some(38),
     ] {
         fixture.state.lock().unwrap().extension_revision = Some(found);
         let before = sent(&fixture, "cdp").len();
@@ -203,7 +204,7 @@ async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads(
             None,
         )
         .await;
-        if found == Some(37) {
+        if found == Some(38) {
             assert!(
                 reply.is_ok(),
                 "revision {found:?} must reach Dispatch: {reply:?}"
@@ -228,7 +229,7 @@ async fn guarded_navigation_dispatches_from_the_revision_that_splits_page_loads(
             json!(found),
             "{reply}"
         );
-        assert_eq!(reply["detail"]["required_revision"], 37, "{reply}");
+        assert_eq!(reply["detail"]["required_revision"], 38, "{reply}");
         assert_eq!(reply["input_dispatched"], false, "{reply}");
         assert!(
             reply["remedy"].as_str().unwrap().contains("reload"),
@@ -396,7 +397,7 @@ async fn an_unclassified_click_hit_names_the_missing_hit_not_a_loading_frame() {
     assert_eq!(reply["input_dispatched"], false);
     let remedy = reply["remedy"].as_str().unwrap();
     assert!(
-        remedy.contains("node at the click position") && !remedy.contains("frame finishes loading"),
+        remedy.contains("lies at the click position") && !remedy.contains("page has loaded"),
         "{reply}"
     );
     assert!(fixture.state.lock().unwrap().inputs.is_empty());

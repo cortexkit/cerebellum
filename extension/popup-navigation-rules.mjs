@@ -1,14 +1,15 @@
 import { Refusal } from "./errors.mjs";
-import { domainAllow, EXACT_GRANT_PRIORITY, publicSiteRules } from "./dnr-grants.mjs";
+import { domainAllow, EXACT_GRANT_PRIORITY, exceedsPublicRuleLabel, publicSiteRules } from "./dnr-grants.mjs";
 import { navigationMatcher, policyLevel } from "./navigation-guard.mjs";
 
-const unavailable = () => new Refusal("cdp_error", "reload the CortexKit extension in chrome://extensions and read again");
+const unavailable = () => new Refusal("cdp_error", "The Alfonso extension couldn't set up the rules that keep an action on approved sites. Take a snapshot before you decide what to do. If this happens again, ask the person to reload the Alfonso extension in chrome://extensions.");
 export const navigationGuardBusy = () => new Refusal("navigation_guard_busy",
-  "Chrome is still protecting the previous action. Wait a few seconds, then read the tab again before retrying.");
+  "The rules that keep the previous action on approved sites are still active. Wait a few seconds, then take a snapshot before you act again.");
 
 // Chrome's transient user activation can open a popup after the tab settles.
 const USER_ACTIVATION_MS = 5000;
 const RULE_REMOVAL_RETRY_MS = 250;
+const noGroups = () => [];
 
 function dnrHost(host) {
   const key = host.replace(/\.$/, "");
@@ -87,12 +88,15 @@ export class PopupNavigationRules {
     this.ready.catch(() => {});
   }
 
-  async inventory(tabId, groupId) {
-    const inGroup = tab => groupId !== undefined && tab.groupId === groupId;
+  // `groupIds` returns the ids of all recorded Agent groups at the moment it is
+  // called: the person can add a group while the rules of an action are in force.
+  async inventory(tabId, groupIds = noGroups) {
+    const ids = groupIds();
+    const inGroup = tab => ids.includes(tab.groupId);
     const [tabs, frames] = await Promise.all([
       this.chrome.tabs.query({}).then(tabs => {
         // Even a sample that only rejects reuse can observe a custody break.
-        if (groupId !== undefined) this.observeMembers?.(tabs.filter(inGroup), groupId);
+        if (ids.length) this.observeMembers?.(tabs.filter(inGroup));
         return tabs;
       }),
       this.chrome.webNavigation.getAllFrames({ tabId }),
@@ -106,10 +110,10 @@ export class PopupNavigationRules {
     return { tabs, frames, key, inGroup };
   }
 
-  async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupId) {
+  async reserve(tabId, policy, wait = async () => { throw navigationGuardBusy(); }, groupIds = noGroups) {
     // Settle timing doesn't change the restriction applied to requests. Sort
     // the grants so an equivalent plan does not wait behind its own rules.
-    const key = JSON.stringify([tabId, groupId, ...["load", "action"].map(name => policyLevel(policy, name)).flatMap(level => [
+    const key = JSON.stringify([tabId, ...["load", "action"].map(name => policyLevel(policy, name)).flatMap(level => [
       exactOrigins(level.origins).sort(), [...new Set(level.domains)].sort(), !!level.public_sites,
     ]), policy.public_sites?.rules, [...new Set(policy.public_sites?.excluded_suffixes)].sort()]);
     while (this.active) {
@@ -119,7 +123,7 @@ export class PopupNavigationRules {
           await wait(current.writing.catch(() => {}));
           continue;
         }
-        const inventory = await this.inventory(tabId, groupId);
+        const inventory = await this.inventory(tabId, groupIds);
         // Chrome may start a rule update while the reuse inventory is being read.
         if (this.active !== current || current.leased || current.closed || current.failed || current.writing) continue;
         if (current.inventoryKey === inventory.key) {
@@ -130,18 +134,18 @@ export class PopupNavigationRules {
       }
       await wait(current.changed.promise);
     }
-    const scope = new Scope(this, tabId, policy, key, groupId);
+    const scope = new Scope(this, tabId, policy, key, groupIds);
     this.active = scope;
     return scope;
   }
 }
 
 class Scope {
-  constructor(owner, tabId, policy, key, groupId) {
+  constructor(owner, tabId, policy, key, groupIds) {
     this.owner = owner;
     this.tabId = tabId;
     this.key = key;
-    this.groupId = groupId;
+    this.groupIds = groupIds;
     this.popupTabs = new Set();
     this.leased = true;
     this.changed = Promise.withResolvers();
@@ -151,8 +155,7 @@ class Scope {
     this.domains = byMethod(load.domains, action.domains);
     this.publicSites = (load.public_sites || action.public_sites) && policy.public_sites;
     this.publicMethods = methodCondition(load.public_sites, action.public_sites);
-    // Chrome's rules match these exactly, unlike public sites.
-    this.named = [load, action].map(level => navigationMatcher({ ...level, public_sites: undefined }));
+    this.levels = ["load", "action"].map(name => policyLevel(policy, name));
     // A granted popup can immediately initiate a new navigation without a
     // debugger attached to its tab. Guard its host before the opener can run.
     this.hosts = new Set([...this.origins.map(([origin]) => webHost(origin)), ...this.domains.map(([domain]) => dnrHost(domain))]);
@@ -166,13 +169,21 @@ class Scope {
   }
 
   // Whether these rules can have blocked a page load of `url` in `tabId`.
-  // Other tabs in the Agent group are covered as well, but a block there is
+  // Other tabs in the Agent groups are covered as well, but a block there is
   // not about this action. Chrome doesn't name the request's method, so only
   // a site approved for every method is ruled out.
   couldBlock(tabId, url) {
     if (tabId !== this.tabId && !this.popupTabs.has(tabId)) return false;
     const origin = webOrigin(url);
-    return !!origin && !this.named.every(covers => covers(new URL(origin)));
+    return !!origin && !this.levels.every(level => this.allows(level, new URL(origin)));
+  }
+
+  // Whether the installed rules let every request of one level through to
+  // `site`. They match named sites exactly, but stop a public site with a long
+  // host label that the approval itself covers.
+  allows(level, site) {
+    return navigationMatcher({ ...level, public_sites: undefined })(site)
+      || !exceedsPublicRuleLabel(site.hostname) && navigationMatcher(level)(site);
   }
 
   enqueue(work) {
@@ -189,7 +200,7 @@ class Scope {
     const byId = new Map(tabs.map(tab => [tab.id, tab]));
     for (const tab of tabs) if (openedFrom(tab, this.tabId, byId)) this.popupTabs.add(tab.id);
     // The opener can still hold a WindowProxy for its earlier popups. Exempt
-    // only pre-existing tabs outside that tree and the Agent group.
+    // only pre-existing tabs outside that tree and the Agent groups.
     const excludedTabIds = tabs.filter(tab => tab.id !== this.tabId && !this.popupTabs.has(tab.id)
       && !inGroup(tab)).map(tab => tab.id);
     for (const frame of frames) {
@@ -209,7 +220,7 @@ class Scope {
     return this.arming = this.enqueue(async () => {
       const { api } = this.owner;
       const [inventory, existing] = await Promise.all([
-        this.owner.inventory(this.tabId, this.groupId), api.getSessionRules(),
+        this.owner.inventory(this.tabId, this.groupIds), api.getSessionRules(),
       ]);
       const { templates, initiators } = this.publicSites ? publicSiteRules(this.publicSites) : { templates: [], initiators: [] };
       for (const host of initiators) this.hosts.add(dnrHost(host));
@@ -244,12 +255,13 @@ class Scope {
     for (;;) {
       if (this.closed || this.failed) throw unavailable();
       if (this.writing) { await this.writing; continue; }
-      if (this.groupId === undefined) return true;
+      const groupIds = this.groupIds();
+      if (!groupIds.length && !this.groupMembers?.size) return true;
       const installed = this.groupMembers;
       let members;
-      try { members = await this.owner.chrome.tabs.query({ groupId: this.groupId }); }
+      try { members = (await Promise.all(groupIds.map(groupId => this.owner.chrome.tabs.query({ groupId })))).flat(); }
       catch { throw unavailable(); }
-      this.owner.observeMembers?.(members, this.groupId);
+      this.owner.observeMembers?.(members);
       if (this.closed || this.failed) throw unavailable();
       if (this.writing || installed !== this.groupMembers) continue;
       // Both a join and a departure can invalidate the installed exemptions.
@@ -262,7 +274,7 @@ class Scope {
     // while Chrome resamples membership for the next command.
     return this.enqueue(async () => {
       if (this.failed) throw unavailable();
-      await this.installInventory(await this.owner.inventory(this.tabId, this.groupId));
+      await this.installInventory(await this.owner.inventory(this.tabId, this.groupIds));
     });
   }
 

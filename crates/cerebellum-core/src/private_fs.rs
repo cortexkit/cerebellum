@@ -3,6 +3,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
 
+pub mod permission_file;
+
 /// Flush changes to the directory's entries, including a same-directory rename.
 #[cfg(not(windows))]
 pub fn sync_directory(path: &Path) -> io::Result<()> {
@@ -143,14 +145,28 @@ pub fn create_dir_all(path: &Path) -> io::Result<()> {
 }
 
 /// Create missing directories with access for the current user only. An existing
-/// `path` loses every grant to another account and stops inheriting from its
-/// parent, but keeps its owner, its deny entries and the user's own grants, so
-/// its access list need not equal that of a new directory.
+/// `path` loses every grant to another account, stops inheriting from its
+/// parent and belongs to the user, but keeps its deny entries and the user's own
+/// grants, so its access list need not equal that of a new directory. An
+/// existing `path` that can't be made private is an error: another account may
+/// be able to read what is written there.
 #[cfg(windows)]
 pub fn create_dir_all(path: &Path) -> io::Result<()> {
     reject_reparse_components(path)?;
+    tighten_directory(path)
+}
+
+/// [`create_dir_all`] for a directory that will hold nothing private, such as a
+/// lock file: an existing Windows directory is made private if that is possible,
+/// and used as it is if not.
+#[cfg(windows)]
+pub fn create_dir_all_unverified(path: &Path) -> io::Result<()> {
+    reject_reparse_components(path)?;
     cortexkit_lease::create_private_dir(path)
 }
+
+#[cfg(not(windows))]
+pub use create_dir_all as create_dir_all_unverified;
 
 /// Establish a private directory. On Windows this does not flush directory entries.
 #[cfg(windows)]
@@ -379,6 +395,47 @@ pub fn open_lock(path: &Path) -> io::Result<File> {
     open_private(path, options)
 }
 
+/// [`open_lock`] for a lock file that holds nothing private and whose loss of
+/// privacy must not stop the caller. A missing file is created private. An
+/// existing one is made private if that is possible, and used as it is if not.
+/// Anything other than a regular file, a link included, is still refused.
+///
+/// Another account with access to such a file can hold the lock itself, or, if
+/// it may delete the file, put a new one in its place that a second process can
+/// lock. Use [`open_lock`] for a lock that guards what is written to a store.
+#[cfg(windows)]
+pub fn open_lock_unverified(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    reject_reparse_components(path)?;
+    // Name the user as the owner while creating the file. Windows makes the
+    // Administrators group the owner of a file that an elevated program creates
+    // without saying so. Changing that later needs a right that a folder which
+    // the user may only modify doesn't pass on.
+    match cortexkit_lease::create_private_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        created => return created,
+    }
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if is_reparse_point(&metadata) || !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the lock file is not a regular file",
+        ));
+    }
+    // `tighten_data_tree` tries again and counts the failure for health.
+    let _ = cortexkit_lease::protect_file(path);
+    Ok(file)
+}
+
+#[cfg(not(windows))]
+pub use open_lock as open_lock_unverified;
+
 #[cfg(windows)]
 pub fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -466,7 +523,7 @@ pub fn tighten_data_tree(root: &Path) -> usize {
             }
             Ok(_) => {}
         }
-        if !tighten_directory(&directory) {
+        if tighten_directory(&directory).is_err() {
             failures += 1;
         }
         if directory == root.join("journal") || directory == root.join("browser") {
@@ -497,25 +554,27 @@ pub fn tighten_data_tree(root: &Path) -> usize {
     failures
 }
 
-/// Tighten one existing directory and report whether it ended up private. The
-/// caller has checked that neither it nor its parents are links.
+/// Tighten one directory, creating it if it is missing, and check that it ended
+/// up private. The caller has checked that neither it nor its parents are links.
 #[cfg(windows)]
-fn tighten_directory(directory: &Path) -> bool {
+fn tighten_directory(directory: &Path) -> io::Result<()> {
     use cortexkit_lease::{create_private_dir, protect_dir_only, verify_private, NotPrivate};
+    let refused = |reason| match reason {
+        NotPrivate::Io(error) => error,
+        reason => io::Error::new(io::ErrorKind::PermissionDenied, reason),
+    };
     // For an existing directory this succeeds even if the access list couldn't
     // be changed, so look at the result.
-    if create_private_dir(directory).is_err() {
-        return false;
-    }
+    create_private_dir(directory)?;
     match verify_private(directory) {
-        Ok(()) => true,
         // Older releases let Windows choose the owner of new directories. For an
         // elevated user that is often the Administrators group. Make the user the
         // owner, and leave what is inside the directory alone.
         Err(NotPrivate::Owner { .. }) => {
-            protect_dir_only(directory).is_ok() && verify_private(directory).is_ok()
+            protect_dir_only(directory)?;
+            verify_private(directory).map_err(refused)
         }
-        Err(_) => false,
+        result => result.map_err(refused),
     }
 }
 
@@ -912,6 +971,107 @@ mod windows_tests {
     }
 
     #[test]
+    fn windows_directory_creation_reports_a_directory_it_cannot_make_private() {
+        let scratch = Scratch::broad("unwritable");
+        let grants = scratch.0.join("grants");
+        fs::create_dir(&grants).unwrap();
+        // Everyone may read this directory. Its owner may not change its access
+        // list: an entry for the owner replaces the right to do so.
+        let read_only = user_grant("(OI)(CI)RX");
+        let owner = format!("{OWNER_RIGHTS}:(OI)(CI)RX");
+        let everyone = "*S-1-1-0:(OI)(CI)RX";
+        let access = ["/inheritance:r", "/grant:r", &read_only, &owner, everyone];
+        assert!(icacls(&grants, &access));
+        for create in [create_dir_all, create_dir_all_durable] {
+            let error = create(&grants).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        }
+        create_dir_all_unverified(&grants).unwrap();
+
+        let taken = scratch.0.join("taken");
+        fs::create_dir(&taken).unwrap();
+        if give_to_administrators(&taken) {
+            create_dir_all(&taken).unwrap();
+            cortexkit_lease::verify_private(&taken).unwrap();
+        }
+    }
+
+    /// Let the user write to a file but not change its access list or its owner,
+    /// while everyone can read it. With an elevated token the file also belongs
+    /// to Administrators, as one made by an elevated program does.
+    fn keep_file_from_being_made_private(path: &Path) {
+        give_to_administrators(path);
+        let user = user_grant("M");
+        let grants = ["/inheritance:r", "/grant:r", &user, "*S-1-1-0:RX"];
+        assert!(icacls(path, &grants));
+        // An owner may always change the list, and an elevated user counts as
+        // one for a file that belongs to Administrators. This entry, which has
+        // to come last, takes that right away.
+        assert!(icacls(path, &["/grant", &format!("{OWNER_RIGHTS}:RX")]));
+    }
+
+    #[test]
+    fn windows_unverified_lock_is_private_when_new_and_usable_when_it_cannot_be() {
+        let scratch = Scratch::broad("startup-lock");
+        let new = scratch.0.join("new");
+        let file = open_lock_unverified(&new).unwrap();
+        file.try_lock().unwrap();
+        assert_protected_owner_only(&new, false);
+        let second = open_lock_unverified(&new).unwrap();
+        assert!(second.try_lock().is_err(), "the lock must exclude");
+
+        let broad = scratch.0.join("broad");
+        fs::write(&broad, b"").unwrap();
+        assert_broad_inherited(&broad);
+        drop(open_lock_unverified(&broad).unwrap());
+        assert_protected_owner_only(&broad, false);
+
+        let browser = scratch.0.join("browser");
+        fs::create_dir(&browser).unwrap();
+        let kept = browser.join("kept");
+        fs::write(&kept, b"").unwrap();
+        keep_file_from_being_made_private(&kept);
+        // Locks that guard a store go through this one, which still refuses.
+        open_lock(&kept).expect_err("a store's lock must be private");
+        let first = open_lock_unverified(&kept).unwrap();
+        first.try_lock().unwrap();
+        let second = open_lock_unverified(&kept).unwrap();
+        assert!(second.try_lock().is_err(), "the lock must exclude");
+        assert_eq!(tighten_data_tree(&scratch.0), 1, "health counts the file");
+    }
+
+    #[test]
+    fn windows_unverified_lock_refuses_links_and_directories() {
+        let scratch = Scratch::broad("startup-lock-link");
+        let outside = scratch.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        assert!(open_lock_unverified(&outside).is_err(), "a directory");
+
+        let junction = scratch.0.join("junction");
+        cerebellum_windows::create_test_junction(&junction, &outside).unwrap();
+        for path in [junction.clone(), junction.join("lock")] {
+            let error = open_lock_unverified(&path).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{path:?}");
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let target = outside.join("target");
+        fs::write(&target, b"").unwrap();
+        let link = scratch.0.join("link");
+        match std::os::windows::fs::symlink_file(&target, &link) {
+            Ok(()) => {
+                let error = open_lock_unverified(&link).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            }
+            Err(error) => {
+                // Making a file link needs an elevated token or developer mode.
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "{error}");
+                eprintln!("NOT VERIFIED: this account can't create a file link");
+            }
+        }
+    }
+
+    #[test]
     fn windows_tightening_counts_a_directory_it_cannot_make_private() {
         let scratch = Scratch::broad("refused");
         let journal = scratch.0.join("journal");
@@ -962,5 +1122,35 @@ mod windows_tests {
             assert_protected_owner_only(path, false);
         }
         assert_eq!(read_acl(&chrome), chrome_before);
+    }
+
+    #[test]
+    fn permission_file_windows_checks_write_access_on_the_folder_and_file() {
+        use super::permission_file::{read, untrusted_entry};
+
+        let scratch = Scratch::broad("permission-file");
+        let root = scratch.0.join("module");
+        let directory = root.join("journal");
+        create_dir_all(&directory).unwrap();
+        let path = directory.join("ability-grants.json");
+        drop(create_new_file(&path).unwrap());
+
+        assert!(icacls(&directory, &["/grant:r", "*S-1-1-0:(OI)(CI)RX"]));
+        // A normal file can inherit read access from the directory and still
+        // be trusted. Inheritance is not itself a grant to another account.
+        let inherited = directory.join("inherited");
+        fs::write(&inherited, b"permissions").unwrap();
+        assert_eq!(read(&root, &inherited).unwrap(), b"permissions");
+
+        assert!(icacls(&directory, &["/grant:r", "*S-1-1-0:W"]));
+        let error = read(&root, &path).unwrap_err();
+        assert_eq!(untrusted_entry(&error), Some(directory.as_path()));
+        assert_eq!(tighten_data_tree(&root), 0);
+        assert_eq!(read(&root, &path).unwrap(), b"");
+
+        assert!(icacls(&path, &["/grant:r", "*S-1-1-0:W"]));
+        let error = read(&root, &path).unwrap_err();
+        assert_eq!(untrusted_entry(&error), Some(path.as_path()));
+        assert_eq!(fs::read(&path).unwrap(), b"");
     }
 }

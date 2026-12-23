@@ -21,15 +21,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use cerebellum_computer::app_state::menu::{is_blocked_menu_item, menu_bar_place};
 use cerebellum_computer::app_state::person::{person_change, PersonChange, Reading, SeenMarks};
-use cerebellum_computer::app_state::render::is_session_ending_title_for;
 use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, SessionRead};
 
 // One reply field name for both planes, so a host lifts browser and computer
 // state into text by the same key.
 use crate::browser::state_text::STATE_TEXT_FIELD;
 use cerebellum_computer::app_state::source::{
-    AppStateSource, ElementActionError, ElementFacts, ElementHandle, ReadBounds, TextAttribute,
+    AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementHandle,
+    RawAppState, RawElement, ReadBounds, TextAttribute,
 };
 use cerebellum_computer::audit::{
     AccessibilityReadScope, ActuationElementIdentity, ActuationIntent, AuditToken,
@@ -130,7 +131,39 @@ pub(crate) fn stale_element_reply() -> Value {
 pub(crate) fn previous_run_reply() -> Value {
     json!({
         "outcome": "stale_element",
-        "remedy": "read_state again; ids from before a restart no longer apply",
+        "remedy": "This element id doesn't work any more, because the app or this tool changed since your last read. Call read_state and use a new id.",
+    })
+}
+
+/// The reply for a press or text write that the application was given, when it
+/// then failed or did not answer in time: it may have happened, so this is
+/// never a refusal that is safe to retry. `call` is the accessibility action
+/// or attribute that was sent.
+fn maybe_sent_reply(call: &str) -> Value {
+    json!({
+        "outcome": "dispatch_outcome_unknown",
+        "effect_status": "effect_indeterminate",
+        "detail": {
+            "reason": "application_did_not_answer",
+            "dispatched": true,
+            "step": "dispatch",
+            "call": call,
+            "held_state": "none_held",
+        },
+        "remedy": "It isn't known whether the action ran. Don't repeat it yet. Call read_state to see the result first.",
+    })
+}
+
+/// The refusal for an action on an application whose focus, window or window
+/// list could not be read. Nothing says that the person changed something, only
+/// that it could not be ruled out, so the remedy is a new read.
+pub(super) fn person_change_unreadable_reply() -> Value {
+    json!({
+        "outcome": "observer_unavailable",
+        "reason": "focus_unreadable",
+        "remedy": "The application did not answer in time, so the module could not tell whether \
+                   the person changed something in it. Nothing was sent. Call read_state again \
+                   before retrying.",
     })
 }
 
@@ -141,7 +174,7 @@ pub(crate) fn cancelled_before_dispatch_reply() -> Value {
     json!({
         "outcome": "cancelled",
         "detail": {"dispatched": false, "step": "dispatch", "reason": "cancelled"},
-        "remedy": "the call was cancelled before the action was sent; nothing was done",
+        "remedy": "The call was stopped before the action was sent, so nothing was done. Call again only if you still need it.",
     })
 }
 
@@ -299,6 +332,9 @@ pub(crate) enum PersonCheck {
     /// application moved its own focus, often in answer to the agent's own
     /// last action. The marks are refreshed; the line says where focus went.
     AppMovedFocus(String),
+    /// A background application on Windows whose focus, window or window list
+    /// could not be read, so a change cannot be ruled out: refuse.
+    Unreadable,
 }
 
 /// [`person_change_since_seen`] for the check made before an element or
@@ -375,6 +411,15 @@ pub(crate) fn person_check_before_action(
                     "person_check.observer",
                     "branch=background_no_coverage_required"
                 );
+                // The comparison above skips what could not be read. On Windows
+                // that is common: an application that answers slowly is enough.
+                // So a background action there needs every reading, as Linux
+                // element actions need focus and window. On macOS the skip
+                // stands: the element is still found again and checked before
+                // it is acted on.
+                if cfg!(windows) && !(seen.is_fully_read() && now.is_fully_read()) {
+                    return Ok(PersonCheck::Unreadable);
+                }
                 Ok(PersonCheck::Unchanged)
             }
             Some(_) => match source.hardware_input(grant) {
@@ -437,16 +482,39 @@ fn focus_moved_line(source: &dyn AppStateSource, now: &SeenMarks) -> String {
     format!("Focus moved to {element} on its own since your last read.")
 }
 
-fn blocked_menu_item_reply() -> Value {
+/// The refusal for a menu command that is never pressed, whatever was
+/// approved. `title` is the command's own, when it is known.
+pub(super) fn blocked_menu_item_reply(title: Option<&str>) -> Value {
+    let label = quoted_title(title).map_or_else(
+        || "This menu item".to_owned(),
+        |title| format!("The menu item \"{title}\""),
+    );
     json!({
         "outcome": "blocked_menu_item",
-        "remedy": "this menu item ends or suspends the person's session, or empties the Trash; \
-                   no grant admits pressing it, so ask the person to do it themselves",
+        "remedy": format!(
+            "{label} is in the Apple menu, or it ends or suspends the person's session or empties \
+             the Trash. No approval admits pressing it, so nothing was pressed; the person has to \
+             do it themselves, so ask them"
+        ),
     })
 }
 
-/// The longest element title an `element_disabled` remedy quotes.
-const DISABLED_LABEL_CHARS: usize = 60;
+/// The longest element title a remedy quotes.
+const QUOTED_TITLE_CHARS: usize = 60;
+
+/// An element's title as a remedy quotes it: one line, cut short when long.
+/// `None` when it has none.
+fn quoted_title(title: Option<&str>) -> Option<String> {
+    let title = title
+        .map(cerebellum_computer::app_state::render::one_line)
+        .filter(|title| !title.is_empty())?;
+    Some(if title.chars().count() > QUOTED_TITLE_CHARS {
+        let cut: String = title.chars().take(QUOTED_TITLE_CHARS).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        title
+    })
+}
 
 /// The refusal for a press on an element the application reports disabled.
 /// Nothing was sent. The element is named by its title when it has one, made
@@ -458,17 +526,7 @@ pub(crate) fn element_disabled_reply(
     element_id: &str,
     background: bool,
 ) -> Value {
-    let title = title
-        .map(cerebellum_computer::app_state::render::one_line)
-        .filter(|title| !title.is_empty());
-    let label = match title {
-        Some(title) if title.chars().count() > DISABLED_LABEL_CHARS => {
-            let cut: String = title.chars().take(DISABLED_LABEL_CHARS).collect();
-            format!("{}…", cut.trim_end())
-        }
-        Some(title) => title,
-        None => format!("Element {element_id}"),
-    };
+    let label = quoted_title(title).unwrap_or_else(|| format!("Element {element_id}"));
     let background = if background {
         " A background app's window buttons can stay disabled until the app is active."
     } else {
@@ -488,13 +546,13 @@ fn audit_unavailable_reply(acted: bool) -> Value {
         json!({
             "outcome": "audit_unavailable",
             "reason": "outcome_not_recorded",
-            "remedy": "the action was sent but its outcome could not be journaled; read the \
-                       state to see what happened before doing anything else",
+            "remedy": "The action was sent, but its result couldn't be recorded. Don't repeat \
+                       it yet. Call read_state to see what happened first.",
         })
     } else {
         json!({
             "outcome": "audit_unavailable",
-            "remedy": "the action could not be journaled, so it was not sent; retry later",
+            "remedy": "The action couldn't be recorded, so it wasn't sent. Call again once. If it's refused again, tell the person.",
         })
     }
 }
@@ -681,8 +739,27 @@ pub(crate) enum SessionAdmission {
     /// The session's process is no longer the one answering to its bundle
     /// identity, so its ids and images name nothing.
     Gone,
-    /// The grant was refused; the reply says why.
+    /// The grant was refused, or the application's identity could not be
+    /// read; the reply says why.
     Refused(Value),
+}
+
+/// The resolved process when it is the one a session read, or how the
+/// admission ends without it.
+fn session_process(
+    resolved: Result<ProcessGrant, Value>,
+    same_process: impl Fn(&ProcessGrant) -> bool,
+) -> Result<ProcessGrant, SessionAdmission> {
+    match resolved {
+        Ok(grant) if same_process(&grant) => Ok(grant),
+        // The application's identity couldn't be read. That says nothing about
+        // the element or image, whose ids may well still be good, and the
+        // reply says that nothing was done.
+        Err(reply) if reply["outcome"] == "consent_unavailable" => {
+            Err(SessionAdmission::Refused(reply))
+        }
+        _ => Err(SessionAdmission::Gone),
+    }
 }
 
 /// Hold the app grant for the application an element id or image names, and
@@ -710,12 +787,10 @@ pub(crate) async fn admit_session_app(
     if let Err(refusal) = consent.check_process(resolved.as_ref().ok()) {
         return SessionAdmission::Refused(refusal.reply(None));
     }
-    let Ok(grant) = resolved else {
-        return SessionAdmission::Gone;
+    let grant = match session_process(resolved, same_process) {
+        Ok(grant) => grant,
+        Err(ended) => return ended,
     };
-    if !same_process(&grant) {
-        return SessionAdmission::Gone;
-    }
     // A development build its driver may use is admitted as if an "always"
     // app grant were held: nobody is asked and nothing is stored.
     if super::operator_apps::admits_development_build(
@@ -736,7 +811,7 @@ pub(crate) async fn admit_session_app(
         Err(ConsentRefusal::Cancelled) => {
             return SessionAdmission::Refused(json!({
                 "outcome": "cancelled",
-                "remedy": "the call was cancelled while it waited for the person; nothing was done",
+                "remedy": "The call was stopped while it waited for the person, so nothing was done. Call again only if you still need it.",
             }))
         }
         Err(refusal) => {
@@ -750,9 +825,9 @@ pub(crate) async fn admit_session_app(
         if let Err(refusal) = consent.check_process(current.as_ref().ok()) {
             return SessionAdmission::Refused(refusal.reply(None));
         }
-        match current {
-            Ok(grant) if same_process(&grant) => grant,
-            _ => return SessionAdmission::Gone,
+        match session_process(current, same_process) {
+            Ok(grant) => grant,
+            Err(ended) => return ended,
         }
     } else {
         grant
@@ -1180,50 +1255,14 @@ fn describe_actions(actions: &[String]) -> String {
     described
 }
 
-/// Whether an element, as it is now, is a session-ending menu item. Checked
-/// at press time as well as when the tree is rendered, because a hit test
-/// finds elements no rendered tree showed and a title can change after a read.
-fn is_blocked_menu_item(facts: &ElementFacts, handle: &ElementHandle) -> bool {
-    matches!(facts.role.as_deref(), Some("AXMenuItem" | "AXMenuBarItem"))
-        && facts.title.as_deref().is_some_and(|title| {
-            is_session_ending_title_for(title, handle.uses_windows_menu_titles())
-        })
-}
-
-fn is_menu_bar_command(
-    source: &dyn AppStateSource,
-    facts: &ElementFacts,
-    handle: &ElementHandle,
-) -> bool {
-    if facts.role.as_deref() != Some("AXMenuItem") {
-        return false;
-    }
-    let mut current = handle.clone();
-    for role in ["AXMenu", "AXMenuBarItem", "AXMenuBar"] {
-        let Ok(Some(parent)) = source.element_parent(&current) else {
-            return false;
-        };
-        let Ok(parent_facts) = source.element_facts(&parent) else {
-            return false;
-        };
-        if parent_facts.role.as_deref() != Some(role)
-            || matches!((facts.pid, parent_facts.pid), (Some(item), Some(owner)) if item != owner)
-        {
-            return false;
-        }
-        current = parent;
-    }
-    true
-}
-
 fn press_available(
     source: &dyn AppStateSource,
     facts: &ElementFacts,
     handle: &ElementHandle,
     capability: ComputerCapability,
 ) -> Result<&'static str, Value> {
-    if is_blocked_menu_item(facts, handle) {
-        return Err(blocked_menu_item_reply());
+    if is_blocked_menu_item(source, facts, handle) {
+        return Err(blocked_menu_item_reply(facts.title.as_deref()));
     }
     // On ordinary content AXShowMenu opens a context menu, not the element's
     // primary action. Use it only for controls whose role is to open a menu.
@@ -1251,7 +1290,8 @@ fn press_available(
         && source.reports_screen_geometry()
         && !super::action_effects::has_screen_position(source, handle)
         // Closed menu bar commands have no position but still accept AXPress.
-        && !is_menu_bar_command(source, facts, handle)
+        && !(facts.role.as_deref() == Some("AXMenuItem")
+            && menu_bar_place(source, facts, handle).is_some())
     {
         return Err(json!({
             "outcome": "no_press_action",
@@ -1354,23 +1394,10 @@ where
     journal.effects.sample(source, grant);
     let (outcome, reply) = match dispatched {
         Ok(()) => ("completed", json!({"outcome": "completed"})),
-        // The action was sent and no answer came back in time: it may have
-        // happened, so this is never a refusal that is safe to retry.
-        Err(ElementActionError::Indeterminate) => (
-            "dispatch_outcome_unknown",
-            json!({
-                "outcome": "dispatch_outcome_unknown",
-                "effect_status": "effect_indeterminate",
-                "detail": {
-                    "reason": "application_did_not_answer",
-                    "dispatched": true,
-                    "step": "dispatch",
-                    "call": action,
-                    "held_state": "none_held",
-                },
-                "remedy": "read the state before retrying",
-            }),
-        ),
+        // The only error that can come from after the action was sent.
+        Err(ElementActionError::Indeterminate) => {
+            ("dispatch_outcome_unknown", maybe_sent_reply(action))
+        }
         Err(ElementActionError::Gone) => ("stale_element", stale_element_reply()),
         #[cfg(target_os = "linux")]
         Err(ElementActionError::PlatformRefused(reason)) => {
@@ -1700,6 +1727,8 @@ where
             "completed",
             json!({"outcome": "completed", "effect_status": "effect_observed"}),
         )
+    } else if written == Err(ElementActionError::Indeterminate) {
+        ("dispatch_outcome_unknown", maybe_sent_reply(action))
     } else {
         (
             "delivery_unconfirmed",
@@ -1797,6 +1826,7 @@ pub(crate) fn hit_test(
 
 /// Give a hit element an id in the session so the diff can name it.
 pub(crate) fn adopt(
+    source: &dyn AppStateSource,
     sessions: &AppStateSessions,
     conversation_key: &str,
     grant: &ProcessGrant,
@@ -1804,7 +1834,13 @@ pub(crate) fn adopt(
 ) -> Result<String, Value> {
     match sessions.adopt(conversation_key, grant, handle) {
         Adoption::Numbered(id) => Ok(id),
-        Adoption::Refusing => Err(blocked_menu_item_reply()),
+        Adoption::Refusing => Err(blocked_menu_item_reply(
+            source
+                .element_facts(handle)
+                .ok()
+                .and_then(|facts| facts.title)
+                .as_deref(),
+        )),
         // Still pressable; it just cannot be named in the diff.
         Adoption::Full | Adoption::NoSession => Ok("unnumbered".to_string()),
     }
@@ -1812,22 +1848,26 @@ pub(crate) fn adopt(
 
 /// Whether a settle watches for the person's input while it polls.
 pub(crate) enum PersonWatch<'a> {
+    /// The settle always runs its course.
+    #[cfg(test)]
+    NotWatched,
+    /// The application is in front for this action. The closure is asked
+    /// before and after every read and answers `true` once the person has
+    /// acted; the settle then returns at once so the caller can restore.
+    Watched(&'a mut dyn FnMut() -> bool),
     /// The action did not bring the application to the front, so the
     /// person's input goes where they aim it and is left to the next person
     /// check. Each read keeps the ordinary read budget
     /// ([`ReadBounds::default`]): a shorter one returns partial trees from
     /// slow applications such as Finder, and a partial tree would show up as
     /// removed lines in the reply and become the next baseline.
-    NotWatched,
-    /// The application is in front for this action. The closure is asked
-    /// before and after every read and answers `true` once the person has
-    /// acted; the settle then returns at once so the caller can restore.
-    Watched(&'a mut dyn FnMut() -> bool),
-    /// Not in front, as [`Self::NotWatched`], but the call may be answered
-    /// while the settle runs. The closure is asked before and after every
-    /// read and answers `true` once the call has been stopped; the settle then
-    /// returns `None` without reading again, so an answered call's worker
-    /// does not keep its application marked busy.
+    ///
+    /// The call may be answered while the settle runs, or the screen may lock.
+    /// The closure is asked before and after every read and answers `true`
+    /// once either happened. The settle then returns `None` without reading
+    /// again or using the last read, so an answered call's worker does not
+    /// keep its application marked busy, and an interface the lock hides is
+    /// not taken for the action's effect.
     StopWhen(&'a dyn Fn() -> bool),
 }
 
@@ -1856,6 +1896,9 @@ pub(crate) enum EmptyDiff {
     /// The settle stopped early on a difference the diff does not show, or
     /// its last read was partial: the effect may still be arriving.
     Unconfirmed,
+    /// The settle ran out of time while the application was still changing.
+    /// Even a diff that shows something may then miss the rest.
+    StillChanging,
     /// The pressed element's own line changed, but the read the diff comes
     /// from does not show its new line.
     PressedElementChanged,
@@ -1880,6 +1923,9 @@ pub(crate) struct SettledView {
 /// once two reads in a row show the same tree: a redraw elsewhere can come a
 /// frame before the press shows on the element.
 ///
+/// A pressed item inside a menu has rules of its own, in [`menu_settle`]:
+/// the menu that opens and closes with the press is not its effect.
+///
 /// With [`PersonWatch::Watched`], the settle returns without another read
 /// once the person has acted. There is no final diff after interruption: an
 /// AX read would delay the restore and could absorb the person's input into
@@ -1903,10 +1949,31 @@ pub(crate) fn settle_and_observe_view(
     let deadline = Instant::now() + bound;
     let watched = matches!(watch, PersonWatch::Watched(_));
     let mut person_acted = || match &mut watch {
+        #[cfg(test)]
         PersonWatch::NotWatched => false,
         PersonWatch::Watched(acted) => acted(),
         PersonWatch::StopWhen(stopped) => stopped(),
     };
+    if let Some((pressed, menu)) = pressed.and_then(|pressed| {
+        let menu = sessions.menu_press(conversation_key, grant, pressed.element_id)?;
+        Some((pressed, menu))
+    }) {
+        return menu_settle::settle(
+            menu_settle::MenuSettle {
+                source,
+                sessions,
+                conversation_key,
+                grant,
+                deadline,
+                expand_menus,
+                fronted: watched,
+                pressed,
+                menu,
+            },
+            &mut person_acted,
+            effects,
+        );
+    }
     let before = sessions.latest(conversation_key, grant);
     let had_baseline = before.is_some();
     // The pressed element's line in the read before the press. Without it
@@ -1922,23 +1989,12 @@ pub(crate) fn settle_and_observe_view(
             return None;
         }
         let pressed_changed = pressed_before.as_ref().is_some_and(|(pressed, line)| {
-            pressed_line_now(source, grant, pressed.handle, deadline)
-                .is_some_and(|now| now != *line)
+            pressed_element_now(source, grant, pressed.handle, deadline).is_some_and(|now| {
+                cerebellum_computer::app_state::render::describe(&now).signature() != *line
+            })
         });
         let seen = SeenMarks::read(source, grant);
-        let bounds = if watched {
-            ReadBounds {
-                timeout: deadline.saturating_duration_since(Instant::now()),
-                ..ReadBounds::default()
-            }
-        } else {
-            ReadBounds::default()
-        };
-        let raw = if expand_menus {
-            source.read_app_state_expanding_menus(grant, bounds)
-        } else {
-            source.read_app_state(grant, bounds)
-        };
+        let raw = settle_read(source, grant, expand_menus, watched.then_some(deadline));
         if let Some(effects) = effects.as_deref_mut() {
             effects.sample(source, grant);
         }
@@ -1964,29 +2020,7 @@ pub(crate) fn settle_and_observe_view(
                     };
                 if done {
                     let observed = sessions.observe(conversation_key, grant, &read);
-                    let mut seen = SeenMarks {
-                        after_agent_input: true,
-                        ..seen
-                    };
-                    // A missed reading says nothing about whether focus or the
-                    // window moved. Keep the last reading for that comparison,
-                    // and keep counting hardware input from when it was taken.
-                    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
-                    let window_unreadable = matches!(seen.window, Reading::Unreadable);
-                    if let Some(previous) = (focus_unreadable || window_unreadable)
-                        .then(|| sessions.last_seen(conversation_key, grant))
-                        .flatten()
-                    {
-                        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
-                            seen.focused = previous.focused;
-                            seen.at = seen.at.min(previous.at);
-                        }
-                        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
-                            seen.window = previous.window;
-                            seen.at = seen.at.min(previous.at);
-                        }
-                    }
-                    sessions.remember_seen(conversation_key, grant, seen);
+                    remember_settled(sessions, conversation_key, grant, seen);
                     let pressed_shown = pressed_before.as_ref().is_some_and(|(pressed, _)| {
                         let id = pressed.element_id;
                         observed.diff.changed.iter().any(|changed| changed == id)
@@ -2034,15 +2068,67 @@ fn line_signature(
     None
 }
 
-/// The pressed element's line as it reads now, from a read of that element
+/// One whole read of a settle, bounded by `fronted_until` while the
+/// application is in front and otherwise by the ordinary read budget.
+fn settle_read(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    expand_menus: bool,
+    fronted_until: Option<Instant>,
+) -> Result<RawAppState, AppStateReadError> {
+    let mut bounds = ReadBounds::default();
+    if let Some(deadline) = fronted_until {
+        bounds.timeout = deadline.saturating_duration_since(Instant::now());
+    }
+    if expand_menus {
+        source.read_app_state_expanding_menus(grant, bounds)
+    } else {
+        source.read_app_state(grant, bounds)
+    }
+}
+
+/// Remember the marks taken with a settle's last read as what the
+/// conversation was shown.
+fn remember_settled(
+    sessions: &AppStateSessions,
+    conversation_key: &str,
+    grant: &ProcessGrant,
+    seen: SeenMarks,
+) {
+    let mut seen = SeenMarks {
+        after_agent_input: true,
+        ..seen
+    };
+    // A missed reading says nothing about whether focus or the
+    // window moved. Keep the last reading for that comparison,
+    // and keep counting hardware input from when it was taken.
+    let focus_unreadable = matches!(seen.focused, Reading::Unreadable);
+    let window_unreadable = matches!(seen.window, Reading::Unreadable);
+    if let Some(previous) = (focus_unreadable || window_unreadable)
+        .then(|| sessions.last_seen(conversation_key, grant))
+        .flatten()
+    {
+        if focus_unreadable && matches!(previous.focused, Reading::Read(_)) {
+            seen.focused = previous.focused;
+            seen.at = seen.at.min(previous.at);
+        }
+        if window_unreadable && matches!(previous.window, Reading::Read(_)) {
+            seen.window = previous.window;
+            seen.at = seen.at.min(previous.at);
+        }
+    }
+    sessions.remember_seen(conversation_key, grant, seen);
+}
+
+/// The pressed element as it reads now, from a read of that element
 /// alone (no children), bounded by the time left in the settle. `None` when
 /// the time is up or the element cannot be read.
-fn pressed_line_now(
+fn pressed_element_now(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
     handle: &ElementHandle,
     deadline: Instant,
-) -> Option<String> {
+) -> Option<RawElement> {
     let timeout = deadline.saturating_duration_since(Instant::now());
     if timeout.is_zero() {
         return None;
@@ -2055,14 +2141,13 @@ fn pressed_line_now(
     let read = source
         .read_element_state(grant, handle, bounds, false)
         .ok()?;
-    let element = read.roots.first()?;
-    Some(cerebellum_computer::app_state::render::describe(element).signature())
+    read.roots.into_iter().next()
 }
 
 /// Every element of a read with its line, in reading order: two reads with
 /// the same lines show the same tree, so the application has stopped
 /// changing between them.
-fn tree_lines(read: &cerebellum_computer::app_state::source::RawAppState) -> Vec<(u64, String)> {
+fn tree_lines(read: &RawAppState) -> Vec<(u64, String)> {
     let mut lines = Vec::new();
     let mut stack: Vec<_> = read.roots.iter().rev().collect();
     while let Some(element) = stack.pop() {
@@ -2094,6 +2179,11 @@ pub(crate) const CHANGE_UNCONFIRMED: &str =
     "No change confirmed yet: the application was still updating, or could not be read in \
      full, when this reply was taken, so the action's effect may not show here yet. \
      read_state again before acting or pressing again.\n";
+
+/// What a reply adds to the changes it shows when the application was still
+/// changing at the end of the settle.
+pub(crate) const MORE_MAY_FOLLOW: &str =
+    "The application was still changing when this reply was taken. Call read_state to see the rest.\n";
 
 /// What a reply adds when the pressed element's own line changed but the
 /// read its diff comes from does not show the new line.
@@ -2131,10 +2221,12 @@ pub(crate) fn add_diff_view(
         Line::MaybeSent.bytes()
             + if narrowed {
                 CHANGE_UNCONFIRMED.len()
-            } else if settled.empty_diff == EmptyDiff::PressedElementChanged {
-                PRESSED_ELEMENT_CHANGED.len()
             } else {
-                0
+                match settled.empty_diff {
+                    EmptyDiff::PressedElementChanged => PRESSED_ELEMENT_CHANGED.len(),
+                    EmptyDiff::StillChanging => MORE_MAY_FOLLOW.len(),
+                    EmptyDiff::Confirmed | EmptyDiff::Unconfirmed => 0,
+                }
             }
     } else {
         0
@@ -2161,13 +2253,14 @@ pub(crate) fn add_diff_view(
         changed = !empty;
         match (settled.empty_diff, empty) {
             (EmptyDiff::Confirmed, _) => {}
-            (EmptyDiff::Unconfirmed, true) => {
+            (EmptyDiff::Unconfirmed | EmptyDiff::StillChanging, true) => {
                 text.replace_range(..NO_CHANGE_SEEN.len(), CHANGE_UNCONFIRMED);
             }
             (EmptyDiff::PressedElementChanged, true) => {
                 text.replace_range(..NO_CHANGE_SEEN.len(), PRESSED_ELEMENT_CHANGED);
             }
             (EmptyDiff::PressedElementChanged, false) => text.push_str(PRESSED_ELEMENT_CHANGED),
+            (EmptyDiff::StillChanging, false) => text.push_str(MORE_MAY_FOLLOW),
             (EmptyDiff::Unconfirmed, false) => {}
         }
     } else if narrowed {
@@ -2181,7 +2274,7 @@ pub(crate) fn add_diff_view(
         let status = if diff.text.starts_with(NO_CHANGE_SEEN) {
             match settled.empty_diff {
                 EmptyDiff::Confirmed => NO_CHANGE_SEEN.to_string(),
-                EmptyDiff::Unconfirmed => CHANGE_UNCONFIRMED.to_string(),
+                EmptyDiff::Unconfirmed | EmptyDiff::StillChanging => CHANGE_UNCONFIRMED.to_string(),
                 EmptyDiff::PressedElementChanged => PRESSED_ELEMENT_CHANGED.to_string(),
             }
         } else {
@@ -2202,8 +2295,10 @@ pub(crate) fn add_diff_view(
             let mut status = format!(
                 "{changed} {lines} changed; read_state without a filter to see them all.\n"
             );
-            if settled.empty_diff == EmptyDiff::PressedElementChanged {
-                status.push_str(PRESSED_ELEMENT_CHANGED);
+            match settled.empty_diff {
+                EmptyDiff::PressedElementChanged => status.push_str(PRESSED_ELEMENT_CHANGED),
+                EmptyDiff::StillChanging => status.push_str(MORE_MAY_FOLLOW),
+                EmptyDiff::Confirmed | EmptyDiff::Unconfirmed => {}
             }
             status
         };
@@ -2398,7 +2493,7 @@ where
         };
         let before = grant
             .as_ref()
-            .and_then(|grant| sessions.latest(conversation, grant));
+            .and_then(|grant| sessions.latest_before_batch(conversation, grant));
         let mut steps = Vec::new();
         #[cfg(windows)]
         let mut background_change = None;
@@ -2408,6 +2503,9 @@ where
         // Whether any step's own settle left its effect unconfirmed: the
         // combined diff below can then not claim that nothing changed either.
         let mut step_empty_diff = EmptyDiff::Confirmed;
+        // Only the last step counts: a later settle has seen what an earlier
+        // one missed.
+        let mut still_changing = false;
         let mut single_line = None;
         // A batch brings its application forward at most once: the step that
         // needs it fronts, presses the rest of the batch with the application
@@ -2420,7 +2518,7 @@ where
             let id = &parsed.element_ids[index];
             // Once the call has been answered, no later step starts: not its
             // press, and not the reads that would precede it.
-            if index > 0 && work.stopped() {
+            if index > 0 && work.must_end() {
                 reply = super::quarantine::stopped_before_dispatch_reply();
                 reply["stopped_at"] = json!(index + 1);
                 break;
@@ -2483,6 +2581,7 @@ where
                 acted |= success;
                 unreadable |= success && reply[STATE_TEXT_FIELD] == DIFF_UNREADABLE;
                 let step_text = reply[STATE_TEXT_FIELD].as_str().unwrap_or_default();
+                still_changing = success && step_text.contains(MORE_MAY_FOLLOW);
                 if success && step_text.contains(PRESSED_ELEMENT_CHANGED) {
                     step_empty_diff = EmptyDiff::PressedElementChanged;
                 } else if success
@@ -2507,20 +2606,21 @@ where
         if acted {
             if unreadable {
                 add_diff_view(&mut reply, None, &parsed.view);
-            } else if let Some(after) = grant
+            } else if let Some((grant, after)) = grant
                 .as_ref()
-                .and_then(|grant| sessions.latest(conversation, grant))
+                .and_then(|grant| Some((grant, sessions.latest(conversation, grant)?)))
             {
                 let combined = if let Some(before) = before {
-                    after.compared_with(&before)
+                    sessions.changes_since(conversation, grant, &before, after)
                 } else {
                     after
                 };
                 reply.as_object_mut().unwrap().remove("truncation");
-                let empty_diff = if step_empty_diff == EmptyDiff::Confirmed && !combined.complete {
-                    EmptyDiff::Unconfirmed
-                } else {
-                    step_empty_diff
+                let empty_diff = match step_empty_diff {
+                    EmptyDiff::PressedElementChanged => step_empty_diff,
+                    _ if still_changing => EmptyDiff::StillChanging,
+                    EmptyDiff::Confirmed if !combined.complete => EmptyDiff::Unconfirmed,
+                    _ => step_empty_diff,
                 };
                 combined_line = add_diff_view(
                     &mut reply,
@@ -2581,7 +2681,11 @@ where
                     process_generation,
                 } => (handle, bundle_identity, pid, process_generation),
                 cerebellum_computer::app_state::session::ElementResolution::Refusing => {
-                    return PressDone::alone(blocked_menu_item_reply())
+                    return PressDone::alone(blocked_menu_item_reply(
+                        sessions
+                            .refused_label(&conversation_key, &element_id)
+                            .as_deref(),
+                    ))
                 }
                 cerebellum_computer::app_state::session::ElementResolution::Stale => {
                     return PressDone::alone(stale_element_reply())
@@ -2635,6 +2739,11 @@ where
                 later,
             )
             .await;
+        // Settled per press, so each step of a batch names its own end.
+        let work = super::quarantine::CallWork::current();
+        for reply in std::iter::once(&mut done.reply).chain(&mut done.later) {
+            work.settle_for_lock(ComputerCapability::PressElement, reply);
+        }
         admission.decorate(&mut done.reply);
         done
     }
@@ -2859,23 +2968,25 @@ where
                         input[field] = value.clone();
                     }
                 }
-                return super::web_replace::write_reply(
-                    Box::pin(self.serve_synthetic_prepared(
-                        capability,
-                        &input,
-                        super::ServeContext {
-                            cancel,
-                            identity,
-                            management,
-                            consent,
-                            grantee,
-                            clock,
-                            now_ms,
-                        },
-                        Some(replacement),
-                    ))
-                    .await,
-                );
+                let mut reply = Box::pin(self.serve_synthetic_prepared(
+                    capability,
+                    &input,
+                    super::ServeContext {
+                        cancel,
+                        identity,
+                        management,
+                        consent,
+                        grantee,
+                        clock,
+                        now_ms,
+                    },
+                    Some(replacement),
+                ))
+                .await;
+                // Before the keystroke evidence is folded into this row's
+                // fields, while the reply still says what was posted.
+                work.settle_for_lock(ComputerCapability::WriteText, &mut reply);
+                return super::web_replace::write_reply(reply);
             }
         }
         let foreground = match self
@@ -2989,7 +3100,7 @@ where
                     &grant,
                     settle,
                     sessions.zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref()),
-                    PersonWatch::NotWatched,
+                    PersonWatch::StopWhen(&|| work.screen_locked()),
                     None,
                     Some(&mut journal.effects),
                 );
@@ -3100,6 +3211,7 @@ where
                 &management.application_name(grant),
                 change,
             )),
+            Ok(Ok(PersonCheck::Unreadable)) => Some(person_change_unreadable_reply()),
             Ok(Ok(PersonCheck::Unchanged)) => None,
             Ok(Ok(PersonCheck::AppMovedFocus(line))) => {
                 super::quarantine::CallWork::current().disclose(line);
@@ -3284,7 +3396,7 @@ where
                                 Err(another_window())
                             }
                             PointHit::Element(handle) => {
-                                adopt(&sessions, &identity.conversation_key, &grant, &handle)
+                                adopt(source.as_ref(), &sessions, &identity.conversation_key, &grant, &handle)
                                     .map(|id| (id, handle))
                             }
                             PointHit::Nothing => Err(json!({
@@ -3569,7 +3681,7 @@ where
             let observed = if reply["outcome"] == "completed" {
                 if let Some(toggle) = journal.toggle.as_mut() {
                     toggle.confirm(source.as_ref(), &grant, &handle, Duration::MAX, || {
-                        work.stopped()
+                        work.must_end()
                     });
                 }
                 let observed = settle_and_observe_view(
@@ -3583,7 +3695,7 @@ where
                         &grant,
                         view.zoom.as_deref(),
                     ),
-                    PersonWatch::NotWatched,
+                    PersonWatch::StopWhen(&|| work.screen_locked()),
                     Some(PressedElement {
                         element_id: &element_id,
                         handle: &handle,
@@ -3632,6 +3744,10 @@ where
     }
 }
 
+mod menu_settle;
+
+#[path = "fronted_menu.rs"]
+mod fronted_menu;
 #[path = "fronted_press.rs"]
 mod fronted_press;
 use fronted_press::{FrontedEnding, FrontedPress, PressStep};
@@ -3958,6 +4074,38 @@ mod tests {
                 .expect_err("a stopped call is not sent"),
             before_dispatch
         );
+    }
+
+    #[test]
+    fn an_unread_identity_is_not_a_stale_element() {
+        let grant = ProcessGrant {
+            pid: 42,
+            bundle_identity: "win-unsigned:fixture".into(),
+            process_generation_evidence: "7".into(),
+        };
+        let same = |current: &ProcessGrant| current == &grant;
+        assert!(matches!(session_process(Ok(grant.clone()), same), Ok(found) if found == grant));
+
+        let unread = json!({
+            "outcome": "consent_unavailable",
+            "detail": {"reason": "app_identity_unreadable"},
+            "remedy": "the application's identity could not be read; nothing was done, retry",
+        });
+        assert!(matches!(
+            session_process(Err(unread.clone()), same),
+            Err(SessionAdmission::Refused(reply)) if reply == unread
+        ));
+
+        let restarted = ProcessGrant {
+            process_generation_evidence: "8".into(),
+            ..grant.clone()
+        };
+        for gone in [Ok(restarted), Err(json!({"outcome": "not_running"}))] {
+            assert!(matches!(
+                session_process(gone, same),
+                Err(SessionAdmission::Gone)
+            ));
+        }
     }
 
     #[test]

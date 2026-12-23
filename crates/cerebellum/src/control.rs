@@ -661,6 +661,10 @@ async fn send_principal_denied(
 ///   `userBrowserDisconnectedAtMs`, the wall-clock milliseconds of the latest
 ///   of each or `null`; and `userBrowserLastDisconnectReason`, one word from
 ///   [`user_browser_bridge::DISCONNECT_REASONS`] for the latest end or `null`;
+/// - `userBrowserClaimReleases`, how many Goodbyes to the extension released a
+///   tab claim, `userBrowserClaimReleasedAtMs`, the wall-clock milliseconds of
+///   the latest or `null`, and `userBrowserLastClaimReleaseReason`, one word
+///   from [`user_browser_bridge::CLAIM_RELEASE_REASONS`] or `null`;
 /// - `sigtermListener`, whether SIGTERM will run the module's teardown or
 ///   just end the process (see [`sigterm_listener_state`]);
 /// - `computerGrantStore`, whether the operator's "always allow" app grants are
@@ -716,6 +720,7 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
     } = &mut report
     {
         let counts = browser_crash_reports::leftover_counts();
+        crate::browser_launch::diagnostics::add_health_metrics(metrics);
         metrics.insert(
             "auditReservationCleanupFailures".into(),
             json!(cerebellum_computer::audit::audit_reservation_cleanup_failures()),
@@ -920,8 +925,13 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             json!(crate::terminal_arbiter::restore_preparation::expired_internal()),
         );
     }
-    if let Some(detail) = grant_store_detail {
+    if crate::permission_files::degraded() {
+        degrade_health(&mut report, crate::permission_files::HEALTH_MESSAGE);
+    } else if let Some(detail) = grant_store_detail {
         degrade_health(&mut report, detail);
+    }
+    if let Some(message) = crate::permission_files::were_open_health() {
+        degrade_health(&mut report, message);
     }
     event_publish::gauges().annotate_health(&mut report);
     report

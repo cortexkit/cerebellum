@@ -12,6 +12,8 @@
 //! one of the person's own confirmation apps. The two sources can disagree,
 //! so that check asks for the listed name as well as this one.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 /// The display name: `running_name` first, and `listed_name` only when the
 /// first answers no name, so the listing runs only as a fallback.
 pub(crate) fn display_name(
@@ -24,9 +26,51 @@ pub(crate) fn display_name(
         .or_else(|| listed_name().filter(named))
 }
 
+/// The name of each application in `identities` that has exactly one entry in
+/// `running`, which gives an identity and a name for every running instance.
+/// With several instances, none of them is the one that is meant.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn names_of_single_instances(
+    identities: &BTreeSet<String>,
+    running: impl IntoIterator<Item = (String, String)>,
+) -> BTreeMap<String, String> {
+    let mut names = BTreeMap::<String, Option<String>>::new();
+    for (identity, name) in running {
+        if identities.contains(&identity) {
+            names
+                .entry(identity)
+                .and_modify(|name| *name = None)
+                .or_insert(Some(name).filter(|name| !name.trim().is_empty()));
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|(identity, name)| Some((identity, name?)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_running_instance_gives_its_application_a_name() {
+        let running = [
+            ("com.example.one", "One"),
+            ("com.example.two", "Two"),
+            ("com.example.two", "Two"),
+            ("com.example.unnamed", " "),
+            ("com.example.other", "Other"),
+        ]
+        .map(|(identity, name)| (identity.to_owned(), name.to_owned()));
+        let asked = ["one", "two", "unnamed", "absent"]
+            .map(|name| format!("com.example.{name}"))
+            .into();
+        assert_eq!(
+            names_of_single_instances(&asked, running),
+            BTreeMap::from([("com.example.one".to_owned(), "One".to_owned())])
+        );
+    }
     use std::cell::Cell;
 
     /// One read for target resolution and three name reads (the consent

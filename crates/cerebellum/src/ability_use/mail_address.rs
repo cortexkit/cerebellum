@@ -46,7 +46,7 @@ async fn guarded(
             key,
         );
     }
-    audit.mail_address = Some(Arc::clone(guard));
+    audit.asked_mail = true;
     let reader = Reader {
         worker,
         address,

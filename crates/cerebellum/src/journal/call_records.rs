@@ -584,13 +584,13 @@ impl CachedReply {
         }
     }
 
-    fn replace_with_handoff_result(&mut self, result: &Value, outcome: Option<String>) {
+    fn replace_result(&mut self, result: &Value, outcome: Option<String>) {
         // Snapshots may still share the old reply. Build the replacement from
         // its header and action so neither copies nor keeps the old body.
         self.0 = Arc::new(RetainedReply {
             frame: Frame {
                 header: self.0.frame.header,
-                body: serde_json::to_vec(result).expect("handoff result serializes"),
+                body: serde_json::to_vec(result).expect("result serializes"),
             },
             action: self.0.action.clone(),
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
@@ -598,6 +598,11 @@ impl CachedReply {
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_original_len: None,
         });
+    }
+
+    fn withhold_ability(&mut self) {
+        let outcome = self.0.outcome.clone();
+        self.replace_result(&json!({"outcome": "ability_grant_required"}), outcome);
     }
 
     /// The recorded reply, readdressed to the request now being answered.
@@ -1017,6 +1022,8 @@ struct Entry {
     ability_grant: Option<KeptGrant>,
     /// See [`CallRecords::never_hold_success`].
     success_unheld: bool,
+    /// The permission of an ability call ended before its reply left.
+    ability_withheld: bool,
     browser_resume: Option<BrowserResume>,
     browser_hold: Option<BrowserHold>,
     resumed_result: bool,
@@ -1174,6 +1181,23 @@ impl CallRecords {
         }
     }
 
+    /// Don't hold a reply that was withheld because its permission ended. The
+    /// call may not have settled yet, so a later settlement drops it as well.
+    /// The kept grant still answers a repeat of the call.
+    pub(crate) fn withhold_ability_reply(&self, principal: String, key: String) {
+        let mut inner = self.lock();
+        let key = (principal, key);
+        if let Some(entry) = inner.entries.get_mut(&key) {
+            entry.ability_withheld = true;
+            let held = std::mem::take(&mut entry.reply_bytes);
+            if let Some(reply) = entry.reply.as_mut() {
+                reply.withhold_ability();
+                entry.reply_bytes = reply.0.frame.body.len();
+            }
+            inner.cached_bytes = inner.cached_bytes - held + inner.entries[&key].reply_bytes;
+        }
+    }
+
     /// The operator's records under the cerebellum data home, beside the audit
     /// journal so they share its backup enrolment.
     pub fn open_durable(now_ms: u64) -> Self {
@@ -1303,6 +1327,7 @@ impl CallRecords {
                     replay_tool: None,
                     ability_grant: None,
                     success_unheld: false,
+                    ability_withheld: false,
                     browser_resume: None,
                     browser_hold: None,
                     resumed_result: false,
@@ -1664,6 +1689,7 @@ impl CallRecords {
             replay_tool,
             ability_grant: None,
             success_unheld: false,
+            ability_withheld: false,
             browser_resume: None,
             browser_hold: None,
             resumed_result: false,
@@ -1704,7 +1730,7 @@ impl CallRecords {
             settlement.outcome = entry.record.outcome.clone();
             settlement.refusal_reason = entry.record.refusal_reason.clone();
             if let Some(reply) = settlement.reply.as_mut() {
-                reply.replace_with_handoff_result(&result, settlement.outcome.clone());
+                reply.replace_result(&result, settlement.outcome.clone());
             }
         } else if let Some((state, outcome)) = entry
             .record
@@ -1757,6 +1783,11 @@ impl CallRecords {
         }
         let record = entry.record.clone();
         let _ = self.write(inner, &record, now_ms);
+        if inner.entries[&ticket.key].ability_withheld {
+            if let Some(reply) = settlement.reply.as_mut() {
+                reply.withhold_ability();
+            }
+        }
         if let Some(mut reply) = settlement
             .reply
             .filter(|reply| reply.0.frame.body.len() <= CACHE_MAX_REPLY_BYTES)
@@ -1826,6 +1857,14 @@ impl CallRecords {
             return Lookup::OtherPrincipal;
         }
         Lookup::Unknown
+    }
+
+    /// The reply body kept for a repeat of the call.
+    #[cfg(test)]
+    pub(crate) fn kept_body_for_test(&self, principal: &str, call_key: &str) -> Option<Vec<u8>> {
+        let inner = self.lock();
+        let entry = inner.entries.get(&(principal.into(), call_key.into()))?;
+        entry.reply.as_ref().map(|reply| reply.0.frame.body.clone())
     }
 
     #[cfg(all(test, target_os = "linux"))]

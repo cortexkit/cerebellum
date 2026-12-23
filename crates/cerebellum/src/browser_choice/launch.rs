@@ -46,6 +46,9 @@ pub(crate) fn not_configured() -> Value {
 
 /// Explain launch refusals on the wire without changing the engine's result vocabulary.
 pub(crate) fn explain_refusal(mut reply: Value, choice: &BrowserChoice) -> Value {
+    if reply["reason_code"] == "deadline_expired" {
+        return reply;
+    }
     let message = match reply["outcome"].as_str() {
         Some("executable_missing") if matches!(choice, BrowserChoice::Automatic { .. }) => {
             STABLE_ABSENT_MESSAGE

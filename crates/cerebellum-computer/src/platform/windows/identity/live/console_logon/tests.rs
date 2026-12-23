@@ -2,6 +2,12 @@ use super::*;
 use cerebellum_windows::TokenElevationType;
 use std::time::Duration;
 
+thread_local! {
+    /// How many logon proofs this thread began.
+    pub(in super::super) static LOGON_PROOFS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn token_facts() -> DesktopTokenFacts {
     DesktopTokenFacts {
         session: 4,

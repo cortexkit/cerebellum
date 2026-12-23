@@ -13,6 +13,8 @@ use std::time::Duration;
 pub mod blocked_chord;
 pub mod containment;
 pub mod input_route;
+pub mod key_layout;
+pub mod open_menu;
 pub mod process_event;
 pub mod severity;
 pub mod synthetic;
@@ -43,6 +45,9 @@ mod passive_permissions;
 
 #[cfg(any(target_os = "macos", test))]
 mod display_name;
+
+#[cfg(any(target_os = "macos", test))]
+pub mod apple_signer;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
@@ -1078,22 +1083,26 @@ pub enum UnreadableReason {
 
 impl TargetResolution {
     /// Resolve registered running applications, including those without windows.
+    ///
+    /// `windows` lists the owner of every window, `None` when that failed. The
+    /// list only helps the person tell several instances apart, and taking it
+    /// is slow, so it isn't asked for when at most one instance runs.
     pub fn decide_running<F: FnOnce(u32) -> Option<String>>(
         bundle_identity: &str,
         running: &[(u32, String)],
-        windows: Option<&[(u32, String)]>,
+        windows: impl FnOnce() -> Option<Vec<u32>>,
         read_generation: F,
     ) -> Self {
-        let mut counts = BTreeMap::new();
-        for (pid, identity) in running {
-            if identity == bundle_identity {
-                counts.entry(*pid).or_insert_with(|| {
-                    windows
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|(owner, _)| owner == pid)
-                        .count()
-                });
+        let mut counts: BTreeMap<u32, usize> = running
+            .iter()
+            .filter(|(_, identity)| identity == bundle_identity)
+            .map(|(pid, _)| (*pid, 0))
+            .collect();
+        if counts.len() > 1 {
+            for owner in windows().unwrap_or_default() {
+                if let Some(count) = counts.get_mut(&owner) {
+                    *count += 1;
+                }
             }
         }
         Self::decide_instances(bundle_identity, counts, read_generation)
@@ -1736,6 +1745,20 @@ impl fmt::Display for DriverError {
 }
 impl std::error::Error for DriverError {}
 
+/// How an attempt to end the booking of a possibly held key or button ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookedRelease {
+    /// Nothing of ours is held any more. Either a release was sent and
+    /// confirmed, or the key was up already, or the person is holding it.
+    Ended,
+    /// The person used the keyboard or the mouse a moment ago. Nothing was
+    /// sent; ask again after this time.
+    PersonActive(std::time::Duration),
+    /// The key may still be down. Nothing was sent if its state couldn't be
+    /// read, as on a locked screen.
+    Unconfirmed,
+}
+
 /// The complete bounded surface shared by future Windows, X11, and Wayland
 /// backends. Implementations may refuse an operation, but may not broaden it.
 pub trait PlatformDriver {
@@ -1851,6 +1874,17 @@ pub trait PlatformDriver {
     ) -> Result<u64, DriverError> {
         Err(DriverError::Unsupported("paired release of held input"))
     }
+    /// Try to end the booking of input that an earlier call may have left held
+    /// (see [`BookedRelease`]). Unlike [`Self::release_held`], which belongs to
+    /// the call that pressed, this can run long afterwards, when the person is
+    /// using the keyboard. It never waits for them itself: it says when to ask
+    /// again. By default it is the paired release, sent at once.
+    fn release_booked(&mut self, target: &ProcessGrant, action: &SyntheticAction) -> BookedRelease {
+        match self.release_held(target, action) {
+            Ok(_) => BookedRelease::Ended,
+            Err(_) => BookedRelease::Unconfirmed,
+        }
+    }
     /// Post to a target that is not frontmost through a fronting bracket.
     /// Returns the bracket's report however it ended once it started; an
     /// error means it never started.
@@ -1925,6 +1959,14 @@ pub trait PlatformDriver {
     /// platform without a reader cannot pass for one that looked.
     fn session_locked(&self) -> Option<bool> {
         None
+    }
+
+    /// Whether the application shows an open menu whose commands reach past
+    /// it, as every macOS menu bar menu does; see [`open_menu`]. A reading
+    /// that failed answers `true`. The default is for platforms without such
+    /// menus.
+    fn menu_is_open(&self, _pid: u32) -> bool {
+        false
     }
 
     fn bounded_duration(milliseconds: u64) -> Result<Duration, DriverError> {
@@ -2989,9 +3031,12 @@ mod target_resolution_tests {
     fn a_running_windowless_application_resolves_but_an_absent_one_does_not() {
         let running = vec![(42, "com.example.Editor".to_string())];
         assert_eq!(
-            TargetResolution::decide_running("com.example.Editor", &running, Some(&[]), |_| {
-                Some("generation-42".to_string())
-            }),
+            TargetResolution::decide_running(
+                "com.example.Editor",
+                &running,
+                || panic!("one instance needs no window list"),
+                |_| Some("generation-42".to_string())
+            ),
             TargetResolution::Resolved(ProcessGrant {
                 pid: 42,
                 bundle_identity: "com.example.Editor".to_string(),
@@ -2999,11 +3044,34 @@ mod target_resolution_tests {
             })
         );
         assert_eq!(
-            TargetResolution::decide_running("com.example.Absent", &running, Some(&[]), |_| {
-                panic!("an absent application has no generation")
-            }),
+            TargetResolution::decide_running(
+                "com.example.Absent",
+                &running,
+                || panic!("no instance needs no window list"),
+                |_| panic!("an absent application has no generation")
+            ),
             TargetResolution::NotRunning
         );
+    }
+
+    #[test]
+    fn several_running_instances_are_told_apart_by_their_windows() {
+        let running = [42, 43].map(|pid| (pid, "com.example.Editor".to_string()));
+        for (windows, counts) in [(Some(vec![43, 7, 43, 42]), [1, 2]), (None, [0, 0])] {
+            let resolution = TargetResolution::decide_running(
+                "com.example.Editor",
+                &running,
+                || windows,
+                |_| panic!("an ambiguous name has no generation"),
+            );
+            let candidate = |(pid, window_count)| TargetCandidate { pid, window_count };
+            assert_eq!(
+                resolution,
+                TargetResolution::Ambiguous(
+                    [(42, counts[0]), (43, counts[1])].map(candidate).into()
+                )
+            );
+        }
     }
 
     /// An instance whose start time cannot be read does not resolve.

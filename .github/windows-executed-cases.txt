@@ -91,6 +91,9 @@ unbound platform::windows::identity::live::tests::windows_signer_catalog_withhol
 unbound platform::windows::identity::live::tests::windows_signer_catalog_withholds_on_an_unreadable_signer
 unbound platform::windows::identity::live::tests::windows_signer_catalog_gate_admits_candidates_to_proof_but_requires_membership
 unbound platform::windows::identity::live::tests::windows_catalog_measures_built_in_signer_admission
+unbound platform::windows::identity::live::image::tests::windows_a_second_proof_of_a_running_program_does_not_read_its_file_again
+unbound platform::windows::identity::live::image::tests::windows_a_program_put_in_a_running_programs_place_is_read_for_the_new_process
+unbound platform::windows::identity::live::image::tests::windows_a_write_of_the_same_length_with_its_times_set_back_is_read_again
 unbound computer_capability::windows_identity::tests::windows_target_refuses_one_visible_match_in_a_partial_inventory
 unbound computer_capability::windows_identity::tests::windows_target_blocks_the_operator_final_basename_through_an_alias
 unbound image_mapping_refuses_a_replacement_at_the_same_path

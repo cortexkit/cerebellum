@@ -5,6 +5,7 @@ use crate::agent_grants::{
 };
 use crate::browser_standing_grants::WallClock;
 use crate::email_rules::DenialCheck;
+use crate::management;
 use crate::test_support::HANG_GUARD;
 use cerebellum_computer::platform::{ProcessGrant, TargetResolution};
 use std::sync::{
@@ -14,6 +15,7 @@ use std::sync::{
 use subc_protocol::{FrameType, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
+mod app_names;
 mod durable;
 mod email_rules;
 mod labels;

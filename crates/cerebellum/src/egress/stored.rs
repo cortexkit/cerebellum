@@ -1,8 +1,9 @@
-//! Final enqueue of retained browser data and screenshot bytes. The private
-//! proxy carries a placeholder, not the protected bytes, while the route
-//! chooses which reply to deliver.
+//! Final enqueue of retained browser data, screenshot bytes and what an ability
+//! read. The private proxy carries a placeholder, not the protected bytes, while
+//! the route chooses which reply to deliver.
 
 use super::{ConnectionDeadlines, DeliveryId, FlushAck, TerminalDelivery};
+use crate::ability_use::DeliveryGrant;
 use crate::grant_enforcement::reply_release::PageProof;
 use crate::{ModuleError, Planes, TerminalArbiter};
 use std::sync::Arc;
@@ -25,6 +26,10 @@ pub(crate) enum Disclosure {
         fallback: Option<Frame>,
     },
     Late(LatePage),
+    Ability {
+        grant: DeliveryGrant,
+        fallback: Option<Frame>,
+    },
 }
 
 impl StoredReply {
@@ -54,6 +59,17 @@ impl StoredReply {
         }
     }
 
+    /// `fallback` takes the place of `frame` if the permission has ended.
+    pub(crate) fn ability(frame: Frame, grant: DeliveryGrant, fallback: Frame) -> Self {
+        Self {
+            frame,
+            check: Disclosure::Ability {
+                grant,
+                fallback: Some(fallback),
+            },
+        }
+    }
+
     pub(crate) async fn send(
         self,
         writer: &mpsc::Sender<Frame>,
@@ -72,7 +88,10 @@ impl StoredReply {
 
 impl Disclosure {
     pub(crate) fn finish_arbitrated(&mut self, planes: &Planes, request: &Frame) {
-        if let Self::Single { fallback, .. } | Self::Image { fallback, .. } = self {
+        if let Self::Single { fallback, .. }
+        | Self::Image { fallback, .. }
+        | Self::Ability { fallback, .. } = self
+        {
             *fallback = fallback.take().map(|frame| {
                 crate::tool_result::finish_arbitrated_response(planes, request, frame)
             });
@@ -181,6 +200,10 @@ impl ConnectionDeadlines {
         let mut delivery = id.map(|id| TerminalDelivery { id, ack });
         let mut frame = Some(reply.frame);
         let store = planes.management.agent_grants();
+        let ability = match &reply.check {
+            Disclosure::Ability { grant, .. } => Some(grant.clone()),
+            _ => None,
+        };
         loop {
             let mut enqueue = |frame: Frame| {
                 let permit = permit.take().unwrap();
@@ -192,16 +215,18 @@ impl ConnectionDeadlines {
                     Ok(())
                 }
             };
-            let sent = {
+            let mut attempt = |ability_live: bool| {
                 let pending = id.map(|_| self.pending.lock().unwrap());
                 if id
                     .zip(pending.as_ref())
                     .is_some_and(|(id, pending)| !pending.contains_key(&id))
                 {
-                    return Err(closed());
+                    return Some(Err(closed()));
                 }
-                let needs_website_check =
-                    !matches!(&reply.check, Disclosure::Image { website: None, .. });
+                let needs_website_check = !matches!(
+                    &reply.check,
+                    Disclosure::Image { website: None, .. } | Disclosure::Ability { .. }
+                );
                 let mut check = |live: &dyn Fn(&PageProof) -> bool| {
                     if end.is_some_and(|end| Instant::now() >= end) || writer.is_closed() {
                         return Some(Err(closed()));
@@ -231,7 +256,11 @@ impl ConnectionDeadlines {
                                 Some(enqueue(frame.take().unwrap()))
                             }
                         }
-                        _ => Some(enqueue(frame.take().unwrap())),
+                        Disclosure::Ability { fallback, .. } => {
+                            let send = if ability_live { &mut frame } else { fallback };
+                            Some(enqueue(send.take().unwrap()))
+                        }
+                        Disclosure::Single { .. } => Some(enqueue(frame.take().unwrap())),
                     }
                 };
                 if needs_website_check {
@@ -240,6 +269,20 @@ impl ConnectionDeadlines {
                     check(&|_| false)
                 }
             };
+            // Taking the grant store's lock can wait for a withdrawal to reach
+            // the disk. Take it before the delivery lock, so other replies
+            // don't wait for that write.
+            let mut ended = false;
+            let sent = match &ability {
+                Some(grant) => grant.with_live_check(|live| {
+                    ended = !live;
+                    attempt(live)
+                }),
+                None => attempt(true),
+            };
+            if let Some(grant) = ability.as_ref().filter(|_| ended) {
+                grant.forget_reply(planes);
+            }
             if let Some(result) = sent {
                 return result;
             }

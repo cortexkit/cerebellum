@@ -28,7 +28,7 @@ use storage::Storage;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
 pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
-const FILE: &str = "email-rules.json";
+pub(crate) const FILE: &str = "email-rules.json";
 const PREFIX: &str = "email_rule_";
 
 pub(crate) fn is_rule_id(id: &str) -> bool {

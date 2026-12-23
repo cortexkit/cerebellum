@@ -446,11 +446,11 @@ where
                     return;
                 }
                 raw.reread_shell_windows(source.as_ref(), &read_grant, timing, |delay| {
-                    if read_work.stopped() || now() + delay >= read_work.deadline() {
+                    if read_work.must_end() || now() + delay >= read_work.deadline() {
                         return false;
                     }
                     sleep(delay);
-                    !read_work.stopped()
+                    !read_work.must_end()
                 });
             };
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -517,6 +517,14 @@ where
             seen,
             ..
         } = read;
+        // Before the read becomes what this conversation was shown: an
+        // interface the lock hid would read as an app with nothing in it, and
+        // later replies would report their changes against that.
+        let raw = if work.screen_locked() {
+            Err(StateReadFailure::Application(AppStateReadError::Unreadable))
+        } else {
+            raw
+        };
         let mut raw = match raw {
             Ok(raw) => raw,
             #[cfg(target_os = "linux")]
@@ -576,7 +584,11 @@ where
                     .await
                     .is_ok()
                 {
-                    unreadable_application_reply(error)
+                    if work.screen_locked() {
+                        screen_locked_reply()
+                    } else {
+                        unreadable_application_reply(error)
+                    }
                 } else {
                     read_audit_unavailable_reply()
                 };

@@ -19,6 +19,7 @@ fn span(bytes: &[u8], offset: usize, length: usize) -> ReadResult<&[u8]> {
         .ok_or(())
 }
 
+#[derive(Clone)]
 pub(super) struct VersionFacts {
     pub has_certificate_table: bool,
     pub original_filename: Option<String>,

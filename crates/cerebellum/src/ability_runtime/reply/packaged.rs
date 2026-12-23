@@ -37,12 +37,50 @@ impl Ending {
     }
 
     pub fn out_of_reach(kind: &str) -> Self {
-        Self {
-            code: "ability_out_of_reach",
-            failure: Failure::Reply(
-                json!({"outcome":"ability_out_of_reach","detail":{"kind":kind}}),
-            ),
+        let mut reply = json!({"outcome":"ability_out_of_reach","detail":{"kind":kind}});
+        if kind == "site" {
+            reply["remedy"] = json!("Use a site allowed for this ability, or review its site access in this Fonso's settings.");
         }
+        Self::host_reply("ability_out_of_reach", reply)
+    }
+
+    fn host_reply(code: &'static str, reply: Value) -> Self {
+        Self {
+            code,
+            failure: Failure::Reply(reply),
+        }
+    }
+
+    pub fn browser_launch(refusal: &Value) -> Self {
+        let outcome = refusal["outcome"].as_str().unwrap_or("internal_failure");
+        // Keep the diagnostic words, not the direct launch reply's profile,
+        // executable or session identifiers.
+        let mut detail = json!({"kind": "browser_launch"});
+        for key in ["reason_code", "stage", "cause"] {
+            if let Some(word) = refusal["detail"][key]
+                .as_str()
+                .or_else(|| refusal[key].as_str())
+            {
+                detail[key] = json!(word);
+            }
+        }
+        if let Some(stage) = crate::browser_launch::diagnostics::Stage::from_reply(refusal) {
+            detail["launch_stage"] = json!(stage);
+        }
+        let remedy = refusal["remedy"].as_str().unwrap_or(match outcome {
+            "executable_missing" if refusal["reason"] == crate::browser_choice::launch::OFF_MESSAGE =>
+                "Turn on Fonso browser in Settings, then restart Browser and Computer Use.",
+            "executable_missing" => "Check that the configured browser is installed.",
+            "browser_launch_unsupported" => "Use a build of Browser and Computer Use that supports starting a browser on this computer.",
+            "identity_unverifiable" | "executable_identity_mismatch" => "Check the browser installation before trying again.",
+            "profile_busy" | "resource_busy" => "Wait for the other browser session to close before trying again.",
+            "launch_cancelled" => "If you still need the result, start a new call.",
+            _ => "Try again. If the browser still cannot start, ask an operator to check Browser and Computer Use health.",
+        });
+        Self::host_reply(
+            "ability_failed",
+            json!({"outcome":outcome,"detail":detail,"remedy":remedy}),
+        )
     }
 }
 
@@ -186,14 +224,7 @@ pub(in crate::ability_runtime) fn seam(
                     code: "ability_consent_pending",
                     failure: Failure::Reply(value),
                 }),
-                Some(OutcomeClass::Refusal) => Answer::error(
-                    code,
-                    value["remedy"]
-                        .as_str()
-                        .or_else(|| value["reason"].as_str())
-                        .or_else(|| value["detail"]["reason"].as_str())
-                        .unwrap_or(code),
-                ),
+                Some(OutcomeClass::Refusal) => inner_refusal(vocabulary, value),
                 None => Answer::Abort(Ending::invalid("outcome", "unclassified_outcome")),
             }
         }
@@ -202,6 +233,37 @@ pub(in crate::ability_runtime) fn seam(
         SeamOutcome::OutOfReach => Answer::Abort(Ending::out_of_reach(kind)),
         SeamOutcome::GuardRefused(reason) => Answer::Abort(reason.into()),
     }
+}
+
+fn inner_refusal(vocabulary: Vocabulary<'_>, mut value: Value) -> Answer {
+    let code = value["outcome"].as_str().unwrap_or_default();
+    // These are host decisions, not recoverable errors from a browser action.
+    if matches!(vocabulary, Vocabulary::Browser) {
+        const SITE: &str = "Check whether this Fonso has permission to use the site.";
+        let terminal = match code {
+            "authorization_denied" => Some(("authorization_denied", SITE)),
+            "consent_unavailable" => Some(("consent_unavailable", SITE)),
+            "action_deadline_exceeded" => Some((
+                "action_deadline_exceeded",
+                "Try again with less work in one call or a longer call timeout.",
+            )),
+            _ => None,
+        };
+        if let Some((code, remedy)) = terminal {
+            if value["remedy"].as_str().is_none() {
+                value["remedy"] = json!(remedy);
+            }
+            return Answer::Abort(Ending::host_reply(code, value));
+        }
+    }
+    Answer::error(
+        code,
+        value["remedy"]
+            .as_str()
+            .or_else(|| value["reason"].as_str())
+            .or_else(|| value["detail"]["reason"].as_str())
+            .unwrap_or(code),
+    )
 }
 
 pub(in crate::ability_runtime) fn envelope(bytes: &[u8]) -> Result<Value, Failure> {

@@ -22,13 +22,14 @@
 //! endpoint retries commands, including after a new connection epoch.
 
 use crate::user_browser::{
-    EXTENSION_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    needs_focus_hold, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
+    RELEASE_TAB_MIN_REVISION,
 };
 use crate::CancelHandle;
 use cerebellum_bridge_protocol::MAX_FRAME_BYTES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -166,13 +167,15 @@ pub struct ActionOutcome {
     pub remedy: Option<&'static str>,
 }
 
+pub(crate) const NOT_CONNECTED_REMEDY: &str = "The Alfonso extension in Chrome isn't connected, so the person's tabs can't be reached. Ask the person to check that Chrome is open and that the Alfonso extension is turned on in chrome://extensions. Then call status.";
+
 impl ActionOutcome {
     fn finish(&mut self, terminal: Terminal, reason: Option<Reason>) {
         self.terminal = terminal;
         self.reason = reason;
         self.remedy = match terminal {
-            Terminal::OutcomeUnknown => Some("The command may already have taken effect, so don't repeat it. Read the tab again."),
-            _ if reason == Some(Reason::NotConnected) => Some("Load the Chrome extension and connect its native host, then use open_tab or claim_tab."),
+            Terminal::OutcomeUnknown => Some("The command may already have taken effect, so don't repeat it. Take a snapshot of the tab to see what happened."),
+            _ if reason == Some(Reason::NotConnected) => Some(NOT_CONNECTED_REMEDY),
             _ => None,
         };
     }
@@ -181,11 +184,12 @@ impl ActionOutcome {
 struct Connection {
     epoch: u64,
     outgoing: mpsc::Sender<Message>,
+    goodbyes: outgoing::Goodbyes,
     closed: watch::Sender<bool>,
-    /// The first reason passed to [`Connection::close`]: Goodbye could not
-    /// enter the full writer queue, a reply could not be delivered, or the
-    /// module shut down. Close only signals the socket tasks; they end the
-    /// connection afterwards, so this reason wins over what they then see.
+    /// The first reason passed to [`Connection::close`]: a reply could not be
+    /// delivered, or the module shut down. Close only signals the socket
+    /// tasks; they end the connection afterwards, so this reason wins over
+    /// what they then see.
     ending: Option<DisconnectReason>,
 }
 
@@ -204,8 +208,7 @@ impl Connection {
 ///   a frame cut short by that close);
 /// - `read_error`: reading from the socket failed for another reason;
 /// - `protocol_error`: the host sent a frame that is not a valid relay message;
-/// - `write_stalled`: a frame write passed its deadline, or Goodbye found the
-///   writer queue full;
+/// - `write_stalled`: a frame write passed its deadline;
 /// - `write_error`: a frame write failed for another reason;
 /// - `reply_undeliverable`: a reply from the host could not be handed to its
 ///   waiting action;
@@ -251,8 +254,24 @@ impl DisconnectReason {
     }
 }
 
-/// Process-lifetime connection history for the health reply: counts, two
-/// wall-clock times and one reason word, never anything that identifies a
+/// The closed set of words health uses for why a Goodbye to the extension last
+/// released a claim, indexed by [`ClaimRelease`]:
+///
+/// - `route_closed`: the claiming route closed, and no head session owned it;
+/// - `session_ended`: the daemon said the claiming head's session had ended;
+/// - `idle_takeover`: another agent claimed a tab whose owner had been idle.
+pub const CLAIM_RELEASE_REASONS: [&str; 3] = ["route_closed", "session_ended", "idle_takeover"];
+
+/// Why a route's claims end; see [`CLAIM_RELEASE_REASONS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimRelease {
+    RouteClosed,
+    SessionEnded,
+    IdleTakeover,
+}
+
+/// Process-lifetime connection history for the health reply: counts,
+/// wall-clock times and reason words, never anything that identifies a
 /// route, agent, tab or page. Everything is an atomic, so the health lane
 /// reads it without touching the bridge or any lock a stuck connection holds.
 pub struct ConnectionGauges {
@@ -264,6 +283,12 @@ pub struct ConnectionGauges {
     disconnected_at_ms: AtomicU64,
     /// Index into [`DISCONNECT_REASONS`] plus one; 0 means none.
     last_reason: AtomicU8,
+    /// Goodbyes to the extension that released at least one claim.
+    claim_releases: AtomicU64,
+    /// Unix milliseconds of the latest of those; 0 means none.
+    claim_released_at_ms: AtomicU64,
+    /// Index into [`CLAIM_RELEASE_REASONS`] plus one; 0 means none.
+    last_claim_release: AtomicU8,
     #[cfg(any(target_os = "linux", windows, test))]
     verification_timeouts: AtomicU64,
 }
@@ -276,6 +301,9 @@ impl ConnectionGauges {
             disconnects: AtomicU64::new(0),
             disconnected_at_ms: AtomicU64::new(0),
             last_reason: AtomicU8::new(0),
+            claim_releases: AtomicU64::new(0),
+            claim_released_at_ms: AtomicU64::new(0),
+            last_claim_release: AtomicU8::new(0),
             #[cfg(any(target_os = "linux", windows, test))]
             verification_timeouts: AtomicU64::new(0),
         }
@@ -295,6 +323,14 @@ impl ConnectionGauges {
         self.disconnects.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn record_claim_release(&self, why: ClaimRelease) {
+        self.last_claim_release
+            .store(why as u8 + 1, Ordering::Relaxed);
+        self.claim_released_at_ms
+            .store(wall_clock_ms(), Ordering::Relaxed);
+        self.claim_releases.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(any(target_os = "linux", windows, test))]
     fn record_verification_timeout(&self) {
         self.verification_timeouts.fetch_add(1, Ordering::Relaxed);
@@ -304,6 +340,10 @@ impl ConnectionGauges {
     /// `userBrowserDisconnects`, `userBrowserDisconnectedAtMs` and
     /// `userBrowserLastDisconnectReason` to a health metrics object. The two
     /// times and the reason are `null` until the first connection or end.
+    /// `userBrowserClaimReleases`, `userBrowserClaimReleasedAtMs` and
+    /// `userBrowserLastClaimReleaseReason` do the same for the Goodbyes that
+    /// released a claim. The end of a connection also ends every claim, and
+    /// counts only as a disconnect.
     /// On Linux and Windows, `userBrowserVerificationTimeouts` counts expired
     /// verification deadlines, not teardown or current stalls. The permit
     /// gauges count checks through result handoff or cleanup, not OS threads.
@@ -312,9 +352,9 @@ impl ConnectionGauges {
             0 => Value::Null,
             ms => Value::from(ms),
         };
-        let reason = match self.last_reason.load(Ordering::Relaxed) {
+        let word = |last: &AtomicU8, words: &[&str]| match last.load(Ordering::Relaxed) {
             0 => Value::Null,
-            index => DISCONNECT_REASONS
+            index => words
                 .get(usize::from(index) - 1)
                 .map_or(Value::Null, |word| Value::from(*word)),
         };
@@ -334,7 +374,22 @@ impl ConnectionGauges {
             "userBrowserDisconnectedAtMs".into(),
             time(&self.disconnected_at_ms),
         );
-        metrics.insert("userBrowserLastDisconnectReason".into(), reason);
+        metrics.insert(
+            "userBrowserLastDisconnectReason".into(),
+            word(&self.last_reason, &DISCONNECT_REASONS),
+        );
+        metrics.insert(
+            "userBrowserClaimReleases".into(),
+            Value::from(self.claim_releases.load(Ordering::Relaxed)),
+        );
+        metrics.insert(
+            "userBrowserClaimReleasedAtMs".into(),
+            time(&self.claim_released_at_ms),
+        );
+        metrics.insert(
+            "userBrowserLastClaimReleaseReason".into(),
+            word(&self.last_claim_release, &CLAIM_RELEASE_REASONS),
+        );
         #[cfg(any(target_os = "linux", windows))]
         metrics.insert(
             "userBrowserVerificationTimeouts".into(),
@@ -547,7 +602,7 @@ impl UserBrowserBridge {
     }
 
     #[cfg(test)]
-    pub(crate) fn connect_for_policy_test(&self) -> (u64, mpsc::Receiver<Message>) {
+    pub(crate) fn connect_for_policy_test(&self) -> (u64, outgoing::Outgoing) {
         let (epoch, receiver, _) = self.connect().expect("isolated extension double connects");
         (epoch, receiver)
     }
@@ -660,8 +715,8 @@ impl UserBrowserBridge {
         .expect("bridge action task panicked")
     }
 
-    pub fn goodbye(&self, route: Route) {
-        self.0.target.end_route(route);
+    pub fn goodbye(&self, route: Route, why: ClaimRelease) {
+        let released = self.0.target.end_route(route);
         let mut state = self.state();
         for (owner, cancel) in state.calls.values() {
             if *owner == route {
@@ -669,14 +724,8 @@ impl UserBrowserBridge {
             }
         }
         if let Some(connection) = state.connection.as_mut() {
-            let message = Message {
-                id: 0,
-                epoch: connection.epoch,
-                body: MessageBody::Goodbye { route },
-            };
-            // A saturated writer cannot promise timely Goodbye or detach.
-            if connection.outgoing.try_send(message).is_err() {
-                connection.close(DisconnectReason::WriteStalled);
+            if connection.goodbyes.add(route) && released {
+                self.0.gauges.record_claim_release(why);
             }
         }
     }
@@ -694,7 +743,7 @@ impl UserBrowserBridge {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
-    fn connect(&self) -> Result<(u64, mpsc::Receiver<Message>, watch::Receiver<bool>), Reason> {
+    fn connect(&self) -> Result<(u64, outgoing::Outgoing, watch::Receiver<bool>), Reason> {
         let mut state = self.state();
         if state.stopped {
             return Err(Reason::NotConnected);
@@ -706,9 +755,12 @@ impl UserBrowserBridge {
         state.next_epoch = state.next_epoch.checked_add(1).expect("epoch exhausted");
         let (outgoing, receiver) = mpsc::channel(16);
         let (closed, stop) = watch::channel(false);
+        let goodbyes = outgoing::Goodbyes::default();
+        let receiver = outgoing::Outgoing::new(self.clone(), epoch, receiver, goodbyes.added());
         state.connection = Some(Connection {
             epoch,
             outgoing,
+            goodbyes,
             closed,
             ending: None,
         });
@@ -868,6 +920,8 @@ impl UserBrowserBridge {
         let mutating = crate::user_browser::mutating_plan(&command);
         let minimum_revision = if command["action"] == "release_tab" {
             Some(RELEASE_TAB_MIN_REVISION)
+        } else if needs_focus_hold(&command) {
+            Some(FOCUS_HOLD_MIN_REVISION)
         } else if command.get("navigation_guard").is_some() {
             Some(NAVIGATION_GUARD_MIN_REVISION)
         } else {
@@ -888,7 +942,13 @@ impl UserBrowserBridge {
             return outcome;
         }
         let (sender, mut replies) = mpsc::channel(16);
-        self.state().replies.insert(id, sender);
+        {
+            let mut state = self.state();
+            state.replies.insert(id, sender);
+            if let Some(connection) = state.connection.as_mut().filter(|c| c.epoch == epoch) {
+                connection.goodbyes.note_action(route);
+            }
+        }
         outcome.phases.push(ActionPhase::Attaching);
         let mut failure = send_message(&outgoing, attach, &cancel, closed).await.err();
         // An Attach refused here never reached the writer queue, so the
@@ -1257,6 +1317,7 @@ mod linux;
 mod listener;
 #[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
 pub use listener::BridgeListener;
+mod outgoing;
 #[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
 mod session;
 #[cfg(any(target_os = "macos", target_os = "linux", all(unix, test)))]
