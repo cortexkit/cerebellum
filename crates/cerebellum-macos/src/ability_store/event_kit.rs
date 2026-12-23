@@ -25,6 +25,13 @@ mod changes;
 #[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
 pub use changes::{EventSpanWrite, EventWrite, ReminderWrite};
 
+#[cfg(all(
+    feature = "organizer-changes",
+    feature = "desk-probe",
+    organizer_changes_reviewed
+))]
+mod desk_places;
+
 /// Foundation's distant date sentinels, as Unix seconds.
 pub fn event_date_bounds() -> (f64, f64) {
     autoreleasepool(|_| {

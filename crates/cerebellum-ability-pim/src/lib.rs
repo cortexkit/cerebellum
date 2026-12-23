@@ -28,6 +28,11 @@ use serde_json::Value;
 
 use framework::{ContactsStore, EventStore};
 
+#[cfg(all(
+    organizer_changes_reviewed,
+    any(feature = "desk-probe", feature = "test-support")
+))]
+mod desk;
 mod framework;
 #[cfg(organizer_changes_reviewed)]
 mod inspect;
@@ -49,7 +54,16 @@ struct Framework {
 }
 
 pub fn open_store() -> impl Store {
-    PimStore(Framework::default())
+    let store = PimStore(Framework::default());
+    // Tests of the shipped helper use this function too. A test that wants the
+    // confined store asks for it with `World::open_desk_store`.
+    #[cfg(all(
+        organizer_changes_reviewed,
+        feature = "desk-probe",
+        not(feature = "test-support")
+    ))]
+    let store = desk::Confined::new(store);
+    store
 }
 
 trait PimFramework: 'static {

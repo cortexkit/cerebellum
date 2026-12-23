@@ -21,7 +21,9 @@ file-acl = []
 # Exposes permission-skip helpers only when a dependent test target opts in.
 test-support = []
 # Manually started desk probes only; forbidden with a signing-topology revision.
-desk-probe = []
+# A helper that can make changes can then also create and remove the calendar,
+# the list and the group that its desk driver works in.
+desk-probe = ["objc2-contacts?/CNMutableGroup"]
 # Acceptance probes only. release-build.sh binds the signing-topology revision,
 # which makes compilation reject this weaker parent identity in shipped builds.
 chrome-for-testing-parent-probe = []
