@@ -156,6 +156,20 @@ fn a_record_that_cannot_be_written_does_not_stop_the_start() {
     assert_eq!(told, Some(data.root.join("journal")));
 }
 
+/// The account that could write here fills the names it can guess with folders,
+/// to keep the person from being told.
+#[test]
+fn folders_in_the_place_of_the_records_temporary_file_do_not_stop_it() {
+    let data = Data::new();
+    for name in [std::process::id(), 0, 1] {
+        let folder = data.root.join(format!(".{WERE_OPEN_FILE}.{name}.tmp"));
+        fs::create_dir_all(folder.join("in-the-way")).unwrap();
+    }
+    data.set_mode("journal", 0o777);
+    assert_eq!(data.start().as_deref(), Some("journal"));
+    assert_eq!(data.start().as_deref(), Some("journal"), "the next start");
+}
+
 /// Closing leaves no other trace, so a start that stops right after it must
 /// already have written down what was open.
 #[test]
