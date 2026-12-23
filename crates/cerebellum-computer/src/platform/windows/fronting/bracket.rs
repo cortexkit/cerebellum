@@ -599,6 +599,9 @@ pub(in crate::platform::windows) fn run_native(
         }
     };
     let picture = matches!(&work, NativeWork::Read(_));
+    // Windows names no active window and no focus for an app that is behind,
+    // so its window is chosen as for a picture.
+    let behind = previous.pid() != target.pid;
     let retained = dispatch_process(target);
     // The proof can take up to its whole time limit. A cancel in the meantime
     // is the reason to report, whether or not the proof succeeded.
@@ -609,7 +612,7 @@ pub(in crate::platform::windows) fn run_native(
     let end = Instant::now() + Duration::from_millis(bound);
     let candidates = windows::windows(&retained, target.pid, end)
         .map_err(|_| DriverError::Unsupported("Windows target windows unreadable"))?;
-    let selected = if picture {
+    let selected = if picture || behind {
         windows::image_window(&candidates)
     } else {
         windows::active_window(&candidates).map(|window| window.map(|(window, _)| window))
@@ -621,11 +624,21 @@ pub(in crate::platform::windows) fn run_native(
     let binding = Binding::read(window.root.number, Some(retained), end)
         .filter(|binding| binding.proof == window.proof)
         .ok_or(DriverError::Unsupported("Windows target window changed"))?;
-    let mut sequence = match &work {
+    let mut input = match &work {
         NativeWork::Read(_) => None,
         NativeWork::Dispatch(action) => {
-            match super::pieces::Sequence::prepare(action, &binding, end) {
-                Ok(sequence) => Some(sequence),
+            let prepared =
+                super::pieces::Plan::new(action, binding.is_shell_desktop()).and_then(|plan| {
+                    let pieces = plan.len();
+                    let input = if behind {
+                        super::pieces::Input::behind(plan, hooks.known_input_fields())
+                    } else {
+                        super::pieces::Input::in_front(plan, &binding, end)?
+                    };
+                    Ok((pieces, input))
+                });
+            match prepared {
+                Ok(input) => Some(input),
                 Err(reason) => {
                     return refuse(
                         hooks,
@@ -684,9 +697,9 @@ pub(in crate::platform::windows) fn run_native(
             }),
         );
     }
-    let sequence = sequence.as_mut().expect("dispatch has pieces");
+    let (pieces, input) = input.as_mut().expect("dispatch has pieces");
     let report = run_pieces(
-        sequence.len(),
+        *pieces,
         hooks,
         || stop_between_pieces(&observer, cancelled),
         |index, hooks| {
@@ -698,7 +711,7 @@ pub(in crate::platform::windows) fn run_native(
                 hooks,
                 cancelled,
                 Work::Dispatch(&mut |binding, observed| {
-                    sequence.post(
+                    input.post(
                         index,
                         binding,
                         &observer,
@@ -710,12 +723,16 @@ pub(in crate::platform::windows) fn run_native(
             )
         },
     )?;
+    if let Some(field) = input.found.take() {
+        hooks.input_field_found(field);
+    }
     // Publish sequence-wide counts without replacing the most recent
     // piece's release or restore decision.
+    let sent = input.sent();
     hooks.windows_input_progress(WindowsInputProgress {
-        confirmed: sequence.confirmed,
-        unverified: sequence.unverified,
-        uncertain: sequence.uncertain,
+        confirmed: sent.map_or(0, |sequence| sequence.confirmed),
+        unverified: sent.map_or(0, |sequence| sequence.unverified),
+        uncertain: sent.and_then(|sequence| sequence.uncertain),
         person_input_swallowed: observer.person() && !observer.lost(),
     });
     Ok(report)

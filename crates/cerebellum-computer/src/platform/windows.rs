@@ -8,6 +8,10 @@ use super::*;
 
 #[cfg(windows)]
 pub mod app_state;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/front_focus.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod front_focus;
 #[cfg(windows)]
 pub mod fronting;
 #[cfg(any(windows, test))]
@@ -999,6 +1003,11 @@ impl PlatformDriver for WindowsPlatformDriver {
     #[cfg(windows)]
     fn uses_windows_input_bracket() -> bool {
         true
+    }
+
+    #[cfg(windows)]
+    fn checks_focus_in_front() -> Option<fronting::FocusCheckedInFront> {
+        Some(fronting::FocusCheckedInFront::BY_THE_DRIVER)
     }
 
     #[cfg(windows)]

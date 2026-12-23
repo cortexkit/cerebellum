@@ -1,6 +1,7 @@
 //! Windows input planning, recipient checks, and the held-key release lane.
 
 use super::{desktop_safe, foreground_safe, now_ms, Binding, NativeObserver};
+use crate::app_state::source::ElementHandle;
 use crate::dispatch::{CutoffGate, UnitPosted};
 use crate::platform::blocked_chord::{
     blocked_chord, windows_app_chord_supported, BlockedChordPlatform,
@@ -10,6 +11,7 @@ use crate::platform::process_event::{
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
+use crate::platform::windows::front_focus::{self, known_field, FrontedApp};
 use crate::platform::windows::held_keys::{
     held_after_batch, release_late, release_until_up, SessionKeys, UnlockLooks,
 };
@@ -43,6 +45,15 @@ struct TextLength {
     newline: bool,
 }
 
+/// What one action sends, before anyone knows where it goes.
+pub(super) struct Plan {
+    pieces: Vec<Piece>,
+    text: bool,
+}
+
+/// The pieces of an action together with the focused element they go to. It
+/// can't be made without reading that element with [`read_focus`], which
+/// refuses password fields, and nothing but a sequence can post a key.
 pub(super) struct Sequence {
     pieces: Vec<Piece>,
     focus: InputFocus,
@@ -395,26 +406,44 @@ fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, 
     })
 }
 
-impl Sequence {
-    pub(super) fn prepare(
-        action: &SyntheticAction,
-        target: &Binding,
-        end: Instant,
-    ) -> Result<Self, &'static str> {
+/// Proof that the driver reads the focus itself, in front, before every key.
+/// It holds because of how [`Sequence`] is made, and nothing outside this
+/// module can create one.
+#[derive(Debug, Clone, Copy)]
+pub struct FocusCheckedInFront(());
+
+impl FocusCheckedInFront {
+    pub(in crate::platform::windows) const BY_THE_DRIVER: Self = Self(());
+}
+
+impl Plan {
+    pub(super) fn new(action: &SyntheticAction, desk: bool) -> Result<Self, &'static str> {
         let (pieces, text) = match action {
             SyntheticAction::TypeText { text } => (split_text(text)?, true),
-            SyntheticAction::KeyCombination { key, modifiers } => (
-                vec![chord_piece(*key, *modifiers, target.is_shell_desktop())?],
-                false,
-            ),
+            SyntheticAction::KeyCombination { key, modifiers } => {
+                (vec![chord_piece(*key, *modifiers, desk)?], false)
+            }
             _ => return Err("input_unsupported"),
         };
-        let focus = read_focus(target, text, end)?;
-        if pieces.len() > 1 && focus.caret.is_none() {
+        Ok(Self { pieces, text })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
+    /// Aim at the element that has the focus now.
+    fn aim(self, target: &Binding, end: Instant) -> Result<Sequence, &'static str> {
+        let focus = read_focus(target, self.text, end)?;
+        self.aimed_at(focus)
+    }
+
+    fn aimed_at(self, focus: InputFocus) -> Result<Sequence, &'static str> {
+        if self.pieces.len() > 1 && focus.caret.is_none() {
             return Err("caret_unavailable");
         }
-        Ok(Self {
-            pieces,
+        Ok(Sequence {
+            pieces: self.pieces,
             focus,
             confirmed_caret: None,
             newline_width: None,
@@ -423,11 +452,131 @@ impl Sequence {
             uncertain: None,
         })
     }
+}
 
-    pub(super) fn len(&self) -> usize {
-        self.pieces.len()
+/// The input of one action. An app that is already in front has its focus read
+/// before the first bracket. One that is behind shows none, so it is read
+/// inside the first bracket, before the first key.
+pub(super) struct Input {
+    waiting: Option<Plan>,
+    sequence: Option<Sequence>,
+    /// See [`crate::platform::FrontedDispatchHooks::known_input_fields`].
+    known: Option<Vec<ElementHandle>>,
+    /// The field found in front of an app that was behind.
+    pub(super) found: Option<ElementHandle>,
+}
+
+impl Input {
+    pub(super) fn in_front(
+        plan: Plan,
+        target: &Binding,
+        end: Instant,
+    ) -> Result<Self, &'static str> {
+        Ok(Self {
+            waiting: None,
+            sequence: Some(plan.aim(target, end)?),
+            known: None,
+            found: None,
+        })
     }
 
+    pub(super) fn behind(plan: Plan, known: Option<Vec<ElementHandle>>) -> Self {
+        Self {
+            waiting: Some(plan),
+            sequence: None,
+            known,
+            found: None,
+        }
+    }
+
+    pub(super) fn sent(&self) -> Option<&Sequence> {
+        self.sequence.as_ref()
+    }
+
+    pub(super) fn post(
+        &mut self,
+        index: usize,
+        target: &Binding,
+        observer: &NativeObserver,
+        deadline_ms: u64,
+        cutoff: Option<&CutoffGate>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<UnitPosted, SequencePostFailure> {
+        let bound = PostBound::new(deadline_ms, cutoff, cancelled);
+        if let Some(plan) = self.waiting.take() {
+            let app = InFront {
+                target,
+                observer,
+                bound: &bound,
+                text: plan.text,
+            };
+            let (element, focus) = known_field(&app, self.known.as_deref(), bound.end).map_err(
+                |refusal| match refusal {
+                    front_focus::Refusal::Failed(reason) => failure(reason),
+                    front_focus::Refusal::Cancelled => SequencePostFailure {
+                        refusal: ProcessEventRefusal::Cancelled,
+                        ..failure("cancelled")
+                    },
+                    front_focus::Refusal::NotKnown(element) => {
+                        self.found = Some(element);
+                        failure("focus_not_known")
+                    }
+                },
+            )?;
+            self.found = Some(element);
+            self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
+        }
+        self.sequence
+            .as_mut()
+            .ok_or_else(|| failure("focus_unreadable"))?
+            .deliver(index, target, observer, bound)
+    }
+}
+
+/// The app that has just come forward, for [`known_field`].
+struct InFront<'a> {
+    target: &'a Binding,
+    observer: &'a NativeObserver,
+    bound: &'a PostBound<'a>,
+    text: bool,
+}
+
+impl FrontedApp for InFront<'_> {
+    type Reading = InputFocus;
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fn undisturbed(&self) -> Result<(), front_focus::Refusal> {
+        let failed = |reason| Err(front_focus::Refusal::Failed(reason));
+        if (self.bound.cancelled)() || Instant::now() >= self.bound.end {
+            Err(front_focus::Refusal::Cancelled)
+        } else if let Err(reason) = recipient(self.target, self.bound.deadline) {
+            failed(reason)
+        } else if self.observer.person() || self.observer.touched() {
+            failed("person_active")
+        } else if self.observer.held() {
+            failed("held_input_unconfirmed")
+        } else if self.observer.lost() {
+            failed("observer_lost")
+        } else {
+            Ok(())
+        }
+    }
+    fn focus_window(&self) -> Option<u32> {
+        let (_, thread) = self.target.proof.content_window_and_thread();
+        cerebellum_windows::gui_thread_windows(thread).ok()?.focus
+    }
+    fn read(&self) -> Result<(ElementHandle, InputFocus), &'static str> {
+        let focus = read_focus(self.target, self.text, self.bound.end)?;
+        Ok((focus.element.clone(), focus))
+    }
+}
+
+impl Sequence {
     fn read_same_focus(
         &self,
         target: &Binding,
@@ -446,6 +595,7 @@ pub(super) fn query(target: &Binding, end: Instant) -> bool {
     target.is_foreground(end) && read_focus(target, false, end).is_ok() && target.is_foreground(end)
 }
 
+#[derive(Clone, Copy)]
 struct PostBound<'a> {
     /// When to stop posting, which leaves time to restore the person's window.
     end: Instant,
@@ -455,6 +605,26 @@ struct PostBound<'a> {
     deadline_ms: u64,
     cutoff: Option<&'a CutoffGate>,
     cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<'a> PostBound<'a> {
+    fn new(
+        deadline_ms: u64,
+        cutoff: Option<&'a CutoffGate>,
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
+        let end = cutoff
+            .and_then(CutoffGate::reserve_start)
+            .map_or(deadline, |reserve| reserve.min(deadline));
+        Self {
+            end,
+            deadline,
+            deadline_ms,
+            cutoff,
+            cancelled,
+        }
+    }
 }
 
 fn recipient(target: &Binding, deadline: Instant) -> Result<(), &'static str> {
@@ -468,33 +638,6 @@ fn recipient(target: &Binding, deadline: Instant) -> Result<(), &'static str> {
 }
 
 impl Sequence {
-    pub(super) fn post(
-        &mut self,
-        index: usize,
-        target: &Binding,
-        observer: &NativeObserver,
-        deadline_ms: u64,
-        cutoff: Option<&CutoffGate>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<UnitPosted, SequencePostFailure> {
-        let deadline = Instant::now() + Duration::from_millis(deadline_ms.saturating_sub(now_ms()));
-        let end = cutoff
-            .and_then(CutoffGate::reserve_start)
-            .map_or(deadline, |reserve| reserve.min(deadline));
-        self.deliver(
-            index,
-            target,
-            observer,
-            PostBound {
-                end,
-                deadline,
-                deadline_ms,
-                cutoff,
-                cancelled,
-            },
-        )
-    }
-
     fn deliver(
         &mut self,
         index: usize,
