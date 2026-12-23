@@ -48,6 +48,8 @@ use serde_json::{json, Value};
 use page::{Page, PageQuery, Position};
 pub(crate) use worker::MailWorker;
 
+use crate::mail_threads::RESTART_NEEDED;
+
 /// Mail needs about 2.5 seconds for the facts of this many mails.
 pub(crate) const PAGE_SIZE: usize = 25;
 /// In practice a call mostly runs out of time first.
@@ -79,6 +81,8 @@ pub(crate) enum SourceError {
     NotRunning,
     Deadline,
     Restarted,
+    /// Mail answers no program any more until it is restarted.
+    RestartNeeded,
     OsStatus(i32),
     Internal,
 }
@@ -111,17 +115,21 @@ impl Unavailable {
 }
 
 impl SourceError {
-    /// What the Fonso is told, or None for an error on this side.
+    /// What the Fonso is told, or None for an error on this side and for a Mail
+    /// that has to be restarted, which has an outcome of its own.
     pub(crate) fn unavailable(self) -> Option<Unavailable> {
         match self {
             Self::NotRunning => Some(Unavailable::NotRunning),
             Self::OsStatus(-1743 | -1744) => Some(Unavailable::NotPermitted),
             Self::Deadline | Self::Restarted | Self::OsStatus(-1712) => Some(Unavailable::Timeout),
-            Self::OsStatus(_) | Self::Internal => None,
+            Self::RestartNeeded | Self::OsStatus(_) | Self::Internal => None,
         }
     }
 
     pub(crate) fn reply(self) -> Value {
+        if self == Self::RestartNeeded {
+            return json!({"outcome": RESTART_NEEDED, "message": texts::NO_MORE_ANSWERS});
+        }
         match self.unavailable() {
             Some(unavailable) => json!({
                 "outcome": MAIL_UNAVAILABLE,

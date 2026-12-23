@@ -19,10 +19,13 @@ use std::sync::Arc;
 
 use tokio::{sync::oneshot, time::Instant};
 
-use crate::email_rules::{
-    from_card::NotSaved,
-    matching::{Evaluation, Path, SendScope},
-    ComputerId,
+use crate::{
+    email_rules::{
+        from_card::NotSaved,
+        matching::{Evaluation, Path, SendScope},
+        ComputerId,
+    },
+    mail_threads::RESTART_NEEDED,
 };
 
 use super::{
@@ -77,9 +80,10 @@ impl Services {
 }
 
 /// Mail's own refusal names why the rule wasn't saved, but the outcome is that
-/// it wasn't.
+/// it wasn't. Not so for a call without time or a Mail that has to be restarted:
+/// both say what to do, whether or not a rule was to be saved.
 fn not_saved(why: Refusal) -> Refusal {
-    if why.code == "expired" {
+    if matches!(why.code, "expired" | RESTART_NEEDED) {
         return why;
     }
     Refusal {
@@ -98,6 +102,9 @@ impl BeforeMake {
     /// Read Mail's accounts once more and wait until the rule is saved.
     pub(super) fn wait<A: Adapter, K: Kind>(self, work: &mut Work<A, K>) -> Result<(), Refusal> {
         let accounts = work.reread_accounts().map_err(not_saved)?;
+        // Now and not after the save: no rule may be saved for an email that
+        // can't be made.
+        work.check_can_make()?;
         work.check_time_for_make()?;
         let _ = self.accounts.send(accounts);
         // `Save::run` has the reason when it isn't.

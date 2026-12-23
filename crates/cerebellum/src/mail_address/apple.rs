@@ -11,9 +11,10 @@ mod tests;
 mod text;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashMap},
     sync::{atomic::AtomicU64, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cerebellum_ability::items::Address;
@@ -28,6 +29,7 @@ use super::{
     page::{Direction, Entry, Page, PageQuery},
     Details, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
 };
+use crate::mail_threads::Threads;
 
 #[cfg(target_os = "macos")]
 pub(super) use native::Native;
@@ -74,6 +76,10 @@ const ORIGINAL: &[Fact] = &[
 ];
 /// What Mail calls an attachment that has no name.
 const UNNAMED_ATTACHMENT: &str = "Mail Attachment";
+/// Kept free at the end of a question. An event can wait for its answer as long
+/// as the question has time, and what its silence means has to reach the caller
+/// before that time is over.
+const ANSWER_RESERVE: Duration = Duration::from_millis(100);
 /// The most mails received in one second that are asked for their Message-ID.
 const SAME_SECOND: usize = 10;
 
@@ -114,6 +120,8 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// Of the page read last, for the `details` question that follows it.
     page: HashMap<(Inbox, u64), Fixed>,
     pause: Pause,
+    /// The run of Mail that was silent because it answers no program any more.
+    used_up: Option<R::Process>,
 }
 
 impl<R: RawMail> AppleMail<R> {
@@ -125,6 +133,7 @@ impl<R: RawMail> AppleMail<R> {
             inboxes: BTreeMap::new(),
             page: HashMap::new(),
             pause: Pause::new(pauses),
+            used_up: None,
         }
     }
 
@@ -134,10 +143,21 @@ impl<R: RawMail> AppleMail<R> {
         deadline: Instant,
         ask: impl FnOnce(&mut Self, &Asking<'_, R>) -> Result<T, SourceError>,
     ) -> Result<T, SourceError> {
-        if self.pause.holds(Instant::now()) {
-            return Err(SourceError::Deadline);
-        }
         let raw = Arc::clone(&self.raw);
+        let used_up = |mail: R::Process| raw.worker_threads(mail).is_some_and(Threads::used_up);
+        if self.pause.holds(Instant::now()) {
+            // It was only slow when the pause began, but may not be any more.
+            // The pause ends then: Mail works on nothing that it could be left
+            // alone for, and once the person has restarted it, it answers.
+            return match raw.process(deadline) {
+                Ok(mail) if used_up(mail) => {
+                    self.pause.answered();
+                    self.used_up = Some(mail);
+                    Err(SourceError::RestartNeeded)
+                }
+                _ => Err(SourceError::Deadline),
+            };
+        }
         let mail = raw.process(deadline).map_err(|error| match error {
             EventError::NotRunning => SourceError::NotRunning,
             EventError::Restarted | EventError::Gone => SourceError::Restarted,
@@ -150,13 +170,23 @@ impl<R: RawMail> AppleMail<R> {
             self.inboxes.clear();
             self.page.clear();
         }
+        // Another event to it would only cost the time until it isn't answered.
+        if self.used_up == Some(mail) && used_up(mail) {
+            return Err(SourceError::RestartNeeded);
+        }
+        self.used_up = None;
         let asking = Asking {
             raw: &*raw,
             mail,
-            deadline,
+            deadline: deadline.checked_sub(ANSWER_RESERVE).unwrap_or(deadline),
+            unanswered: Cell::new(false),
         };
         let answer = ask(self, &asking);
         match answer {
+            Err(_) if asking.unanswered.get() && used_up(mail) => {
+                self.used_up = Some(mail);
+                return Err(SourceError::RestartNeeded);
+            }
             Ok(_) => self.pause.answered(),
             Err(SourceError::Deadline | SourceError::OsStatus(-1743 | -1744)) => {}
             // A Mail that quits doesn't answer either, and then there is no

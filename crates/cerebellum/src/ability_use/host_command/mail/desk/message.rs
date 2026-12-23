@@ -92,6 +92,10 @@ impl Adapter for Logged {
         self.native.text_lock()
     }
 
+    fn worker_threads(&mut self, deadline: Instant) -> Option<Threads> {
+        self.native.worker_threads(deadline)
+    }
+
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         self.log("read the accounts", time, |mail, time| mail.accounts(time))
     }
@@ -311,10 +315,11 @@ impl CommandMessage {
     /// Read the accounts, make the message with its text and read it back.
     pub fn build(&mut self) -> Result<(), String> {
         let work = &mut self.work;
+        work.check_can_make().map_err(why)?;
         let accounts = work.reread_accounts().map_err(why)?;
         let sender = Sender::resolve(&accounts, work.draft.from()).map_err(why)?;
         let sender = self.sender.insert(sender);
-        work.make_and_set(sender, || Ok(()), |_| Ok(()), || Ok(()))
+        work.make_and_set(sender, || Ok(()), Work::check_can_make, || Ok(()))
             .and_then(|()| work.read_back(sender))
             .map_err(why)
     }

@@ -161,6 +161,7 @@ mod mail_leftovers;
 mod mail_replies;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 mod mail_rule_save;
+mod mail_threads;
 pub mod management;
 mod management_bounds;
 pub mod manifest;

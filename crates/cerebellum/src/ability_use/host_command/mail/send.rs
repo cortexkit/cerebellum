@@ -24,6 +24,7 @@ use crate::{
         },
         ComputerId, Store,
     },
+    mail_threads::BETWEEN_READINGS,
     management::ManagementPlane,
 };
 
@@ -275,7 +276,8 @@ fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
     // the last look at the message's signature and the account read before the
     // commit may use their full event budgets.
     let fields = A::EVENT_TIMEOUT * (2 + recipients as u32);
-    CLEAN_UP_TIMEOUT
+    BETWEEN_READINGS // of Mail's worker threads
+        + CLEAN_UP_TIMEOUT
         + A::MAKE_TIMEOUT
         + fields.min(FIELDS_TIMEOUT)
         + TEXT_TIMEOUT
@@ -416,10 +418,11 @@ async fn prepare_and_send<R: Request, A: Adapter>(
 #[test]
 fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     use super::{native::Native, NewEmail, ADAPTER_BUDGET};
-    // The account read before filing and every event after approval must fit
-    // in the budget.
-    assert!(Native::ACCOUNTS_TIMEOUT + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
-    assert!(Native::ACCOUNTS_TIMEOUT + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
+    // The look at Mail's worker threads and the account read before filing, and
+    // everything after approval, must fit in the budget.
+    let before = BETWEEN_READINGS + Native::ACCOUNTS_TIMEOUT;
+    assert!(before + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
+    assert!(before + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
 }
 
 async fn construct_and_send<A: Adapter, K: Kind>(
@@ -462,7 +465,7 @@ async fn construct_and_send<A: Adapter, K: Kind>(
             .and_then(|_| {
                 work.construct(&prepare_context, &sender, |work| match request {
                     Some(request) => request.wait(work),
-                    None => Ok(()),
+                    None => work.check_can_make(),
                 })
             });
         (work, sender, accounts)
@@ -587,7 +590,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let target = self.message.as_mut().expect("constructed message");
         self.budget
             .event(|time| self.adapter.save_before_send(time, target))
-            .map_err(MailError::refusal)
+            .map_err(|error| self.adapter.refusal(self.budget.deadline, error))
     }
 
     fn send(
