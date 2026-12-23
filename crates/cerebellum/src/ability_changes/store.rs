@@ -4,6 +4,7 @@ use std::sync::{Mutex, MutexGuard};
 use super::{Image, SaveError, Snapshot, Storage};
 
 pub(crate) mod mutations;
+pub(crate) mod reads;
 pub(crate) mod withdrawals;
 
 #[cfg(test)]

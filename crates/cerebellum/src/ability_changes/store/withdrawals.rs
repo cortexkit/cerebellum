@@ -20,7 +20,7 @@ use cerebellum_ability::changes::target::GrantGeneration;
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
-use super::{LockedStore, SaveError};
+use super::{reads::Records, LockedStore, SaveError};
 use crate::{
     ability_changes::image::{Rule, StoredAbility},
     ability_grants::GrantRow,
@@ -114,6 +114,8 @@ pub(super) struct Registry {
     /// running. That removal may not have been confirmed, so the revoke feed is
     /// told about it later. Rule ids are never reused.
     removed_while_running: Mutex<HashSet<String>>,
+    /// What the Fonsos have read while they could make changes.
+    reads: Mutex<Records>,
 }
 
 impl Registry {
@@ -136,9 +138,19 @@ impl Registry {
         Attempt(entry)
     }
 
-    /// Refuse the waiting attempts the withdrawal covers and capture the
-    /// changes already handed over. The caller holds the store lock.
+    pub(super) fn reads(&self) -> MutexGuard<'_, Records> {
+        self.reads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refuse the waiting attempts the withdrawal covers, forget what was read
+    /// under the opt-ins it ends, and capture the changes already handed over.
+    /// The caller holds the store lock.
     pub(super) fn withdraw(&self, scope: Scope<'_>, drain: &mut Drain) {
+        match scope {
+            Scope::Pairs(pairs) => self.reads().forget(pairs),
+            Scope::All => self.reads().forget_all(),
+            Scope::Rule(_) => {}
+        }
         let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         for entry in entries.iter().filter_map(Weak::upgrade) {
             if !entry.covered_by(scope) {
