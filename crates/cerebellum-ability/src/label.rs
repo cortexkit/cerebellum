@@ -13,6 +13,8 @@
 
 mod marks;
 
+pub use marks::without_stray_marks;
+
 pub const MAX_LABEL_BYTES: usize = 200;
 
 /// The longest application name put on a card. It is well below

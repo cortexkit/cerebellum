@@ -10,7 +10,7 @@
 ///
 /// `line` must hold no invisible character: one of them would count as what the
 /// mark stands on.
-pub(super) fn without_stray_marks(line: &str) -> String {
+pub fn without_stray_marks(line: &str) -> String {
     let mut carries = false;
     line.chars()
         .filter(|&c| {
