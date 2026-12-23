@@ -52,8 +52,8 @@ impl From<NavigationDriveError> for CaptureDriveError {
 /// The state of a browser that failed a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trouble {
-    /// The process is gone. On Windows and Linux, closing the window does
-    /// that too, so this doesn't say which of the two happened.
+    /// The process is gone. Closing its last window can end Chrome too, so
+    /// this doesn't say which of the two happened.
     BrowserEnded,
     /// The browser runs, but the window with the sign-in page is gone.
     WindowClosed,
@@ -159,7 +159,9 @@ impl PresentFailure {
         json!({"stage": "present", "message": message, "remedy": remedy})
     }
 
-    /// `None` keeps the journal record the foreground refusal always had.
+    /// The kind of failure as the journal's outcome text names it. `None` for
+    /// a window Windows kept in the background: the browser did its part, so
+    /// that record names only the refusal.
     pub(super) fn kind(self) -> Option<&'static str> {
         match self {
             Self::Browser(trouble) => Some(trouble.kind()),
