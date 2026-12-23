@@ -26,11 +26,12 @@ async fn an_automations_checks_match_the_recorded_samples() {
     let clock = rig.set_mail_notice_clock(NINE_MS);
     rig.declare_flow_reader();
     // Mail that came one minute after the check before.
-    let receive = |numbers: std::ops::RangeInclusive<u64>| {
+    let receive = |numbers: Vec<u64>| {
         let since = clock.fetch_add(FIVE_MINUTES_MS, Ordering::Relaxed);
         let second = (since / 1_000) as i64 + 60;
         rig.mail.replace(
             numbers
+                .into_iter()
                 .map(|number| Message::new("account-a", number, second, ADDRESS))
                 .collect(),
         );
@@ -38,16 +39,16 @@ async fn an_automations_checks_match_the_recorded_samples() {
     let from = |reply: &Value| json!({"cursor": reply["cursor"]});
     let found = |reply: &Value| (reply["count"].as_u64(), reply["more"].as_bool());
 
-    receive(1..=0);
+    receive(vec![]);
     let first = rig.sampled("first", json!({})).await;
     assert_eq!(found(&first), (Some(0), Some(false)));
-    receive(1..=0);
+    receive(vec![]);
     let none = rig.sampled("nothing-new", from(&first)).await;
     assert_eq!(found(&none), (Some(0), Some(false)));
-    receive(1..=2);
+    receive(vec![1, 2]);
     let two = rig.sampled("two-new", from(&none)).await;
     assert_eq!(found(&two), (Some(2), Some(false)));
-    receive(11..=61);
+    receive((11..=61).collect());
     let more = rig.sampled("more", from(&two)).await;
     assert_eq!(found(&more), (Some(50), Some(true)));
     let rest = rig.sampled("rest", from(&more)).await;
