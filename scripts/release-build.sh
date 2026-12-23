@@ -381,6 +381,15 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # (crates/cerebellum/app_commands_review.rs).
 # The app commands binding line goes directly below this line.
 
+# Notices about macOS's permission windows: one accessibility observer on
+# Apple's UserNotificationCenter, which the module starts when it isn't there,
+# one notice to the person's phone while nobody is at the Mac, the setting
+# computer_use.permission_notices, and the operation macos.permission_windows.
+# The key is deliberately UNSET until SUBC has reviewed this part and names the
+# reviewed commit. A build without it has none of these. build.rs accepts this
+# form:
+#   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
+
 # When a new identifier is added, leave it UNSET here until its review exists,
 # rather than filling it with a placeholder. The gate rejects "placeholder",
 # "tbd" and "unknown" outright, so a stand-in fails louder than absence -- but

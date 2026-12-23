@@ -53,6 +53,7 @@ fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
+    bind_permission_notice_review();
     let mac_reviews = MacReviewRevisions {
         readers: review_env(READERS_REVIEW_KEY),
         picture: review_env(picture_text_review::KEY),
@@ -565,6 +566,29 @@ fn check_ability_package_host_review(
 mod tests {
     use super::app_commands_fixture;
     use super::check_ability_package_host_review as check;
+    use super::permission_notice_reviewed;
+
+    #[test]
+    fn only_a_well_formed_key_switches_the_permission_notices_on() {
+        let reviewed = "permission-notice-review/v1@0123abc";
+        for release in [false, true] {
+            assert_eq!(permission_notice_reviewed("", release), Ok(false));
+            assert_eq!(permission_notice_reviewed(reviewed, release), Ok(true));
+            for mistyped in [
+                "x",
+                "permission-notice-review/v1@",
+                "permission-notice-review/v2@0123abc",
+                " ",
+            ] {
+                assert!(permission_notice_reviewed(mistyped, release).is_err());
+            }
+        }
+        assert_eq!(
+            permission_notice_reviewed("permission-notice-ci", false),
+            Ok(true)
+        );
+        assert!(permission_notice_reviewed("permission-notice-ci", true).is_err());
+    }
 
     #[test]
     fn app_commands_fixture_is_disabled_in_release() {
@@ -603,6 +627,43 @@ fn bind_takeover_timed_approval_review() {
             "{KEY}=takeover-timed-approval-ci is for CI tests only and must not be used in a release build"
         );
         println!("cargo:rustc-cfg=takeover_timed_approval_reviewed");
+    }
+}
+
+/// The watch for macOS's permission windows. Without the key a build has no
+/// observer, setting or operation for it.
+fn bind_permission_notice_review() {
+    const KEY: &str = "CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION";
+    println!("cargo:rustc-check-cfg=cfg(permission_notice_reviewed)");
+    let revision = review_env(KEY).unwrap_or_default();
+    match permission_notice_reviewed(
+        &revision,
+        std::env::var("PROFILE").as_deref() == Ok("release"),
+    ) {
+        Ok(true) => println!("cargo:rustc-cfg=permission_notice_reviewed"),
+        Ok(false) => {}
+        Err(message) => panic!("{KEY}: {message}"),
+    }
+}
+
+/// A mistyped key must stop the build, not quietly ship without the part it
+/// was meant to switch on. release-build.sh checks that the commit exists and
+/// is an ancestor of the build.
+fn permission_notice_reviewed(revision: &str, release: bool) -> Result<bool, &'static str> {
+    match revision {
+        "" => Ok(false),
+        "permission-notice-ci" if release => {
+            Err("permission-notice-ci is for tests only and must not be used in a release build")
+        }
+        "permission-notice-ci" => Ok(true),
+        _ => revision
+            .strip_prefix("permission-notice-review/v1@")
+            .filter(|sha| {
+                (7..=40).contains(&sha.len())
+                    && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            .map(|_| true)
+            .ok_or("must have the form permission-notice-review/v1@<7–40 lowercase hex digits>"),
     }
 }
 

@@ -201,6 +201,17 @@ pub use input::{detached_event_source_for_test, DetachedEventSourceGuard};
 // host; the calls into the private framework are macOS-only.
 #[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
 mod skylight;
+// The rule for which text of a window is read has no system calls, so its tests
+// run on every host.
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
+mod permission_window;
+#[cfg(all(target_os = "macos", feature = "computer-use", feature = "desk-probe"))]
+pub use permission_window::permission_window_count_for_probe;
+#[cfg(all(target_os = "macos", feature = "computer-use"))]
+pub use permission_window::{
+    permission_sentences, permission_window_process, preferred_languages, watch_permission_windows,
+    PermissionSentence, PermissionWindowEvent, PermissionWindowWatch, PERMISSION_WINDOW_AGENT,
+};
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod window_follow;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]

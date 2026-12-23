@@ -493,6 +493,8 @@ impl Planes {
             scopes: Arc::new(scope_watch::ScopeRevocation::default()),
             #[cfg(test)]
             consent_test: None,
+            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+            permission_notices: Arc::default(),
         };
         // Queries count the labels activated moves made effective, which the
         // move checkpoint holds: read them before the first query. If the
@@ -558,6 +560,8 @@ impl Clone for Planes {
             catalog: self.catalog.clone(),
             deleted_fonsos: Arc::clone(&self.deleted_fonsos),
             permission_setup: Arc::clone(&self.permission_setup),
+            #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+            permission_notices: Arc::clone(&self.permission_notices),
             image_handles: Arc::clone(&self.image_handles),
             signed_in: Arc::clone(&self.signed_in),
             cancellations: self.cancellations.clone(),

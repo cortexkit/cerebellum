@@ -5,6 +5,12 @@ pub(crate) mod browser_detect;
 pub(crate) mod email;
 pub(crate) mod operator_confirmation;
 mod permission_status;
+#[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
+#[cfg_attr(
+    not(permission_notice_reviewed),
+    allow(dead_code, reason = "only the tests call it without the review key")
+)]
+mod permission_windows;
 
 /// Whether the management dispatcher has an explicit arm for this operation.
 pub fn dispatchable_management_operation(name: &str) -> bool {
@@ -16,6 +22,7 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || email::is_operation(name)
         || name == management::DETECT_BROWSER
         || name == permission_status::METHOD
+        || is_permission_windows(name)
         || matches!(
             name,
             management::OPEN_TARGET
@@ -34,6 +41,18 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         )
         || (matches!(name, management::PRESENT | management::RESUME)
             && browser::has_wire_dispatch_route(name))
+}
+
+/// Whether this build serves the list of open permission windows, and `name`
+/// asks for it.
+fn is_permission_windows(name: &str) -> bool {
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    return name == permission_windows::METHOD;
+    #[cfg(not(all(permission_notice_reviewed, any(target_os = "macos", test))))]
+    {
+        let _ = name;
+        false
+    }
 }
 
 /// The request fields of the standing-grant operations, checked in one
@@ -268,6 +287,11 @@ pub(super) async fn handle_management_request_observed(
     }
     if method == Some(permission_status::METHOD) {
         return Box::pin(permission_status::serve(&frame, writer, facts, planes)).await;
+    }
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    if method == Some(permission_windows::METHOD) {
+        let questions = planes.permission_notices.open_questions();
+        return permission_windows::serve(&frame, writer, facts, &questions).await;
     }
     // Older clients may still send origin with a retired ability request.
     // Report the retired method rather than rejecting its request fields.

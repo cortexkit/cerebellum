@@ -167,6 +167,9 @@ mod open_app_history;
 pub mod outlook_guard;
 mod permission_cards;
 mod permission_files;
+#[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
+#[cfg_attr(test, allow(dead_code, reason = "no test watches the real Mac"))]
+mod permission_notice;
 mod permission_scope;
 mod permission_setup;
 #[cfg(target_os = "macos")]
@@ -3086,6 +3089,8 @@ pub struct Planes {
     catalog: Option<Arc<ability_catalog::Consumer>>,
     deleted_fonsos: Arc<deleted_fonso::Ended>,
     permission_setup: Arc<permission_setup::Signals>,
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    permission_notices: Arc<permission_notice::PermissionNotices>,
     #[cfg(test)]
     route_test_handler: Option<RouteTestHandler>,
     /// A cursor coordinator for the frame loop's end signals, on every
