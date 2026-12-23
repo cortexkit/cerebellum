@@ -895,7 +895,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
         assert!(reply["remedy"]
             .as_str()
             .unwrap()
-            .contains("download was blocked"));
+            .contains("Downloads aren't allowed"));
         assert!(reply["lifecycle"]["events"]
             .as_array()
             .unwrap()
@@ -907,7 +907,7 @@ async fn an_attachment_click_is_blocked_without_writing_downloads_even_after_rel
         assert!(navigated["remedy"]
             .as_str()
             .unwrap()
-            .contains("download was blocked"));
+            .contains("Downloads aren't allowed"));
         assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
         let commands = commands.lock().unwrap();
         let deny = commands
