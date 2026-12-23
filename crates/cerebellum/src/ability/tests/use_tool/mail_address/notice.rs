@@ -194,7 +194,7 @@ fn the_tool_and_its_capability_are_declared_exactly_where_the_ability_is_offered
         serde_json::from_slice(host_builtin(MAIL_ADDRESS).unwrap().manifest).unwrap();
     let operations = ability["operations"].as_array().unwrap();
     let names: Vec<_> = operations.iter().map(|op| op["name"].clone()).collect();
-    assert_eq!(names, ["messages.list", "messages.get"]);
+    assert_eq!(names, ["messages.list", "messages.get", "messages.reply"]);
 }
 
 #[tokio::test]

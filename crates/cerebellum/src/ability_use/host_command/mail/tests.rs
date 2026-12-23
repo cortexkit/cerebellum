@@ -107,6 +107,7 @@ pub(crate) enum Change {
     NoSignature,
     Subject,
     /// Mail keeps the sender it chose itself, without an error.
+    #[cfg(mail_address_reviewed)]
     KeepsSender,
     SenderDisplayName,
     LostReply,
@@ -511,9 +512,11 @@ impl Adapter for Driver {
             Set::Sender(value) => {
                 let change = self.event(SetSender, time, Some(target.id))?;
                 *self.fake.sender.lock().unwrap() = Some(value.into());
-                if !matches!(change, Some(Change::KeepsSender)) {
-                    target.data.sender = value.into();
+                #[cfg(mail_address_reviewed)]
+                if matches!(change, Some(Change::KeepsSender)) {
+                    return Ok(());
                 }
+                target.data.sender = value.into();
                 return failure(change);
             }
             Set::Subject(value) => {

@@ -60,9 +60,9 @@ async fn mail_address_review_key_controls_listing_and_lookup_without_touching_ro
             assert_eq!(command["namespace"], "mail_address");
             assert_eq!(
                 command["operations"],
-                json!(["messages.list", "messages.get"])
+                json!(["messages.list", "messages.get", "messages.reply"])
             );
-            assert_eq!(command["acts"], false);
+            assert_eq!(command["acts"], true);
             let guides = call(&f.planes, GUIDES, json!({"agent_id": AGENT})).await;
             let guide = guides["result"]["guides"]
                 .as_array()
@@ -79,7 +79,7 @@ async fn mail_address_review_key_controls_listing_and_lookup_without_touching_ro
             assert_eq!(used["outcome"], "ability_unknown_action", "{used}");
             assert_eq!(
                 used["detail"]["operations"],
-                json!(["messages.list", "messages.get"])
+                json!(["messages.list", "messages.get", "messages.reply"])
             );
             assert_eq!(
                 f.store().snapshot(AGENT, MAIL_ADDRESS).unwrap().row,
