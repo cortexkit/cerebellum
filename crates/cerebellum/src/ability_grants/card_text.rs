@@ -7,6 +7,7 @@ use std::{
 };
 
 use cerebellum_ability::{
+    app_command::AppCommand,
     label::{clean_app_description, clean_label, cut_label, is_address_label, MAX_LABEL_BYTES},
     page::ScopeChoice,
     tokens::ScopeCheck,
@@ -52,11 +53,19 @@ pub fn specific_picks_line(ability_title: &str) -> String {
     format!("To choose specific people instead, turn {ability_title} on in Abilities.")
 }
 
+/// What a Photoshop card adds below its usual lines: what the ability does, and
+/// the question macOS asks the first time a command reaches Photoshop.
+pub(crate) const PHOTOSHOP_LINES: [&str; 2] = [
+    "Saves an open Photoshop document as a picture in Pictures › Alfonso.",
+    "macOS asks once whether Browser and Computer Use may control Photoshop.",
+];
+
 pub(super) enum SectionKind {
     Apps,
     Sites,
     Store(Token),
-    AppCommands,
+    /// The section's commands all belong to one app: this one's.
+    AppCommands(AppCommand),
 }
 
 pub(super) struct SectionText {
@@ -69,7 +78,12 @@ impl SectionKind {
         let (label, item_noun) = match self {
             Self::Apps => ("Apps it may use", "app"),
             Self::Sites => ("Sites it may open", "site"),
-            Self::AppCommands => ("Apple Mail commands", "command"),
+            Self::AppCommands(AppCommand::MailCreateDraft | AppCommand::MailSend) => {
+                ("Apple Mail commands", "command")
+            }
+            Self::AppCommands(AppCommand::PhotoshopDocuments | AppCommand::PhotoshopExport) => {
+                ("Photoshop commands", "command")
+            }
             Self::Store(Token::Calendar) => ("Calendars it may read", "calendar"),
             Self::Store(Token::Reminders) => ("Reminder lists it may read", "reminder list"),
             Self::Store(Token::Contacts) => ("Contact groups it may read", "contact group"),

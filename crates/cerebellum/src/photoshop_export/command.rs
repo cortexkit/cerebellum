@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use cerebellum_ability::app_command::{PhotoshopExport, PhotoshopFormat};
+use cerebellum_ability::app_command::{AppCommand, PhotoshopExport, PhotoshopFormat};
 use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
@@ -26,6 +26,7 @@ use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use super::{
     file::{remove_leftovers, FileRefusal, PictureKind, PrivateFolder, PublishedPicture},
     names::{picture_file_names, NameSource},
+    texts,
 };
 use crate::{
     ability_grants::GuardRefusal, ability_use::host_command::Context,
@@ -38,10 +39,6 @@ const MAX_NAME_CHARS: usize = 255;
 const DOCUMENT_NOT_OPEN: &str = "document_not_open";
 const EXPIRED: &str = "expired";
 const INTERNAL_ERROR: &str = "internal_error";
-
-/// Provisional wording, which still needs the product owner's approval.
-const MAY_BE_SAVED: &str =
-    "The picture may be in Pictures › Alfonso. Look there before exporting again.";
 
 /// One export's right to mark its call as committed. It can be used once.
 ///
@@ -240,7 +237,7 @@ pub(crate) enum Answer {
     Exported(PublishedPicture),
     /// The export was lost after it had committed.
     Uncertain,
-    Refused(Refusal),
+    Refused(AppCommand, Refusal),
 }
 
 impl Answer {
@@ -248,7 +245,7 @@ impl Answer {
         match self {
             Self::Documents(_) | Self::Exported(_) => "ok",
             Self::Uncertain => "uncertain",
-            Self::Refused(refusal) => refusal.code,
+            Self::Refused(_, refusal) => refusal.code,
         }
     }
 
@@ -278,12 +275,15 @@ impl Answer {
                 json!({
                     "result": {"status": self.code()},
                     "effect_status": "effect_indeterminate",
-                    "message": MAY_BE_SAVED,
+                    "message": texts::MAY_BE_SAVED,
                 }),
                 false,
             ),
-            Self::Refused(refusal) => {
+            Self::Refused(command, refusal) => {
                 let mut reply = json!({"outcome": refusal.code});
+                if let Some(sentence) = texts::refusal(*command, refusal.code) {
+                    reply["message"] = json!(sentence);
+                }
                 if let Some(number) = refusal.error {
                     reply["error"] = json!(number);
                 }
@@ -337,11 +337,9 @@ pub(crate) async fn documents<P: Photoshop>(
 ) -> Answer {
     let deadline = deadline(&context, time);
     on_own_thread(
+        AppCommand::PhotoshopDocuments,
         Arc::clone(&context.mark_right),
-        move || match list_documents(&context, deadline, find) {
-            Ok(documents) => Answer::Documents(documents),
-            Err(refusal) => Answer::Refused(refusal),
-        },
+        move || list_documents(&context, deadline, find).map(Answer::Documents),
     )
     .await
 }
@@ -353,14 +351,14 @@ pub(crate) async fn export<P: Photoshop>(
     surroundings: Surroundings,
     find: impl FnOnce(Instant) -> Result<P, RequestError> + Send + 'static,
 ) -> Answer {
+    const COMMAND: AppCommand = AppCommand::PhotoshopExport;
     let deadline = deadline(&context, surroundings.time);
     let turn = match wait_for_turn(&context, &surroundings.turn, deadline).await {
         Ok(turn) => turn,
-        Err(refusal) => return Answer::Refused(refusal),
+        Err(refusal) => return Answer::Refused(COMMAND, refusal),
     };
-    on_own_thread(Arc::clone(&context.mark_right), move || {
-        let answer = save_picture(&context, &request, &surroundings, deadline, find)
-            .unwrap_or_else(Answer::Refused);
+    on_own_thread(COMMAND, Arc::clone(&context.mark_right), move || {
+        let answer = save_picture(&context, &request, &surroundings, deadline, find);
         // Given back only here, when all file work has ended. A caller that has
         // gone doesn't change that.
         drop(turn);
@@ -383,8 +381,9 @@ fn deadline(context: &Context, time: Duration) -> Instant {
 /// If the thread is lost, or this future is dropped before it answers, the
 /// thread can no longer commit.
 async fn on_own_thread(
+    command: AppCommand,
     right: Arc<MarkRight>,
-    work: impl FnOnce() -> Answer + Send + 'static,
+    work: impl FnOnce() -> Result<Answer, Refusal> + Send + 'static,
 ) -> Answer {
     /// The future is dropped when the module ends or the worker panics.
     struct TakeAway(Arc<MarkRight>);
@@ -405,13 +404,11 @@ async fn on_own_thread(
         Ok(_) => answered.await.ok(),
         Err(_) => None,
     };
-    answer.unwrap_or_else(|| {
-        if right.0.take_away() {
-            Answer::Refused(Refusal::new(INTERNAL_ERROR))
-        } else {
-            Answer::Uncertain
-        }
-    })
+    match answer {
+        Some(answer) => answer.unwrap_or_else(|refusal| Answer::Refused(command, refusal)),
+        None if right.0.take_away() => Answer::Refused(command, Refusal::new(INTERNAL_ERROR)),
+        None => Answer::Uncertain,
+    }
 }
 
 async fn wait_for_turn(
@@ -756,7 +753,7 @@ mod native {
 
     pub(crate) async fn export(context: Context, request: PhotoshopExport) -> Answer {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-            return Answer::Refused(FileRefusal::NotSaved.into());
+            return Answer::Refused(AppCommand::PhotoshopExport, FileRefusal::NotSaved.into());
         };
         let surroundings = Surroundings {
             temporary: std::env::temp_dir(),
@@ -910,7 +907,7 @@ mod tests {
             let members: &[&str] = match answer {
                 Answer::Exported(_) => &["bytes", "file", "height", "width"],
                 Answer::Uncertain => &["status"],
-                Answer::Documents(_) | Answer::Refused(_) => unreachable!(),
+                Answer::Documents(_) | Answer::Refused(..) => unreachable!(),
             };
             let (reply, refused) = answer.reply();
             assert!(!refused);

@@ -147,6 +147,18 @@ impl OfferedPicks {
             })
     }
 
+    /// Whether commands for Photoshop are offered, which only macOS does.
+    pub(crate) fn commands_photoshop(&self) -> bool {
+        self.targets
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|target| {
+                matches!(target, Target::AppCommand(declared)
+                    if declared.matches(AppCommand::PhotoshopDocuments)
+                        || declared.matches(AppCommand::PhotoshopExport))
+            })
+    }
+
     /// Preselect nothing in the sections of `tokens`. Used for scopes a saved
     /// grant already named: the person picks there, rather than starting from
     /// a default such as "All chats".
@@ -345,7 +357,7 @@ impl Sections {
         let (key, kind, max) = match section_kind {
             SectionKind::Apps => ("apps", "ability.apps".into(), options.len()),
             SectionKind::Sites => ("sites", "ability.sites".into(), options.len()),
-            SectionKind::AppCommands => {
+            SectionKind::AppCommands(_) => {
                 ("app_commands", "ability.app_commands".into(), options.len())
             }
             SectionKind::Store(token) => {
@@ -538,6 +550,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         }
     }
     let mut commands = Vec::new();
+    let mut last = None;
     for declaration in &reach.app_commands {
         let Some(command) = AppCommand::ALL
             .into_iter()
@@ -545,6 +558,7 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         else {
             return Err(PickError::NothingToPick);
         };
+        last = Some(command);
         let label = match command {
             AppCommand::MailCreateDraft => "Create a draft email in Mail",
             AppCommand::MailSend => "Send an email in Mail",
@@ -567,8 +581,16 @@ pub(crate) async fn build<F: Future<Output = Result<Vec<ScopeChoice>, PickError>
         min: commands.len(),
         ..SectionShape::default()
     };
-    if !sections.add(SectionKind::AppCommands, shape, commands.into_iter()) {
-        return Err(PickError::NothingToPick);
+    // Only built-in abilities name commands, and each keeps to one app, so any
+    // of the commands gives the section its heading.
+    if let Some(command) = last {
+        if !sections.add(
+            SectionKind::AppCommands(command),
+            shape,
+            commands.into_iter(),
+        ) {
+            return Err(PickError::NothingToPick);
+        }
     }
     sections.finish()
 }

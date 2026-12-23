@@ -1,1 +1,53 @@
+//! Every sentence a caller reads about the two Photoshop commands. The wording
+//! is provisional: the product owner still has to approve it.
+//!
+//! None of it comes from Photoshop, and none of it names a document or a path.
 
+#![cfg_attr(
+    not(any(target_os = "macos", all(test, unix, photoshop_export_reviewed))),
+    allow(dead_code, reason = "a build without the two commands needs no texts")
+)]
+
+use cerebellum_ability::app_command::AppCommand;
+
+use crate::email_rules::automation_permission_remedy;
+
+/// The export was lost after it had committed.
+pub(super) const MAY_BE_SAVED: &str =
+    "The picture may be in Pictures › Alfonso. Look there before exporting again.";
+
+/// The sentence for a refused `command`. There is none for a code that every
+/// ability can answer with, such as `cancelled` or `withdrawn`.
+pub(super) fn refusal(command: AppCommand, code: &str) -> Option<&'static str> {
+    let documents = command == AppCommand::PhotoshopDocuments;
+    Some(match code {
+        "photoshop_not_running" => "Photoshop isn't open. Open it and the document first.",
+        "photoshop_several_copies" => {
+            "Two copies of Photoshop are open. Ask the person to close one."
+        }
+        "photoshop_identity_refused" => {
+            "The open Photoshop couldn't be verified, so it wasn't asked."
+        }
+        "photoshop_restarted" => "Photoshop was closed or restarted. List the documents again.",
+        "document_not_open" => "That document isn't open anymore. List the documents again.",
+        "photoshop_busy" => {
+            "Photoshop is busy. It may be showing a dialog. Look at it, then try again."
+        }
+        "export_waiting" => "Another export is still running. Try again later.",
+        "expired" if documents => "Photoshop didn't finish in time.",
+        "expired" => "Photoshop didn't finish in time. No picture was saved.",
+        "export_several_files" => {
+            "This document exports as several files. Use Photoshop's own export instead."
+        }
+        "export_too_large" => "The picture is larger than 200 MiB. No picture was saved.",
+        "export_invalid" => "Photoshop didn't produce a usable picture. No picture was saved.",
+        "photoshop_failed" if documents => "Photoshop couldn't list its open documents.",
+        "photoshop_failed" => "Photoshop couldn't export this document.",
+        "export_names_taken" => {
+            "Pictures › Alfonso already has too many pictures with this name. Choose another name."
+        }
+        "picture_not_saved" => "The picture couldn't be saved to Pictures › Alfonso.",
+        "automation_permission_required" => automation_permission_remedy!("Photoshop"),
+        _ => return None,
+    })
+}

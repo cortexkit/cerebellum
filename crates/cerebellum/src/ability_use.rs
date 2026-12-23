@@ -7,7 +7,10 @@ mod values;
 
 use std::sync::{atomic::AtomicBool, Arc};
 
-use cerebellum_ability::{app_command::AppCommand, package::Package};
+use cerebellum_ability::{
+    app_command::{AppCommand, CommandArgs, PhotoshopFormat},
+    package::Package,
+};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
@@ -403,7 +406,12 @@ impl Call<'_> {
                 .original
                 .filter(|_| self.arbitrated)
                 .ok_or_else(|| refusal("internal_error"))?;
-            values::prepare_host_command(command, original, self.ingress.key, self.deadline)?
+            let prepared =
+                values::prepare_host_command(command, original, self.ingress.key, self.deadline)?;
+            if let values::PreparedInput::HostCommand(_, args) = &prepared {
+                audit.format = picture_format(args);
+            }
+            prepared
         } else {
             values::prepare(package, operation, request.input, self.deadline)?
         };
@@ -685,6 +693,19 @@ fn operation_names(package: &Package) -> Vec<&Value> {
         .collect()
 }
 
+/// The picture format a command asks for, as its own input names it.
+fn picture_format(args: &CommandArgs) -> Option<&'static str> {
+    match args {
+        CommandArgs::PhotoshopExport(export) => Some(match export.format() {
+            PhotoshopFormat::Png => "png",
+            PhotoshopFormat::Jpeg { .. } => "jpeg",
+        }),
+        CommandArgs::PhotoshopDocuments
+        | CommandArgs::MailCreateDraft(_)
+        | CommandArgs::MailSend(_) => None,
+    }
+}
+
 #[derive(Default)]
 struct Audit {
     // Keep the installed copy held through audit and reply, not just guest execution.
@@ -692,6 +713,7 @@ struct Audit {
     resolved: Option<Value>,
     operation: Option<String>,
     command: Option<AppCommand>,
+    format: Option<&'static str>,
     worker_owns: bool,
     progress: Progress,
     /// Set once a covering grant is found and the ability is about to run.
@@ -732,6 +754,9 @@ impl Audit {
         }
         if let Some(command) = self.command {
             detail["command"] = json!(command.spec().command);
+        }
+        if let Some(format) = self.format {
+            detail["format"] = json!(format);
         }
         if let Some(review_id) = &self.review_id {
             detail["review_id"] = json!(review_id);
