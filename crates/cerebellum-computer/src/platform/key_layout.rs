@@ -9,9 +9,7 @@
 //! The refusal of a session-ending shortcut looks at the key that is really
 //! sent, not only at its name, for the same reason.
 
-use super::blocked_chord::{
-    blocked_chord, BlockedChord, BlockedChordPlatform, BLOCKED_CHORDS, MENU_FOCUS,
-};
+use super::blocked_chord::{blocked_chord, BlockedChord, BlockedChordPlatform};
 use super::synthetic::{SyntheticKey, SyntheticKeyModifiers};
 
 /// The reason word of a shortcut refused because no layout could be read.
@@ -170,8 +168,7 @@ pub enum KeyRefusal {
     /// It is on the list of refused shortcuts, by its name or by what the key
     /// types.
     Blocked(&'static BlockedChord),
-    /// The layout can't be read, and with these modifiers some character is on
-    /// the list.
+    /// The layout can't be read, so it isn't known which shortcut would be sent.
     LayoutUnreadable,
 }
 
@@ -182,6 +179,12 @@ impl KeyRefusal {
             Self::LayoutUnreadable => LAYOUT_UNREADABLE,
         }
     }
+}
+
+/// Whether a character key held with these modifiers is a command rather than
+/// text.
+fn is_shortcut(modifiers: SyntheticKeyModifiers) -> bool {
+    modifiers.command || modifiers.control || modifiers.option
 }
 
 /// The modifiers that choose between the characters printed on a key. With
@@ -236,14 +239,10 @@ pub fn key_code_to_send(
         return Ok(position);
     };
     let Some(layout) = layout else {
-        // Any character key could be the listed one, also in a layout somebody
-        // made that has Escape or Delete on such a key.
-        let listed = BLOCKED_CHORDS.iter().any(|blocked| {
-            blocked.platform == BlockedChordPlatform::MacOs
-                && blocked.reason != MENU_FOCUS
-                && blocked.modifiers == modifiers
-        });
-        return if listed {
+        // The US position can be the key of any other shortcut: on a French
+        // keyboard Command-A would quit the application and Command-Z close
+        // its window.
+        return if is_shortcut(modifiers) {
             Err(KeyRefusal::LayoutUnreadable)
         } else {
             Ok(position)

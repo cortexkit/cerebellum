@@ -1,5 +1,5 @@
 use super::*;
-use crate::platform::blocked_chord::BlockedKey;
+use crate::platform::blocked_chord::{BlockedKey, BLOCKED_CHORDS};
 use SyntheticKey::*;
 
 /// The key codes of the four rows of a keyboard, left to right, and the extra
@@ -320,34 +320,50 @@ fn a_position_that_types_a_listed_letter_is_refused_and_otherwise_sent() {
     assert_eq!(sent("command"), Ok(0x00));
 }
 
+/// Without a layout the US position could be the key of any other shortcut, so
+/// no character is sent with a modifier that makes one.
 #[test]
-fn an_unreadable_layout_refuses_every_character_with_the_listed_modifiers_only() {
-    let combinations = [
-        "command control",
-        "command shift",
-        "command option",
-        "command option shift",
-    ];
+fn an_unreadable_layout_refuses_every_shortcut_with_a_character_key() {
     for (key, _) in CHARACTER_KEYS {
-        for modifiers in combinations {
+        for modifiers in [
+            "command",
+            "option",
+            "control",
+            "control shift",
+            "command control",
+            "command shift",
+            "command option",
+            "command option shift",
+        ] {
             let refused = sent("unreadable", modifiers, *key).unwrap_err();
-            let listed_by_name = *key == Q && modifiers != "command option";
+            let listed_by_name =
+                blocked_chord(held(modifiers), *key, BlockedChordPlatform::MacOs).is_some();
             assert_eq!(
                 refused == LAYOUT_UNREADABLE,
                 !listed_by_name,
                 "{modifiers} {key:?}"
             );
         }
-        for modifiers in ["", "shift", "command", "option", "control", "control shift"] {
+        for modifiers in ["", "shift"] {
             assert_eq!(sent("unreadable", modifiers, *key), Ok(position(*key)));
         }
     }
     // A key that has the same position in every layout needs none.
-    let command_shift = held("command shift");
-    assert_eq!(
-        key_code_to_send(None, LeftArrow, command_shift, 0x7b),
-        Ok(0x7b)
-    );
+    for (key, position) in [
+        (LeftArrow, 0x7b),
+        (Return, 0x24),
+        (Escape, 0x35),
+        (Tab, 0x30),
+        (F5, 0x60),
+    ] {
+        for modifiers in ["", "command", "command shift", "option", "control"] {
+            assert_eq!(
+                key_code_to_send(None, key, held(modifiers), position),
+                Ok(position),
+                "{modifiers} {key:?}"
+            );
+        }
+    }
 }
 
 /// A layout somebody made can put Escape or Delete on a character key.

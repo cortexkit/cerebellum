@@ -840,9 +840,8 @@ pub(crate) fn key_refusal(
         }));
     }
     let remedy = if reason == LAYOUT_UNREADABLE {
-        "the keyboard layout could not be read, so it is not known which letter this shortcut \
-         would be. One letter ends the session with these modifiers, so nothing was sent. Press \
-         the equivalent menu item with press_element"
+        "the keyboard layout could not be read, so it is not known which shortcut this would be, \
+         and nothing was sent. Press the equivalent menu item with press_element"
     } else if BLOCKED_CHORDS
         .iter()
         .any(|blocked| blocked.platform == BlockedChordPlatform::MacOs && blocked.reason == reason)
