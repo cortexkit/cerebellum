@@ -832,8 +832,7 @@ async fn operator_operations_are_served_to_a_direct_route() {
 /// What a local program without an agent session gets for every management
 /// operation, over the real dispatch. Its route names a conversation and an
 /// agent that holds a grant, which must not help it. Only two operations are
-/// served, and one more on a Mac that watches for permission windows; each of
-/// the others refuses the caller.
+/// served; each of the others refuses the caller.
 ///
 /// A new operation fails this test until its row is written here. Before
 /// writing `SERVED`, decide that any program of the same user may call it.
@@ -845,10 +844,10 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
     let decided = std::collections::BTreeMap::from([
         ("browser.rebind_profile_root", SERVED),
         ("browser.clear_launch_recovery", SERVED),
-        // A script on the same computer reads it. The reply holds only what the
-        // person sees on the screen anyway.
+        // It is there for scripts on this computer, but this caller names an
+        // agent.
         #[cfg(all(target_os = "macos", permission_notice_reviewed))]
-        ("macos.permission_windows", SERVED),
+        ("macos.permission_windows", OPERATOR),
         ("computer.open_target", SESSION),
         ("browser.open_grant", SESSION),
         ("browser.import_login", SESSION),
