@@ -1495,7 +1495,7 @@ fn decode_invocation(
                 required_revision,
             ));
         }
-        // Status reports the revision of the extension copy Chrome is running.
+        // The checks that ask for a status read the revision from its reply.
         if action == "status" {
             result["extension_revision"] = json!(revision);
         }
@@ -2963,9 +2963,7 @@ async fn serve_inner(
             Some(context.connection),
         )
         .await?;
-        let running = raw
-            .as_object_mut()
-            .and_then(|raw| raw.remove("extension_revision"));
+        let running = revision::take_installed(&mut raw);
         let inventory: Inventory = decode("status_reply", raw)?;
         if inventory.connection_epoch != connection {
             return Err(static_refusal(read_again(false)));
@@ -4663,8 +4661,8 @@ use revision::{
     extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
 };
 pub(crate) use revision::{
-    EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
-    RELEASE_TAB_MIN_REVISION,
+    EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
+    NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;

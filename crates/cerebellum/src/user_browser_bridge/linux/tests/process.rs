@@ -1,4 +1,5 @@
 use super::*;
+use crate::user_browser_bridge::session::read_contract;
 use crate::user_browser_bridge::socket::read_frame;
 use cerebellum_bridge_protocol::test_identities::{
     install_key_list, sign_image, KeyState, TEST_SIGNER,
@@ -307,7 +308,10 @@ async fn linux_listener_closes_every_connected_host_of_a_compromised_signer() {
     let _listener = fixture.bind_bridge(bridge.clone(), &fixture.host);
     let mut session = fixture.connect(&fixture.host, true);
     session.send(session.hello()).await;
-    assert!(matches!(session.reply().await, Frame::HostAccepted { .. }));
+    let Frame::HostAccepted { epoch, .. } = session.reply().await else {
+        panic!("the verified host was not accepted");
+    };
+    read_contract(&mut session.stream, epoch).await;
     // This host has been verified too, and the listener waits for its hello.
     let mut waiting = fixture.connect(&fixture.host, true);
     tokio::time::sleep(Duration::from_millis(700)).await;
