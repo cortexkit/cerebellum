@@ -13,13 +13,15 @@ use cerebellum_core::identity::AcceptedBindFacts;
 use serde_json::{json, Value};
 
 use crate::browser_launch::BrowserProcessLiveness;
+use crate::browser_session::NavigationDriveError;
 
 use super::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
 use super::{
     BackupExclusion, CaptureBrowser, CaptureCandidate, CaptureDriveError, CaptureEnv, CaptureFs,
-    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CapturePlacement, CapturePresentError,
-    CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate, ResidueEntry, ScratchEvidence,
-    ScratchIdentity, ScratchKind, SessionProbe, StableIdentity, ToolError,
+    CaptureLaunchRefusal, CaptureLauncher, CaptureModule, CaptureNavigateError, CapturePlacement,
+    CapturePresentError, CookieHeader, CookieHeaderError, ProfileIdentity, RemovalGate,
+    ResidueEntry, ScratchEvidence, ScratchIdentity, ScratchKind, SessionProbe, StableIdentity,
+    ToolError,
 };
 use crate::launch_recovery::{ProcessReading, ProfileEvidence, SingletonLockReading};
 
@@ -501,6 +503,10 @@ pub(crate) struct BrowserScript {
     /// Cookies CDP returns for the fetch URL, in order.
     pub(crate) cookies: Vec<(String, String)>,
     pub(crate) launch_refusal: Option<String>,
+    /// How opening the sign-in page fails, as the browser driver reports it.
+    pub(crate) navigate_error: Option<NavigationDriveError>,
+    /// The browser answers nothing after the sign-in page was opened.
+    pub(crate) stops_answering: bool,
     pub(crate) present_error: Option<CapturePresentError>,
     pub(crate) close_fails: bool,
     /// The close panics, as browser work that fails part way.
@@ -526,6 +532,8 @@ impl Default for BrowserScript {
                 ("csrf".to_string(), "t0k3n".to_string()),
             ],
             launch_refusal: None,
+            navigate_error: None,
+            stops_answering: false,
             present_error: None,
             close_fails: false,
             close_panics: false,
@@ -764,10 +772,13 @@ impl Drop for FakeBrowser {
 }
 
 impl CaptureBrowser for FakeBrowser {
-    fn navigate(&mut self, url: &str, _deadline_ms: u64) -> Result<(), CaptureDriveError> {
+    fn navigate(&mut self, url: &str, _deadline_ms: u64) -> Result<(), CaptureNavigateError> {
         self.events.push(format!("navigate:{url}"));
         self.login_url = url.to_string();
-        Ok(())
+        self.script
+            .navigate_error
+            .clone()
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
     fn present(&mut self, _deadline_ms: u64) -> Result<(), CapturePresentError> {
@@ -776,6 +787,9 @@ impl CaptureBrowser for FakeBrowser {
     }
 
     fn main_frame_url(&mut self, _deadline_ms: u64) -> Result<String, CaptureDriveError> {
+        if self.script.stops_answering {
+            return Err(CaptureDriveError);
+        }
         Ok(self.login_url.clone())
     }
 

@@ -44,7 +44,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 mod cleanup;
 #[cfg(unix)]
 mod host_fs;
+mod navigate;
 mod scratch;
+pub use navigate::CaptureNavigateError;
 use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
 use cerebellum_core::identity::AcceptedBindFacts;
@@ -871,7 +873,8 @@ pub fn session_verified(fetch_url: &str, probe: &SessionProbe) -> Result<(), Ver
 /// only browser surface that can read a cookie value, and keeping it off the
 /// general trait means no route session can be asked for one.
 pub trait CaptureBrowser: Send {
-    fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureDriveError>;
+    /// Open the sign-in page. The error says why it wasn't opened.
+    fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureNavigateError>;
     /// Front the window for the person.
     fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError>;
     fn main_frame_url(&mut self, deadline_ms: u64) -> Result<String, CaptureDriveError>;
@@ -1381,13 +1384,19 @@ pub(crate) struct CaptureHandoff {
 }
 
 enum HandoffFailure {
+    /// The sign-in page wasn't opened. `host` is the page's host alone.
+    Navigate {
+        error: CaptureNavigateError,
+        host: String,
+    },
     Present(CapturePresentError),
     Stage(&'static str),
 }
 
 impl HandoffFailure {
-    fn refusal(self) -> Value {
+    fn refusal(&self) -> Value {
         let stage = match self {
+            Self::Navigate { error, host } => return error.refusal(host),
             Self::Present(_) => "present",
             Self::Stage(stage) => stage,
         };
@@ -2070,9 +2079,16 @@ impl CaptureModule {
             Ok(end) => end,
             Err(error) => {
                 let disposal = dispose(browser).await;
-                return record
+                let mut outcome = record
                     .with_deletion(disposal.deleted)
                     .refused("capture_launch_failed", error.refusal());
+                // The journal's outcome is free text that a failed deposit
+                // already extends with its reason in this way.
+                if let HandoffFailure::Navigate { error, .. } = &error {
+                    let kind = error.kind();
+                    outcome.journal.outcome += &format!(":{}:{kind}", navigate::STAGE);
+                }
+                return outcome;
             }
         };
         let outcome_word = match end {
@@ -2226,14 +2242,15 @@ impl CaptureModule {
         let deadline_ms = self.env.drive_deadline_ms;
         let login_url = request.login_url.clone();
         let (browser, navigated) = on_browser(slot, browser, move |browser| {
-            browser.navigate(&login_url, deadline_ms)
+            navigate::open_sign_in_page(browser, &login_url, deadline_ms)
         })
         .await;
-        let Some(browser) = browser else {
-            return (None, Err(HandoffFailure::Stage("present")));
+        let (Some(browser), Some(navigated)) = (browser, navigated) else {
+            return (None, Err(HandoffFailure::Stage(navigate::STAGE)));
         };
-        if navigated != Some(Ok(())) {
-            return (Some(browser), Err(HandoffFailure::Stage("present")));
+        if let Err(error) = navigated {
+            let host = origin.trim_start_matches("https://").to_owned();
+            return (Some(browser), Err(HandoffFailure::Navigate { error, host }));
         }
         // Navigation can outlast a Cancel; the window is not shown for a
         // call that was cancelled meanwhile.

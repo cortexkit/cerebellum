@@ -24,8 +24,8 @@ use crate::{
     },
     login_capture::{
         CaptureBrowser, CaptureDriveError, CaptureEnv, CaptureFs, CaptureLaunchRefusal,
-        CaptureLauncher, CapturePlacement, CapturePresentError, CaptureScratch, CookieHeader,
-        CookieHeaderError, HostFs, ResidueEntry, SessionProbe,
+        CaptureLauncher, CaptureNavigateError, CapturePlacement, CapturePresentError,
+        CaptureScratch, CookieHeader, CookieHeaderError, HostFs, ResidueEntry, SessionProbe,
     },
     profile::{HeldManagedRoot, ProfileLifecycle, RootError},
     profile_custody::{GenerationObservation, ProfileCustodyKey, SupervisorGeneration},
@@ -460,14 +460,18 @@ impl WindowsCaptureBrowser {
 }
 
 impl CaptureBrowser for WindowsCaptureBrowser {
-    fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureDriveError> {
-        drive(self.process()?.navigate(
-            CONTEXT,
-            url,
-            NavigationWait::None,
-            deadline_ms,
-            &mut Tracker::default(),
-        ))
+    fn navigate(&mut self, url: &str, deadline_ms: u64) -> Result<(), CaptureNavigateError> {
+        self.process
+            .as_mut()
+            .ok_or(CaptureNavigateError::BrowserEnded)?
+            .navigate(
+                CONTEXT,
+                url,
+                NavigationWait::None,
+                deadline_ms,
+                &mut Tracker::default(),
+            )
+            .map_err(Into::into)
     }
 
     fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
