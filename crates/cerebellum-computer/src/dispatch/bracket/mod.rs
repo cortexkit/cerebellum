@@ -306,6 +306,22 @@ pub trait FrontingBracketHost {
         probe: HeartbeatProbe,
         watcher: &mut SeizeWatcher,
     ) -> HeartbeatObservation;
+    /// Whether [`Self::check_focus_in_front`] has anything to check. The
+    /// default has not.
+    fn checks_focus_in_front(&self) -> bool {
+        false
+    }
+    /// Look at what has the target's focus, with the target in front and the
+    /// next unit about to be posted. A failure stops the bracket: the unit
+    /// isn't posted, and the previous application comes back.
+    ///
+    /// The host has to be done after `left_ms`. That is what this front has
+    /// left beyond the time that the unit and the restore need. The bracket
+    /// looks at the clock again afterwards and posts nothing that no longer
+    /// fits, so a slow check never makes the front longer.
+    fn check_focus_in_front(&mut self, _left_ms: u64) -> Result<(), SequencePostFailure> {
+        Ok(())
+    }
     /// Post unit `index` to the target process, checking its generation
     /// before each post.
     fn post_unit(&mut self, index: usize) -> Result<UnitPosted, SequencePostFailure>;
@@ -671,6 +687,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
     let our_pid = host.our_pid();
     let mut cutoff = host.cutoff_gate();
     let unit_checks_cutoff = host.unit_checks_cutoff();
+    let checks_focus = host.checks_focus_in_front();
     let host = RefCell::new(host);
     let mut watcher = SeizeWatcher::new(plan.maximum_seize_detection_latency_ms);
     for _ in 0..plan.units {
@@ -852,6 +869,8 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         // The unit did not fit only because the full allowance stood in for
         // a restore nobody had measured yet.
         let mut unmeasured = false;
+        // The unit whose focus check passed in this front.
+        let mut focus_checked = None;
         while !calibrating && next_unit < plan.units {
             let now = host.borrow_mut().now_ms();
             let elapsed = now.saturating_sub(fronted_at);
@@ -903,6 +922,38 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                 }
                 break;
             }
+            // The target can move its focus to a password field while it comes
+            // forward, or while an earlier unit is posted. So its focus is read
+            // here, after the front, and again for each unit.
+            if checks_focus && focus_checked != Some(next_unit) {
+                if cutoff.as_deref().is_some_and(CutoffGate::closed) {
+                    stop = Some(BracketStop::BoundExceeded);
+                    break;
+                }
+                let started = crate::fronting_clock::now();
+                let checked = host.borrow_mut().check_focus_in_front(bound - expected);
+                if let Some(gate) = cutoff.as_deref() {
+                    gate.native_call(started, crate::fronting_clock::now());
+                }
+                if let Err(failure) = checked {
+                    stop = Some(BracketStop::PostFailed(failure));
+                    break;
+                }
+                focus_checked = Some(next_unit);
+                // The check took time in which the person can have come back,
+                // the call can have ended and the front can have run out.
+                let drained = host.borrow_mut().drain(&tap);
+                observe_drained_events(&mut watcher, drained, our_pid, next_unit);
+                if let Some(abort) = watcher.abort_decision() {
+                    stop = Some(BracketStop::Aborted(abort));
+                    break;
+                }
+                if cancelled() {
+                    stop = Some(BracketStop::Cancelled);
+                    break;
+                }
+                continue;
+            }
             // No unit starts once the cutoff closed. A unit that cannot check
             // the cutoff at each of its posts is checked once here and counts
             // as holding input for its whole length.
@@ -918,6 +969,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                 }
             }
             let index = next_unit;
+            debug_assert!(!checks_focus || focus_checked == Some(index));
             let posted = dispatch_observed_post_in_order(
                 &mut watcher,
                 index,

@@ -836,6 +836,8 @@ pub struct DeskState {
     pub facts_from_roots: bool,
     pub hit_scopes: Vec<HitScope>,
     pub focus_reads: usize,
+    /// Run on every read of the focused element, once its answer is settled.
+    pub on_focus_read: Option<DeskHook>,
     /// The target application's focused window: a token and its title.
     pub window: Option<(u64, Option<String>)>,
     /// Every key press, click and scroll the desk's input count has taken,
@@ -934,6 +936,7 @@ impl Desk {
             facts_from_roots: true,
             hit_scopes: Vec::new(),
             focus_reads: 0,
+            on_focus_read: None,
             window: None,
             input: Vec::new(),
             hardware_coverage: Some(std::time::Instant::now()),
@@ -1527,9 +1530,15 @@ impl AppStateSource for Desk {
         &self,
         _target: &ProcessGrant,
     ) -> Result<Option<ElementHandle>, ElementActionError> {
-        let mut state = self.state();
-        state.focus_reads += 1;
-        match state.focus {
+        let (focus, hook) = {
+            let mut state = self.state();
+            state.focus_reads += 1;
+            (state.focus, state.on_focus_read.clone())
+        };
+        if let Some(DeskHook(hook)) = hook {
+            hook();
+        }
+        match focus {
             DeskFocus::Nothing => Ok(None),
             DeskFocus::Unreadable => Err(ElementActionError::Failed),
             DeskFocus::Element(token) => Ok(Some(fixture_handle(token))),

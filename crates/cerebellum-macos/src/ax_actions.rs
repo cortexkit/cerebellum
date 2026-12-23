@@ -500,9 +500,16 @@ fn role_and_subrole(
 pub fn element_facts(element: &AxRetainedElement) -> Result<AxElementFacts, AxElementActionError> {
     require_trust()?;
     let pointer = element.as_ptr();
+    // The time left is set again before each message. With one setting for all,
+    // an application that answers each of them at the last moment would use the
+    // caller's time several times over.
+    let bounded_string = |name: &'static str| {
+        bound_messages(pointer);
+        string(pointer, name)
+    };
+    let (role, subrole) = role_and_subrole(bounded_string)?;
+    let title = bounded_string("AXTitle").unwrap_or(None);
     bound_messages(pointer);
-    let (role, subrole) = role_and_subrole(|name| string(pointer, name))?;
-    let title = string(pointer, "AXTitle").unwrap_or(None);
     let mut names: CfTypeRef = std::ptr::null();
     // SAFETY: the element is retained for the call; `names` is writable
     // storage for one returned reference.
@@ -526,14 +533,18 @@ pub fn element_facts(element: &AxRetainedElement) -> Result<AxElementFacts, AxEl
     } else {
         Vec::new()
     };
+    let bounded_settable = |name: &'static str| {
+        bound_messages(pointer);
+        settable(pointer, name)
+    };
     Ok(AxElementFacts {
         pid: element_pid(pointer),
         role,
         subrole,
         title,
         actions,
-        value_settable: settable(pointer, "AXValue"),
-        selected_text_settable: settable(pointer, "AXSelectedText"),
+        value_settable: bounded_settable("AXValue"),
+        selected_text_settable: bounded_settable("AXSelectedText"),
     })
 }
 
