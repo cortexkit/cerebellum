@@ -58,7 +58,10 @@ impl Rect {
 
 /// A list entry may lack bounds; omitting it would falsely prove visibility.
 pub(crate) struct Window {
-    /// Trusted helper generation, not a title or an app-supplied window name.
+    /// A picture of a cursor, which never covers anything: this module's own
+    /// (from the trusted helper generation, not from a title or a name an app
+    /// supplies), or the person's mouse pointer, which the window server lists
+    /// as a window of its own.
     pub cursor_picture: bool,
     pub id: Option<u32>,
     pub pid: Option<u32>,

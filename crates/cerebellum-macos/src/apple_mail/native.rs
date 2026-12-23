@@ -121,25 +121,32 @@ pub(super) fn events_open() -> bool {
     EVENTS_OPEN.load(Ordering::Acquire)
 }
 
-/// Whether macOS may ask the person for the permission to control Mail, if it
-/// never did. Without the question an event fails with -1744.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Prompt {
-    Allowed,
-    Never,
-}
-
 /// macOS's status for sending the process any event: 0 for allowed, -1743 for
 /// refused, -1744 for never asked and -600 for a process that is gone. This
-/// sends no event. With `Prompt::Allowed` it waits for the person's answer.
-pub(super) fn permission(pid: i32, prompt: Prompt) -> Result<i32, MailError> {
+/// sends no event. If it may ask, it waits for the person's answer.
+pub(super) fn permission(pid: i32, may_ask: bool) -> Result<i32, MailError> {
     if !events_open() {
         return Err(MailError::EventsClosed);
     }
     let target = Desc::process(pid).map_err(|_| MailError::BuildFailed)?;
-    let ask = u8::from(prompt == Prompt::Allowed);
+    let ask = u8::from(may_ask);
     // SAFETY: the target is a live address descriptor, which is only read.
     Ok(unsafe { AEDeterminePermissionToAutomateTarget(&target.0, WILDCARD, WILDCARD, ask) })
+}
+
+/// How an event is sent. `may_ask` says whether macOS may ask the person if this
+/// program may control the application.
+pub(super) const fn send_mode(may_ask: bool) -> i32 {
+    // Wait for a reply, without requesting interaction, switching layers, reconnecting,
+    // or recording the event in a script recorder.
+    const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
+    // kAEDoNotPromptForUserConsent: the send fails with -1744 instead.
+    const DO_NOT_ASK: i32 = 0x0002_0000;
+    if may_ask {
+        MODE
+    } else {
+        MODE | DO_NOT_ASK
+    }
 }
 
 pub(super) struct Desc(RawDesc);
@@ -294,25 +301,17 @@ impl Desc {
     pub(super) fn send<T>(
         &self,
         timeout: Ticks,
-        prompt: Prompt,
+        may_ask: bool,
         on_issue: impl FnOnce() -> Result<T, MailError>,
     ) -> Result<Self, MailError> {
-        // Wait for a reply, without requesting interaction, switching layers, reconnecting,
-        // or recording the event in a script recorder.
-        const MODE: i32 = 0x0000_0003 | 0x0000_0010 | 0x0000_0080 | 0x0000_1000;
-        const DO_NOT_PROMPT: i32 = 0x0002_0000;
         if !events_open() {
             return Err(MailError::EventsClosed);
         }
-        let mode = match prompt {
-            Prompt::Allowed => MODE,
-            Prompt::Never => MODE | DO_NOT_PROMPT,
-        };
         let mut reply = Self::empty();
         let handoff = on_issue()?;
         // SAFETY: the event is already constructed and the reply is initialized. The mode
         // asks for a synchronous reply and timeout cannot be zero or an unbounded sentinel.
-        let result = unsafe { AESendMessage(&self.0, &mut reply.0, mode, timeout.0) };
+        let result = unsafe { AESendMessage(&self.0, &mut reply.0, send_mode(may_ask), timeout.0) };
         drop(handoff);
         status(result).map_err(|status| {
             if status == -1728 {

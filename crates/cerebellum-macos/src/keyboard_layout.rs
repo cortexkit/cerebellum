@@ -20,7 +20,10 @@ pub const LAYOUT_KEY_CODES: usize = 128;
 extern "C" {
     static kTISPropertyInputSourceID: NonNull<CFString>;
     static kTISPropertyInputSourceType: NonNull<CFString>;
+    static kTISPropertyInputSourceCategory: NonNull<CFString>;
+    static kTISPropertyInputSourceIsEnableCapable: NonNull<CFString>;
     static kTISTypeKeyboardLayout: NonNull<CFString>;
+    static kTISCategoryKeyboardInputSource: NonNull<CFString>;
     static kTISPropertyUnicodeKeyLayoutData: NonNull<CFString>;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> Option<NonNull<InputSource>>;
     fn TISCreateInputSourceList(
@@ -115,9 +118,10 @@ pub fn keyboard_layout_characters(identifier: Option<&str>) -> Option<Vec<u16>> 
 }
 
 /// What each key types in every layout of the person's input menu, each as
-/// [`keyboard_layout_characters`] gives it. An input method that isn't a layout
-/// itself is not in the list. `None` off the main thread, for more than
-/// `maximum` layouts, and when one of them can't be read.
+/// [`keyboard_layout_characters`] gives it. An input method isn't a layout
+/// itself and is not in the list: see [`input_method_layout_characters`].
+/// `None` off the main thread, for more than `maximum` layouts, and when one of
+/// them can't be read.
 pub fn enabled_keyboard_layout_characters(maximum: usize) -> Option<Vec<Vec<u16>>> {
     if crate::macos::is_off_main_thread() {
         return None;
@@ -125,8 +129,10 @@ pub fn enabled_keyboard_layout_characters(maximum: usize) -> Option<Vec<Vec<u16>
     // SAFETY: on the main thread, and both constants are valid strings.
     let layouts = unsafe {
         input_sources(
-            kTISPropertyInputSourceType.as_ref(),
-            kTISTypeKeyboardLayout.as_ref(),
+            &[(
+                kTISPropertyInputSourceType.as_ref(),
+                kTISTypeKeyboardLayout.as_ref(),
+            )],
             false,
         )?
     };
@@ -135,6 +141,67 @@ pub fn enabled_keyboard_layout_characters(maximum: usize) -> Option<Vec<Vec<u16>
     }
     layouts
         .iter()
+        .map(|layout| characters_of(&layout))
+        .collect()
+}
+
+/// Whether the person's input menu has a source for typing that isn't a keyboard
+/// layout, such as Pinyin. The character viewer and other palettes don't count.
+/// `None` off the main thread and when macOS gives no list.
+pub fn input_method_is_enabled() -> Option<bool> {
+    if crate::macos::is_off_main_thread() {
+        return None;
+    }
+    // SAFETY: on the main thread, and the constants are valid strings.
+    let (typing, layouts) = unsafe {
+        let category: (&CFString, &CFType) = (
+            kTISPropertyInputSourceCategory.as_ref(),
+            kTISCategoryKeyboardInputSource.as_ref(),
+        );
+        let layout: (&CFString, &CFType) = (
+            kTISPropertyInputSourceType.as_ref(),
+            kTISTypeKeyboardLayout.as_ref(),
+        );
+        (
+            input_sources(&[category], false)?,
+            input_sources(&[category, layout], false)?,
+        )
+    };
+    Some(typing.len() > layouts.len())
+}
+
+/// What each key types in the US layout and in every installed layout that
+/// macOS doesn't let a person put into the input menu, each as
+/// [`keyboard_layout_characters`] gives it. macOS ships those layouts for its
+/// input methods, which type with them: Pinyin with `PinyinKeyboard`, for one.
+///
+/// `None` off the main thread, for more than `maximum` layouts, when one of
+/// them can't be read, and when there is none besides the US layout.
+pub fn input_method_layout_characters(maximum: usize) -> Option<Vec<Vec<u16>>> {
+    if crate::macos::is_off_main_thread() {
+        return None;
+    }
+    // SAFETY: on the main thread, and the constants are valid strings.
+    let layouts = unsafe {
+        input_sources(
+            &[
+                (
+                    kTISPropertyInputSourceType.as_ref(),
+                    kTISTypeKeyboardLayout.as_ref(),
+                ),
+                (
+                    kTISPropertyInputSourceIsEnableCapable.as_ref(),
+                    CFBoolean::new(false),
+                ),
+            ],
+            true,
+        )?
+    };
+    if layouts.is_empty() || layouts.len() >= maximum {
+        return None;
+    }
+    std::iter::once(input_source("com.apple.keylayout.US", true)?)
+        .chain(layouts.iter())
         .map(|layout| characters_of(&layout))
         .collect()
 }
@@ -189,16 +256,20 @@ fn characters_of(source: &InputSource) -> Option<Vec<u16>> {
 fn input_source(identifier: &str, all_installed: bool) -> Option<CFRetained<InputSource>> {
     // SAFETY: the constant is a valid string.
     let property = unsafe { kTISPropertyInputSourceID.as_ref() };
-    input_sources(property, &CFString::from_str(identifier), all_installed)?.get(0)
+    input_sources(
+        &[(property, &CFString::from_str(identifier))],
+        all_installed,
+    )?
+    .get(0)
 }
 
-/// The input sources whose `property` is `value`. Main thread only.
+/// The input sources that have all of these properties. Main thread only.
 fn input_sources(
-    property: &CFString,
-    value: &CFString,
+    properties: &[(&CFString, &CFType)],
     all_installed: bool,
 ) -> Option<CFRetained<CFArray<InputSource>>> {
-    let properties = CFDictionary::<CFString, CFString>::from_slices(&[property], &[value]);
+    let (names, values): (Vec<_>, Vec<_>) = properties.iter().copied().unzip();
+    let properties = CFDictionary::<CFString, CFType>::from_slices(&names, &values);
     // SAFETY: called on the main thread; the created list is an array of input
     // sources, and a Create function returns an owned object.
     unsafe {

@@ -1974,6 +1974,7 @@ pub(crate) fn settle_and_observe_view(
                 menu,
                 menus_moved: false,
                 said_before: None,
+                returned_at: None,
             },
             &mut person_acted,
             effects,

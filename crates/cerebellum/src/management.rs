@@ -679,6 +679,8 @@ pub struct ManagementPlane {
     /// with it.
     app_state_sessions: Arc<AppStateSessions>,
     resolver: Arc<dyn TargetResolver>,
+    /// Held while [`Self::names_of_running`] checks signatures.
+    names_check: Arc<Mutex<()>>,
     pub(crate) browser_consent: crate::browser_consent::BrowserCards,
     browser_grants: Arc<Mutex<GrantStore>>,
     /// Standing per-agent browser rows; the same store `browser_grants`
@@ -1037,6 +1039,7 @@ impl ManagementPlane {
             computer_grants,
             app_state_sessions: Arc::new(AppStateSessions::new()),
             resolver,
+            names_check: Arc::default(),
             browser_consent: crate::browser_consent::BrowserCards::default(),
             browser_grants: Arc::new(Mutex::new(
                 GrantStore::default()
@@ -1267,10 +1270,16 @@ impl ManagementPlane {
     /// requirements is checked against only one of them, so that no signature
     /// is read twice. This may read every running program, so it doesn't belong
     /// on a thread that answers other calls.
+    ///
+    /// Without names while an earlier check still runs. One that hangs would
+    /// otherwise get another beside it each time the list is asked for.
     pub(crate) fn names_of_running(
         &self,
         apps: impl IntoIterator<Item = StoredApp>,
     ) -> BTreeMap<StoredApp, String> {
+        let Ok(only_check) = Arc::clone(&self.names_check).try_lock_owned() else {
+            return BTreeMap::new();
+        };
         let apps: BTreeMap<_, _> = apps.into_iter().collect();
         let deadline = Instant::now() + NAMES_BOUND;
         let resolver = Arc::clone(&self.resolver);
@@ -1279,6 +1288,10 @@ impl ManagementPlane {
         // checks run on a thread that the list doesn't wait for.
         let started = std::thread::Builder::new().name("app-names".into()).spawn(
             crate::thread_entry::protect(move || {
+                // Dropped in the opposite order: the list ends with the sender, and
+                // the next one may check again by then.
+                let sender = sender;
+                let _only_check = only_check;
                 proven_names(resolver.as_ref(), apps, |app, name| {
                     Instant::now() < deadline && sender.send((app, name)).is_ok()
                 });

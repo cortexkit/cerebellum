@@ -794,6 +794,23 @@ mod tests {
         }
     }
 
+    /// The pointer lies over the target wherever the person left it.
+    #[test]
+    fn the_mouse_pointer_over_the_target_hides_nothing_but_another_window_there_does() {
+        for (pointer, expected) in [(true, VISIBLE), (false, COVERED)] {
+            let mut windows = RecordedWindowList::textedit_with_dock_overlay();
+            let frame = Rect::from_frame([600.0, 300.0, 28.0, 40.0]);
+            let mut above = entry(420, 6, 2_147_483_630, frame);
+            above.cursor_picture = pointer;
+            windows.windows.insert(0, above);
+            let evidence = windows.first_sample();
+            let (verdict, exemption) = windows.before_with(evidence);
+            assert_eq!(verdict, expected, "pointer: {pointer}");
+            assert_eq!(exemption.is_some(), pointer);
+            assert_eq!(windows.after(evidence), expected, "pointer: {pointer}");
+        }
+    }
+
     fn exact_match_control() {
         let windows = RecordedWindowList::textedit_with_dock_overlay();
         let evidence = windows.first_sample();

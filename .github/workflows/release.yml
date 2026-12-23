@@ -24,6 +24,9 @@ env:
   BRIDGE_PEER_KEY_ID: "cerebellum-peer-1"
   # Oldest core that installs the message bus; review this floor with the release.
   REQUIRES_CORE: "0.25.12"
+  # The text of the first public version has no list of changes. Every later
+  # version needs .cortexkit/release-notes/v<version>.md.
+  FIRST_VERSION: "0.1.0"
 
 jobs:
   gate:
@@ -774,6 +777,17 @@ jobs:
             '{$run_id, $run_attempt, $source_revision, $tag, $signing_key_id, $exempt, $open_platforms, $inventory, $executables, $rehearsal_keys}' \
             > candidate/candidate-manifest.json
           jq '{run_id, source_revision, open_platforms, inventory}' candidate/candidate-manifest.json >> "$GITHUB_STEP_SUMMARY"
+      # Publishing writes them again. Here they show before the review what will
+      # be missing: a sentence on the docs page, the changes, or the docs address.
+      - name: Write the release's title and text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244 # untagged, 23 Dec 2026
+        with:
+          module-id: cerebellum
+          version: ${{ needs.verify.outputs.version }}
+          page: candidate/assets/module-cerebellum.md
+          manifest: candidate/assets/release-manifest.json
+          first-version: ${{ env.FIRST_VERSION }}
+          changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-candidate-${{ github.run_attempt }}
@@ -802,14 +816,17 @@ jobs:
         run: |
           mkdir manifest
           bash cerebellum/scripts/release/verify-assets.sh --release-manifest "$RELEASE_COMMIT" "$HOST_VERSION" "$REQUIRES_CORE" > manifest/release-manifest.json
-      - name: Check curated release notes
-        shell: bash
-        run: |
-          notes="cerebellum/.cortexkit/release-notes/$GITHUB_REF_NAME.md"
-          if [[ ! -s "$notes" ]]; then
-            echo "::error::Missing or empty $notes; commit release notes before tagging."
-            exit 1
-          fi
+      # Stops when the docs address in the text doesn't answer 200.
+      - name: Write the release's title and text
+        id: release-text
+        uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244 # untagged, 23 Dec 2026
+        with:
+          module-id: cerebellum
+          version: ${{ needs.verify.outputs.version }}
+          page: cerebellum/docs/module/cerebellum.md
+          manifest: manifest/release-manifest.json
+          first-version: ${{ env.FIRST_VERSION }}
+          changes: cerebellum/.cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -819,14 +836,15 @@ jobs:
       - name: Verify packaged assets, then upload as a draft
         env:
           GH_TOKEN: ${{ github.token }}
+          TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
+          TITLE: ${{ steps.release-text.outputs.title }}
         shell: bash
         run: |
           cp manifest/release-manifest.json assets/
           bash cerebellum/scripts/release/verify-assets.sh --module-page assets cerebellum/docs/module/cerebellum.md
           bash cerebellum/scripts/release/verify-assets.sh assets manifest/release-manifest.json
           gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" \
-            --draft --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file "cerebellum/.cortexkit/release-notes/$GITHUB_REF_NAME.md"
+            --draft --verify-tag --title "$TITLE" --notes-file "$TEXT_FILE"
 
       - name: Verify the bytes stored on the draft, then publish
         env:

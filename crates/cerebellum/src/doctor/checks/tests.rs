@@ -247,8 +247,62 @@ fn doctor_says_that_an_emails_text_may_be_in_mails_signatures_while_the_note_exi
             data_path(fixture.path(note)).value()
         );
     }
+    // A note that nobody may read is there all the same.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(fixture.path(note), fs::Permissions::from_mode(0o000)).unwrap();
+    fixture.only(MAIL_TEXT_LEFT, Mode::Quick);
     fixture.remove(note);
     fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cant_be_opened_is_no_note_about_an_emails_text() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.module()).unwrap();
+    let journal = fixture.path("journal");
+    // Not a folder at all. Root can't open this one either.
+    fs::write(&journal, b"").unwrap();
+    fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
+    fs::remove_file(&journal).unwrap();
+
+    fs::create_dir(&journal).unwrap();
+    for folder in [journal, fixture.module()] {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = fixture.findings(Mode::Quick);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            found
+                .iter()
+                .all(|finding| finding.id().as_str() != MAIL_TEXT_LEFT),
+            "{folder:?}"
+        );
+    }
+
+    // A link to a folder elsewhere isn't followed, whatever is in there.
+    let elsewhere = fixture.root.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join(crate::mail_leftovers::FILE), b"").unwrap();
+    fs::remove_dir(fixture.path("journal")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fixture.path("journal")).unwrap();
+    fixture.absent(MAIL_TEXT_LEFT, Mode::Quick);
+}
+
+#[test]
+fn only_a_build_with_the_mail_commands_says_that_it_removes_an_emails_text() {
+    assert_eq!(
+        wording(MAIL_TEXT_LEFT).summary,
+        mail_text_left(cfg!(app_commands_reviewed))
+    );
+    let settings = "elete it in Mail's settings under Signatures.";
+    assert!(mail_text_left(true).contains("Alfonso removes it"));
+    assert!(mail_text_left(true).ends_with(settings));
+    assert!(!mail_text_left(false).contains("removes"));
+    assert!(mail_text_left(false).ends_with(settings));
+    assert!(mail_text_left(true).chars().count() <= 200);
+    assert!(mail_text_left(false).chars().count() <= 200);
 }
 
 #[test]

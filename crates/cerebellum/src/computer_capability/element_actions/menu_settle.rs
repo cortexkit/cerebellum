@@ -14,6 +14,8 @@
 
 use super::*;
 use cerebellum_computer::app_state::session::{menu_item_line, MenuPress, MenuPressRead};
+use cerebellum_computer::dispatch::deliberate_input_since;
+use cerebellum_computer::platform::IdleReading;
 
 pub(super) struct MenuSettle<'a> {
     pub(super) source: &'a dyn AppStateSource,
@@ -32,6 +34,9 @@ pub(super) struct MenuSettle<'a> {
     pub(super) menus_moved: bool,
     /// What the item said last in an earlier part of this wait.
     pub(super) said_before: Option<String>,
+    /// The person's application is back in front since this moment, so they can
+    /// use any application while this wait goes on, the target included.
+    pub(super) returned_at: Option<Instant>,
 }
 
 /// A wait that ended without a change outside the menus, and can go on.
@@ -81,6 +86,11 @@ struct Look {
 /// While the application is in front, the last read is often cut short by the
 /// deadline. The whole read before it is used then, since it says what the
 /// press had done by that time, and its reply claims no more than that.
+///
+/// Once the person's application is back, a click or a scroll of theirs can
+/// reach the target between two looks, and nothing says where it went. So a read
+/// with input since the look before it isn't used. The next one is, but only
+/// while it shows no change: a change from that time may be the person's.
 pub(super) fn settle(
     settle: MenuSettle<'_>,
     person_acted: &mut dyn FnMut() -> bool,
@@ -95,6 +105,8 @@ pub(super) fn settle(
         ..
     } = settle;
     let mut previous: Option<Look> = None;
+    let mut quiet_since = settle.returned_at;
+    let mut person = PersonInput::None;
     loop {
         if person_acted() {
             return None;
@@ -110,13 +122,29 @@ pub(super) fn settle(
             settle.expand_menus,
             settle.fronted.then_some(deadline),
         );
-        if let Some(effects) = effects.as_deref_mut() {
-            effects.sample(source, grant);
-        }
         if person_acted() {
             return None;
         }
         let at_deadline = Instant::now() >= deadline;
+        if let Some(since) = quiet_since {
+            // Taken before the question, so input that comes with the answer
+            // counts for the next read.
+            let asked = Instant::now();
+            quiet_since = Some(asked);
+            if person_input_since(source, grant, since) {
+                person = PersonInput::SinceLastLook;
+                if let Some(effects) = effects.as_deref_mut() {
+                    effects.leave_out(source, grant);
+                }
+                if at_deadline {
+                    return previous.map(|look| settle.finish(look, End::CutShort, person));
+                }
+                std::thread::sleep(
+                    SETTLE_POLL.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                continue;
+            }
+        }
         let read = match raw {
             Ok(read) if !(settle.fronted && read.limits_hit.any()) => read,
             Err(_) if !(settle.fronted && at_deadline) => return None,
@@ -125,7 +153,7 @@ pub(super) fn settle(
                 crate::desk_probe::note_menu_look(|| {
                     crate::desk_probe::MenuLook::cut_short(began, &settle.menu.line)
                 });
-                return previous.map(|look| settle.finish(look, End::CutShort));
+                return previous.map(|look| settle.finish(look, End::CutShort, person));
             }
         };
         let beside = sessions.look_beside_menu(conversation_key, grant, &read, &settle.menu);
@@ -137,6 +165,15 @@ pub(super) fn settle(
             read,
             beside,
         };
+        if person == PersonInput::SinceLastLook {
+            if !settle.shows_no_change(&look, previous.as_ref()) {
+                return previous.map(|look| settle.finish(look, End::CutShort, person));
+            }
+            person = PersonInput::Earlier;
+        }
+        if let Some(effects) = effects.as_deref_mut() {
+            effects.sample(source, grant);
+        }
         let stopped_changing = (look.beside.differs || settle.item_changed(&look))
             && previous.as_ref().is_some_and(|previous| {
                 previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
@@ -162,10 +199,10 @@ pub(super) fn settle(
             },
         });
         if stopped_changing {
-            return Some(settle.finish(look, End::Stable));
+            return Some(settle.finish(look, End::Stable, person));
         }
         if at_deadline {
-            return Some(settle.finish(look, End::Deadline));
+            return Some(settle.finish(look, End::Deadline, person));
         }
         previous = Some(look);
         std::thread::sleep(SETTLE_POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -183,14 +220,39 @@ enum End {
     CutShort,
 }
 
+/// Whether the person used a key, a button or the scroll wheel since their
+/// application came back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersonInput {
+    None,
+    /// Since the last look that counted.
+    SinceLastLook,
+    /// Before a look that showed no change by it.
+    Earlier,
+}
+
 impl MenuSettle<'_> {
+    /// Whether `look` shows what `previous` did, or without one what the
+    /// application showed before the press.
+    fn shows_no_change(&self, look: &Look, previous: Option<&Look>) -> bool {
+        match previous {
+            Some(previous) => {
+                previous.beside.lines == look.beside.lines && previous.item_line == look.item_line
+            }
+            None => {
+                !look.beside.differs
+                    && (look.item_line == self.said_before || !self.item_changed(look))
+            }
+        }
+    }
+
     fn item_changed(&self, look: &Look) -> bool {
         look.item_line
             .as_ref()
             .is_some_and(|line| *line != self.menu.line)
     }
 
-    fn finish(&self, look: Look, end: End) -> SettledView {
+    fn finish(&self, look: Look, end: End, person: PersonInput) -> SettledView {
         let item_changed = self.item_changed(&look);
         let menus_moved = self.menus_moved || look.beside.menus_differ;
         // A command closes its menu, and the run in front closes any other. In
@@ -204,7 +266,12 @@ impl MenuSettle<'_> {
             look.item_line.as_deref(),
             closes,
         );
-        remember_settled(self.sessions, self.conversation_key, self.grant, look.seen);
+        // The person can have moved the focus or a window in the target without
+        // a line of this look showing it. With the marks from the return, the
+        // next action still notices.
+        if person == PersonInput::None {
+            remember_settled(self.sessions, self.conversation_key, self.grant, look.seen);
+        }
         let item_shown = [&read.diff.changed, &read.diff.added]
             .into_iter()
             .flatten()
@@ -240,8 +307,9 @@ impl MenuSettle<'_> {
 /// leaves the reply with what the wait in front saw.
 ///
 /// What the person does in their own application says nothing about the target,
-/// so it doesn't end this wait. As soon as they use the target, it ends without
-/// another read: what they did there would otherwise be reported as the
+/// so it doesn't end this wait, but [`settle`] doesn't use what it read
+/// meanwhile. As soon as they have the target in front and use it, the wait ends
+/// without another read: what they did there would otherwise be reported as the
 /// command's effect, and the next action would not notice it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn go_on_after_return(
@@ -262,7 +330,7 @@ pub(super) fn go_on_after_return(
     // Taken by the restore, so input after it was made with the person's own
     // application in front, or in the target.
     let returned_at = sessions.last_seen(conversation_key, grant)?.at;
-    effects.front_returned(source);
+    effects.front_returned();
     settle(
         MenuSettle {
             source,
@@ -276,6 +344,7 @@ pub(super) fn go_on_after_return(
             menu: open_wait.menu,
             menus_moved: open_wait.menus_moved,
             said_before: open_wait.item_line,
+            returned_at: Some(returned_at),
         },
         &mut || must_end() || person_uses(source, grant, returned_at),
         Some(effects),
@@ -285,10 +354,30 @@ pub(super) fn go_on_after_return(
 /// Whether the application is in front and the person may have used the input
 /// devices since `since`.
 fn person_uses(source: &dyn AppStateSource, grant: &ProcessGrant, since: Instant) -> bool {
-    source.frontmost_pid() == Some(grant.pid)
-        && !matches!(
-            source.hardware_input(grant),
-            Ok((covered_from, latest))
-                if covered_from <= since && latest.is_none_or(|at| at <= since)
-        )
+    source.frontmost_pid() == Some(grant.pid) && person_input_since(source, grant, since)
+}
+
+/// Whether the person may have pressed a key or a button or scrolled since
+/// `since`. Input that can't be ruled out counts.
+///
+/// The marker that this module posts for its own watch is not the person's: the
+/// observer leaves out what this module posted, and the platform's own time
+/// doesn't count pointer movements. That time is asked too, because the observer
+/// gets no keys while an application has secure keyboard entry on, and gets the
+/// others a moment late.
+pub(super) fn person_input_since(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    since: Instant,
+) -> bool {
+    let observed_quiet = matches!(
+        source.hardware_input(grant),
+        Ok((covered_from, latest))
+            if covered_from <= since && latest.is_none_or(|at| at <= since)
+    );
+    !observed_quiet
+        || source.time_since_last_input().is_some_and(|idle| {
+            let idle = u64::try_from(idle.as_millis()).unwrap_or(u64::MAX);
+            deliberate_input_since(IdleReading::Milliseconds(idle), since)
+        })
 }

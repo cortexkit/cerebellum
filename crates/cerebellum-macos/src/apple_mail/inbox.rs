@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::native::{self, code, Code, Desc, Prompt, INTEGER};
+use super::native::{self, code, Code, Desc, INTEGER};
 use super::{direct, wire, EventWindow, MailError, MailProcess};
 
 const ATTACHMENT: Code = code(b"attc");
@@ -44,13 +44,13 @@ impl MailProcess {
     /// refused, -1744 for never asked and -600 if this Mail is gone. This never
     /// makes macOS ask.
     pub fn permission(&self) -> Result<i32, MailError> {
-        native::permission(self.pid, Prompt::Never)
+        native::permission(self.pid, false)
     }
 
     /// The same, but if macOS never asked, it asks the person now, and this
     /// waits for the answer.
     pub fn ask_permission(&self) -> Result<i32, MailError> {
-        native::permission(self.pid, Prompt::Allowed)
+        native::permission(self.pid, true)
     }
 
     /// The id of the account of each inbox, in Mail's order.
@@ -107,9 +107,8 @@ impl MailProcess {
 
     fn read_received(&self, event: Result<Desc, i32>, limit: Duration) -> Result<Desc, MailError> {
         let mut window = EventWindow::new(Instant::now() + limit, limit);
-        let reply = self.exchange_with(&mut window, limit, false, Prompt::Never, event, || {
-            Ok(|| Ok(()))
-        })?;
+        let quiet = self.never_asking();
+        let reply = quiet.exchange(&mut window, limit, false, event, || Ok(|| Ok(())))?;
         direct(&reply)
     }
 }

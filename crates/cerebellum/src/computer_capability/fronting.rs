@@ -933,18 +933,36 @@ pub(crate) struct SecondFront {
 }
 
 impl SecondFront {
-    /// For a front whose restore releases `lock`.
+    /// For a front whose restore releases `lock`. Another call can have held it
+    /// in between and left a key or a button down, so that is asked again.
     pub(crate) fn retaking(
         lock: FrontingLock,
-        approved: impl FnMut() -> bool + Send + 'static,
+        held: Arc<super::held_input::HeldInput>,
+        mut approved: impl FnMut() -> bool + Send + 'static,
     ) -> Self {
         Self {
             relock: Box::new(move || {
                 lock.try_take()
                     .map(|guard| Box::new(guard) as FrontingLockGuard)
             }),
-            approved: Box::new(approved),
+            approved: Box::new(move || held_input_confirmed(&held) && approved()),
         }
+    }
+
+    /// Ask again whether the target's focus is on a password field. An
+    /// application can move it there as it comes forward the first time, as a
+    /// password manager does.
+    pub(crate) fn unless_focus_is_secure(
+        mut self,
+        source: Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
+        grant: ProcessGrant,
+    ) -> Self {
+        let mut approved = self.approved;
+        // The approval comes last, because reading the focus can take a while.
+        self.approved = Box::new(move || {
+            super::keystrokes::read_target_focus(source.as_ref(), &grant).is_ok() && approved()
+        });
+        self
     }
 }
 
