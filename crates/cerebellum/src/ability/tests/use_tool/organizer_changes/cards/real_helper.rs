@@ -10,7 +10,8 @@ use cerebellum_ability_pim::synthetic::{
     Calendar, Contact, Contents, Event, Group, Reminder, Step, World,
 };
 
-use super::*;
+use super::{withdrawals::SETTINGS, *};
+use crate::ability_changes::store::withdrawals::unconfirmed_withdrawal;
 
 const LIST: &str = "reminders.list";
 const DAY: i64 = 86_400;
@@ -139,7 +140,7 @@ fn mac() -> Mac {
     // offers changes without this switch.
     rig.management().ability_access_fixture.serve_changes = false;
     rig.turn_on();
-    rig.shows_complete_texts(true);
+    rig.approval_features(true, true);
     Mac { rig, helper }
 }
 
@@ -710,4 +711,50 @@ async fn a_contact_that_its_account_does_not_let_go_is_reported_as_not_deleted()
     assert_eq!(delete().await, reply);
     assert_eq!(mac.contents(), before);
     assert_eq!((mac.saves(), mac.applies().len()), (1, 1));
+}
+
+/// The person removes the grant while the helper is saving. The helper then
+/// ends the save, or is killed in it.
+#[tokio::test]
+async fn a_removed_grant_waits_for_the_save_that_the_helper_has_begun() {
+    for is_killed in [false, true] {
+        let mac = mac();
+        let milk = mac.milk().await;
+        let (begins, begun) = oneshot::channel();
+        let (go_on, waits) = std::sync::mpsc::channel::<()>();
+        let dies = mac.helper.dies();
+        let save: Step = Box::new(move |contents| {
+            let _ = begins.send(());
+            let _ = waits.recv();
+            if is_killed {
+                return dies(contents);
+            }
+            Ok(())
+        });
+        mac.helper.world.before_next_save(save);
+        let remove = async {
+            begun.await.unwrap();
+            let params = json!({"agent_id": AGENT, "ability": REMINDERS});
+            let removed = mac.operate(SETTINGS, "ability_access.revoke", params, false);
+            let go_on = async {
+                mac.until(|rig| rig.access().is_none()).await;
+                go_on.send(()).unwrap();
+            };
+            tokio::join!(removed, go_on).0
+        };
+        let change = mac.allowed(REMINDERS, COMPLETE, milk, "always");
+        let (change, removed) = tokio::join!(change, remove);
+        let (status, reply) = if is_killed {
+            ("uncertain", unconfirmed_withdrawal())
+        } else {
+            ("done", json!({"result": {"state": "none"}}))
+        };
+        assert_eq!(change["result"]["status"], status, "{change}");
+        assert!(said(&change).ends_with(NOT_SAVED), "{change}");
+        assert_eq!(removed, reply);
+        let completed = mac.contents().reminders[0].completed_at.is_some();
+        assert_eq!(completed, !is_killed);
+        assert_eq!((mac.saves(), mac.applies().len()), (1, 1));
+        assert!(mac.rules().is_empty());
+    }
 }

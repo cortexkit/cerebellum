@@ -169,7 +169,6 @@ pub(super) async fn invoke(
         action: action.to_owned(),
         input,
         grant,
-        stamp,
         attempt,
         reads,
         deadline: ChangeDeadline::new(deadline),
@@ -318,7 +317,6 @@ pub(crate) struct Admission {
     /// The decoded input as the Fonso sent it, for the helper's own decoding.
     input: Value,
     grant: GrantRow,
-    stamp: super::Stamp,
     pub(crate) attempt: Attempt,
     pub(crate) reads: Reads,
     deadline: ChangeDeadline,

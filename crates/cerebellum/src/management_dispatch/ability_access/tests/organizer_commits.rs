@@ -8,7 +8,11 @@ use super::organizer_saves::{
 use super::*;
 use crate::ability_changes::{
     image::{Labels, Rule, StoredAbility},
-    store::withdrawals::{Attempt, ChangeHandoff},
+    store::{
+        mutations::RuleSaveError,
+        withdrawals::{Attempt, ChangeHandoff},
+        Store,
+    },
     Phase, SaveError, Step,
 };
 use crate::ability_helper::change_turn::{Handoff, HandoffEnd};
@@ -27,6 +31,10 @@ const NOTICE: &str = crate::organizer_wording::ALL_CHANGES_OFF;
 impl Rig {
     /// Save a standing rule for editing events in the calendar "live".
     pub(super) fn save_calendar_rule(&self) -> Rule {
+        self.try_calendar_rule().ok().unwrap()
+    }
+
+    fn try_calendar_rule(&self) -> Result<Rule, RuleSaveError> {
         let grant = self.row(CALENDAR).unwrap();
         let mut changes = self.changes.load(|| true).unwrap();
         let key = RuleKey::new(
@@ -45,8 +53,7 @@ impl Rig {
             account: "An account".into(),
         };
         let absent = SaveExpectation::Absent;
-        let saved = changes.save_rule(&grant, "machine", &key, absent, labels, 10);
-        saved.ok().unwrap()
+        changes.save_rule(&grant, "machine", &key, absent, labels, 10)
     }
 
     pub(super) fn calendar_rules(&self) -> Result<usize, SaveError> {
@@ -93,6 +100,22 @@ impl Rig {
         let management = Arc::get_mut(&mut self.f.planes.management).unwrap();
         let grants = management.ability_grants.as_mut().unwrap();
         Arc::get_mut(grants).unwrap().fail_saves();
+    }
+
+    /// The computer starts again with what is on its disk.
+    fn restart(&mut self) {
+        self.changes = Arc::new(Store::open(self.f.home.path()));
+        let machine = Some("machine".into());
+        let grants = AbilityGrants::at_data_home_on(self.f.home.path(), machine, Platform::Linux)
+            .with_organizer_changes(Some(self.changes.clone()));
+        let management = Arc::get_mut(&mut self.f.planes.management).unwrap();
+        management.ability_grants = Some(Arc::new(grants));
+    }
+
+    /// The highest generation in the change store, or none without a store.
+    fn highest_generation(&self) -> Option<u64> {
+        let changes = self.changes.load(|| true).unwrap();
+        changes.image().map(|image| image.highest_generation)
     }
 
     /// The `changes` member of Calendar in the settings list.
@@ -522,4 +545,145 @@ async fn a_stopped_removal_voids_the_opt_in_without_writing_the_change_store() {
     assert!(is_withdrawn(&waiting).await);
     assert_eq!(r.changes.write_count(), writes);
     assert!(r.has_opt_in(StoredAbility::Calendar));
+}
+
+/// The points at which a save of the change store can be interrupted, in the
+/// order it reaches them. The computer then stops, so nothing finishes the
+/// save before it starts again.
+const CRASHES: [(Step, Phase); 6] = [
+    (Step::Pending, Phase::Before),
+    (Step::Pending, Phase::Sync),
+    (Step::Final, Phase::Before),
+    (Step::Final, Phase::Sync),
+    (Step::Cleanup, Phase::Before),
+    (Step::Cleanup, Phase::Sync),
+];
+
+#[tokio::test]
+async fn a_crash_during_a_settings_save_leaves_the_stricter_state_after_a_restart() {
+    let off = single(item(CALENDAR, &["live"], Some(false)));
+    let fewer = single(item(CALENDAR, &["live"], Some(true)));
+    for crash in CRASHES {
+        // These saves first remove the old opt-in with its rule. The grant is
+        // written only after that.
+        for params in [&off, &fewer] {
+            let mut r = rig(&[(CALENDAR, &["live", "other"], true)]);
+            r.save_calendar_rule();
+            let (row, highest) = (r.row(CALENDAR), r.highest_generation());
+            r.changes.fail_at(&[crash, (Step::Recheck, Phase::Sync)]);
+            assert_unknown(&unasked(&r, params).await);
+            r.restart();
+            let kept = crash == CRASHES[0];
+            assert_eq!(r.calendar_on(), Ok(kept), "{crash:?}");
+            assert_eq!(r.calendar_rules(), Ok(usize::from(kept)), "{crash:?}");
+            assert_eq!(r.row(CALENDAR), row, "{crash:?}");
+            assert!(r.highest_generation() >= highest, "{crash:?}");
+        }
+
+        // This one has nothing to remove. It writes the grant, then the opt-in.
+        let mut r = rig(&[(CALENDAR, &["other"], true)]);
+        assert_eq!(
+            unasked(&r, &single(item(CALENDAR, &["other"], Some(false)))).await,
+            saved(false)
+        );
+        let highest = r.highest_generation();
+        r.changes.fail_at(&[crash, (Step::Recheck, Phase::Sync)]);
+        confirmed(&r, &fewer, CALENDAR_ON, || ()).await;
+        r.restart();
+        let row = r.row(CALENDAR).unwrap();
+        assert_eq!(row.picks.stores[Token::Calendar.as_str()], ["live"]);
+        // Everything was written at the last point, as the person confirmed.
+        let written = crash == CRASHES[5];
+        assert_eq!(r.calendar_on(), Ok(written), "{crash:?}");
+        assert!(r.highest_generation() >= highest, "{crash:?}");
+
+        // A later opt-in gets a generation above every earlier one.
+        let highest = r.highest_generation();
+        assert_eq!(unasked(&r, &off).await, saved(false));
+        assert_eq!(confirmed(&r, &fewer, CALENDAR_ON, || ()).await, saved(true));
+        assert!(r.generation(CALENDAR) > highest, "{crash:?}");
+        assert_eq!(r.calendar_rules(), Ok(0));
+    }
+}
+
+#[tokio::test]
+async fn a_crash_between_the_opt_in_and_the_grant_leaves_changes_off_after_a_restart() {
+    for (places, on) in [(&["live"], false), (&["live"], true)] {
+        let mut r = rig(&[(CALENDAR, &["live", "other"], true)]);
+        r.save_calendar_rule();
+        let (row, highest) = (r.row(CALENDAR), r.highest_generation());
+        r.fail_grant_saves();
+        let params = single(item(CALENDAR, places, Some(on)));
+        assert_eq!(
+            unasked(&r, &params).await,
+            refusal("ability_grants_unavailable")
+        );
+        r.restart();
+        assert_eq!(r.row(CALENDAR), row);
+        assert_eq!(r.calendar_on(), Ok(false));
+        assert_eq!(r.calendar_rules(), Ok(0));
+        assert!(r.highest_generation() >= highest);
+    }
+}
+
+#[tokio::test]
+async fn a_crash_while_a_standing_approval_is_saved_or_removed_never_adds_one() {
+    for crash in CRASHES {
+        for removes in [false, true] {
+            let mut r = rig(&[(CALENDAR, &["live"], true)]);
+            let rule = removes.then(|| r.save_calendar_rule());
+            let highest = r.highest_generation();
+            r.changes.fail_at(&[crash, (Step::Recheck, Phase::Sync)]);
+            let failed = if let Some(rule) = &rule {
+                let mut changes = r.changes.load(|| true).unwrap();
+                changes.remove_rule(&rule.id, |_| {}).is_err()
+            } else {
+                r.try_calendar_rule().is_err()
+            };
+            assert!(failed, "{crash:?}");
+            r.restart();
+            let rules = match (removes, crash) {
+                // Nothing was written.
+                (true, (Step::Pending, Phase::Before)) => 1,
+                // Everything was.
+                (false, (Step::Cleanup, Phase::Sync)) => 1,
+                _ => 0,
+            };
+            let case = format!("{crash:?}, removes: {removes}");
+            assert_eq!(r.calendar_rules(), Ok(rules), "{case}");
+            assert_eq!(r.calendar_on(), Ok(true), "{case}");
+            assert!(r.highest_generation() >= highest, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lost_store_revives_nothing_even_if_the_old_file_comes_back() {
+    let on = single(item(CALENDAR, &["live"], Some(true)));
+    let summary = format!("{CALENDAR_ON}{NOTICE}");
+    // The file is lost alone, or together with its format floor.
+    for whole_folder in [false, true] {
+        let mut r = rig(&[(CALENDAR, &["live"], true)]);
+        r.save_calendar_rule();
+        let file = r.changes_file();
+        let old = fs::read(&file).unwrap();
+        if whole_folder {
+            fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        } else {
+            fs::remove_file(&file).unwrap();
+        }
+        r.restart();
+        assert_eq!(r.listed().await, false);
+        assert_ne!(r.calendar_on(), Ok(true));
+
+        let summary = if whole_folder { CALENDAR_ON } else { &summary };
+        assert_eq!(confirmed(&r, &on, summary, || ()).await, saved(true));
+        assert_eq!(r.calendar_rules(), Ok(0));
+
+        // The grant is a new one, so the old opt-in belongs to nothing.
+        fs::write(&file, old).unwrap();
+        r.restart();
+        assert_eq!(r.calendar_on(), Ok(false));
+        assert_eq!(r.calendar_rules(), Ok(0));
+    }
 }
