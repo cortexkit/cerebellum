@@ -50,6 +50,10 @@ const FORMATS: &[(&str, Then)] = &[
     ("computer-grants", Removed(GRANTS)),
     ("computer-journal-entry", Kept(JOURNAL)),
     ("email-rules", Removed("email_rules::Store::remove_agent")),
+    (
+        "ended-fonsos",
+        Kept("it is what keeps the Fonso from getting anything again"),
+    ),
     ("launch-attestation", Kept(JOURNAL)),
     ("launch-recovery-clear", Kept(JOURNAL)),
     (

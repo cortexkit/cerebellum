@@ -76,8 +76,8 @@ async fn settle(drain: Option<Drain>) {
     }
 }
 
-/// The emails to wait for, and whether the markers of the abilities that were
-/// withdrawn with a package went as well.
+/// The emails to wait for, and whether everything is gone, also the entries that
+/// the ability catalog keeps for permissions it withdrew from this Fonso.
 fn remove_abilities(
     planes: &Planes,
     agent: &str,
@@ -92,9 +92,9 @@ fn remove_abilities(
     let (changes, drain) =
         store.remove_agent(agent, || management.email_rules.handoffs.for_agent(agent))?;
     counts.add("ability_grants", changes.len());
-    // A marker that stays is found again at the next attempt. The rows are gone
-    // by then, so what became of them is said now.
-    let markers_removed = catalog.is_none_or(|catalog| {
+    // An entry that stays is found again at the next attempt. The rows are gone by
+    // then, so what became of them is said now.
+    let catalog_cleared = catalog.is_none_or(|catalog| {
         catalog
             .agent_removed(agent, changes.iter().map(|change| change.ability.as_str()))
             .is_ok()
@@ -102,5 +102,5 @@ fn remove_abilities(
     for change in changes {
         planes.calls.events.ability_access_changed(change);
     }
-    Ok((Some(drain), markers_removed))
+    Ok((Some(drain), catalog_cleared))
 }

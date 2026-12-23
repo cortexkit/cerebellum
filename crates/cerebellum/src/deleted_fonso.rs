@@ -10,6 +10,7 @@
 //! again the next time.
 
 mod browser;
+mod ended;
 mod identity;
 mod permissions;
 
@@ -32,6 +33,9 @@ use crate::{
     },
     Planes,
 };
+use identity::Fate;
+
+pub(crate) use ended::{EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
 pub(crate) use identity::RESOLVE;
 
 /// How many rows of each kind were durably removed.
@@ -46,13 +50,16 @@ impl Counts {
     }
 }
 
-/// What this process knows about Fonsos that no longer exist.
+/// What this computer knows about Fonsos that no longer exist.
 #[derive(Default)]
-pub(crate) struct Ended(Mutex<State>);
+pub(crate) struct Ended {
+    agents: EndedAgents,
+    file: Mutex<ended::EndedFile>,
+    state: Mutex<State>,
+}
 
 #[derive(Default)]
 struct State {
-    agents: BTreeSet<String>,
     /// The conversations in which each Fonso started a browser. A browser can
     /// outlive the route that started it.
     launches: BTreeMap<String, BTreeSet<String>>,
@@ -62,20 +69,65 @@ struct State {
     browsers_left: BTreeSet<String>,
     /// Whether a folder of a removed browser is still partly on the disk.
     folders_left: bool,
+    #[cfg(test)]
+    before_removal: Option<Box<dyn FnOnce() + Send>>,
 }
 
-/// What `ck health` says while [`Ended::has_browser_left`]. The product owner
-/// hasn't approved the wording yet.
+/// What `ck health` says while [`Ended::has_browser_left`].
 pub(crate) const BROWSER_LEFT_MESSAGE: &str = "The browser of a deleted Fonso couldn't be removed yet, so its sign-ins may still be on this computer. Restart the computer to try again.";
 
 impl Ended {
+    /// What an earlier start of the module saved in the person's data.
+    pub(crate) fn production() -> Self {
+        cerebellum_core::journal::journal_data_path(ENDED_FILE)
+            .map(Self::open)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn open(path: std::path::PathBuf) -> Self {
+        let agents = EndedAgents::default();
+        Self {
+            file: Mutex::new(ended::EndedFile::open(path, &agents)),
+            agents,
+            state: Mutex::default(),
+        }
+    }
+
+    /// The set for the stores that save something for a Fonso.
+    pub(crate) fn agents(&self) -> EndedAgents {
+        self.agents.clone()
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn file(&self) -> MutexGuard<'_, ended::EndedFile> {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether this Fonso was deleted or merged into another.
     pub(crate) fn has_ended(&self, agent: &str) -> bool {
-        self.state().agents.contains(agent)
+        self.agents.contains(agent)
+    }
+
+    /// Agents and Projects said about exactly this Fonso that it's gone. From
+    /// here on nothing is saved for it. If the file can't be written, the
+    /// removal goes on all the same, and the next pass writes the file.
+    fn remember(&self, agent: &str) {
+        self.agents.insert(agent);
+        let _ = self.file().save(|agents| {
+            agents.insert(agent.to_owned());
+        });
+    }
+
+    /// Agents and Projects said about exactly this Fonso that it lives.
+    fn forget(&self, agent: &str) {
+        self.agents.remove(agent);
+        self.state().browsers_left.remove(agent);
+        let _ = self.file().save(|agents| {
+            agents.remove(agent);
+        });
     }
 
     /// Whether sign-ins of a deleted Fonso may still be on this computer.
@@ -92,7 +144,7 @@ impl Ended {
         identity: &cerebellum_core::identity::RouteIdentity,
     ) -> bool {
         let mut state = self.state();
-        if state.agents.contains(&identity.agent_project_id) {
+        if self.has_ended(&identity.agent_project_id) {
             return false;
         }
         let conversations = state
@@ -107,8 +159,9 @@ impl Ended {
     /// From here on the Fonso starts no browser. Returns the conversations in
     /// which it already did.
     fn end(&self, agent: &str) -> BTreeSet<String> {
-        let mut state = self.state();
-        state.agents.insert(agent.to_owned());
+        // Under this lock, so that a launch is either refused or found here.
+        let state = self.state();
+        self.agents.insert(agent);
         state.launches.get(agent).cloned().unwrap_or_default()
     }
 }
@@ -156,20 +209,62 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
         .state()
         .browsers_left
         .retain(|agent| known.contains(agent));
-    if known.is_empty() {
-        return;
-    }
-    let listed = identity::listed_as_gone(opener).await;
-    for agent in known.intersection(&listed) {
+    let listed = identity::list(opener).await;
+    for agent in known.intersection(&listed.gone) {
         if *planes.drain_signal.borrow() {
             return;
         }
-        // The list may be some time old by now, and a wrong removal can't be
-        // undone, so ask about exactly this one right before it.
-        if identity::is_gone(opener, agent).await {
-            remove(planes, agent).await;
+        end_if_gone(planes, opener, agent).await;
+    }
+    // A Fonso without anything saved here can still have a session that runs.
+    // Each is asked about once. If the connection breaks, the next pass goes on
+    // with those that are left.
+    for agent in listed.gone.difference(&known) {
+        if *planes.drain_signal.borrow() {
+            return;
+        }
+        if planes.deleted_fonsos.file().is_settled(agent) {
+            continue;
+        }
+        if end_if_gone(planes, opener, agent).await == Fate::NoAnswer {
+            break;
+        }
+        // Without anything saved it had no browser that could be left.
+        planes.deleted_fonsos.state().browsers_left.remove(agent);
+    }
+    // Agents and Projects lists a deleted Fonso as live again only when its own
+    // registry was restored from an older backup.
+    for agent in &listed.live {
+        let ended = &planes.deleted_fonsos;
+        if !ended.has_ended(agent) && !ended.file().is_settled(agent) {
+            continue;
+        }
+        if *planes.drain_signal.borrow() {
+            return;
+        }
+        match identity::fate(opener, agent).await {
+            Fate::Live => crate::journal::off_worker(|| ended.forget(agent)),
+            Fate::NoAnswer => break,
+            Fate::Gone | Fate::Unclear => {}
         }
     }
+}
+
+/// The list may be some time old by now, and a wrong removal can't be undone, so
+/// ask about exactly this Fonso right before it.
+async fn end_if_gone(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -> Fate {
+    let fate = identity::fate(opener, agent).await;
+    if fate == Fate::Gone {
+        // Saved before the first row goes. If the computer stops in between,
+        // the next start still saves nothing new for the Fonso.
+        crate::journal::off_worker(|| planes.deleted_fonsos.remember(agent));
+        #[cfg(test)]
+        if let Some(hook) = planes.deleted_fonsos.state().before_removal.take() {
+            hook();
+        }
+        remove(planes, agent).await;
+    }
+    fate
 }
 
 /// Every Fonso that a file of ours names. A file that can't be read names none
