@@ -17,6 +17,9 @@ const DAY: i64 = 86_400;
 /// 4 March 2027, 10:00 UTC, in seconds.
 const TEN: i64 = 1_804_154_400;
 
+/// What the id of the only event starts with.
+const MEETING: &str = "occ1.";
+
 /// The helper processes and what goes wrong around them.
 #[derive(Default)]
 struct Processes {
@@ -132,7 +135,8 @@ fn mac() -> Mac {
     let seen = Arc::new(Helper::default());
     let launcher = RealLauncher(helper.clone(), seen.clone());
     let mut rig = Rig::with_helper(Arc::new(launcher), seen, &["g:family", "g:team"]);
-    // This build carries the test key, so it serves changes by itself.
+    // These tests are compiled only into a build with both review keys, which
+    // offers changes without this switch.
     rig.management().ability_access_fixture.serve_changes = false;
     rig.turn_on();
     rig.shows_complete_texts(true);
@@ -229,8 +233,8 @@ impl Mac {
         self.helper.world.saves()
     }
 
-    /// Read one item, which the change after it needs.
-    async fn read_one(&self, ability: &str) -> Value {
+    /// Read the item with `id` in its id, which the change after it needs.
+    async fn read_one(&self, ability: &str, id: &str) -> Value {
         let (op, input) = match ability {
             CALENDAR => (
                 "events.list",
@@ -240,15 +244,17 @@ impl Mac {
             _ => (LIST, json!({})),
         };
         let (_, reply) = self.call(CHANNEL, ability, op, input, None).await;
-        let item = reply["result"]["items"][0].clone();
-        assert!(item["revision"].is_string(), "{reply}");
-        item
+        let items = reply["result"]["items"].as_array().unwrap();
+        let item = items
+            .iter()
+            .find(|item| item["id"].as_str().unwrap().contains(id));
+        let item = item.unwrap_or_else(|| panic!("no {id}: {reply}"));
+        assert!(item["revision"].is_string(), "{item}");
+        item.clone()
     }
 
     async fn milk(&self) -> Value {
-        let milk = self.read_one(REMINDERS).await;
-        assert_eq!(milk["id"], "milk");
-        named("list", "home", &milk)
+        named("list", "home", &self.read_one(REMINDERS, "milk").await)
     }
 
     /// Make a change that needs a card, and answer it.
@@ -324,7 +330,7 @@ async fn an_edit_leaves_every_field_alone_that_is_not_in_the_request() {
     let mac = mac();
     let mut expected = mac.contents();
 
-    let event = mac.read_one(CALENDAR).await;
+    let event = mac.read_one(CALENDAR, MEETING).await;
     let edit = with_fields(
         named("calendar", "first", &event),
         json!({"title": "Review"}),
@@ -334,7 +340,7 @@ async fn an_edit_leaves_every_field_alone_that_is_not_in_the_request() {
     expected.events[0].modified = 1;
     assert_eq!(mac.contents(), expected);
 
-    let ada = mac.read_one(CONTACTS).await;
+    let ada = mac.read_one(CONTACTS, "ada").await;
     let phones = json!({"phones": [{"label": "home", "value": "+1 202 555 0199"}]});
     let edit = with_fields(named("group", "g:family", &ada), phones);
     let edited = mac.allowed_once(CONTACTS, "contacts.edit", edit).await;
@@ -365,7 +371,7 @@ async fn an_event_moved_to_another_day_is_edited_again_with_the_returned_id() {
             mac.helper.world.after_next_save(replace);
             expected.events[0].series = "replaced".into();
         }
-        let event = mac.read_one(CALENDAR).await;
+        let event = mac.read_one(CALENDAR, MEETING).await;
         let start = TEN + DAY;
         let time = json!({"start_ms": start * 1000, "end_ms": (start + 3600) * 1000});
         let edit = with_fields(named("calendar", "first", &event), time);
@@ -440,7 +446,7 @@ async fn an_item_out_of_reach_is_refused_without_a_card_or_a_word_about_it() {
     let moved = mac.change(REMINDERS, COMPLETE, milk).await;
     assert_eq!(moved["outcome"], "item_not_found", "{moved}");
 
-    let ada = named("group", "g:family", &mac.read_one(CONTACTS).await);
+    let ada = named("group", "g:family", &mac.read_one(CONTACTS, "ada").await);
     let delete = || mac.change(CONTACTS, "contacts.delete", ada.clone());
     world.edit(|contents| contents.contacts[0].linked_to = Some("another".into()));
     let linked = delete().await;
@@ -449,7 +455,7 @@ async fn an_item_out_of_reach_is_refused_without_a_card_or_a_word_about_it() {
 
     // The card would have to name a group that the person didn't pick.
     world.edit(|contents| contents.contacts[0].groups.push("secret".into()));
-    let ada = named("group", "g:family", &mac.read_one(CONTACTS).await);
+    let ada = named("group", "g:family", &mac.read_one(CONTACTS, "ada").await);
     let grouped = mac.change(CONTACTS, "contacts.delete", ada).await;
     assert_eq!(grouped["outcome"], "contact_out_of_scope", "{grouped}");
     for reply in [moved, linked, grouped] {
@@ -515,7 +521,9 @@ async fn a_fact_that_changes_after_the_last_look_stops_the_save_in_the_helper() 
             world.contents()
         };
         *mac.helper.before_apply.lock().unwrap() = Some(Box::new(move || world.edit(change)));
-        let item = mac.read_one(ability).await;
+        let item = mac
+            .read_one(ability, if ability == CALENDAR { MEETING } else { "ada" })
+            .await;
         let (action, input) = match ability {
             CALENDAR => ("events.edit", named("calendar", "first", &item)),
             _ => ("contacts.edit", named("group", "g:family", &item)),
@@ -533,16 +541,14 @@ async fn always_allowing_completions_in_groceries_allows_nothing_else() {
     let mac = mac();
     let milk = mac.milk().await;
     assert_done(&mac.allowed(REMINDERS, COMPLETE, milk, "always").await);
-    let bread = mac.read_one(REMINDERS).await;
-    assert_eq!(bread["id"], "bread");
+    let bread = mac.read_one(REMINDERS, "bread").await;
     let done = mac
         .change(REMINDERS, COMPLETE, named("list", "home", &bread))
         .await;
     let bread = named("list", "home", assert_done(&done));
     assert_eq!(mac.cards().len(), 1);
 
-    let report = mac.read_one(REMINDERS).await;
-    assert_eq!(report["id"], "report");
+    let report = mac.read_one(REMINDERS, "report").await;
     let report = named("list", "work", &report);
     let edit = with_fields(bread.clone(), json!({"title": "Buy rolls"}));
     for (action, input) in [
@@ -580,7 +586,7 @@ async fn a_helper_that_is_killed_around_the_save_leaves_the_change_uncertain() {
         assert_eq!((mac.saves(), mac.applies().len()), (1, 1), "{case}");
 
         // A new helper takes the next change.
-        let next = mac.read_one(REMINDERS).await;
+        let next = mac.read_one(REMINDERS, "bread").await;
         let next = named("list", "home", &next);
         assert_done(&mac.allowed_once(REMINDERS, COMPLETE, next).await);
         assert_eq!(mac.helpers_started(), 2, "{case}");
@@ -686,7 +692,7 @@ async fn a_contact_that_its_account_does_not_let_go_is_reported_as_not_deleted()
     let before = mac.contents();
     let refuse: Step = Box::new(|_| Err(("CNErrorDomain", 207)));
     mac.helper.world.before_next_save(refuse);
-    let ada = named("group", "g:family", &mac.read_one(CONTACTS).await);
+    let ada = named("group", "g:family", &mac.read_one(CONTACTS, "ada").await);
     let delete = || async {
         mac.call(
             CHANNEL,

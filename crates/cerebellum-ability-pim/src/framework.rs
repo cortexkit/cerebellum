@@ -1,9 +1,9 @@
 //! The store types of EventKit and Contacts, and the only place that names
-//! them. Everything else in this crate takes them from here.
+//! them. Everything else in this library takes them from here.
 //!
 //! The `test-support` feature replaces all of them with in-memory types that
 //! have the same names and methods. The real ones are then no part of this
-//! crate, so nothing in it can open a real store, change one or ask macOS for
+//! library, so nothing in it can open a real store, change one or ask macOS for
 //! a permission. No other code depends on the feature.
 
 #[cfg(not(feature = "test-support"))]
