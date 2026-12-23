@@ -14,6 +14,7 @@ mod marker_idle;
 mod persisted_hints;
 mod restore_fallback;
 mod restore_reserve;
+mod second_front;
 mod unit_cost;
 
 const TARGET: u32 = 200;
@@ -23,6 +24,8 @@ const OUR_PID: i64 = 7;
 const WHOLE_WINDOW: LateWatch = LateWatch::WholeWindow {
     already_restored: false,
 };
+
+type Between = Box<dyn FnOnce(&mut FakeDesk) -> bool>;
 
 /// A desktop on a fake clock. A fronting request takes effect after
 /// `front_latency_ms`; each unit takes `unit_ms` to post.
@@ -89,6 +92,14 @@ struct FakeDesk {
     /// A window-server listing read through the production routing, when
     /// set; units are then posted through it too.
     listing: Option<listing::Listing>,
+    /// What happens between two fronts of one call, and whether the host then
+    /// allows the second one.
+    between_fronts: Option<Between>,
+    /// Events the bracket's own tap has not handed over yet.
+    tap_events: Vec<SourcedInputEvent>,
+    /// The hardware table and the tap's state, on a host whose marker counts
+    /// as input.
+    evidence: Option<MarkerTailEvidence>,
     /// Unit post costs kept as a keystroke host keeps them, when set.
     unit_costs: Option<latency::UnitPostCosts>,
     /// The instant the desk clock's zero stands for, plus an offset, so a
@@ -140,6 +151,9 @@ impl FakeDesk {
             landings_at: Vec::new(),
             input_at: None,
             listing: None,
+            between_fronts: None,
+            tap_events: Vec::new(),
+            evidence: None,
             unit_costs: None,
             clock_origin: std::time::Instant::now(),
             clock_offset_ms: 0,
@@ -287,8 +301,17 @@ impl FrontingBracketHost for FakeDesk {
                     platform_delivery_latency_ms: None,
                 }]
             }
-            _ => Vec::new(),
+            _ => std::mem::take(&mut self.tap_events),
         }
+    }
+    fn prepare_second_front(&mut self) -> bool {
+        match self.between_fronts.take() {
+            Some(between) => between(self),
+            None => true,
+        }
+    }
+    fn observer_evidence(&mut self, _tap: &()) -> Option<MarkerTailEvidence> {
+        self.evidence
     }
     fn post_heartbeat(&mut self) -> HeartbeatProbe {
         HeartbeatProbe {

@@ -34,20 +34,20 @@ const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 #[cfg(target_os = "macos")]
 fn mac_picture_plane() -> Result<cerebellum::computer_capability::RunningComputerPlane, String> {
-    use cerebellum::computer::{dispatch::UserIdleEstimator, platform::MacOs26PlatformDriver};
+    use cerebellum::computer_capability::mac_driver::{mac_driver_factory, MacDriverReviews};
     use cerebellum::computer_capability::{computer_audit, ComputerPlane};
 
     let audit = computer_audit(JournalPersistence::Isolated).map_err(|error| error.to_string())?;
-    let idle = Arc::new(Mutex::new(UserIdleEstimator::new()));
     // The native picture bracket checks the driver's takeover review as well
     // as the plane's admission. Give only this isolated driver a desk binding;
     // the route below admits read_state, not any input capability.
-    Ok(ComputerPlane::with_synthetic_driver(audit, move || {
-        MacOs26PlatformDriver::default()
-            .without_expected_post_condition()
-            .with_takeover_dispatch_review_revision(Some("picture-text-desk-unreviewed".into()))
-            .with_shared_user_idle(Arc::clone(&idle))
-    })
+    Ok(ComputerPlane::with_synthetic_driver(
+        audit,
+        mac_driver_factory(MacDriverReviews {
+            takeover_dispatch: Some("picture-text-desk-unreviewed".into()),
+            ..MacDriverReviews::default()
+        }),
+    )
     .with_fronting_bracket_admitted(true)
     .with_app_use_fronting_admitted(true))
 }

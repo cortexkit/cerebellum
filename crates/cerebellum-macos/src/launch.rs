@@ -597,6 +597,29 @@ impl ReleasedChild {
         }
     }
 
+    /// Wait for the target to end by `deadline` and reap it; the returned value
+    /// is its raw `waitpid` status. `None` leaves a target that still runs, or
+    /// can't be reaped yet, with this handle.
+    ///
+    /// The kernel announces an exit shortly before the child can be reaped, so
+    /// one look right after the announcement can miss a status that is there a
+    /// moment later.
+    pub fn exit_status_until(&mut self, deadline: Instant) -> Option<i32> {
+        if self.reap.is_reaped() {
+            return None;
+        }
+        let left = || deadline.checked_duration_since(Instant::now());
+        if !self.watch_exit().ok()?.wait(left()?).ok()? {
+            return None;
+        }
+        loop {
+            if let Some(status) = self.try_wait_status() {
+                return Some(status);
+            }
+            std::thread::sleep(left()?.min(Duration::from_millis(1)));
+        }
+    }
+
     /// Block until the target exits, then reap it in the launcher.
     ///
     /// A deliberate wait with no bound of its own. The ability helper's
@@ -2834,6 +2857,28 @@ mod tests {
         released.reap_exited().expect("reap the exited target");
 
         assert_reaped_by_launcher(generation.pid);
+    }
+
+    #[test]
+    fn the_status_of_a_released_target_is_waited_for_until_the_deadline() {
+        let _serial = serialize_launch_fixtures();
+        let mut ends = spawn_shell("exit 3")
+            .release()
+            .expect("release exact generation");
+        let pid = ends.generation().pid;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(ends.exit_status_until(deadline), Some(3 << 8));
+        assert_reaped_by_launcher(pid);
+        assert_eq!(ends.exit_status_until(deadline), None);
+
+        let mut runs = spawn_shell("exec /bin/sleep 30")
+            .release()
+            .expect("release exact generation");
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert_eq!(runs.exit_status_until(deadline), None);
+        assert!(Instant::now() >= deadline);
+        // The handle still owns the running target.
+        runs.terminate_and_reap().expect("end the running target");
     }
 
     // A broken wait may still hold CHILD_STATUS, which the generation check
