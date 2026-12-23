@@ -21,6 +21,9 @@ mod hang_guard;
 mod managed_settings;
 mod support;
 use hang_guard::HANG_GUARD;
+#[path = "support/new_mail_tool.rs"]
+mod new_mail_tool;
+use new_mail_tool::new_mail_tool;
 #[path = "conformance/tool_provider.rs"]
 mod tool_provider;
 
@@ -105,7 +108,7 @@ async fn hello_body_matches_wire_v2_contract() {
             .iter()
             .map(|tool| tool["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["ability_use"],
+        tools_without_a_browser(),
         "absent browser config advertises no browser tool"
     );
 
@@ -128,8 +131,16 @@ async fn manifest_omits_browser_capabilities_without_browser_configuration() {
             .iter()
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>(),
-        ["ability_use"]
+        tools_without_a_browser()
     );
+}
+
+/// What the manifest lists, in order, when neither a browser nor a computer
+/// tool is on offer.
+fn tools_without_a_browser() -> Vec<&'static str> {
+    std::iter::once("ability_use")
+        .chain(new_mail_tool())
+        .collect()
 }
 
 /// A first-party route.bind (Direct principal) is acked with a RouteBindAck
@@ -1017,15 +1028,14 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     // tools are declared by the build whether or not an executable is configured.
     let names: std::collections::BTreeSet<_> =
         tools.iter().map(|tool| tool.name.as_str()).collect();
-    assert!(
-        names
-            .iter()
-            .all(|name| name.starts_with("browser") || *name == "ability_use"),
-        "{names:?}"
-    );
+    let others: Vec<_> = names
+        .iter()
+        .copied()
+        .filter(|name| !name.starts_with("browser"))
+        .collect();
+    assert_eq!(others, tools_without_a_browser(), "{names:?}");
     assert!(names.contains("browser.status"), "{names:?}");
     assert!(names.contains("browser_use"), "{names:?}");
-    assert!(names.contains("ability_use"), "{names:?}");
 
     managed_settings::record_phase("opening a route that requires managed settings");
     let route = open_live_route(&mut client).await;
@@ -1400,8 +1410,10 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
         "browser.click_point",
         "browser.scroll",
         "browser_use",
-        "ability_use",
-    ] {
+    ]
+    .into_iter()
+    .chain(tools_without_a_browser())
+    {
         assert!(
             registered.contains(&expected),
             "the daemon's catalogue is missing {expected}: {registered:?}"
@@ -1419,8 +1431,9 @@ async fn live_daemon_registers_the_browser_surface_when_a_browser_is_configured(
 
     assert_eq!(
         registered.len(),
-        12,
-        "expected ten browser tools, the flat browser_use adapter, and ability_use: {registered:?}"
+        11 + tools_without_a_browser().len(),
+        "expected ten browser tools, the flat browser_use adapter, and the tools that need no \
+         browser: {registered:?}"
     );
 
     // The catalog is static. A bind also requires the service to have

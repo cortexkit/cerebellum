@@ -23,9 +23,9 @@ use cortexkit_role_tool_provider_conformance::{
     harness::{
         Harness, HarnessError, KillPoint, KillReport, PointDeclaration, RouteStamp, Trigger,
     },
-    run_suite, CallSpec, Capability, CaseOutcome, Exchange, InitialToolVersionFixture,
-    MinorVersionProbe, ObservedFrame, RouteFailure, ScopedPrincipals, SuiteReport, SuiteVerdict,
-    ToolProviderSubject, ToolRoute, ToolVersionFixture,
+    run_suite, CallModeProbe, CallSpec, Capability, CaseOutcome, Exchange,
+    InitialToolVersionFixture, MinorVersionProbe, ObservedFrame, RouteFailure, ScopedPrincipals,
+    SuiteReport, SuiteVerdict, ToolProviderSubject, ToolRoute, ToolVersionFixture,
 };
 use std::collections::BTreeSet;
 use std::sync::{
@@ -45,6 +45,9 @@ struct ComputerVersion {
 struct Route {
     planes: Arc<Planes>,
     channel: u16,
+    /// A second route, opened as an automation's own. Calls to the tool for new
+    /// mail go over it, because the provider answers them on no other kind.
+    automation_channel: Option<u16>,
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 const OWNER: &str = "reserved:prefrontal";
@@ -53,6 +56,12 @@ const BROWSER: Subject = Subject { computer: None };
 
 fn computer_probe_arguments() -> Value {
     json!({"action":"takeover_move","image_id":"fixture-image","to":{"x":1,"y":1}})
+}
+
+/// The first check of an automation, which has no cursor yet. The Fonso has no
+/// address here, so the reply says that and nobody's Mail is asked.
+fn new_mail_call(tool: &str) -> CallSpec {
+    (tool.into(), json!({}))
 }
 
 fn frame(channel: u16, body: Value) -> Frame {
@@ -157,7 +166,31 @@ async fn bind_route(
     Ok(Route {
         planes: planes.clone(),
         channel,
+        automation_channel: None,
     })
+}
+
+/// The route of an automation that may act for its Fonso.
+async fn bind_automation_route(
+    planes: &Arc<Planes>,
+    consumer_capabilities: Option<Vec<String>>,
+) -> Result<Route, HarnessError> {
+    let flow = ScopeStamp::new(principal(OWNER), "conformance-flow", 1, ScopeKind::Head)
+        .with_attributes(
+            ScopeAttributes::new()
+                .with_agent_id(Some("conformance".into()))
+                .with_flow_id(Some("conformance-flow".into()))
+                .with_delegates(true),
+        )
+        .with_owner_authorized(true);
+    bind_route(
+        planes,
+        principal("reserved:basal"),
+        Some(flow),
+        Some(CallMode::Flow),
+        consumer_capabilities,
+    )
+    .await
 }
 
 impl Subject {
@@ -170,23 +203,14 @@ impl Subject {
         if self.computer.is_some() && stamp.scope.is_none() {
             // A flow route refuses takeover after admitting the schema pin,
             // without dispatching input or requiring a desktop.
-            let flow = ScopeStamp::new(principal(OWNER), "conformance-flow", 1, ScopeKind::Head)
-                .with_attributes(
-                    ScopeAttributes::new()
-                        .with_agent_id(Some("conformance".into()))
-                        .with_flow_id(Some("conformance-flow".into())),
-                )
-                .with_owner_authorized(true);
-            return bind_route(
-                planes,
-                principal(&stamp.principal),
-                Some(flow),
-                Some(CallMode::Flow),
-                consumer_capabilities,
-            )
-            .await;
+            return bind_automation_route(planes, consumer_capabilities).await;
         }
-        bind_reader_route(planes, stamp, consumer_capabilities).await
+        let mut route = bind_reader_route(planes, stamp, consumer_capabilities.clone()).await?;
+        if new_mail_tool().is_some() {
+            let automation = bind_automation_route(planes, consumer_capabilities).await?;
+            route.automation_channel = Some(automation.channel);
+        }
+        Ok(route)
     }
 }
 
@@ -267,12 +291,19 @@ impl Harness for Subject {
 #[async_trait]
 impl ToolRoute for Route {
     async fn request(&self, body: Value) -> Result<Exchange, RouteFailure> {
+        let new_mail = body["name"].as_str().is_some_and(is_new_mail_tool);
         let tool = body["name"]
             .as_str()
-            .filter(|name| matches!(*name, "browser_use" | "computer_use" | "ability_use"))
+            .filter(|name| {
+                new_mail || matches!(*name, "browser_use" | "computer_use" | "ability_use")
+            })
             .map(str::to_owned);
+        let channel = self
+            .automation_channel
+            .filter(|_| new_mail)
+            .unwrap_or(self.channel);
         let (tx, mut rx) = mpsc::channel(64);
-        cerebellum::handle_frame_for_test(frame(self.channel, body), &tx, &self.planes)
+        cerebellum::handle_frame_for_test(frame(channel, body), &tx, &self.planes)
             .await
             .map_err(|error| RouteFailure::new(error.to_string()))?;
         drop(tx);
@@ -302,6 +333,10 @@ impl ToolRoute for Route {
             "no deterministic slow action in the browser-free harness",
         ))
     }
+}
+
+fn is_new_mail_tool(name: &str) -> bool {
+    new_mail_tool() == Some(name)
 }
 
 fn check_model_visible_size(tool: &str, body: &Value) -> Result<(), RouteFailure> {
@@ -346,6 +381,11 @@ impl ToolProviderSubject for Subject {
         ]);
         if self.computer.is_none() {
             capabilities.insert(Capability::DisableTool);
+            // Without the tool for new mail every tool serves every known mode,
+            // so there is no refusal to probe.
+            if new_mail_tool().is_some() {
+                capabilities.insert(Capability::CallModes);
+            }
         }
         capabilities
     }
@@ -446,7 +486,28 @@ impl ToolProviderSubject for Subject {
         if self.computer.is_some() {
             calls.push(("computer_use".into(), computer_probe_arguments()));
         }
+        calls.extend(new_mail_tool().map(new_mail_call));
         calls
+    }
+    fn call_mode_probe(&self) -> Option<CallModeProbe> {
+        Some(CallModeProbe {
+            call: new_mail_call(new_mail_tool()?),
+            unlisted_mode: CallMode::Classic,
+        })
+    }
+    async fn route_with_mode(
+        &self,
+        planes: &Arc<Planes>,
+        stamp: &RouteStamp,
+        mode: &CallMode,
+    ) -> Result<Route, HarnessError> {
+        match mode {
+            CallMode::Classic => {
+                bind_route(planes, principal(&stamp.principal), None, None, None).await
+            }
+            CallMode::Flow => bind_automation_route(planes, None).await,
+            _ => Err(HarnessError::new("no probe opens a route with this mode")),
+        }
     }
     fn slow_call(&self) -> Option<CallSpec> {
         None
@@ -487,15 +548,35 @@ async fn tool_provider_role_conforms_on_production_handler() {
         .as_array()
         .unwrap()
         .contains(&json!("fill_login")));
+    // The suite accepts any well-formed reply, even one about a failure inside
+    // the provider. The example call must get as far as the missing permission.
+    if let Some((name, arguments)) = new_mail_tool().map(new_mail_call) {
+        let exchange = route
+            .request(json!({"name": name, "arguments": arguments}))
+            .await
+            .unwrap();
+        let [ObservedFrame::Response(reply)] = exchange.frames.as_slice() else {
+            panic!(
+                "the example call got no single reply: {:?}",
+                exchange.frames
+            );
+        };
+        assert_eq!(reply, &json!({"outcome": "mail_address_off"}));
+    }
     drop((route, planes));
     let _ = fs::remove_dir_all(catalog_root);
     let root = live_daemon_directory(0);
     let report = run_suite(&BROWSER, &root).await.unwrap();
     let report_text = report.render();
     println!("{report_text}");
-    // The tools serve every known mode, so no production tool can be a
-    // restricted-mode probe. Unknown bind modes have separate handler tests.
-    assert!(report_text.contains("SKIP call_mode_matches_catalog"));
+    // Only the tool for new mail leaves out a known mode, so a build without it
+    // has no restricted-mode probe. Unknown bind modes have separate handler
+    // tests.
+    if new_mail_tool().is_some() {
+        assert!(report_text.contains("PASS call_mode_matches_catalog"));
+    } else {
+        assert!(report_text.contains("SKIP call_mode_matches_catalog"));
+    }
     assert!(report_text.contains("PASS tool_result_v1_valid"));
     assert!(report_text.contains("PASS catalog_schemas_portable"));
     assert!(report_text.contains("PASS late_results_incarnation_change_refused"));
@@ -670,8 +751,12 @@ async fn live_daemon_catalog_preserves_registered_flat_definition() {
     assert_eq!(response.header.ty, FrameType::Response);
     let answer: cortexkit_role_tool_provider::catalog::CatalogAnswer =
         serde_json::from_slice(&response.body).unwrap();
-    assert_eq!(answer.tools.len(), 2);
-    for name in ["browser_use", "ability_use"] {
+    let expected: Vec<_> = ["browser_use", "ability_use"]
+        .into_iter()
+        .chain(new_mail_tool())
+        .collect();
+    assert_eq!(answer.tools.len(), expected.len());
+    for name in expected {
         let flat = tools.iter().find(|tool| tool.name == name).unwrap();
         let definition = answer.tools.iter().find(|tool| tool.name == name).unwrap();
         assert_eq!(definition.description, flat.description);

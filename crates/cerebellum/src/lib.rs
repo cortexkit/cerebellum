@@ -1128,7 +1128,10 @@ mod windows_withheld;
 /// capability that fails as an unknown method, which is indistinguishable from
 /// the module not having it at all -- except that the caller was told otherwise.
 pub fn dispatchable_tool(name: &str) -> Option<&str> {
-    dispatchable_tool_with_browser(name, false)
+    dispatchable_tool_with_browser(name, false).or_else(|| {
+        (name == mail_address::tool::NAME && mail_address::tool::served(ability::platform()))
+            .then_some(name)
+    })
 }
 
 pub use management_dispatch::dispatchable_management_operation;
