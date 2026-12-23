@@ -2,11 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Mutex, OnceLock, PoisonError,
-    },
-    thread,
     time::{Duration, Instant},
 };
 
@@ -15,8 +10,6 @@ use super::{
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
 
-/// Mail answered more events at a time faster, but left some unanswered.
-const AT_ONCE: usize = 4;
 /// For an event about every mail of an inbox. With 30,000 mails Mail took up
 /// to 0.84 seconds.
 const INBOX_LIMIT: Duration = Duration::from_secs(5);
@@ -111,62 +104,31 @@ impl<R: RawMail> Asking<'_, R> {
     /// Reads the facts of several mails, in their order. A mail is None if it
     /// is gone or one of its facts can't be read. The answer ends in front of
     /// the first mail there was no time for.
+    ///
+    /// Mail gets one event after the other. It answers one about every 16
+    /// milliseconds however many wait, and with several waiting it leaves
+    /// single ones lying for half a second or for good.
     pub(super) fn facts(&self, wanted: &[Wanted<'_>]) -> Result<Vec<Option<Facts>>, SourceError> {
-        let events: Vec<_> = wanted
-            .iter()
-            .flat_map(|mail| mail.facts.iter().map(move |fact| (mail, *fact)))
-            .collect();
-        let answers: Vec<OnceLock<Option<Value>>> =
-            events.iter().map(|_| OnceLock::new()).collect();
-        let next = AtomicUsize::new(0);
-        let failed = Mutex::new(None);
-        let ask = || loop {
-            let failure = || failed.lock().unwrap_or_else(PoisonError::into_inner);
-            // After a failure the events already sent are still waited for, but
-            // Mail gets no further one.
-            if failure().is_some() {
-                break;
-            }
-            let Ok(limit) = self.time(MAIL_LIMIT, MAIL_LEAST) else {
-                break;
-            };
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some((mail, fact)) = events.get(index) else {
-                break;
-            };
-            let answer = match self
-                .raw
-                .fact(self.mail, mail.inbox, mail.number, *fact, limit)
-            {
-                Ok(value) => Some(value),
-                Err(EventError::Gone | EventError::Unreadable) => None,
-                Err(error) => {
-                    failure().get_or_insert(whole(error));
-                    break;
-                }
-            };
-            let _ = answers[index].set(answer);
-        };
-        thread::scope(|scope| {
-            for _ in 1..AT_ONCE.min(events.len()) {
-                // Without another thread the events only take longer.
-                let _ = thread::Builder::new().spawn_scoped(scope, ask);
-            }
-            ask();
-        });
-        if let Some(error) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
-            return Err(error);
-        }
-        let mut answers = answers.into_iter().map(OnceLock::into_inner);
         let mut read = Vec::with_capacity(wanted.len());
-        for mail in wanted {
-            let of_mail: Vec<_> = answers.by_ref().take(mail.facts.len()).collect();
-            let Some(of_mail) = of_mail.into_iter().collect::<Option<Vec<_>>>() else {
-                break;
-            };
-            let facts = mail.facts.iter().copied().zip(of_mail);
-            let facts: Option<_> = facts.map(|(fact, value)| Some((fact, value?))).collect();
-            read.push(facts.map(Facts));
+        'mails: for mail in wanted {
+            let mut facts = BTreeMap::new();
+            for fact in mail.facts {
+                let Ok(limit) = self.time(MAIL_LIMIT, MAIL_LEAST) else {
+                    return Ok(read);
+                };
+                let answer = self
+                    .raw
+                    .fact(self.mail, mail.inbox, mail.number, *fact, limit);
+                match answer {
+                    Ok(value) => facts.insert(*fact, value),
+                    Err(EventError::Gone | EventError::Unreadable) => {
+                        read.push(None);
+                        continue 'mails;
+                    }
+                    Err(error) => return Err(whole(error)),
+                };
+            }
+            read.push(Some(Facts(facts)));
         }
         Ok(read)
     }
