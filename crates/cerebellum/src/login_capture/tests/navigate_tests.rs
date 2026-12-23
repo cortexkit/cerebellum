@@ -15,7 +15,7 @@ fn login_url() -> String {
 }
 
 /// The words the caller reads for this reply.
-fn told(reply: &Value) -> String {
+pub(super) fn told(reply: &Value) -> String {
     let encoded = crate::tool_result::encode(reply.clone()).unwrap();
     let encoded: Value = serde_json::from_slice(&encoded).unwrap();
     encoded["content"][0]["text"].as_str().unwrap().to_owned()
@@ -235,7 +235,7 @@ async fn a_foreground_refusal_keeps_its_stage_and_its_journal_record() {
     );
     assert_eq!(
         told(&outcome.reply),
-        "Capture launch failed.\nRetry the capture.\nStage: present."
+        "Windows kept the browser window behind other windows; its taskbar button is flashing.\nRetry the capture.\nStage: present."
     );
     assert_eq!(outcome.journal.outcome, "refused:capture_launch_failed");
 }

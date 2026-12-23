@@ -42,13 +42,20 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod cleanup;
+mod drive;
 #[cfg(unix)]
 mod host_fs;
+mod launch_refusal;
 mod navigate;
+mod profile_directory;
 mod scratch;
+pub use drive::CaptureDriveError;
+use drive::{PresentFailure, Trouble};
 #[cfg(unix)]
 pub(crate) use host_fs::remove_everything_in;
-pub use navigate::CaptureNavigateError;
+pub use launch_refusal::CaptureLaunchRefusal;
+pub use navigate::{CaptureNavigateError, NetError};
+use profile_directory::ProfileDirectoryProblem;
 use scratch::{capture_cleanup_remedy, ResidueCause, RETAINED_SCRATCH_REMEDY};
 
 use cerebellum_core::identity::AcceptedBindFacts;
@@ -762,22 +769,18 @@ pub trait ScratchEvidence: Send + Sync {
     fn profile_use(&self, directory: &Path) -> Option<crate::launch_recovery::ProfileEvidence>;
 }
 
-/// Why a capture browser operation failed. Carries no page or cookie text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaptureDriveError;
-
 pub(crate) const WINDOWS_FOREGROUND_REFUSAL: &str =
     "Windows kept the browser window behind other windows; its taskbar button is flashing";
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum CapturePresentError {
-    Unavailable,
+    Drive(CaptureDriveError),
     WindowsForegroundDenied,
 }
 
 impl From<CaptureDriveError> for CapturePresentError {
-    fn from(_: CaptureDriveError) -> Self {
-        Self::Unavailable
+    fn from(error: CaptureDriveError) -> Self {
+        Self::Drive(error)
     }
 }
 
@@ -793,7 +796,7 @@ pub struct SessionProbe {
 }
 
 /// Why a verification did not show a working session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationFailure {
     /// The load ended on another origin, as a site does when it sends an
     /// unauthenticated request to a separate sign-in host.
@@ -802,8 +805,9 @@ pub enum VerificationFailure {
     SignInPage,
     /// The main document's status was not 2xx, or none was seen.
     Status(Option<u16>),
-    /// The browser could not carry out the load.
-    Unreadable,
+    /// The browser could not carry out the load. Holds Chrome's network error
+    /// when it named one.
+    Unreadable(Option<NetError>),
     /// The heuristic held with no handoff time left to load anything.
     NotChecked,
 }
@@ -811,14 +815,24 @@ pub enum VerificationFailure {
 impl VerificationFailure {
     /// Words for the reply's remedy. Never names the final URL: a sign-in
     /// redirect can carry tokens in its query.
-    fn describe(self) -> String {
+    fn describe(&self) -> String {
         match self {
             Self::OffOrigin => "ended on another origin".to_string(),
             Self::SignInPage => "ended on a sign-in page".to_string(),
             Self::Status(Some(status)) => format!("answered HTTP {status}"),
             Self::Status(None) => "returned no page response".to_string(),
-            Self::Unreadable => "could not be loaded".to_string(),
+            Self::Unreadable(Some(error)) => format!("failed: {error}"),
+            Self::Unreadable(None) => "could not be loaded".to_string(),
             Self::NotChecked => "was not checked before the handoff ended".to_string(),
+        }
+    }
+
+    /// What the caller should do next. A network error says nothing about the
+    /// sign-in, so it doesn't send the person back to finish one.
+    fn remedy(&self, fetch_url: &str) -> String {
+        match self {
+            Self::Unreadable(Some(_)) => "Check that fetch_url is right and that its site can be reached. After that, capture again; the person has to sign in again".to_string(),
+            _ => format!("Have the person finish signing in (every step, until {fetch_url} opens signed in), then capture again"),
         }
     }
 }
@@ -912,12 +926,6 @@ pub trait CaptureBrowser: Send {
     /// Terminate and reap the browser and close its launch record. Safe to
     /// call more than once.
     fn close(&mut self) -> Result<(), CaptureDriveError>;
-}
-
-/// A launch refusal, reduced to the stage that refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureLaunchRefusal {
-    pub stage: String,
 }
 
 /// Internal disposal decision; the refusal's stage is only for reporting.
@@ -1391,25 +1399,26 @@ enum HandoffFailure {
         error: CaptureNavigateError,
         host: String,
     },
-    Present(CapturePresentError),
+    Present(PresentFailure),
     Stage(&'static str),
 }
 
 impl HandoffFailure {
     fn refusal(&self) -> Value {
-        let stage = match self {
-            Self::Navigate { error, host } => return error.refusal(host),
-            Self::Present(_) => "present",
-            Self::Stage(stage) => stage,
-        };
-        let mut reply = json!({"stage": stage, "remedy": "retry the capture"});
-        if matches!(
-            self,
-            Self::Present(CapturePresentError::WindowsForegroundDenied)
-        ) {
-            reply["message"] = Value::String(WINDOWS_FOREGROUND_REFUSAL.into());
+        match self {
+            Self::Navigate { error, host } => error.refusal(host),
+            Self::Present(failure) => failure.refusal(),
+            Self::Stage(stage) => json!({"stage": stage, "remedy": "retry the capture"}),
         }
-        reply
+    }
+
+    /// The kind of failure as the journal's outcome text names it.
+    fn kind(&self) -> Option<&str> {
+        match self {
+            Self::Navigate { error, .. } => Some(error.kind()),
+            Self::Present(failure) => failure.kind(),
+            Self::Stage(_) => None,
+        }
     }
 }
 
@@ -1908,14 +1917,15 @@ impl CaptureModule {
         if registry_manages_profile {
             let fs = Arc::clone(&self.env.fs);
             let checked_root = root.clone();
-            if !matches!(
-                tokio::task::spawn_blocking(move || fs.prepare_root(&checked_root)).await,
-                Ok(Ok(()))
-            ) {
-                return record.refused(
-                    "capture_launch_failed",
-                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
-                );
+            let prepared =
+                tokio::task::spawn_blocking(move || fs.prepare_root(&checked_root)).await;
+            let problem = match prepared {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(ProfileDirectoryProblem::from(&error)),
+                Err(_) => Some(ProfileDirectoryProblem::Unusable),
+            };
+            if let Some(problem) = problem {
+                return record.launch_failed(problem.refusal(), Some(problem.kind()));
             }
         } else {
             let tool = self.env.exclusion.tool_name();
@@ -1978,11 +1988,12 @@ impl CaptureModule {
             creation_stamp: None,
         };
         if !registry_manages_profile {
-            let Ok(created) = self.env.fs.create_profile(&root, OsStr::new(&profile_name)) else {
-                return record.refused(
-                    "capture_launch_failed",
-                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
-                );
+            let created = match self.env.fs.create_profile(&root, OsStr::new(&profile_name)) {
+                Ok(created) => created,
+                Err(error) => {
+                    let problem = ProfileDirectoryProblem::from(&error);
+                    return record.launch_failed(problem.refusal(), Some(problem.kind()));
+                }
             };
             self.remember_created(&placement.profile_directory, created);
             // The stamp comes from the identities read when the directory was
@@ -1992,10 +2003,10 @@ impl CaptureModule {
                 let disposal = self
                     .dispose(&custody, None, &placement, CaptureScratch::Dispose)
                     .await;
-                return record.with_deletion(disposal.deleted).refused(
-                    "capture_launch_failed",
-                    json!({"stage": "profile_directory", "remedy": "check the capture directory, then retry"}),
-                );
+                let problem = ProfileDirectoryProblem::Unusable;
+                return record
+                    .with_deletion(disposal.deleted)
+                    .launch_failed(problem.refusal(), Some(problem.kind()));
             };
             placement.creation_stamp = Some(capture_stamp(
                 &attempt,
@@ -2024,13 +2035,12 @@ impl CaptureModule {
             let preflight = Ok(());
             let launched = preflight.and_then(|()| {
                 launcher
-                    .launch_capture_cancellable(
-                        &accepted,
-                        &attempt,
-                        &launch_placement,
-                        &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
-                    )
-                    .map_err(|(refusal, scratch)| (json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}), scratch))
+                    .launch_capture_cancellable(&accepted, &attempt, &launch_placement, &|| {
+                        invocation
+                            .as_ref()
+                            .is_some_and(|guard| guard.check().is_err())
+                    })
+                    .map_err(|(refusal, scratch)| (refusal.reply(), scratch))
             });
             // Returned behind the result, so a result nobody awaits any more
             // (a started browser among it) is dropped before the slot is.
@@ -2081,16 +2091,9 @@ impl CaptureModule {
             Ok(end) => end,
             Err(error) => {
                 let disposal = dispose(browser).await;
-                let mut outcome = record
+                return record
                     .with_deletion(disposal.deleted)
-                    .refused("capture_launch_failed", error.refusal());
-                // The journal's outcome is free text that a failed deposit
-                // already extends with its reason in this way.
-                if let HandoffFailure::Navigate { error, .. } = &error {
-                    let kind = error.kind();
-                    outcome.journal.outcome += &format!(":{}:{kind}", navigate::STAGE);
-                }
-                return outcome;
+                    .launch_failed(error.refusal(), error.kind());
             }
         };
         let outcome_word = match end {
@@ -2122,31 +2125,30 @@ impl CaptureModule {
         let fetch_url = request.fetch_url.clone();
         let deadline_ms = self.env.drive_deadline_ms;
         let (browser, header) = on_browser(&custody, browser, move |browser| {
-            browser.cookie_request_header(&fetch_url, deadline_ms)
+            drive::read_cookies(browser, &fetch_url, deadline_ms)
         })
         .await;
-        let header = match header {
-            Some(Ok(Ok(header))) => header,
-            Some(Ok(Err(CookieHeaderError::Empty))) => {
+        let header = match header.unwrap_or(Err(Trouble::ToolFailed)) {
+            Ok(Ok(header)) => header,
+            Ok(Err(CookieHeaderError::Empty)) => {
                 let disposal = dispose(browser).await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_no_cookies_for_url",
                     json!({"url": request.fetch_url, "remedy": "check fetch_url is the URL the holder requests after login, then capture again"}),
                 );
             }
-            Some(Ok(Err(CookieHeaderError::Unusable))) => {
+            Ok(Err(CookieHeaderError::Unusable)) => {
                 let disposal = dispose(browser).await;
                 return record.with_deletion(disposal.deleted).refused(
                     "capture_header_unusable",
                     json!({"url": request.fetch_url, "remedy": "this site's cookies cannot be carried as one request header"}),
                 );
             }
-            Some(Err(CaptureDriveError)) | None => {
+            Err(trouble) => {
                 let disposal = dispose(browser).await;
-                return record.with_deletion(disposal.deleted).refused(
-                    "capture_launch_failed",
-                    json!({"stage": "cookie_read", "remedy": "retry the capture"}),
-                );
+                return record
+                    .with_deletion(disposal.deleted)
+                    .launch_failed(drive::cookie_read_refusal(trouble), Some(trouble.kind()));
             }
         };
         if (call.cancelled)() {
@@ -2261,17 +2263,19 @@ impl CaptureModule {
         }
         let opening_origin = origin.to_string();
         let (browser, opened) = on_browser(slot, browser, move |browser| {
-            browser.present(deadline_ms)?;
-            let names = browser.cookie_names_for_origin(&opening_origin, deadline_ms)?;
+            let names = browser
+                .present(deadline_ms)
+                .and_then(|()| Ok(browser.cookie_names_for_origin(&opening_origin, deadline_ms)?))
+                .map_err(|error| PresentFailure::of(browser, &error, deadline_ms))?;
             // Preserve the credential step even if sign-in finishes before the
             // first poll after the window is handed to the person.
             let credential_field = browser.has_credential_field(deadline_ms).unwrap_or(false);
-            Ok::<_, CapturePresentError>((names, credential_field))
+            Ok::<_, PresentFailure>((names, credential_field))
         })
         .await;
         let (opening_cookie_names, mut saw_credential_field) = match opened {
             Some(Ok(baseline)) => baseline,
-            Some(Err(error)) => return (browser, Err(HandoffFailure::Present(error))),
+            Some(Err(failure)) => return (browser, Err(HandoffFailure::Present(failure))),
             None => return (browser, Err(HandoffFailure::Stage("present"))),
         };
         let Some(mut browser) = browser else {
@@ -2437,7 +2441,10 @@ impl CaptureModule {
             browser = returned;
             let verdict = match probed {
                 Some(Ok(probe)) => session_verified(&request.fetch_url, &probe),
-                Some(Err(CaptureDriveError)) | None => Err(VerificationFailure::Unreadable),
+                Some(Err(CaptureDriveError::PageFailed(error))) => {
+                    Err(VerificationFailure::Unreadable(error))
+                }
+                Some(Err(_)) | None => Err(VerificationFailure::Unreadable(None)),
             };
             match verdict {
                 Ok(()) => return (Some(browser), Ok(HandoffEnd::LoginVerified)),
@@ -2498,7 +2505,7 @@ impl VerificationRecord {
 
     /// The last failure, when the heuristic held but no verification passed.
     fn last_failure(&self) -> Option<VerificationFailure> {
-        self.last.as_ref().map(|(_, _, failure)| *failure)
+        self.last.as_ref().map(|(_, _, failure)| failure.clone())
     }
 }
 
@@ -2773,6 +2780,18 @@ impl Record {
         }
     }
 
+    /// A browser that didn't start or didn't do its part. The journal's outcome
+    /// is free text, so it also names the stage and the kind of failure, as a
+    /// failed deposit names its reason there.
+    fn launch_failed(self, refusal: Value, kind: Option<&str>) -> CaptureOutcome {
+        let stage = refusal["stage"].as_str().unwrap_or_default().to_owned();
+        let mut outcome = self.refused("capture_launch_failed", refusal);
+        if let Some(kind) = kind {
+            outcome.journal.outcome += &format!(":{stage}:{kind}");
+        }
+        outcome
+    }
+
     /// How a deposit ended, as the reply and the journal record. The journal
     /// keeps the vault's outcome or the refusal's reason, and the header's
     /// length; never anything else from the vault's reply.
@@ -2868,8 +2887,9 @@ impl Record {
         let mut ended = self.ended(
             outcome,
             Some(&format!(
-                "the sign-in looked finished, but loading {fetch_url} with the browser's session {}; nothing was captured. Have the person finish signing in (every step, until {fetch_url} opens signed in), then capture again",
-                failure.describe()
+                "the sign-in looked finished, but loading {fetch_url} with the browser's session {}; nothing was captured. {}",
+                failure.describe(),
+                failure.remedy(fetch_url)
             )),
         );
         if let Some(object) = ended.reply.as_object_mut() {
@@ -2900,5 +2920,7 @@ pub mod test_support;
 #[cfg(test)]
 mod tests;
 
+#[cfg(all(test, windows, windows_agent_browser_reviewed))]
+pub(crate) use tests::real_browser_tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) use tests::run_approved_for_launch_test;
