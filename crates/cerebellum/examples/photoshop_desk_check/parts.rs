@@ -220,16 +220,12 @@ impl Check {
         )?;
         self.not_open(&open)?;
 
-        let after = self.state()?;
+        let same = self.state()?.own == before.own;
         let known_history = before.own.iter().all(|document| document.history >= 0);
         let expected = "no test document is changed, has new history or lost the front";
         if known_history {
-            let seen = if after == before {
-                "all the same"
-            } else {
-                "not the same"
-            };
-            self.report.row(after == before, expected, seen)?;
+            let seen = if same { "all the same" } else { "not the same" };
+            self.report.row(same, expected, seen)?;
         } else {
             self.report
                 .not_measured(expected, "Photoshop doesn't tell a document's history")?;
@@ -529,6 +525,8 @@ impl Check {
         let file = format!("one/{TRANSPARENT}");
         let (own, mut sender) = self.own();
         let document = own.open(&mut sender, &file).or_else(stop)?;
+        // The document's own window may need a moment.
+        std::thread::sleep(Duration::from_secs(1));
         let windows = self.windows();
         // The script that started the check then asks the person for a dialog.
         fs::write(self.scratch.join("ready"), "")?;

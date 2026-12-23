@@ -27,6 +27,7 @@ const PHOTOSHOP: &str = "crates/cerebellum-macos/src/photoshop";
 /// What only a build with the feature `desk-probe` has: the scripts and Actions
 /// that the attended check runs.
 const PHOTOSHOP_DESK: &str = "crates/cerebellum-macos/src/photoshop/desk.rs";
+const PHOTOSHOP_TESTS: &str = "crates/cerebellum-macos/src/photoshop/tests.rs";
 const DICTIONARY: &str = "crates/cerebellum-macos/src/photoshop/dictionary.md";
 const ENTRY: &str = "crates/cerebellum/src/lib.rs";
 const BINARY: &str = "crates/cerebellum/src/main.rs";
@@ -108,6 +109,18 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
         "DoAc\"",
         1,
         "runs one of Adobe's own Actions for the attended check, only with the feature `desk-probe`",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DjxM",
+        1,
+        "reads that event without sending it",
+    ),
+    (
+        PHOTOSHOP_TESTS,
+        "DoAc\"",
+        1,
+        "reads that event without sending it",
     ),
     (
         "crates/cerebellum-macos/examples/observed_stage_cost.rs",
@@ -414,15 +427,16 @@ const TOO_NEW: &[&str] = &[
 fn photoshop_runs_a_script_or_an_action_only_in_a_desk_build() {
     let read = |path: &str| std::fs::read_to_string(workspace().join(path)).expect("read source");
     let adapter = read("crates/cerebellum-macos/src/photoshop/mod.rs");
+    let gate = "#[cfg(feature = \"desk-probe\")]";
     let named: Vec<_> = adapter
         .lines()
         .zip(adapter.lines().skip(1))
+        .filter(|(_, line)| line.trim() != gate)
         .filter(|(_, line)| {
             line.split(|letter: char| !letter.is_alphanumeric())
                 .any(|word| word == "desk")
         })
         .collect();
-    let gate = "#[cfg(feature = \"desk-probe\")]";
     assert_eq!(
         named,
         [
@@ -515,7 +529,7 @@ fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
         let sets_dialogs = script.matches("app.displayDialogs = ").count();
         if *name == "common.js" {
             assert_eq!(sets_dialogs, 2);
-            let tried = script.find("try {\n        // An empty").unwrap();
+            let tried = script.find("try {\n        if (!/^").unwrap();
             let off = script.find("app.displayDialogs = DialogModes.NO;").unwrap();
             let back = script
                 .find("finally {\n        app.displayDialogs = dialogs;")

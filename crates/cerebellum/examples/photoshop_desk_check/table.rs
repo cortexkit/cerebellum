@@ -136,7 +136,7 @@ mod tests {
     #[test]
     fn long_cells_wrap_and_every_line_keeps_its_columns() {
         let mut table = Table::default();
-        let long = "x".repeat(60);
+        let long = "z".repeat(60);
         let expected = format!("{} {long}", "a few words ".repeat(5));
         table.add("full disk", &expected, "-1713", Verdict::NotConfirmed);
         let text = table.text();
@@ -144,7 +144,7 @@ mod tests {
         assert!(lines[2].starts_with("full disk         a few words"));
         assert!(lines[2].ends_with("NOT CONFIRMED"));
         assert!(lines.iter().all(|line| line.chars().count() <= 121));
-        assert_eq!(text.matches('x').count(), 60 + 2, "{text}");
+        assert_eq!(text.matches('z').count(), 60, "{text}");
         assert!(text.ends_with("\n0 confirmed, 1 not confirmed, 0 not measured\n"));
     }
 }
