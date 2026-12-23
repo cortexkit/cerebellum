@@ -16,7 +16,7 @@ use cerebellum_macos::{
     frontmost_process_id,
     photoshop::{
         send_without_question_for_attended_check, take_recorded_ends, AutomationState, DeskInput,
-        DeskScript, PhotoshopError, PhotoshopProcess, Reason, RecordedEnd, RequestTime,
+        DeskScript, Dialogs, PhotoshopError, PhotoshopProcess, Reason, RecordedEnd, RequestTime,
     },
 };
 use serde_json::{json, Value};
@@ -179,6 +179,9 @@ pub struct Check {
     pub known: Vec<Known>,
     /// The ids of all documents that were open before the check.
     pub open_before: Option<Vec<i32>>,
+    /// Whether Photoshop showed windows to programs before the check. During it,
+    /// the setting is `never`.
+    pub dialogs_before: Option<Dialogs>,
     /// The requests of the first export that saved a picture.
     pub saved: Option<Ends>,
     /// The first error of writing the log. Nothing else could report it.
@@ -200,7 +203,8 @@ impl Photoshop for Sender<'_> {
             Script::Front => DeskScript::Front,
             Script::Close => DeskScript::Close,
             Script::CountActions => DeskScript::CountActions,
-            Script::FindActions => DeskScript::FindActions,
+            Script::LoadActions => DeskScript::LoadActions,
+            Script::OwnActions => DeskScript::OwnActions,
         };
         let input = DeskInput {
             folder: input.folder,
@@ -268,6 +272,7 @@ impl Check {
                     scratch,
                     known: Vec::new(),
                     open_before: None,
+                    dialogs_before: None,
                     saved: None,
                     log_failed: None,
                 })
@@ -285,6 +290,8 @@ impl Check {
         } = self;
         let seen = watch.end();
         report.begin("front window")?;
+        // The person goes on working, so a change alone is no failure. Only
+        // Photoshop has to stay behind.
         for change in &seen.changes {
             report.note(&format!(
                 "FRONT {} after {:.1} s, during {}",
@@ -297,16 +304,6 @@ impl Check {
             seen.looks > 0 && !seen.photoshop,
             "Photoshop never comes to the front",
             &format!("{} looks", seen.looks),
-        )?;
-        let changes: Vec<_> = seen
-            .changes
-            .iter()
-            .map(|change| format!("{} during {}", change.application, change.during))
-            .collect();
-        report.row(
-            seen.looks > 0 && changes.is_empty(),
-            "the application in front stays the same",
-            &format!("{} changes. {}", changes.len(), changes.join(", ")),
         )?;
         // A hanging request must not keep the program from ending.
         runtime.shutdown_background();
@@ -412,6 +409,33 @@ impl Check {
 
     pub fn row(&mut self, confirmed: bool, expected: &str, ends: &Ends) -> Outcome {
         Ok(self.report.row(confirmed, expected, &describe(ends))?)
+    }
+
+    /// Make sure that Photoshop shows no window for an error, and remember how the
+    /// person has this set. False if Photoshop doesn't answer.
+    pub fn show_no_windows(&mut self) -> Outcome<bool> {
+        let time = || RequestTime::until(Instant::now() + 2 * READ_TIME);
+        let (dialogs, _) = self.ask("the setting for dialogs", |app| {
+            app.dialogs(time(), || true)
+        })?;
+        let Ok(dialogs) = dialogs else {
+            return Ok(false);
+        };
+        self.dialogs_before.get_or_insert(dialogs);
+        if dialogs == Dialogs::Never {
+            return Ok(true);
+        }
+        let (set, _) = self.ask("no dialogs from now on", |app| {
+            app.set_dialogs(Dialogs::Never, time(), || true)
+        })?;
+        Ok(set.is_ok())
+    }
+
+    fn require_no_windows(&mut self) -> Outcome {
+        if self.show_no_windows()? {
+            return Ok(());
+        }
+        end_run("Photoshop doesn't let the check turn its dialogs off")
     }
 
     /// What macOS says without asking, before the first real request.
@@ -561,16 +585,27 @@ impl Run for Check {
 
     fn part(&mut self, part: Part) -> Outcome {
         self.go_on()?;
+        if part > Part::Permission && !self.show_no_windows()? {
+            // An earlier part has its row about that already.
+            return Ok(self
+                .report
+                .not_measured("the whole part", "Photoshop doesn't answer any more")?);
+        }
         match part {
-            Part::Permission => self.permission(),
+            Part::Permission => {
+                self.permission()?;
+                self.require_no_windows()
+            }
             Part::NoneOpen => self.none_open(),
             Part::Documents => self.documents(),
             Part::Exports => self.exports(),
             Part::Front => self.front(),
             Part::Script => self.script(),
+            Part::Actions => self.actions(),
+            Part::OtherMode => self.other_mode(),
+            Part::WrongNumber => self.wrong_number(),
             Part::ReadOnly => self.read_only(),
             Part::FullDisk => self.full_disk(),
-            Part::Actions => self.actions(),
         }
     }
 
@@ -586,7 +621,7 @@ impl Run for Check {
 
     fn clean_up(&mut self) {
         self.begin_case("clean up");
-        let written = self.remove_documents();
+        let written = self.remove_everything();
         self.keep(written);
     }
 }

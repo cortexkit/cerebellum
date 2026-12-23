@@ -1,92 +1,115 @@
-//! What a later command that runs an Action could rely on: how the person's
-//! Actions are listed, and what Photoshop answers when it is told to run one.
-//! Actions run only in a test document, and only Adobe's own ones do.
+//! What a later command that runs an Action could rely on: how Actions are
+//! listed, and what Photoshop answers when it is told to run one. The check runs
+//! only Actions that it has loaded itself, and only in a test document.
 
-use std::time::{Duration, Instant};
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use cerebellum_macos::{
     frontmost_process_id,
     photoshop::{DeskAction, RecordedEnd, RequestTime},
 };
+use serde_json::json;
 
 use crate::{
-    actions::{read_found, Counted, Found},
-    documents::UNSAVED,
+    actions::{actions_file, own_actions, Counted, ACTIONS_FILE},
+    documents::{Shown, UNSAVED},
     own::Script,
-    report::describe_end,
-    run::{stop, Check, Outcome, READ_TIME},
+    report::{describe_end, number},
+    run::{end_run, stop, Check, Outcome, READ_TIME},
 };
 
 /// Reading every step of a few hundred Actions may take a while.
 const LIST_TIME: Duration = Duration::from_secs(120);
 const REFUSAL_TIME: Duration = Duration::from_secs(10);
 const RUN_TIME: Duration = Duration::from_secs(60);
-/// Photoshop would wait for the person for ever.
-const DIALOG_TIME: Duration = Duration::from_secs(15);
-
-const RUNS: &str = "an Action's event ends only when the Action has ended";
-const RETURNS: &str = "an Action that ran has no result";
-const MISSING_SET: &str = "a set that doesn't exist is an error, and nothing runs";
-const MISSING_ACTION: &str = "an Action that doesn't exist is an error, and nothing runs";
-const WRONG_CASE: &str = "the right name in the wrong case is an error, and nothing runs";
-const DIALOG: &str = "a step that wants a dialog is an error instead of a wait";
+/// Photoshop's number for a set or an Action that isn't there.
+const NOT_AVAILABLE: i32 = 8800;
 
 /// How a run of an Action ended.
 struct Ran {
     end: RecordedEnd,
     took: Duration,
-    /// The entries of the test document's history before and after.
-    history: [i64; 2],
 }
 
 impl Ran {
+    fn answered(&self) -> bool {
+        matches!(self.end, RecordedEnd::Result(_))
+    }
+
     fn seen(&self) -> String {
-        format!(
-            "{} after {:.1} s; history {} to {}",
-            describe_end(&self.end),
-            self.took.as_secs_f32(),
-            self.history[0],
-            self.history[1]
-        )
+        let took = self.took.as_millis();
+        format!("{} after {took} ms", describe_end(&self.end))
     }
 }
 
 impl Check {
     pub fn actions(&mut self) -> Outcome {
         let document = self.id_of(UNSAVED)?;
+        let before = self.open_and_front()?;
         self.count_actions()?;
+        self.load_actions()?;
+        let after = self.open_and_front()?;
+        self.report.row(
+            before == after && before.0.is_some(),
+            "loading and listing open no document and leave the same one in front",
+            if before == after {
+                "all the same"
+            } else {
+                "not the same"
+            },
+        )?;
 
-        self.refused_action(document, DeskAction::MissingSet, MISSING_SET)?;
-        let (sets, found) = match self.find_actions()? {
-            Ok(found) => found,
-            Err(why) => {
-                for expected in [MISSING_ACTION, WRONG_CASE, RUNS, RETURNS, DIALOG] {
-                    self.report.not_measured(expected, &why)?;
-                }
-                return Ok(());
-            }
+        let made = self.colour(document)?;
+        for (action, expected) in [
+            (DeskAction::MissingSet, "a set that doesn't exist"),
+            (DeskAction::MissingAction, "an Action that doesn't exist"),
+            (DeskAction::WrongCase, "a name in the wrong case"),
+        ] {
+            let ran = self.act(document, action, REFUSAL_TIME)?;
+            self.report.row(
+                number(&ran.end) == Some(NOT_AVAILABLE),
+                &format!("{expected} is error 8800 without a window"),
+                &ran.seen(),
+            )?;
+        }
+        let refused = self.colour(document)?;
+        self.report.row(
+            refused == made,
+            "none of these three requests ran an Action",
+            &format!("the strongest colour was {made:?} and is {refused:?}"),
+        )?;
+
+        let short = self.act(document, DeskAction::OneStep, RUN_TIME)?;
+        let inverted = self.colour(document)?;
+        self.report.row(
+            short.answered() && inverted.is_some() && inverted != made,
+            "an Action runs in the document in front and answers",
+            &format!("{}; the strongest colour is {inverted:?}", short.seen()),
+        )?;
+        let RecordedEnd::Result(shape) = &short.end else {
+            return Ok(());
         };
-        let [without_input, with_dialog] = found;
-        if sets == 1 {
-            self.refused_action(document, DeskAction::MissingAction, MISSING_ACTION)?;
-        } else {
-            let why = "there isn't one set called Default Actions";
-            self.report.not_measured(MISSING_ACTION, why)?;
-        }
-        if let Some(why) = without_input.against_running(sets) {
-            for expected in [WRONG_CASE, RUNS, RETURNS] {
-                self.report.not_measured(expected, why)?;
-            }
-        } else {
-            // If Photoshop ran it in spite of its name, it would be an Action
-            // that may run.
-            self.refused_action(document, DeskAction::WrongCase, WRONG_CASE)?;
-            self.run_action(document)?;
-        }
-        match with_dialog.against_dialog(sets) {
-            Some(why) => Ok(self.report.not_measured(DIALOG, why)?),
-            None => self.action_with_dialog(document),
-        }
+        self.report.row(
+            shape == "null" || shape.starts_with("no result"),
+            "an Action that ran has no result",
+            &describe_end(&short.end),
+        )?;
+
+        let long = self.act(document, DeskAction::ManySteps, RUN_TIME)?;
+        let same = self.colour(document)?;
+        self.report.row(
+            // An even number of inversions changes nothing.
+            long.answered() && long.took > short.took && same == inverted,
+            "an Action with 400 steps answers only after its last step",
+            &format!("{}; the strongest colour is {same:?}", long.seen()),
+        )?;
+        Ok(())
     }
 
     fn open_and_front(&mut self) -> Outcome<(Option<Vec<i32>>, Option<i32>)> {
@@ -101,13 +124,11 @@ impl Check {
     }
 
     fn count_actions(&mut self) -> Outcome {
-        let before = self.open_and_front()?;
+        self.go_on()?;
         let began = Instant::now();
         let (own, mut sender) = self.own();
         let answer = own.run(&mut sender, Script::CountActions, "", LIST_TIME);
         let took = began.elapsed().as_secs_f32();
-        let after = self.open_and_front()?;
-
         let read = "one script reads all sets, Actions and steps in the background";
         let counted = answer.and_then(|answer| {
             Counted::read(&answer).ok_or_else(|| "an unreadable answer".to_owned())
@@ -116,7 +137,7 @@ impl Check {
             Ok(counted) => counted,
             Err(why) => return Ok(self.report.row(false, read, &why)?),
         };
-        self.report.row(
+        Ok(self.report.row(
             counted.unread == 0,
             read,
             &format!(
@@ -131,54 +152,61 @@ impl Check {
                 counted.longest_name,
                 if counted.same_name_twice { "yes" } else { "no" },
             ),
-        )?;
-        let flags = "each step says whether it is on and stops for a dialog";
-        if counted.steps == 0 {
-            self.report.not_measured(flags, "there is no step")?;
-        } else {
-            self.report.row(
-                counted.on_unread == 0 && counted.dialog_unread == 0,
-                flags,
-                &format!(
-                    "{} off, {} don't say it; {} stop for a dialog, {} don't say it. A step has: {}",
-                    counted.steps_off,
-                    counted.on_unread,
-                    counted.steps_with_dialog,
-                    counted.dialog_unread,
-                    counted.properties.join(" "),
-                ),
-            )?;
-        }
-        Ok(self.report.row(
-            before == after && before.0.is_some(),
-            "listing opens nothing and leaves the same document in front",
-            if before == after {
-                "all the same"
-            } else {
-                "not the same"
-            },
         )?)
     }
 
-    /// Look for the two Actions of Adobe's that the check may run.
-    fn find_actions(&mut self) -> Outcome<Result<(i64, [Found; 2]), String>> {
+    /// Bring along the Actions that the check runs, and list them.
+    fn load_actions(&mut self) -> Outcome {
         self.go_on()?;
-        let (set, without_input) = DeskAction::WithoutInput.names();
-        let (_, with_dialog) = DeskAction::WithDialog.names();
-        let about = [set, without_input, with_dialog].join("\n");
+        let file = self.scratch.join("documents").join(ACTIONS_FILE);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(file)?
+            .write_all(&actions_file())?;
         let (own, mut sender) = self.own();
-        let answer = own.run(&mut sender, Script::FindActions, &about, LIST_TIME);
-        Ok(answer.and_then(|answer| {
-            let found = read_found(&answer);
-            found
-                .and_then(|(sets, found)| Some((sets, found.try_into().ok()?)))
-                .ok_or_else(|| "an unreadable answer".to_owned())
-        }))
+        let loaded = own.load_actions(&mut sender);
+        self.report.row(
+            loaded == Ok(1),
+            "the check's own Actions are loaded without a window",
+            &match &loaded {
+                Ok(sets) => format!("{sets} set"),
+                Err(why) => why.clone(),
+            },
+        )?;
+        if loaded != Ok(1) {
+            return stop("without its own Actions the check runs none");
+        }
+        let (own, mut sender) = self.own();
+        let listed = own.run(&mut sender, Script::OwnActions, "", LIST_TIME);
+        // Only the check's own names are in it, so they can be in the log.
+        let seen = match &listed {
+            Ok(listed) => listed.replace('\n', "; ").replace('\t', ", "),
+            Err(why) => why.clone(),
+        };
+        Ok(self.report.row(
+            listed == Ok(own_actions()),
+            "Actions and the names of their steps are listed in their order",
+            &seen,
+        )?)
+    }
+
+    /// The strongest colour in the upper left of the document, from a picture of
+    /// it. Photoshop doesn't tell whether an Action has run.
+    fn colour(&mut self, document: i32) -> Outcome<Option<usize>> {
+        let input = json!({"document": document, "format": "png", "name": "desk-action"});
+        let called = self.call("a picture for the Actions", "export", input)?;
+        let Some(file) = called.answer["result"]["file"].as_str() else {
+            return stop(format!("there is no picture to look at: {}", called.seen()));
+        };
+        Shown::read(Path::new(file))
+            .map(|shown| shown.first_colour())
+            .or_else(stop)
     }
 
     /// Run an Action in the test document, which it can change as it likes.
     fn act(&mut self, document: i32, action: DeskAction, time: Duration) -> Outcome<Ran> {
-        let before = self.history(document)?;
         self.go_on()?;
         // An Action works on the document in front. If the person is just using
         // Photoshop, that can change at any moment.
@@ -194,69 +222,11 @@ impl Check {
             Ok(answer) => answer.end,
             Err(reason) => return stop(format!("the Action wasn't sent: {reason:?}")),
         };
-        self.report.note(&format!(
-            "{action:?}: {} after {:.1} s",
-            describe_end(&end),
-            took.as_secs_f32()
-        ))?;
-        // During a dialog there is no use in asking anything.
-        let after = if end == RecordedEnd::TimedOut {
-            -1
-        } else {
-            self.history(document)?
-        };
-        Ok(Ran {
-            end,
-            took,
-            history: [before, after],
-        })
-    }
-
-    /// How many entries the document's history has, or -1.
-    fn history(&mut self, document: i32) -> Outcome<i64> {
-        let state = self.state()?;
-        let own = state.own.iter().find(|own| own.id == document);
-        Ok(own.map_or(-1, |own| own.history))
-    }
-
-    fn refused_action(&mut self, document: i32, action: DeskAction, expected: &str) -> Outcome {
-        let ran = self.act(document, action, REFUSAL_TIME)?;
-        let [before, after] = ran.history;
-        let refused = matches!(ran.end, RecordedEnd::ReplyError(_));
-        Ok(self
-            .report
-            .row(refused && before == after, expected, &ran.seen())?)
-    }
-
-    fn run_action(&mut self, document: i32) -> Outcome {
-        let ran = self.act(document, DeskAction::WithoutInput, RUN_TIME)?;
-        std::thread::sleep(Duration::from_secs(1));
-        let later = self.history(document)?;
-        let [before, after] = ran.history;
-        let answered = matches!(ran.end, RecordedEnd::Result(_));
-        self.report.row(
-            answered && before >= 0 && after > before && later == after,
-            RUNS,
-            &format!("{}, and {later} a second later", ran.seen()),
-        )?;
-        let no_result =
-            matches!(&ran.end, RecordedEnd::Result(shape) if shape.starts_with("no result"));
-        Ok(self
-            .report
-            .row(no_result, RETURNS, &describe_end(&ran.end))?)
-    }
-
-    fn action_with_dialog(&mut self, document: i32) -> Outcome {
-        let ran = self.act(document, DeskAction::WithDialog, DIALOG_TIME)?;
-        let seen = match &ran.end {
-            RecordedEnd::TimedOut => format!(
-                "no reply within {} s, so Photoshop waits. A dialog may be left open: cancel it",
-                DIALOG_TIME.as_secs()
-            ),
-            RecordedEnd::Result(_) => format!("it ran without a dialog: {}", ran.seen()),
-            _ => ran.seen(),
-        };
-        let refused = matches!(ran.end, RecordedEnd::ReplyError(_));
-        Ok(self.report.row(refused, DIALOG, &seen)?)
+        let ran = Ran { end, took };
+        self.report.note(&format!("{action:?}: {}", ran.seen()))?;
+        if ran.end == RecordedEnd::TimedOut {
+            return end_run(format!("Photoshop doesn't answer after {action:?}"));
+        }
+        Ok(ran)
     }
 }

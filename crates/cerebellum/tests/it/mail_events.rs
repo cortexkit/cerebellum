@@ -108,7 +108,7 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
         PHOTOSHOP_DESK,
         "DoAc\"",
         1,
-        "runs one of Adobe's own Actions for the attended check, only with the feature `desk-probe`",
+        "runs an Action that the attended check has loaded itself, only with the feature `desk-probe`",
     ),
     (
         PHOTOSHOP_TESTS,
@@ -274,13 +274,14 @@ fn automation_is_read_only_while_open_and_never_prompts() {
 }
 
 /// Every code that the Photoshop module can put into a request, in the order of
-/// its source: what a request can name, the reading and the exporting event, the
-/// export's options, and "every document". A request that activates Photoshop,
-/// changes a document or a setting, or runs a script needs a code that isn't here.
+/// its source: what a request can name, the reading, the setting and the exporting
+/// event, the export's options, the three values of `display dialogs`, and "every
+/// document". A request that activates Photoshop, changes a document or another
+/// setting, or runs a script needs a code that isn't here.
 const PHOTOSHOP_CODES: &[&str] = &[
-    "docu", "pADc", "ID  ", "pnam", "prop", "core", "getd", "8BIM", "Expr", "kfil", "furl", "fltp",
-    "e643", "FmOp", "S4WC", "S4WB", "e006", "e013", "S4W2", "Qlty", "Trpc", "S4W9", "abso", "all ",
-    "indx",
+    "docu", "pADc", "ID  ", "pnam", "prop", "AUiL", "core", "getd", "core", "setd", "data", "8BIM",
+    "Expr", "kfil", "furl", "fltp", "e643", "FmOp", "S4WC", "S4WB", "e006", "e013", "S4W2", "Qlty",
+    "Trpc", "S4W9", "e051", "e052", "Nevr", "abso", "all ", "indx",
 ];
 
 #[test]
@@ -301,6 +302,15 @@ fn photoshop_requests_use_a_fixed_set_of_codes_and_one_checked_send() {
     assert_eq!(event_codes(&source), PHOTOSHOP_CODES);
     let built = code(requests);
     assert_eq!(built.matches("Desc::event(").count(), 1);
+    // Only these two are ever set. An export needs both, and puts both back.
+    let sets: Vec<_> = built
+        .lines()
+        .filter(|line| line.contains("set(pid,"))
+        .collect();
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert!(sets[0].contains("set(pid, DISPLAY_DIALOGS, "));
+    assert!(sets[1].contains("set(pid, CURRENT_DOCUMENT, "));
+    assert_eq!(built.matches(", SET, ").count(), 1);
     // The only outside value is the private folder's path. No request has text.
     assert!(!built.contains("Desc::text("));
     assert!(!built.contains(".send("));
@@ -340,18 +350,20 @@ fn event_codes(source: &str) -> Vec<&str> {
 
 /// The scripts of the attended check, each with what no other script may have.
 const DESK_SCRIPTS: &[(&str, &[&str])] = &[
-    ("actions.js", &["executeActionGet"]),
+    // It deletes the check's own set of Actions.
+    ("actions.js", &["executeAction", "executeActionGet"]),
     ("busy.js", &[]),
     ("close.js", &["close"]),
     ("common.js", &[]),
     ("count-actions.js", &[]),
-    ("find-actions.js", &[]),
     ("front.js", &[]),
+    ("load-actions.js", &["File", "load"]),
     (
         "make.js",
         &["close", "add", "executeAction", "executeActionGet"],
     ),
     ("open.js", &["open", "File"]),
+    ("own-actions.js", &[]),
     ("state.js", &[]),
 ];
 
@@ -499,8 +511,6 @@ fn the_scripts_of_the_attended_check_do_only_what_each_is_for() {
         let lines: Vec<_> = script
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
-            // The patterns that recognise the steps of an Action name such words.
-            .filter(|line| !(*name == "find-actions.js" && line.contains("(/^(")))
             .collect();
         let script = lines.join("\n");
         let words: Vec<_> = script

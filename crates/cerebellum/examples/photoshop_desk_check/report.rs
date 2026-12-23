@@ -62,6 +62,8 @@ pub struct Report {
     /// Checks of this case that passed. They share one row.
     passed: usize,
     looks: Vec<String>,
+    /// What the person has to do now.
+    tasks: Vec<String>,
 }
 
 fn new_file(path: &Path) -> io::Result<File> {
@@ -93,6 +95,7 @@ impl Report {
             case: "start",
             passed: 0,
             looks: Vec::new(),
+            tasks: Vec::new(),
         })
     }
 
@@ -151,6 +154,11 @@ impl Report {
         self.looks.push(question);
     }
 
+    /// What the check couldn't put back.
+    pub fn to_do(&mut self, task: String) {
+        self.tasks.push(task);
+    }
+
     /// Write the table, and say whether everything that was measured is as
     /// expected.
     pub fn end(mut self) -> io::Result<bool> {
@@ -158,6 +166,9 @@ impl Report {
         let mut text = self.table.text();
         for question in &self.looks {
             text.push_str(&format!("\nOnly you can see this: {question}\n"));
+        }
+        for task in &self.tasks {
+            text.push_str(&format!("\nPlease do this now: {task}\n"));
         }
         text.push_str(&format!("\nLog: {}\n", self.log_file.display()));
         self.note(&text)?;

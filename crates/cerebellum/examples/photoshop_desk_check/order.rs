@@ -4,7 +4,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The parts of the whole run. Removing the test documents isn't one of them,
 /// because it happens in any case.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Part {
     /// macOS's question, and the person's click.
     Permission,
@@ -15,23 +15,31 @@ pub enum Part {
     Front,
     /// Requests while a script keeps Photoshop busy.
     Script,
+    Actions,
+    // From here on, each part does something that nobody has tried while Photoshop
+    // may not show windows. If one opens in spite of that, it spoils nothing that
+    // was to be measured before.
+    /// A document in a mode that save for web may not take.
+    OtherMode,
+    /// A number that no document has.
+    WrongNumber,
     ReadOnly,
     FullDisk,
-    /// Last, because its last step may leave a dialog open.
-    Actions,
 }
 
 impl Part {
-    pub const ORDER: [Self; 9] = [
+    pub const ORDER: [Self; 11] = [
         Self::Permission,
         Self::NoneOpen,
         Self::Documents,
         Self::Exports,
         Self::Front,
         Self::Script,
+        Self::Actions,
+        Self::OtherMode,
+        Self::WrongNumber,
         Self::ReadOnly,
         Self::FullDisk,
-        Self::Actions,
     ];
 
     pub fn name(self) -> &'static str {
@@ -42,6 +50,8 @@ impl Part {
             Self::Exports => "exports",
             Self::Front => "front",
             Self::Script => "busy script",
+            Self::OtherMode => "other mode",
+            Self::WrongNumber => "wrong number",
             Self::ReadOnly => "read-only folder",
             Self::FullDisk => "full disk",
             Self::Actions => "Actions",
@@ -65,7 +75,7 @@ pub trait Run {
     /// The part ended early. A part that the person stopped isn't a failure.
     fn ended_early(&mut self, part: Part, why: &str);
     fn not_reached(&mut self, part: Part, why: &str);
-    /// Remove the check's documents, whatever happened before.
+    /// Remove everything of the check, whatever happened before.
     fn clean_up(&mut self);
 }
 
@@ -172,9 +182,11 @@ mod tests {
             "exports",
             "front",
             "busy script",
+            "Actions",
+            "other mode",
+            "wrong number",
             "read-only folder",
             "full disk",
-            "Actions",
             "clean up",
         ];
         assert_eq!(steps(None), expected);

@@ -320,7 +320,8 @@ fn a_desk_script_is_sent_unchanged_with_its_three_texts_beside_it() {
         DeskScript::Busy,
         DeskScript::Close,
         DeskScript::CountActions,
-        DeskScript::FindActions,
+        DeskScript::LoadActions,
+        DeskScript::OwnActions,
     ];
     for script in scripts {
         let input = DeskInput {
@@ -350,8 +351,8 @@ fn a_desk_script_is_sent_unchanged_with_its_three_texts_beside_it() {
 fn a_desk_action_is_sent_with_its_exact_name_and_set() {
     use super::desk::action_event;
     for action in [
-        DeskAction::WithoutInput,
-        DeskAction::WithDialog,
+        DeskAction::OneStep,
+        DeskAction::ManySteps,
         DeskAction::MissingSet,
         DeskAction::MissingAction,
         DeskAction::WrongCase,
@@ -362,7 +363,7 @@ fn a_desk_action_is_sent_with_its_exact_name_and_set() {
         let (set, name) = action.names();
         assert_eq!(sent, [set, name]);
     }
-    let (right, wrong) = (DeskAction::WithoutInput, DeskAction::WrongCase);
+    let (right, wrong) = (DeskAction::OneStep, DeskAction::WrongCase);
     assert_eq!(right.names().0, wrong.names().0);
     assert_ne!(right.names().1, wrong.names().1);
     assert!(right.names().1.eq_ignore_ascii_case(wrong.names().1));
@@ -380,7 +381,7 @@ fn a_test_build_sends_no_desk_request() {
     };
     let script = gone.run_desk_script(DeskScript::Close, input, MINUTE);
     assert_eq!(script, Err(Reason::Restarted));
-    let action = gone.run_desk_action(DeskAction::WithoutInput, MINUTE);
+    let action = gone.run_desk_action(DeskAction::OneStep, MINUTE);
     assert_eq!(action, Err(Reason::Restarted));
 }
 

@@ -1,6 +1,7 @@
-// Close every document of the check without keeping its changes, and put the
-// document back in front that was there before the check. The answer is how many
-// were closed, how many are still open, and whether the right one is in front.
+// Close every document of the check without keeping its changes, put the document
+// back in front that was there before the check, and remove the check's own set of
+// Actions. The answer is how many documents were closed, how many are still open,
+// whether the right one is in front, and how many sets are still there.
 
 return answer(function () {
     var own = ownDocuments();
@@ -22,5 +23,5 @@ return answer(function () {
             restored = String(app.activeDocument.id) === about ? 1 : 0;
         }
     }
-    return [closed, ownDocuments().length, restored].join(" ");
+    return [closed, ownDocuments().length, restored, removeOwnSets()].join(" ");
 });

@@ -57,7 +57,7 @@ pub const WRITTEN: &[Written] = &[
     written("one", "desk-cmyk.psd", (640, 400), Format::Cmyk),
     // Wider than 8,192 pixels, which save for web is known to have trouble with.
     written("one", "desk-wide.psd", (9_000, 40), Format::Rgb),
-    // Save for web probably doesn't take this mode.
+    // Save for web may not take this mode.
     written("one", MULTICHANNEL, (640, 400), Format::Multichannel),
     written("one", SAME_NAME, (640, 400), Format::Rgb),
     written("two", SAME_NAME, (400, 640), Format::Rgb),
@@ -203,6 +203,15 @@ fn one_layer(document: &Written, channels: &[Vec<u8>]) -> Vec<u8> {
     section
 }
 
+/// The one of red, green and blue that is much stronger than the others.
+fn strongest([red, green, blue, opacity]: [u8; 4]) -> Option<usize> {
+    let others = [green.max(blue), red.max(blue), red.max(green)];
+    [red, green, blue]
+        .iter()
+        .zip(others)
+        .position(|(own, other)| opacity == 255 && *own > other.saturating_add(50))
+}
+
 /// What an exported PNG shows.
 pub struct Shown {
     pub width: u32,
@@ -248,16 +257,15 @@ impl Shown {
         })
     }
 
+    /// Which colour is the strongest in the upper left: 0 for red, 1 for green,
+    /// 2 for blue.
+    pub fn first_colour(&self) -> Option<usize> {
+        strongest(self.middles[0])
+    }
+
     /// Whether this is a picture of `document`. Photoshop may turn the colours
     /// into those of another colour space, so only their kind counts.
     pub fn is_of(&self, document: &Written) -> bool {
-        let strongest = |[red, green, blue, opacity]: [u8; 4]| {
-            let others = [green.max(blue), red.max(blue), red.max(green)];
-            [red, green, blue]
-                .iter()
-                .zip(others)
-                .position(|(own, other)| opacity == 255 && *own > other.saturating_add(50))
-        };
         let [red, light, green, blue] = self.middles;
         let light_is_right = if document.format == Format::Transparent {
             light[3] == 0
@@ -339,6 +347,7 @@ mod tests {
         }
         // The same size with two fields swapped.
         let mut shown = picture_of(wide, scratch.path());
+        assert_eq!(shown.first_colour(), Some(0));
         shown.middles.swap(0, 3);
         assert!(!shown.is_of(wide));
     }

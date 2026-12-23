@@ -1,8 +1,8 @@
 //! What only the attended desk check asks Photoshop: to run one of a few fixed
-//! scripts, and to run an Action. A build without the `desk-probe` feature has
-//! none of it. The check needs the scripts to prepare its documents and to
-//! remove them again, and it measures what a later command for Actions could
-//! rely on.
+//! scripts, and to run an Action of its own. A build without the `desk-probe`
+//! feature has none of it. The check needs the scripts to prepare its documents
+//! and Actions and to remove them again, and it measures what a later command for
+//! Actions could rely on.
 //!
 //! No text of a script comes from outside the program. What differs from run to
 //! run is sent beside the script, as text that Photoshop doesn't run.
@@ -40,7 +40,8 @@ pub enum DeskScript {
     Busy,
     Close,
     CountActions,
-    FindActions,
+    LoadActions,
+    OwnActions,
 }
 
 /// One script file, or two, after the part that all of them share. Together they
@@ -64,9 +65,10 @@ impl DeskScript {
             Self::State => script!("desk/state.js"),
             Self::Front => script!("desk/front.js"),
             Self::Busy => script!("desk/busy.js"),
-            Self::Close => script!("desk/close.js"),
+            Self::Close => script!("desk/actions.js", "desk/close.js"),
             Self::CountActions => script!("desk/actions.js", "desk/count-actions.js"),
-            Self::FindActions => script!("desk/actions.js", "desk/find-actions.js"),
+            Self::LoadActions => script!("desk/actions.js", "desk/load-actions.js"),
+            Self::OwnActions => script!("desk/actions.js", "desk/own-actions.js"),
         }
     }
 }
@@ -82,14 +84,14 @@ pub struct DeskInput<'a> {
     pub about: &'a str,
 }
 
-/// The Actions that the check runs. All names are Adobe's own or made up, so
-/// none belongs to the person.
+/// What the check asks to run. The Actions that exist are in the set that it
+/// loads itself. None of them has a step that stops for a dialog, because its
+/// window would come up in front of the person's other applications, and nothing
+/// prevents that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeskAction {
-    /// One of Adobe's, which needs no input from the person.
-    WithoutInput,
-    /// One of Adobe's, whose step stops for a dialog.
-    WithDialog,
+    OneStep,
+    ManySteps,
     MissingSet,
     MissingAction,
     WrongCase,
@@ -98,13 +100,13 @@ pub enum DeskAction {
 impl DeskAction {
     /// The set, and the Action in it.
     pub fn names(self) -> (&'static str, &'static str) {
-        const ADOBE: &str = "Default Actions";
+        const OWN: &str = "ck desk check";
         match self {
-            Self::WithoutInput => (ADOBE, "Sepia Toning (layer)"),
-            Self::WithDialog => (ADOBE, "Custom RGB to Grayscale"),
-            Self::MissingSet => ("ck desk no such set", "Sepia Toning (layer)"),
-            Self::MissingAction => (ADOBE, "ck desk no such action"),
-            Self::WrongCase => (ADOBE, "sepia toning (LAYER)"),
+            Self::OneStep => (OWN, "Invert once"),
+            Self::ManySteps => (OWN, "Invert 400 times"),
+            Self::MissingSet => ("ck desk no such set", "Invert once"),
+            Self::MissingAction => (OWN, "ck desk no such action"),
+            Self::WrongCase => (OWN, "invert ONCE"),
         }
     }
 }

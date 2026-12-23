@@ -1,4 +1,7 @@
-// Reading the Actions panel. Nothing here changes it or runs an Action.
+// The Actions panel. Everything of the person's is only read. The check has one
+// set of its own, which it loads and removes again.
+
+var OWN_SET = "ck desk check";
 
 function read(set, action, step) {
     var target = new ActionReference();
@@ -24,50 +27,31 @@ function childrenOf(item) {
     return item.getInteger(stringIDToTypeID("numberOfChildren"));
 }
 
-// Call `see` for each set, Action and step, from the outside to the inside, with
-// 1, 2 or 3 for which of them it is. An Action or a step that can't be read is
-// null. Photoshop doesn't say how many sets there are, so the first number
-// without one is the end.
-function walk(see) {
-    for (var set = 1, setItem = read(set); setItem; setItem = read(++set)) {
-        see(setItem, 1);
-        for (var action = 1; action <= childrenOf(setItem); action++) {
-            var actionItem = read(set, action);
-            see(actionItem, 2);
-            for (var step = 1; actionItem && step <= childrenOf(actionItem); step++) {
-                see(read(set, action, step), 3);
-            }
+// The places of the check's own sets. Photoshop doesn't say how many sets there
+// are, so the first place without one is the end.
+function ownSets() {
+    var own = [];
+    for (var set = 1, item = read(set); item; item = read(++set)) {
+        if (nameOf(item) === OWN_SET) {
+            own.push(set);
         }
     }
+    return own;
 }
 
-// 1 or 0, or -1 if the step has none of these properties. Adobe doesn't document
-// them, so several possible names are tried.
-function flag(step, names) {
-    for (var i = 0; i < names.length; i++) {
-        var key = stringIDToTypeID(names[i]);
-        if (!step.hasKey(key)) {
-            continue;
-        }
-        var kind = step.getType(key);
-        if (kind === DescValueType.BOOLEANTYPE) {
-            return step.getBoolean(key) ? 1 : 0;
-        }
-        if (kind === DescValueType.INTEGERTYPE) {
-            return step.getInteger(key) ? 1 : 0;
-        }
-        if (kind === DescValueType.ENUMERATEDTYPE) {
-            var value = typeIDToStringID(step.getEnumerationValue(key));
-            return value === "display" || value === "displayDialogs" ? 1 : 0;
+// Remove the check's own sets, and answer how many are still there. More than
+// one can only come from an earlier run that couldn't clean up.
+function removeOwnSets() {
+    for (var left = ownSets().length; left > 0; left--) {
+        var target = new ActionReference();
+        target.putName(stringIDToTypeID("actionSet"), OWN_SET);
+        var request = new ActionDescriptor();
+        request.putReference(charIDToTypeID("null"), target);
+        try {
+            executeAction(charIDToTypeID("Dlt "), request, DialogModes.NO);
+        } catch (refused) {
+            // It is counted as still there below.
         }
     }
-    return -1;
-}
-
-function isOn(step) {
-    return flag(step, ["enabled"]);
-}
-
-function stopsForDialog(step) {
-    return flag(step, ["withDialog", "hasDialog", "dialogs", "dialogMode", "dialogOptions"]);
+    return ownSets().length;
 }

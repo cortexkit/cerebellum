@@ -10,26 +10,32 @@ use std::{
 };
 
 use cerebellum_macos::photoshop::{
-    DeskInput, DeskScript, ExportFormat, Reason, RecordedEnd, RequestTime,
+    DeskInput, DeskScript, Dialogs, ExportFormat, Reason, RecordedEnd, RequestTime,
 };
 use cerebellum_macos::process_window_counts;
 use serde_json::json;
 
 use crate::{
+    actions::OWN_SET,
     documents::{
         changed_files, write_all, Shown, ARTBOARDS, MULTICHANNEL, SAME_NAME, SLICES, TRANSPARENT,
         UNSAVED, WRITTEN,
     },
-    own::State,
-    report::{describe_end, has_number, number, Ends},
+    own::{Left, State},
+    report::{describe, describe_end, has_number, number, Ends},
     run::{end_run, stop, Check, Known, Outcome, READ_TIME},
 };
 
 /// Photoshop's numbers that the reply table gives a meaning.
 const NO_SUCH_OBJECT: i32 = -1728;
 const NO_USER_INTERACTION: i32 = -1713;
+const NOT_AVAILABLE: i32 = 8800;
 
-const EXPORT_TIME: Duration = Duration::from_secs(60);
+/// For what nobody has tried yet while Photoshop may not show windows. If one
+/// opens all the same, there is no use in waiting longer.
+const UNTRIED_TIME: Duration = Duration::from_secs(10);
+/// How long the setting for dialogs may take to go back at the end.
+const LAST_TIME: Duration = Duration::from_secs(4);
 /// The script that keeps Photoshop busy takes 20 seconds.
 const BUSY_SCRIPT_TIME: Duration = Duration::from_secs(40);
 /// How long the person has to open a dialog, and to close it again.
@@ -204,6 +210,9 @@ impl Check {
 
         let mut same = Vec::new();
         for (document, _) in &open {
+            if document.name == MULTICHANNEL {
+                continue; // It has a part of its own, near the end.
+            }
             for format in ["png", "jpeg"] {
                 let right = self.export_one(document, format)?;
                 if document.name == SAME_NAME && format == "png" {
@@ -218,18 +227,16 @@ impl Check {
             "Photoshop accepts a file URL as the place for the picture",
             &saved.unwrap_or_default(),
         )?;
-        self.not_open(&open)?;
+        self.not_open()?;
 
-        let same = self.state()?.own == before.own;
-        let known_history = before.own.iter().all(|document| document.history >= 0);
-        let expected = "no test document is changed, has new history or lost the front";
-        if known_history {
-            let seen = if same { "all the same" } else { "not the same" };
-            self.report.row(same, expected, seen)?;
-        } else {
-            self.report
-                .not_measured(expected, "Photoshop doesn't tell a document's history")?;
-        }
+        self.setting_comes_back()?;
+
+        let same = self.state()? == before;
+        self.report.row(
+            same,
+            "no test document is changed or lost the front",
+            if same { "all the same" } else { "not the same" },
+        )?;
         self.report.look(format!(
             "are the pictures in {} right, also their transparency and colours?",
             self.scratch.join("home/Pictures/Alfonso").display()
@@ -245,21 +252,19 @@ impl Check {
         let input = json!({"document": document.id, "format": format});
         let called = self.call(&what, "export", input)?;
         let outcome = called.outcome();
+        if ["expired", "photoshop_busy"].contains(&outcome) {
+            // It would be the same for every other document.
+            return end_run(format!("Photoshop doesn't answer: {}", called.seen()));
+        }
+        self.report.check(
+            called.answer["message"].is_null() || outcome != "ok",
+            &format!("{what}: everything in Photoshop is as before"),
+        )?;
         if name == SLICES {
             self.report.row(
                 outcome == "export_several_files",
                 &format!("{what}: a document with slices is refused"),
                 &called.seen(),
-            )?;
-            return Ok(false);
-        }
-        if name == MULTICHANNEL && outcome != "ok" {
-            let export = called.ends.last();
-            self.row(
-                outcome == "photoshop_failed"
-                    && export.is_some_and(|(_, end)| matches!(end, RecordedEnd::ReplyError(_))),
-                "a mode that save for web doesn't take is an error with a number",
-                &called.ends,
             )?;
             return Ok(false);
         }
@@ -329,33 +334,63 @@ impl Check {
         )?)
     }
 
-    fn not_open(&mut self, open: &[(Known, bool)]) -> Outcome {
-        let free = open.iter().map(|(open, _)| open.id).max().unwrap_or(0) + 1_000;
-        // Without a name, the first request reads the document's own. With
-        // one, the first request is the export itself.
-        for (request, input) in [
-            ("document name", json!({"document": free, "format": "png"})),
-            (
-                "export",
-                json!({"document": free, "format": "png", "name": "desk-not-open"}),
-            ),
-        ] {
-            let called = self.call(
-                &format!("a number that isn't open, {request}"),
-                "export",
-                input,
-            )?;
-            self.report.check(
-                called.outcome() == "document_not_open",
-                "a document that isn't open is refused as that",
-            )?;
-            self.row(
-                called.ends.len() == 1 && has_number(&called.ends, NO_SUCH_OBJECT),
-                &format!("-1728 means that no document has this number ({request})"),
-                &called.ends,
-            )?;
+    /// A number that no document has, the person's included.
+    fn free_number(&mut self) -> Outcome<i32> {
+        let (numbers, _) = self.ask("the numbers of all documents", |app| {
+            app.document_numbers(read_time(), || true)
+        })?;
+        match numbers {
+            Ok(numbers) => Ok(numbers.into_iter().max().unwrap_or(0) + 1_000),
+            Err(_) => stop("Photoshop doesn't say which documents are open"),
         }
-        Ok(())
+    }
+
+    fn not_open(&mut self) -> Outcome {
+        let free = self.free_number()?;
+        let input = json!({"document": free, "format": "png"});
+        let called = self.call("a number that isn't open", "export", input)?;
+        self.report.row(
+            called.outcome() == "document_not_open"
+                && matches!(&called.ends[..], [("document numbers", _)]),
+            "a document that isn't in the list is refused, and Photoshop isn't asked for it",
+            &called.seen(),
+        )?;
+        let (name, ends) = self.ask("the name of a number that isn't open", |app| {
+            app.document_name(free, read_time(), || true)
+        })?;
+        self.row(
+            name.is_err_and(|error| error.reason == Reason::NotAvailable(NOT_AVAILABLE)),
+            "8800 answers for the name of a document that isn't open",
+            &ends,
+        )
+    }
+
+    /// For the length of one ordinary export, Photoshop has the setting that it
+    /// starts with, and not the one that the check needs.
+    fn setting_comes_back(&mut self) -> Outcome {
+        let document = self.id_of(TRANSPARENT)?;
+        let (set, _) = self.ask("dialogs for errors", |app| {
+            app.set_dialogs(Dialogs::Errors, read_time(), || true)
+        })?;
+        if set.is_err() {
+            return stop("Photoshop doesn't change its setting for dialogs");
+        }
+        let input = json!({"document": document, "format": "png", "name": "desk-setting"});
+        let called = self.call("export with dialogs for errors", "export", input)?;
+        let (after, _) = self.ask("the setting afterwards", |app| {
+            app.dialogs(read_time(), || true)
+        })?;
+        let changes = called.ends.iter();
+        let changes = changes.filter(|(request, _)| *request == "set dialogs");
+        self.report.row(
+            called.outcome() == "ok" && changes.count() == 2 && after == Ok(Dialogs::Errors),
+            "an export turns dialogs off and puts the setting back",
+            &format!("{after:?}; {}", called.seen()),
+        )?;
+        if self.show_no_windows()? {
+            return Ok(());
+        }
+        end_run("Photoshop doesn't let the check turn its dialogs off")
     }
 
     /// Export both documents that share a name, with each of them in front.
@@ -395,6 +430,12 @@ impl Check {
                 right.push(self.export_one(document, "png")?);
             }
             self.row_same_name(&right)?;
+            let (open, _) = self.list()?;
+            self.report.check(
+                open.iter()
+                    .all(|(one, front)| *front == (one.id == wanted.id)),
+                &format!("the {which} {SAME_NAME} is still in front after both exports"),
+            )?;
         }
         Ok(())
     }
@@ -425,10 +466,18 @@ impl Check {
             Err(_) => "nothing".to_owned(),
         };
         let took = began.elapsed().as_secs_f32();
-        Ok(self.report.row(
+        self.report.row(
             matches!(&script, Ok(Ok(answer)) if matches!(answer.end, RecordedEnd::Result(_))),
             "the script answers when it is over, after 20 s",
             &format!("{seen} at most {took:.0} s after it began"),
+        )?;
+        // By now Photoshop has also carried out the requests that had no answer.
+        let input = json!({"document": document, "format": "png", "name": "desk-after"});
+        let after = self.call("export after the script", "export", input)?;
+        Ok(self.report.row(
+            after.outcome() == "ok" && after.answer["message"].is_null(),
+            "after the script, an export saves again",
+            &after.seen(),
         )?)
     }
 
@@ -439,20 +488,79 @@ impl Check {
             "during a script, the list is refused as busy",
             &listed.seen(),
         )?;
-        let unnamed = json!({"document": document, "format": "png"});
-        let unnamed = self.call("export during a script", "export", unnamed)?;
-        self.report.row(
-            unnamed.outcome() == "photoshop_busy",
-            "during a script, an export that has to read the name is refused as busy",
-            &unnamed.seen(),
-        )?;
-        let named = json!({"document": document, "format": "png", "name": "desk-busy"});
-        let named = self.call("export with a name during a script", "export", named)?;
+        let export = json!({"document": document, "format": "png"});
+        let export = self.call("export during a script", "export", export)?;
         Ok(self.report.row(
-            named.outcome() == "ok",
-            "an export with a name waits for the script, and then saves",
-            &named.seen(),
+            export.outcome() == "photoshop_busy" && export.ends.len() <= 1,
+            "during a script, an export is refused as busy after one request",
+            &export.seen(),
         )?)
+    }
+
+    /// Which answer a mode gets that save for web may not take. Every one that
+    /// comes without a window is fine.
+    pub fn other_mode(&mut self) -> Outcome {
+        let document = self.id_of(MULTICHANNEL)?;
+        for format in ["png", "jpeg"] {
+            let input = json!({"document": document, "format": format});
+            let called = self.call(
+                &format!("export {MULTICHANNEL} as {format}"),
+                "export",
+                input,
+            )?;
+            let mut exports = called
+                .ends
+                .iter()
+                .filter(|(request, _)| *request == "export");
+            let answered = exports.next().is_some_and(|(_, end)| {
+                matches!(end, RecordedEnd::ReplyError(_) | RecordedEnd::Result(_))
+            });
+            self.report.row(
+                answered
+                    && called.answer["message"]
+                        .as_str()
+                        .is_none_or(|text| !text.contains("another document than before")),
+                &format!("a multichannel document gets an answer without a window ({format})"),
+                &called.seen(),
+            )?;
+            if !answered {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// The commands never ask for a number that isn't in the list. This is about
+    /// a document that is closed directly after the list was read.
+    pub fn wrong_number(&mut self) -> Outcome {
+        let free = self.free_number()?;
+        let front = |check: &mut Self| {
+            check.ask("the document in front", |app| {
+                app.current_document(read_time(), || true)
+            })
+        };
+        let (before, _) = front(self)?;
+        let (result, ends) = self.ask("bring a number to the front that isn't open", |app| {
+            app.set_current_document(
+                free,
+                RequestTime::until(Instant::now() + UNTRIED_TIME),
+                || true,
+            )
+        })?;
+        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
+        self.row(
+            answered,
+            "bringing a number to the front that isn't open gets an answer without a window",
+            &ends,
+        )?;
+        if answered {
+            let (after, _) = front(self)?;
+            self.report.check(
+                before.is_ok() && before == after,
+                "the same document is in front afterwards",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn read_only(&mut self) -> Outcome {
@@ -473,7 +581,7 @@ impl Check {
         });
         if !own_disk {
             return Ok(self.report.not_measured(
-                "a full disk is an error with a number of its own",
+                "a full disk is noticed without a window",
                 "the small disk image couldn't be made",
             )?);
         }
@@ -493,21 +601,32 @@ impl Check {
 
     /// Only the adapter, because a command always makes its own folder.
     fn export_into(&mut self, document: i32, place: &str, folder: &Path) -> Outcome {
+        self.go_on()?;
+        let (own, mut sender) = self.own();
+        own.to_front(&mut sender, document).or_else(stop)?;
         let (result, ends) = self.ask(&format!("export into {place}"), |app| {
             app.export(
                 document,
                 ExportFormat::Png,
                 folder,
-                RequestTime::until(Instant::now() + EXPORT_TIME),
+                RequestTime::until(Instant::now() + UNTRIED_TIME),
                 || true,
             )
         })?;
-        let seen = ends.last().and_then(|(_, end)| number(end));
-        self.row(
-            seen.is_some() && result.is_err_and(|error| error.reason == Reason::Failed(seen)),
-            &format!("{place} is an error with a number of its own"),
-            &ends,
-        )
+        let whole = Shown::read(&folder.join(ExportFormat::Png.file_name())).is_ok();
+        // An answer without an error is fine as long as there is no whole picture.
+        // The command looks at the file and refuses it then.
+        let answered = result.is_ok() || ends.last().and_then(|(_, end)| number(end)).is_some();
+        let seen = if whole {
+            "a whole picture"
+        } else {
+            "no whole picture"
+        };
+        Ok(self.report.row(
+            answered && !whole,
+            &format!("{place} is noticed without a window"),
+            &format!("{}; {seen}", describe(&ends)),
+        )?)
     }
 
     pub fn id_of(&self, name: &str) -> Outcome<i32> {
@@ -520,6 +639,9 @@ impl Check {
     /// A step of its own: a person opens a dialog in Photoshop during it.
     pub fn dialog(&mut self) -> Outcome {
         self.require_permission()?;
+        if !self.show_no_windows()? {
+            return stop("Photoshop doesn't answer");
+        }
         self.remember_open()?;
         write_all(&self.documents_folder())?;
         let file = format!("one/{TRANSPARENT}");
@@ -551,11 +673,12 @@ impl Check {
         )?;
         let mut ends = listed.ends;
         ends.extend(export.ends);
-        self.row(
-            has_number(&ends, NO_USER_INTERACTION),
-            "-1713 means that Photoshop waits for the person",
-            &ends,
-        )?;
+        let expected = "-1713 means that Photoshop waits for the person";
+        if ends.iter().any(|(_, end)| number(end).is_some()) {
+            self.row(has_number(&ends, NO_USER_INTERACTION), expected, &ends)?;
+        } else {
+            self.report.not_measured(expected, &describe(&ends))?;
+        }
         self.report.check(
             self.windows() > windows,
             "the dialog is still there afterwards",
@@ -594,23 +717,64 @@ impl Check {
         Ok(false)
     }
 
-    /// Close the documents of the check and compare the others with before.
-    pub fn remove_documents(&mut self) -> io::Result<()> {
+    /// Remove the check's documents and Actions, put the setting for dialogs back,
+    /// and say from Photoshop's own answers what is as before. If it doesn't
+    /// answer, this gives up within a minute. What was sent is then still carried
+    /// out once its window is closed.
+    pub fn remove_everything(&mut self) -> io::Result<()> {
         let (own, mut sender) = self.own();
-        let Some(closed) = own.close_all(&mut sender) else {
-            return self.report.note("nothing was opened, so nothing is closed");
+        let closed = own.close_all(&mut sender);
+        // Last, because an error of the requests above must not open a window. Not
+        // through `ask`, which ends after a Ctrl-C.
+        let last = || RequestTime::until(Instant::now() + LAST_TIME);
+        let dialogs = self.dialogs_before.map(|before| {
+            let set = self.app.set_dialogs(before, last(), || true);
+            (before, set.and_then(|()| self.app.dialogs(last(), || true)))
+        });
+        if let Some((before, after)) = &dialogs {
+            let seen = match after {
+                Ok(after) => format!("{before:?} before, {after:?} after"),
+                Err(error) => format!("{before:?} before; now {:?}", error.reason),
+            };
+            self.report.row(
+                after.as_ref() == Ok(before),
+                "the setting for dialogs is what it was",
+                &seen,
+            )?;
+        }
+        let Some(closed) = closed else {
+            return self
+                .report
+                .note("nothing was opened or loaded, so nothing is removed");
         };
         let seen = match closed.left {
-            Some(left) => format!("{} closed, {left} still open", closed.closed),
-            None => "Photoshop doesn't answer. If it shows a dialog, cancel it. The test \
-                     documents then close by themselves, or close them without saving"
-                .to_owned(),
+            Some(Left { documents, .. }) => {
+                format!("{} closed, {documents} still open", closed.closed)
+            }
+            None => "Photoshop doesn't answer".to_owned(),
         };
+        let left = closed.left.unwrap_or(Left {
+            documents: 1,
+            sets: 1,
+        });
         self.report.row(
-            closed.left == Some(0),
+            left.documents == 0,
             "every document of the check is closed without saving",
             &seen,
         )?;
+        let seen = match closed.left {
+            Some(Left { sets, .. }) => format!("{sets} sets called {OWN_SET}"),
+            None => "Photoshop doesn't answer".to_owned(),
+        };
+        self.report
+            .row(left.sets == 0, "no Action of the check is left", &seen)?;
+        if left != Left::default() {
+            self.report.to_do(format!(
+                "if Photoshop shows a window, close it, and if a document whose name begins with \
+                 “desk-” or the set “{OWN_SET}” in the Actions panel is still there after that, \
+                 close the document without saving and delete the set."
+            ));
+        }
         if closed.left.is_none() {
             return Ok(());
         }
@@ -623,7 +787,6 @@ impl Check {
                 "it isn't"
             },
         )?;
-        // Not through `ask`, which ends after a Ctrl-C.
         let after = self.app.document_numbers(read_time(), || true);
         if let (Some(before), Ok(after)) = (&self.open_before, &after) {
             self.report.row(

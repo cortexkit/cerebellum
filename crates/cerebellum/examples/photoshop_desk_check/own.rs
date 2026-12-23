@@ -1,10 +1,10 @@
-//! The documents of the check in Photoshop: which ones are its own, and how they
-//! are made, opened, shown and removed. Everything goes through fixed scripts,
-//! which check on their own that a document belongs to the check.
+//! The documents and Actions of the check in Photoshop: which ones are its own,
+//! and how they are made, opened, shown and removed. Everything goes through fixed
+//! scripts, which check on their own that something belongs to the check.
 
 use std::{path::PathBuf, time::Duration};
 
-use crate::actions::read_numbers;
+use crate::actions::{read_numbers, ACTIONS_FILE};
 
 /// The fixed scripts that are about the check's documents or the Actions. Each
 /// does what the file of the same name says. The one that keeps Photoshop busy
@@ -17,7 +17,8 @@ pub enum Script {
     Front,
     Close,
     CountActions,
-    FindActions,
+    LoadActions,
+    OwnActions,
 }
 
 pub struct Input<'a> {
@@ -38,7 +39,6 @@ pub struct OwnDocument {
     pub id: i32,
     pub front: bool,
     pub unchanged: bool,
-    pub history: i64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -51,16 +51,23 @@ pub struct State {
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Closed {
     pub closed: i64,
-    /// Documents of the check that are still open. `None` if Photoshop never
-    /// said.
-    pub left: Option<i64>,
+    /// What is still there. `None` if Photoshop never said.
+    pub left: Option<Left>,
     pub front_restored: bool,
 }
 
+/// How much of the check is left in Photoshop.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Left {
+    pub documents: i64,
+    pub sets: i64,
+}
+
 const SCRIPT_TIME: Duration = Duration::from_secs(30);
-/// How often closing is tried, and how long each try and each pause may take. A
-/// dialog that the check left open keeps Photoshop from closing anything.
-const CLOSE_TRIES: u32 = 6;
+/// How often closing is tried, and how long each try and each pause may take.
+/// Together that is a little less than a minute. While Photoshop shows a window,
+/// it closes nothing. A try that it didn't answer is still carried out later.
+const CLOSE_TRIES: u32 = 5;
 const CLOSE_TIME: Duration = Duration::from_secs(8);
 const CLOSE_PAUSE: Duration = Duration::from_secs(2);
 
@@ -69,7 +76,7 @@ pub struct OwnDocuments {
     made: Vec<i32>,
     /// The document that was in front before the check, or 0 if none was open.
     front_before: i32,
-    /// Something was sent that can have opened a document.
+    /// Something was sent that can have opened a document or loaded Actions.
     used: bool,
 }
 
@@ -124,6 +131,15 @@ impl OwnDocuments {
         as_id(id)
     }
 
+    /// Load the check's Actions, and return how many sets with their name there
+    /// are then.
+    pub fn load_actions(&mut self, app: &mut impl Photoshop) -> Result<i64, String> {
+        self.used = true;
+        let answer = self.run(app, Script::LoadActions, ACTIONS_FILE, SCRIPT_TIME)?;
+        let [sets] = read_numbers(&answer).ok_or("unreadable answer")?;
+        Ok(sets)
+    }
+
     pub fn state(&self, app: &mut impl Photoshop) -> Result<State, String> {
         let answer = self.run(app, Script::State, "", SCRIPT_TIME)?;
         read_state(&answer).ok_or_else(|| "unreadable answer".to_owned())
@@ -139,8 +155,9 @@ impl OwnDocuments {
         }
     }
 
-    /// Close every document of the check without saving, and put the person's in
-    /// front again. Nothing is asked if the check never opened a document.
+    /// Close every document of the check without saving, put the person's in front
+    /// again, and remove the check's Actions. Nothing is asked if the check never
+    /// opened or loaded anything.
     pub fn close_all(&mut self, app: &mut impl Photoshop) -> Option<Closed> {
         if !self.used {
             return None;
@@ -153,11 +170,12 @@ impl OwnDocuments {
             }
             let answer = self.run(app, Script::Close, &front, CLOSE_TIME);
             let answer = answer.ok().and_then(|answer| read_numbers(&answer));
-            if let Some([closed, left, restored]) = answer {
+            if let Some([closed, documents, restored, sets]) = answer {
+                let left = Left { documents, sets };
                 all.closed += closed;
                 all.left = Some(left);
                 all.front_restored = restored == 1;
-                if left == 0 {
+                if left == Left::default() {
                     break;
                 }
             }
@@ -177,12 +195,11 @@ fn read_state(answer: &str) -> Option<State> {
     let mut lines = answer.lines();
     let [open] = read_numbers(lines.next()?)?;
     let own = lines.map(|line| {
-        let [id, front, unchanged, history] = read_numbers(line)?;
+        let [id, front, unchanged] = read_numbers(line)?;
         Some(OwnDocument {
             id: as_id(id).ok()?,
             front: front == 1,
             unchanged: unchanged == 1,
-            history,
         })
     });
     Some(State {
@@ -202,6 +219,9 @@ mod tests {
         open: Vec<(i32, Option<String>)>,
         front: i32,
         next: i32,
+        sets: i64,
+        /// How many sets the next removal leaves.
+        sets_left: i64,
         /// How many requests from now on get no answer.
         silent: u32,
         asked: Vec<Script>,
@@ -214,6 +234,8 @@ mod tests {
                 open: vec![(3, Some("/Users/me/desk-same.psd".to_owned())), (4, None)],
                 front: 4,
                 next: 5,
+                sets: 0,
+                sets_left: 0,
                 silent: 0,
                 asked: Vec::new(),
             }
@@ -258,7 +280,14 @@ mod tests {
                         self.front = wanted;
                     }
                     let restored = i32::from(there || wanted == 0);
-                    format!("{} 0 {restored}", before - self.open.len())
+                    let sets = std::mem::take(&mut self.sets_left);
+                    self.sets = sets;
+                    format!("{} 0 {restored} {sets}", before - self.open.len())
+                }
+                Script::LoadActions => {
+                    assert_eq!(input.about, ACTIONS_FILE);
+                    self.sets = 1;
+                    "1".to_owned()
                 }
                 _ => "failed 8800 3".to_owned(),
             })
@@ -282,7 +311,7 @@ mod tests {
         let closed = own.close_all(&mut app).unwrap();
         let expected = Closed {
             closed: 2,
-            left: Some(0),
+            left: Some(Left::default()),
             front_restored: true,
         };
         assert_eq!(closed, expected);
@@ -305,13 +334,31 @@ mod tests {
 
     #[test]
     fn closing_is_tried_again_while_photoshop_is_silent_but_not_for_ever() {
-        for (silent, left) in [(3, Some(0)), (1_000, None)] {
+        for (silent, left) in [(3, Some(Left::default())), (1_000, None)] {
             let mut app = Pretend::new();
             let mut own = OwnDocuments::new(FOLDER.into());
             own.make(&mut app, "desk-unsaved").unwrap();
             app.silent = silent;
             assert_eq!(own.close_all(&mut app).unwrap().left, left);
             assert!(app.asked.len() <= 1 + CLOSE_TRIES as usize);
+        }
+        // Then a last request can still put the setting for dialogs back.
+        let longest = CLOSE_TIME * CLOSE_TRIES + CLOSE_PAUSE * (CLOSE_TRIES - 1);
+        assert!(longest <= Duration::from_secs(50), "{longest:?}");
+    }
+
+    #[test]
+    fn the_actions_of_the_check_are_removed_and_counted() {
+        for (sets_left, tries) in [(0, 1), (1, 2)] {
+            let mut app = Pretend::new();
+            let mut own = OwnDocuments::new(FOLDER.into());
+            assert_eq!(own.load_actions(&mut app), Ok(1));
+            app.sets_left = sets_left;
+            // They are removed also if no document was opened, and a set that is
+            // still there is tried again.
+            let closed = own.close_all(&mut app).unwrap();
+            assert_eq!(closed.left, Some(Left::default()));
+            assert_eq!((app.sets, app.asked.len()), (0, 1 + tries));
         }
     }
 
@@ -325,16 +372,15 @@ mod tests {
 
     #[test]
     fn the_state_is_read_and_a_failed_script_is_an_error() {
-        let state = read_state("4\n12 1 0 3\n15 0 1 -1").unwrap();
+        let state = read_state("4\n12 1 0\n15 0 1").unwrap();
         assert_eq!((state.open, state.own.len()), (4, 2));
         let first = OwnDocument {
             id: 12,
             front: true,
             unchanged: false,
-            history: 3,
         };
         assert_eq!(state.own[0], first);
-        assert_eq!(read_state("4\n0 1 0 3"), None);
+        assert_eq!(read_state("4\n0 1 0"), None);
         let own = OwnDocuments::new(FOLDER.into());
         assert!(own.state(&mut Pretend::new()).is_err());
     }

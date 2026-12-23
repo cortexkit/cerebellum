@@ -1,5 +1,73 @@
-//! What the two scripts about the person's Actions answered. There are only
-//! numbers and Adobe's own words in it, never a name of the person's.
+//! The Actions that the check brings along, and what the script about all Actions
+//! answered. In that answer there are only numbers, never a name of the person's.
+
+/// The check's own set. The scripts and `desk.rs` of the `cerebellum-macos` crate
+/// name it too, and `scripts/desk/test-photoshop-scripts.mjs` compares the three.
+pub const OWN_SET: &str = "ck desk check";
+/// The file of the set, in the folder of the check's documents.
+pub const ACTIONS_FILE: &str = "check.atn";
+
+/// A step without settings of its own: Photoshop's code for it, and its name.
+type Step = (&'static [u8; 4], &'static str);
+const INVERT: Step = (b"Invr", "Invert");
+
+/// Each Action, its steps, and how often they are repeated. None of the steps
+/// stops for a dialog: its window would come up in front of the person's other
+/// applications, and nothing prevents that.
+const ACTIONS: [(&str, &[Step], usize); 3] = [
+    ("Invert once", &[INVERT], 1),
+    ("Invert 400 times", &[INVERT], 400),
+    // This one is only listed, to see the order of its steps.
+    (
+        "Three steps",
+        &[(b"Eqlz", "Equalize"), INVERT, (b"Dstt", "Desaturate")],
+        1,
+    ),
+];
+
+/// The set as a file of Photoshop's Actions, version 16.
+pub fn actions_file() -> Vec<u8> {
+    let mut file = 16_u32.to_be_bytes().to_vec();
+    add_name(&mut file, OWN_SET);
+    // Not opened in the panel.
+    file.push(0);
+    file.extend((ACTIONS.len() as u32).to_be_bytes());
+    for (name, steps, times) in ACTIONS {
+        // No function key and no colour.
+        file.extend([0; 6]);
+        add_name(&mut file, name);
+        file.push(0);
+        file.extend(((steps.len() * times) as u32).to_be_bytes());
+        for (code, name) in std::iter::repeat_n(steps, times).flatten() {
+            // Not opened, switched on, no dialog, no dialog settings.
+            file.extend([0, 1, 0, 0]);
+            file.extend(b"long");
+            file.extend(*code);
+            file.extend((name.len() as u32).to_be_bytes());
+            file.extend(name.as_bytes());
+            // No settings follow.
+            file.extend([0; 4]);
+        }
+    }
+    file
+}
+
+/// UTF-16 with its length and a zero at the end, which counts.
+fn add_name(file: &mut Vec<u8>, name: &str) {
+    let units: Vec<_> = name.encode_utf16().chain([0]).collect();
+    file.extend((units.len() as u32).to_be_bytes());
+    file.extend(units.into_iter().flat_map(u16::to_be_bytes));
+}
+
+/// What `own-actions.js` answers if Photoshop lists the set as it was made.
+pub fn own_actions() -> String {
+    let lines = ACTIONS.map(|(name, steps, times)| {
+        let first = std::iter::repeat_n(steps, times).flatten().take(3);
+        let names: String = first.map(|(_, name)| format!("\t{name}")).collect();
+        format!("{name}\t{}{names}", steps.len() * times)
+    });
+    lines.join("\n")
+}
 
 /// The answer of `count-actions.js`.
 #[derive(Debug, PartialEq)]
@@ -7,107 +75,27 @@ pub struct Counted {
     pub sets: i64,
     pub actions: i64,
     pub steps: i64,
-    pub steps_off: i64,
-    pub steps_with_dialog: i64,
-    /// Steps that don't say whether they are switched on.
-    pub on_unread: i64,
-    /// Steps that don't say whether they stop for a dialog.
-    pub dialog_unread: i64,
     /// Actions and steps that couldn't be read at all.
     pub unread: i64,
     pub longest_name: i64,
     /// Two Actions have the same set and name.
     pub same_name_twice: bool,
     pub milliseconds: i64,
-    /// Adobe's words for the properties of a step.
-    pub properties: Vec<String>,
 }
 
 impl Counted {
     pub fn read(answer: &str) -> Option<Self> {
-        let (numbers, properties) = answer.split_once('\n')?;
-        let [sets, actions, steps, steps_off, steps_with_dialog, on_unread, dialog_unread, unread, longest_name, twice, milliseconds] =
-            read_numbers(numbers)?;
-        // Anything but a plain word isn't one of Adobe's, so it isn't kept.
-        let is_word = |word: &&str| word.chars().all(|letter| letter.is_ascii_alphanumeric());
+        let [sets, actions, steps, unread, longest_name, twice, milliseconds] =
+            read_numbers(answer)?;
         Some(Self {
             sets,
             actions,
             steps,
-            steps_off,
-            steps_with_dialog,
-            on_unread,
-            dialog_unread,
             unread,
             longest_name,
             same_name_twice: twice != 0,
             milliseconds,
-            properties: properties
-                .split_whitespace()
-                .filter(is_word)
-                .take(40)
-                .map(str::to_owned)
-                .collect(),
         })
-    }
-}
-
-/// What `find-actions.js` found out about one Action.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Found {
-    how_many: i64,
-    steps: i64,
-    with_dialog: i64,
-    off: i64,
-    outside: i64,
-}
-
-/// The answer of `find-actions.js`: how many sets have the name, and the Actions.
-pub fn read_found(answer: &str) -> Option<(i64, Vec<Found>)> {
-    let mut lines = answer.lines();
-    let [sets] = read_numbers(lines.next()?)?;
-    let found = lines.map(|line| {
-        let [how_many, steps, with_dialog, off, outside] = read_numbers(line)?;
-        Some(Found {
-            how_many,
-            steps,
-            with_dialog,
-            off,
-            outside,
-        })
-    });
-    Some((sets, found.collect::<Option<_>>()?))
-}
-
-impl Found {
-    /// Why this Action can't be run without input from the person.
-    pub fn against_running(&self, sets: i64) -> Option<&'static str> {
-        self.against_both(sets).or(if self.with_dialog > 0 {
-            Some("one of its steps stops for a dialog now")
-        } else {
-            None
-        })
-    }
-
-    /// Why this Action can't show what a dialog does. If the steps don't say
-    /// whether they stop for one, Adobe's own version of the Action counts.
-    pub fn against_dialog(&self, sets: i64) -> Option<&'static str> {
-        self.against_both(sets).or(if self.with_dialog == 0 {
-            Some("none of its steps stops for a dialog")
-        } else {
-            None
-        })
-    }
-
-    fn against_both(&self, sets: i64) -> Option<&'static str> {
-        match (sets, self.how_many, self.outside) {
-            (0, ..) => Some("there is no set called Default Actions"),
-            (1, 0, _) => Some("Adobe's Action isn't in its set"),
-            (1, 1, 0) if self.steps > 0 => None,
-            (1, 1, 0) => Some("Adobe's Action has no steps"),
-            (1, 1, _) => Some("a step of it could do something outside the test document"),
-            _ => Some("its name is there twice"),
-        }
     }
 }
 
@@ -124,44 +112,71 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_numbers_of_the_actions_are_read_and_text_is_not_kept() {
-        let answer = "3 40 210 2 5 0 7 1 31 1 850\nname itemIndex Web\u{201c}banner ID";
-        let counted = Counted::read(answer).unwrap();
+    fn the_numbers_of_the_actions_are_read_and_nothing_else_is() {
+        let counted = Counted::read("3 40 210 1 31 1 850").unwrap();
         assert_eq!((counted.sets, counted.actions, counted.steps), (3, 40, 210));
-        assert_eq!((counted.on_unread, counted.dialog_unread), (0, 7));
-        assert_eq!((counted.longest_name, counted.milliseconds), (31, 850));
-        assert!(counted.same_name_twice);
-        assert_eq!(counted.properties, ["name", "itemIndex", "ID"]);
-        for unreadable in ["", "failed 8800 12", "3 40\nname"] {
+        assert_eq!((counted.unread, counted.longest_name), (1, 31));
+        assert_eq!((counted.same_name_twice, counted.milliseconds), (true, 850));
+        for unreadable in ["", "failed 8800 12", "3 40", "3 40 210 1 31 1 850 name"] {
             assert_eq!(Counted::read(unreadable), None);
         }
     }
 
-    #[test]
-    fn an_action_runs_only_if_it_is_there_once_and_stays_in_the_document() {
-        // How many, steps, steps with a dialog, steps off, steps that reach outside.
-        for (sets, action, may_run, may_show_dialog) in [
-            (1, "1 6 0 0 0", true, false),
-            (1, "1 6 1 0 0", false, true),
-            // Whether a step stops for a dialog can't be read.
-            (1, "1 6 -1 0 0", true, true),
-            (1, "1 6 0 0 1", false, false),
-            (1, "1 6 -1 0 1", false, false),
-            (1, "1 0 0 0 0", false, false),
-            (1, "0 0 0 0 0", false, false),
-            (1, "2 12 1 0 0", false, false),
-            (0, "0 0 0 0 0", false, false),
-            (2, "1 6 0 0 0", false, false),
-        ] {
-            let (read_sets, found) = read_found(&format!("{sets}\n{action}")).unwrap();
-            assert_eq!((read_sets, found.len()), (sets, 1));
-            let allowed = [
-                found[0].against_running(sets).is_none(),
-                found[0].against_dialog(sets).is_none(),
-            ];
-            assert_eq!(allowed, [may_run, may_show_dialog], "{sets} {action}");
+    /// Takes a file of Actions apart.
+    struct File<'a>(&'a [u8]);
+
+    impl File<'_> {
+        fn take(&mut self, length: usize) -> &[u8] {
+            let (taken, rest) = self.0.split_at(length);
+            self.0 = rest;
+            taken
         }
-        assert_eq!(read_found("failed 8800 3"), None);
-        assert_eq!(read_found("1\nfailed 1 1"), None);
+
+        fn number(&mut self) -> usize {
+            u32::from_be_bytes(self.take(4).try_into().unwrap()) as usize
+        }
+
+        fn name(&mut self) -> String {
+            let length = self.number();
+            let units: Vec<_> = self
+                .take(2 * length)
+                .chunks(2)
+                .map(|unit| u16::from_be_bytes(unit.try_into().unwrap()))
+                .collect();
+            let name = String::from_utf16(&units).unwrap();
+            name.strip_suffix('\0').unwrap().to_owned()
+        }
+    }
+
+    /// Photoshop has read a file of this form, which was made in the same way.
+    #[test]
+    fn the_file_has_the_set_with_every_step_switched_on_and_without_a_dialog() {
+        let bytes = actions_file();
+        let mut file = File(&bytes);
+        assert_eq!(file.number(), 16);
+        assert_eq!((file.name(), file.take(1)), (OWN_SET.to_owned(), &[0][..]));
+        let mut lines = Vec::new();
+        for _ in 0..file.number() {
+            assert_eq!(file.take(6), [0; 6]);
+            let name = file.name();
+            assert_eq!(file.take(1), [0]);
+            let steps = file.number();
+            let mut line = format!("{name}\t{steps}");
+            for step in 0..steps {
+                assert_eq!(file.take(8), b"\0\x01\0\0long");
+                assert!(file.take(4).is_ascii());
+                let length = file.number();
+                let name = String::from_utf8(file.take(length).to_vec()).unwrap();
+                assert_eq!(file.take(4), [0; 4]);
+                if step < 3 {
+                    line.push_str(&format!("\t{name}"));
+                }
+            }
+            lines.push(line);
+        }
+        assert!(file.0.is_empty());
+        assert_eq!(lines.join("\n"), own_actions());
+        assert_eq!(lines[1], "Invert 400 times\t400\tInvert\tInvert\tInvert");
+        assert_eq!(lines[2], "Three steps\t3\tEqualize\tInvert\tDesaturate");
     }
 }
