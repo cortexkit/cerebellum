@@ -100,6 +100,8 @@ struct Run {
     front_by_keys: bool,
     checkpoints: crate::setup::ManualCheckpoints,
     image_phase: Option<Duration>,
+    /// Write only the trace steps that tell what was heard of the person.
+    only_input_steps: bool,
 }
 
 impl Run {
@@ -151,6 +153,7 @@ impl Run {
             front_by_keys: false,
             checkpoints: Default::default(),
             image_phase: None,
+            only_input_steps: false,
         })
     }
 
@@ -186,6 +189,16 @@ impl Run {
             self.line(format_args!("  trace: {omitted} older steps omitted"))?;
         }
         for event in events {
+            const INPUT: [&str; 5] = [
+                "input_",
+                "front.",
+                "person_watch.",
+                "person_check.",
+                "pointer.",
+            ];
+            if self.only_input_steps && !INPUT.iter().any(|step| event.step().starts_with(step)) {
+                continue;
+            }
             self.line(format_args!("  {event}"))?;
         }
         Ok(())
@@ -519,6 +532,7 @@ mod tests {
             front_by_keys: false,
             checkpoints: Default::default(),
             image_phase: None,
+            only_input_steps: false,
         };
         run_check(&mut run, PROBE_LAYERS_STACK_BYTES, Phase::Checklist)
             .expect("the launch rows ran to their end");
