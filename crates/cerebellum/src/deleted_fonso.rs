@@ -58,11 +58,30 @@ struct State {
     launches: BTreeMap<String, BTreeSet<String>>,
     /// Removals whose journal row couldn't be written yet.
     unjournaled: BTreeMap<String, Counts>,
+    /// Gone Fonsos whose browser the last attempt left as it was.
+    browsers_left: BTreeSet<String>,
+    /// Whether a folder of a removed browser is still partly on the disk.
+    folders_left: bool,
 }
+
+/// What `ck health` says while [`Ended::has_browser_left`]. The product owner
+/// hasn't approved the wording yet.
+pub(crate) const BROWSER_LEFT_MESSAGE: &str = "The browser of a deleted Fonso couldn't be removed yet, so its sign-ins may still be on this computer. Restart the computer to try again.";
 
 impl Ended {
     fn state(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether this Fonso was deleted or merged into another.
+    pub(crate) fn has_ended(&self, agent: &str) -> bool {
+        self.state().agents.contains(agent)
+    }
+
+    /// Whether sign-ins of a deleted Fonso may still be on this computer.
+    pub(crate) fn has_browser_left(&self) -> bool {
+        let state = self.state();
+        state.folders_left || !state.browsers_left.is_empty()
     }
 
     /// Whether this Fonso may start a browser. Its conversation must already
@@ -132,6 +151,11 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     write_missing_journal_rows(planes).await;
     browser::finish_deletions(planes).await;
     let known = known_agents(planes).await;
+    planes
+        .deleted_fonsos
+        .state()
+        .browsers_left
+        .retain(|agent| known.contains(agent));
     if known.is_empty() {
         return;
     }
@@ -166,7 +190,20 @@ async fn remove(planes: &Planes, agent: &str) {
     let launched = planes.deleted_fonsos.end(agent);
     let permissions = permissions::remove(planes, agent, &mut counts).await;
     browser::end_live_work(planes, agent, launched, &mut counts).await;
-    if permissions && browser::delete_profile(planes, agent, &mut counts).await {
+    let has_browser = if permissions {
+        !browser::delete_profile(planes, agent, &mut counts).await
+    } else {
+        browser::known_agents(planes).await.contains(agent)
+    };
+    {
+        let mut state = planes.deleted_fonsos.state();
+        if has_browser {
+            state.browsers_left.insert(agent.to_owned());
+        } else {
+            state.browsers_left.remove(agent);
+        }
+    }
+    if permissions && !has_browser {
         match crate::journal::off_worker(|| planes.signed_in.remove_agent(agent)) {
             Ok(removed) => counts.add("signed_in_profiles", removed),
             Err(_) => { /* The row stays and is found again. */ }

@@ -489,10 +489,13 @@ async fn browser_that_cannot_be_closed_keeps_its_profile_until_a_later_start() {
         journal_rows(&planes).await,
         [gone_row(permissions_removed())]
     );
+    assert!(health_says_browser_left(&planes));
 
     locks.release_exact(&claim).unwrap();
     let planes = home.start();
+    assert!(!health_says_browser_left(&planes));
     sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
     assert_eq!(
@@ -501,6 +504,56 @@ async fn browser_that_cannot_be_closed_keeps_its_profile_until_a_later_start() {
             json!({"browser_profiles": 1, "signed_in_profiles": 1})
         )]
     );
+}
+
+fn health_says_browser_left(planes: &Planes) -> bool {
+    let report = crate::control::health_report(&HealthState::new(), &planes.routes, Some(planes));
+    let subc_protocol::session::ModuleControlResponse::HealthCheck { status, detail, .. } = report
+    else {
+        panic!("not a health report")
+    };
+    let said = detail.is_some_and(|detail| {
+        assert!(!detail.contains(GONE), "{detail}");
+        detail.contains(BROWSER_LEFT_MESSAGE)
+    });
+    assert!(!said || status == subc_protocol::session::HealthStatus::Degraded);
+    said
+}
+
+/// The module was killed while it held the profile, for a launch that started
+/// nothing or for the deletion itself.
+#[tokio::test]
+async fn holder_that_died_does_not_keep_the_browser() {
+    let home = Home::new().await;
+    let others = home.all_of(OTHER);
+    let mut dead = crate::profile_custody::current_supervisor_generation().unwrap();
+    dead.start_time -= 1;
+    let root = home.0.join("browser");
+    let custody = root.join(".ck-browser-profile-custody");
+    // Makes the custody folder as production does.
+    drop(ProfileCustodyLocks::open_filesystem(&root).unwrap());
+    let mut locks = ProfileCustodyLocks::open(
+        &root,
+        dead,
+        crate::profile_custody::FilesystemProfileCustodyJournal::open(&custody).unwrap(),
+        crate::profile_custody::KernelSupervisorLiveness,
+    )
+    .unwrap();
+    let holder = locks.mint_holder().unwrap();
+    let ProfileCustodyAcquisition::Acquired(_) = locks
+        .acquire(ProfileCustodyKey::durable(GONE), holder)
+        .unwrap()
+    else {
+        panic!("the profile was already held")
+    };
+    drop(locks);
+    let planes = home.start();
+
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert!(!health_says_browser_left(&planes));
 }
 
 #[tokio::test]
@@ -518,6 +571,7 @@ async fn permission_file_that_cannot_be_read_is_left_alone_and_the_browser_waits
     let mut removed = permissions_removed();
     removed.as_object_mut().unwrap().remove("email_rules");
     assert_eq!(journal_rows(&planes).await, [gone_row(removed)]);
+    assert!(health_says_browser_left(&planes));
 
     fs::write(&rules, saved).unwrap();
     sweep(&home.start(), &entorhinal).await;
