@@ -48,6 +48,10 @@ async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_ro
     .await;
     let row = &inventory["grants"][0];
     assert_eq!(row["subject_label"], "Takeover in TextEdit");
+    assert_eq!(
+        row["scope_label"],
+        "using your mouse in the app com.apple.TextEdit"
+    );
     assert_eq!(row["expires_at_ms"], NOW + 30 * 60 * 1000);
     let id = row["id"].as_str().unwrap();
     let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;

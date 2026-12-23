@@ -9,7 +9,7 @@
       "id": "grt_01",
       "module": "cerebellum",
       "scope": "app",
-      "scope_label": "the app TextEdit",
+      "scope_label": "the app com.apple.TextEdit",
       "subject_label": "TextEdit"
     },
     {
@@ -61,7 +61,7 @@
       "id": "grt_05",
       "module": "cerebellum",
       "scope": "app",
-      "scope_label": "the app Preview",
+      "scope_label": "the app com.apple.Preview",
       "subject_label": "Preview"
     }
   ]

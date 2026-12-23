@@ -142,6 +142,22 @@ pub(crate) struct NamesToCheck {
     pub(crate) no_listed_window: bool,
 }
 
+/// How long naming the applications of one list may take, the checks of their
+/// signatures included. An application whose check isn't done by then is shown
+/// by its identity.
+const NAMES_BOUND: Duration = Duration::from_secs(2);
+
+/// An application that a list names, by its identity and the signature
+/// requirement stored with its permission.
+pub(crate) type StoredApp = (String, String);
+
+/// A running application's own name, with the code that has to prove it is the
+/// application a permission was given to.
+pub struct RunningName {
+    pub name: String,
+    pub code: Arc<dyn AppCode>,
+}
+
 /// The window server's name for a process could not be read, so nothing is
 /// known about what it says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,8 +212,12 @@ pub trait TargetResolver: Send + Sync {
 
     /// The names of these applications, by identity, from one reading of what
     /// runs now. Only an application of which exactly one instance runs has a
-    /// name here. `None` where this platform has no such reading.
-    fn running_names(&self, _identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+    /// name here, and its signature isn't checked yet. `None` where this
+    /// platform has no such reading.
+    fn running_names(
+        &self,
+        _identities: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, RunningName>> {
         None
     }
 
@@ -378,6 +398,37 @@ impl AppCode for LinuxAppCode {
     }
 }
 
+/// Read what runs once, and pass on the name of each application whose running
+/// process satisfies the requirement stored for it. Stops when `done` answers
+/// `false`.
+fn proven_names(
+    resolver: &dyn TargetResolver,
+    apps: BTreeMap<String, String>,
+    mut done: impl FnMut(StoredApp, Option<String>) -> bool,
+) {
+    let mut running = resolver.running_names(&apps.keys().cloned().collect());
+    for (identity, requirement) in apps {
+        let named = match &mut running {
+            Some(running) => running.remove(&identity),
+            None => match resolver.resolve(&identity) {
+                TargetResolution::Resolved(process) => {
+                    resolver.display_name(&process).map(|name| RunningName {
+                        name,
+                        code: resolver.app_code(&process),
+                    })
+                }
+                _ => None,
+            },
+        };
+        let name = named
+            .filter(|named| named.code.satisfies(&requirement).unwrap_or(false))
+            .and_then(|named| clean_app_name(&named.name));
+        if !done((identity, requirement), name) {
+            return;
+        }
+    }
+}
+
 /// Resolves application names against this machine.
 ///
 /// macOS and Windows each supply a window-owner reading to the platform-neutral
@@ -472,10 +523,16 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(target_os = "macos")]
-    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
-        Some(cerebellum_computer::platform::native::running_names(
-            identities,
-        ))
+    fn running_names(
+        &self,
+        identities: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, RunningName>> {
+        let running = cerebellum_computer::platform::native::running_names(identities);
+        let named = |(identity, (process, name))| {
+            let code = self.app_code(&process);
+            (identity, RunningName { name, code })
+        };
+        Some(running.into_iter().map(named).collect())
     }
 
     #[cfg(target_os = "macos")]
@@ -541,7 +598,10 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(windows)]
-    fn running_names(&self, identities: &BTreeSet<String>) -> Option<BTreeMap<String, String>> {
+    fn running_names(
+        &self,
+        identities: &BTreeSet<String>,
+    ) -> Option<BTreeMap<String, RunningName>> {
         Self::HAS_APP_IDENTITY_READER
             .then(|| crate::computer_capability::windows_identity::running_names(identities))
     }
@@ -1199,27 +1259,41 @@ impl ManagementPlane {
             .unwrap_or_else(|| UNNAMED_APP.to_owned())
     }
 
-    /// The names of these applications for a list that shows many of them, by
-    /// identity. One that doesn't run, or runs several times, has none. This
-    /// may read every running program, so it doesn't belong on a thread that
-    /// answers other calls.
+    /// The names of these applications for a list that shows many of them. One
+    /// that doesn't run, runs several times, or can't be proven to satisfy the
+    /// stored requirement has none: any program can claim an application's
+    /// identity and choose its name. An application stored with several
+    /// requirements is checked against only one of them, so that no signature
+    /// is read twice. This may read every running program, so it doesn't belong
+    /// on a thread that answers other calls.
     pub(crate) fn names_of_running(
         &self,
-        identities: &BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
-        if let Some(names) = self.resolver.running_names(identities) {
-            return names
-                .into_iter()
-                .filter_map(|(identity, name)| Some((identity, clean_app_name(&name)?)))
-                .collect();
+        apps: impl IntoIterator<Item = StoredApp>,
+    ) -> BTreeMap<StoredApp, String> {
+        let apps: BTreeMap<_, _> = apps.into_iter().collect();
+        let deadline = Instant::now() + NAMES_BOUND;
+        let resolver = Arc::clone(&self.resolver);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // A program on a disk that doesn't answer can hold its check up, so the
+        // checks run on a thread that the list doesn't wait for.
+        let started = std::thread::Builder::new().name("app-names".into()).spawn(
+            crate::thread_entry::protect(move || {
+                proven_names(resolver.as_ref(), apps, |app, name| {
+                    Instant::now() < deadline && sender.send((app, name)).is_ok()
+                });
+            }),
+        );
+        let mut names = BTreeMap::new();
+        while started.is_ok() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let Ok((app, name)) = receiver.recv_timeout(left) else {
+                break;
+            };
+            if let Some(name) = name {
+                names.insert(app, name);
+            }
         }
-        identities
-            .iter()
-            .filter_map(|identity| {
-                let process = self.resolve_process(identity).ok()?;
-                Some((identity.clone(), self.application_name(&process)))
-            })
-            .collect()
+        names
     }
 
     /// Every name this process goes by now, exactly as its sources give them,

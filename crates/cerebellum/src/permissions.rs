@@ -1,7 +1,7 @@
 //! Operator inventory is a projection of enforcement's rows, never a second
 //! grant store. Revoking a row wakes the work bound to that exact id.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -10,6 +10,7 @@ use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
 use crate::email_rules;
 use crate::management::website_offer::{access_name, exact_site_label};
+use crate::management::StoredApp;
 use crate::website_access::WebsiteAccessOffer;
 use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 
@@ -260,24 +261,28 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     Ok(json!({"grants": grants}))
 }
 
-/// The names of the applications that these rows name, by identity. The apps
-/// read this list again and again while their Permissions page is open, so it
-/// looks once for all rows, and away from the threads that answer calls.
-async fn app_names(planes: &Planes, rows: &[AgentGrant]) -> BTreeMap<String, String> {
-    let identities: BTreeSet<_> = rows
-        .iter()
-        .filter_map(|row| match &row.subject {
-            GrantSubject::App(identity) => Some(identity.clone()),
-            _ => None,
-        })
-        .collect();
-    if identities.is_empty() {
+/// The names of the applications that these rows name. The apps read this list
+/// again and again while their Permissions page is open, so it looks once for
+/// all rows, and away from the threads that answer calls.
+async fn app_names(planes: &Planes, rows: &[AgentGrant]) -> BTreeMap<StoredApp, String> {
+    let apps: Vec<_> = rows.iter().filter_map(stored_app).collect();
+    if apps.is_empty() {
         return BTreeMap::new();
     }
     let management = Arc::clone(&planes.management);
-    tokio::task::spawn_blocking(move || management.names_of_running(&identities))
+    tokio::task::spawn_blocking(move || management.names_of_running(apps))
         .await
         .unwrap_or_default()
+}
+
+/// The application of an app row, with the signature its programs must have.
+fn stored_app(row: &AgentGrant) -> Option<StoredApp> {
+    match &row.subject {
+        GrantSubject::App(identity) => {
+            Some((identity.clone(), row.designated_requirement.clone()?))
+        }
+        _ => None,
+    }
 }
 
 /// The subject and scope labels of an email rule row.
@@ -405,7 +410,8 @@ fn timed_takeover_rows(planes: &Planes, agent: Option<&str>) -> Vec<Value> {
                 "id": row.id, "agent_id": row.holder.agent_id(),
                 "holder": describe_holder(&row.holder),
                 "module":"cerebellum", "subject_label": format!("Takeover in {app}"),
-                "scope": "app", "scope_label": format!("using your mouse in {app}"),
+                "scope": "app",
+                "scope_label": format!("using your mouse in the app {}", row.target.bundle_identity),
                 "granted_at_ms": row.granted_at_ms, "expires_at_ms": row.expires_at_ms,
                 "group": "danger"
             })
@@ -485,7 +491,7 @@ fn describe_holder(holder: &GrantHolder) -> Value {
     }
 }
 
-fn describe(row: &AgentGrant, app_names: &BTreeMap<String, String>) -> Value {
+fn describe(row: &AgentGrant, app_names: &BTreeMap<StoredApp, String>) -> Value {
     let holder = describe_holder(&row.holder);
     let browser = if row.browser_target == Some(BrowserTarget::UserBrowser) {
         "the person's Chrome"
@@ -494,11 +500,14 @@ fn describe(row: &AgentGrant, app_names: &BTreeMap<String, String>) -> Value {
     };
     let (scope, subject, label) = match &row.subject {
         GrantSubject::App(bundle) => {
-            // Grants store the app's public identity, not a display name. Use
-            // its running name when available; otherwise keep that identity so
-            // stopped or unreadable apps remain recognisable and revocable.
-            let name = app_names.get(bundle).unwrap_or(bundle).clone();
-            ("app", name.clone(), format!("the app {name}"))
+            // The running name is easier to recognise, but the application
+            // chooses it. The scope always says which application is meant.
+            let name = stored_app(row).and_then(|app| app_names.get(&app));
+            (
+                "app",
+                name.unwrap_or(bundle).clone(),
+                format!("the app {bundle}"),
+            )
         }
         GrantSubject::WholeComputer => (
             "whole_computer",
