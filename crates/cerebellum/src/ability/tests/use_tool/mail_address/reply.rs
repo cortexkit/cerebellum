@@ -323,7 +323,8 @@ async fn a_reply_reads_asks_reads_again_and_is_built_checked_and_sent_once() {
 async fn the_card_says_what_the_person_should_know_about_the_email() {
     let forwarded = HEADERS.replace("dmarc=pass", "dmarc=fail");
     let listed = format!("List-Id: <news.example.com>\n{HEADERS}");
-    let cases: [(Box<dyn Fn(&mut Message)>, &str, &str); 5] = [
+    type Change = Box<dyn Fn(&mut Message)>;
+    let cases: [(Change, &str, &str); 5] = [
         (
             Box::new(move |mail| mail.headers = Some(forwarded.clone())),
             "not_proven",

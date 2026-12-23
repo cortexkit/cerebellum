@@ -1,6 +1,6 @@
 //! Isolated planes with the real worker of Mail to one address and a fake Mail.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use cerebellum_ability::{items::Address, tokens::Platform};
 use subc_protocol::{
@@ -13,6 +13,8 @@ use subc_protocol::{
 use crate::{
     ability::AbilityPlane,
     ability_grants::AbilityGrants,
+    cingulate_client::{desk::ConsentDesk, features::CingulateFeatures, ScriptedCingulate},
+    email_rules::{self, ComputerId},
     journal::call_records::{CallRecords, InMemoryCallRecordStorage},
     mail_address::{
         fake::{FakeMail, Message},
@@ -49,19 +51,24 @@ pub const MARKERS: &[&str] = &[
     "private-sender@example.net",
     "private-subject-marker",
     "private-text-marker",
+    "private-reply-marker",
 ];
+const SENDER: &str = "private-sender@example.net";
 const ACCOUNT: &str = "private-inbox-account";
 
 pub struct Fixture {
     pub planes: Planes,
     pub call_file: InMemoryCallRecordStorage,
+    /// Approvals, which shows the cards for replies.
+    pub service: Arc<ScriptedCingulate>,
     mail: FakeMail,
 }
 
 impl Fixture {
     /// None if this build was compiled without the ability's release key: then
-    /// it serves neither the ability nor the tool.
-    pub fn new() -> Option<Self> {
+    /// it serves neither the ability nor the tool. The files about email lie
+    /// beside `rules`.
+    pub fn new(rules: PathBuf) -> Option<Self> {
         if !tool::served(Platform::MacOs) {
             return None;
         }
@@ -74,6 +81,21 @@ impl Fixture {
         let management = Arc::get_mut(&mut planes.management).unwrap();
         management.abilities = AbilityPlane::for_mail_privacy_test();
         management.ability_grants = Some(Arc::new(AbilityGrants::in_memory()));
+        management.email_fixture.self_id =
+            ComputerId::from_connected_devices_self(super::MACHINE.into());
+        management.email_rules = email_rules::Store::isolated_disk(rules);
+        #[cfg(mail_address_reviewed)]
+        {
+            let mut fake = super::Fake::default();
+            fake.correspondents = Some((ADDRESS, SENDER));
+            management.ability_access_fixture.reply_to_mail = Some(fake.reply_driver());
+        }
+        let service = ScriptedCingulate::new().accept_execution_reports();
+        service.report_features(Some(CingulateFeatures {
+            transient_preview_once: true,
+            ..Default::default()
+        }));
+        planes.consent = Arc::new(ConsentDesk::new(Arc::new(service.clone())));
         let mail = FakeMail::new(vec![]);
         planes.mail_address = Some(Arc::new(MailWorker::start(mail.clone()).unwrap()));
 
@@ -101,6 +123,7 @@ impl Fixture {
         Some(Self {
             planes,
             call_file,
+            service,
             mail,
         })
     }
@@ -115,10 +138,11 @@ impl Fixture {
                 Some(format!("<private-message-id-{number}@example.net>"));
             full.details.from = Some(Address {
                 name: Some("Private Sender Name".into()),
-                address: "private-sender@example.net".into(),
+                address: SENDER.into(),
             });
             full.details.subject = Some("private-subject-marker".into());
             full.body = Some("private-text-marker".into());
+            mail.headers = Some(format!("From: Private Sender Name <{SENDER}>\n"));
             mail
         };
         self.mail.replace((1..=count).map(mail).collect());

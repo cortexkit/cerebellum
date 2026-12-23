@@ -141,6 +141,10 @@ pub(crate) struct Fake {
     /// The number of each received mail that a reply was made to.
     #[cfg(mail_address_reviewed)]
     replied_to: Arc<Mutex<Vec<u64>>>,
+    /// Another address that the enabled account lists, and who wrote the mail
+    /// that is answered if it isn't [`WRITER`].
+    #[cfg(mail_address_reviewed)]
+    pub(crate) correspondents: Option<(&'static str, &'static str)>,
     pub(crate) hook: Option<Hook>,
     #[cfg(test)]
     pub(crate) checks: TestChecks,
@@ -436,6 +440,10 @@ impl Adapter for Driver {
         if !self.fake.single_address {
             addresses.push("Display <ineligible@example.net>".into());
         }
+        #[cfg(mail_address_reviewed)]
+        if let Some((own, _)) = self.fake.correspondents {
+            addresses.push(own.into());
+        }
         let enabled_second = matches!(change, Some(Change::EnableSecondAccount));
         Ok(vec![
             Account {
@@ -477,12 +485,13 @@ impl Adapter for Driver {
     fn reply(&mut self, time: &mut Window, original: u64) -> Result<Message, MailError> {
         failure(self.event(MakeReply, time, None)?)?;
         self.fake.replied_to.lock().unwrap().push(original);
+        let writer = self.fake.correspondents.map(|(_, writer)| writer);
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
             signature: None,
             data: super::ReadBack {
                 sender: "chosen-by-mail@example.net".into(),
-                to: vec![WRITER.into()],
+                to: vec![writer.unwrap_or(WRITER).into()],
                 cc_count: 0,
                 bcc_count: 0,
                 attachment_count: 0,

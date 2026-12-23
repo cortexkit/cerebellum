@@ -1,0 +1,1 @@
+{"arguments":{"ability":"@cortexkit/ability-mail-address","action":"messages.reply","input":{"id":"eyJ2ZXJzaW9uIjoxLCJhY2NvdW50IjoiaW5ib3gtYWNjb3VudCIsIm51bWJlciI6NywicmVjZWl2ZWRfc2Vjb25kIjoxODAwMDAwMDAwLCJtZXNzYWdlX2lkIjp7InRleHQiOiI8cHJpdmF0ZS1pZEBleGFtcGxlLmNvbT4ifX0","text":"Thank you. The invoice is on its way.\n"}},"call_key":"a-new-key-for-each-reply","name":"ability_use"}

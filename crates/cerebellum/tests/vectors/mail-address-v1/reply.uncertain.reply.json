@@ -1,0 +1,1 @@
+{"ability":"@cortexkit/ability-mail-address","action":"messages.reply","effect_status":"effect_indeterminate","message":"The email may have gone out from Apple Mail.","result":{"status":"uncertain"},"version":"1.0.0"}

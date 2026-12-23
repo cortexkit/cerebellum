@@ -11,6 +11,10 @@ use crate::{ability_grants::InvocationGuard, call_context, CancelHandle, Termina
 use super::{audit_identity, refusal, Audit, Call, Failure};
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+#[cfg_attr(
+    all(test, not(app_commands_reviewed)),
+    allow(dead_code, reason = "the tests of drafts and sends need their own key")
+)]
 pub(crate) mod mail;
 
 // Spawned tasks do not inherit task-locals. Pass the original arbiter so the

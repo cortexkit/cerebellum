@@ -217,7 +217,7 @@ impl Participant {
     }
 
     /// Resolves when a release of `agent` would stop waiting for its calls.
-    #[cfg(all(test, mail_reviewed))]
+    #[cfg(all(test, app_commands_reviewed))]
     pub(crate) async fn calls_ended_for_test(&self, agent: &str) {
         self.released.drained(&[agent.to_owned()]).await;
     }

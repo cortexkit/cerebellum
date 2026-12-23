@@ -88,33 +88,26 @@ async fn a_file_that_cannot_be_written_stops_the_reply_before_anything_is_made()
     rig.assert_nothing_made();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn a_disk_that_fails_at_the_commit_stops_the_reply() {
-    use std::os::unix::fs::PermissionsExt;
+    use crate::private_content::directory_faults;
 
     let home = ScratchDir::new("mail-reply-memory");
     let journal = home.join("journal");
     let folder = journal.clone();
     let fake = hooked(move |at| {
         if at == FinalSignature {
-            // From here on no file can be made in the folder.
-            let closed = std::fs::Permissions::from_mode(0o500);
-            std::fs::set_permissions(&folder, closed).unwrap();
+            directory_faults::fail(&folder, std::io::ErrorKind::StorageFull);
         }
         None
     });
     let rig = Replies::with_disk(fake, &home);
     let reply = rig.approved().await;
-    let open = std::fs::Permissions::from_mode(0o700);
-    std::fs::set_permissions(&journal, open).unwrap();
-    // Root isn't stopped by a folder's permissions.
-    if rustix::process::geteuid().is_root() {
-        return;
-    }
+    directory_faults::clear(&journal);
     assert_eq!(reply["outcome"], "mail_failed", "{reply}");
     assert_eq!(reply["residual_message"], true);
     let message = reply["message"].as_str().unwrap();
+    assert!(message.starts_with("Nothing was sent, because Alfonso couldn't save a file"));
     assert!(message.ends_with("A draft of it may be in Drafts in Apple Mail."));
     assert_eq!(rig.sent(), 0);
 }

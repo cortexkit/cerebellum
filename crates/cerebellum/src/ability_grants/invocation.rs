@@ -149,7 +149,7 @@ impl InvocationGuard {
         }
     }
 
-    #[cfg(all(test, mail_reviewed))]
+    #[cfg(all(test, app_commands_reviewed))]
     pub(crate) fn ending_for_test(&self) -> Option<&'static str> {
         self.ending.get().copied()
     }

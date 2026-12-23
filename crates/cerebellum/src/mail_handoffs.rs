@@ -187,14 +187,14 @@ impl Registry {
 
     /// Register a call of the Mail commands.
     #[cfg(any(
-        all(test, any(mail_command_worker, mail_reviewed)),
+        all(test, any(mail_command_worker, app_commands_reviewed)),
         all(feature = "desk-probe", target_os = "macos")
     ))]
     pub(crate) fn register(&self, agent: &str, signal: Signal, send: Option<SendHandoff>) -> Token {
         self.register_for(crate::ability::MAIL_DRAFTS, agent, signal, send)
     }
 
-    #[cfg(all(test, any(mail_command_worker, mail_reviewed)))]
+    #[cfg(all(test, any(mail_command_worker, app_commands_reviewed)))]
     pub(crate) fn for_agent(&self, agent: &str) -> Drain {
         self.snapshot(Some(agent), |_| true)
     }
