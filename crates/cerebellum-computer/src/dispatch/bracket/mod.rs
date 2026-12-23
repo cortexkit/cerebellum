@@ -21,6 +21,11 @@
 //! latency are timed, and a chunk ends when the next unit and a restore would
 //! no longer fit.
 //!
+//! A front needs time set aside for its restore. A bracket that finds none
+//! measured yet uses its first front to measure one, sends nothing in it, and
+//! goes on with one further front if that went well; [`second_front`] has the
+//! order of checks between the two.
+//!
 //! # One owner
 //!
 //! The thread running the bracket owns the whole front and performs it in
@@ -118,6 +123,7 @@ mod press;
 mod reason;
 mod restore;
 mod restore_predictor;
+mod second_front;
 
 pub use cutoff::*;
 pub use latency::UNIT_POST_COST_MAX_AGE;
@@ -126,6 +132,8 @@ pub use latency::UNIT_POST_COST_MAX_AGE;
 pub(crate) use latency::UnitPostCosts;
 #[cfg(target_os = "macos")]
 pub(crate) use latency::{measured_unit_post_cost_ms, record_unit_post_cost_ms};
+#[cfg(feature = "desk-probe")]
+pub use marker_idle::probe as marker_probe;
 pub use marker_idle::*;
 pub use press::*;
 pub use reason::*;
@@ -325,6 +333,21 @@ pub trait FrontingBracketHost {
     fn marker_tail_evidence(&mut self, _tap: &Self::Tap) -> Option<MarkerTailEvidence> {
         None
     }
+    /// What the observers show now, asked between two fronts of one call
+    /// before either posted anything. The same as
+    /// [`Self::marker_tail_evidence`] unless the host answers that only for
+    /// some sequences.
+    fn observer_evidence(&mut self, tap: &Self::Tap) -> Option<MarkerTailEvidence> {
+        self.marker_tail_evidence(tap)
+    }
+    /// The call wants one further front after a front that only measured the
+    /// restore; see [`second_front`]. `false` when it may not have one. A
+    /// host that keeps a cutoff gate and a restore obligation confirms the
+    /// first restore is finished and the action still approved, and starts
+    /// anew with both. The default keeps neither, so there is nothing spent.
+    fn prepare_second_front(&mut self) -> bool {
+        true
+    }
     /// The process-wide session observer's hardware input timestamps, on
     /// this host's clock, for the restore decision. `None` when unavailable,
     /// which cannot establish safe inactivity, so the decision leaves focus
@@ -402,7 +425,9 @@ pub enum BracketStop {
 /// What a bracket did, whatever it ended with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BracketReport {
-    /// The application that was frontmost before, and is restored after.
+    /// The application that was frontmost before, and is restored after. When
+    /// the bracket went on after measuring, the one in front before the
+    /// second front, which the person may have changed.
     pub previous_frontmost: Option<u32>,
     pub chunks: u32,
     pub units_posted: usize,
@@ -427,9 +452,12 @@ pub struct BracketReport {
     /// fit. A refusal while no restore has been measured yet (the full restore
     /// allowance stands in) does not count: nothing was seen to be slow.
     pub waiting_out_slow_restore: bool,
-    /// A calibration confirmed a restore within the allowance. It sends no
-    /// keys or clicks; like every bracket it posts the observer's liveness
-    /// marker (a pointer move to where the pointer already is) first.
+    /// The first front only measured the restore, and the restore was
+    /// confirmed within the allowance. That front sends no keys or clicks;
+    /// like every bracket this one posts the observer's liveness marker (a
+    /// pointer move to where the pointer already is) first. The bracket then
+    /// goes on once if it may, so this does not say that nothing was done:
+    /// [`Self::only_measured`] does.
     pub restore_calibrated: bool,
     /// The front was ended only once its cutoff, the start of the restore
     /// reserve, had passed: it reached its bound while the bracket was still
@@ -438,6 +466,13 @@ pub struct BracketReport {
 }
 
 impl BracketReport {
+    /// Whether measuring the restore was all the bracket did: it brought the
+    /// target forward once, sent nothing and put the person's application
+    /// back.
+    pub fn only_measured(&self) -> bool {
+        self.restore_calibrated && self.chunks == 1
+    }
+
     /// Whether every unit was posted inside the bound and the previous
     /// application is back. A skipped restore is not held: the previous
     /// application is not back, even though nothing failed.
@@ -627,14 +662,14 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         restore_calibrated: false,
         restore_started_by_cutoff: false,
     };
-    let Some(previous) = host.frontmost_pid() else {
+    let Some(mut previous) = host.frontmost_pid() else {
         report.stop = Some(BracketStop::PreviousUnknown);
         return unfronted(report);
     };
     report.previous_frontmost = Some(previous);
 
     let our_pid = host.our_pid();
-    let cutoff = host.cutoff_gate();
+    let mut cutoff = host.cutoff_gate();
     let unit_checks_cutoff = host.unit_checks_cutoff();
     let host = RefCell::new(host);
     let mut watcher = SeizeWatcher::new(plan.maximum_seize_detection_latency_ms);
@@ -681,6 +716,10 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
     let mut deferred_restore = None;
     let bound = plan.maximum_interval_ms;
     let mut next_unit = 0;
+    // The first front only measured the restore, and the bracket went on.
+    let mut went_on = false;
+    // The next front is the one after it, which has checks of its own.
+    let mut second_front_due = false;
     while next_unit < plan.units {
         if cancelled() {
             report.stop = Some(BracketStop::Cancelled);
@@ -717,7 +756,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             // measure without posting any keys or clicks. A cold
             // predictor, or one whose slow restore prevents any newer sample,
             // can otherwise keep every later call from even requesting a front.
-            if (cold || restore_blocks) && next_unit == 0 {
+            if (cold || restore_blocks) && next_unit == 0 && !went_on {
                 calibration = predictor.and_then(|predictor| {
                     predictor.try_calibrate(measured_restore, Instant::now())
                 });
@@ -730,6 +769,27 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             }
         }
         let calibrating = calibration.is_some();
+        if std::mem::take(&mut second_front_due) {
+            match second_front::prepare(
+                &host,
+                second_front::SecondFront {
+                    tap: &tap,
+                    watcher: &mut watcher,
+                    marker,
+                    target: plan.target_pid,
+                    next_unit,
+                    cancelled,
+                },
+            ) {
+                Ok(now_in_front) => previous = now_in_front,
+                Err(stop) => {
+                    report.stop = Some(stop);
+                    break;
+                }
+            }
+            report.previous_frontmost = Some(previous);
+            cutoff = host.borrow_mut().cutoff_gate();
+        }
         let fronted_at = host.borrow_mut().now_ms();
         report.chunks += 1;
         let requested = if plan.target_pid == previous {
@@ -789,6 +849,9 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         let front_latency = host.borrow_mut().now_ms().saturating_sub(fronted_at);
         let mut chunk_units = 0;
         let mut stop = None;
+        // The unit did not fit only because the full allowance stood in for
+        // a restore nobody had measured yet.
+        let mut unmeasured = false;
         while !calibrating && next_unit < plan.units {
             let now = host.borrow_mut().now_ms();
             let elapsed = now.saturating_sub(fronted_at);
@@ -832,9 +895,11 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
                     let without_measured_restore = elapsed
                         .saturating_add(report.slowest_restore_ms.max(front_latency))
                         .saturating_add(unit_cost);
-                    report.waiting_out_slow_restore = report.units_posted == 0
-                        && measured_restore.is_some()
-                        && without_measured_restore <= bound;
+                    let only_restore_blocks =
+                        report.units_posted == 0 && without_measured_restore <= bound;
+                    report.waiting_out_slow_restore =
+                        only_restore_blocks && measured_restore.is_some();
+                    unmeasured = only_restore_blocks && measured_restore.is_none();
                 }
                 break;
             }
@@ -969,6 +1034,24 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
             &mut person_input,
             predictor,
         );
+        // Without a predictor there is no calibration to rate-limit, but a
+        // front whose unit was held back by the stand-in alone measured the
+        // same thing. Only admitted brackets watch for the person's input
+        // while they restore, so only they go on.
+        if unmeasured
+            && admitted
+            && report.restore == RestoreStatus::Restored
+            && interval <= bound
+            && !person_input
+        {
+            report.restore_calibrated = true;
+        }
+        if (calibrating || unmeasured) && report.restore_calibrated && !went_on {
+            went_on = true;
+            second_front_due = true;
+            report.waiting_out_slow_post = false;
+            continue;
+        }
         if stop.is_some() {
             report.stop = stop;
             break;
@@ -1254,6 +1337,12 @@ pub(crate) fn run_fronting_read_with_predictor<'a, H: FrontingBracketHost>(
         fn marker_tail_evidence(&mut self, tap: &Self::Tap) -> Option<MarkerTailEvidence> {
             self.host.marker_tail_evidence(tap)
         }
+        fn observer_evidence(&mut self, tap: &Self::Tap) -> Option<MarkerTailEvidence> {
+            self.host.observer_evidence(tap)
+        }
+        fn prepare_second_front(&mut self) -> bool {
+            self.host.prepare_second_front()
+        }
     }
     plan.units = 1;
     run_fronting_bracket_with_predictor(
@@ -1327,14 +1416,11 @@ fn restore<H: FrontingBracketHost>(
         if let Some(predictor) = predictor {
             match outcome.restore {
                 RestoreStatus::Restored => {
-                    report.restore_calibrated =
+                    let calibrated =
                         calibrating && activation_observed && interval <= bound && !*person_input;
+                    report.restore_calibrated |= calibrated;
                     if let Some(sample) = sample {
-                        predictor.record(
-                            sample,
-                            report.restore_calibrated.then_some(bound),
-                            Instant::now(),
-                        );
+                        predictor.record(sample, calibrated.then_some(bound), Instant::now());
                     }
                 }
                 // As for the in-memory history: a failed wait is only a lower

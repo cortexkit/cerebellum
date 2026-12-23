@@ -420,3 +420,100 @@ fn a_shortcut_admitted_on_a_floor_history_posts_nothing_after_a_stall_past_the_b
     assert_eq!(desk.restore_requested_at.len(), 1, "one restore request");
     assert!(outcome.report.restore_started_by_cutoff);
 }
+
+/// Hooks that let the call go on once, while another application comes to
+/// the front between the two fronts.
+struct GoesOn {
+    shared: Shared,
+    front: Hooks,
+    registered: Vec<(u32, Arc<CutoffGate>)>,
+    asked: usize,
+}
+
+impl FrontedDispatchHooks for GoesOn {
+    fn register(
+        &mut self,
+        previous: u32,
+        target: u32,
+        host: Box<dyn FrontingRestoreHost>,
+        gate: &Arc<CutoffGate>,
+    ) -> bool {
+        self.registered.push((previous, Arc::clone(gate)));
+        self.front = Hooks::default();
+        self.front.register(previous, target, host, gate)
+    }
+    fn prepare_second_front(&mut self) -> bool {
+        self.asked += 1;
+        desk(&self.shared).frontmost = Some(THIRD);
+        true
+    }
+    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
+        let (_, gate) = self.registered.last().unwrap();
+        gate.begin_front_attempt(front_instant_ms)
+    }
+    fn front_attempt_returned(&mut self) {}
+    fn decide_restore(&mut self) -> HookedRestore {
+        let (_, gate) = self.registered.last().unwrap();
+        gate.end_front();
+        HookedRestore {
+            restore_ms: Some(SLOW_RESTORE_MS),
+            ..self.front.decide()
+        }
+    }
+    fn forgo_restore(&mut self) {}
+    fn restore_reserve_ms(&self) -> Option<u64> {
+        Some(40)
+    }
+    fn finished(&mut self, _outcome: &crate::dispatch::BracketOutcome) {}
+}
+
+const THIRD: u32 = 300;
+
+/// The gate and the obligation of a front that only measured are spent. The
+/// second front gets its own, for the application in front by then.
+#[test]
+fn a_second_front_has_its_own_gate_and_puts_back_the_application_in_front_now() {
+    let dir = std::env::temp_dir().join(format!("ck-hooked-second-{}", std::process::id()));
+    let predictor = RestorePredictor::open_for_test(&dir);
+    let shared: Shared = Arc::new(Mutex::new(Desk {
+        frontmost: Some(PREVIOUS),
+        ..Desk::default()
+    }));
+    let mut hooks = GoesOn {
+        shared: Arc::clone(&shared),
+        front: Hooks::default(),
+        registered: Vec::new(),
+        asked: 0,
+    };
+    let mut reads = 0;
+    let outcome = FakeClock::frozen().run(|| {
+        run_hooked_fronted_with_predictor(
+            &mut ShortcutHost {
+                shared: Arc::clone(&shared),
+                started: now(),
+            },
+            &mut UserIdleEstimator::new(),
+            BracketPlan {
+                target_pid: TARGET,
+                units: 1,
+                maximum_interval_ms: BOUND_MS,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            &|| false,
+            &mut hooks,
+            Some(&mut || reads += 1),
+            Some(&predictor),
+        )
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(outcome.report.stop, None, "{:?}", outcome.report);
+    assert_eq!((reads, outcome.report.chunks, hooks.asked), (1, 2, 1));
+    assert_eq!(outcome.report.previous_frontmost, Some(THIRD));
+    let [(first, first_gate), (second, second_gate)] = hooks.registered.as_slice() else {
+        panic!("{} registrations", hooks.registered.len());
+    };
+    assert_eq!((*first, *second), (PREVIOUS, THIRD));
+    assert!(!Arc::ptr_eq(first_gate, second_gate));
+    assert_eq!(desk(&shared).frontmost, Some(THIRD));
+    assert_eq!(outcome.report.longest_fronted_interval_ms, SLOW_RESTORE_MS);
+}

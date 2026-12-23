@@ -16,6 +16,8 @@ mod menu_commands;
 #[cfg(target_os = "macos")]
 #[path = "pointer_fronting_native_tests.rs"]
 mod native_composed;
+#[path = "pointer_fronting_second_front_tests.rs"]
+mod second_front;
 
 #[derive(Default)]
 pub(super) struct Script {
@@ -24,6 +26,8 @@ pub(super) struct Script {
     #[cfg(target_os = "macos")]
     pub native: bool,
     pub before_post: Option<support::DeskHook>,
+    /// Runs once, when the previous application is asked back.
+    pub after_restore: Option<support::DeskHook>,
     pub action: Option<SyntheticAction>,
     pub held: Option<Arc<super::super::held_input::HeldInput>>,
     pub input_on_front: bool,

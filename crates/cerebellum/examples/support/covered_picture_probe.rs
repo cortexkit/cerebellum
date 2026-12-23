@@ -126,7 +126,7 @@ pub(super) fn idle_gate_refused(probe: &PictureBracketProbe) -> bool {
 pub(super) fn attempt_kind(probe: &PictureBracketProbe, front_confirmed: bool) -> AttemptKind {
     if idle_gate_refused(probe) {
         AttemptKind::IdleRefused
-    } else if probe.bracket.as_ref().is_some_and(|b| b.restore_calibrated) {
+    } else if probe.bracket.as_ref().is_some_and(|b| b.only_measured()) {
         AttemptKind::Calibration
     } else if front_confirmed && probe.before_capture.is_some() {
         // The visibility check is the first stamp from inside the picture
@@ -381,7 +381,12 @@ mod tests {
         };
         assert_eq!(attempt_kind(&probe, true), AttemptKind::Calibration);
 
+        // A call that went on after measuring is judged by its second front.
+        probe.bracket.as_mut().unwrap().chunks = 2;
+        assert_eq!(attempt_kind(&probe, true), AttemptKind::Other);
+
         let report = probe.bracket.as_mut().unwrap();
+        report.chunks = 1;
         report.restore_calibrated = false;
         assert_eq!(attempt_kind(&probe, true), AttemptKind::Other);
 
