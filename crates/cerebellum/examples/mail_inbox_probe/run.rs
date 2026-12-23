@@ -22,6 +22,7 @@ use crate::decode::{self, Reply, Value};
 use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::order::{direction, newest_end, End, Tag};
+use crate::signatures::Signatures;
 use crate::source;
 use crate::source_calls::{calls_path, simple_name, Source};
 use crate::stats;
@@ -72,6 +73,12 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   answers open NAME              the same while another outgoing message is open
   answers moved NAME             the same for a mail that leaves the inbox meanwhile
   answers end                    what is left in Mail after all replies
+  signatures begin               remember the signatures, and make two of the person's own
+  signatures choose own|random   what Mail gives a new message by itself
+  signatures plant               put an old temporary signature of ours into the list
+  signatures message NAME        send a new message that the commands didn't make
+  signatures reply NAME          the same for a reply to the made-up mail of this case
+  signatures back                put the signatures back as they were
   quit-mail                      ask Mail to quit";
 
 pub enum Stop {
@@ -179,6 +186,10 @@ fn checked_run() -> Outcome<()> {
         },
         #[cfg(not(mail_address_reviewed))]
         ["answers", ..] => return refuse("this program was built without messages.reply"),
+        ["signatures", signatures @ ..] => match Signatures::read(signatures) {
+            Some(signatures) => Step::Signatures(signatures),
+            None => return refuse(USAGE),
+        },
         ["quit-mail"] => Step::Quit,
         _ => return refuse(USAGE),
     };
@@ -226,6 +237,7 @@ fn checked_run() -> Outcome<()> {
         Step::Source(source, calls) => probe.read_for_one_address(&source, &calls),
         #[cfg(mail_address_reviewed)]
         Step::Answers(answers) => probe.answers(&answers),
+        Step::Signatures(signatures) => probe.signatures(&signatures),
         Step::Quit => probe.quit_mail(),
     }
 }
@@ -255,6 +267,7 @@ enum Step<'a> {
     Source(Source<'a>, PathBuf),
     #[cfg(mail_address_reviewed)]
     Answers(Answers<'a>),
+    Signatures(Signatures<'a>),
     Quit,
 }
 

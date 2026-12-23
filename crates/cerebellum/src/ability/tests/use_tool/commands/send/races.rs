@@ -599,10 +599,10 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
     for action in ["create_draft", "send"] {
         for (stage, before) in [
             (Accounts, vec![Accounts]),
-            (Make, vec![Accounts, Make]),
-            (SetSubject, vec![Accounts, Make, SetSender, SetSubject]),
+            (ListSignatures, built()[..2].to_vec()),
+            (Make, built()[..3].to_vec()),
+            (SetSubject, built()[..5].to_vec()),
             // Once the signature is in the person's list, it is also deleted.
-            (ListSignatures, built()[..7].to_vec()),
             (
                 MakeSignature,
                 [&built()[..8], &[DeleteSignature, ListAgain]].concat(),
@@ -612,8 +612,12 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
                 [&built()[..9], &[DeleteSignature, ListAgain]].concat(),
             ),
             (
-                SetSignature,
+                NameBefore,
                 [&built()[..10], &[DeleteSignature, ListAgain]].concat(),
+            ),
+            (
+                SetSignature,
+                [&built()[..11], &[DeleteSignature, ListAgain]].concat(),
             ),
         ] {
             let mut fake = Fake::default();
@@ -632,7 +636,7 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
             assert_eq!(reply["outcome"], "withdrawn", "{action} at {stage:?}");
             assert_eq!(fake.steps(), before, "{action} at {stage:?}");
             assert_eq!(fake.signatures(), Vec::<String>::new());
-            let made = stage != Accounts;
+            let made = !matches!(stage, Accounts | ListSignatures);
             assert_eq!(reply["residual_message"] == true, made, "{stage:?}");
         }
     }

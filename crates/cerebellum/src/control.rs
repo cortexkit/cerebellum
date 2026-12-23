@@ -532,8 +532,9 @@ pub(super) fn health_report(
     if let Some(planes) = planes {
         report = planes.call_record_workers.health_report(report);
         // A build without the Mail commands can't remove it. `ck doctor` says so.
-        if cfg!(mail_reviewed) && planes.management.email_rules.leftovers.left_behind() {
-            degrade_health(&mut report, crate::mail_leftovers::HEALTH_MESSAGE);
+        let left = planes.management.email_rules.leftovers.health_message();
+        if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
+            degrade_health(&mut report, message);
         }
     }
     if let ModuleControlResponse::HealthCheck {

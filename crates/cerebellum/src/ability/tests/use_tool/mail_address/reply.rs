@@ -15,6 +15,7 @@ use crate::{
 
 mod changes;
 mod memory;
+mod order;
 mod refusals;
 mod samples;
 
@@ -171,7 +172,7 @@ impl Replies {
         steps.iter().filter(|step| **step == Send).count()
     }
 
-    /// Nothing went out, and Mail wasn't even asked to begin a reply.
+    /// Nothing went out, and Mail wasn't even asked about its signatures.
     fn assert_nothing_made(&self) {
         let steps = self.fake.steps();
         assert!(steps.iter().all(|step| *step == Accounts), "{steps:?}");
@@ -239,7 +240,7 @@ async fn receive(outgoing: &mut mpsc::Receiver<Frame>) -> Value {
 
 /// All steps in Mail until the reply is complete, after the accounts were read.
 fn built() -> Vec<Step> {
-    let mut steps = vec![MakeReply, SetSender, SetSubject];
+    let mut steps = vec![ListSignatures, MakeReply, SetSender, SetSubject];
     steps.extend(TEXT);
     steps.extend([ReadBack, ReReadAccounts, SaveBeforeSend]);
     steps

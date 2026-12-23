@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 mod leftovers;
+mod order;
 mod races;
 mod review;
 mod text;
@@ -88,7 +89,15 @@ fn left(mut reply: Value) -> Value {
 
 /// All steps until the email is complete, for a message to two recipients.
 fn built() -> Vec<Step> {
-    let mut steps = vec![Accounts, Make, SetSender, SetSubject, AddTo, AddTo];
+    let mut steps = vec![
+        Accounts,
+        ListSignatures,
+        Make,
+        SetSender,
+        SetSubject,
+        AddTo,
+        AddTo,
+    ];
     steps.extend(TEXT);
     steps.extend([ReadBack, ReReadAccounts]);
     steps
@@ -177,7 +186,10 @@ async fn omitted_from_refuses_an_alias_added_before_send() {
         left(json!({"outcome":"sender_unresolved"}))
     );
     let steps = fake.steps();
-    assert!(steps.starts_with(&[Accounts, Make, SetSender]), "{steps:?}");
+    assert!(
+        steps.starts_with(&[Accounts, ListSignatures, Make, SetSender]),
+        "{steps:?}"
+    );
     assert!(steps.ends_with(&[ReadBack, ReReadAccounts]), "{steps:?}");
     evidence(&fake, false, false);
     writes(&fake, 0);

@@ -165,9 +165,9 @@ def _attached(kind, name, data, extra):
     )
 
 
-def original(name, message_id, date):
+def original(name, message_id, date, case=None):
     """The whole mail of one case, as bytes."""
-    case = CASES[name]
+    case = case or CASES[name]
     when = email.utils.formatdate(date)
     fields = {
         "Return-Path": "<%s>" % sender(name),
@@ -211,18 +211,18 @@ def _write(folder, name, value):
         json.dump(value, file)
 
 
-def load(folder, now=None):
+def load(folder, now=None, cases=CASES):
     """Fill the server's inbox, and write down each case for the probe."""
     now = int(now or time.time())
     truth, mails = {}, []
-    for age, name in zip(range(len(CASES), 0, -1), CASES):
+    for age, name in zip(range(len(cases), 0, -1), cases):
         # Different in each run, because Mail remembers which mails it answered.
         message_id = "<answer-%s.%d@example.com>" % (name, now)
-        if "Message-ID" in CASES[name].fields:
+        if "Message-ID" in cases[name].fields:
             message_id = None
         date = now - age * 600
-        raw = original(name, message_id, date)
-        flags = ["\\Seen"] if CASES[name].read else []
+        raw = original(name, message_id, date, cases[name])
+        flags = ["\\Seen"] if cases[name].read else []
         mails.append({"raw": base64.b64encode(raw).decode(), "date": date, "flags": flags})
         truth[name] = {"message_id": message_id}
         case = {"from": sender(name), "text": answer(name), "message_id": message_id}
@@ -257,6 +257,20 @@ def _read(path):
         return None
 
 
+def sent_mails(folder):
+    """Every mail that the server got, oldest first."""
+    found, sink = [], os.path.join(folder, "sent")
+    entries = [os.path.join(sink, e) for e in os.listdir(sink)] if os.path.isdir(sink) else []
+    entries = [path for path in entries if path.endswith(".eml")]
+    for path in sorted(entries, key=lambda path: os.stat(path).st_mtime_ns):
+        with open(path, "rb") as file:
+            mail = email.message_from_bytes(file.read())
+        name = os.path.basename(path)[: -len(".eml")]
+        envelope = _read(mail_lab.envelope_path(sink, name))
+        found.append(Sent(mail, envelope or {"sender": "?", "recipients": []}))
+    return found
+
+
 class Run:
     """Everything that is known after the last reply."""
 
@@ -268,16 +282,7 @@ class Run:
         self.seen = {name: read("seen-%s.json" % name) for name in CASES}
         self.end = read("seen-end.json")
         self.after = read("answers-after.json")
-        self.sent = []
-        sink = os.path.join(folder, "sent")
-        entries = [os.path.join(sink, e) for e in os.listdir(sink)] if os.path.isdir(sink) else []
-        entries = [path for path in entries if path.endswith(".eml")]
-        for path in sorted(entries, key=lambda path: os.stat(path).st_mtime_ns):
-            with open(path, "rb") as file:
-                mail = email.message_from_bytes(file.read())
-            name = os.path.basename(path)[: -len(".eml")]
-            envelope = _read(mail_lab.envelope_path(sink, name))
-            self.sent.append(Sent(mail, envelope or {"sender": "?", "recipients": []}))
+        self.sent = sent_mails(folder)
 
     def of(self, name):
         """The mails that Mail sent for this case, wherever they went."""
@@ -403,6 +408,15 @@ def text_problems(name, mail):
     return problems
 
 
+def additional_problems(name, mail):
+    """Every line that is neither our text nor quoted from the original."""
+    old = _body(name)
+    # In the plain part Mail writes a file of the original as its name.
+    old += {"file": ["<%s>" % FILE_NAME], "picture": ["<%s>" % PICTURE_NAME]}.get(name, [])
+    more = mail_lab.additional_text(mail, answer(name).split("\n"), old, "Ada Sample")
+    return ["additional text, " + mail_lab.shown_more(one) for one in more]
+
+
 def carried(mail):
     """What the email carries besides its texts, and whether its page still names
     a picture that isn't there."""
@@ -435,7 +449,7 @@ def mail_problems(run, name, sent):
     for field in ("Cc", "Bcc"):
         expect(field, addresses(mail, field), [])
     expect("the subject", decoded(mail["Subject"]), case.answer_subject)
-    problems += text_problems(name, mail)
+    problems += text_problems(name, mail) + additional_problems(name, mail)
 
     named = {field: str(mail.get(field) or "") for field in ("In-Reply-To", "References")}
     message_id = run.truth[name]["message_id"]

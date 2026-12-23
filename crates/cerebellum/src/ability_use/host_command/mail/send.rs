@@ -29,7 +29,7 @@ use crate::{
 use super::{
     authority::AuthorizedCommit,
     kind::{Kind, Request},
-    text::TEXT_TIMEOUT,
+    text::{CLEAN_UP_TIMEOUT, TEXT_TIMEOUT},
     Adapter, Command, Context, MailDraft, MailError, Outcome, Refusal, Sender, Work,
     FIELDS_TIMEOUT,
 };
@@ -223,11 +223,12 @@ fn rule_refusal(reason: RuleRefusal) -> Refusal {
 }
 
 fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
-    // Sender, subject and one per recipient. Both read-backs, the last look at
-    // the message's signature and the account read before the commit may use
-    // their full event budgets.
+    // The fields are sender, subject and one per recipient. Both read-backs,
+    // the last look at the message's signature and the account read before the
+    // commit may use their full event budgets.
     let fields = A::EVENT_TIMEOUT * (2 + recipients as u32);
-    A::MAKE_TIMEOUT
+    CLEAN_UP_TIMEOUT
+        + A::MAKE_TIMEOUT
         + fields.min(FIELDS_TIMEOUT)
         + TEXT_TIMEOUT
         + A::READ_BACK_TIMEOUT * 2

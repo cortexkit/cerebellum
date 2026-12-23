@@ -314,7 +314,7 @@ impl CommandMessage {
         let accounts = work.reread_accounts().map_err(why)?;
         let sender = Sender::resolve(&accounts, work.draft.from()).map_err(why)?;
         let sender = self.sender.insert(sender);
-        work.make_and_set(sender, || Ok(()))
+        work.make_and_set(sender, || Ok(()), || Ok(()))
             .and_then(|()| work.read_back(sender))
             .map_err(why)
     }

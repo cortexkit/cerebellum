@@ -41,6 +41,7 @@ pub(super) fn remove_leftovers<A: Adapter>(
         // A Mail that isn't open gets no event: the adapter first looks for its
         // process.
         let found = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
+        leftovers.asked(true);
         if found.is_empty() {
             return Ok(match named_none {
                 true if leftovers.confirm(&found) => Attempt::Removed,
@@ -60,5 +61,10 @@ pub(super) fn remove_leftovers<A: Adapter>(
         leftovers.confirm(&left);
         Ok::<_, MailError>(Attempt::Failed)
     })();
-    tried.unwrap_or(Attempt::Failed)
+    tried.unwrap_or_else(|error| {
+        if error == MailError::AutomationDenied {
+            leftovers.asked(false);
+        }
+        Attempt::Failed
+    })
 }

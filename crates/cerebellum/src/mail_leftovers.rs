@@ -5,11 +5,14 @@
 //! person's own list and delete it a moment later. If Mail quits or is too slow,
 //! or this process ends in between, the text stays in that list. So a note on
 //! disk says that this may have happened, from before the signature is made
-//! until Mail was asked for its signatures and named none of ours.
+//! until Mail was asked for its signatures and named none of ours. A call removes
+//! only a note that it wrote itself: Mail has to name none twice before an older
+//! one goes, and that is the watch's work.
 //!
 //! As long as the note exists and no call removes the text, a watch looks again
 //! every two minutes. While Mail is closed that look sends Mail nothing. Without
-//! a note there is no watch and no timer.
+//! a note there is no watch and no timer. `ck doctor` can also remove the note,
+//! when the person says that no text is left.
 //!
 //! This file knows nothing about Mail's events. The Mail commands bring the
 //! [`Remover`] that sends them.
@@ -34,6 +37,11 @@ pub(crate) const FILE: &str = "mail-temporary-signature.json";
 /// approved the wording yet.
 pub(crate) const HEALTH_MESSAGE: &str =
     "An email's text may be left in Mail's signatures as \"Alfonso temporary text\".";
+
+/// What `ck health` says instead when macOS refused the last try. The product
+/// owner hasn't approved this wording either.
+pub(crate) const HEALTH_WITHOUT_PERMISSION: &str =
+    "An email's text may be left in Mail's signatures as \"Alfonso temporary text\", and Alfonso isn't allowed to control Mail, so it can't remove it. Allow that in System Settings → Privacy & Security → Automation, or delete the text in Mail's settings under Signatures.";
 
 /// The first tries, counted from the end of a call, a start or a withdrawal.
 /// Mail may only have been busy for a moment.
@@ -151,6 +159,10 @@ struct State {
     /// An earlier run of the module left the note, and Mail hasn't said since
     /// what it still has.
     unchecked: bool,
+    /// The note was there before the calls that run now. A Mail that has just
+    /// started can name no signatures although it has some, and a call asks only
+    /// once. So only the watch, which asks twice, removes this note.
+    older: bool,
     /// The task that tries again until the note is gone.
     watch: Option<AbortHandle>,
 }
@@ -170,6 +182,9 @@ pub(crate) struct Leftovers {
     /// runs. The health report reads this, because it must not wait for a lock
     /// or for the disk.
     left_behind: AtomicBool,
+    /// Whether macOS refused the last try, because this program may not control
+    /// Mail. A closed Mail doesn't change this, because nothing was asked then.
+    not_permitted: AtomicBool,
 }
 
 impl Default for Leftovers {
@@ -187,10 +202,12 @@ impl Leftovers {
                 expected: 0,
                 names: Vec::new(),
                 unchecked: exists,
+                older: exists,
                 watch: None,
             }),
             remover: OnceLock::new(),
             left_behind: AtomicBool::new(exists),
+            not_permitted: AtomicBool::new(false),
         }
     }
 
@@ -228,11 +245,29 @@ impl Leftovers {
         self.left_behind.load(Ordering::Relaxed)
     }
 
+    /// What `ck health` says about a text that is left, or `None` if none is.
+    pub(crate) fn health_message(&self) -> Option<&'static str> {
+        self.left_behind()
+            .then(|| match self.not_permitted.load(Ordering::Relaxed) {
+                true => HEALTH_WITHOUT_PERMISSION,
+                false => HEALTH_MESSAGE,
+            })
+    }
+
+    /// Whether macOS let this program ask Mail for its signatures.
+    pub(crate) fn asked(&self, permitted: bool) {
+        self.not_permitted.store(!permitted, Ordering::Relaxed);
+    }
+
     /// Write the note for a call that is going to make a signature. Until the
-    /// returned value is dropped, nothing removes it. An error means that the
-    /// note may be lost in a crash, and the call must make nothing in Mail.
+    /// returned value is dropped, nothing here removes it. An error means that
+    /// the note may be lost in a crash, and the call must make nothing in Mail.
     pub(crate) fn expect(self: &Arc<Self>) -> io::Result<Expected> {
         let mut state = self.state();
+        // Without another call that expects one, a note is left from before.
+        if state.expected == 0 {
+            state.older = state.note.exists();
+        }
         state.note.write()?;
         state.expected += 1;
         Ok(Expected(Arc::clone(self)))
@@ -251,10 +286,26 @@ impl Leftovers {
         self.state().names.retain(|other| other.name != name);
     }
 
-    /// Take over what Mail names now: `left` are the temporary signatures among
-    /// its names. Says whether the note is gone, which needs that there is none.
+    /// A call has asked Mail once: `left` are the temporary signatures among the
+    /// names it answered with. If there is none, the call's own note goes.
+    pub(crate) fn named_in_call(&self, left: &[String]) {
+        let mut state = self.state();
+        self.take_over(&mut state, left);
+        if !state.older {
+            self.remove_note(&mut state, left);
+        }
+    }
+
+    /// The same for a Mail that has named none twice, or that still names one.
+    /// Says whether the note is gone.
     pub(crate) fn confirm(&self, left: &[String]) -> bool {
         let mut state = self.state();
+        self.take_over(&mut state, left);
+        self.remove_note(&mut state, left)
+    }
+
+    fn take_over(&self, state: &mut State, left: &[String]) {
+        self.asked(true);
         state.unchecked = false;
         state.names.retain(|known| left.contains(&known.name));
         for name in left {
@@ -265,18 +316,24 @@ impl Leftovers {
                 });
             }
         }
+    }
+
+    fn remove_note(&self, state: &mut State, left: &[String]) -> bool {
         if left.is_empty() && state.expected == 0 && state.note.exists() {
             let _ = state.note.remove();
         }
         let gone = !state.note.exists();
         if gone {
-            self.nothing_left(&mut state);
+            self.nothing_left(state);
         }
         gone
     }
 
     fn nothing_left(&self, state: &mut State) {
         state.unchecked = false;
+        state.older = false;
+        state.names.retain(|known| known.in_use);
+        self.asked(true);
         state.stop_watch();
         self.left_behind.store(false, Ordering::Relaxed);
     }

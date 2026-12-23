@@ -777,6 +777,27 @@ fn links_drafts_windows_and_the_format_have_their_own_events() {
 
 #[cfg(feature = "desk-probe")]
 #[test]
+fn the_choice_of_a_signature_and_a_messages_own_have_their_events() {
+    use reply_probe::{change_event, reading_event, Change, OutgoingField, Reading};
+
+    let set = change_event(PID, Change::SelectedSignature("randomly")).unwrap();
+    assert_event(&set, b"core", b"setd");
+    let setting = assert_property(&direct_object(&set), b"sesi");
+    assert_eq!(setting.kind(), code(b"null"));
+    let value = set.get(code(b"data")).unwrap();
+    assert_eq!(value.as_text().as_deref(), Some("randomly"));
+
+    let names = reading_event(PID, Reading::EverySignature).unwrap();
+    let every = assert_property(&direct_object(&names), b"pnam");
+    assert_eq!(assert_all(&every, b"situ").kind(), code(b"null"));
+    let named = Reading::Outgoing(SECOND, OutgoingField::Signature);
+    let named = reading_event(PID, named).unwrap();
+    let signature = assert_property(&direct_object(&named), b"pnam");
+    assert_message(&assert_property(&signature, b"tnrg"), SECOND);
+}
+
+#[cfg(feature = "desk-probe")]
+#[test]
 fn readings_around_a_reply_name_what_they_read() {
     use reply_probe::{
         reading_event, Mailbox, OriginalField, OutgoingField, Reading, ServerField, WindowField,

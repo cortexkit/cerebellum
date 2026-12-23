@@ -20,6 +20,7 @@ import argparse
 import base64
 import bisect
 import binascii
+import collections
 import email
 import email.header
 import email.utils
@@ -601,8 +602,12 @@ def reply_mail(name, seed, date):
     if not fields["Subject"].isascii():
         fields["Subject"] = email.header.Header(fields["Subject"], "utf-8").encode()
     head = "".join("%s: %s\r\n" % field for field in fields.items())
-    body = "Hello,\r\n\r\n%s\r\nPlease check the amount.\r\n\r\nAda\r\n"
-    return (head + "\r\n" + body % original_marker(name)).encode()
+    return (head + "\r\n" + "\r\n".join(original_lines(name)) + "\r\n").encode()
+
+
+def original_lines(name):
+    """The text of the mail that this case answers."""
+    return ["Hello,", "", original_marker(name), "Please check the amount.", "", "Ada"]
 
 
 def shown_header(value):
@@ -659,6 +664,9 @@ def describe_received(name, raw, envelope, state):
         "    quotes the original's text: %s" % yes(original_marker(name) in everything),
         "    the server's Sent folder has a copy with this Message-ID: %s" % yes(copy),
     ]
+    more = more_text(name, mail)
+    lines.append("    additional text: %s" % ("none" if not more else "%d lines" % len(more)))
+    lines += ["      " + shown_more(one) for one in more]
     return lines
 
 
@@ -729,6 +737,78 @@ def split_html(text):
     reader.feed(re.sub(r"\r?\n", " ", text))
     reader.close()
     return reader.lines(True), reader.lines(False)
+
+
+# Mail's own line above a quoted original, for example
+# "On 22 Dec 2026, at 18:40, Ada Sample <ada@example.com> wrote:".
+QUOTED_BY = re.compile(r"On .+ wrote:")
+
+
+def additional_text(mail, wanted, original=(), by=None):
+    """Every line in the text parts of a mail that nobody asked for, as pairs of
+    the part's type and the line. Asked for are the lines of the text, each once,
+    and in a reply also what Mail quotes from the `original` and its line that says
+    who wrote that, with the name `by`."""
+    whole = " %s " % _flat(" ".join(original))
+    whole_lines = {_flat(line) for line in original}
+    left, introduced, found = {}, set(), []
+
+    def expected(kind, line):
+        if left[kind][line] > 0:
+            left[kind][line] -= 1
+            return True
+        return False
+
+    def quotes(kind, line):
+        if not original:
+            return False
+        if by and by in line and QUOTED_BY.fullmatch(line) and kind not in introduced:
+            introduced.add(kind)
+            return True
+        return False
+
+    for part in mail.walk():
+        if part.get_content_maintype() != "text":
+            continue
+        kind = part.get_content_type()
+        # Two parts of one type are shown one after the other, so what one has
+        # is no longer missing in the other.
+        if kind not in left:
+            left[kind] = collections.Counter(_flat(line) for line in wanted if line.strip())
+        data = part.get_payload(decode=True) or b""
+        try:
+            text = data.decode(part.get_content_charset("us-ascii"), "replace")
+        except LookupError:
+            text = data.decode("utf-8", "replace")
+        behind, normal = split_exactly(part, text)
+        if kind != "text/html":
+            normal = [line for line in normal if not line.startswith(">")]
+            # A line of the text itself may begin with the mark.
+            marked = _flat(">") + " "
+            behind = [line for line in behind if not expected(kind, _flat(marked + line))]
+        for line in map(_flat, normal):
+            if line and not expected(kind, line) and not quotes(kind, line):
+                found.append((kind, line))
+        for line in map(_flat, behind):
+            # Mail may break a long line of the original in two.
+            old = bool(original) and (line in whole_lines or " %s " % line in whole)
+            if line and not old and not expected(kind, line) and not quotes(kind, line):
+                found.append((kind, line))
+    return found
+
+
+def shown_more(one):
+    """One additional line, for a report."""
+    kind, line = one
+    part = {"text/plain": "plain", "text/html": "HTML"}.get(kind, kind)
+    return "%s: \u201c%s\u201d" % (part, line if len(line) <= 100 else line[:100] + "\u2026")
+
+
+def more_text(name, mail):
+    """Additional text in the mail of one case of `reply` or `text`."""
+    answers = name in REPLY_MAILS or name in TEXT_MAILS
+    original = original_lines(name) if answers else ()
+    return additional_text(mail, text_lines(name), original, "Ada Sample")
 
 
 def text_state(name, mail):
@@ -836,13 +916,23 @@ def shown_line(line):
 
 
 def _unwrapped(text, delsp):
-    """The lines of a text with `format=flowed`, as RFC 3676 reads them."""
-    lines, before = [], None
+    """The lines of a text with `format=flowed`, as RFC 3676 reads them. A line
+    never goes on in one with another number of quote marks."""
+    lines, before, depth = [], None, 0
     for line in text.splitlines():
-        line = line[1:] if line.startswith(" ") else line
-        soft = line.endswith(" ") and line != "-- "
-        line = line[:-1] if soft and delsp else line
-        before = line if before is None else before + line
+        marks = len(line) - len(line.lstrip(">"))
+        rest = line[marks:]
+        rest = rest[1:] if rest.startswith(" ") else rest
+        soft = rest.endswith(" ") and rest != "-- "
+        rest = rest[:-1] if soft and delsp else rest
+        if before is not None and marks != depth:
+            lines.append(before)
+            before = None
+        if before is None:
+            before = ">" * marks + " " * bool(marks) + rest
+        else:
+            before += rest
+        depth = marks
         if not soft:
             lines.append(before)
             before = None
@@ -921,6 +1011,8 @@ def product_problems(case, mail):
                 problems.append("%s: %s" % (name, text % state[key]))
         if state["wrapped"]:
             problems.append("%s: wrapped as shared content" % name)
+    more = additional_text(mail, product_text(case).split("\n"))
+    problems += ["additional text, " + shown_more(one) for one in more]
     return problems, cells
 
 
@@ -2354,7 +2446,7 @@ def text_result(folder, name, wait=10, seed=DEFAULT_SEED):
     waits up to `wait` seconds for the copy.
     """
     seen = dict(UNSEEN, **_read_json(os.path.join(folder, "seen-%s.json" % name), {}))
-    row = dict(seen, name=name, arrived="no", quoted="-", thread="-")
+    row = dict(seen, name=name, arrived="no", quoted="-", thread="-", more=0)
     drafts = sorted(e for e in os.listdir(os.path.join(folder, "drafts")) if e.endswith(".eml"))
     sent = sorted(e for e in os.listdir(os.path.join(folder, "sent")) if e.endswith(".eml"))
     end = time.monotonic() + (wait if sent else 0)
@@ -2389,6 +2481,7 @@ def text_result(folder, name, wait=10, seed=DEFAULT_SEED):
             for part in states
         ]
         row["arrived"], row["quoted"] = text_verdict(states)
+        row["more"] = max(row["more"], len(more_text(name, mail)))
         row["thread"] = threading_state(name, mail, seed)
     if state["original"] is not None:
         flags = " ".join(state["original"]) or "none"
@@ -2417,12 +2510,15 @@ def text_table(folder):
             continue
         window = "?" if row["window_ms"] is None else row["window_ms"] or "none"
         note = row["ended"] + (": " + row["why"] if row["why"] else "")
+        if row.get("more"):
+            note = "FAILED: %d lines of additional text; %s" % (row["more"], note)
         cells = (name, row["arrived"], row["quoted"], row["thread"], window, row["front"], note)
         lines.append((columns % cells).rstrip())
         titles.append("  %s: %s" % (name, row["title"]))
     lines += [
         "",
         "arrived: all lines of the text are in every text part of what the server got.",
+        "additional text: neither ours nor quoted from the answered mail; see the details.",
         "Names ending in -draft were saved and not sent; their line describes the draft.",
         "took front: yes = Mail became the active app; on top = only its window came above the",
         "others; already = Mail was in front before.",
@@ -2483,7 +2579,7 @@ def product_table(folder):
         drafts = "Drafts left from the sent emails 40 seconds after the last one: %d" % len(left)
         drafts += "".join("\n  " + subject for subject in left)
     return [
-        "%d of %d texts arrived as normal text and unchanged." % (right, len(rows)),
+        "%d of %d texts arrived as normal text, unchanged and alone." % (right, len(rows)),
         drafts,
         "",
         columns % ("text", "right", "plain part", "HTML part", "signature", "left", "what is wrong"),

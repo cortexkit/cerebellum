@@ -88,16 +88,26 @@ const WORDING: &[Wording] = &[
     Wording {
         id: MAIL_TEXT_LEFT,
         summary: mail_text_left(cfg!(mail_reviewed)),
-        step: None,
+        step: Some(stop_mail_warning(cfg!(mail_reviewed))),
     },
 ];
 
 /// Only a build with the Mail commands ever removes the text itself.
 const fn mail_text_left(mail_commands: bool) -> &'static str {
     if mail_commands {
-        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail, and Alfonso removes it within a few minutes, or delete it in Mail's settings under Signatures."
+        "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Open Mail, and Alfonso removes it if it's allowed under Privacy & Security → Automation. Or delete it in Mail's settings."
     } else {
         "An email's text may be left in Mail's signatures as \"Alfonso temporary text\". Delete it in Mail's settings under Signatures."
+    }
+}
+
+/// Confirmed at the operating system's prompt, which shows at most 400
+/// characters of the summary and this together.
+const fn stop_mail_warning(mail_commands: bool) -> &'static str {
+    if mail_commands {
+        "Stop this warning. Do this only if Mail's settings show no signature named \"Alfonso temporary text\". The next email Alfonso writes in Mail removes such a text by itself."
+    } else {
+        "Stop this warning. Do this only if Mail's settings show no signature named \"Alfonso temporary text\"."
     }
 }
 
@@ -115,8 +125,14 @@ fn diagnosed(id: &str, severity: Severity, evidence: Vec<Evidence>) -> Finding {
         (Some(step), PERMISSIONS_OPEN) => {
             Fix::safe(&finding_id, false, vec![step.to_owned()], 10_000)
         }
+        // Risky, because nobody warns of a text that is still there afterwards.
+        // The module may run: it notices within two minutes that the note is
+        // gone.
+        (Some(step), MAIL_TEXT_LEFT) => {
+            Fix::risky(&finding_id, false, vec![step.to_owned()], 10_000)
+        }
         (None, _) => Ok(Fix::none(false)),
-        _ => unreachable!("only the permissions fix has a step"),
+        _ => unreachable!("only these two findings have a step"),
     }
     .expect("valid doctor plan");
     finding(id, severity, wording.summary, evidence, fix)
@@ -517,6 +533,8 @@ fn read_data_file(data_home: &Path, relative: &Path, limit: u64) -> io::Result<V
 pub(super) fn preflight(finding: &Finding) -> Option<Result<(), PreflightError>> {
     match finding.id().as_str() {
         PERMISSIONS_OPEN => Some(Ok(())),
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        MAIL_TEXT_LEFT => Some(Ok(())),
         _ => None,
     }
 }
@@ -524,7 +542,42 @@ pub(super) fn preflight(finding: &Finding) -> Option<Result<(), PreflightError>>
 pub(super) fn fix(doctor: &Doctor, confirmed: Finding) -> Option<FixOutcome> {
     match confirmed.id().as_str() {
         PERMISSIONS_OPEN => Some(apply_permissions(doctor, confirmed)),
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        MAIL_TEXT_LEFT => Some(remove_mail_note(doctor, &confirmed)),
         _ => None,
+    }
+}
+
+/// Remove the note about an email's text after the person has confirmed it. Only
+/// a file is removed, and no link on the way to it is followed.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn remove_mail_note(doctor: &Doctor, confirmed: &Finding) -> FixOutcome {
+    use rustix::fs::{open, openat, statat, unlinkat, AtFlags, FileType, Mode as FsMode, OFlags};
+
+    if mail_text_finding(doctor).as_ref() != Some(confirmed) {
+        return FixOutcome::refused(FixRefusal::PlanChanged);
+    }
+    let folder = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let remove = || -> rustix::io::Result<bool> {
+        let mut journal = open(&doctor.data_home, folder, FsMode::empty())?;
+        for name in ["cortexkit", "cerebellum", "journal"] {
+            journal = openat(&journal, name, folder, FsMode::empty())?;
+        }
+        let note = crate::mail_leftovers::FILE;
+        let found = statat(&journal, note, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(found.st_mode) != FileType::RegularFile {
+            return Ok(false);
+        }
+        unlinkat(&journal, note, AtFlags::empty())?;
+        // Without this, a crash may bring the note back, which does no harm.
+        let _ = rustix::fs::fsync(&journal);
+        Ok(true)
+    };
+    match remove() {
+        Ok(true) => FixOutcome::fixed(Vec::new()).expect("valid note fix"),
+        Ok(false) | Err(_) => {
+            FixOutcome::failed("mail_note_not_removed", Vec::new()).expect("valid note failure")
+        }
     }
 }
 
