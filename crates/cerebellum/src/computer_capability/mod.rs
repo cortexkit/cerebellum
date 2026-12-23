@@ -163,7 +163,7 @@ mod windows_input_field;
 #[cfg(windows)]
 mod windows_source;
 #[doc(hidden)]
-pub use operator_apps::development_build_snapshot;
+pub use operator_apps::{development_build_snapshot, review_copy_driver};
 pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
 #[cfg(test)]
 mod permission_tests;
