@@ -74,10 +74,11 @@ answer and never sends a second email.
 | `reply.sender-unavailable.draft` | Mail didn't take the address as the sender, which shows only after the person approved the reply. `residual_message` and the end of `message` say that a draft may be left. Any refusal after Mail began the reply has them. |
 | `reply.original-changed` | The email changed or was moved while the person looked at the card. |
 
-The refusals of a sent email (`declined`, `expired`, `withdrawn`, `cancelled`,
-`blocked_by_rule`, `consent_unavailable`, `mail_failed`, `content_mismatch`,
-`automation_permission_required`) and of a read (`mail_not_found`,
-`mail_unavailable`) look as they do there.
+A reply can also get the refusals of `send` in Mail Drafts (`declined`,
+`expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,
+`mail_failed`, `content_mismatch`, `automation_permission_required`) and those of
+`messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
+operations give them.
 
 `reply.card` and `reply.card.not-proven` are the requests to Approvals for the
 card, `consent.request` with its `params`. The preview is the complete email as
