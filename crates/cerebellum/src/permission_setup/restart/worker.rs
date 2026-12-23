@@ -136,9 +136,7 @@ fn launch_copy(attribution: String, deadline: Instant) -> Option<Grants> {
                 return None;
             }
             let mut child = child.release().ok()?;
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            if !child.watch_exit().ok()?.wait(remaining).ok()? || child.try_wait_status() != Some(0)
-            {
+            if child.exit_status_until(deadline) != Some(0) {
                 return None;
             }
             read_answer(output)
