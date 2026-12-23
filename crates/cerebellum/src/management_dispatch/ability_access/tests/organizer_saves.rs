@@ -8,7 +8,8 @@ use crate::ability_changes::{
     image::StoredAbility,
     store::{withdrawals::Attempt, Store, StoreState},
 };
-use crate::ability_grants::settings_save::SaveItem;
+use crate::ability_grants::settings_save::{OrganizerItem, SaveItem, SettingsSave};
+use cerebellum_ability::changes::target::GrantGeneration;
 use cerebellum_core::format_floor::{module_directory, ABILITY_CHANGES_TREE};
 use std::sync::mpsc as std_mpsc;
 
@@ -188,6 +189,50 @@ pub(super) async fn confirmed(
     reply(&mut outgoing, 7).await
 }
 
+/// Send a save that may ask nobody: a confirmation in place of the reply fails.
+pub(super) async fn unasked(r: &Rig, params: &Value) -> Value {
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(r, &writer, 7, params).await;
+    reply(&mut outgoing, 7).await
+}
+
+/// Like [`unasked`], running `meanwhile` between the check and the commit.
+async fn unasked_while<T>(
+    r: &mut Rig,
+    params: &Value,
+    meanwhile: impl FnOnce(&Rig) -> T,
+) -> (Value, T) {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let hold = (entered.clone(), release.clone());
+    Arc::get_mut(&mut r.f.planes.management)
+        .unwrap()
+        .ability_access_fixture
+        .before_grant_commit = Some(Arc::new(move || {
+        let (entered, release) = hold.clone();
+        Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+        })
+    }));
+    let (writer, mut outgoing) = mpsc::channel(8);
+    start(r, &writer, 7, params).await;
+    tokio::select! {
+        biased;
+        frame = outgoing.recv() => {
+            let body = frame.map(|frame| String::from_utf8_lossy(&frame.body).into_owned());
+            panic!("nothing may be sent before the commit: {body:?}");
+        }
+        () = entered.notified() => (),
+        () = tokio::time::sleep(crate::test_support::HANG_GUARD) => {
+            panic!("the save never reached its commit");
+        }
+    }
+    let result = meanwhile(r);
+    release.notify_one();
+    (reply(&mut outgoing, 7).await, result)
+}
+
 /// What the commit was handed for each item: the ability, its places, the
 /// wanted changes, whether it is a pure withdrawal and the captured generation.
 type Handed = (String, Vec<String>, Option<(bool, bool, Option<u64>)>);
@@ -305,10 +350,9 @@ async fn a_client_that_does_not_know_changes_cannot_save_over_them() {
     let r = rig(&[(CALENDAR, &["live"], true)]);
     let before = (r.both_files(), r.generation(CALENDAR), r.reads());
     let old = item(CALENDAR, &["other"], None);
-    let mut expected = refusal("ability_changed");
-    expected["detail"] = json!({"reason": "changes_required"});
+    let mut expected = refusal("ability_changes_required");
     assert_eq!(refused(&r, single(old.clone())).await, expected);
-    expected["detail"]["ability"] = json!(CALENDAR);
+    expected["detail"] = json!({"ability": CALENDAR});
     let reminders = item(REMINDERS, &["live"], Some(true));
     assert_eq!(
         refused(&r, batch(&[old.clone(), reminders])).await,
@@ -450,7 +494,7 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
 }
 
 #[tokio::test]
-async fn a_pure_withdrawal_never_reads_the_live_places() {
+async fn a_pure_withdrawal_asks_nobody_and_never_reads_the_live_places() {
     // Neither saved place is listed any more, so a live read would refuse.
     let with_gone_places = || {
         rig(&[
@@ -461,36 +505,42 @@ async fn a_pure_withdrawal_never_reads_the_live_places() {
     let off = item(CALENDAR, &["gone-too", "gone"], Some(false));
     let fewer = item(CALENDAR, &["gone"], Some(true));
     let reminders = item(REMINDERS, &["gone"], Some(false));
-    let read_only = "Turn on Calendar (read only) for this Fonso";
-    for (params, summary, places, changes, count) in [
+    for (params, places, changes, abilities) in [
         (
             single(off.clone()),
-            read_only,
             vec!["gone-too", "gone"],
             false,
-            1,
+            &[CALENDAR][..],
+        ),
+        (single(fewer.clone()), vec!["gone"], true, &[CALENDAR]),
+        (
+            batch(&[off, reminders.clone()]),
+            vec!["gone-too", "gone"],
+            false,
+            &[CALENDAR, REMINDERS],
         ),
         (
-            single(fewer),
-            "Turn on Calendar (read and change) for this Fonso",
+            batch(&[fewer, reminders]),
             vec!["gone"],
             true,
-            1,
-        ),
-        (
-            batch(&[off, reminders]),
-            "Turn on Calendar (read only) and Reminders (read only) for this Fonso",
-            vec!["gone-too", "gone"],
-            false,
-            2,
+            &[CALENDAR, REMINDERS],
         ),
     ] {
         let r = with_gone_places();
         let (generation, reads) = (r.generation(CALENDAR), r.reads());
-        let reply = confirmed(&r, &params, summary, || ()).await;
-        assert!(reply["result"].is_object(), "{reply}");
+        let expected = if let [_] = abilities {
+            saved(changes)
+        } else {
+            saved_items(&[(CALENDAR, Some(changes)), (REMINDERS, Some(false))])
+        };
+        assert_eq!(unasked(&r, &params).await, expected);
+        // The save is journaled, though there is no confirmation to journal.
+        assert_eq!(grant_lines(&r).await, confirmed_lines(abilities, None)[1..]);
+        assert_eq!(notices(&r).len(), abilities.len());
+        let row = r.row(CALENDAR).unwrap();
+        assert_eq!(row.picks.stores[Token::Calendar.as_str()], places);
         let (_, items) = r.reached().pop().expect("the save reaches the commit");
-        assert_eq!(items.len(), count);
+        assert_eq!(items.len(), abilities.len());
         assert!(items
             .iter()
             .all(|item| item.organizer.unwrap().pure_withdrawal));
@@ -530,6 +580,136 @@ async fn a_pure_withdrawal_never_reads_the_live_places() {
         invalid("picks", "not_offered")
     );
     assert!(r.reads() > before.1);
+}
+
+#[tokio::test]
+async fn a_pure_withdrawal_whose_grant_or_store_changed_saves_nothing() {
+    for difference in ["removed", "saved again", "generation", "unreadable"] {
+        for in_batch in [false, true] {
+            let mut r = rig(&[
+                (CALENDAR, &["live", "other"], true),
+                (REMINDERS, &["live"], true),
+            ]);
+            let off = item(CALENDAR, &["live"], Some(false));
+            let params = if in_batch {
+                batch(&[off, item(REMINDERS, &["live"], Some(false))])
+            } else {
+                single(off)
+            };
+            let (reply, files) = unasked_while(&mut r, &params, |r| {
+                match difference {
+                    "removed" => {
+                        r.store().revoke(AGENT, CALENDAR).unwrap();
+                    }
+                    "saved again" => {
+                        let before = r.store().snapshot(AGENT, CALENDAR).unwrap();
+                        let generation = r.generation(CALENDAR).map(GrantGeneration);
+                        let other = SaveItem {
+                            row: saved_grant(AGENT, CALENDAR, &["other"]),
+                            stamp: before.stamp,
+                            organizer: Some(OrganizerItem {
+                                changes: true,
+                                pure_withdrawal: false,
+                                generation,
+                            }),
+                        };
+                        let usable = Some(StoreState::Usable);
+                        let save = r
+                            .store()
+                            .recheck_settings_save(None, usable, vec![other], || true, |_| true)
+                            .unwrap()
+                            .unwrap();
+                        assert!(matches!(save.commit(), Ok(SettingsSave::Saved(_))));
+                        assert_eq!(r.reached().len(), 1);
+                    }
+                    "generation" => {
+                        let row = r.row(CALENDAR).unwrap();
+                        let pair = (AGENT, StoredAbility::Calendar);
+                        let mut changes = r.changes.load(|| true).unwrap();
+                        changes.replace_grants(&[pair], || {}, || {}).unwrap();
+                        changes.enable_grants(&[&row], 10).unwrap();
+                    }
+                    "unreadable" => fs::write(r.changes_file(), b"unreadable").unwrap(),
+                    _ => unreachable!(),
+                }
+                r.both_files()
+            })
+            .await;
+            let case = format!("{difference}, batch: {in_batch}: {reply}");
+            let mut expected = refusal("ability_changed");
+            if in_batch {
+                expected["detail"] = json!({"ability": CALENDAR});
+                // The store's state counts for every item.
+                if difference == "unreadable" {
+                    expected["detail"]["abilities"] = json!([CALENDAR, REMINDERS]);
+                }
+            }
+            assert_eq!(reply, expected, "{case}");
+            assert!(r.reached().is_empty(), "{case}");
+            assert_eq!(r.both_files(), files, "{case}");
+            assert!(notices(&r).is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_save_that_is_not_only_withdrawals_still_asks() {
+    let both_on = || {
+        rig(&[
+            (CALENDAR, &["live", "other"], true),
+            (REMINDERS, &["live"], true),
+        ])
+    };
+    let calendar_off = item(CALENDAR, &["live"], Some(false));
+    let reminders_off = item(REMINDERS, &["live"], Some(false));
+
+    // One item that adds a place is enough, whichever it is. The person still
+    // sees the whole list.
+    let fewer = item(CALENDAR, &["live"], Some(true));
+    let added = item(REMINDERS, &["live", "other"], Some(true));
+    for (items, summary, changes) in [
+        (
+            [calendar_off.clone(), added.clone()],
+            "Turn on Calendar (read only) and Reminders (read and change) for this Fonso",
+            [(CALENDAR, Some(false)), (REMINDERS, Some(true))],
+        ),
+        (
+            [added, fewer],
+            "Turn on Reminders (read and change) and Calendar (read and change) for this Fonso",
+            [(REMINDERS, Some(true)), (CALENDAR, Some(true))],
+        ),
+    ] {
+        let reply = confirmed(&both_on(), &batch(&items), summary, || ()).await;
+        assert_eq!(reply, saved_items(&changes));
+    }
+
+    // These saves would withdraw the changes of every Fonso.
+    for (params, titles) in [
+        (single(calendar_off.clone()), "Calendar (read only)"),
+        (
+            batch(&[calendar_off, reminders_off]),
+            "Calendar (read only) and Reminders (read only)",
+        ),
+    ] {
+        let r = both_on();
+        fs::write(r.changes_file(), b"unreadable").unwrap();
+        let summary = format!("Turn on {titles} for this Fonso{NOTICE}");
+        let reply = confirmed(&r, &params, &summary, || ()).await;
+        assert!(reply["result"].is_object(), "{reply}");
+    }
+
+    // An ability without the choice asks even when it only drops a pick.
+    let r = rig(&[]);
+    let offered = json!({"agent_id": AGENT, "ability": NOTES});
+    let offer = call(&r.planes, CHOICES, offered).await;
+    for picked in [json!(["0", "1"]), json!(["0"])] {
+        let notes = single(json!({
+            "ability": NOTES, "picks": {"apps": picked},
+            "reach_digest": offer["result"]["reach_digest"],
+        }));
+        let reply = confirmed(&r, &notes, "Turn on Notes for this Fonso", || ()).await;
+        assert_eq!(reply, json!({"result": {"state": "granted"}}));
+    }
 }
 
 /// Holds the lock of the fixture's place list, as a running change holds the

@@ -25,7 +25,6 @@
   },
   {
     "case": "only turns changes off",
-    "confirmation": "Turn on Calendar (read only) for this Fonso",
     "reply": {
       "result": {
         "changes": false,
@@ -98,10 +97,7 @@
   {
     "case": "an older client saves while changes are on",
     "reply": {
-      "detail": {
-        "reason": "changes_required"
-      },
-      "outcome": "ability_changed"
+      "outcome": "ability_changes_required"
     },
     "request": {
       "method": "ability_access.grant",

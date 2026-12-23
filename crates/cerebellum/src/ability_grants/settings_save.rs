@@ -3,7 +3,9 @@
 //!
 //! What the person confirms depends on three things that can move while they
 //! are asked: whether this computer supports changes, the saved grants, and
-//! whether changes are on. Each is captured before the confirmation.
+//! whether changes are on. Each is captured before the confirmation. A save
+//! that only takes something away asks nobody, but these three can still move
+//! between its check and its commit, so they are captured for it too.
 //! [`AbilityGrants::recheck_settings_save`] compares them again while it holds
 //! every lock a commit needs, and is the only way to build a [`CheckedSave`].
 
@@ -26,7 +28,8 @@ pub(crate) struct OrganizerItem {
     /// Whether the Fonso may make changes afterwards.
     pub(crate) changes: bool,
     /// The save only turns changes off or drops picks, so it was checked
-    /// against the saved row and never read the live places.
+    /// against the saved row, never read the live places and needs no
+    /// confirmation.
     pub(crate) pure_withdrawal: bool,
     /// The live opt-in captured before the confirmation. `None` when changes
     /// were off.
@@ -44,8 +47,8 @@ pub(crate) struct SaveItem {
     pub(crate) organizer: Option<OrganizerItem>,
 }
 
-/// A confirmed save whose captured facts all still hold. It keeps every commit
-/// lock, so nothing can change before [`Self::commit`] is done with it.
+/// A save whose captured facts all still hold. It keeps every commit lock, so
+/// nothing can change before [`Self::commit`] is done with it.
 pub(crate) struct CheckedSave<'a, Live> {
     grants: &'a AbilityGrants,
     /// The catalog's serving guard, for a batch that also has an installed

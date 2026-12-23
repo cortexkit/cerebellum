@@ -37,7 +37,8 @@ pub(super) struct Call<'a> {
     pub(super) gate: Arc<TerminalArbiter>,
 }
 
-/// A request that passed the checks made before the operator is asked.
+/// A request that passed the checks made before the operator is asked or, for a
+/// pure withdrawal, before the commit.
 struct Checked {
     version: AbilityVersion,
     picks: Picks,
@@ -52,7 +53,9 @@ struct Checked {
 }
 
 impl Checked {
-    /// Whether the picks were checked against the saved grant alone.
+    /// Whether the save only takes something away: it turns changes off or drops
+    /// picks. The picks were then checked against the saved grant alone. Like
+    /// turning the ability off, it needs no confirmation.
     fn pure_withdrawal(&self) -> bool {
         #[cfg(any(test, organizer_changes_reviewed))]
         return self
@@ -276,7 +279,7 @@ impl Call<'_> {
         }
     }
 
-    /// Recheck a confirmed request against the current package and choices,
+    /// Recheck a checked request against the current package and choices,
     /// without saving anything. `Err(None)` means the request stopped while
     /// the choices were read.
     async fn recheck(
@@ -292,9 +295,9 @@ impl Call<'_> {
             ..
         } = checked;
         let changed = || Err(Some(refusal("ability_changed")));
-        // Rechecking a confirmed request must not clean up rows or publish a
-        // notice. The stamp detects a removal observed by another request,
-        // even if the package is back by the time we recheck.
+        // Rechecking a request must not clean up rows or publish a notice. The
+        // stamp detects a removal observed by another request, even if the
+        // package is back by the time we recheck.
         let current = if identity.is_some() {
             version.clone()
         } else {
@@ -334,7 +337,7 @@ impl Call<'_> {
         }
     }
 
-    /// Journal what came of a confirmed request, then pass it on.
+    /// Journal what came of a request that reached its commit, then pass it on.
     async fn record_result(
         &self,
         subject: Subject<'_>,
@@ -363,7 +366,7 @@ impl Call<'_> {
         self.planes.routes.get(route.channel, route.epoch).is_some() && !self.gate.gate.stopped()
     }
 
-    /// Recheck a confirmed request, then save its row, publish the change and
+    /// Recheck a checked request, then save its row, publish the change and
     /// wait for what the save left open. `Ok(None)` means the request stopped;
     /// [`TerminalArbiter`] sends the only reply.
     async fn commit(
@@ -479,8 +482,10 @@ impl Call<'_> {
             agent_id,
             abilities: &[&ability],
         };
-        if let Err(reply) = self.confirm(subject, &[checked.listed(package)]).await {
-            return Ok(reply);
+        if !checked.pure_withdrawal() {
+            if let Err(reply) = self.confirm(subject, &[checked.listed(package)]).await {
+                return Ok(reply);
+            }
         }
         let result = self
             .commit(store, agent_id, stamp, identity, checked, &request.picks)
@@ -492,6 +497,8 @@ impl Call<'_> {
     /// before the operator is asked, and any refusal refuses the whole request
     /// naming that item's ability. The operator approves the listed abilities
     /// together, so [`Self::commit_items`] then saves all of them or none.
+    /// Nobody is asked when every item is a pure withdrawal. Otherwise the
+    /// confirmation names all items, pure withdrawals included.
     pub(super) async fn run_items(
         &self,
         store: &AbilityGrants,
@@ -531,14 +538,16 @@ impl Call<'_> {
             agent_id,
             abilities: &abilities,
         };
-        if let Err(reply) = self.confirm(subject, &listed).await {
-            return Ok(reply);
+        if !checked.iter().all(|item| item.checked.pure_withdrawal()) {
+            if let Err(reply) = self.confirm(subject, &listed).await {
+                return Ok(reply);
+            }
         }
         let result = self.commit_items(store, agent_id, checked).await;
         self.record_result(subject, result).await
     }
 
-    /// Recheck every confirmed item, then save all their rows in one write and
+    /// Recheck every checked item, then save all their rows in one write and
     /// publish the changes in request order. Any refused item refuses the whole
     /// request, naming every refused ability, with nothing saved. `Ok(None)`
     /// means the request stopped; [`TerminalArbiter`] sends the only reply.
@@ -723,8 +732,8 @@ fn naming(mut reply: Value, ability: &str) -> Value {
     reply
 }
 
-/// Refuse a whole confirmed request with the refusal of its first refused item,
-/// naming that item's ability. When several items were refused,
+/// Refuse a whole request at its commit with the refusal of its first refused
+/// item, naming that item's ability. When several items were refused,
 /// `detail.abilities` also lists all of their abilities in request order.
 fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     let abilities: Vec<_> = refused.iter().map(|(ability, _)| *ability).collect();

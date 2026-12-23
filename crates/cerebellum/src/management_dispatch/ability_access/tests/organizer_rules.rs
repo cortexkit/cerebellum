@@ -1,8 +1,8 @@
 //! Standing approvals for changes in `permissions.list`, and their removal by
 //! `permissions.revoke` and the revoke feed.
 
-use super::organizer_commits::{is_withdrawn, CALENDAR_OFF};
-use super::organizer_saves::{confirmed, item, rig, saved_grant, single, Rig, CALENDAR};
+use super::organizer_commits::is_withdrawn;
+use super::organizer_saves::{item, rig, saved_grant, single, unasked, Rig, CALENDAR};
 use super::*;
 use crate::ability_changes::{
     image::Rule, store::withdrawals::unconfirmed_withdrawal, Phase, SaveError, Step,
@@ -149,7 +149,7 @@ async fn only_rules_of_a_live_opt_in_are_listed() {
             "module": "cerebellum",
             "subject_label": "Edit events",
             "scope": "ability_change",
-            "scope_label": "Edit events in the calendar “A calendar” (An account)",
+            "scope_label": "The calendar “A calendar” (An account)",
             "granted_at_ms": 10,
         })
     );
@@ -170,7 +170,7 @@ async fn a_rule_whose_withdrawal_is_not_durable_stays_listed() {
     let rule = r.save_calendar_rule();
     r.changes.fail_at(&[(Step::Pending, Phase::Before)]);
     let off = single(item(CALENDAR, &["live"], Some(false)));
-    let reply = confirmed(&r, &off, CALENDAR_OFF, || ()).await;
+    let reply = unasked(&r, &off).await;
     assert_eq!(reply["outcome"], "save_unconfirmed");
     // It allows nothing now, but would again after a restart.
     assert_eq!(r.calendar_rules().err(), Some(SaveError::Unavailable));
@@ -325,10 +325,7 @@ async fn a_removed_rule_stays_listed_until_the_change_it_allowed_has_ended() {
                 Ended::ByFeed => assert_eq!(deliver(&r.planes, &rule.id).await, None),
                 Ended::ChangesTurnedOff => {
                     let off = single(item(CALENDAR, &["live"], Some(false)));
-                    assert_eq!(
-                        confirmed(&r, &off, CALENDAR_OFF, || ()).await,
-                        unconfirmed_withdrawal()
-                    );
+                    assert_eq!(unasked(&r, &off).await, unconfirmed_withdrawal());
                 }
                 Ended::GrantRemoved => assert_eq!(
                     call(&r.planes, REVOKE, params(REVOKE)).await,

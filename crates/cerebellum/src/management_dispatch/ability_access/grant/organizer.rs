@@ -1,6 +1,6 @@
 //! Settings saves of Calendar, Contacts and Reminders on a computer that can
-//! change their items: what is checked before the confirmation, and what the
-//! reply to a finished save has to wait for.
+//! change their items: what is checked before the confirmation, which saves need
+//! none, and what the reply to a finished save has to wait for.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,8 +30,8 @@ pub(super) struct Organizer {
 
 impl Call<'_> {
     /// Capture whether changes are on and refuse what can't be saved. The
-    /// second value holds the picks of a pure withdrawal, which needs no live
-    /// places. `Err(None)` means the request stopped.
+    /// second value holds the picks of a pure withdrawal, which needs neither
+    /// live places nor a confirmation. `Err(None)` means the request stopped.
     pub(super) fn organizer(
         &self,
         store: &AbilityGrants,
@@ -53,9 +53,9 @@ impl Call<'_> {
             generation.is_some() && super::super::covering(Some(row), version).is_some()
         });
         if on.is_some() && request.changes.is_none() {
-            let mut reply = refusal("ability_changed");
-            reply["detail"] = json!({"reason": "changes_required"});
-            return Err(Some(reply));
+            // Not `ability_changed`: a client that doesn't know `changes` would
+            // let the person choose again and send the same request.
+            return Err(Some(refusal("ability_changes_required")));
         }
         let changes = request.changes == Some(true);
         if changes && matches!(state, StoreState::Unreadable { newer: true }) {

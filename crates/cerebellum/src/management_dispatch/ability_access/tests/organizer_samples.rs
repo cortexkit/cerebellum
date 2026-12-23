@@ -3,7 +3,7 @@
 //! isolated stores. `tests/vectors/ability-changes-v1/README.md` describes the
 //! files and how to record them.
 
-use super::organizer_commits::{CALENDAR_OFF, CALENDAR_ON};
+use super::organizer_commits::CALENDAR_ON;
 use super::organizer_rules::permissions;
 use super::organizer_saves::{batch, item, rig_on, single, Rig, CALENDAR};
 use super::*;
@@ -113,12 +113,15 @@ async fn settings_lists_match_the_recorded_samples() {
 #[tokio::test]
 async fn settings_saves_match_the_recorded_samples() {
     let on = || single(item(CALENDAR, &["live"], Some(true)));
-    let off = || single(item(CALENDAR, &["live"], Some(false)));
+    let off = single(item(CALENDAR, &["live"], Some(false)));
     let mut samples = Vec::new();
 
     let r = computer(&[(CALENDAR, &["live"], false)]);
     samples.push(saved(&r, "only turns changes on", on(), CALENDAR_ON).await);
-    samples.push(saved(&r, "only turns changes off", off(), CALENDAR_OFF).await);
+    // Nobody is asked: `call` fails on any frame besides the reply.
+    let reply = call(&r.planes, GRANT, off.clone()).await;
+    assert_eq!(reply, super::organizer_saves::saved(false));
+    samples.push(sample("only turns changes off", GRANT, off, reply));
 
     let r = computer(&[(CALENDAR, &["live"], false), (REMINDERS, &["live"], true)]);
     let mixed = batch(&[
@@ -130,9 +133,8 @@ async fn settings_saves_match_the_recorded_samples() {
 
     let r = computer(&[(CALENDAR, &["live"], true)]);
     let old = single(item(CALENDAR, &["other"], None));
-    // No confirmation is asked for: `call` fails on any frame besides the reply.
     let reply = call(&r.planes, GRANT, old.clone()).await;
-    assert_eq!(reply["outcome"], "ability_changed");
+    assert_eq!(reply, refusal("ability_changes_required"));
     let case = "an older client saves while changes are on";
     samples.push(sample(case, GRANT, old, reply));
 
