@@ -2,7 +2,7 @@
 //! decision whether they need a card. The helper process that opens the stores is
 //! a fake.
 
-use std::{io, path::Path, sync::atomic::AtomicBool};
+use std::{collections::HashMap, io, path::Path, sync::atomic::AtomicBool};
 
 use cerebellum_ability::changes::{
     approval::{Decision, RuleKey, SaveExpectation},
@@ -11,7 +11,7 @@ use cerebellum_ability::changes::{
 };
 use cerebellum_ability::helper_server::pim_changes::ExpectedResult;
 use cortexkit_test_support::ScratchDir;
-use tokio::io::DuplexStream;
+use tokio::{io::DuplexStream, sync::oneshot};
 
 use super::*;
 use crate::{
@@ -52,6 +52,10 @@ struct Helper {
     /// Runs while an `inspect` is waiting for its reply.
     during_inspect: Mutex<Option<Box<dyn Fn() + Send>>>,
     on_apply: Mutex<OnApply>,
+    /// Stops the helper when the next `apply` has arrived.
+    hold_apply: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// What the pick lists show for each store, by its scope key.
+    places: Mutex<HashMap<String, Value>>,
     /// The requests of all helper processes.
     frames: Mutex<Vec<Value>>,
     starts: AtomicUsize,
@@ -147,7 +151,18 @@ async fn serve(mut channel: DuplexStream, helper: Arc<Helper>) {
                     value: helper.inspect.lock().unwrap().clone(),
                 }
             }
+            "choices" => {
+                let places = helper.places.lock().unwrap();
+                HelperReply::Result {
+                    value: json!({"choices": places[request["key"].as_str().unwrap()]}),
+                }
+            }
             "apply" => {
+                let held = helper.hold_apply.lock().unwrap().take();
+                if let Some((arrived, release)) = held {
+                    let _ = arrived.send(());
+                    let _ = release.await;
+                }
                 let on_apply = helper.on_apply.lock().unwrap().clone();
                 match on_apply {
                     OnApply::Reply(value) => HelperReply::Result { value },

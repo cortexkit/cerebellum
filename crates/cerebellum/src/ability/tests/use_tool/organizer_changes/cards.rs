@@ -4,15 +4,13 @@
 
 use std::future::Future;
 
-use cerebellum_ability::helper_server::pim_changes::{ChangeRefusal, InspectReply};
-use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
-
 use super::*;
 use crate::{
     ability_changes::{Phase, Step},
     ability_use::organizer::replies::Refusal,
 };
+use cerebellum_ability::helper_server::pim_changes::{ChangeRefusal, InspectReply};
+use sha2::{Digest, Sha256};
 
 mod privacy;
 #[cfg(organizer_changes_reviewed)]
@@ -20,6 +18,7 @@ mod real_helper;
 mod samples;
 mod sent;
 mod whole;
+mod withdrawals;
 
 const REQUEST: &str = wire::CONSENT_REQUEST;
 const AWAIT: &str = wire::CONSENT_AWAIT;

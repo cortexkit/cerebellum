@@ -273,6 +273,13 @@ impl ChangeTurns {
         }
     }
 
+    /// How many changes wait for the turn while another one has it.
+    #[cfg(test)]
+    pub(crate) fn queued_for_test(&self) -> usize {
+        // This, the guard of the running change and each waiting one hold it.
+        Arc::strong_count(&self.turn).saturating_sub(2)
+    }
+
     /// Read the item for a card. This shares the session with reads and needs
     /// no turn.
     pub(crate) async fn inspect(

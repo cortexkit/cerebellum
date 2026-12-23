@@ -126,6 +126,27 @@ impl Rig {
         std::mem::take(&mut self.store().settings_save_probe.reached.lock().unwrap())
     }
 
+    /// Another settings page saves other calendars and leaves changes on.
+    fn save_only_the_other_calendar(&self) {
+        let generation = self.generation(CALENDAR).map(GrantGeneration);
+        let other = SaveItem {
+            row: saved_grant(AGENT, CALENDAR, &["other"]),
+            stamp: self.store().snapshot(AGENT, CALENDAR).unwrap().stamp,
+            organizer: Some(OrganizerItem {
+                changes: true,
+                generation,
+            }),
+        };
+        let usable = Some(StoreState::Usable);
+        let save = self
+            .store()
+            .recheck_settings_save(None, usable, vec![other], || true, |_| true)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(save.commit(), Ok(SettingsSave::Saved(_))));
+        assert_eq!(self.reached().len(), 1);
+    }
+
     fn reads(&self) -> usize {
         self.source_calls.load(Ordering::SeqCst)
     }
@@ -429,12 +450,19 @@ async fn a_confirmed_save_reaches_the_commit_once_with_its_captured_facts() {
 
 #[tokio::test]
 async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
-    for difference in ["unsupported", "supported", "stamp", "generation", "state"] {
+    for difference in [
+        "unsupported",
+        "supported",
+        "stamp",
+        "picks",
+        "generation",
+        "state",
+    ] {
         for in_batch in [false, true] {
-            let r = rig(if difference == "generation" {
-                &[(CALENDAR, &["other"], true)]
-            } else {
-                &[]
+            let r = rig(match difference {
+                "generation" => &[(CALENDAR, &["other"], true)],
+                "picks" => &[(CALENDAR, &["gone"], true)],
+                _ => &[],
             });
             let unsupported = &r.store().settings_save_probe.unsupported;
             unsupported.store(difference == "supported", Ordering::SeqCst);
@@ -466,6 +494,7 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
                 "stamp" => {
                     r.store().revoke(AGENT, CALENDAR).unwrap();
                 }
+                "picks" => r.save_only_the_other_calendar(),
                 "generation" => {
                     let pair = (AGENT, StoredAbility::Calendar);
                     let mut changes = r.changes.load(|| true).unwrap();
@@ -492,7 +521,14 @@ async fn any_difference_after_the_confirmation_refuses_the_whole_save() {
             });
             assert_eq!(reply.get("detail"), named.as_ref(), "{case}");
             assert!(r.reached().is_empty(), "{case}");
-            assert_eq!(r.store().save_count(), 0, "{case}");
+            // Only the other page's save was written.
+            let picks = usize::from(difference == "picks");
+            assert_eq!(r.store().save_count(), picks as u64, "{case}");
+            if difference == "picks" {
+                let row = r.row(CALENDAR).unwrap();
+                assert_eq!(row.picks.stores[Token::Calendar.as_str()], ["other"]);
+                assert!(r.generation(CALENDAR).is_some(), "{case}");
+            }
         }
     }
 }
@@ -603,26 +639,7 @@ async fn a_pure_withdrawal_whose_grant_or_store_changed_saves_nothing() {
                     "removed" => {
                         r.store().revoke(AGENT, CALENDAR).unwrap();
                     }
-                    "saved again" => {
-                        let before = r.store().snapshot(AGENT, CALENDAR).unwrap();
-                        let generation = r.generation(CALENDAR).map(GrantGeneration);
-                        let other = SaveItem {
-                            row: saved_grant(AGENT, CALENDAR, &["other"]),
-                            stamp: before.stamp,
-                            organizer: Some(OrganizerItem {
-                                changes: true,
-                                generation,
-                            }),
-                        };
-                        let usable = Some(StoreState::Usable);
-                        let save = r
-                            .store()
-                            .recheck_settings_save(None, usable, vec![other], || true, |_| true)
-                            .unwrap()
-                            .unwrap();
-                        assert!(matches!(save.commit(), Ok(SettingsSave::Saved(_))));
-                        assert_eq!(r.reached().len(), 1);
-                    }
+                    "saved again" => r.save_only_the_other_calendar(),
                     "generation" => {
                         let row = r.row(CALENDAR).unwrap();
                         let pair = (AGENT, StoredAbility::Calendar);

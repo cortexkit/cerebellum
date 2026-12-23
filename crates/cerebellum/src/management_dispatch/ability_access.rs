@@ -906,6 +906,10 @@ pub(crate) struct Fixtures {
     /// Takes an admitted change in place of the steps that send it.
     #[cfg(test)]
     pub(crate) finish_change: Option<crate::ability_use::organizer::TestFinish>,
+    /// Holds a change that passed its final check, before it takes the locks
+    /// for its commit.
+    #[cfg(test)]
+    pub(crate) before_change_commit: Option<crate::RouteTestHandler>,
     /// Runs under the store locks, between the journal row of a change and
     /// its handoff to the helper.
     #[cfg(test)]

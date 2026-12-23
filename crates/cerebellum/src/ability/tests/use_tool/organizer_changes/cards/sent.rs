@@ -13,15 +13,15 @@ use crate::{
 
 /// How long an `apply` may take, so it must start that much before the call has
 /// to be answered.
-const SOURCE: Duration = Duration::from_secs(10);
+pub(super) const SOURCE: Duration = Duration::from_secs(10);
 
 /// The Mac of [`super::super::rig`] with an Approvals service that shows
 /// complete texts. The one reminder has been read.
-async fn ready() -> Rig {
+pub(super) async fn ready() -> Rig {
     ready_with(|_| ()).await
 }
 
-async fn ready_with(prepare: impl FnOnce(&mut Rig)) -> Rig {
+pub(super) async fn ready_with(prepare: impl FnOnce(&mut Rig)) -> Rig {
     let mut rig = rig();
     prepare(&mut rig);
     rig.approval_features(true, true);
@@ -66,7 +66,7 @@ impl Rig {
             .collect()
     }
 
-    async fn take_turn(&self) -> ChangeTurn {
+    pub(super) async fn take_turn(&self) -> ChangeTurn {
         let turns = self.planes.management.abilities.change_turns().unwrap();
         let deadline = ChangeDeadline::new(Instant::now() + 6 * SOURCE);
         let terminal = TerminalArbiter::new(request(json!({})));
@@ -82,7 +82,7 @@ impl Rig {
     }
 
     /// Complete the reminder in a call that must be answered by `end`.
-    async fn complete_by(&self, end: Instant) -> Value {
+    pub(super) async fn complete_by(&self, end: Instant) -> Value {
         let body = json!({"name": ABILITY_USE, "call_key": "limited", "arguments": {
             "ability": REMINDERS, "action": COMPLETE, "input": task("home", "1")}});
         let body = serde_json::to_vec(&body).unwrap();
@@ -109,7 +109,7 @@ impl Rig {
     }
 
     /// Nothing was sent, and the turn and a healthy helper are free at once.
-    async fn assert_not_sent(&self) {
+    pub(super) async fn assert_not_sent(&self) {
         assert!(self.applies().is_empty());
         let turn = tokio::time::timeout(HANG_GUARD, self.take_turn()).await;
         drop(turn.unwrap());

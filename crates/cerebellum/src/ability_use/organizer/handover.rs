@@ -120,6 +120,10 @@ impl Admission {
     /// Record the change and hand it over. The first byte of the `apply` must
     /// follow at once.
     async fn commit(self, by_rule: bool) -> Result<ChangeHandoff, Refusal> {
+        #[cfg(test)]
+        if let Some(hold) = &self.management.ability_access_fixture.before_change_commit {
+            hold().await;
+        }
         let cutoff = self.deadline.last_start();
         let browser = Arc::clone(&self.journal.browser);
         // Wait for the journal before taking the store locks, because nothing
