@@ -21,6 +21,8 @@ pub(super) const FIRST: &str = "CK Desk Fixture A";
 pub(super) const SECOND: &str = "CK Desk Fixture B";
 pub(super) const HANDOFF_TITLE: &str = "Click this window to continue the desk check";
 pub(super) const HANDOFF_BANNER: &str = "CLICK THIS WINDOW'S TITLE BAR";
+const KEYS_TITLE: &str = "Press Alt+Tab to this window to continue the desk check";
+const KEYS_BANNER: &str = "PRESS ALT+TAB TO THIS WINDOW";
 const COVER: &str = "CK Desk Fixture Cover";
 const CLASS: &str = "CerebellumDeskFixture";
 pub(super) const CHANGE: u32 = 0x8001;
@@ -40,6 +42,14 @@ const BLOCK: i32 = 104;
 const PASSWORD: i32 = 105;
 
 pub(super) struct Process(Child);
+
+/// How a person, or a remote keyboard, is asked to bring the fixture to the
+/// front.
+#[derive(Clone, Copy)]
+pub(super) enum PromptBy {
+    Click = 1,
+    Keys = 2,
+}
 
 impl Process {
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
@@ -164,7 +174,7 @@ impl Process {
         &mut self,
         frame: u32,
         sibling: u32,
-        visible: bool,
+        prompt: Option<PromptBy>,
     ) -> io::Result<()> {
         if self.0.try_wait()?.is_some()
             || !window_owner(frame).is_ok_and(|(pid, _)| pid == self.pid())
@@ -180,7 +190,7 @@ impl Process {
             SendMessageTimeoutW(
                 frame as Hwnd,
                 HANDOFF_PROMPT,
-                usize::from(visible),
+                prompt.map_or(0, |by| by as usize),
                 sibling as isize,
                 0x0003,
                 2_000,
@@ -386,7 +396,12 @@ unsafe extern "system" fn window_proc(window: Hwnd, message: u32, w: usize, l: i
         return 0;
     }
     if message == HANDOFF_PROMPT {
-        return isize::from(prompt::present(window, l as u32, w != 0));
+        let texts = match w {
+            0 => None,
+            w if w == PromptBy::Keys as usize => Some((KEYS_TITLE, KEYS_BANNER)),
+            _ => Some((HANDOFF_TITLE, HANDOFF_BANNER)),
+        };
+        return isize::from(prompt::present(window, l as u32, texts));
     }
     let mut completed = None;
     let text = match (message, (w & 0xffff) as i32) {

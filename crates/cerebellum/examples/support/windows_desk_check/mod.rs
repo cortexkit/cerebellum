@@ -33,6 +33,7 @@ use subc_protocol::{
 use crate::allowing_cingulate::AllowingCingulate;
 
 mod fixture;
+mod front_by_keys;
 mod handoff;
 mod lock_screen;
 mod packaged;
@@ -94,6 +95,7 @@ struct Run {
     log: fs::File,
     failures: usize,
     operator_handoff: bool,
+    front_by_keys: bool,
     checkpoints: crate::setup::ManualCheckpoints,
     image_phase: Option<Duration>,
 }
@@ -144,6 +146,7 @@ impl Run {
             log,
             failures: 0,
             operator_handoff,
+            front_by_keys: false,
             checkpoints: Default::default(),
             image_phase: None,
         })
@@ -421,6 +424,7 @@ fn run_approved() -> i32 {
     let only_argument = env::args().nth(2).is_none();
     let (operator_handoff, phase) = match env::args().nth(1).as_deref() {
         Some("--operator-handoff") if only_argument => (true, Phase::Checklist),
+        Some(front_by_keys::FLAG) if only_argument => (false, Phase::Checklist),
         Some("--packaged-apps") if only_argument => (false, Phase::PackagedApps),
         Some(crate::lock_order::FLAG) if only_argument => (false, Phase::LockScreen),
         Some("--raw-input-attended") if only_argument => {
@@ -441,6 +445,7 @@ fn run_approved() -> i32 {
     let Ok(mut run) = Run::prepare(operator_handoff) else {
         return 2;
     };
+    run.front_by_keys = env::args().nth(1).as_deref() == Some(front_by_keys::FLAG);
     let result = (|| -> Result<()> {
         let phase_name = match phase {
             Phase::Checklist => "checklist",
@@ -509,6 +514,7 @@ mod tests {
             log: fs::OpenOptions::new().write(true).open("NUL").unwrap(),
             failures: 0,
             operator_handoff: false,
+            front_by_keys: false,
             checkpoints: Default::default(),
             image_phase: None,
         };
