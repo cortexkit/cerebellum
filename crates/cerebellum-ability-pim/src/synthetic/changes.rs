@@ -8,6 +8,9 @@ use cerebellum_macos::ability_store::{
 
 use super::*;
 
+mod desk_places;
+pub use desk_places::ON_MY_MAC;
+
 /// Runs around the next save. It can change the contents, as another program
 /// or an account does, or make the save report this framework domain and code.
 /// It can also end the store thread, as when the helper process is killed.

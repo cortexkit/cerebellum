@@ -1,7 +1,11 @@
 //! Owner-run checks of `ck-cerebellum-pim` and `ck-cerebellum-fda` placed next to
 //! the example executable. Neither the daemon nor its journal or grant files are used.
 
-use std::{ffi::OsString, io::Write, sync::Arc};
+use std::{
+    ffi::OsString,
+    io::{BufRead, Write},
+    sync::{atomic::AtomicBool, Arc},
+};
 
 use cerebellum_ability::{mime, tokens::ScopeCheck, Platform, Token};
 use cerebellum_core::identity::{ProfileDisposition, RouteIdentity, RouteSurface, SessionKind};
@@ -25,9 +29,13 @@ use crate::{
     AcceptedBindFacts,
 };
 
+#[cfg(any(test, organizer_changes_reviewed))]
+mod changes;
+
 const PROBE_ID: &str = "macos-abilities-desk-check";
 const USAGE: &str = "usage: macos_abilities_desk_check status | cleanup-check | \
-                     (setup | choices | read) <calendar|reminders|contacts|messages|mail>";
+                     (setup | choices | read) <calendar|reminders|contacts|messages|mail> | \
+                     changes [calendar|reminders|contacts]";
 const HALF_WINDOW_MS: i64 = 46 * 24 * 60 * 60 * 1_000;
 const MAX_GETS: usize = 5;
 /// The most chats read under "All chats"; any beyond are reported unverified.
@@ -43,6 +51,8 @@ enum Arm {
     Setup(Token),
     Choices(Token),
     Read(Token),
+    /// Change items in new places, for one token or for all three.
+    Changes(Option<Token>),
     CleanupCheck,
 }
 
@@ -51,6 +61,7 @@ impl Arm {
         match args {
             [arm] if arm == "status" => Ok(Self::Status),
             [arm] if arm == "cleanup-check" => Ok(Self::CleanupCheck),
+            [arm] if arm == "changes" => Ok(Self::Changes(None)),
             [arm, token] => {
                 let name = token.to_str().ok_or(USAGE)?;
                 let token = Platform::MacOs
@@ -63,6 +74,9 @@ impl Arm {
                     Some("setup") => Ok(Self::Setup(token)),
                     Some("choices") => Ok(Self::Choices(token)),
                     Some("read") => Ok(Self::Read(token)),
+                    Some("changes") if !matches!(token, Token::Messages | Token::Mail) => {
+                        Ok(Self::Changes(Some(token)))
+                    }
                     _ => Err(USAGE),
                 }
             }
@@ -86,6 +100,8 @@ struct Driver {
     browser: BrowserPlane,
     grants: Arc<AbilityGrants>,
     facts: AcceptedBindFacts,
+    /// The person asked to stop. Only a run of changes looks at it.
+    stopped: AtomicBool,
 }
 
 #[derive(Default)]
@@ -636,6 +652,7 @@ impl Driver {
             ability,
             browser: BrowserPlane::default(),
             grants: Arc::new(AbilityGrants::in_memory()),
+            stopped: AtomicBool::new(false),
             facts: AcceptedBindFacts {
                 identity: RouteIdentity {
                     conversation_key: PROBE_ID.into(),
@@ -683,7 +700,22 @@ impl Driver {
                 line(out, format_args!("choices: {count}"))
             }
             Arm::Read(token) => self.read(token, now_ms, out).await,
+            Arm::Changes(token) => self.changes(token, now_ms, out).await,
         }
+    }
+
+    #[cfg(any(test, organizer_changes_reviewed))]
+    async fn changes(&self, token: Option<Token>, now_ms: i64, out: &mut impl Write) -> Verdict {
+        let helpers = self.ability.helpers.as_ref().ok_or("helper_unverified")?;
+        let tokens = token
+            .as_ref()
+            .map_or(&changes::TOKENS[..], std::slice::from_ref);
+        changes::run(helpers, tokens, now_ms, &self.stopped, out).await
+    }
+
+    #[cfg(not(any(test, organizer_changes_reviewed)))]
+    async fn changes(&self, _: Option<Token>, _: i64, _: &mut impl Write) -> Verdict {
+        Err("this desk build can't make changes; build it with CK_DESK_ORGANIZER_CHANGES=1")
     }
 
     async fn status(&self, cleanup: bool, out: &mut impl Write) -> Verdict {
@@ -1167,30 +1199,7 @@ impl Driver {
         let manager = helpers.for_unit(UnitKind::Fda);
         let mut scope = serde_json::Map::new();
         scope.insert(token.info().scope_key.into(), json!([id]));
-        let response = manager
-            .request(
-                Request::Call {
-                    token,
-                    op: op.into(),
-                    args,
-                    scope: Value::Object(scope),
-                },
-                Instant::now() + SOURCE_LIMIT,
-                &gate(),
-            )
-            .await
-            .map_err(|failure| match failure {
-                Failure::Unverified => "helper_unverified",
-                Failure::RevisionMismatch => "helper_revision_mismatch",
-                Failure::TimedOut => "helper_timed_out",
-                Failure::Failed => "helper_failed",
-                Failure::Stopped => "helper_stopped",
-            })?;
-        let value = match response {
-            Completion::Reply(Reply::Result { value }) => value,
-            Completion::Reply(Reply::Error { code }) => return Err(error_code_name(&code)),
-            _ => return Err("unexpected_reply"),
-        };
+        let value = helper_value(&manager, token, op, args, Value::Object(scope)).await?;
         guard.check().map_err(|error| error.code())?;
         Ok(value)
     }
@@ -1243,6 +1252,40 @@ fn gate() -> Arc<TerminalArbiter> {
         )
         .expect("fixed desk request frame"),
     ))
+}
+
+/// Send one operation straight to a helper and return the value it answers.
+async fn helper_value(
+    manager: &Manager,
+    token: Token,
+    op: &str,
+    args: Value,
+    scope: Value,
+) -> Verdict<Value> {
+    let response = manager
+        .request(
+            Request::Call {
+                token,
+                op: op.into(),
+                args,
+                scope,
+            },
+            Instant::now() + SOURCE_LIMIT,
+            &gate(),
+        )
+        .await
+        .map_err(|failure| match failure {
+            Failure::Unverified => "helper_unverified",
+            Failure::RevisionMismatch => "helper_revision_mismatch",
+            Failure::TimedOut => "helper_timed_out",
+            Failure::Failed => "helper_failed",
+            Failure::Stopped => "helper_stopped",
+        })?;
+    match response {
+        Completion::Reply(Reply::Result { value }) => Ok(value),
+        Completion::Reply(Reply::Error { code }) => Err(error_code_name(&code)),
+        _ => Err("unexpected_reply"),
+    }
 }
 
 async fn raw_status(manager: &Manager, tokens: &[Token]) -> Verdict<Vec<TokenStatus>> {
@@ -1300,12 +1343,26 @@ fn report(result: Verdict, err: &mut impl Write) -> bool {
     }
 }
 
+/// A run of changes saves to the person's stores, so ask once more.
+fn person_confirms(mut answer: impl BufRead, question: &mut impl Write) -> Verdict {
+    line(
+        question,
+        format_args!(
+            "This creates a calendar, a reminder list or a contact group on this Mac, changes \
+             test items in it and removes it again. It touches nothing else. Type yes to start:"
+        ),
+    )?;
+    let mut typed = String::new();
+    answer.read_line(&mut typed).map_err(|_| "no answer")?;
+    (typed.trim() == "yes").then_some(()).ok_or("not confirmed")
+}
+
 /// Exercise the signed macOS personal-information and Full Disk Access helpers.
 /// Failures never carry input or item data.
 #[cfg(target_os = "macos")]
 pub fn run() -> std::process::ExitCode {
     use std::{
-        io,
+        io::{self, IsTerminal},
         process::ExitCode,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -1325,6 +1382,17 @@ pub fn run() -> std::process::ExitCode {
         );
         return ExitCode::from(2);
     }
+    if matches!(arm, Arm::Changes(_)) {
+        let stdin = io::stdin().lock();
+        let confirmed = if stdin.is_terminal() {
+            person_confirms(stdin, &mut err)
+        } else {
+            Err("changes need a person at a terminal")
+        };
+        if !report(confirmed, &mut err) {
+            return ExitCode::from(2);
+        }
+    }
     let result = (|| {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1339,10 +1407,10 @@ pub fn run() -> std::process::ExitCode {
         let mut out = io::stdout().lock();
         let result = runtime.block_on(async {
             let run = driver.execute(arm, &mut out, now_ms);
-            let result = if matches!(arm, Arm::Read(_)) {
-                run_read_until_cancelled(run).await
-            } else {
-                run.await
+            let result = match arm {
+                Arm::Read(_) => run_read_until_cancelled(run).await,
+                Arm::Changes(_) => run_changes(run, &driver.stopped).await,
+                _ => run.await,
             };
             if let Some(helpers) = &driver.ability.helpers {
                 for &unit in UnitKind::for_platform(Platform::MacOs) {
@@ -1371,6 +1439,34 @@ pub fn run() -> std::process::ExitCode {
 
 #[cfg(target_os = "macos")]
 async fn run_read_until_cancelled(run: impl std::future::Future<Output = Verdict>) -> Verdict {
+    let cancelled = terminal_cancellation()?;
+    tokio::select! {
+        biased;
+        () = cancelled => Err("cancelled"),
+        result = run => result,
+    }
+}
+
+/// Dropping this run could leave a test calendar behind. A signal only asks it
+/// to stop, and it then removes what it created before it ends.
+#[cfg(target_os = "macos")]
+async fn run_changes(
+    run: impl std::future::Future<Output = Verdict>,
+    stopped: &AtomicBool,
+) -> Verdict {
+    let cancelled = terminal_cancellation()?;
+    let mut run = std::pin::pin!(run);
+    tokio::select! {
+        biased;
+        () = cancelled => stopped.store(true, std::sync::atomic::Ordering::Relaxed),
+        result = &mut run => return result,
+    }
+    run.await
+}
+
+/// Watch from now on for the signals that a terminal sends to end a program.
+#[cfg(target_os = "macos")]
+fn terminal_cancellation() -> Verdict<impl std::future::Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
 
     let listen = |kind| signal(kind).map_err(|_| "cannot watch for terminal cancellation");
@@ -1379,15 +1475,15 @@ async fn run_read_until_cancelled(run: impl std::future::Future<Output = Verdict
     let mut terminate = listen(SignalKind::terminate())?;
     let mut quit = listen(SignalKind::quit())?;
     let mut suspend = listen(SignalKind::from_raw(rustix::process::Signal::TSTP.as_raw()))?;
-    tokio::select! {
-        biased;
-        _ = interrupt.recv() => Err("cancelled"),
-        _ = hangup.recv() => Err("cancelled"),
-        _ = terminate.recv() => Err("cancelled"),
-        _ = quit.recv() => Err("cancelled"),
-        _ = suspend.recv() => Err("cancelled"),
-        result = run => result,
-    }
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = hangup.recv() => {}
+            _ = terminate.recv() => {}
+            _ = quit.recv() => {}
+            _ = suspend.recv() => {}
+        }
+    })
 }
 
 #[cfg(test)]

@@ -27,6 +27,13 @@ mod changes;
 #[cfg(all(feature = "organizer-changes", organizer_changes_reviewed))]
 pub use changes::{ContactGroup, ContactWrite};
 
+#[cfg(all(
+    feature = "organizer-changes",
+    feature = "desk-probe",
+    organizer_changes_reviewed
+))]
+mod desk_places;
+
 pub struct ContactsStore(Retained<CNContactStore>);
 
 impl ContactsStore {

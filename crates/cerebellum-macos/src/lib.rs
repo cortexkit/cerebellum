@@ -48,6 +48,10 @@ pub mod ability_store;
 pub mod apple_mail;
 #[cfg(all(target_os = "macos", feature = "file-acl"))]
 pub mod file_acl;
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+mod own_process_group;
+#[cfg(all(target_os = "macos", feature = "desk-probe"))]
+pub use own_process_group::start_own_process_group;
 // Pure Rust, so its tests run on every host.
 pub mod ax_budget;
 // The accessibility traversal is compiled for unit tests on every host, so its

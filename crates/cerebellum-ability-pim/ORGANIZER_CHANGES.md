@@ -15,7 +15,29 @@ the result with a reading from another new store. Two limits remain.
    accounts do to a saved item stays unverified, including alerts they add. A
    passing desk run is no proof for them.
 
-Smaller limits that follow from the frameworks:
+## The desk driver
+
+`scripts/desk-build-abilities.sh` builds the driver and a desk helper that can
+make changes when `CK_DESK_ORGANIZER_CHANGES=1` is set. Only the Mac's owner
+runs it, at a terminal:
+`CK_DESK_PROBE_APPROVED=1 macos_abilities_desk_check changes`, or with
+`calendar`, `reminders` or `contacts` for one of them. No test, script or CI job
+runs it.
+
+- It creates one calendar, one list and one group in an account that syncs with
+  nothing, and stops before creating anything if there is no such account.
+- The desk helper refuses to change anything outside the places and items that
+  the same process created (`src/desk.rs`). Neither program accepts the id of
+  something to change or remove.
+- It prints the name of each place before it saves it, and each id right after.
+  At the end it removes what it created. A place that also holds something else
+  stays. If a helper crashed or its answer was uncertain, a new helper knows
+  nothing about the old one's items, so the driver prints `NOT REMOVED` with
+  the name and the ids, and the owner deletes them by hand.
+
+## Smaller limits
+
+These follow from the frameworks:
 
 - A due time is written with this computer's time zone. When a clock change
   repeats an hour, a due time in the second of the two equal hours can't be

@@ -30,7 +30,7 @@ pub struct ContactWrite {
 }
 
 /// A retained group, used as the destination of a new contact.
-pub struct ContactGroup(Retained<CNGroup>);
+pub struct ContactGroup(pub(super) Retained<CNGroup>);
 
 impl ContactsStore {
     /// Fetch one group by its identifier.
@@ -116,7 +116,7 @@ impl ContactsStore {
         })
     }
 
-    fn execute(&self, request: &CNSaveRequest, author: &str) -> Result<(), SaveError> {
+    pub(super) fn execute(&self, request: &CNSaveRequest, author: &str) -> Result<(), SaveError> {
         // SAFETY: the request was built for this call, and nothing else reads
         // or changes its contacts while Contacts executes it.
         unsafe {

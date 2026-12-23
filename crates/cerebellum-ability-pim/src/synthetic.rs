@@ -19,9 +19,9 @@ use cerebellum_macos::ability_store::{
 #[cfg(organizer_changes_reviewed)]
 mod changes;
 #[cfg(organizer_changes_reviewed)]
-pub use changes::Step;
-#[cfg(organizer_changes_reviewed)]
 pub(crate) use changes::{ContactItem, EventOccurrence, ReminderItem};
+#[cfg(organizer_changes_reviewed)]
+pub use changes::{Step, ON_MY_MAC};
 
 /// Full access, as EventKit and Contacts number it.
 const GRANTED: isize = 3;

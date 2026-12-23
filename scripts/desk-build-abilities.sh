@@ -6,7 +6,11 @@ desk_build() {
   local repo="$1"
   shift
   if [ "$#" -ne 1 ] || [ -z "$1" ]; then
-    echo "usage: [CK_DESK_PIM_NO_WRITES=1] $0 <installed module directory>" >&2
+    echo "usage: [CK_DESK_PIM_NO_WRITES=1 | CK_DESK_ORGANIZER_CHANGES=1] $0 <installed module directory>" >&2
+    return 2
+  fi
+  if [ "${CK_DESK_PIM_NO_WRITES:-}" = 1 ] && [ "${CK_DESK_ORGANIZER_CHANGES:-}" = 1 ]; then
+    echo "REFUSING DESK BUILD: a helper that can't write can't make changes." >&2
     return 2
   fi
 
@@ -65,11 +69,20 @@ build_sign_place() (
   local pim=ck-cerebellum-pim fda=ck-cerebellum-fda
   local build_dir="$target_dir/$target/debug"
   local cargo_args=(--locked --profile dev --target "$target" --target-dir "$target_dir")
-  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="desk-check-only/$head" \
+  # Changes to Calendar, Reminders and Contacts items need both review keys in
+  # the driver and in the PIM helper. Without the request, both stay readers.
+  local readers="desk-check-only/$head" changes=
+  if [ "${CK_DESK_ORGANIZER_CHANGES:-}" = 1 ]; then
+    changes="desk-check-only/$head"
+  fi
+  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="$readers" \
+    CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION="$changes" \
     cargo build "${cargo_args[@]}" -p cerebellum --features desk-probe --example "$example"
   # desk-probe makes these helpers accept only the desk driver's identifier,
   # never ck-cerebellum's, so the desk pair works only with each other.
-  cargo build "${cargo_args[@]}" -p cerebellum-ability-pim --features desk-probe --bin "$pim"
+  CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION="${changes:+$readers}" \
+    CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION="$changes" \
+    cargo build "${cargo_args[@]}" -p cerebellum-ability-pim --features desk-probe --bin "$pim"
   cargo build "${cargo_args[@]}" -p cerebellum-ability-fda --features desk-probe --bin "$fda"
 
   # A shared native dependency can pull desktop frameworks into the readers
@@ -114,6 +127,14 @@ print_desk_commands() {
   printf '\nRun choices and read for each token: calendar, reminders, contacts, messages, mail.\n'
   printf 'For example (enter the container label and any requested marker at the hidden prompts):\n'
   printf '  %s choices mail\n  %s read mail\n' "$run" "$run"
+  if [ "${CK_DESK_ORGANIZER_CHANGES:-}" = 1 ]; then
+    printf '\nTry changes to items (reads and writes this Mac'"'"'s stores). It asks first, works only in\n'
+    printf 'a calendar, a list and a group that it creates in an account that syncs with nothing,\n'
+    printf 'and removes them. If it reports NOT REMOVED, delete what it names by hand:\n'
+    printf '  %s changes\n' "$run"
+    printf 'Or for one of them: calendar, reminders, contacts. For example:\n'
+    printf '  %s changes reminders\n' "$run"
+  fi
   printf '\nAfter the run, if the baseline passed, reset the desk PIM grants:\n'
   printf '  tccutil reset %s ck-cerebellum-pim\n' Calendar Reminders AddressBook
   printf '\nRemove the desk Full Disk Access grant. In System Settings > Privacy & Security >\n'
@@ -131,11 +152,16 @@ check_signing_order() (
   local root="$1/order" installed="$1/installed" stage expected rc
   local destination="$1/order-home/ck-desk/abilities-12345678"
   export HOME="$1/order-home" CHECK_LOG="$1/signing-order" REFUSE_CHECK
+  local keys="$1/review-keys" changes
+  unset CK_DESK_PIM_NO_WRITES CK_DESK_ORGANIZER_CHANGES
   mkdir -p "$root/scripts/release" "$HOME" "$installed"
   uname() { if [ "$1" = -s ]; then echo Darwin; else echo arm64; fi; }
   cargo() {
     local dir=target/desk-abilities/aarch64-apple-darwin/debug
     mkdir -p "$dir/examples"
+    printf '%s readers=%s changes=%s\n' "${!#}" \
+      "${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-}" \
+      "${CEREBELLUM_ORGANIZER_CHANGES_REVIEW_REVISION:-}" >>"$keys"
     case "$*" in
       *--example*) : >"$dir/examples/macos_abilities_desk_check" ;;
       *--bin*) : >"$dir/${!#}" ;;
@@ -185,6 +211,26 @@ SH
     fi
     printf 'ok - desk signing order: %s\n' "$stage"
   done
+
+  # The last case above left the output directory, which every build refuses.
+  for changes in '' 1; do
+    rm -rf -- "$destination"
+    : >"$keys"
+    (set -e; CK_DESK_ORGANIZER_CHANGES="$changes" build_sign_place "$root" "$installed" 12345678) >/dev/null
+    expected='macos_abilities_desk_check readers=desk-check-only/12345678 changes='
+    expected+=$'\nck-cerebellum-pim readers= changes=\nck-cerebellum-fda readers= changes='
+    if [ "$changes" = 1 ]; then
+      local both='readers=desk-check-only/12345678 changes=desk-check-only/12345678'
+      expected="macos_abilities_desk_check $both"$'\n'"ck-cerebellum-pim $both"
+      expected+=$'\nck-cerebellum-fda readers= changes='
+    fi
+    if [ "$(<"$keys")" != "$expected" ]; then
+      printf 'not ok - review keys with changes=%s:\n' "$changes" >&2
+      cat "$keys" >&2
+      return 1
+    fi
+    printf 'ok - desk review keys with changes=%s\n' "${changes:-0}"
+  done
 )
 
 desk_build_self_test() (
@@ -222,6 +268,9 @@ desk_build_self_test() (
 
   assert_refuses 2 '<installed module directory>'
   assert_refuses 2 'directory must exist' "$scratch/not installed"
+
+  CK_DESK_PIM_NO_WRITES=1 CK_DESK_ORGANIZER_CHANGES=1 \
+    assert_refuses 2 "can't write can't make changes" "$installed"
 
   touch "$test_repo/untracked"
   assert_refuses 1 'uncommitted changes' "$installed"
