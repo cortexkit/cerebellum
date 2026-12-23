@@ -2065,8 +2065,11 @@ where
                 },
             );
             if check_focus {
-                second =
-                    second.unless_focus_is_secure(self.app_state_source.clone(), grant.clone());
+                second = second.unless_focus_is_secure(
+                    self.app_state_source.clone(),
+                    grant.clone(),
+                    work.clone(),
+                );
             }
             hooks.allow_second_front(second);
         }
