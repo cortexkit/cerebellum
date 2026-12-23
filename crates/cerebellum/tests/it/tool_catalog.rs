@@ -279,6 +279,7 @@ async fn tool_views_are_advertised_and_match_catalog_pins() {
         [
             TOOL_VIEWS_CAPABILITY,
             "tool-catalog-tools/v1",
+            "tool-catalog-tools-omit/v1",
             "tool-catalog-direct/v1"
         ]
     );
@@ -700,6 +701,29 @@ async fn catalog_refuses_unknown_inputs_and_omits_disabled_browser() {
         assert_eq!(body(&refusal)["code"], "invalid_request");
         assert_eq!(body(&refusal)["detail"]["field"], "params.tools[0]");
     }
+    // Prefrontal names all three tools at once. A computer without a browser
+    // must still get the others.
+    let asked = ["browser_use", "computer_use", "ability_use"];
+    let answer = catalog(
+        &disabled,
+        json!({"params":{"tools":asked,"tools_missing":"omit"}}),
+    )
+    .await;
+    assert_eq!(answer.header.ty, FrameType::Response);
+    let answer = body(&answer);
+    let served: Vec<_> = answer["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(served.contains(&"ability_use"), "{served:?}");
+    assert!(!served.contains(&"browser_use"), "{served:?}");
+    let missing: Vec<_> = asked
+        .into_iter()
+        .filter(|name| !served.contains(name))
+        .collect();
+    assert_eq!(answer["omitted"], json!(missing));
     let refused = exchange(
         &disabled,
         9,
