@@ -100,6 +100,27 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         }
         None => None,
     };
+    // Whether the call still wants the picture: it was neither cancelled nor
+    // stopped, which a locked screen does too.
+    let active: cerebellum_computer::capture::AcquisitionFence = {
+        let cancel = plan.cancel.clone();
+        let gate = plan.gate.clone();
+        std::sync::Arc::new(move || {
+            !cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled())
+                && !gate.as_ref().is_some_and(|gate| gate.stopped())
+        })
+    };
+    // Reading whether the Dock's window over the target is transparent can
+    // take most of the time the app may be in front, so it is read here,
+    // before the front request, and again after the restore. If it can't show
+    // the target now, the app doesn't come forward at all.
+    #[cfg(target_os = "macos")]
+    if let Some(visibility) = &mut prepared_visibility {
+        if let Err(decision) = visibility.sample_before_front(&active) {
+            record_native_visibility(trace, ImageWithholding::DockWitness, decision)?;
+            return Err(ImageUnavailable::WindowCoveredMayBeStale);
+        }
+    }
     let mut captured = Err(ImageUnavailable::FrontingUnavailable);
     // Bringing the target forward changes which application has the person's
     // focus, so it is a mutation: the call's gate must still be open.
@@ -118,13 +139,8 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
     // completion, which may run after the request.
     let fence: cerebellum_computer::capture::AcquisitionFence = {
         let hooks = hooks.clone();
-        let cancel = plan.cancel.clone();
-        let gate = plan.gate.clone();
-        std::sync::Arc::new(move || {
-            hooks.picture_may_acquire()
-                && !cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled())
-                && !gate.as_ref().is_some_and(|gate| gate.stopped())
-        })
+        let active = active.clone();
+        std::sync::Arc::new(move || hooks.picture_may_acquire() && active())
     };
     trace.fronting_bound_ms.set(Some(bound));
     let bracket = driver.read_fronted(
@@ -158,11 +174,8 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                 let before_picture = || {
                     #[cfg(target_os = "macos")]
                     if let Some(visibility) = &mut prepared_visibility {
-                        let (decision, proof, dock_witness_failed) =
-                            visibility.check_before(cutoff, &fence);
+                        let (decision, proof) = visibility.check_before();
                         capture_proof = proof;
-                        let (state, decision) =
-                            super::image_freshness::map_native_visibility(Some(decision));
                         if let Some(exemption) = visibility.exemption() {
                             trace.evidence.borrow_mut().dock_overlay_exemption =
                                 Some(cerebellum_computer::app_state::DockOverlayExemption {
@@ -170,12 +183,11 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                                     sample_count: exemption.sample_count,
                                 });
                         }
-                        let stage = if dock_witness_failed {
-                            ImageWithholding::DockWitness
-                        } else {
-                            ImageWithholding::BeforeCapture
-                        };
-                        return record_visibility(trace, stage, false, (false, state, decision));
+                        return record_native_visibility(
+                            trace,
+                            ImageWithholding::BeforeCapture,
+                            decision,
+                        );
                     }
                     check_visibility(freshness, grant, trace, None, false)
                 };
@@ -214,14 +226,10 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                 let window_id = Some(pending.window.window_id.as_str());
                 #[cfg(target_os = "macos")]
                 let checked_native = if let Some(visibility) = &prepared_visibility {
-                    let (state, decision) = super::image_freshness::map_native_visibility(Some(
-                        visibility.check_after(cutoff, &fence),
-                    ));
-                    record_visibility(
+                    record_native_visibility(
                         trace,
                         ImageWithholding::AfterCapture,
-                        false,
-                        (false, state, decision),
+                        visibility.check_after(&fence),
                     )?;
                     true
                 } else {
@@ -286,6 +294,17 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         return Err(ImageUnavailable::FrontingUnavailable);
     }
     let pending = captured?;
+    // The person's app is back, so a slow sample costs them nothing. If the
+    // check in front relied on the first sample, the picture is returned only
+    // when this one agrees with it.
+    #[cfg(target_os = "macos")]
+    if let Some(visibility) = &prepared_visibility {
+        record_native_visibility(
+            trace,
+            ImageWithholding::AfterCapture,
+            visibility.sample_after_restore(&active),
+        )?;
+    }
     // The app is restored before any scaling or JPEG encoding. Encoding never
     // recaptures: pixels remain the snapshot certified while the app was visible.
     let captured = controller
@@ -342,6 +361,19 @@ fn check_visibility(
         allow_covered_repainting,
         freshness.inspect_decision(grant, window_id),
     )
+}
+
+#[cfg(target_os = "macos")]
+fn record_native_visibility(
+    trace: &ImageReadTrace,
+    stage: ImageWithholding,
+    decision: (
+        cerebellum_macos::WindowVisibility,
+        cerebellum_macos::VisibilityRule,
+    ),
+) -> Result<(), ImageUnavailable> {
+    let (state, decision) = super::image_freshness::map_native_visibility(Some(decision));
+    record_visibility(trace, stage, false, (false, state, decision))
 }
 
 fn record_visibility(

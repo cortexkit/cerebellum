@@ -32,6 +32,7 @@ const JOURNAL_FILES: &[&str] = &[
 /// Names the folder or file with saved permissions that other accounts could
 /// change until a start closed it to them. Closing removes every other trace,
 /// so without this file neither `ck doctor` nor the next start could tell.
+#[cfg(unix)]
 const WERE_OPEN_FILE: &str = "saved-permissions-were-open";
 
 /// How long the person is told. The module often restarts by itself, for
@@ -153,6 +154,7 @@ fn remember_open(root: &Path, entry: &Path) -> io::Result<()> {
 
 /// The folder or file with saved permissions that other accounts could change
 /// until one of the last starts, for as long as the person is told.
+#[cfg(unix)]
 pub(crate) fn recently_open(root: &Path) -> Option<PathBuf> {
     let marker = root.join(WERE_OPEN_FILE);
     marker.symlink_metadata().ok()?;

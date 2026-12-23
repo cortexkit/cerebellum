@@ -8,6 +8,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Works in your own Chrome when you ask it to.** With the Alfonso extension installed in Chrome, you hand a tab to a Fonso and take it back. The Fonso sees only the tabs you hand over and the tabs it opens itself.
 - **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
+- **Reads your calendar, reminders, contacts, messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
 
@@ -30,7 +31,7 @@ Other modules it works with:
 ### Let a Fonso browse in its own browser
 
 1. In Settings, choose **Automatic** under **Fonso browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
-2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
+2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
 In its own browser, a Fonso can read public pages, click ordinary buttons and follow links without asking. When signed out, it can also type and edit ordinary fields on public sites. This access is independent of any site permission. It does not apply to tabs in your Chrome.
@@ -65,7 +66,7 @@ Chrome 137 and later ignores the `--load-extension` command-line switch, so don'
 
 ### Approve a site or an app
 
-Approval cards appear in the CortexKit apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
+Approval cards appear in the Alfonso apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
 
 - **Browse:** Read pages, follow links and click ordinary buttons.
 - **Edit:** Also type and change form fields.
@@ -98,6 +99,21 @@ To save a sign-in in the Credential Vault, a Fonso can ask you to sign in once i
 
 A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval.
 
+### Let a Fonso read your calendar, reminders, contacts, messages or mail
+
+This works on macOS. Each of the five is an ability that you turn on for one Fonso at a time.
+
+1. In the Alfonso desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
+2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
+3. Press **Save** and confirm that it's you.
+4. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper program `ck-cerebellum-fda`; the app shows you where to turn it on.
+
+You can also just ask your Fonso for something in your calendar. It then sends you an approval card for the ability.
+
+A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can read, but not send, change or delete. What it reads goes to the AI model it works with, like everything else it reads.
+
+To stop it, untick the ability on the same page and save, or press **Revoke** beside it in the list **Permissions** on the page **Computers**.
+
 ### Choose background or foreground app use
 
 By default, Fonsos work in apps in the background, without bringing them to the front. Where an action needs the app in front (some shortcuts, or a picture of a covered window), the app comes forward briefly and your app comes back. On macOS this includes many menu commands: you may see the app's menu open for a moment before the command runs.
@@ -106,10 +122,10 @@ If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the fro
 
 ### Stop a Fonso
 
-- **Stop the Fonso's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
+- **Stop the Fonso's turn** in the Alfonso apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
 - **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
 - **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Fonso** group.
-- **Revoke an approval** in the CortexKit apps. Fonsos can also give up their own site approvals.
+- **Revoke an approval** in the Alfonso apps. Fonsos can also give up their own site approvals.
 
 ## Features
 
@@ -129,7 +145,7 @@ Where the platforms differ:
 - **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
 - **Mail commands on macOS** (setting up sending accounts, creating drafts and sending email) require Mail to be open. Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or `ck-cerebellum`, turn it on.
-- **Calendar, Reminders, Contacts, Messages and Mail readers** work in official release builds once a release ships with the readers' completed security review, which the release build records; until then a release has neither the readers nor their two helpers. A build from source has them only when it carries that review record, and Settings can't turn them on. The two helpers, `ck-cerebellum-pim` and `ck-cerebellum-fda`, must sit beside `ck-cerebellum`. Calendar and Reminders need macOS 14 or later. For Messages and Mail, manually add the installed `ck-cerebellum-fda` to **Full Disk Access** in System Settings > Privacy & Security, only when your release includes it. Grant it only to that helper, not to `ck-cerebellum` or `ck-cerebellum-pim`.
+- **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only; Calendar and Reminders need macOS 14 or later. Two small helper programs do the reading, `ck-cerebellum-pim` for the first three and `ck-cerebellum-fda` for Messages and Mail. They must sit beside `ck-cerebellum`, where the installer puts them. Give **Full Disk Access** (System Settings > Privacy & Security) only to `ck-cerebellum-fda`, not to `ck-cerebellum` or `ck-cerebellum-pim`. If you build from source, the readers stay off: only a release that passed their security review contains them.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The Fonso's cursor and preview**, which show where a Fonso is working, are shown on macOS only.
@@ -158,8 +174,12 @@ The switch back to the previous window is reported as restored only when one con
 Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/share` on macOS and Linux, `%LOCALAPPDATA%` on Windows, or `XDG_DATA_HOME` when that is set. It holds:
 
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
-- **Your approvals** for sites, apps and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions).
-- **Browser profiles** for your Fonsos, including signed-in sessions. Backups leave these out and include everything else listed above.
+- **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
+- **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
+- **Installed abilities**, and working records without any content: which calls were answered (48 hours), rows waiting to be shown in the conversation (at most a day; each names the action, and the site or app), and how long apps took to start and to return to the front.
+- **Browser profiles** for your Fonsos, including signed-in sessions.
+
+CortexKit's backups include the audit journals, your approvals, the notes about private content and the records of answered calls. They leave out browser profiles.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 
@@ -171,6 +191,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions.
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
 - **Each app**, for reading and acting inside it.
+- **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
 - **Bringing apps to the front** for foreground app use.
 - **Filling in a saved login** from the vault, which the vault asks you to approve.
@@ -187,7 +208,7 @@ No approval allows these:
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app. A Fonso asks you to enter those yourself, or hands you the sign-in page.
-- **The CortexKit desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
+- **The Alfonso desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits
@@ -229,7 +250,7 @@ After an unknown result, the Fonso is told to read the screen again before it re
 
 ## Settings
 
-You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
+You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 

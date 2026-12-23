@@ -15,6 +15,7 @@ const DRAG_POSTS: u64 = 3;
 /// How long the ruler may take to appear in a read after its press.
 const RULER_LIMIT: Duration = Duration::from_secs(3);
 const REPORT_BYTES: usize = 300;
+const REPORT_END_BYTES: usize = 400;
 /// After a restore that took too long, the module measures the next one only
 /// once a minute, and refuses a picture that needs the front until then. This
 /// leaves room for two such measurements.
@@ -223,6 +224,9 @@ pub(super) async fn first_picture<F: Future<Output = Value>>(
         });
         if !refusals.contains(&refusal) {
             println!("Picture refused after {:?}: {refusal}", started.elapsed());
+            for timing in cerebellum::desk_probe::take_fronting_timings() {
+                println!("{}", json!(timing.record_lines(refusals.len())));
+            }
             refusals.push(refusal);
         }
         tokio::time::sleep_until(asked + PICTURE_INTERVAL).await;
@@ -410,6 +414,24 @@ fn report_start(reply: &Value) -> Option<&str> {
     Some(&text[..end])
 }
 
+/// The last bytes of a report, whole characters only.
+fn report_end(reply: &Value) -> Option<&str> {
+    let text = reply["state_text"].as_str()?;
+    let mut start = text.len().saturating_sub(REPORT_END_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    Some(&text[start..])
+}
+
+/// Whether a report tells the agent to read again: the application was still
+/// changing, or the read after the press did not show what the press changed.
+fn says_more_may_follow(reply: &Value) -> bool {
+    reply["state_text"].as_str().is_some_and(|text| {
+        text.contains("still changing") || text.contains("read after the press did not show")
+    })
+}
+
 /// How long after `pressed` the ruler was first in a read, and which read that
 /// was: the press's own, or one of the reads that follow it at once.
 async fn ruler_first_seen<F: Future<Output = Value>>(
@@ -466,9 +488,7 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
     let ruler_in_report = ruler_element(&press).is_some();
     // The ruler can come after the reply's time is up. The reply must then say
     // that more may follow.
-    let says_more_may_follow = press["state_text"]
-        .as_str()
-        .is_some_and(|text| text.contains("still changing"));
+    let says_more_may_follow = says_more_may_follow(&press);
     let report_effect = whole_read(&press) && (ruler_in_report || says_more_may_follow);
     println!(
         "RECORD fronted_press {}",
@@ -481,7 +501,7 @@ pub(super) async fn fronted_press<F: Future<Output = Value>>(
             "ruler_in_complete_followup": full_effect,
             "followup_outcome": after["outcome"], "followup_ruler_element": ruler_element(&after),
             "press_call_ms": press_call_ms, "ruler_first_seen": first_seen,
-            "report_start": report_start(&press),
+            "report_start": report_start(&press), "report_end": report_end(&press),
         })
     );
     if front_ms.is_none() || press["outcome"] != "completed" || !full_effect {
@@ -757,6 +777,38 @@ mod tests {
             Some("x".repeat(REPORT_BYTES - 1).as_str())
         );
         assert_eq!(report_start(&json!({"state_text": "short"})), Some("short"));
+    }
+
+    #[test]
+    fn the_report_ends_with_whole_characters() {
+        let end = "x".repeat(REPORT_END_BYTES - 1);
+        assert_eq!(
+            report_end(&json!({"state_text": format!("before é{end}")})),
+            Some(end.as_str())
+        );
+        assert_eq!(report_end(&json!({"state_text": "short"})), Some("short"));
+    }
+
+    #[test]
+    fn a_report_that_asks_for_another_read_says_more_may_follow() {
+        for (text, expected) in [
+            (
+                "The application was still changing when this reply was taken.",
+                true,
+            ),
+            (
+                "The pressed element's own state changed, but the read after the press did not \
+                 show its new line. read_state to see it before acting or pressing again.\n",
+                true,
+            ),
+            ("+ el2 ruler", false),
+        ] {
+            assert_eq!(
+                says_more_may_follow(&json!({"state_text": text})),
+                expected,
+                "{text}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
