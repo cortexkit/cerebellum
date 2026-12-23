@@ -48,7 +48,20 @@ struct Moment {
     size: &'static str,
     item: &'static str,
     checked: bool,
+    help: Help,
     cut_short: bool,
+}
+
+/// The Help menu, which TextEdit rebuilds with one item more whenever it comes
+/// to the front.
+#[derive(Clone, Copy, PartialEq)]
+enum Help {
+    Before,
+    Rebuilt,
+    /// Open, with an item that says this.
+    Open(&'static str),
+    /// Open and rebuilt, with an item that says this and a new item.
+    OpenRebuilt(&'static str),
 }
 
 const CLOSED: Moment = Moment {
@@ -59,6 +72,7 @@ const CLOSED: Moment = Moment {
     size: "Small",
     item: "Show Ruler",
     checked: false,
+    help: Help::Before,
     cut_short: false,
 };
 const OPEN: Moment = Moment {
@@ -99,6 +113,22 @@ fn pressed_item(moment: Moment) -> RawElement {
     let mut ruler = item(SHOW_RULER, moment.item, moment.view_open);
     ruler.value = ElementValue::Boolean(moment.checked);
     ruler
+}
+
+fn help(help: Help, expand: bool) -> RawElement {
+    let (menu_token, open, items) = match help {
+        Help::Before => (41, false, vec![(42, "Editor Help")]),
+        Help::Rebuilt => (51, false, vec![(52, "Editor Help"), (53, "Search")]),
+        Help::Open(title) => (41, true, vec![(42, title)]),
+        Help::OpenRebuilt(title) => (51, true, vec![(52, title), (53, "Search")]),
+    };
+    let items = items
+        .into_iter()
+        .map(|(token, title)| item(token, title, open))
+        .collect();
+    let mut title = RawElement::fixture(40, "AXMenuBarItem").titled("Help");
+    title.selected = open;
+    title.with_children(vec![menu(menu_token, open, expand, items)])
 }
 
 fn tree(moment: Moment, shape: Shape, expand: bool) -> RawAppState {
@@ -156,6 +186,7 @@ fn tree(moment: Moment, shape: Shape, expand: bool) -> RawAppState {
             RawElement::fixture(2, "AXMenuBar").with_children(vec![
                 RawElement::fixture(3, "AXMenuBarItem").titled("Apple"),
                 title,
+                help(moment.help, expand),
             ]),
         ],
         focused: None,
@@ -339,6 +370,80 @@ fn a_command_is_reported_by_what_it_did_to_the_window() {
                 );
             }
         }
+    }
+}
+
+/// The application rebuilds its Help menu as it comes to the front, long before
+/// the command shows what it did.
+#[test]
+fn a_rebuilt_menu_is_neither_the_effect_nor_worth_a_word() {
+    let rebuilt = Moment {
+        help: Help::Rebuilt,
+        ..CLOSED
+    };
+    let ruler = Moment {
+        ruler: true,
+        ..rebuilt
+    };
+    for fronted in [true, false] {
+        let script = vec![OPEN, rebuilt, rebuilt, rebuilt, rebuilt, ruler];
+        let (reply, reads) = Press {
+            fronted,
+            ..Press::new(SHOW_RULER, script)
+        }
+        .reply_then_nothing(ruler);
+        assert_only_the_ruler(&reply);
+        assert_eq!(
+            reads, 7,
+            "the wait ends once the window has stopped changing"
+        );
+
+        let (reply, _) = Press {
+            fronted,
+            bound: SHORT,
+            ..Press::new(SHOW_RULER, vec![rebuilt])
+        }
+        .reply_then_nothing(rebuilt);
+        assert_eq!(text(&reply), CHANGE_UNCONFIRMED, "{reply}");
+    }
+}
+
+/// Of the other menus, a rebuilt one with the same items and one more says
+/// nothing. An item that says something else is named, but only when the
+/// window shows no change.
+#[test]
+fn what_really_changed_in_another_menu_is_named_last() {
+    let before = Moment {
+        help: Help::Open("Editor Help"),
+        ..CLOSED
+    };
+    for (help, named) in [
+        (Help::OpenRebuilt("Editor Help"), false),
+        (Help::Open("Editor Guide"), true),
+        (Help::OpenRebuilt("Editor Guide"), true),
+    ] {
+        let after = Moment { help, ..CLOSED };
+        let press = |bound, script| Press {
+            before,
+            fronted: false,
+            bound,
+            ..Press::new(SHOW_RULER, script)
+        };
+        let (reply, reads) = press(SHORT, vec![after]).reply_then_nothing(after);
+        assert!(reads > 2, "it doesn't end the wait");
+        if named {
+            assert!(text(&reply).contains("menu item Editor Guide\n"), "{reply}");
+            assert!(!text(&reply).contains(MORE_MAY_FOLLOW), "{reply}");
+        } else {
+            assert_eq!(text(&reply), CHANGE_UNCONFIRMED, "{reply}");
+        }
+
+        let ruler = Moment {
+            ruler: true,
+            ..after
+        };
+        let (reply, _) = press(LONG, vec![after, after, ruler]).reply_then_nothing(ruler);
+        assert_only_the_ruler(&reply);
     }
 }
 

@@ -450,7 +450,7 @@ fn look_record(look: &cerebellum::desk_probe::MenuLook, pressed: Instant) -> Val
     json!({
         "at_ms": millis(look.began.saturating_duration_since(pressed)),
         "took_ms": millis(look.took),
-        "differs": look.differs, "same_as_look_before": look.same_as_before,
+        "differs": look.differs, "menus_differ": look.menus_differ, "same_as_look_before": look.same_as_before,
         "ended_wait": look.ended, "elements": look.lines, "menu_open": look.menu_open,
         "item_before": look.item_before, "item_now": look.item_line,
         "differences": look.differences.iter().map(|difference| json!({

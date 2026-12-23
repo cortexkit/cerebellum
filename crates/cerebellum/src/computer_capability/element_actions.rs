@@ -1910,6 +1910,9 @@ pub(crate) enum EmptyDiff {
 pub(crate) struct SettledView {
     pub(crate) read: SessionRead,
     pub(crate) empty_diff: EmptyDiff,
+    /// The press was on a menu item, and nothing outside the menus has changed
+    /// yet.
+    pub(crate) open_wait: Option<menu_settle::OpenWait>,
 }
 
 /// Wait for an effect without moving the baseline during polling. Only the
@@ -1969,6 +1972,8 @@ pub(crate) fn settle_and_observe_view(
                 fronted: watched,
                 pressed,
                 menu,
+                menus_moved: false,
+                said_before: None,
             },
             &mut person_acted,
             effects,
@@ -2042,6 +2047,7 @@ pub(crate) fn settle_and_observe_view(
                     return Some(SettledView {
                         read: observed,
                         empty_diff,
+                        open_wait: None,
                     });
                 }
                 previous_tree = tree;
@@ -2627,6 +2633,7 @@ where
                     Some(&SettledView {
                         read: combined,
                         empty_diff,
+                        open_wait: None,
                     }),
                     &parsed.view,
                 );
