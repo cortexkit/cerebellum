@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       rehearsal:
-        description: Rehearse the release lane without release credentials or publication
+        description: Rehearse the release lane without publication. Only `signed` uses release credentials, those for macOS
         type: choice
         required: true
-        options: [linux, windows, unbound]
+        options: [linux, windows, unbound, signed]
 
 permissions:
   contents: read
@@ -27,6 +27,9 @@ env:
   # The text of the first public version has no list of changes. Every later
   # version needs .cortexkit/release-notes/v<version>.md.
   FIRST_VERSION: "0.1.0"
+  # A `signed` rehearsal signs and notarizes the macOS programs as a tag does,
+  # because nothing else shows before the tag that this works.
+  SIGN_MACOS: ${{ github.event_name == 'push' || inputs.rehearsal == 'signed' }}
 
 jobs:
   gate:
@@ -112,7 +115,7 @@ jobs:
             case "$REHEARSAL" in
               linux) CEREBELLUM_LINUX_USER_BROWSER_REVIEW_REVISION="$rehearsal_revision" ;;
               windows) CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION="$rehearsal_revision" ;;
-              unbound) ;;
+              unbound | signed) ;;
               *) echo '::error::Unknown release rehearsal'; exit 1 ;;
             esac
           fi
@@ -435,7 +438,7 @@ jobs:
           output: target/release-notices/THIRD-PARTY-NOTICES.md
 
       - name: Import Developer ID certificate
-        if: runner.os == 'macOS' && github.event_name == 'push'
+        if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 }}
           DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD }}
@@ -459,7 +462,7 @@ jobs:
             -k "$keychain_password" "$keychain_path" >/dev/null
 
       - name: Write App Store Connect API key
-        if: runner.os == 'macOS' && github.event_name == 'push'
+        if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -473,7 +476,7 @@ jobs:
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
 
       - name: Sign, notarize, and package (darwin)
-        if: runner.os == 'macOS' && github.event_name == 'push'
+        if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
@@ -501,7 +504,7 @@ jobs:
           done
 
       - name: Remove temporary macOS signing credentials
-        if: ${{ always() && runner.os == 'macOS' && github.event_name == 'push' }}
+        if: ${{ always() && runner.os == 'macOS' && env.SIGN_MACOS == 'true' }}
         shell: bash
         run: |
           rm -f "$RUNNER_TEMP/AuthKey.p8"
@@ -511,7 +514,7 @@ jobs:
 
       # The bridge verifies the appended Ed25519 trailer; it is not an Authenticode signature.
       - name: Package unsigned darwin rehearsal or Linux and Windows executables
-        if: runner.os != 'macOS' || github.event_name == 'workflow_dispatch'
+        if: runner.os != 'macOS' || env.SIGN_MACOS != 'true'
         env:
           SHIP_HOST: ${{ steps.shipped.outputs.host }}
           SHIP_READERS: ${{ steps.shipped.outputs.readers }}
@@ -644,7 +647,7 @@ jobs:
               esac
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
-                if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+                if [[ "$SIGN_MACOS" == true ]]; then
                   # Exactly the entitlements the signing step used for this binary, and an Info.plist only where it may have one.
                   if [[ -z "${app_commands:-}" ]]; then
                     app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
@@ -667,10 +670,10 @@ jobs:
                 "${signing[@]}" assert-unsigned "$image"
               fi
               if [[ "$role" == helper ]]; then
-                if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-                  bash ../scripts/release/check-helper-image.sh --unsigned "$image" "${binary##*-}"
-                else
+                if [[ "$SIGN_MACOS" == true ]]; then
                   bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
+                else
+                  bash ../scripts/release/check-helper-image.sh --unsigned "$image" "${binary##*-}"
                 fi
                 CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
                   cargo run --locked --quiet --target-dir "$RELEASE_TOOLS_TARGET" \
