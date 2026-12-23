@@ -1,3 +1,4 @@
+use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::mpsc;
 
@@ -11,6 +12,31 @@ use objc2_foundation::{
 };
 
 use super::{wait_for_access_request, AccessCompletion, AccessRequestError};
+
+/// A reference that the linker sees. Everything else here finds its classes by
+/// name at runtime, so a linker that drops unused libraries would drop these
+/// two frameworks, and then no class would be found.
+#[used]
+static KEEPS_FRAMEWORKS: Frameworks = Frameworks(
+    (&raw const EKErrorDomain).cast(),
+    (&raw const NSFoundationVersionNumber).cast(),
+);
+
+#[expect(dead_code, reason = "only the linker looks at the two addresses")]
+struct Frameworks(*const c_void, *const c_void);
+
+// SAFETY: nothing reads through these addresses.
+unsafe impl Sync for Frameworks {}
+
+#[link(name = "EventKit", kind = "framework")]
+extern "C" {
+    static EKErrorDomain: *const c_void;
+}
+
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {
+    static NSFoundationVersionNumber: f64;
+}
 
 /// Foundation's distant date sentinels, as Unix seconds.
 pub fn event_date_bounds() -> (f64, f64) {
