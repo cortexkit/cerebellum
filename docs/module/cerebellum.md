@@ -31,7 +31,7 @@ Other modules it works with:
 ### Let a Fonso browse in its own browser
 
 1. In Settings, choose **Automatic** under **Fonso browser** and restart Browser and Computer Use if you changed the setting. Install Google Chrome Stable if it isn't already installed.
-2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the CortexKit apps.
+2. Ask your Fonso to do something on a site. When it needs your approval for that site, an approval card appears in the Alfonso apps.
 3. Choose how long the approval lasts, or decline.
 
 In its own browser, a Fonso can read public pages, click ordinary buttons and follow links without asking. When signed out, it can also type and edit ordinary fields on public sites. This access is independent of any site permission. It does not apply to tabs in your Chrome.
@@ -66,7 +66,7 @@ Chrome 137 and later ignores the `--load-extension` command-line switch, so don'
 
 ### Approve a site or an app
 
-Approval cards appear in the CortexKit apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
+Approval cards appear in the Alfonso apps. A site card names the access level. The levels are the same in both browsers, but approvals for the Fonso's browser and your Chrome are separate.
 
 - **Browse:** Read pages, follow links and click ordinary buttons.
 - **Edit:** Also type and change form fields.
@@ -103,7 +103,7 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 
 This works on macOS. Each of the five is an ability that you turn on for one Fonso at a time.
 
-1. In the CortexKit desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
+1. In the Alfonso desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
 2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
 3. Press **Save** and confirm that it's you.
 4. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper program `ck-cerebellum-fda`; the app shows you where to turn it on.
@@ -122,10 +122,10 @@ If you set `/computer_use/app_use` to `foreground`, Fonsos bring apps to the fro
 
 ### Stop a Fonso
 
-- **Stop the Fonso's turn** in the CortexKit apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
+- **Stop the Fonso's turn** in the Alfonso apps. Every browser or app action still in progress is cancelled. An action that hadn't started is dropped; one that may already have had an effect is reported as unknown, and the Fonso reads again before retrying. When typing or key presses in a background app on macOS stop cleanly, the Fonso is also told how many key events were sent and whether a key may still be held.
 - **Touch the mouse or keyboard** to stop a takeover: once it sees your input it sends nothing further.
 - **Take your Chrome tab back** with the extension's toolbar button, or drag it out of the **Fonso** group.
-- **Revoke an approval** in the CortexKit apps. Fonsos can also give up their own site approvals.
+- **Revoke an approval** in the Alfonso apps. Fonsos can also give up their own site approvals.
 
 ## Features
 
@@ -208,7 +208,7 @@ No approval allows these:
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app. A Fonso asks you to enter those yourself, or hands you the sign-in page.
-- **The CortexKit desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
+- **The Alfonso desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits
@@ -250,7 +250,7 @@ After an unknown result, the Fonso is told to read the screen again before it re
 
 ## Settings
 
-You can change these settings in the Settings screen of the CortexKit desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
+You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 

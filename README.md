@@ -178,7 +178,7 @@ CortexKit is building.
 ## Installing
 
 Cerebellum is installed with the CortexKit daemon by `ck setup`. It needs a
-Chrome-family browser installed, and the CortexKit apps to answer approval
+Chrome-family browser installed, and the Alfonso apps to answer approval
 cards. To let Fonsos use your own Chrome, also install the CortexKit Chrome
 extension.
 
