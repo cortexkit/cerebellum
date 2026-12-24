@@ -819,6 +819,24 @@ mod tests {
         );
     }
 
+    /// Each of these alone can refuse typing, so none may get lost or stand in
+    /// for another one.
+    #[test]
+    fn what_a_read_left_open_about_the_focus_is_passed_on() {
+        for (focus, password_focus) in [(false, false), (true, false), (false, true)] {
+            let mut state = AxAppState {
+                roots: Vec::new(),
+                focused: None,
+                unreadable_subtrees: 0,
+                limits_hit: Default::default(),
+            };
+            state.limits_hit.focus = focus;
+            state.limits_hit.password_focus = password_focus;
+            let read = convert_state(state).limits_hit;
+            assert_eq!((read.focus, read.password_focus), (focus, password_focus));
+        }
+    }
+
     #[test]
     fn bounded_number_requires_a_retained_ax_element() {
         let target = ProcessGrant {

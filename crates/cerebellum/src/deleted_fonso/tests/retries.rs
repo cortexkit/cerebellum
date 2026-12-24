@@ -223,6 +223,99 @@ async fn sign_in_record_that_could_not_be_removed_is_removed_later_without_a_cha
     .await;
 }
 
+/// When the passes of the first hour come, in seconds.
+const FIRST_HOUR: [u64; 4] = [0, 60, 6 * 60, 36 * 60];
+
+/// The question about the Fonso gets no answer once, and the registry doesn't
+/// change again.
+#[tokio::test(start_paused = true)]
+async fn deletion_is_not_missed_when_the_question_about_it_got_no_answer() {
+    for silence in [Answer::Transport, Answer::Never] {
+        let home = Home::new().await;
+        let planes = home.start();
+        let entorhinal = Entorhinal::with_gone(false);
+        let retired = Answer::Reply(replies::retired(GONE));
+        entorhinal.resolve_about(GONE, vec![silence, retired]);
+        let (_changed, changes) = watch::channel(());
+        while_running(&planes, &entorhinal, changes, async {
+            sleep(Duration::from_secs(30)).await;
+            assert!(!planes.deleted_fonsos.has_ended(GONE));
+            // Nothing says that a Fonso was deleted, so neither does health.
+            assert!(!health_says_browser_left(&planes));
+            sleep(2 * HOUR).await;
+            assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+            sleep(24 * HOUR).await;
+            // Everything was answered then, so no further pass came by itself.
+            assert_eq!(entorhinal.count("agent.list"), 2);
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletion_is_not_missed_when_a_page_of_the_list_got_no_answer() {
+    let first_page = replies::page(&[OTHER], &[], Some("next"));
+    for unread in [
+        vec![Answer::Transport],
+        vec![Answer::Never],
+        vec![Answer::Refused("invalid_cursor")],
+        vec![first_page.clone(), Answer::Transport],
+        vec![first_page.clone(), Answer::Reply(json!({"agents": 3}))],
+        // The same cursor again.
+        vec![first_page.clone(), first_page.clone()],
+    ] {
+        let home = Home::new().await;
+        let planes = home.start();
+        let entorhinal = Entorhinal::with_gone(false);
+        let case = format!("{unread:?}");
+        entorhinal.list(unread);
+        let (_changed, changes) = watch::channel(());
+        while_running(&planes, &entorhinal, changes, async {
+            sleep(Duration::from_secs(30)).await;
+            assert!(!planes.deleted_fonsos.has_ended(GONE), "{case}");
+            assert!(!health_says_browser_left(&planes), "{case}");
+            entorhinal.list(vec![replies::page(&[OTHER], &[GONE], None)]);
+            sleep(2 * HOUR).await;
+            assert_eq!(home.files_naming(GONE), Vec::<String>::new(), "{case}");
+        })
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unanswered_questions_are_asked_again_at_the_same_times_as_leftovers_are_tried() {
+    let home = Home::new().await;
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![Answer::Transport]);
+    let (_changed, changes) = watch::channel(());
+    let start = Instant::now();
+    while_running(&planes, &entorhinal, changes, async {
+        sleep(HOUR).await;
+        assert_eq!(entorhinal.listed_after(start), FIRST_HOUR);
+        entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+        sleep(24 * HOUR).await;
+        // An answered pass ends the timer although no Fonso was deleted.
+        assert_eq!(entorhinal.listed_after(start).len(), FIRST_HOUR.len() + 1);
+    })
+    .await;
+}
+
+/// Without anything saved there is nothing that a deletion would remove.
+#[tokio::test(start_paused = true)]
+async fn unanswered_question_sets_no_timer_when_nothing_is_saved_here() {
+    let planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![Answer::Transport]);
+    let (_changed, changes) = watch::channel(());
+    let start = Instant::now();
+    while_running(&planes, &entorhinal, changes, async {
+        sleep(24 * HOUR).await;
+        assert_eq!(entorhinal.listed_after(start), [0]);
+    })
+    .await;
+}
+
 /// An earlier start knew that the Fonso is gone and stopped. Agents and
 /// Projects can't be reached for a while.
 #[tokio::test(start_paused = true)]
@@ -233,13 +326,42 @@ async fn removal_of_an_earlier_start_is_finished_when_agents_and_projects_answer
     let planes = home.start();
     let entorhinal = Entorhinal::with_gone(false);
     entorhinal.list(vec![Answer::Transport]);
+    entorhinal.resolve(Answer::Transport);
     let (_changed, changes) = watch::channel(());
     while_running(&planes, &entorhinal, changes, async {
         sleep(2 * HOUR).await;
         assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
         entorhinal.list(vec![replies::page(&[OTHER], &[GONE], None)]);
+        entorhinal.resolve(Answer::Reply(replies::retired(GONE)));
         sleep(HOUR).await;
         assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    })
+    .await;
+}
+
+/// Everything of the Fonso is gone, but not even a restart may forget that it
+/// was deleted. Nobody has to be asked again for that.
+#[tokio::test(start_paused = true)]
+async fn id_that_could_not_be_saved_is_saved_later_without_a_change() {
+    let home = Home::new().await;
+    // A folder in its place keeps the file from being written.
+    let file = home.0.join("journal").join(ENDED_FILE);
+    fs::create_dir(&file).unwrap();
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    let (_changed, changes) = watch::channel(());
+    let start = Instant::now();
+    while_running(&planes, &entorhinal, changes, async {
+        sleep(Duration::from_secs(30)).await;
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        fs::remove_dir(&file).unwrap();
+        entorhinal.list(vec![Answer::Transport]);
+        sleep(Duration::from_secs(60)).await;
+        assert!(home.start().deleted_fonsos.has_ended(GONE));
+        assert_eq!(entorhinal.count("agent.resolve"), 1);
+        entorhinal.list(vec![replies::page(&[OTHER], &[GONE], None)]);
+        sleep(24 * HOUR).await;
+        assert_eq!(entorhinal.listed_after(start), [0, 60, 6 * 60]);
     })
     .await;
 }
@@ -248,7 +370,12 @@ async fn removal_of_an_earlier_start_is_finished_when_agents_and_projects_answer
 async fn everything_that_can_be_left_leads_to_another_attempt() {
     let ended = Ended::default();
     assert!(!ended.has_something_left());
-    let leave: [fn(&mut State); 4] = [
+    ended.agents().insert(GONE);
+    assert!(ended.has_something_left(), "the id isn't saved");
+    ended.save_ended();
+    assert!(!ended.has_something_left());
+    let leave: [fn(&mut State); 5] = [
+        |state| state.unanswered = true,
         |state| state.unfinished = [GONE.to_owned()].into(),
         |state| state.browsers_left = [GONE.to_owned()].into(),
         |state| state.folders_left = true,

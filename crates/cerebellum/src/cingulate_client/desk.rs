@@ -1925,7 +1925,8 @@ impl DeskSession<'_> {
             Ok(record) => record,
             Err(error) => return (InCall::Settled(Ending::of_refusal(&error)), None),
         };
-        if website_kind(card.kind) && record.elicitation_id != card.elicitation_id {
+        // An answer to another card says nothing about this one.
+        if record.elicitation_id != card.elicitation_id {
             return (InCall::Settled(Ending::DeliveryFailed), None);
         }
         if let Some(ending) = Ending::of_record(&record, &card) {
@@ -1941,9 +1942,7 @@ impl DeskSession<'_> {
                 let proof = (card.kind == CardKind::UserBrowserSite).then_some(record);
                 return (InCall::Pending { ask_id: id.clone() }, proof);
             }
-            Ok(Detach::AlreadySettled(record))
-                if !website_kind(card.kind) || record.elicitation_id == *id =>
-            {
+            Ok(Detach::AlreadySettled(record)) if record.elicitation_id == *id => {
                 let ending = Ending::of_record(&record, card).unwrap_or(Ending::NoAnswer);
                 return (InCall::Settled(ending), Some(record));
             }

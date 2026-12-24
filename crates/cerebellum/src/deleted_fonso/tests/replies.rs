@@ -2,7 +2,7 @@
 //! of them with a different id.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -41,6 +41,9 @@ struct Script {
     resolve: Option<Answer>,
     /// Whom `agent.resolve` may be asked about, when that isn't [`GONE`].
     asked_about: Option<&'static str>,
+    /// The answers about one Fonso in order, instead of `resolve`. The last one
+    /// is given again and again.
+    about: BTreeMap<&'static str, VecDeque<Answer>>,
     calls: Vec<(&'static str, Value)>,
     /// When `agent.list` was called.
     listed_at: Vec<tokio::time::Instant>,
@@ -82,6 +85,12 @@ impl Entorhinal {
 
     pub(super) fn resolve(&self, answer: Answer) {
         self.script.lock().unwrap().resolve = Some(answer);
+    }
+
+    /// From now on the questions about `agent` have these answers.
+    pub(super) fn resolve_about(&self, agent: &'static str, answers: Vec<Answer>) {
+        let mut script = self.script.lock().unwrap();
+        script.about.insert(agent, answers.into());
     }
 
     /// `agent` was deleted, and nobody else may be asked about.
@@ -151,9 +160,18 @@ impl CatalogReadRoute for Route {
                 }
             }
             "agent.resolve" => {
-                let agent = script.asked_about.unwrap_or(GONE);
-                assert_eq!(params, json!({ "agent_id": agent }));
-                script.resolve.clone().unwrap()
+                let asked = params["agent_id"].as_str().unwrap();
+                if let Some(answers) = script.about.get_mut(asked) {
+                    if answers.len() > 1 {
+                        answers.pop_front().unwrap()
+                    } else {
+                        answers[0].clone()
+                    }
+                } else {
+                    let agent = script.asked_about.unwrap_or(GONE);
+                    assert_eq!(params, json!({ "agent_id": agent }));
+                    script.resolve.clone().unwrap()
+                }
             }
             other => panic!("unexpected call: {other}"),
         };
@@ -294,7 +312,9 @@ async fn recorded_list_has_its_two_gone_fonsos() {
             .map(|record| Answer::Reply(record["reply"]["result"].clone()))
             .collect(),
     );
-    let gone: Vec<_> = list(&entorhinal).await.gone.into_iter().collect();
+    let listed = list(&entorhinal).await;
+    assert!(listed.complete);
+    let gone: Vec<_> = listed.gone.into_iter().collect();
     assert_eq!(gone, ["agent_0000000000000703", "agent_0000000000000704"]);
     let cursor = |params: &Value| params.get("cursor").cloned();
     let asked: Vec<_> = {
@@ -306,6 +326,7 @@ async fn recorded_list_has_its_two_gone_fonsos() {
 
     // Without `include_gone`, and in every refusal, nobody is gone.
     for record in &records[3..] {
+        let answered = record["reply"].get("result").is_some();
         entorhinal.list(vec![match record["reply"].get("result") {
             Some(result) => {
                 let mut result = result.clone();
@@ -314,7 +335,9 @@ async fn recorded_list_has_its_two_gone_fonsos() {
             }
             None => Answer::Refused("invalid_request"),
         }]);
-        assert!(list(&entorhinal).await.gone.is_empty(), "{record}");
+        let listed = list(&entorhinal).await;
+        assert!(listed.gone.is_empty(), "{record}");
+        assert_eq!(listed.complete, answered, "{record}");
     }
 }
 
@@ -357,6 +380,7 @@ async fn route_that_cannot_be_opened_means_not_gone() {
     assert_eq!(fate(&Closed, GONE).await, Fate::NoAnswer);
     let listed = list(&Closed).await;
     assert!(listed.gone.is_empty() && listed.live.is_empty());
+    assert!(!listed.complete);
 }
 
 /// A reply that says two things about the status says nothing.

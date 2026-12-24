@@ -58,32 +58,41 @@ struct Resolved {
 pub(super) struct Lists {
     pub(super) live: BTreeSet<String>,
     pub(super) gone: BTreeSet<String>,
+    /// Whether every page was read. If not, a Fonso that isn't in here can be
+    /// gone all the same.
+    pub(super) complete: bool,
 }
 
 pub(super) async fn list(opener: &dyn CatalogOpener) -> Lists {
     let deadline = Instant::now() + CHECK_READ_BUDGET;
-    let Lists { mut live, mut gone } = Lists::default();
+    let mut lists = Lists::default();
     let Ok(Ok(mut route)) = timeout_at(deadline, opener.open()).await else {
-        return Lists { live, gone };
+        return lists;
     };
     let mut cursors = BTreeSet::new();
     let mut cursor = None;
     while let Some(page) = read_page(route.as_mut(), cursor.as_deref(), deadline).await {
-        live.extend(page.agents.into_iter().map(|listed| listed.agent_id));
-        gone.extend(
+        lists
+            .live
+            .extend(page.agents.into_iter().map(|listed| listed.agent_id));
+        lists.gone.extend(
             page.gone
                 .into_iter()
                 .filter(|listed| matches!(listed.gone.reason.as_str(), "deleted" | "merged"))
                 .map(|listed| listed.agent_id),
         );
-        // A cursor that comes back a second time would lead round in a circle.
         match page.next_cursor {
             Some(next) if cursors.insert(next.clone()) => cursor = Some(next),
-            _ => break,
+            // A cursor that comes back a second time would lead round in a circle.
+            Some(_) => break,
+            None => {
+                lists.complete = true;
+                break;
+            }
         }
     }
-    gone.retain(|agent| !live.contains(agent));
-    Lists { live, gone }
+    lists.gone.retain(|agent| !lists.live.contains(agent));
+    lists
 }
 
 async fn read_page(

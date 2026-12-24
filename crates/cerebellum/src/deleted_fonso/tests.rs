@@ -146,9 +146,10 @@ impl Home {
             email_rules::Store::isolated_disk(journal.join("email-rules.json"))
                 .with_ended_agents(ended());
         planes.management = Arc::new(management);
-        planes.signed_in = Arc::new(SignedInDomains::open(
-            self.0.join("browser/signed-in-domains.json"),
-        ));
+        planes.signed_in = Arc::new(
+            SignedInDomains::open(self.0.join("browser/signed-in-domains.json"))
+                .with_ended_agents(ended()),
+        );
         planes
     }
 
@@ -458,6 +459,128 @@ async fn list_that_breaks_off_is_used_as_far_as_it_came() {
     }
 }
 
+/// Both Fonsos were deleted.
+fn with_both_gone() -> Entorhinal {
+    let entorhinal = Entorhinal::default();
+    entorhinal.list(vec![replies::page(&[], &[GONE, OTHER], None)]);
+    for agent in [GONE, OTHER] {
+        let retired = Answer::Reply(replies::retired(agent));
+        entorhinal.resolve_about(agent, vec![retired]);
+    }
+    entorhinal
+}
+
+/// The removal of one Fonso can take long, and until it ends the other one must
+/// not be allowed anything either.
+#[tokio::test]
+async fn every_deleted_fonso_is_marked_before_the_first_one_is_removed() {
+    let home = Home::new().await;
+    let planes = home.start();
+    // Left by a deletion that was interrupted.
+    let folder = home.0.join(format!("browser/.deleted-{}", "0".repeat(32)));
+    cerebellum_core::private_fs::create_dir_all(&folder).unwrap();
+    let ended = Arc::clone(&planes.deleted_fonsos);
+    let grants = home.0.join("journal/agent-grants.json");
+    let (rows, still_there) = (fs::read(&grants).unwrap(), folder.clone());
+    let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let check = Arc::clone(&checked);
+    planes.deleted_fonsos.state().before_removal = Some(Box::new(move || {
+        assert!(ended.has_ended(GONE) && ended.has_ended(OTHER));
+        assert_eq!(fs::read(&grants).unwrap(), rows, "nothing is removed yet");
+        assert!(still_there.exists(), "not even an old folder");
+        check.store(true, Ordering::SeqCst);
+    }));
+    let entorhinal = with_both_gone();
+
+    sweep(&planes, &entorhinal).await;
+
+    assert!(checked.load(Ordering::SeqCst));
+    for agent in [GONE, OTHER] {
+        assert_eq!(home.files_naming(agent), Vec::<String>::new());
+    }
+    assert!(!folder.exists());
+    assert_eq!(entorhinal.count("agent.resolve"), 2);
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
+/// Whether something of it is saved here or not.
+#[tokio::test(start_paused = true)]
+async fn fonso_without_an_answer_does_not_keep_the_others_from_being_handled() {
+    let home = Home::new().await;
+    let saved = home.start();
+    let nothing_saved = crate::isolated_test_planes(&Arc::new(HealthState::new()));
+    for (case, planes) in [("saved", saved), ("nothing saved", nothing_saved)] {
+        for silence in [Answer::Transport, Answer::Never] {
+            let entorhinal = with_both_gone();
+            // This one is asked about first.
+            entorhinal.resolve_about(GONE, vec![silence]);
+            sweep(&planes, &entorhinal).await;
+            assert!(planes.deleted_fonsos.has_ended(OTHER), "{case}");
+            assert!(!planes.deleted_fonsos.has_ended(GONE), "{case}");
+        }
+    }
+    assert_eq!(home.files_naming(OTHER), Vec::<String>::new());
+    assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+}
+
+/// A wrong removal can't be undone. Here the question about the other Fonso
+/// takes so long that the answer about this one is old when its removal comes.
+#[tokio::test(start_paused = true)]
+async fn answer_that_got_old_is_asked_for_again_right_before_the_removal() {
+    for (again, removed) in [
+        (Answer::Reply(replies::retired(GONE)), true),
+        (Answer::Reply(replies::live(GONE)), false),
+        (Answer::Transport, false),
+    ] {
+        let home = Home::new().await;
+        let planes = home.start();
+        let entorhinal = with_both_gone();
+        let retired = Answer::Reply(replies::retired(GONE));
+        entorhinal.resolve_about(GONE, vec![retired, again.clone()]);
+        entorhinal.resolve_about(OTHER, vec![Answer::Never]);
+        sweep(&planes, &entorhinal).await;
+        assert_eq!(home.files_naming(GONE).is_empty(), removed, "{again:?}");
+        assert_eq!(entorhinal.count("agent.resolve"), 3);
+        // Without an answer it stays marked, and the next pass goes on.
+        let ended = &planes.deleted_fonsos;
+        assert_eq!(
+            ended.has_ended(GONE),
+            !matches!(&again, Answer::Reply(_)) || removed
+        );
+        assert!(ended.has_something_left(), "the other one is unanswered");
+    }
+}
+
+/// Agents and Projects may drop old entries from its list. The rest of a Fonso
+/// that is known to be gone must not stay for good then.
+#[tokio::test(start_paused = true)]
+async fn known_deleted_fonso_is_removed_although_the_list_names_it_no_more() {
+    let home = Home::new().await;
+    let others = home.all_of(OTHER);
+    home.start().deleted_fonsos.remember(GONE);
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[OTHER], &[], None)]);
+    let rows = home.all_of(GONE);
+    for (case, answer) in replies::not_gone() {
+        // A plain "live" gives it back what it had, in a test of its own.
+        if case == "live" {
+            continue;
+        }
+        entorhinal.resolve(answer);
+        sweep(&planes, &entorhinal).await;
+        assert_eq!(home.all_of(GONE), rows, "{case}");
+        assert!(planes.deleted_fonsos.has_ended(GONE), "{case}");
+        assert!(planes.deleted_fonsos.has_something_left(), "{case}");
+    }
+
+    entorhinal.resolve(Answer::Reply(replies::retired(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
 /// Without the person's data nothing is saved, but a session that outlives its
 /// Fonso is still told no in this run.
 #[tokio::test]
@@ -468,6 +591,13 @@ async fn deleted_fonso_is_known_although_no_file_names_one() {
         sweep(&planes, &entorhinal).await;
         assert!(planes.deleted_fonsos.has_ended(GONE));
         assert!(!planes.deleted_fonsos.has_ended(OTHER));
+        let record = |agent| {
+            planes
+                .signed_in
+                .record(agent, "default", "https://example.com")
+        };
+        assert!(record(GONE).is_err());
+        assert!(record(OTHER).is_ok());
     }
     assert_eq!(entorhinal.count("agent.list"), 2);
     assert_eq!(entorhinal.count("agent.resolve"), 1);
