@@ -56,7 +56,7 @@ done
 stage() {
   HOME="$scratch/home" PATH="$scratch/bin:$PATH" CARGO_TARGET_DIR="$scratch/earlier" \
     XDG_DATA_HOME="$scratch/data" FORMAT_VERSIONS_BIN="$scratch/bin/ambient-format-versions" \
-    bash scripts/stage.sh
+    bash scripts/stage.sh "$@"
 }
 
 printf '{"version":1,"floors":{"fixture":2}}\n' > "$scratch/data/format-floor.json"
@@ -90,4 +90,53 @@ for driver in '' agent_5ca1ab1e; do
   fi
 done
 echo 'Stage review copy driver: passed on when named, absent otherwise'
+
+# A build from another Mac: nothing is compiled, and only its own commit counts.
+prebuilt="$scratch/prebuilt"
+mkdir -p "$prebuilt/release" "$prebuilt/tools"
+for binary in ck-cerebellum ck-cerebellum-native-host; do
+  printf '#!/bin/sh\n# prebuilt %s\n' "$binary" > "$prebuilt/release/$binary"
+  chmod +x "$prebuilt/release/$binary"
+done
+cat > "$prebuilt/tools/format_versions" <<'EOF'
+#!/usr/bin/env bash
+printf '{"supported":{"fixture":1},"floor_paths":{"fixture":"%s/format-floor.json"}}\n' "$XDG_DATA_HOME"
+EOF
+chmod +x "$prebuilt/tools/format_versions"
+echo agent_5ca1ab1e > "$prebuilt/review-copy-driver"
+printf '#!/bin/sh\necho compiled >&2; exit 43\n' > "$scratch/bin/cargo"
+chmod +x "$scratch/bin/cargo"
+rm -rf "$scratch/home/ck-stage"
+
+for commit in '' "$(printf '0%.0s' {1..40})"; do
+  [[ -z $commit ]] || echo "$commit" > "$prebuilt/commit"
+  output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+  if [[ $status != 1 || $output != *"isn't a complete build of"* || -e $scratch/home/ck-stage ]]; then
+    printf 'stage took a build without its commit (exit %s):\n%s\n' "$status" "$output" >&2
+    exit 1
+  fi
+done
+
+git rev-parse HEAD > "$prebuilt/commit"
+printf '{"version":1,"floors":{"fixture":2}}\n' > "$scratch/data/format-floor.json"
+output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+if [[ $status != 1 || $output != *'fixture: on disk at version 2, this build reads up to 1'* ]]; then
+  printf 'stage did not check the floor of a prebuilt build (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+rm "$scratch/data/format-floor.json"
+
+output=$(CEREBELLUM_REVIEW_COPY_DRIVER=agent_0ddba11 stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+if [[ $status != 1 || $output != *"name the review copy's driver to build-for-stage.sh"* ]]; then
+  printf 'stage took a driver that the build cannot know (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+
+output=$(stage --prebuilt "$prebuilt" 2>&1) && status=0 || status=$?
+staged=("$scratch/home/ck-stage"/cerebellum-*/ck-cerebellum)
+if [[ $status != 42 || ${#staged[@]} != 1 || $(<"${staged[0]}") != *'prebuilt ck-cerebellum' ]]; then
+  printf 'stage did not copy the prebuilt programs (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+echo 'Stage prebuilt: takes the build of its own commit only, and compiles nothing'
 finished=1

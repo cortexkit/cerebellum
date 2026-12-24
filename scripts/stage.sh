@@ -26,6 +26,9 @@
 #   CEREBELLUM_REVIEW_COPY_DRIVER=agent_<hex digits> scripts/stage.sh
 # Without it the staged build refuses the review copy to every agent, as a
 # public release always does.
+#
+# scripts/stage.sh --prebuilt <directory> compiles nothing here: it takes what
+# scripts/build-for-stage.sh made from the same commit on another Mac.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -92,6 +95,18 @@ if [ "${1:-}" = "--check-hardening-only" ]; then
 fi
 
 HEAD_REV="$(git rev-parse HEAD)"
+
+PREBUILT=
+if [ "${1:-}" = "--prebuilt" ] && [ "$#" -eq 2 ]; then
+  PREBUILT="$2"
+  if [[ "$PREBUILT" != /* ]] || [ "$(cat -- "$PREBUILT/commit" 2>/dev/null)" != "$HEAD_REV" ]; then
+    echo "REFUSING TO STAGE: $PREBUILT isn't a complete build of $HEAD_REV." >&2
+    exit 1
+  fi
+elif [ "$#" -ne 0 ]; then
+  echo "usage: $0 [--prebuilt <absolute path>] | --check-hardening-only <binary> [options]" >&2
+  exit 2
+fi
 STAGE="$HOME/ck-stage/cerebellum-$(date -u +%Y%m%dT%H%M%SZ)"
 
 # The fleet identity on this host, from the Apple Developer account. The
@@ -145,23 +160,39 @@ stage_tmp="$(mktemp -d)"
 source scripts/lib/fail-closed-exit.sh
 trap 'fail_closed_exit rm -rf "$stage_tmp"' EXIT
 FORMAT_VERSIONS="$stage_tmp/format-versions.json"
-release_build --check-format-floor "$FORMAT_VERSIONS" "${XDG_DATA_HOME:-}"
+if [ -n "$PREBUILT" ]; then
+  format_report="$(XDG_DATA_HOME="${XDG_DATA_HOME:-}" "$PREBUILT/tools/format_versions")"
+  printf '%s\n' "$format_report" | scripts/lib/format-floor-gate.sh "$FORMAT_VERSIONS"
+else
+  release_build --check-format-floor "$FORMAT_VERSIONS" "${XDG_DATA_HOME:-}"
+fi
 
 # Unfiltered and unpiped: this script's refusals must reach the terminal. The
 # fleet lost a refusal twice by sending it through a filter whose exit code
 # replaced the script's.
-RELEASE_DIR="$stage_tmp/release"
-mkdir -- "$RELEASE_DIR"
-# release_build drops this variable from the environment, so it is passed on
-# as an argument. No other script does this.
 REVIEW_COPY_DRIVER="${CEREBELLUM_REVIEW_COPY_DRIVER:-}"
-driver_args=()
-if [ -n "$REVIEW_COPY_DRIVER" ]; then
-  driver_args=(--review-copy-driver "$REVIEW_COPY_DRIVER")
+if [ -n "$PREBUILT" ]; then
+  # The driver is compiled in, so only the build can have named it.
+  if [ -n "$REVIEW_COPY_DRIVER" ]; then
+    echo "REFUSING TO STAGE: name the review copy's driver to build-for-stage.sh." >&2
+    exit 1
+  fi
+  REVIEW_COPY_DRIVER="$(cat -- "$PREBUILT/review-copy-driver")"
+  RELEASE_DIR="$PREBUILT/release"
+else
+  RELEASE_DIR="$stage_tmp/release"
+  mkdir -- "$RELEASE_DIR"
+  # release_build drops the variable from the environment, so it is passed on
+  # as an argument.
+  driver_args=()
+  if [ -n "$REVIEW_COPY_DRIVER" ]; then
+    driver_args=(--review-copy-driver "$REVIEW_COPY_DRIVER")
+  fi
+  release_build --output-dir "$RELEASE_DIR" ${driver_args[@]+"${driver_args[@]}"}
 fi
-release_build --output-dir "$RELEASE_DIR" ${driver_args[@]+"${driver_args[@]}"}
 
-# Only the successful release build can populate this invocation's directory.
+# Only a finished build fills this directory, and the checks below ask the
+# programs themselves which commit they are.
 for binary in "${BINARIES[@]}"; do
   if [ ! -f "$RELEASE_DIR/$binary" ] || [ ! -x "$RELEASE_DIR/$binary" ]; then
     echo "REFUSING TO STAGE: missing executable $RELEASE_DIR/$binary." >&2
@@ -341,9 +372,14 @@ for binary in ${HELPERS[@]+"${HELPERS[@]}"}; do
   ./scripts/release/check-helper-image.sh "$STAGE/$binary" "${binary##*-}"
   dev_name="ckdev-${binary#ck-}"
   ln "$STAGE/$binary" "$STAGE/$dev_name"
-  CARGO_BUILD_BUILD_DIR="$stage_tmp/tools-target" \
-    cargo run --locked --quiet --target-dir "$stage_tmp/tools-target" \
-      -p cerebellum --example ability_helper_hello -- "$STAGE/$dev_name" "$HEAD_REV" || {
+  if [ -n "$PREBUILT" ]; then
+    hello=("$PREBUILT/tools/ability_helper_hello")
+  else
+    hello=(env CARGO_BUILD_BUILD_DIR="$stage_tmp/tools-target"
+      cargo run --locked --quiet --target-dir "$stage_tmp/tools-target"
+      -p cerebellum --example ability_helper_hello --)
+  fi
+  "${hello[@]}" "$STAGE/$dev_name" "$HEAD_REV" || {
     rm -rf "$STAGE"
     exit 1
   }
