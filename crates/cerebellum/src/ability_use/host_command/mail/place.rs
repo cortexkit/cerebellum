@@ -9,7 +9,7 @@ use std::{collections::HashSet, time::Duration};
 
 use cerebellum_ability::package::mail_address_texts as texts;
 
-use super::{Adapter, Budget, MailError, Refusal};
+use super::{Adapter, Budget, DraftHead, MailDraft, MailError, Refusal};
 
 /// Event time for listing the drafts before the reply is made.
 pub(super) const BEFORE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -30,43 +30,53 @@ impl Drafts {
             .map_err(|error| mail.refusal(budget.deadline, error))
     }
 
-    /// Look for `text` in the drafts that weren't there before, until one begins
-    /// with it.
+    /// Look for the reply in the drafts that weren't there before, until one begins
+    /// with its text.
     ///
-    /// Nothing says which new draft is ours: the person can save one at the same
-    /// time, and one can arrive from another device. So a draft without the text
-    /// decides nothing, and one that holds it further down only once all the
-    /// others were read.
+    /// Nothing says which new draft is ours: the person can save one at the same time,
+    /// one can arrive from another device, and Mail can give an old one a new number.
+    /// So only those with our subject and recipients count. More than one can have
+    /// them, and then each has to begin with the text.
     pub(super) fn check_new<A: Adapter>(
         &self,
         mail: &mut A,
         budget: &mut Budget,
         left: Duration,
-        text: &str,
+        draft: &MailDraft,
         check: &impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
-        let text = without_white_space(text);
+        let text = without_white_space(draft.body());
         let mut left = left.min(CHECK_TIMEOUT);
-        let mut read = HashSet::new();
-        let mut below = false;
+        // Those that say nothing about the reply.
+        let mut others = HashSet::new();
         loop {
             check()?;
             let listed = budget.event_in(&mut left, Duration::ZERO, |time| mail.drafts(time));
             let mut failed = listed.as_ref().err().copied();
+            let (mut found, mut unfinished) = (false, false);
             for number in listed.unwrap_or_default() {
-                if self.0.contains(&number) || read.contains(&number) {
+                if self.0.contains(&number) || others.contains(&number) {
                     continue;
                 }
-                let content = budget.event_in(&mut left, Duration::ZERO, |time| {
-                    mail.draft_text(time, number)
+                let read = budget.event_in(&mut left, Duration::ZERO, |time| {
+                    mail.draft_head(time, number)
                 });
-                match content.map(|content| place(&text, &content)) {
-                    Ok(Place::Start) => return Ok(()),
+                let read = read.and_then(|head| {
+                    if !is_ours(&head, draft) {
+                        return Ok(Place::Nowhere);
+                    }
+                    let content = budget.event_in(&mut left, Duration::ZERO, |time| {
+                        mail.draft_text(time, number)
+                    });
+                    Ok(place(&text, &content?))
+                });
+                match read {
+                    Ok(Place::Start) => found = true,
+                    Ok(Place::Below) => return Err(below_original()),
                     // Mail may not have its text yet, so it is read again.
-                    Ok(Place::NoContent) => {}
-                    Ok(place) => {
-                        below |= place == Place::Below;
-                        read.insert(number);
+                    Ok(Place::NoContent) => unfinished = true,
+                    Ok(Place::Nowhere) => {
+                        others.insert(number);
                     }
                     Err(error) => {
                         failed.get_or_insert(error);
@@ -81,18 +91,13 @@ impl Drafts {
             {
                 return Err(error.refusal());
             }
-            if below && failed.is_none() {
-                return Err(below_original());
+            // A draft that can't be read yet can be the one with the text below.
+            if found && !unfinished && failed.is_none() {
+                return Ok(());
             }
             if left <= BETWEEN_LOOKS {
                 let silent = failed.and_then(|error| mail.restart_needed(budget.deadline, error));
-                return Err(silent.unwrap_or_else(|| {
-                    if below {
-                        below_original()
-                    } else {
-                        not_checked()
-                    }
-                }));
+                return Err(silent.unwrap_or_else(not_checked));
             }
             // This runs on a thread for blocking work. The wait counts as event
             // time, which the reserves for the events after it rely on.
@@ -101,6 +106,18 @@ impl Drafts {
             budget.remaining = budget.remaining.saturating_sub(BETWEEN_LOOKS);
         }
     }
+}
+
+/// Whether a draft in Mail has the subject and the recipients of ours. Mail may write
+/// the spaces of a subject in another way than they were given.
+fn is_ours(head: &DraftHead, ours: &MailDraft) -> bool {
+    without_white_space(&head.subject) == without_white_space(ours.subject())
+        && head.to.len() == ours.to().len()
+        && head
+            .to
+            .iter()
+            .zip(ours.to())
+            .all(|(actual, wanted)| actual.eq_ignore_ascii_case(wanted))
 }
 
 fn below_original() -> Refusal {
@@ -139,6 +156,30 @@ fn place(text: &str, content: &str) -> Place {
         Some(0) => Place::Start,
         Some(_) => Place::Below,
         None => Place::Nowhere,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_draft_is_ours_by_its_subject_and_all_its_recipients() {
+    let ours = MailDraft::new(None, &["Wera@example.com"], "Re: Two words", "b").unwrap();
+    for (subject, to, expected) in [
+        ("Re: Two words", &["Wera@example.com"][..], true),
+        ("Re:  Two\u{a0}words", &["wera@EXAMPLE.com"], true),
+        ("Two words", &["Wera@example.com"], false),
+        ("Re: Two words", &["ada@example.com"], false),
+        (
+            "Re: Two words",
+            &["Wera@example.com", "ada@example.com"],
+            false,
+        ),
+        ("Re: Two words", &[], false),
+    ] {
+        let head = DraftHead {
+            subject: subject.into(),
+            to: to.iter().map(|to| (*to).into()).collect(),
+        };
+        assert_eq!(is_ours(&head, &ours), expected, "{subject:?} {to:?}");
     }
 }
 

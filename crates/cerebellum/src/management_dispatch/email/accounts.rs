@@ -50,19 +50,26 @@ pub(super) fn check_reviewed(
 // control Mail. Only the person's own settings pages get here, never a Fonso, an
 // automation or another program (`ability_access::admits_settings_write`). They can
 // be on a paired phone or another computer, though, and then the question is on this
-// computer, where maybe nobody sits.
+// computer, where maybe nobody sits. So the caller says whether macOS may ask.
 //
 // Holding the verified process generation across confirmation prevents a
 // restarted Mail process from being chosen for the second account reading.
-#[derive(Default)]
 pub(super) struct Reader {
+    /// If not, macOS refuses the reading instead of asking.
+    #[cfg_attr(
+        not(any(test, target_os = "macos")),
+        allow(dead_code, reason = "only macOS asks")
+    )]
+    may_ask: bool,
     #[cfg(target_os = "macos")]
     process: Option<cerebellum_macos::apple_mail::MailProcess>,
 }
 
 #[cfg(test)]
 pub(super) type TestRead = std::sync::Arc<
-    dyn Fn() -> crate::login_capture::vault::BoxFuture<
+    dyn Fn(
+            bool,
+        ) -> crate::login_capture::vault::BoxFuture<
             'static,
             Result<Vec<MailAccount>, &'static str>,
         > + Send
@@ -70,6 +77,14 @@ pub(super) type TestRead = std::sync::Arc<
 >;
 
 impl Reader {
+    pub(super) fn which_may_ask(may_ask: bool) -> Self {
+        Self {
+            may_ask,
+            #[cfg(target_os = "macos")]
+            process: None,
+        }
+    }
+
     pub(super) async fn read(
         &mut self,
         _planes: &Planes,
@@ -77,7 +92,7 @@ impl Reader {
     ) -> Result<Vec<MailAccount>, &'static str> {
         #[cfg(test)]
         if let Some(read) = &_planes.management.email_fixture.read {
-            return read().await.map(eligible);
+            return read(self.may_ask).await.map(eligible);
         }
         self.production(deadline).await
     }
@@ -96,12 +111,17 @@ impl Reader {
         if cfg!(test) {
             return Err("route_not_reviewed");
         }
-        let process = self.process;
+        let (process, may_ask) = (self.process, self.may_ask);
         let (process, accounts) = tokio::task::spawn_blocking(move || {
             let deadline = deadline.into_std();
             let process = match process {
                 Some(process) => process,
                 None => MailProcess::running(deadline)?,
+            };
+            let process = if may_ask {
+                process
+            } else {
+                process.never_asking()
             };
             let accounts = process.accounts(&mut EventWindow::new(deadline, ACCOUNTS_TIMEOUT))?;
             Ok((process, accounts))

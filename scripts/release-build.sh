@@ -575,7 +575,9 @@ if [[ $'\n'$cargo_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* 
   exit 1
 fi
 
-worktree_status=$(git status --porcelain --untracked-files=all --ignore-submodules=none)
+# A local setting must not decide what the tree holds: a program named as fsmonitor
+# says which files changed, and a replaced commit shows another tree.
+worktree_status=$(git --no-replace-objects -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then
   echo 'error: release builds require a clean Git worktree.' >&2
   exit 1

@@ -316,7 +316,9 @@ fn rejects_control_and_bidi_characters_without_echoing_text() {
     for c in ['\n', '\t', '\u{2028}', '\u{2029}'] {
         let text = format!("{PRIVATE}{c}");
         refused(text_request(&text, "b"), "/subject", TextControl);
-        assert_eq!(accepted(text_request("s", &text)).body(), text);
+        let kept = if c == '\t' { '\t' } else { '\n' };
+        let expected = format!("{PRIVATE}{kept}");
+        assert_eq!(accepted(text_request("s", &text)).body(), expected);
     }
 }
 
@@ -344,7 +346,7 @@ fn ordinary_greetings_and_composed_emoji_are_accepted() {
         // Burmese for "to hope" and "to reduce", with five marks in a row.
         "မျှော်လင့်ပါတယ်။ လျှော့ပါ။",
         // French and German numbers and signs, and Japanese names.
-        "Déjà\u{a0}? 1\u{202f}250,00\u{a0}€ «\u{a0}oui\u{a0}» ❤\u{fe0f}\u{a0}!",
+        "Déjà\u{a0}? 1 250,00\u{a0}€ «\u{a0}oui\u{a0}» ❤\u{fe0f}\u{a0}!",
         "\u{3000}山田\u{3000}太郎 様",
         // Families, a couple, jobs, skin tones, flags, keycaps, and signs that
         // are a text or an emoji.
@@ -411,6 +413,8 @@ fn text_that_the_person_cannot_see_is_refused() {
         "x\u{200b}ครับ",
         "๑\u{200b}ครับ",
         "日\u{200b}本",
+        // Between a letter and its own vowel sign no line can break.
+        "ก\u{200b}\u{e34}",
         // The parts of a flag that aren't a flag, one letter in capitals, the
         // code of Texas, tags behind a complete flag, and behind another emoji.
         "🏴\u{e0067}\u{e007f}",
@@ -505,6 +509,43 @@ fn a_blank_of_another_kind_stands_alone_between_two_characters() {
     assert!(subject("a\u{a0}b"));
     for text in ["a\u{2003}b", "a\u{a0} b", "a\u{a0}", "a   ", "a\tb"] {
         assert!(!subject(text), "{text:?}");
+    }
+}
+
+/// Nobody sees which of them stands between two words, so a letter could carry data in
+/// them. The card, the message and the comparison all use this text.
+#[test]
+fn blanks_and_line_breaks_that_look_like_the_usual_ones_become_them() {
+    let made = |subject: &str, body: &str| {
+        let draft = MailDraft::new(None, &["ada@example.com"], subject, body).unwrap();
+        (draft.subject().to_owned(), draft.body().to_owned())
+    };
+    for blank in ["\u{a0}", "\u{202f}"] {
+        for (text, expected) in [
+            // Between letters, digits, and a letter with a mark of its own.
+            (format!("a{blank}b"), "a b".to_owned()),
+            (format!("1{blank}250"), "1 250".into()),
+            (format!("e\u{301}{blank}日{blank}2"), "e\u{301} 日 2".into()),
+            // Beside a sign, which stays on the line of its word.
+            (format!("Déjà{blank}?"), format!("Déjà{blank}?")),
+            (
+                format!("«{blank}oui{blank}»"),
+                format!("«{blank}oui{blank}»"),
+            ),
+            (
+                format!("5{blank}€ §{blank}7"),
+                format!("5{blank}€ §{blank}7"),
+            ),
+        ] {
+            let both = (expected.clone(), expected);
+            assert_eq!(made(&text, &text), both, "{text:?}");
+        }
+    }
+    let (_, body) = made("s", "a\u{2028}b \u{2029}\n\tc\u{2029}");
+    assert_eq!(body, "a\nb \n\n\tc\n");
+    // The text is refused by the same rules as before.
+    for refused in ["a\u{a0}\u{a0}b", "a\u{a0}", "a\u{a0} b"] {
+        assert!(MailDraft::new(None, &["ada@example.com"], "s", refused).is_err());
     }
 }
 

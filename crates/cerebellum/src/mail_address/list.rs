@@ -9,12 +9,16 @@ use super::{
     page::{Direction, Entry, Page, PageQuery},
     reads::{mail, Reader},
     visible::{details, is_visible, ReadError},
-    MailKey, SourceError,
+    Found, MailKey, SourceError,
 };
 
 /// A page takes one question for its mails and at least one for the details of
 /// those that match.
 const PAGE_QUESTIONS: u32 = 2;
+/// The most mails in one question for their details. Its answer is lost as a whole
+/// when it runs out of time. With more of them, a row of mails that Mail is a bit slow
+/// about could keep every call at the same place.
+const MOST_DETAILS: usize = 5;
 
 /// One reply's items. `next_cursor` is left out only when no older mail is
 /// left, so a reply with few or no items can still have one.
@@ -23,8 +27,9 @@ const PAGE_QUESTIONS: u32 = 2;
 /// up to there. Else a mail that Mail can't tell about would keep the Fonso from
 /// everything in front of it too.
 ///
-/// `skipped` is how many mails this call passed over because Mail didn't answer
-/// about them. Without it a mail would be missing and nobody would know.
+/// `skipped` is how many mails this call passed over although an inbox lists them,
+/// because Mail didn't tell about them. Without it a mail would be missing and nobody
+/// would know.
 pub(super) async fn list(
     reader: &Reader<'_>,
     cursor: Option<&str>,
@@ -41,7 +46,6 @@ pub(super) async fn list(
     reader.check_state_or_ask().await?;
     let mut items = Items::new(limit);
     let mut looked_at = 0;
-    let mut skipped = 0;
     loop {
         let query = PageQuery {
             direction: Direction::NewestFirst,
@@ -55,10 +59,10 @@ pub(super) async fn list(
             Err(error) => (false, Some(error)),
             Ok(page) => {
                 let (processed, failure) = take_matches(reader, &page, &mut items).await;
-                skipped += page.passed_over(processed);
+                items.skipped += page.unreadable(processed);
                 let progress = page.progress(processed)?;
                 if progress.end {
-                    return Ok(finished(items, skipped));
+                    return Ok(finished(items));
                 }
                 after = progress.position;
                 looked_at += page.looked_at();
@@ -72,17 +76,17 @@ pub(super) async fn list(
             // Every stop is behind a mail with a position or behind a whole
             // page. Without a position the next call would start all over.
             let after = after.ok_or(SourceError::Internal)?;
-            let mut reply = finished(items, skipped);
+            let mut reply = finished(items);
             reply["next_cursor"] = json!(cursors.make(&reader.grant, after, Instant::now()));
             return Ok(reply);
         }
     }
 }
 
-fn finished(items: Items, skipped: usize) -> Value {
+fn finished(items: Items) -> Value {
     let mut reply = json!({"items": items.taken});
-    if skipped > 0 {
-        reply["skipped"] = json!(skipped);
+    if items.skipped > 0 {
+        reply["skipped"] = json!(items.skipped);
     }
     reply
 }
@@ -112,8 +116,6 @@ async fn take_matches(
             return (place, None);
         }
         if found.is_empty() {
-            // Only mails that went away since the page was read leave room for
-            // a second question about the same page.
             if asked && !reader.has_time_for(1) {
                 return (place, None);
             }
@@ -121,7 +123,7 @@ async fn take_matches(
             let keys: Vec<_> = entries[place..]
                 .iter()
                 .filter_map(matching)
-                .take(items.room())
+                .take(items.room().min(MOST_DETAILS))
                 .collect();
             let deadline = reader.next_question();
             found = match details(reader.worker, reader.address, &keys, deadline).await {
@@ -129,10 +131,14 @@ async fn take_matches(
                 Err(error) => return (place, Some(error)),
             };
         }
-        if let Some(found) = found.pop_front().flatten() {
-            if !items.take(mail(found.id, found.mail).into()) {
-                return (place, None);
+        match found.pop_front() {
+            Some(Found::Mail(found)) => {
+                if !items.take(mail(found.id, found.mail).into()) {
+                    return (place, None);
+                }
             }
+            Some(Found::Unreadable) => items.skipped += 1,
+            Some(Found::Gone) | None => {}
         }
     }
     (entries.len(), None)
@@ -144,6 +150,8 @@ struct Items {
     limit: usize,
     /// The size of `taken` as a JSON array.
     bytes: usize,
+    /// The mails that this call passed although Mail didn't tell about them.
+    skipped: usize,
 }
 
 impl Items {
@@ -152,6 +160,7 @@ impl Items {
             taken: Vec::new(),
             limit,
             bytes: "[]".len(),
+            skipped: 0,
         }
     }
 

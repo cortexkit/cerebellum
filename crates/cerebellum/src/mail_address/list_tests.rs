@@ -407,11 +407,79 @@ async fn mails_that_were_passed_over_are_counted_once_over_all_replies() {
             replies.iter().flat_map(dates).collect::<Vec<_>>(),
             [4, 2, 1]
         );
-        let skipped = replies.iter().map(|reply| match reply.get("skipped") {
-            Some(skipped) => skipped.as_u64().filter(|skipped| *skipped > 0).unwrap(),
-            None => 0,
-        });
-        assert_eq!(skipped.sum::<u64>(), 3, "{replies:?}");
+        assert_eq!(skipped(&replies).iter().sum::<u64>(), 3, "{replies:?}");
         assert_eq!(replies[0]["skipped"], in_the_first);
     }
+}
+
+/// How many mails each reply says it passed over.
+fn skipped(replies: &[Value]) -> Vec<u64> {
+    let skipped = replies.iter().map(|reply| match reply.get("skipped") {
+        Some(skipped) => skipped.as_u64().filter(|skipped| *skipped > 0).unwrap(),
+        None => 0,
+    });
+    skipped.collect()
+}
+
+#[tokio::test]
+async fn a_page_left_in_the_middle_counts_no_mail_behind_that_place() {
+    // Newest first: two matches, and one passed over.
+    let mut messages = inbox_of([ADDRESS; 3]);
+    messages[0].passed_over = true;
+    let inbox = Inbox::new(messages, 3, 1_000);
+    let replies = inbox.walk(1).await;
+    assert_eq!(replies.iter().flat_map(dates).collect::<Vec<_>>(), [3, 2]);
+    assert_eq!(skipped(&replies), [0, 1]);
+}
+
+/// Mail can't tell its sender, for example. The mail is visible and in the inbox, so
+/// it must not be missing without a word.
+#[tokio::test]
+async fn a_match_that_mail_cannot_tell_about_is_counted_once_and_one_that_is_gone_is_not() {
+    let mut messages = inbox_of([ADDRESS; 4]);
+    messages[1].details_unreadable = true;
+    for limit in [1, 2, 50] {
+        let inbox = Inbox::new(messages.clone(), 100, 1_000);
+        let replies = inbox.walk(limit).await;
+        let found: Vec<_> = replies.iter().flat_map(dates).collect();
+        assert_eq!(found, [4, 3, 1]);
+        assert_eq!(skipped(&replies).iter().sum::<u64>(), 1, "limit {limit}");
+    }
+
+    let inbox = Inbox::new(messages.clone(), 100, 1_000);
+    let held = inbox.mail.hold_next(Question::Details);
+    let (reply, ()) = tokio::join!(inbox.list(50, None), async {
+        started(held.started).await;
+        inbox.mail.replace(messages[2..].to_vec());
+        held.release.send(()).unwrap();
+    });
+    assert_eq!(dates(&reply), [4, 3]);
+    assert!(reply.get("skipped").is_none(), "{reply}");
+}
+
+/// Twenty matches are the usual page. If their details were one question, a Mail
+/// that is a bit slow about each would never finish it.
+#[tokio::test]
+async fn details_are_asked_for_in_small_parts_and_a_failure_keeps_the_earlier_ones() {
+    let mut inbox = Inbox::new(inbox_of([ADDRESS; 20]), 100, 1_000);
+    assert_eq!(dates(&inbox.list(20, None).await).len(), 20);
+    let details = [Question::Details; 4];
+    let asked = [&[Question::State, Question::Page][..], &details].concat();
+    assert_eq!(inbox.mail.questions(), asked);
+
+    // The second part runs out of time.
+    inbox.limits.question = Duration::from_millis(500);
+    let first = inbox.mail.hold_next(Question::Details);
+    let (reply, second) = tokio::join!(inbox.list(20, None), async {
+        started(first.started).await;
+        let second = inbox.mail.hold_next(Question::Details);
+        first.release.send(()).unwrap();
+        second
+    });
+    assert_eq!(dates(&reply), [20, 19, 18, 17, 16]);
+    second.release.send(()).unwrap();
+    inbox.limits.question = Limits::default().question;
+    let rest = inbox.list(20, Some(&reply)).await;
+    assert_eq!(dates(&rest), (1..=15).rev().collect::<Vec<_>>());
+    assert!(rest.get("next_cursor").is_none());
 }

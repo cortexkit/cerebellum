@@ -90,9 +90,10 @@ impl Effect {
 
 /// Whether mail to both addresses may land in the same mailbox. Most mail systems
 /// ignore upper and lower case, and many deliver `ada+anything@` to `ada@`. Gmail
-/// also ignores dots before the `@` and has a second domain. A system without
-/// these rules may have two people here, and a "Don't allow" for one then also
-/// holds for the other.
+/// also ignores dots before the `@` and has a second domain. iCloud delivers its
+/// three domains to one person, and so does Proton, which also ignores dots, hyphens
+/// and underscores before the `@`. A system without these rules may have two people
+/// here, and a "Don't allow" for one then also holds for the other.
 fn may_be_one_mailbox(first: &str, second: &str) -> bool {
     let mailbox = |address: &str| {
         let address = address.to_ascii_lowercase();
@@ -100,6 +101,10 @@ fn may_be_one_mailbox(first: &str, second: &str) -> bool {
         let local = local.split('+').next().unwrap_or_default();
         Some(match domain {
             "gmail.com" | "googlemail.com" => (local.replace('.', ""), "gmail.com".to_owned()),
+            "icloud.com" | "me.com" | "mac.com" => (local.to_owned(), "icloud.com".to_owned()),
+            "proton.me" | "protonmail.com" | "pm.me" => {
+                (local.replace(['.', '-', '_'], ""), "proton.me".to_owned())
+            }
             _ => (local.to_owned(), domain.to_owned()),
         })
     };
@@ -144,6 +149,17 @@ mod tests {
             ("boss@gmail.com", "bos@gmail.com", false),
             ("boss@gmail.com", "boss@mail.gmail.com", false),
             ("boss@gmail.com", "boss@example.org", false),
+            ("boss@icloud.com", "Boss@ME.com", true),
+            ("boss+x@mac.com", "boss@icloud.com", true),
+            ("boss@me.com", "boss@mac.com", true),
+            ("b.oss@icloud.com", "boss@me.com", false),
+            ("boss@icloud.com", "boss@example.org", false),
+            ("boss@icloud.com", "boss@proton.me", false),
+            ("bo.ss@proton.me", "B-o_ss+x@ProtonMail.com", true),
+            ("boss@pm.me", "b_oss@proton.me", true),
+            ("boss@protonmail.com", "bo-ss@pm.me", true),
+            ("boss@proton.me", "bos@pm.me", false),
+            ("bo-ss@example.org", "boss@example.org", false),
             // Mail can also list a sender that no email can be sent to.
             ("o&neil@example.org", "O&Neil+x@example.org", true),
         ] {

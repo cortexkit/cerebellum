@@ -43,8 +43,10 @@ pub(crate) struct Message {
     pub inbox: bool,
     pub readable: bool,
     pub position_readable: bool,
-    /// Mail didn't answer about it before, so it is passed over whole.
+    /// The inbox lists it, but Mail doesn't tell who it is for.
     pub passed_over: bool,
+    /// The same for what a list shows of it. The mail is known to be visible.
+    pub details_unreadable: bool,
     pub headers: Option<String>,
     pub replied_to: Option<bool>,
     /// The server name of the mail's account.
@@ -86,6 +88,7 @@ impl Message {
             readable: true,
             position_readable: true,
             passed_over: false,
+            details_unreadable: false,
             headers: Some("From: sender@example.com\n".into()),
             replied_to: Some(false),
             server: Some("imap.example.com".into()),
@@ -101,6 +104,9 @@ impl Message {
     }
 }
 
+/// Stands for a text of a mail that a panic quotes.
+const PRIVATE: &str = "a private text";
+
 struct Data {
     state: State,
     messages: Vec<Message>,
@@ -110,6 +116,9 @@ struct Data {
     page_accounts: Vec<String>,
     quoted: bool,
     fail_original: Option<SourceError>,
+    /// The next question of this kind panics.
+    panic_at: Option<Question>,
+    started_anew: usize,
 }
 
 #[derive(Clone)]
@@ -126,6 +135,8 @@ impl FakeMail {
             page_accounts: vec![],
             quoted: false,
             fail_original: None,
+            panic_at: None,
+            started_anew: 0,
         })))
     }
 
@@ -162,6 +173,15 @@ impl FakeMail {
 
     pub(crate) fn page_accounts(&self) -> Vec<String> {
         self.0.lock().unwrap().page_accounts.clone()
+    }
+
+    pub(crate) fn panic_at_next(&self, question: Question) {
+        self.0.lock().unwrap().panic_at = Some(question);
+    }
+
+    /// How often the source had to forget everything.
+    pub(crate) fn started_anew(&self) -> usize {
+        self.0.lock().unwrap().started_anew
     }
 
     pub(crate) fn hold_next(&self, question: Question) -> Held {
@@ -216,6 +236,11 @@ impl FakeMail {
     }
 
     fn asked(&self, question: Question, deadline: Instant) {
+        let panics = {
+            let mut data = self.0.lock().unwrap();
+            data.panic_at.take_if(|at| *at == question).is_some()
+        };
+        assert!(!panics, "planted panic about {}", PRIVATE);
         let hold = {
             let mut data = self.0.lock().unwrap();
             data.questions.push(question);
@@ -287,6 +312,10 @@ impl MailPermission for FakePermission {
 }
 
 impl MailSource for FakeMail {
+    fn start_anew(&mut self) {
+        self.0.lock().unwrap().started_anew += 1;
+    }
+
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError> {
         self.asked(Question::State, deadline);
         Ok(self.0.lock().unwrap().state)
@@ -329,7 +358,7 @@ impl MailSource for FakeMail {
             .into_iter()
             .map(|message| {
                 if message.passed_over {
-                    Entry::PassedOver(message.position())
+                    Entry::Unreadable(Some(message.position()))
                 } else if message.readable {
                     Entry::Readable(message.full.details.mail)
                 } else {
@@ -347,7 +376,7 @@ impl MailSource for FakeMail {
         keys: &[MailKey],
         address: &str,
         deadline: Instant,
-    ) -> Result<Vec<Option<Details>>, SourceError> {
+    ) -> Result<Vec<Found<Details>>, SourceError> {
         self.asked(Question::Details, deadline);
         let data = self.0.lock().unwrap();
         Ok(keys
@@ -362,7 +391,13 @@ impl MailSource for FakeMail {
                             && m.key().account == key.account
                             && m.key().number == key.number
                     })
-                    .map(|m| m.full.details.clone())
+                    .map_or(Found::Gone, |m| {
+                        if m.details_unreadable {
+                            Found::Unreadable
+                        } else {
+                            Found::Mail(m.full.details.clone())
+                        }
+                    })
             })
             .collect())
     }

@@ -21,6 +21,7 @@ use super::super::{
 use super::{
     super::{
         desk::MailOfAddress,
+        id::MailId,
         page::{Direction, Position},
         MailWorker,
     },
@@ -316,7 +317,7 @@ fn query(direction: Direction, limit: usize) -> PageQuery {
 fn numbers(page: &Page) -> Vec<Option<u64>> {
     let number = |entry: &Entry| match entry {
         Entry::Readable(mail) => Some(mail.key.number),
-        Entry::Unreadable(_) | Entry::PassedOver(_) => None,
+        Entry::Unreadable(_) => None,
     };
     page.entries().iter().map(number).collect()
 }
@@ -355,7 +356,7 @@ impl Rig {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Readable(mail) => Some(mail.key.clone()),
-                Entry::Unreadable(_) | Entry::PassedOver(_) => None,
+                Entry::Unreadable(_) => None,
             })
             .collect()
     }
@@ -512,7 +513,7 @@ fn a_list_read_while_the_accounts_changed_is_not_used() {
         .iter()
         .map(|entry| match entry {
             Entry::Readable(mail) => (mail.key.account.as_str(), mail.key.number),
-            Entry::Unreadable(_) | Entry::PassedOver(_) => panic!("both mails can be read"),
+            Entry::Unreadable(_) => panic!("both mails can be read"),
         })
         .collect();
     assert_eq!(accounts, [("b", 2), ("a", 1)]);
@@ -560,7 +561,7 @@ fn details_check_the_list_again_and_reuse_only_what_never_changes() {
         mail.letters[2].attachments = vec!["a.pdf", "Mail Attachment"];
     });
     let found = rig.source.details(&keys, ADDRESS, soon()).unwrap();
-    let [Some(third), None, None] = &found[..] else {
+    let [Found::Mail(third), Found::Gone, Found::Gone] = &found[..] else {
         panic!("the moved mail and the junk are absent")
     };
     // The number still names the same mail, so its address can't have changed.
@@ -587,14 +588,15 @@ fn details_check_the_list_again_and_reuse_only_what_never_changes() {
     rig.source.state(soon()).unwrap();
     let changed = "changed@example.com";
     let found = rig.source.details(&keys, changed, soon()).unwrap();
-    assert_eq!(found[0].as_ref().unwrap().mail.to[0].address, changed);
+    let first = found.into_iter().next().unwrap().mail().unwrap();
+    assert_eq!(first.mail.to[0].address, changed);
     // The number now names a mail with another time.
     rig.change(|mail| {
         mail.process = 2;
         mail.letters[2].date = Some(31);
     });
     let found = rig.source.details(&keys, changed, soon()).unwrap();
-    assert!(found[0].is_none());
+    assert!(matches!(found[0], Found::Gone));
 }
 
 #[test]
@@ -727,7 +729,33 @@ fn a_text_that_is_not_parsed_in_time_cannot_be_read() {
 }
 
 #[test]
-fn one_unanswered_event_leaves_mail_alone_for_every_question() {
+fn a_silence_about_an_inbox_leaves_mail_alone_for_every_question() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    rig.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+    rig.events();
+
+    rig.change(|mail| mail.hook = None);
+    assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
+    let key = MailKey {
+        account: "a".into(),
+        number: 1,
+        received_second: 10,
+        message_id: None,
+    };
+    let details = rig.source.details(&[key], ADDRESS, soon());
+    assert_eq!(details.err(), Some(SourceError::Deadline));
+    assert_eq!(rig.events(), []);
+    assert_eq!(rig.source.state(soon()), Ok(State::Ready));
+
+    rig.source.pause.end_now();
+    assert_eq!(rig.newest(9).unwrap().looked_at(), 1);
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_silence_about_one_mail_ends_only_its_question() {
     let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
     let mut before = 6;
     rig.hook(move |event, _| {
@@ -745,24 +773,11 @@ fn one_unanswered_event_leaves_mail_alone_for_every_question() {
     let sent = rig.events();
     let facts = sent.iter().filter(|event| matches!(event, Event::Fact(..)));
     assert_eq!(facts.count(), 7);
-    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
 
+    // The next one is asked at once.
     rig.change(|mail| mail.hook = None);
-    assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
-    let key = MailKey {
-        account: "a".into(),
-        number: 1,
-        received_second: 10,
-        message_id: None,
-    };
-    let details = rig.source.details(&[key], ADDRESS, soon());
-    assert_eq!(details.err(), Some(SourceError::Deadline));
-    assert_eq!(rig.events(), []);
-    assert_eq!(rig.source.state(soon()), Ok(State::Ready));
-
-    rig.source.pause.end_now();
     assert_eq!(rig.newest(9).unwrap().looked_at(), 9);
-    assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
 }
 
 /// Mail lets every event wait, and this many of its threads are blocked.
@@ -985,7 +1000,9 @@ fn events_get_their_own_limit_and_none_is_sent_without_time_for_it() {
     let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());
     rig.newest(9).unwrap();
     for (event, limit) in rig.raw.limits.lock().unwrap().iter() {
-        assert_eq!(*limit, Duration::from_secs(5), "{event:?}");
+        let one_mail = matches!(event, Event::Fact(..));
+        let expected = Duration::from_secs(if one_mail { 2 } else { 5 });
+        assert_eq!(*limit, expected, "{event:?}");
     }
     rig.events();
     let all = query(Direction::NewestFirst, 9);
@@ -1021,7 +1038,9 @@ fn an_event_cut_short_by_the_questions_own_time_starts_no_pause() {
         assert_eq!(page.as_ref().ok().map(Page::looked_at), looked_at);
         assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
     }
-    assert_eq!(rig.newest(9).unwrap().looked_at(), 1);
+    // With all the time that an event about the inboxes can have, it does.
+    rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::TimedOut));
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
     assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
 }
 
@@ -1263,9 +1282,8 @@ fn a_hidden_mail_that_is_answered_too_slowly_is_not_found_either() {
             }
             let reply = mail.read("messages.get", &json!({"id": id})).unwrap().reply;
             assert_eq!(reply, json!({"outcome": "mail_not_found"}));
-            // Mail is left alone as after any other silence.
-            let pauses = pauses.load(Ordering::Relaxed);
-            assert_eq!(pauses, u64::from(!gone));
+            // Another answer to the next call would tell that there was a silence.
+            assert_eq!(pauses.load(Ordering::Relaxed), 0);
         }
     }
 }
@@ -1276,8 +1294,8 @@ fn a_visible_mail_that_is_answered_too_slowly_is_not_called_missing() {
     for slow in [Fact::MessageId, Fact::AttachmentNames, Fact::Source] {
         rig.hook(move |event, _| (*event == Event::Fact(1, slow)).then_some(EventError::TimedOut));
         let error = rig.source.one(by_number(1), ADDRESS, soon()).err();
-        assert_eq!(error, Some(ReadError::Source(TIMED_OUT)), "{slow:?}");
-        rig.source.pause.end_now();
+        let error = error.unwrap().reply();
+        assert_eq!(problem(&error), TIMEOUT, "{slow:?}");
     }
 }
 
@@ -1305,8 +1323,9 @@ impl Calls {
         }
     }
 
-    fn let_the_pause_end(&self) {
-        self.skipped.fetch_add(15 * 60, Ordering::SeqCst);
+    /// Long enough for another silence to count.
+    fn let_time_pass(&self) {
+        self.skipped.fetch_add(60, Ordering::SeqCst);
     }
 
     /// Whether Mail was asked about the slow mail since the last call.
@@ -1334,12 +1353,12 @@ fn a_check_keeps_its_progress_and_steps_over_a_mail_that_mail_never_answers_for(
     let first = calls.mail.check(None).reply;
     assert_eq!(found(&first), (Some(0), Some(true)));
     assert!(first.get("skipped").is_none(), "{first}");
-    // Nothing is passed in this call, and once more Mail is left alone.
-    calls.let_the_pause_end();
+    // Nothing is passed in this call.
+    calls.let_time_pass();
     let cursor = first["cursor"].as_str();
     assert_eq!(problem(&calls.mail.check(cursor).reply), TIMEOUT);
     assert!(calls.asked_about_it());
-    calls.let_the_pause_end();
+    calls.let_time_pass();
     let rest = calls.mail.check(cursor).reply;
     assert_eq!(found(&rest), (Some(0), Some(false)));
     assert_eq!(rest["skipped"], 1);
@@ -1378,9 +1397,9 @@ fn a_list_keeps_its_progress_and_steps_over_the_same_mail() {
     let first = list(&json!(null));
     assert_eq!(dates(&first), []);
     assert!(first.get("skipped").is_none(), "{first}");
-    calls.let_the_pause_end();
+    calls.let_time_pass();
     assert_eq!(problem(&list(&first["next_cursor"])), TIMEOUT);
-    calls.let_the_pause_end();
+    calls.let_time_pass();
     let rest = list(&first["next_cursor"]);
     assert_eq!(dates(&rest), [Some(10_000)]);
     assert!(rest.get("next_cursor").is_none(), "{rest}");
@@ -1443,7 +1462,7 @@ fn a_mail_with_a_slow_text_stays_in_the_list_and_in_the_count() {
         };
         for _ in 0..2 {
             assert_eq!(problem(&get()), TIMEOUT, "{slow:?}");
-            calls.let_the_pause_end();
+            calls.let_time_pass();
         }
 
         let list = list();
@@ -1487,27 +1506,185 @@ fn a_mail_whose_answer_is_slow_can_still_be_read_and_answered() {
     assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
 }
 
+/// Each costs two calls that end at it, a minute apart. All other questions are
+/// answered meanwhile.
 #[test]
-fn ten_slow_mails_in_a_row_keep_everybody_waiting_for_half_an_hour_at_most() {
+fn ten_slow_mails_in_a_row_hold_up_only_their_page_and_for_two_minutes_each() {
     let mut rig = rig((1..=10).map(|number| letter("a", number, 10)).collect());
     rig.hook(|event, _| matches!(event, Event::Fact(..)).then_some(EventError::TimedOut));
     let mut minutes = 0;
     while !rig.newest(20).is_ok_and(|page| page.looked_at() == 10) {
         rig.source.skipped.fetch_add(60, Ordering::SeqCst);
         minutes += 1;
-        assert!(minutes < 24 * 60, "the pauses don't end");
+        assert!(minutes < 24 * 60, "the page never gets past them");
     }
-    // For each mail one minute, and two after its second silence.
-    assert_eq!(minutes, 30);
+    assert_eq!(minutes, 20);
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
+}
+
+/// Mail tells who the mail is for, but not this one fact that a list shows.
+#[test]
+fn a_mail_with_slow_details_is_counted_as_new_and_as_skipped_but_is_not_missing() {
+    let details = [
+        Fact::AttachmentNames,
+        Fact::Sender,
+        Fact::Subject,
+        Fact::Read,
+        Fact::ToNames,
+        Fact::CcNames,
+    ];
+    for slow in details {
+        let now = i64::try_from(crate::wall_clock_ms() / 1_000).unwrap();
+        let calls = Calls::with_a_slow_fact(vec![], slow);
+        let before = calls.mail.check(None).reply;
+        {
+            let mut mail = calls.raw.mail.lock().unwrap();
+            mail.accounts = vec!["a"];
+            mail.letters = vec![letter("a", 1, now - 200), letter("a", 2, now - 100)];
+        }
+        let key = MailKey {
+            account: "a".into(),
+            number: 2,
+            received_second: now - 100,
+            message_id: None,
+        };
+        let id = MailId::mint(&key).unwrap();
+        let get = || {
+            let read = calls.mail.read("messages.get", &json!({"id": id}));
+            read.unwrap().reply
+        };
+        for _ in 0..2 {
+            assert_eq!(problem(&get()), TIMEOUT, "{slow:?}");
+            calls.let_time_pass();
+        }
+
+        let new = calls.mail.check(before["cursor"].as_str()).reply;
+        assert_eq!(new["count"], 2, "{slow:?}");
+        assert!(new.get("skipped").is_none(), "{new}");
+        let list = calls.mail.read("messages.list", &json!({"limit": 5}));
+        let list = list.unwrap().reply;
+        assert_eq!(list["items"].as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list["skipped"], 1, "{slow:?}");
+
+        // Mail isn't asked for its details again, and it isn't called missing.
+        calls.raw.mail.lock().unwrap().events.clear();
+        assert_eq!(problem(&get()), TIMEOUT, "{slow:?}");
+        let events = std::mem::take(&mut calls.raw.mail.lock().unwrap().events);
+        assert!(!details
+            .iter()
+            .any(|fact| events.contains(&Event::Fact(2, *fact))));
+        // For somebody else it is missing as before.
+        calls.raw.mail.lock().unwrap().letters[1].to = vec![("other@example.com", None)];
+        assert_eq!(get(), json!({"outcome": "mail_not_found"}), "{slow:?}");
+    }
+}
+
+#[test]
+fn a_reply_to_a_mail_with_slow_details_is_told_that_mail_did_not_answer() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    rig.hook(|event, _| (*event == Event::Fact(1, Fact::Sender)).then_some(EventError::TimedOut));
+    for _ in 0..3 {
+        let found = rig.source.original(by_number(1), ADDRESS, soon());
+        let expected = ReadError::Source(SourceError::Deadline);
+        assert_eq!(found.err(), Some(expected));
+        rig.source.skipped.fetch_add(60, Ordering::SeqCst);
+    }
+}
+
+/// Mail refuses the question or names another number of names than addresses.
+#[test]
+fn a_listed_mail_that_mail_cannot_tell_about_is_unreadable_and_not_gone() {
+    let mut rig = rig(vec![letter("a", 1, 10), letter("a", 2, 20)]);
+    let keys = rig.keys();
+    for (fact, error) in [
+        (Fact::Subject, EventError::Unreadable),
+        (Fact::AttachmentNames, EventError::Gone),
+        (Fact::Junk, EventError::Unreadable),
+    ] {
+        rig.hook(move |event, _| (*event == Event::Fact(1, fact)).then_some(error));
+        let found = rig.source.details(&keys, ADDRESS, soon()).unwrap();
+        assert!(
+            matches!(found[..], [Found::Mail(_), Found::Unreadable]),
+            "{fact:?}"
+        );
+    }
+}
+
+/// With a very large inbox, a check has no time for all three answers.
+#[test]
+fn what_an_unfinished_question_learned_of_an_inbox_lets_the_next_one_finish() {
+    let [inboxes, numbers_of_a] = [Event::Inboxes, numbered("a")];
+    let ask = |rig: &mut Rig| {
+        rig.source.pause.end_now();
+        rig.events();
+        let page = rig.newest(9).map(|page| numbers(&page));
+        (page, rig.lists())
+    };
+    // Mail is silent at the times, or when it is asked for the numbers again.
+    for (silent, silent_at, left) in [
+        (dated("a"), 1, vec![dated("a"), numbers_of_a.clone()]),
+        (numbers_of_a.clone(), 2, vec![numbers_of_a.clone()]),
+    ] {
+        for arrived in [false, true] {
+            let mut rig = rig(vec![letter("a", 1, 10)]);
+            let (silent, mut asked) = (silent.clone(), 0);
+            rig.hook(move |event, _| {
+                asked += u32::from(*event == silent);
+                (*event == silent && asked == silent_at).then_some(EventError::TimedOut)
+            });
+            assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+            if !arrived {
+                let mut expected = vec![inboxes.clone()];
+                expected.extend(left.clone());
+                expected.push(inboxes.clone());
+                assert_eq!(ask(&mut rig), (Ok(vec![Some(1)]), expected));
+                continue;
+            }
+            // The times belong to other numbers now, so all is asked again.
+            rig.change(|mail| mail.letters.insert(0, letter("a", 2, 20)));
+            let (page, lists) = ask(&mut rig);
+            assert_eq!(page, Ok(vec![Some(2), Some(1)]));
+            assert!(lists.ends_with(&[dated("a"), numbers_of_a.clone(), inboxes.clone()]));
+        }
+    }
+}
+
+#[test]
+fn a_source_that_starts_anew_knows_nothing_any_more() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    rig.newest(9).unwrap();
+    rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::TimedOut));
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    rig.hook(|_, _| None);
+    rig.source.start_anew();
+    rig.events();
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+    assert!(rig.lists().contains(&dated("a")));
+    // The count of the pauses goes on.
+    rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::TimedOut));
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    assert_eq!(rig.pauses.load(Ordering::Relaxed), 2);
 }
 
 /// Nothing is asked about a mail that isn't there, so an error would tell that this
 /// one is.
 #[test]
 fn no_error_of_the_question_who_a_mail_is_for_tells_that_the_mail_exists() {
+    let by_message_id = || Lookup::MessageId {
+        account: "a".into(),
+        message_id: "x".into(),
+        received_second: 10,
+    };
+    let lookups: [&dyn Fn() -> Lookup; 2] = [&|| by_number(1), &by_message_id];
     let mut letters = hidden().to_vec();
-    letters.push(letter("a", 1, 10));
-    for letter in letters {
+    letters.push(Letter {
+        message_id: "x",
+        ..letter("a", 1, 10)
+    });
+    let cases = letters
+        .iter()
+        .flat_map(|letter| lookups.map(|lookup| (letter, lookup)));
+    for (letter, lookup) in cases {
         for error in [
             Some(EventError::NotRunning),
             Some(EventError::Restarted),
@@ -1530,7 +1707,7 @@ fn no_error_of_the_question_who_a_mail_is_for_tells_that_the_mail_exists() {
                 }
                 error.filter(|_| matches!(event, Event::Fact(..)))
             });
-            let found = rig.source.one(by_number(1), ADDRESS, deadline);
+            let found = rig.source.one(lookup(), ADDRESS, deadline);
             assert_eq!(found.err(), Some(ReadError::NotFound), "{error:?}");
         }
     }

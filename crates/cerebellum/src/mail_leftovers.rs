@@ -63,24 +63,38 @@ const ASK_AGAIN: Duration = Duration::from_secs(5);
 pub(crate) enum Attempt {
     /// The note is gone.
     Removed,
-    /// Mail names no temporary signature now. The note stays until Mail was
-    /// asked a second time, and no call had it make one in between.
+    /// Mail names no temporary signature now. The note stays until the same run of
+    /// Mail was asked a second time, and no call had it make one in between.
     NamedNone(Makings),
     /// Mail doesn't run, was too slow, still names one, or macOS doesn't let
     /// this program control it.
     Failed,
 }
 
-/// How many signatures calls were about to have Mail make since the start. Mail
-/// may make the last one late, so a "none" from before it says nothing about it.
+/// One run of Mail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Makings(u64);
+pub(crate) struct Run {
+    pub(crate) pid: u32,
+    /// The kernel's start time. A later process can get the same id.
+    pub(crate) started: u64,
+}
+
+/// What a "none" from Mail holds for. Two of them count as one after the other only
+/// if both are equal in this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Makings {
+    /// How many signatures calls were about to have Mail make since the start. Mail
+    /// may make the last one late, so a "none" from before it says nothing about it.
+    made: u64,
+    /// The Mail that answered. One that was started since then may not have loaded
+    /// its signatures yet.
+    mail: Run,
+}
 
 /// Deletes the temporary signatures of a running Mail. It blocks, never starts
-/// Mail and never makes macOS ask the person for permission. It gets the number
-/// of makings when Mail named none a few seconds ago, if it did. Only while that
-/// is still the number may it call [`Leftovers::confirm`] for a Mail that names
-/// none.
+/// Mail and never makes macOS ask the person for permission. It gets the makings
+/// when Mail named none a few seconds ago, if it did. Only while they are still the
+/// same may it call [`Leftovers::confirm`] for a Mail that names none.
 pub(crate) type Remover = Arc<dyn Fn(&Leftovers, Option<Makings>) -> Attempt + Send + Sync>;
 
 /// Whose text may still be in Mail when a call has ended.
@@ -153,6 +167,9 @@ struct Name {
     name: String,
     /// The call that uses it hasn't ended, so it isn't left behind yet.
     in_use: bool,
+    /// Mail didn't say whether it made it, and hasn't named it since. It can still
+    /// make it, so an answer without this name doesn't mean that it is gone.
+    may_come: bool,
 }
 
 struct State {
@@ -160,7 +177,8 @@ struct State {
     /// How many calls may still make a signature. The note stays for them,
     /// although Mail names none yet.
     expected: usize,
-    makings: Makings,
+    /// See [`Makings`].
+    made: u64,
     /// The names that this process used or that Mail named, and that Mail may
     /// still have.
     names: Vec<Name>,
@@ -210,7 +228,7 @@ impl Leftovers {
             state: Mutex::new(State {
                 note,
                 expected: 0,
-                makings: Makings(0),
+                made: 0,
                 names: Vec::new(),
                 unchecked: exists,
                 ask_twice: exists,
@@ -287,15 +305,18 @@ impl Leftovers {
     /// A signature with this name is about to be made.
     pub(crate) fn making(&self, name: &str) {
         let mut state = self.state();
-        state.makings.0 += 1;
+        state.made += 1;
         state.names.push(Name {
             name: name.to_owned(),
             in_use: true,
+            may_come: false,
         });
     }
 
-    pub(crate) fn makings(&self) -> Makings {
-        self.state().makings
+    /// The makings so far, for an answer of this Mail.
+    pub(crate) fn makings(&self, mail: Run) -> Makings {
+        let made = self.state().made;
+        Makings { made, mail }
     }
 
     /// Mail never got the event that makes the signature with this name.
@@ -303,10 +324,15 @@ impl Leftovers {
         self.state().names.retain(|other| other.name != name);
     }
 
-    /// Mail was asked to make a signature and didn't say whether it did. It can
+    /// Mail was asked to make this signature and didn't say whether it did. It can
     /// still do so after it has answered later questions.
-    pub(crate) fn may_come_late(&self) {
-        self.state().ask_twice = true;
+    pub(crate) fn may_come_late(&self, name: &str) {
+        let mut state = self.state();
+        state.ask_twice = true;
+        let made = state.names.iter_mut().find(|known| known.name == name);
+        if let Some(made) = made {
+            made.may_come = true;
+        }
     }
 
     /// A call has asked Mail once: `left` are the temporary signatures among the
@@ -331,13 +357,17 @@ impl Leftovers {
     fn take_over(&self, state: &mut State, left: &[String]) {
         self.asked(true);
         state.unchecked = false;
-        state.names.retain(|known| left.contains(&known.name));
+        state
+            .names
+            .retain(|known| known.may_come || left.contains(&known.name));
         for name in left {
-            if !state.names.iter().any(|known| known.name == *name) {
-                state.names.push(Name {
+            match state.names.iter_mut().find(|known| known.name == *name) {
+                Some(known) => known.may_come = false,
+                None => state.names.push(Name {
                     name: name.clone(),
                     in_use: false,
-                });
+                    may_come: false,
+                }),
             }
         }
     }

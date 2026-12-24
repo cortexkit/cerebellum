@@ -155,6 +155,20 @@ async fn a_mail_that_is_passed_over_is_told_by_every_check_and_counted_once_it_i
 }
 
 #[tokio::test]
+async fn a_check_that_stops_at_its_most_counts_no_passed_over_mail_behind_that_place() {
+    let mut messages = mails(52, START + 1, 1);
+    messages[51].passed_over = true;
+    let mut checks = Checks::begun(100, 1_000).await;
+    checks.mail.replace(messages);
+    for expected in [(50, true, 0), (1, false, 1)] {
+        let new = checks.ask(checks.cursor.as_deref(), START + 100).await;
+        let new = new.unwrap();
+        assert_eq!((new.count, new.more, new.skipped), expected);
+        checks.cursor = Some(new.cursor);
+    }
+}
+
+#[tokio::test]
 async fn a_first_pass_over_several_checks_counts_nothing() {
     // The oldest lies at the floor, the next one behind it.
     let mut messages = mails(100, START - 48 * HOUR, 60);

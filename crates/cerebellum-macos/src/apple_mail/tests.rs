@@ -975,11 +975,21 @@ fn drafts_are_asked_for_by_number_in_the_drafts_of_all_accounts() {
     assert_event(&content, b"core", b"getd");
     let plain = content.get(code(b"rtyp")).unwrap();
     assert_eq!(plain.as_code(code(b"type")), Some(code(b"utxt")));
-    let draft = assert_property(&direct_object(&content), b"ctnt");
-    let number = assert_selector(&draft, b"mssg", b"ID  ");
-    assert_eq!(number.as_i32(), Some(FIRST));
-    let mailbox = draft.get(code(b"from")).unwrap();
-    assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
+    let subject = drafts::subject_event(PID, FIRST).unwrap();
+    assert_event(&subject, b"core", b"getd");
+    let recipients = drafts::recipients_event(PID, FIRST).unwrap();
+    assert_event(&recipients, b"core", b"getd");
+    let every = assert_property(&direct_object(&recipients), b"radd");
+    for draft in [
+        assert_property(&direct_object(&content), b"ctnt"),
+        assert_property(&direct_object(&subject), b"subj"),
+        assert_all(&every, b"trcp"),
+    ] {
+        let number = assert_selector(&draft, b"mssg", b"ID  ");
+        assert_eq!(number.as_i32(), Some(FIRST));
+        let mailbox = draft.get(code(b"from")).unwrap();
+        assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
+    }
 }
 
 #[test]

@@ -1,7 +1,9 @@
 use std::{
+    cell::Cell,
+    panic::{self, AssertUnwindSafe, PanicHookInfo},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Once,
     },
     thread,
     time::Instant,
@@ -16,10 +18,35 @@ use super::{
     cursor::ListCursors,
     permission::{MailPermission, Question},
     visible::ReadError,
-    Details, FullMail, Lookup, MailKey, MailSource, Original, Page, PageQuery, SourceError, State,
+    Details, Found, FullMail, Lookup, MailKey, MailSource, Original, Page, PageQuery, SourceError,
+    State,
 };
 
 type Work = Box<dyn FnOnce(&mut dyn MailSource) + Send>;
+type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+
+thread_local! {
+    /// Whether this thread works on what Mail answers.
+    static READS_MAIL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// What Rust writes about a panic can quote the text that the code worked on. That
+/// goes to standard error, which the daemon keeps in a file, so a thread that works on
+/// mail panics without a word.
+fn silent_about_mail(usual: PanicHook) -> PanicHook {
+    Box::new(move |panic| {
+        if !READS_MAIL.try_with(Cell::get).unwrap_or(false) {
+            usual(panic);
+        }
+    })
+}
+
+/// For the thread that calls this, until it ends.
+fn never_quote_mail() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| panic::set_hook(silent_about_mail(panic::take_hook())));
+    READS_MAIL.set(true);
+}
 
 /// A separate thread keeps a stuck Mail question out of the async executor
 /// and out of the shared blocking pool used by other abilities and the browser.
@@ -42,8 +69,14 @@ impl MailWorker {
         thread::Builder::new()
             .name("mail-address".into())
             .spawn(move || {
+                never_quote_mail();
                 for job in jobs {
-                    job(&mut source);
+                    // This thread works on what strangers write. A panic ends only the
+                    // question that caused it: its caller gets `Internal`, because the
+                    // sender of the answer is dropped with the question.
+                    if panic::catch_unwind(AssertUnwindSafe(|| job(&mut source))).is_err() {
+                        source.start_anew();
+                    }
                 }
             })
             .map_err(|_| SourceError::Internal)?;
@@ -170,7 +203,7 @@ impl MailWorker {
         keys: Vec<MailKey>,
         address: String,
         deadline: Instant,
-    ) -> Result<Vec<Option<Details>>, SourceError> {
+    ) -> Result<Vec<Found<Details>>, SourceError> {
         self.run(deadline, true, move |source, deadline| {
             let details = source.details(&keys, &address, deadline)?;
             if details.len() != keys.len() {
@@ -259,5 +292,44 @@ impl MailWorker {
             return Err(SourceError::Deadline);
         }
         answer
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::fake::FakeMail, *};
+    use crate::test_support::HANG_GUARD;
+
+    #[tokio::test]
+    async fn the_thread_that_reads_mail_is_the_silent_one() {
+        let worker = MailWorker::start(FakeMail::new(vec![])).unwrap();
+        let deadline = Instant::now() + HANG_GUARD;
+        let silent = worker.run(deadline, true, |_, _| Ok(READS_MAIL.get()));
+        assert_eq!(silent.await, Ok(true));
+        assert!(!READS_MAIL.get());
+    }
+
+    #[test]
+    fn only_a_panic_of_a_silent_thread_writes_nothing() {
+        const MARK: &str = "a planted panic that quotes a mail";
+        static WRITTEN: AtomicU64 = AtomicU64::new(0);
+        let hook = silent_about_mail(Box::new(|panic| {
+            if panic.to_string().contains(MARK) {
+                WRITTEN.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let usual = panic::take_hook();
+        panic::set_hook(Box::new(move |panic| {
+            hook(panic);
+            usual(panic);
+        }));
+        for (reads_mail, written) in [(true, 0), (false, 1)] {
+            let panics = thread::spawn(move || {
+                READS_MAIL.set(reads_mail);
+                panic!("{MARK}");
+            });
+            assert!(panics.join().is_err());
+            assert_eq!(WRITTEN.load(Ordering::SeqCst), written);
+        }
     }
 }

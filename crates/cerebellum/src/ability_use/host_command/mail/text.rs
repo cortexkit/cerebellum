@@ -152,7 +152,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             return made.map_err(|error| self.adapter.refusal(self.budget.deadline, error));
         }
         if made.is_err() {
-            self.temporary.leftovers.may_come_late();
+            self.temporary.leftovers.may_come_late(&name);
         }
         let set = made
             .map_err(|error| self.adapter.refusal(self.budget.deadline, error))

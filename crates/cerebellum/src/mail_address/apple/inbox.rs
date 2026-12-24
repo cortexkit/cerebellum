@@ -19,6 +19,25 @@ pub(super) struct Kept {
     /// The same mails in the order of their positions. A mail without a
     /// received time has no place in that order and is left out.
     mails: Vec<Listed>,
+    /// The first half of a newer list, whose question ended before Mail had given
+    /// the rest. The next question goes on from here. With a very large inbox no
+    /// single question might have the time for all of it.
+    begun: Option<Begun>,
+}
+
+/// Mail named the numbers, and after that the times, if it got that far.
+struct Begun {
+    numbers: Vec<u64>,
+    dates: Option<Vec<Option<i64>>>,
+}
+
+impl Begun {
+    fn with(numbers: Vec<u64>) -> Self {
+        Self {
+            numbers,
+            dates: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -32,30 +51,42 @@ impl Kept {
     ///
     /// Mail names numbers and times in two answers, and mail can arrive between
     /// them. So the times count only if the numbers are the same before and
-    /// after them.
+    /// after them, however much later that is.
     pub(super) fn refresh<R: RawMail>(
         &mut self,
         inbox: &Inbox,
         asking: &Asking<'_, R>,
     ) -> Result<(), SourceError> {
         const ATTEMPTS: usize = 2;
-        let mut numbers = asking.numbers(inbox)?;
-        if numbers == self.numbers {
-            return Ok(());
-        }
-        for _ in 0..ATTEMPTS {
-            if numbers.is_empty() {
+        // What an earlier question began can be out of date, so it is no attempt.
+        let attempts = ATTEMPTS + usize::from(self.begun.is_some());
+        for _ in 0..attempts {
+            let begun = match &mut self.begun {
+                Some(begun) => begun,
+                None => self.begun.insert(Begun::with(asking.numbers(inbox)?)),
+            };
+            if begun.numbers == self.numbers {
+                self.begun = None;
+                return Ok(());
+            }
+            if begun.numbers.is_empty() {
                 *self = Self::default();
                 return Ok(());
             }
-            let dates = asking.dates(inbox)?;
+            if begun.dates.is_none() {
+                begun.dates = Some(asking.dates(inbox)?);
+            }
             let again = asking.numbers(inbox)?;
-            if again == numbers && dates.len() == numbers.len() {
-                self.keep(inbox, numbers, dates);
+            let complete = self.begun.replace(Begun::with(again.clone()));
+            let complete = complete.filter(|begun| begun.numbers == again);
+            let dates = complete.and_then(|begun| begun.dates);
+            if let Some(dates) = dates.filter(|dates| dates.len() == again.len()) {
+                self.keep(inbox, again, dates);
+                self.begun = None;
                 return Ok(());
             }
-            numbers = again;
         }
+        self.begun = None;
         Err(SourceError::Restarted)
     }
 

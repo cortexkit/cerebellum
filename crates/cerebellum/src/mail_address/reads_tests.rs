@@ -55,7 +55,7 @@ fn dates(reply: &Value) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn a_list_has_the_newest_readable_mail_for_the_address_and_counts_no_other() {
+async fn a_list_has_the_newest_readable_mail_for_the_address_and_counts_only_the_unreadable() {
     let mut unreadable = mail(3, 30);
     unreadable.readable = false;
     let other = Message::new("account-a", 4, 40, "other@example.com");
@@ -70,7 +70,9 @@ async fn a_list_has_the_newest_readable_mail_for_the_address_and_counts_no_other
 
     let reply = run(&worker, list(50)).await.unwrap();
     assert_eq!(dates(&reply), [50_000, 20_000, 10_000]);
-    assert_eq!(reply.as_object().unwrap().len(), 1, "{reply}");
+    // The mail for another address isn't mentioned.
+    assert_eq!(reply["skipped"], 1);
+    assert_eq!(reply.as_object().unwrap().len(), 2, "{reply}");
     let mut first = reply["items"][0].clone();
     assert!(first["id"].take().is_string());
     assert_eq!(

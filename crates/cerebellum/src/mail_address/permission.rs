@@ -40,8 +40,9 @@ enum Phase {
 /// come by themselves, and nobody waits for them.
 ///
 /// Sending email has actions of its own that can cause the same question: a Fonso's
-/// draft or email, but never an automation's, and the pages in settings where the
-/// person sets who a Fonso may write to
+/// draft or email, but never an automation's, the save of a rule about who a Fonso may
+/// write to, and the list of the person's senders if the desktop app on this computer
+/// shows it
 /// ([`management_dispatch::email`](crate::management_dispatch::email)).
 ///
 /// Mail has to run for the question. It is never started for that; if it is

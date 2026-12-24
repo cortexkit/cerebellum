@@ -8,8 +8,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::slow;
-
 const FIRST: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(15 * 60);
 
@@ -19,8 +17,6 @@ const LONGEST: Duration = Duration::from_secs(15 * 60);
 pub(super) struct Pause {
     until: Option<Instant>,
     next: Duration,
-    /// The mail that the last silence was about, if it was about one.
-    about: Option<slow::Mail>,
     count: Arc<AtomicU64>,
 }
 
@@ -30,24 +26,20 @@ impl Pause {
         Self {
             until: None,
             next: FIRST,
-            about: None,
             count,
         }
+    }
+
+    pub(super) fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.count)
     }
 
     pub(super) fn holds(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
     }
 
-    /// Each pause is longer than the one before. But a silence about another mail
-    /// than the last one says that Mail is over with that one, so the pauses begin
-    /// anew. Otherwise a few slow mails in a row would keep everybody from reading
-    /// for hours.
-    pub(super) fn begin(&mut self, now: Instant, about: Option<slow::Mail>) {
-        if about.is_some() && self.about.is_some() && about != self.about {
-            self.next = FIRST;
-        }
-        self.about = about;
+    /// Each pause is longer than the one before.
+    pub(super) fn begin(&mut self, now: Instant) {
         self.until = Some(now + self.next);
         self.next = (self.next * 2).min(LONGEST);
         self.count.fetch_add(1, Ordering::Relaxed);
@@ -59,7 +51,6 @@ impl Pause {
     pub(super) fn answered(&mut self) {
         self.until = None;
         self.next = FIRST;
-        self.about = None;
     }
 
     #[cfg(test)]
@@ -79,38 +70,15 @@ mod tests {
         let mut now = Instant::now();
         assert!(!pause.holds(now));
         for minutes in [1, 2, 4, 8, 15, 15] {
-            pause.begin(now, None);
+            pause.begin(now);
             let length = Duration::from_secs(minutes * 60);
             assert!(pause.holds(now + length - Duration::from_millis(1)));
             now += length;
             assert!(!pause.holds(now), "{minutes}");
         }
         pause.answered();
-        pause.begin(now, None);
+        pause.begin(now);
         assert!(!pause.holds(now + FIRST));
         assert_eq!(count.load(Ordering::Relaxed), 7);
-    }
-
-    #[test]
-    fn a_silence_about_another_mail_does_not_lengthen_the_pause() {
-        let mut pause = Pause::new(Arc::default());
-        let now = Instant::now();
-        let mail = |number| Some(("a".to_owned(), number));
-        for (about, minutes) in [
-            (mail(1), 1),
-            (mail(1), 2),
-            (mail(2), 1),
-            (mail(2), 2),
-            // Not about a mail: this can be an inbox too large for Mail.
-            (None, 4),
-            (None, 8),
-            (mail(2), 15),
-            (mail(1), 1),
-        ] {
-            pause.begin(now, about.clone());
-            let end = now + Duration::from_secs(minutes * 60);
-            assert!(pause.holds(end - Duration::from_millis(1)), "{about:?}");
-            assert!(!pause.holds(end), "{about:?}");
-        }
     }
 }

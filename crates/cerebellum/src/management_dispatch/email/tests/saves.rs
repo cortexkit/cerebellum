@@ -308,8 +308,8 @@ async fn cancelling_or_losing_route_during_confirmed_read_keeps_the_old_row() {
         let reads = f.reads.clone();
         fixture.read = Some(Arc::new({
             let (entered, release) = (entered.clone(), release.clone());
-            move || {
-                let (entered, release, result) = (entered.clone(), release.clone(), read());
+            move |may_ask| {
+                let (entered, release, result) = (entered.clone(), release.clone(), read(may_ask));
                 let second_read = reads.load(Ordering::SeqCst) == 3;
                 Box::pin(async move {
                     if second_read {

@@ -31,12 +31,12 @@ use self::{
     inbox::Kept,
     pause::Pause,
     raw::{EventError, Fact, Inbox, RawMail},
-    slow::{Part, SlowMails},
+    slow::SlowMails,
 };
 use super::{
     page::{Direction, Entry, Page, PageQuery},
     visible::{is_visible, ReadError},
-    Details, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
+    Details, Found, FullMail, InboxMail, Lookup, MailKey, MailSource, Original, SourceError, State,
 };
 use crate::mail_threads::{note, Threads};
 
@@ -289,28 +289,27 @@ impl<R: RawMail> AppleMail<R> {
             self.used_up = Some(mail);
             return answer.map_err(|_| SourceError::RestartNeeded);
         }
+        let error = answer.as_ref().err().copied();
+        let error = error.or(asking.hidden_error.get());
         // Even with an answer to the whole question, one of its events can have got
         // none.
-        let silent = unanswered.is_some_and(|limit| limit >= ENOUGH);
-        let slow_mail = asking.slow_mail.take();
-        let error = answer.as_ref().err().copied();
-        match error.or(asking.hidden_error.get()) {
-            None if !silent => self.pause.answered(),
-            Some(SourceError::Deadline | SourceError::OsStatus(-1743 | -1744)) if !silent => {}
-            // A Mail that quits doesn't answer either, and then there is no
-            // reason to leave the next one alone.
-            _ if gone(&*raw, mail, deadline) => {
-                return answer.map_err(|_| SourceError::Restarted);
+        let lost = match error {
+            None | Some(SourceError::Deadline | SourceError::OsStatus(-1743 | -1744)) => {
+                unanswered.is_some()
             }
-            _ if silent => {
-                let about = slow_mail.as_ref().map(|((mail, _), _)| mail.clone());
-                self.pause.begin(self.now(), about);
-            }
-            _ => {}
+            Some(_) => true,
+        };
+        // A Mail that quits doesn't answer either. That is no reason to leave the
+        // next one alone, and it says nothing about the mail that was asked about.
+        if lost && gone(&*raw, mail, deadline) {
+            return answer.map_err(|_| SourceError::Restarted);
         }
-        // Not reached if Mail quit or answers nobody any more: such a silence says
-        // nothing about the mail.
-        if let Some((slow, limit)) = slow_mail {
+        if unanswered.is_some_and(|limit| limit >= ENOUGH) {
+            self.pause.begin(self.now());
+        } else if error.is_none() {
+            self.pause.answered();
+        }
+        if let Some((slow, limit)) = asking.slow_mail.take() {
             let now = self.now();
             self.slow.unanswered(slow, limit, now);
         }
@@ -436,11 +435,7 @@ impl<R: RawMail> AppleMail<R> {
             let read = answer
                 .and_then(|mut facts| Some((facts.flag(Fact::Junk)?, Fixed::take(&mut facts)?)));
             let Some((junk, facts)) = read else {
-                entries.push(if asking.passes_over(inbox, mail.number, Part::Whole) {
-                    Entry::PassedOver(position)
-                } else {
-                    Entry::Unreadable(Some(position))
-                });
+                entries.push(Entry::Unreadable(Some(position)));
                 continue;
             };
             entries.push(Entry::Readable(InboxMail {
@@ -465,7 +460,7 @@ impl<R: RawMail> AppleMail<R> {
         asking: &Asking<'_, R>,
         keys: &[MailKey],
         address: &str,
-    ) -> Result<Vec<Option<Details>>, SourceError> {
+    ) -> Result<Vec<Found<Details>>, SourceError> {
         self.refresh(asking, |account| {
             keys.iter().any(|key| key.account == account)
         })?;
@@ -478,14 +473,16 @@ impl<R: RawMail> AppleMail<R> {
         asking: &Asking<'_, R>,
         key: &MailKey,
         address: &str,
-    ) -> Result<Option<Details>, SourceError> {
+    ) -> Result<Found<Details>, SourceError> {
         let Some(inbox) = self.find(&key.account, key.number, key.received_second) else {
-            return Ok(None);
+            return Ok(Found::Gone);
         };
         let of_page = self.page.get(&(inbox.clone(), key.number));
         let recipients = of_page.map(|fixed| &fixed.recipients);
-        let Some(mut mail) = visible(asking, inbox, key.clone(), address, recipients)? else {
-            return Ok(None);
+        let mut mail = match visible(asking, inbox, key.clone(), address, recipients)? {
+            Found::Mail(mail) => mail,
+            Found::Gone => return Ok(Found::Gone),
+            Found::Unreadable => return Ok(Found::Unreadable),
         };
         let wanted: Vec<_> = DETAILS
             .iter()
@@ -493,16 +490,17 @@ impl<R: RawMail> AppleMail<R> {
             .filter(|fact| of_page.is_none() || *fact != Fact::MessageId)
             .collect();
         let Some(mut facts) = asking.facts_of(inbox, key.number, &wanted)? else {
-            return Ok(None);
+            return Ok(Found::Unreadable);
         };
         let message_id = match of_page {
             Some(fixed) => Some(fixed.message_id.clone()),
             None => message_id(&mut facts),
         };
-        Ok(message_id.and_then(|message_id| {
+        let read = message_id.and_then(|message_id| {
             mail.key.message_id = message_id;
             Some(details(mail, &mut facts)?.0)
-        }))
+        });
+        Ok(read.map_or(Found::Unreadable, Found::Mail))
     }
 }
 
@@ -552,6 +550,7 @@ impl<R: RawMail> AppleMail<R> {
         let Some((inbox, mut mail)) = self.locate(asking, lookup, address)? else {
             return Ok(None);
         };
+        asking.check_details(inbox, mail.key.number)?;
         let wanted = [ORIGINAL, &[Fact::Headers], &[Fact::WasRepliedTo]].map(|facts| Wanted {
             inbox,
             number: mail.key.number,
@@ -594,6 +593,7 @@ impl<R: RawMail> AppleMail<R> {
             return Ok(None);
         };
         let number = mail.key.number;
+        asking.check_details(inbox, number)?;
         let Some(mut facts) = asking.facts_of(inbox, number, DETAILS)? else {
             return Ok(None);
         };
@@ -627,21 +627,22 @@ impl<R: RawMail> AppleMail<R> {
     }
 }
 
-/// The mail that `key` names, if the Fonso may see it now. Asks for nothing else,
-/// and only for its junk status if its recipients are known.
+/// The mail that `key` names, if the Fonso may see it now. Another one counts as
+/// gone. Asks for nothing else, and only for its junk status if its recipients are
+/// known.
 fn visible<R: RawMail>(
     asking: &Asking<'_, R>,
     inbox: &Inbox,
     key: MailKey,
     address: &str,
     recipients: Option<&Recipients>,
-) -> Result<Option<InboxMail>, SourceError> {
+) -> Result<Found<InboxMail>, SourceError> {
     let wanted = match recipients {
         Some(_) => &[Fact::Junk],
         None => VISIBILITY,
     };
     let Some(mut facts) = asking.facts_of(inbox, key.number, wanted)? else {
-        return Ok(None);
+        return Ok(Found::Unreadable);
     };
     let recipients = match recipients {
         Some(known) => Some(known.clone()),
@@ -656,7 +657,11 @@ fn visible<R: RawMail>(
             to: recipients.to,
             cc: recipients.cc,
         });
-    Ok(mail.filter(|mail| is_visible(mail, address)))
+    Ok(match mail {
+        None => Found::Unreadable,
+        Some(mail) if is_visible(&mail, address) => Found::Mail(mail),
+        Some(_) => Found::Gone,
+    })
 }
 
 /// The same for a mail that the Fonso named itself. Mail is only asked about a mail
@@ -667,13 +672,21 @@ fn visible_or_silent<R: RawMail>(
     key: MailKey,
     address: &str,
 ) -> Result<Option<InboxMail>, ReadError> {
-    visible(asking, inbox, key, address, None).map_err(|error| {
-        asking.hidden_error.set(Some(error));
-        ReadError::NotFound
-    })
+    match visible(asking, inbox, key, address, None) {
+        Ok(Found::Mail(mail)) => Ok(Some(mail)),
+        Ok(Found::Gone | Found::Unreadable) => Ok(None),
+        Err(error) => {
+            asking.hidden_error.set(Some(error));
+            Err(ReadError::NotFound)
+        }
+    }
 }
 
 impl<R: RawMail> MailSource for AppleMail<R> {
+    fn start_anew(&mut self) {
+        *self = Self::new(Arc::clone(&self.raw), self.pause.counter());
+    }
+
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError> {
         self.page.clear();
         Ok(self.state_in_time(deadline))
@@ -689,7 +702,7 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         keys: &[MailKey],
         address: &str,
         deadline: Instant,
-    ) -> Result<Vec<Option<Details>>, SourceError> {
+    ) -> Result<Vec<Found<Details>>, SourceError> {
         self.question(deadline, |source, asking| {
             source.read_details(asking, keys, address)
         })

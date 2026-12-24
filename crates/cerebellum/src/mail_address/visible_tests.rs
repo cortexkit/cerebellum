@@ -64,6 +64,12 @@ fn subjects(found: &[Option<Visible<Details>>]) -> Vec<Option<&str>> {
         .collect()
 }
 
+/// The details of the mails that were found, in the order of the keys.
+async fn found_details(worker: &MailWorker, keys: &[MailKey]) -> Vec<Option<Visible<Details>>> {
+    let found = details(worker, ADDRESS, keys, deadline()).await.unwrap();
+    found.into_iter().map(Found::mail).collect()
+}
+
 async fn assert_not_found(worker: &MailWorker, id: &str, case: &str) {
     let error = read(worker, ADDRESS, id, deadline()).await.err();
     assert_eq!(error, Some(ReadError::NotFound), "{case}");
@@ -107,7 +113,7 @@ async fn only_inbox_mail_with_the_address_in_to_or_cc_is_visible() {
     messages.extend([to.clone(), cc.clone()]);
     let worker = MailWorker::start(FakeMail::new(messages)).unwrap();
     let keys = matches(&worker).await;
-    let found = details(&worker, ADDRESS, &keys, deadline()).await.unwrap();
+    let found = found_details(&worker, &keys).await;
     assert_eq!(
         subjects(&found),
         [Some("Fictional subject 1"), Some("Fictional subject 2")]
@@ -121,7 +127,7 @@ async fn only_inbox_mail_with_the_address_in_to_or_cc_is_visible() {
     }
     // Knowing the exact name of a mail doesn't make it visible either.
     let keys: Vec<_> = hidden.iter().map(|m| m.key().clone()).collect();
-    let found = details(&worker, ADDRESS, &keys, deadline()).await.unwrap();
+    let found = found_details(&worker, &keys).await;
     assert_eq!(subjects(&found), vec![None; hidden.len()]);
     for message in &hidden {
         assert_not_found(&worker, &mint(message), &message.key().number.to_string()).await;
@@ -148,7 +154,7 @@ async fn a_mail_that_changes_between_finding_and_reading_is_left_out() {
         fourth.clone(),
         second.clone(),
     ]);
-    let found = details(&worker, ADDRESS, &keys, deadline()).await.unwrap();
+    let found = found_details(&worker, &keys).await;
     assert_eq!(
         subjects(&found),
         [
@@ -169,7 +175,7 @@ async fn a_mail_that_changes_between_finding_and_reading_is_left_out() {
     facts(&mut twin).key.message_id = Some("<twin@example.com>".into());
     twin.full.details.subject = Some("Another mail".into());
     fake.replace(vec![junk, newcomer, twin, fourth]);
-    let found = details(&worker, ADDRESS, &keys, deadline()).await.unwrap();
+    let found = found_details(&worker, &keys).await;
     assert_eq!(
         subjects(&found),
         [None, None, None, Some("Fictional subject 4")]
@@ -253,7 +259,7 @@ async fn a_mail_without_a_usable_message_id_is_read_by_number_only() {
         facts(&mut original).key.message_id = message_id;
         fake.replace(vec![original.clone()]);
         let keys = matches(&worker).await;
-        let found = details(&worker, ADDRESS, &keys, deadline()).await.unwrap();
+        let found = found_details(&worker, &keys).await;
         let id = &found[0].as_ref().unwrap().id;
         assert!(id.len() <= MAX_ID_BYTES);
         let one = read(&worker, ADDRESS, id, deadline()).await.unwrap();

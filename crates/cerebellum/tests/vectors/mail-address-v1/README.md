@@ -44,13 +44,13 @@ follow each other: each request has the cursor of the reply before it, except
 | `check.more` | 51 new mails came. One check counts at most 50 of them, and `more` says that this pass over the inboxes isn't finished. `more` can also come with a count of 0. |
 | `check.rest` | The next check goes on from there and finds the last one. |
 | `check.reset` | The person chose another address, so the cursor and everything counted with it are of no use any more. |
-| `check.skipped` | One new mail, and one that Mail didn't answer about in time, so that it was passed over. `skipped` is there only if it is above 0. |
+| `check.skipped` | One new mail, and one that Mail couldn't tell about, so that it was passed over. `skipped` is there only if it is above 0. |
 | `check.mail-unavailable` | Mail is closed. The other reasons are `not_permitted` and `timeout`. |
 | `check.mail-address-off` | The person turned the ability off. |
 
 `skipped` says how many mails this check couldn't look at. Nobody knows whether
-they are new or for this address. Mail isn't asked about such a mail for a day, so
-the following checks tell of the same one again; don't add the numbers up. If it
+they are new or for this address. Mail may not be asked about such a mail for a
+day, so the following checks tell of the same one again; don't add the numbers up. If it
 is a new one for this address, `count` includes it once Mail answers, if that is
 within 48 hours of the newest mail.
 
@@ -73,7 +73,7 @@ disk queue and a blocked connection.
 
 | File | What it shows |
 | --- | --- |
-| `messages-list.skipped` | One message, and `skipped` for one that Mail didn't answer about in time. `skipped` is there only if it is above 0. Each reply counts only the messages that it passed itself, so over all pages of one list the numbers add up. |
+| `messages-list.skipped` | One message, and `skipped` for one that Mail couldn't tell about. `skipped` is there only if it is above 0. Each reply counts only the messages that it passed itself, so over all pages of one list the numbers add up. |
 
 ## The operation `messages.reply`
 

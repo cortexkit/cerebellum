@@ -477,6 +477,51 @@ git reset -q --hard HEAD^
 rm -rf "$submodule"
 address_build
 
+# Settings of the local repository can make Git's status say nothing about a changed
+# file, or show another tree for the reviewed commit. The build must see it anyway.
+expect_hidden_from_status() {
+  if [[ -n $(git status --porcelain) ]]; then
+    printf 'FAIL %s: this fixture does not hide the change\n' "$1" >&2
+    failures=$((failures + 1))
+  fi
+}
+printf '#!/bin/sh\nprintf "token\\0"\n' > "$scratch/no-change"
+chmod +x "$scratch/no-change"
+git config core.fsmonitor "$scratch/no-change"
+git update-index --fsmonitor
+git status --porcelain
+printf '\n// hidden edit\n' >> "$mail_source"
+expect_hidden_from_status 'fsmonitor'
+expect_refused 'Mail source edit that an fsmonitor program hides' \
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
+git config --unset core.fsmonitor
+git update-index --no-fsmonitor
+git restore -- "$mail_source"
+address_build
+
+git show "HEAD:$mail_source" > "$scratch/committed-source"
+git config filter.hide.clean "cat '$scratch/committed-source'"
+printf '%s filter=hide\n' "$mail_source" > .git/info/attributes
+printf '\n// hidden edit\n' >> "$mail_source"
+git add "$mail_source"
+expect_hidden_from_status 'filter'
+expect_refused 'Mail source edit that a local filter hides' \
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: $mail_source" address_build
+rm .git/info/attributes
+git config --unset filter.hide.clean
+git restore -- "$mail_source"
+address_build
+
+printf '\n// unreviewed edit\n' >> "$mail_source"
+git commit -qam 'Unreviewed Mail edit behind a replaced commit'
+reviewed_parent=$(git rev-parse "$bound_tip^")
+git replace "$bound_tip" "$(git commit-tree 'HEAD^{tree}' -p "$reviewed_parent" -m 'Bind both fixture reviews')"
+expect_refused 'committed Mail source edit that a replaced commit hides' \
+  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
+git replace -d "$bound_tip" > /dev/null
+git reset -q --hard HEAD^
+address_build
+
 printf '\n// unreviewed edit\n' >> "$mail_source"
 expect_refused 'uncommitted Mail source edit' \
   "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
