@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use super::invalid;
+use super::{invalid, rpm};
 
 #[derive(Clone, Copy)]
 struct Browser {
@@ -52,21 +52,41 @@ pub(super) fn verify_image(path: &Path, image: &File) -> io::Result<(LinuxBrowse
         }
     }
 
+    let package = installed_package(browser, dpkg_version(browser), rpm::chrome_version)?;
+    Ok((browser.kind, package))
+}
+
+/// rpm is asked only when dpkg has no installed record of the browser. If dpkg's
+/// database can't be read safely, it's unknown who installed the browser, so the
+/// error is returned and rpm isn't asked.
+fn installed_package(
+    browser: Browser,
+    dpkg: io::Result<Option<String>>,
+    rpm: impl FnOnce() -> io::Result<String>,
+) -> io::Result<LinuxPackage> {
+    let (manager, version) = match dpkg? {
+        Some(version) => (LinuxPackageManager::Dpkg, version),
+        None if browser.kind == LinuxBrowser::GoogleChrome => (LinuxPackageManager::Rpm, rpm()?),
+        None => return Err(invalid("no installed dpkg record lists the browser")),
+    };
+    Ok(LinuxPackage {
+        manager,
+        name: browser.package.to_owned(),
+        version,
+    })
+}
+
+fn dpkg_version(browser: Browser) -> io::Result<Option<String>> {
     let native_arch = dpkg_architecture(std::env::consts::ARCH)
         .ok_or_else(|| invalid("unsupported native dpkg architecture"))?;
-    let status = read_dpkg_status()?;
-    let version = package_version(&status, browser.package, native_arch, |suffix| {
+    let status = match read_dpkg_status() {
+        // A computer that uses rpm has no dpkg database.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        status => status?,
+    };
+    package_version(&status, browser.package, native_arch, |suffix| {
         read_dpkg_file_list_contains(browser.package, suffix, Path::new(browser.executable))
-    })?;
-
-    Ok((
-        browser.kind,
-        LinuxPackage {
-            manager: LinuxPackageManager::Dpkg,
-            name: browser.package.to_owned(),
-            version,
-        },
-    ))
+    })
 }
 
 fn browser_at_path(path: &Path) -> io::Result<Browser> {
@@ -93,7 +113,7 @@ fn package_version(
     package: &str,
     native_arch: &str,
     mut list_contains: impl FnMut(Option<&str>) -> io::Result<bool>,
-) -> io::Result<String> {
+) -> io::Result<Option<String>> {
     let mut lists_path = |suffix| match list_contains(suffix) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         result => result,
@@ -119,9 +139,7 @@ fn package_version(
             return Err(invalid("multiple installed dpkg records match the browser"));
         }
     }
-    matched
-        .map(str::to_owned)
-        .ok_or_else(|| invalid("no installed dpkg record lists the browser"))
+    Ok(matched.map(str::to_owned))
 }
 
 #[cfg(test)]
@@ -137,7 +155,54 @@ mod tests {
             } else {
                 Err(io::ErrorKind::NotFound.into())
             }
-        })
+        })?
+        .ok_or_else(|| invalid("no installed record"))
+    }
+
+    fn chrome() -> Browser {
+        browser_at_path(Path::new("/opt/google/chrome/chrome")).unwrap()
+    }
+
+    #[test]
+    fn rpm_is_asked_only_when_dpkg_has_no_record_of_google_chrome() {
+        let package = |manager, version: &str| LinuxPackage {
+            manager,
+            name: "google-chrome-stable".into(),
+            version: version.into(),
+        };
+        let unasked = || panic!("rpm must not be asked");
+        assert_eq!(
+            installed_package(chrome(), Ok(Some("143.0-1".into())), unasked).unwrap(),
+            package(LinuxPackageManager::Dpkg, "143.0-1")
+        );
+        assert_eq!(
+            installed_package(chrome(), Ok(None), || Ok("143.0-2".into())).unwrap(),
+            package(LinuxPackageManager::Rpm, "143.0-2")
+        );
+        assert!(installed_package(chrome(), Ok(None), || Err(invalid("rpm"))).is_err());
+
+        let chromium = browser_at_path(Path::new("/usr/lib/chromium/chromium")).unwrap();
+        assert!(installed_package(chromium, Ok(None), unasked).is_err());
+    }
+
+    #[test]
+    fn a_dpkg_error_refuses_without_asking_rpm() {
+        let two_records = package_version(
+            &format!("{CHROMIUM_RECORD}\n{CHROMIUM_RECORD}"),
+            "chromium",
+            "amd64",
+            |_| Ok(true),
+        );
+        for failed in [
+            two_records,
+            Err(io::ErrorKind::PermissionDenied.into()),
+            Err(invalid("package path is not protected")),
+        ] {
+            assert!(failed.is_err());
+            assert!(
+                installed_package(chrome(), failed, || panic!("rpm must not be asked")).is_err()
+            );
+        }
     }
 
     #[test]

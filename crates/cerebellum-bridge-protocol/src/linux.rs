@@ -20,6 +20,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 mod dpkg;
+mod rpm;
 #[cfg(test)]
 mod tests;
 

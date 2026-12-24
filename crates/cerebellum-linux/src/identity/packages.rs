@@ -10,8 +10,8 @@ mod rpm_reader;
 pub(super) use dpkg_status::read_dpkg_package_status_at;
 pub use dpkg_status::DpkgPackageStatus;
 use dpkg_status::{DpkgInventory, DpkgStatus};
-pub use rpm_reader::RpmChromeStableStatus;
 use rpm_reader::RpmQuery;
+pub use rpm_reader::{RpmChromeOwner, RpmChromeStableStatus};
 
 const PKG_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const RPM_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
