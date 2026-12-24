@@ -62,6 +62,9 @@ const ADAPTER_BUDGET: Duration = Duration::from_secs(31);
 const FIELDS_TIMEOUT: Duration = Duration::from_secs(5);
 // Leave time for the cutoff timer to wake and the blocking task to start.
 const COMMIT_START_MARGIN: Duration = Duration::from_millis(400);
+/// How long a Save or Send waits for another call that holds the permissions.
+/// A call holds them while it reads or writes a small file.
+const PERMISSIONS_WAIT: Duration = Duration::from_secs(1);
 
 /// What the person asked for. It decides what a refusal says about the message
 /// that is left behind.
@@ -825,9 +828,10 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
+            let wait = Self::permissions_wait(time);
             self.adapter.save(time, target, || {
                 let handoff = issue
-                    .issue(deadline, None)
+                    .issue(deadline, wait, None, || Ok(()))
                     .map_err(|why| MailError::IssueRefused(why.code))?;
                 issued = true;
                 Ok(handoff)
@@ -851,6 +855,13 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     }
 
     const COMMIT_RESERVE: Duration = A::COMMIT_TIMEOUT.saturating_add(COMMIT_START_MARGIN);
+
+    /// How long the committed Save or Send may wait for the permissions and still
+    /// have the whole time of its event.
+    fn permissions_wait(time: &Window) -> Duration {
+        let spare = time.budget.saturating_sub(A::COMMIT_TIMEOUT);
+        spare.min(PERMISSIONS_WAIT)
+    }
 
     /// When the checks before the committed Save or Send must have ended, so
     /// that the event still gets its whole time.

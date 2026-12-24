@@ -758,20 +758,21 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let target = self.message.as_mut().expect("constructed message");
         let result = self.budget.event(|time| {
             let deadline = time.deadline;
+            let wait = Self::permissions_wait(time);
             let issued = &mut issued;
             self.adapter.send(time, target, move || {
-                let ready = if marked_rules.covered() {
-                    Some(
-                        drain
-                            .hold_ready_for_mail()
-                            .ok_or(MailError::IssueRefused("withdrawn"))?,
-                    )
-                } else {
-                    None
-                };
                 Ok(move || {
-                    let result = issue.issue(deadline, Some(scope));
-                    drop(ready);
+                    // Only once the permissions are held: a call that holds them
+                    // reads the drain as well and could wait for this one.
+                    let ready = || {
+                        let ready = marked_rules.covered().then(|| {
+                            drain
+                                .hold_ready_for_mail()
+                                .ok_or_else(|| Refusal::new("withdrawn"))
+                        });
+                        ready.transpose()
+                    };
+                    let result = issue.issue(deadline, wait, Some(scope), ready);
                     drop(rules);
                     let handoff = result.map_err(|why| MailError::IssueRefused(why.code))?;
                     *issued = true;

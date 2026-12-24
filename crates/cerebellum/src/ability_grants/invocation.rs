@@ -203,15 +203,21 @@ impl InvocationGuard {
     /// Run a nonblocking issue step against a grant already checked by
     /// `check_grant`. Mutations under the process lock advance the stamp, so
     /// an unchanged stamp still identifies the row and reach we checked.
+    ///
+    /// Another call may hold the store at this moment, only to read it, so this
+    /// blocks the thread for up to `wait`. The caller must hold nothing that a
+    /// holder of the store can wait for, such as the first drain or the list of
+    /// Mail handoffs.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn with_checked_grant<T>(
         &self,
+        wait: std::time::Duration,
         issue: impl FnOnce(&str) -> T,
     ) -> Result<T, GuardRefusal> {
         let state = self
             .store
             .grants
-            .try_lock()
+            .lock_within(wait)
             .ok_or(GuardRefusal::StoreUnavailable)?;
         if state.stamp(&self.pair) != self.stamp || state.removal_owed(&self.pair.ability) {
             return Err(GuardRefusal::GrantChanged);
@@ -257,6 +263,14 @@ impl AbilityGrants {
     /// launch makes its final check.
     pub(crate) fn hold_process_for_test(&self) -> impl Sized + '_ {
         self.lock().unwrap()
+    }
+
+    /// Told when a Save or Send next has to wait for the store.
+    #[cfg(mail_reviewed)]
+    pub(crate) fn tell_next_wait_for_test(&self) -> std::sync::mpsc::Receiver<()> {
+        let (waits, told) = std::sync::mpsc::channel();
+        self.grants.tell_next_wait(waits);
+        told
     }
 
     /// The next publication signals `started` once it holds the publication

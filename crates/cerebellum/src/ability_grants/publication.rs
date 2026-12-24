@@ -12,6 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+use std::{
+    sync::TryLockError,
+    time::{Duration, Instant},
+};
 
 use super::{storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
 use crate::private_content::ReplaceError;
@@ -126,6 +131,8 @@ pub(super) struct GrantCell {
     publications: Mutex<u64>,
     #[cfg(test)]
     pause_publication: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    #[cfg(all(test, mail_reviewed))]
+    tell_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl GrantCell {
@@ -136,6 +143,8 @@ impl GrantCell {
             publications: Mutex::default(),
             #[cfg(test)]
             pause_publication: Mutex::default(),
+            #[cfg(all(test, mail_reviewed))]
+            tell_wait: Mutex::default(),
         }
     }
 
@@ -160,10 +169,29 @@ impl GrantCell {
         })
     }
 
-    /// The state if no one holds it and no holder panicked. Never waits.
+    /// The state as soon as no one holds it, or `None` if that takes longer than
+    /// `wait` or a holder panicked. It blocks the thread, so don't call it on a
+    /// thread of the async runtime.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-    pub(super) fn try_lock(&self) -> Option<MutexGuard<'_, ProcessState>> {
-        self.process.try_lock().ok()
+    pub(super) fn lock_within(&self, wait: Duration) -> Option<MutexGuard<'_, ProcessState>> {
+        const BETWEEN_TRIES: Duration = Duration::from_millis(5);
+        let started = Instant::now();
+        loop {
+            match self.process.try_lock() {
+                Ok(state) => return Some(state),
+                Err(TryLockError::Poisoned(_)) => return None,
+                Err(TryLockError::WouldBlock) => {}
+            }
+            #[cfg(all(test, mail_reviewed))]
+            if let Some(waits) = self.tell_wait.lock().unwrap().take() {
+                let _ = waits.send(());
+            }
+            let left = wait.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::sleep(left.min(BETWEEN_TRIES));
+        }
     }
 
     pub(super) fn load(&self, state: &mut ProcessState) -> Result<Rows, StoreError> {
@@ -301,6 +329,12 @@ impl GrantCell {
 
     pub(super) fn is_locked(&self) -> bool {
         self.process.try_lock().is_err()
+    }
+
+    /// `waits` is told when `lock_within` next finds the state held.
+    #[cfg(mail_reviewed)]
+    pub(super) fn tell_next_wait(&self, waits: std::sync::mpsc::Sender<()>) {
+        *self.tell_wait.lock().unwrap() = Some(waits);
     }
 
     /// The next publication signals `started` once it holds the count, then

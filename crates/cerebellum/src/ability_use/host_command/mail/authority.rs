@@ -1,13 +1,17 @@
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use tokio::time::{timeout_at, Instant};
 
 use crate::{
-    email_rules::matching::SendHandoff, mail_handoffs::Token, terminal_arbiter::MutationDenied,
-    AcceptedBindFacts, RouteBindings, TerminalArbiter, TerminalCause,
+    ability_grants::GuardRefusal, email_rules::matching::SendHandoff, mail_handoffs::Token,
+    terminal_arbiter::MutationDenied, AcceptedBindFacts, RouteBindings, TerminalArbiter,
+    TerminalCause,
 };
 
 use super::{super::Context, Refusal};
@@ -60,9 +64,7 @@ impl Context {
     /// next event after a withdrawal.
     pub(super) fn check_before_write(&self) -> Result<(), Refusal> {
         self.check_running()?;
-        self.guard
-            .check_grant()
-            .map_err(|_| Refusal::new("withdrawn"))
+        self.guard.check_grant().map_err(grant_refusal)
     }
 
     pub(super) fn check_running(&self) -> Result<(), Refusal> {
@@ -124,10 +126,7 @@ impl Commit {
             if let Some(hook) = &before.test_checks.read_grant {
                 hook();
             }
-            before
-                .guard
-                .check_grant()
-                .map_err(|_| Refusal::new("withdrawn"))?;
+            before.guard.check_grant().map_err(grant_refusal)?;
             before.check_bind()
         })
         .await?;
@@ -184,9 +183,10 @@ impl MarkedCommit {
                 hook();
             }
             // After the mark, cancellation cannot invalidate the grant snapshot.
-            if !self.0.gate.ordinary_grants_live() || context.guard.check_grant().is_err() {
+            if !self.0.gate.ordinary_grants_live() {
                 return Err(Refusal::new("withdrawn"));
             }
+            context.guard.check_grant().map_err(grant_refusal)?;
             Ok(AuthorizedCommit(context))
         })
         .await
@@ -196,10 +196,7 @@ impl MarkedCommit {
 impl AuthorizedCommit {
     pub(super) async fn prepare_issue(self, cutoff: Instant) -> Result<IssueCommit, Refusal> {
         bounded_read(cutoff, move || {
-            self.0
-                .guard
-                .check_grant()
-                .map_err(|_| Refusal::new("withdrawn"))?;
+            self.0.guard.check_grant().map_err(grant_refusal)?;
             Ok(IssueCommit(self.0))
         })
         .await
@@ -207,22 +204,37 @@ impl AuthorizedCommit {
 }
 
 impl IssueCommit {
-    pub(super) fn issue(
+    /// The last decision before the Save or Send. It blocks the thread for up to
+    /// `wait` until no other call holds the store of permissions. `hold` runs
+    /// after that wait, and what it returns is kept until the handoff is
+    /// registered.
+    pub(super) fn issue<T>(
         self,
         cutoff: Instant,
+        wait: Duration,
         send: Option<SendHandoff>,
+        hold: impl FnOnce() -> Result<T, Refusal>,
     ) -> Result<Token, Refusal> {
         self.0
             .guard
-            .with_checked_grant(|agent| {
+            .with_checked_grant(wait, |agent| {
                 check_cutoff(cutoff)?;
+                let _held = hold()?;
                 self.0.terminal.witness.mark_committed();
                 let signal = self.0.handoff.clone();
                 let handoffs = &self.0.handoffs;
                 Ok(handoffs.register_for(self.0.guard.ability(), agent, signal, send))
             })
-            .map_err(|_| Refusal::new("withdrawn"))?
+            .map_err(grant_refusal)?
     }
+}
+
+/// A store that can't be read says nothing about what the person decided.
+fn grant_refusal(why: GuardRefusal) -> Refusal {
+    Refusal::new(match why {
+        GuardRefusal::StoreUnavailable => why.code(),
+        _ => "withdrawn",
+    })
 }
 
 fn mark_failure(cause: MutationDenied) -> Refusal {

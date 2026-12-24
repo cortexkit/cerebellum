@@ -440,6 +440,24 @@ async fn the_checks_before_the_commit_leave_its_event_the_whole_time() {
     assert_eq!(work.commit_cutoff(), now);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_permissions_leaves_the_last_event_the_whole_time() {
+    let event = Driver::COMMIT_TIMEOUT;
+    let ms = Duration::from_millis;
+    for (left, wait) in [
+        (event + ms(5_000), ms(1_000)),
+        (event + ms(400), ms(400)),
+        (event, ms(0)),
+        (event / 2, ms(0)),
+    ] {
+        let mut work = draft_work(&Fake::default(), Instant::now() + left);
+        let longest = work
+            .budget
+            .event(|time| Ok(Work::<Driver, NewEmail>::permissions_wait(time)));
+        assert_eq!(longest, Ok(wait), "{left:?}");
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn check_single_mark() -> TestAdapter {
     Arc::new(|context, _| {
