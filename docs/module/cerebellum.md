@@ -212,7 +212,7 @@ No approval allows these:
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
-- **Typing into password and payment card fields** in a browser, and into password fields in an app. A Fonso asks you to enter those yourself, or hands you the sign-in page.
+- **Typing into password and payment card fields** in a browser, and into password fields in an app (on macOS with one limit, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
 - **The Alfonso desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
@@ -236,6 +236,8 @@ Browser and Computer Use checks the current user's Windows registration. It requ
 Refusals include `package_not_store_signed`, `package_status_bad`, `package_external_location` (also for a program outside the registered install folder) and `package_files_writable` (a declared mutable folder, as in some Store games). Before each action, the package, application and publisher must still match the approval. A Store update that preserves that identity does not require a new approval.
 
 Protected targets include the Start menu, taskbar, lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog and AccountsControl), Windows Hello enrollment, SmartScreen's app-reputation prompt, family safety controls, the assigned-access lock screen, Take a Test, Windows Security on Windows 10 and 11, Search and the touch keyboard host. Approval does not override these exclusions.
+
+**Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If the app takes longer, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
 **A power cut on Windows.** Windows doesn't confirm that a new folder has reached the disk. If the power fails within seconds of your very first approval, that approval can be gone afterwards, and you're asked again.
 
