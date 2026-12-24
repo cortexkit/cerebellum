@@ -292,6 +292,9 @@ fn a_java_launcher_is_known_by_the_end_of_its_identifier_and_its_file_name() {
         assert_eq!(!choices.contains(&ALLOW_ALWAYS), shared, "{case}");
         let (old, _) = saved(vec![row("old", GrantSubject::App(identity.into()), false)]);
         assert_eq!(!old.holds(&caller, &need), shared, "{case}");
+        // Its card is an ordinary one, without a word about the signature.
+        let asked = matches!(old.standing(&caller, &need, false), Standing::Unasked);
+        assert_eq!(asked, shared, "{case}");
     }
 }
 
