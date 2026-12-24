@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use super::vault::{ClaustrumVault, CookieVault, VaultReachError};
 use crate::browser::fill::{
     Approval, LoginMaterial, LoginMaterialSource, SecretUseAnswer, SecretUseRefusalReason,
-    SecretUseRequest, SourceFuture, SourceUnavailable,
+    SecretUseRequest, SourceFuture, SourceUnavailable, VaultCard,
 };
 
 /// Includes connection, authentication, route opening, and the single reply.
@@ -142,7 +142,7 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> SecretUseAnswer {
 enum Atom {
     Text(Zeroizing<String>),
     Number(u64),
-    Error(Option<SecretUseRefusalReason>),
+    Error(SecretUseAnswer),
 }
 
 struct Reader<'a> {
@@ -314,21 +314,25 @@ impl Reader<'_> {
                         .find(|(key, _)| key.as_str() == name)
                         .map(|(_, value)| value.as_str())
                 };
-                if find("code").is_none() || find("class").is_none() {
-                    return None;
+                let code = find("code")?;
+                find("class")?;
+                if code == "pending_limit" {
+                    return Some(Atom::Error(SecretUseAnswer::PendingLimit {
+                        declined: find("reason") == Some("declined"),
+                    }));
                 }
                 // An unknown reason word still refuses, but carries no
                 // explanation this build can vouch for.
                 let reason = find("reason").and_then(SecretUseRefusalReason::from_word);
-                Some(Atom::Error(reason))
+                Some(Atom::Error(SecretUseAnswer::Refused { reason }))
             }
             _ => None,
         })?;
         if fields.len() == 1 && fields[0].0.as_str() == "error" {
-            let Atom::Error(reason) = fields.remove(0).1 else {
+            let Atom::Error(answer) = fields.remove(0).1 else {
                 return None;
             };
-            return Some(SecretUseAnswer::Refused { reason });
+            return Some(answer);
         }
         let take = |fields: &mut Vec<(Zeroizing<String>, Atom)>, name: &str| {
             let i = fields.iter().position(|(key, _)| key.as_str() == name)?;
@@ -358,15 +362,30 @@ impl Reader<'_> {
                         totp,
                     }))
             }
+            // Whether a statement is present says who files the card: with one
+            // this module does, without one the vault already has.
             "approval_required" => {
+                if fields.is_empty() {
+                    return Some(SecretUseAnswer::VaultAsksPerson(None));
+                }
                 let request_id = text(&mut fields, "request_id")?;
-                let statement = text(&mut fields, "statement_b64url")?;
                 let Atom::Number(expires_at_ms) = take(&mut fields, "expires_at_ms")? else {
                     return None;
                 };
-                (fields.is_empty() && !request_id.is_empty() && !statement.is_empty()).then(|| {
+                if request_id.is_empty() {
+                    return None;
+                }
+                let request_id = request_id.to_string();
+                if fields.is_empty() {
+                    return Some(SecretUseAnswer::VaultAsksPerson(Some(VaultCard {
+                        request_id,
+                        expires_at_ms,
+                    })));
+                }
+                let statement = text(&mut fields, "statement_b64url")?;
+                (fields.is_empty() && !statement.is_empty()).then(|| {
                     SecretUseAnswer::ApprovalRequired(Approval {
-                        request_id: request_id.to_string(),
+                        request_id,
                         statement_b64url: statement.to_string(),
                         expires_at_ms,
                     })
@@ -472,7 +491,6 @@ mod tests {
             ("name_exists", "permanent"),
             ("secret_setup_incomplete", "permanent"),
             ("pairing_unavailable", "transient"),
-            ("pending_limit", "transient"),
             ("store_error", "transient"),
             ("future_code", "future_class"),
         ] {
@@ -514,6 +532,78 @@ mod tests {
                 decode_reply(invalid),
                 SecretUseAnswer::Refused { reason: None }
             ));
+        }
+    }
+
+    #[test]
+    fn an_approval_without_a_statement_is_the_vaults_own_card() {
+        assert!(matches!(
+            reply(br#"{"status":"approval_required"}"#),
+            SecretUseAnswer::VaultAsksPerson(None)
+        ));
+        let SecretUseAnswer::VaultAsksPerson(Some(card)) =
+            reply(br#"{"status":"approval_required","request_id":"r","expires_at_ms":7}"#)
+        else {
+            panic!("the vault's own card");
+        };
+        assert_eq!(
+            card,
+            VaultCard {
+                request_id: "r".into(),
+                expires_at_ms: 7
+            }
+        );
+        for invalid in [
+            // Only one of the two card members.
+            r#"{"status":"approval_required","request_id":"r"}"#,
+            r#"{"status":"approval_required","expires_at_ms":7}"#,
+            // A statement without the rest of the old form.
+            r#"{"status":"approval_required","statement_b64url":"s"}"#,
+            r#"{"status":"approval_required","request_id":"r","statement_b64url":"s"}"#,
+            r#"{"status":"approval_required","expires_at_ms":7,"statement_b64url":"s"}"#,
+            // A member that belongs to neither form.
+            r#"{"status":"approval_required","kind":"site_login"}"#,
+            r#"{"status":"approval_required","extra":"x"}"#,
+            r#"{"status":"approval_required","request_id":"r","expires_at_ms":7,"kind":"site_login"}"#,
+            r#"{"status":"approval_required","request_id":"r","expires_at_ms":7,"extra":"x"}"#,
+            r#"{"status":"approval_required","request_id":"r","expires_at_ms":7,"statement_b64url":"s","kind":"site_login"}"#,
+            // Empty or mistyped values, and a repeated member.
+            r#"{"status":"approval_required","request_id":"","expires_at_ms":7}"#,
+            r#"{"status":"approval_required","request_id":"r","expires_at_ms":"7"}"#,
+            r#"{"status":"approval_required","request_id":7,"expires_at_ms":7}"#,
+            r#"{"status":"approval_required","status":"approval_required"}"#,
+        ] {
+            assert_refused_reason(reply(invalid.as_bytes()), None);
+        }
+    }
+
+    #[test]
+    fn pending_limit_says_whether_the_person_declined() {
+        for (body, expected) in [
+            (
+                r#"{"error":{"code":"pending_limit","class":"transient"}}"#,
+                false,
+            ),
+            (
+                r#"{"error":{"code":"pending_limit","class":"transient","reason":"declined"}}"#,
+                true,
+            ),
+            (
+                r#"{"error":{"code":"pending_limit","class":"transient","reason":"future"}}"#,
+                false,
+            ),
+        ] {
+            let SecretUseAnswer::PendingLimit { declined } = reply(body.as_bytes()) else {
+                panic!("{body}");
+            };
+            assert_eq!(declined, expected, "{body}");
+        }
+        for refused in [
+            r#"{"error":{"code":"pending_limit"}}"#,
+            r#"{"error":{"code":"pending_limit","class":"transient","extra":"x"}}"#,
+            r#"{"error":{"code":"not_found","class":"permanent","reason":"declined"}}"#,
+        ] {
+            assert_refused_reason(reply(refused.as_bytes()), None);
         }
     }
 
