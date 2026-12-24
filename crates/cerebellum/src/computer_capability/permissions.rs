@@ -405,17 +405,33 @@ fn missing_permission_remedy(_service: PermissionService, _label: &str) -> Strin
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn missing_permission_remedy(_service: PermissionService, label: &str) -> String {
+    let program = std::env::current_exe().unwrap_or_default();
+    let name = listed_name(&program);
     #[cfg(target_os = "macos")]
     if refreshable(_service) {
         return format!(
-            "On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, \
+            "On macOS, grant {label} to {name} in System Settings > Privacy & Security, \
              then retry; restart cerebellum if the permission is still unavailable"
         );
     }
     format!(
-        "On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then \
+        "On macOS, grant {label} to {name} in System Settings > Privacy & Security, then \
          restart cerebellum; permission readings are taken only at startup"
     )
+}
+
+/// The name under which macOS lists this program in System Settings. A release
+/// packs it as an app, which is listed by the name of its folder. A plain
+/// program is listed by its file name.
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+pub(super) fn listed_name(program: &std::path::Path) -> &str {
+    program
+        .parent()
+        .filter(|folder| folder.ends_with("Contents/MacOS"))
+        .and_then(|folder| folder.ancestors().nth(2))
+        .filter(|app| app.extension().is_some_and(|extension| extension == "app"))
+        .and_then(|app| app.file_stem()?.to_str())
+        .unwrap_or("ck-cerebellum")
 }
 
 #[cfg(target_os = "linux")]
