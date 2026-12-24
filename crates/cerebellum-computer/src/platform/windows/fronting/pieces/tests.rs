@@ -234,14 +234,22 @@ fn windows_shortcut_leaves_the_app_exactly_while_a_program_has_it() {
         ..SyntheticKeyModifiers::NONE
     };
     let leaves = || chord_leaves_app(SyntheticKey::F19, ctrl_alt_shift);
-    assert!(!leaves());
     let held = cerebellum_windows::RegisteredHotKey::register(HotKey {
         key: 0x82,
         control: true,
         alt: true,
         shift: true,
-    })
-    .unwrap();
+    });
+    const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: i32 = 1459;
+    let held = match held {
+        // A build machine without a desktop can't say who has a shortcut.
+        Err(error) if error.raw_os_error() == Some(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION) => {
+            assert!(leaves(), "an unknown answer counts as taken");
+            eprintln!("only the unknown answer was checked: no interactive window station here");
+            return;
+        }
+        held => held.unwrap(),
+    };
     assert!(leaves());
     held.release().unwrap();
     assert!(!leaves());

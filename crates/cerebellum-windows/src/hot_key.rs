@@ -83,7 +83,9 @@ pub fn try_hot_key(hot_key: HotKey) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED;
+    use windows_sys::Win32::Foundation::{
+        ERROR_HOTKEY_ALREADY_REGISTERED, ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION,
+    };
 
     /// A shortcut that no ordinary program uses. Each test has its own, because
     /// the whole session shares them.
@@ -96,9 +98,24 @@ mod tests {
         }
     }
 
+    /// Windows keeps shortcuts only for a session with a desktop. A build
+    /// machine that runs its jobs as a service has none, and every registration
+    /// there fails with this one error.
+    fn without_a_desktop(key: u16) -> bool {
+        let refused = try_hot_key(rare(key)).err().and_then(|e| e.raw_os_error());
+        let missing = refused == Some(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION as i32);
+        if missing {
+            eprintln!("not checked: no interactive window station here");
+        }
+        missing
+    }
+
     #[test]
     fn windows_hot_key_reading_leaves_the_shortcut_free() {
         const VK_F22: u16 = 0x85;
+        if without_a_desktop(VK_F22) {
+            return;
+        }
         for _ in 0..3 {
             try_hot_key(rare(VK_F22)).unwrap();
         }
@@ -107,6 +124,9 @@ mod tests {
     #[test]
     fn windows_hot_key_reading_finds_a_shortcut_that_another_thread_registered() {
         const VK_F23: u16 = 0x86;
+        if without_a_desktop(VK_F23) {
+            return;
+        }
         let (registered, wait) = std::sync::mpsc::channel();
         let (end, ended) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {

@@ -434,12 +434,18 @@ async fn windows_shortcut_that_a_program_registered_needs_more_than_the_app_perm
             alt: true,
             shift: true,
         });
-        registered.send(held.is_ok()).unwrap();
+        let refused = held.as_ref().err().map(std::io::Error::raw_os_error);
+        registered.send(refused).unwrap();
         let _ = ended.recv();
     });
+    // A build machine without a desktop can't say who has a shortcut. There the
+    // unknown answer has to be refused like a shortcut that is taken.
+    const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: i32 = 1459;
+    let refused = wait.recv().unwrap();
+    let without_a_desktop = refused == Some(Some(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION));
     assert!(
-        wait.recv().unwrap(),
-        "another program has the test's shortcut"
+        refused.is_none() || without_a_desktop,
+        "another program has the test's shortcut: {refused:?}"
     );
     let taken = wire(&planes, "keys", keys("f18")).await;
     assert_eq!(
@@ -464,6 +470,10 @@ async fn windows_shortcut_that_a_program_registered_needs_more_than_the_app_perm
     );
     drop(end);
     holder.join().unwrap();
+    if without_a_desktop {
+        eprintln!("the free shortcut was not checked: no interactive window station here");
+        return;
+    }
     // Nothing answers for this app, so the free shortcut fails later, for
     // another reason.
     let free = wire(&planes, "keys", keys("f18")).await;
