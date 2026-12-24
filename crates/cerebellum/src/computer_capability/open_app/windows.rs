@@ -522,6 +522,7 @@ fn resolve_entries<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::computer_capability::windows_identity::machine_root_digest;
 
     fn app(name: &str, image: &str, hash: u8) -> InstalledApp {
         InstalledApp {
@@ -547,7 +548,7 @@ mod tests {
         let unsigned = provenance(&shortcut).unwrap();
         assert_eq!(unsigned.publisher, None);
         let signed = Principal::Signed {
-            root: [1; 32],
+            root: machine_root_digest(),
             cn: "Publisher".into(),
             organization: String::new(),
             program: "editor.exe".into(),
@@ -555,10 +556,7 @@ mod tests {
         shortcut.bundle_identity = signed.to_string();
         assert_eq!(
             provenance(&shortcut),
-            Some(known_publisher(
-                program_provenance(&signed, Some(r"C:\editor.exe"), false),
-                &signed
-            ))
+            Some(program_provenance(&signed, Some(r"C:\editor.exe"), false))
         );
         shortcut.bundle_identity = "no Windows identity".into();
         assert_eq!(provenance(&shortcut), None);

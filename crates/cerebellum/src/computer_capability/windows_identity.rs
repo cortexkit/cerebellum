@@ -511,10 +511,18 @@ pub(crate) fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppId
     })
 }
 
+/// The digest of a root certificate that this computer trusts, for a fixture
+/// whose publisher is known.
+#[cfg(test)]
+pub(super) fn machine_root_digest() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let roots = cerebellum_windows::machine_root_certificates().unwrap();
+    Sha256::digest(roots.first().expect("a trusted root certificate")).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha2::{Digest, Sha256};
 
     fn fixture(pid: u32, root: u8, original: &str, display: &str) -> RunningIdentity {
         RunningIdentity {
@@ -542,6 +550,10 @@ mod tests {
     fn a_card_shows_the_name_alone_and_the_publisher_and_program_apart() {
         let long = format!("{} Alfonso", "x".repeat(300));
         let mut app = fixture(1, 1, "one.exe", &long).identity;
+        let Principal::Signed { root, .. } = &mut app.principal else {
+            unreachable!()
+        };
+        *root = machine_root_digest();
         let shown = |app: &LiveIdentity| provenance(app).shown("win-fixture");
         assert_eq!(card_name(&app), format!("{}…", "x".repeat(117)));
         assert_eq!(
@@ -715,13 +727,11 @@ mod tests {
 
     #[test]
     fn windows_the_publisher_of_a_program_that_windows_signed_is_known() {
-        let roots = cerebellum_windows::machine_root_certificates().unwrap();
-        assert!(!roots.is_empty());
         let mut windows = fixture(10, 1, "app.exe", "App").identity;
         let Principal::Signed { root, .. } = &mut windows.principal else {
             unreachable!()
         };
-        *root = Sha256::digest(&roots[0]).into();
+        *root = machine_root_digest();
         assert_eq!(
             provenance(&windows).publisher.as_deref(),
             Some("Publisher, CortexKit")
