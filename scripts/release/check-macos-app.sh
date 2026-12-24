@@ -22,10 +22,8 @@ fi
 folder=$1 program=$2 team=$3 app_commands=$4
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
-case "$program" in
-  ck-cerebellum | ck-cerebellum-pim | ck-cerebellum-fda) identifier="io.cortexkit.${program#ck-}" ;;
-  *) fail "$program doesn't ship as an app" ;;
-esac
+[[ $program =~ ^ck-cerebellum(-pim|-fda)?$ ]] || fail "$program doesn't ship as an app"
+identifier="io.cortexkit.${program#ck-}"
 
 shopt -s nullglob dotglob
 found=("$folder"/*)
