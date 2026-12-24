@@ -1,0 +1,90 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-focus-look-windows-11-arm"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-focus-look-windows-11-arm
+  cancel-in-progress: true
+jobs:
+  check:
+    name: focus-look-windows-11-arm
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/look.ps1 <<'PS1'
+          # What Windows and UI Automation say about the focus in programs that draw their own fields,
+          # and which program owns a classic console window. For a throwaway Windows computer.
+          $ErrorActionPreference = 'Continue'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          Add-Type @'
+          using System; using System.Text; using System.Collections.Generic; using System.Runtime.InteropServices;
+          public static class W {
+            public delegate bool P(IntPtr h, IntPtr l);
+            [DllImport("user32.dll")] static extern bool EnumWindows(P p, IntPtr l);
+            [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+            [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);
+            [StructLayout(LayoutKind.Sequential)] public struct G { public int size, flags; public IntPtr active, focus, capture, menu, move, caret; public int l,t,r,b; }
+            [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint t, ref G g);
+            public static string Cls(IntPtr h) { var s = new StringBuilder(256); GetClassNameW(h, s, 256); return s.ToString(); }
+            public static string Txt(IntPtr h) { var s = new StringBuilder(256); GetWindowTextW(h, s, 256); return s.ToString(); }
+            public static G Info(IntPtr h) { uint p; var g = new G(); g.size = Marshal.SizeOf(g); GetGUIThreadInfo(GetWindowThreadProcessId(h, out p), ref g); return g; }
+            public static List<IntPtr> Top() { var l = new List<IntPtr>(); EnumWindows((h, x) => { if (IsWindowVisible(h)) l.Add(h); return true; }, IntPtr.Zero); return l; }
+          }
+          '@
+          "Windows $([Environment]::OSVersion.Version), interactive $([Environment]::UserInteractive), session $((Get-Process -Id $PID).SessionId)"
+          function Look($name, $h) {
+            [void][W]::SetForegroundWindow($h); Start-Sleep 2
+            $g = [W]::Info($h); "== $name window=$h class=$([W]::Cls($h)) front=$([W]::GetForegroundWindow() -eq $h)"
+            "   hwndFocus=$($g.focus) class=$([W]::Cls($g.focus)) isTop=$($g.focus -eq $h) caretWindow=$($g.caret)"
+            try { $e = [System.Windows.Automation.AutomationElement]::FocusedElement
+              "   uia: $($e.Current.ControlType.ProgrammaticName) class=$($e.Current.ClassName) hwnd=$($e.Current.NativeWindowHandle) password=$($e.Current.IsPassword) name=$($e.Current.Name)"
+              "   patterns: " + (($e.GetSupportedPatterns() | % { $_.ProgrammaticName }) -join ', ')
+              $f = [System.Windows.Automation.AutomationElement]::FromHandle($g.focus)
+              "   focus window: $($f.Current.ControlType.ProgrammaticName) patterns: " + (($f.GetSupportedPatterns() | % { $_.ProgrammaticName }) -join ', ')
+            } catch { "   uia failed: $_" }
+          }
+          function Wins($ids) { [W]::Top() | ? { $p = 0; [void][W]::GetWindowThreadProcessId($_, [ref]$p); $ids -contains [int]$p } }
+          $py = (Get-Command python).Source; "python $py"
+          $tk = "$env:TEMP\ck-look.py"; "import tkinter as t`nr=t.Tk(); r.title('ck tk'); e=t.Entry(r,show='*'); e.pack(); f=t.Entry(r); f.pack(); r.after(300,lambda:e.focus_force()); r.after(90000,r.destroy); r.mainloop()" | Set-Content $tk
+          $p = Start-Process $py $tk -PassThru -WindowStyle Hidden; Start-Sleep 6
+          $tw = [W]::Top() | ? { [W]::Txt($_) -eq 'ck tk' }; foreach ($w in $tw) { Look 'Tk password field' $w }; Stop-Process -Id $p.Id -Force
+          choco install notepadplusplus -y --no-progress 2>&1 | Select -Last 3
+          $npp = Get-ChildItem "$env:ProgramFiles\Notepad++\notepad++.exe","${env:ProgramFiles(x86)}\Notepad++\notepad++.exe" -EA 0 | Select -First 1
+          if ($npp) { $p = Start-Process $npp -PassThru; Start-Sleep 6; foreach ($w in (Wins @($p.Id) | ? { [W]::Txt($_) -match 'Notepad' })) { Look 'Notepad++' $w }; Stop-Process -Id $p.Id -Force }
+          "---- consoles"
+          $git = "$env:ProgramFiles\Git"
+          foreach ($c in @(@('cmd','/k ver'), @('ssh','-o ConnectTimeout=20 10.255.255.1'), @("$git\bin\bash.exe",'--login -i'), @("$git\usr\bin\bash.exe",'-i'), @('wsl',''), @('powershell','-NoExit'), @('python','-i'), @('ftp',''), @('nslookup',''), @("$git\git-cmd.exe",''))) {
+            $before = [W]::Top(); try { if ($c[1]) { $p = Start-Process $c[0] $c[1] -PassThru } else { $p = Start-Process $c[0] -PassThru } } catch { "$($c[0]): $_"; continue }
+            Start-Sleep 4; foreach ($w in ([W]::Top() | ? { $before -notcontains $_ })) { $o = 0; [void][W]::GetWindowThreadProcessId($w, [ref]$o); $q = Get-Process -Id $o -EA 0
+              "$($c[0]) started=$($p.Id) window class=$([W]::Cls($w)) owner=$o $($q.ProcessName) $($q.Path) title=$([W]::Txt($w))" }
+            Get-CimInstance Win32_Process | ? { $_.ProcessId -eq $p.Id -or $_.ParentProcessId -eq $p.Id } | % { "    process $($_.ProcessId) $($_.Name)" ; Stop-Process -Id $_.ProcessId -Force -EA 0 } }
+          foreach ($n in 'ssh','wsl',"$git\bin\bash.exe","$git\usr\bin\bash.exe","$git\git-bash.exe","$git\usr\bin\mintty.exe") { $f = (Get-Command $n -EA 0).Source; if ($f) { $v = (Get-Item $f).VersionInfo; "$f original='$($v.OriginalFilename)' signed=$((Get-AuthenticodeSignature $f).Status)" } }
+          PS1
+          mkdir -p out; powershell -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w /tmp/look.ps1)" 2>&1 | tee out/look.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
