@@ -1,5 +1,10 @@
-use cerebellum_ability::app_command::{address_eq, address_parts, valid_domain};
+use cerebellum_ability::{
+    app_command::{address_eq, address_parts, valid_domain},
+    mail_address::same_mail_address,
+};
 use serde::{Deserialize, Serialize};
+
+use super::Effect;
 
 const PUBLIC_MAIL_DOMAINS: &str = include_str!("../../resources/public-mail-domains.txt");
 
@@ -64,12 +69,24 @@ impl RecipientScope {
         }
     }
 
-    pub(super) fn covers(&self, recipient: &str) -> bool {
+    pub(super) fn covers(&self, effect: Effect, recipient: &str) -> bool {
         match self {
-            Self::Exact { value } => address_eq(value, recipient),
+            Self::Exact { value } => effect.names(value, recipient),
             Self::Domain { value } => address_parts(recipient)
                 .is_some_and(|(_, domain)| value.eq_ignore_ascii_case(domain)),
             Self::Anyone {} => address_parts(recipient).is_some(),
+        }
+    }
+}
+
+impl Effect {
+    /// Whether an address of a rule with this effect names `address`. An Allow
+    /// names only the address as the person saw it. A Block names it in upper
+    /// and lower case, because most mail systems deliver both to the same person.
+    pub(super) fn names(self, in_rule: &str, address: &str) -> bool {
+        match self {
+            Self::Allow => address_eq(in_rule, address),
+            Self::Block => same_mail_address(in_rule, address),
         }
     }
 }

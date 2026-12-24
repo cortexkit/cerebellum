@@ -556,7 +556,7 @@ async fn a_matching_block_waits_for_a_send_approved_once() {
 }
 
 #[tokio::test]
-async fn a_block_waits_for_any_one_recipient_whatever_the_letter_case_of_its_domain() {
+async fn a_block_waits_for_any_one_recipient_whatever_its_letter_case() {
     const TO: &str = r#"{"from":"From@example.net","to":["first@example.org","Other@Example.COM"],"subject":"Subject","body":"Body"}"#;
     let (fake, paused, release) = pause_before_event(Send);
     let f = rig_for(&fake, false);
@@ -570,9 +570,9 @@ async fn a_block_waits_for_any_one_recipient_whatever_the_letter_case_of_its_dom
     for (kind, value, matches) in [
         ("exact", "first@EXAMPLE.org", true),
         ("exact", "Other@example.com", true),
+        ("exact", "other@example.com", true),
         ("domain", "EXAMPLE.com", true),
-        // The part before the @ keeps its letter case, as for the send itself.
-        ("exact", "other@example.com", false),
+        ("exact", "another@example.com", false),
         ("domain", "example.net", false),
     ] {
         let recipients = RecipientScope::parse(kind, Some(value)).unwrap();
