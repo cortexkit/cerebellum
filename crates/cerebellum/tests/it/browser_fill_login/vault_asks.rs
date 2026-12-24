@@ -283,10 +283,15 @@ async fn an_unanswered_question_ends_as_waiting_at_our_own_limit() {
 }
 
 #[tokio::test]
-async fn a_pending_limit_after_an_open_question_is_the_persons_no() {
-    for reason in [None, Some("declined")] {
+async fn a_pending_limit_after_an_open_question_is_the_persons_no_unless_it_says_otherwise() {
+    for (reason, outcome, decision) in [
+        (None, "authorization_denied", "declined"),
+        (Some("declined"), "authorization_denied", "declined"),
+        // A vault that names another reason says that it wasn't a no.
+        (Some("future_word"), "consent_unavailable", "too_many_open"),
+    ] {
         let (reply, asked) = refused([open(), open(), pending_limit(reason), released()]).await;
-        assert_not_approved(&reply, "authorization_denied", "declined");
+        assert_not_approved(&reply, outcome, decision);
         assert_eq!(asked, [0, 2, 4]);
     }
 }
@@ -474,7 +479,8 @@ async fn a_stopped_call_a_closed_route_and_a_drain_end_the_questions() {
 }
 
 /// A flow, and a program's run without a Fonso's session behind it, get their
-/// refusal at once: nobody there could use an answer that comes later.
+/// refusal at once: nobody there could use an answer that comes later. The
+/// refusal still says that the person was asked, because the vault did ask.
 #[tokio::test]
 async fn a_flow_and_a_run_without_a_session_do_not_wait() {
     for flow in [true, false] {
@@ -495,7 +501,11 @@ async fn a_flow_and_a_run_without_a_session_do_not_wait() {
         let _clock = PausedClock::pause();
         let started = Instant::now();
         let reply = fixture.call("browser.fill_login", arguments).await;
-        assert_not_approved(&reply, "consent_unavailable", "no_agent_session");
+        assert_not_approved(&reply, "authorization_denied", "asked_without_waiting");
+        assert_eq!(
+            reply["remedy"],
+            "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it."
+        );
         assert_eq!(started.elapsed().as_secs(), 0, "flow={flow}");
         assert_eq!(vault.questions(), 1, "flow={flow}");
         assert_eq!(fixture.page.insertions(), 0);

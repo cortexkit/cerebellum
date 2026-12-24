@@ -200,6 +200,16 @@ impl SecretUseRefusalReason {
     }
 }
 
+/// Why the vault can't ask the person now, when its reply says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingLimitReason {
+    /// The person said no a moment ago.
+    Declined,
+    /// A reason this build doesn't know. It is still known not to be a no, so
+    /// it is kept apart from a reply without a reason.
+    Other,
+}
+
 #[derive(Debug)]
 pub enum SecretUseAnswer {
     Released(LoginMaterial),
@@ -209,10 +219,10 @@ pub enum SecretUseAnswer {
     /// no second card while this one is open. Older vaults don't identify it.
     VaultAsksPerson(Option<VaultCard>),
     /// The vault can't ask the person now: too many questions are open, or the
-    /// person said no less than a minute ago. `declined` is true only when the
-    /// vault says that it was the person's no; older vaults don't tell.
+    /// person said no less than a minute ago. Older vaults don't say which, and
+    /// then `reason` is `None`.
     PendingLimit {
-        declined: bool,
+        reason: Option<PendingLimitReason>,
     },
     /// The vault refused to release a login, or sent a reply this module does
     /// not understand. Newer vaults name `reason` for a Fonso they tell why to;
@@ -403,6 +413,7 @@ impl FillRefusal {
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
             Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
+            Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
             Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
@@ -1847,9 +1858,16 @@ mod tests {
         const DECLINED: &str = "the person did not approve using this saved login; call fill_login again only if they change their mind";
         const INCOMPLETE: &str = "the approval to use this saved login did not complete; call fill_login again when the person is available";
         const WAITING: &str = "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.";
+        const NOT_WAITING: &str = "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.";
         const TOO_MANY: &str = "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.";
         for (decision, asked, outcome, remedy) in [
             ("waiting", true, "authorization_denied", WAITING),
+            (
+                "asked_without_waiting",
+                true,
+                "authorization_denied",
+                NOT_WAITING,
+            ),
             ("declined", true, "authorization_denied", DECLINED),
             ("expired", true, "authorization_denied", INCOMPLETE),
             ("too_many_open", false, "consent_unavailable", TOO_MANY),
@@ -2293,6 +2311,10 @@ mod tests {
             },
             FillRefusal::ApprovalNotGiven {
                 decision: "expired",
+                asked: true,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "asked_without_waiting",
                 asked: true,
             },
             FillRefusal::ApprovalNotGiven {
