@@ -19,14 +19,19 @@ const PAGE_QUESTIONS: u32 = 2;
 
 /// One reply's items. `next_cursor` is left out only when no older mail is
 /// left, so a reply with few or no items can still have one.
+///
+/// If Mail fails after this call has passed a mail, the reply is what was found
+/// up to there. Else a mail that Mail can't tell about would keep the Fonso from
+/// everything in front of it too.
 pub(super) async fn list(
     reader: &Reader<'_>,
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<Value, ReadError> {
-    let mut after = cursor
+    let start = cursor
         .map(|cursor| cursor::decode(&reader.grant, cursor).ok_or(ReadError::InvalidCursor))
         .transpose()?;
+    let mut after = start;
     reader.check_state_or_ask().await?;
     let mut items = Items::new(limit);
     let mut looked_at = 0;
@@ -38,18 +43,24 @@ pub(super) async fn list(
             after,
             limit: reader.limits.page.min(reader.limits.scan - looked_at),
         };
-        let page = reader.worker.page(query, reader.next_question()).await?;
-        let processed = take_matches(reader, &page, &mut items).await?;
-        let progress = page.progress(processed)?;
-        if progress.end {
-            return Ok(json!({"items": items.taken}));
+        let page = reader.worker.page(query, reader.next_question()).await;
+        let (whole_page, failure) = match page {
+            Err(error) => (false, Some(error)),
+            Ok(page) => {
+                let (processed, failure) = take_matches(reader, &page, &mut items).await;
+                let progress = page.progress(processed)?;
+                if progress.end {
+                    return Ok(json!({"items": items.taken}));
+                }
+                after = progress.position;
+                looked_at += page.looked_at();
+                (processed == page.looked_at(), failure)
+            }
+        };
+        if let Some(error) = failure.filter(|_| after.is_none() || after == start) {
+            return Err(error.into());
         }
-        after = progress.position;
-        looked_at += page.looked_at();
-        if processed < page.looked_at()
-            || looked_at >= reader.limits.scan
-            || !reader.has_time_for(PAGE_QUESTIONS)
-        {
+        if !whole_page || looked_at >= reader.limits.scan || !reader.has_time_for(PAGE_QUESTIONS) {
             // Every stop is behind a mail with a position or behind a whole
             // page. Without a position the next call would start all over.
             let after = after.ok_or(SourceError::Internal)?;
@@ -63,12 +74,12 @@ pub(super) async fn list(
 
 /// Goes through the page mail by mail and takes the matches. Returns how many
 /// mails it passed: all of them, or those in front of the first match that
-/// didn't fit into this reply.
+/// didn't fit into this reply or whose details weren't given, with that error.
 async fn take_matches(
     reader: &Reader<'_>,
     page: &Page,
     items: &mut Items,
-) -> Result<usize, SourceError> {
+) -> (usize, Option<SourceError>) {
     let entries = page.entries();
     let matching = |entry: &Entry| -> Option<MailKey> {
         match entry {
@@ -83,13 +94,13 @@ async fn take_matches(
             continue;
         }
         if items.room() == 0 {
-            return Ok(place);
+            return (place, None);
         }
         if found.is_empty() {
             // Only mails that went away since the page was read leave room for
             // a second question about the same page.
             if asked && !reader.has_time_for(1) {
-                return Ok(place);
+                return (place, None);
             }
             asked = true;
             let keys: Vec<_> = entries[place..]
@@ -98,17 +109,18 @@ async fn take_matches(
                 .take(items.room())
                 .collect();
             let deadline = reader.next_question();
-            found = details(reader.worker, reader.address, &keys, deadline)
-                .await?
-                .into();
+            found = match details(reader.worker, reader.address, &keys, deadline).await {
+                Ok(details) => details.into(),
+                Err(error) => return (place, Some(error)),
+            };
         }
         if let Some(found) = found.pop_front().flatten() {
             if !items.take(mail(found.id, found.mail).into()) {
-                return Ok(place);
+                return (place, None);
             }
         }
     }
-    Ok(entries.len())
+    (entries.len(), None)
 }
 
 /// The items of one reply, within `limit` and the size every list keeps to.

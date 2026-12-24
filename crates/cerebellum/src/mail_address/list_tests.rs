@@ -325,7 +325,7 @@ async fn a_call_short_of_time_answers_with_the_page_it_has() {
 }
 
 #[tokio::test]
-async fn a_failure_on_a_later_page_fails_the_call() {
+async fn a_failure_on_a_later_page_keeps_what_the_call_found_before() {
     let inbox = Inbox::new(inbox_of([ADDRESS; 5]), 2, 1_000);
     let held = inbox.mail.hold_next(Question::Details);
     let (reply, ()) = tokio::join!(inbox.try_list(20, &Value::Null), async {
@@ -334,9 +334,17 @@ async fn a_failure_on_a_later_page_fails_the_call() {
         inbox.mail.fail_page_at("account-a", timeout);
         held.release.send(()).unwrap();
     });
-    let reply = reply.unwrap_err().reply();
-    assert_eq!(reply["reason"], "timeout");
-    assert!(reply.get("items").is_none() && reply.get("next_cursor").is_none());
+    let reply = reply.unwrap();
+    assert_eq!(dates(&reply), [5, 4]);
+
+    // Without progress the call fails, and its cursor stays good.
+    let failed = inbox.try_list(20, &reply["next_cursor"]).await;
+    let failed = failed.unwrap_err().reply();
+    assert_eq!(failed["reason"], "timeout");
+    assert!(failed.get("items").is_none() && failed.get("next_cursor").is_none());
+    inbox.mail.fail_page_at("no-account", SourceError::Internal);
+    let rest = inbox.list(20, Some(&reply)).await;
+    assert_eq!(dates(&rest), [3, 2, 1]);
 }
 
 #[tokio::test]

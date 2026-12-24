@@ -738,7 +738,10 @@ fn one_unanswered_event_leaves_mail_alone_for_every_question() {
         before -= 1;
         None
     });
-    assert_eq!(rig.newest(9).err(), Some(SourceError::OsStatus(-1712)));
+    // What was read in front of the silence isn't lost.
+    let page = rig.newest(9).unwrap();
+    assert_eq!(page.looked_at(), 1);
+    assert!(!page.progress(1).unwrap().end);
     let sent = rig.events();
     let facts = sent.iter().filter(|event| matches!(event, Event::Fact(..)));
     assert_eq!(facts.count(), 7);
@@ -1018,7 +1021,7 @@ fn an_event_cut_short_by_the_questions_own_time_starts_no_pause() {
         assert_eq!(page.as_ref().ok().map(Page::looked_at), looked_at);
         assert_eq!(rig.pauses.load(Ordering::Relaxed), 0);
     }
-    assert!(rig.newest(9).is_err());
+    assert_eq!(rig.newest(9).unwrap().looked_at(), 1);
     assert_eq!(rig.pauses.load(Ordering::Relaxed), 1);
 }
 
@@ -1276,4 +1279,135 @@ fn a_visible_mail_that_is_answered_too_slowly_is_not_called_missing() {
         assert_eq!(error, Some(ReadError::Source(TIMED_OUT)), "{slow:?}");
         rig.source.pause.end_now();
     }
+}
+
+/// Runs whole calls against a fake Mail, and lets time pass between them.
+struct Calls {
+    mail: MailOfAddress,
+    raw: Arc<Fake>,
+    skipped: Arc<AtomicU64>,
+}
+
+impl Calls {
+    /// Mail never tells the recipients of the mail with the number 2.
+    fn with_a_slow_mail(letters: Vec<Letter>) -> Self {
+        let rig = rig(letters);
+        rig.hook(|event, _| {
+            (*event == Event::Fact(2, Fact::ToAddresses)).then_some(EventError::TimedOut)
+        });
+        Self {
+            raw: Arc::clone(&rig.raw),
+            skipped: Arc::clone(&rig.source.skipped),
+            mail: MailOfAddress::new(MailWorker::start(rig.source).unwrap(), ADDRESS).unwrap(),
+        }
+    }
+
+    fn let_the_pause_end(&self) {
+        self.skipped.fetch_add(15 * 60, Ordering::SeqCst);
+    }
+
+    /// Whether Mail was asked about the slow mail since the last call.
+    fn asked_about_it(&self) -> bool {
+        let events = std::mem::take(&mut self.raw.mail.lock().unwrap().events);
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Fact(2, _)))
+    }
+}
+
+const TIMEOUT: (Option<&str>, Option<&str>) = (Some("mail_unavailable"), Some("timeout"));
+
+fn problem(reply: &serde_json::Value) -> (Option<&str>, Option<&str>) {
+    (reply["outcome"].as_str(), reply["reason"].as_str())
+}
+
+#[test]
+fn a_check_keeps_its_progress_and_steps_over_a_mail_that_mail_never_answers_for() {
+    let now = i64::try_from(crate::wall_clock_ms() / 1_000).unwrap();
+    let letters = (1..=3).map(|number| letter("a", number, now - 400 + 100 * number as i64));
+    let calls = Calls::with_a_slow_mail(letters.collect());
+    let found = |reply: &serde_json::Value| (reply["count"].as_u64(), reply["more"].as_bool());
+
+    let first = calls.mail.check(None).reply;
+    assert_eq!(found(&first), (Some(0), Some(true)));
+    // Nothing is passed in this call, and once more Mail is left alone.
+    calls.let_the_pause_end();
+    let cursor = first["cursor"].as_str();
+    assert_eq!(problem(&calls.mail.check(cursor).reply), TIMEOUT);
+    assert!(calls.asked_about_it());
+    calls.let_the_pause_end();
+    let rest = calls.mail.check(cursor).reply;
+    assert_eq!(found(&rest), (Some(0), Some(false)));
+
+    let fourth = letter("a", 4, now - 10);
+    calls.raw.mail.lock().unwrap().letters.push(fourth);
+    let new = calls.mail.check(rest["cursor"].as_str()).reply;
+    assert_eq!(found(&new), (Some(1), Some(false)));
+    assert!(!calls.asked_about_it());
+
+    // A day later it gets another chance.
+    calls.skipped.fetch_add(24 * 60 * 60, Ordering::SeqCst);
+    calls.mail.check(None);
+    assert!(calls.asked_about_it());
+}
+
+#[test]
+fn a_list_keeps_its_progress_and_steps_over_the_same_mail() {
+    let mut letters: Vec<_> = (1..=3)
+        .map(|number| letter("a", number, 10 * number as i64))
+        .collect();
+    letters[2].to = vec![("other@example.com", None)];
+    let calls = Calls::with_a_slow_mail(letters);
+    let list = |cursor: &serde_json::Value| {
+        let mut input = json!({"limit": 5});
+        if cursor.is_string() {
+            input["cursor"] = cursor.clone();
+        }
+        calls.mail.read("messages.list", &input).unwrap().reply
+    };
+    let dates = |reply: &serde_json::Value| -> Vec<_> {
+        let items = reply["items"].as_array().unwrap();
+        items.iter().map(|item| item["date_ms"].as_i64()).collect()
+    };
+    let first = list(&json!(null));
+    assert_eq!(dates(&first), []);
+    calls.let_the_pause_end();
+    assert_eq!(problem(&list(&first["next_cursor"])), TIMEOUT);
+    calls.let_the_pause_end();
+    let rest = list(&first["next_cursor"]);
+    assert_eq!(dates(&rest), [Some(10_000)]);
+    assert!(rest.get("next_cursor").is_none(), "{rest}");
+}
+
+/// Then the silence says nothing about the mail, however often it comes.
+#[test]
+fn a_mail_that_quits_or_is_silent_for_everybody_marks_no_mail_as_slow() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    for run in 1..=3 {
+        rig.hook(|event, mail| {
+            let silent = matches!(event, Event::Fact(..));
+            mail.process += u32::from(silent);
+            silent.then_some(EventError::TimedOut)
+        });
+        assert_eq!(rig.newest(9).err(), Some(SourceError::Restarted), "{run}");
+        rig.source.skipped.fetch_add(15 * 60, Ordering::SeqCst);
+    }
+    for _ in 1..=3 {
+        let threads = Threads {
+            blocked: 64,
+            state: 0x11,
+        };
+        rig.change(|mail| {
+            mail.process += 1;
+            mail.threads = vec![(mail.process, threads)];
+        });
+        rig.hook(|event, _| matches!(event, Event::Fact(..)).then_some(EventError::TimedOut));
+        assert_eq!(rig.newest(9).err(), Some(SourceError::RestartNeeded));
+        rig.source.skipped.fetch_add(15 * 60, Ordering::SeqCst);
+    }
+    rig.change(|mail| {
+        mail.process += 1;
+        mail.hook = None;
+    });
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
 }

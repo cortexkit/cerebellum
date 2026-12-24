@@ -113,9 +113,9 @@ impl Reader<'_> {
         self.last_question_end().map_or(limit, |end| limit.min(end))
     }
 
-    /// Whether this many questions can each take their full time. A question
-    /// that runs out of time fails the whole call, so a call that already has
-    /// something to answer asks only then.
+    /// Whether this many questions can each take their full time. A call that
+    /// already has something to answer asks only then: a question that runs out of
+    /// time adds nothing and keeps other calls waiting.
     pub(super) fn has_time_for(&self, questions: u32) -> bool {
         self.last_question_end()
             .is_none_or(|end| Instant::now() + self.limits.question * questions <= end)

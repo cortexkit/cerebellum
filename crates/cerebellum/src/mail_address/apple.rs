@@ -6,12 +6,13 @@ mod inbox;
 mod native;
 mod pause;
 pub(crate) mod raw;
+mod slow;
 #[cfg(test)]
 mod tests;
 mod text;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     io,
     sync::{
@@ -30,6 +31,7 @@ use self::{
     inbox::Kept,
     pause::Pause,
     raw::{EventError, Fact, Inbox, RawMail},
+    slow::SlowMails,
 };
 use super::{
     page::{Direction, Entry, Page, PageQuery},
@@ -132,6 +134,7 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// Of the page read last, for the `details` question that follows it.
     page: HashMap<(Inbox, u64), Fixed>,
     pause: Pause,
+    slow: SlowMails,
     /// The run of Mail that was silent because it answers no program any more.
     used_up: Option<R::Process>,
     /// The question for the permission that macOS hasn't answered yet, and the run
@@ -141,6 +144,9 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// computer has no room for another one.
     #[cfg(test)]
     no_threads: bool,
+    /// How many seconds a test let pass without waiting for them.
+    #[cfg(test)]
+    skipped: Arc<AtomicU64>,
 }
 
 impl<R: RawMail> AppleMail<R> {
@@ -152,11 +158,23 @@ impl<R: RawMail> AppleMail<R> {
             inboxes: BTreeMap::new(),
             page: HashMap::new(),
             pause: Pause::new(pauses),
+            slow: SlowMails::default(),
             used_up: None,
             asked_state: None,
             #[cfg(test)]
             no_threads: false,
+            #[cfg(test)]
+            skipped: Arc::default(),
         }
+    }
+
+    /// The time that the pause and the list of slow mails go by. Tests can put it
+    /// ahead.
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + Duration::from_secs(self.skipped.load(std::sync::atomic::Ordering::SeqCst));
+        now
     }
 
     fn start_thread(&self, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -226,7 +244,7 @@ impl<R: RawMail> AppleMail<R> {
             let read = raw.worker_threads(mail, deadline);
             read.is_some_and(Threads::used_up)
         };
-        if self.pause.holds(Instant::now()) {
+        if self.pause.holds(self.now()) {
             // It was only slow when the pause began, but may not be any more.
             // The pause ends then: Mail works on nothing that it could be left
             // alone for, and once the person has restarted it, it answers.
@@ -260,7 +278,9 @@ impl<R: RawMail> AppleMail<R> {
             raw: &*raw,
             mail,
             deadline: deadline.checked_sub(ANSWER_RESERVE).unwrap_or(deadline),
+            passed_over: self.slow.passed_over(self.now()),
             unanswered: Cell::new(None),
+            slow_mail: RefCell::default(),
         };
         let answer = ask(self, &asking);
         let unanswered = asking.unanswered.get();
@@ -279,8 +299,14 @@ impl<R: RawMail> AppleMail<R> {
             _ if gone(&*raw, mail, deadline) => {
                 return answer.map_err(|_| SourceError::Restarted);
             }
-            _ if silent => self.pause.begin(Instant::now()),
+            _ if silent => self.pause.begin(self.now()),
             _ => {}
+        }
+        // Not reached if Mail quit or answers nobody any more: such a silence says
+        // nothing about the mail.
+        if let Some((mail, limit)) = asking.slow_mail.take() {
+            let now = self.now();
+            self.slow.unanswered(mail, limit, now);
         }
         answer
     }

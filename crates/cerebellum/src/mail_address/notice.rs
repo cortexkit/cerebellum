@@ -41,8 +41,12 @@ pub(super) struct NewMail {
 /// behind the last mail, and so finds mail that arrived late.
 ///
 /// `call_second` is the second in which the call began. The caller has checked
-/// the permission and checks it again before the result leaves. An error never
-/// comes with a count or a cursor.
+/// the permission and checks it again before the result leaves.
+///
+/// If Mail fails after this check has passed a mail, the result is what was found
+/// up to there, with `more`. Else one mail that Mail can't tell about would hold
+/// up every check at the same place. An error never comes with a count or a
+/// cursor.
 pub(super) async fn check(
     reader: &Reader<'_>,
     cursor: Option<&str>,
@@ -67,6 +71,7 @@ pub(super) async fn check(
     }
 
     reader.check_state().await?;
+    let start = pass.position;
     let mut count = 0;
     let mut looked_at = 0;
     let more = loop {
@@ -85,7 +90,11 @@ pub(super) async fn check(
             after: pass.position,
             limit: reader.limits.page.min(reader.limits.scan - looked_at),
         };
-        let page = reader.worker.page(query, reader.next_question()).await?;
+        let page = match reader.worker.page(query, reader.next_question()).await {
+            Ok(page) => page,
+            Err(error) if pass.position == start => return Err(error),
+            Err(_) => break true,
+        };
         let mut processed = 0;
         for entry in page.entries() {
             // The floor can advance while there are still entries on this page.

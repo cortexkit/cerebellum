@@ -1,14 +1,15 @@
 //! Sends the events of one question to Mail within the question's time.
 
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
 use super::{
     super::SourceError,
     raw::{EventError, Fact, Inbox, RawMail, Value},
+    slow,
 };
 use crate::mail_threads::note;
 
@@ -33,6 +34,10 @@ pub(super) struct Asking<'a, R: RawMail> {
     pub deadline: Instant,
     /// How much time an event had that got no answer.
     pub unanswered: Cell<Option<Duration>>,
+    /// The mail that this event was about, if it was about one, and that time.
+    pub slow_mail: RefCell<Option<(slow::Mail, Duration)>>,
+    /// These count as unreadable without asking.
+    pub passed_over: HashSet<slow::Mail>,
 }
 
 /// The facts to read of one mail.
@@ -140,7 +145,8 @@ impl<R: RawMail> Asking<'_, R> {
 
     /// Reads the facts of several mails, in their order. A mail is None if it
     /// is gone or one of its facts can't be read. The answer ends in front of
-    /// the first mail there was no time for.
+    /// the first mail there was no time for or that Mail was silent about. It is
+    /// an error only if Mail had enough time and there is no mail in front.
     ///
     /// Mail gets one event after the other. It answers one about every 16
     /// milliseconds however many wait, and with several waiting it leaves
@@ -148,6 +154,11 @@ impl<R: RawMail> Asking<'_, R> {
     pub(super) fn facts(&self, wanted: &[Wanted<'_>]) -> Result<Vec<Option<Facts>>, SourceError> {
         let mut read = Vec::with_capacity(wanted.len());
         'mails: for mail in wanted {
+            let name = (mail.inbox.account.clone(), mail.number);
+            if self.passed_over.contains(&name) {
+                read.push(None);
+                continue;
+            }
             let mut facts = BTreeMap::new();
             for fact in mail.facts {
                 let Ok(limit) = self.time(MAIL_LEAST) else {
@@ -162,10 +173,16 @@ impl<R: RawMail> Asking<'_, R> {
                         read.push(None);
                         continue 'mails;
                     }
-                    Err(error) => match self.whole(error, limit) {
-                        SourceError::Deadline => return Ok(read),
-                        error => return Err(error),
-                    },
+                    Err(error) => {
+                        if error == EventError::TimedOut {
+                            self.slow_mail.replace(Some((name, limit)));
+                        }
+                        match self.whole(error, limit) {
+                            SourceError::Deadline => return Ok(read),
+                            TIMED_OUT if !read.is_empty() => return Ok(read),
+                            error => return Err(error),
+                        }
+                    }
                 };
             }
             read.push(Some(Facts(facts)));

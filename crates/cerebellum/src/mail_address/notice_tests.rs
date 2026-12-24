@@ -494,8 +494,8 @@ async fn a_check_asks_for_another_page_only_while_it_has_time_for_one() {
 }
 
 #[tokio::test]
-async fn a_failure_on_a_later_page_fails_the_check() {
-    let checks = Checks::begun(5, 1_000).await;
+async fn a_failure_on_a_later_page_keeps_what_the_check_found_before() {
+    let mut checks = Checks::begun(5, 1_000).await;
     checks.mail.replace(mails(12, START + 1, 1));
     let cursor = checks.cursor.clone();
     let started = |question| async {
@@ -503,7 +503,7 @@ async fn a_failure_on_a_later_page_fails_the_check() {
         assert!(matches!(started, Ok(Ok(_))), "the page must be asked for");
     };
     let first = checks.mail.hold_next(Question::Page);
-    let (failed, ()) = tokio::join!(checks.ask(cursor.as_deref(), START + 100), async {
+    let (found, ()) = tokio::join!(checks.ask(cursor.as_deref(), START + 100), async {
         started(first.started).await;
         let second = checks.mail.hold_next(Question::Page);
         first.release.send(()).unwrap();
@@ -512,7 +512,17 @@ async fn a_failure_on_a_later_page_fails_the_check() {
         checks.mail.fail_page_at("account-a", timeout);
         second.release.send(()).unwrap();
     });
+    let found = found.unwrap();
+    assert_eq!((found.count, found.more), (5, true));
+
+    // Without progress the call fails, and its cursor stays good.
+    let failed = checks.ask(Some(&found.cursor), START + 100).await;
     assert_eq!(failed.unwrap_err(), SourceError::OsStatus(-1712));
+    checks
+        .mail
+        .fail_page_at("no-account", SourceError::Internal);
+    checks.cursor = Some(found.cursor);
+    assert_eq!(checks.check(START + 100).await, (7, false));
 }
 
 #[tokio::test]
