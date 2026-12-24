@@ -56,9 +56,9 @@ fn linux_register_writes_both_manifests_and_preserves_identical_files() {
     ] {
         let scratch = Scratch::new();
         let root = scratch.path();
-        let run = || {
+        let run = |option| {
             let mut command = Command::new(host_binary());
-            command.arg("--register").env("HOME", root.join("home"));
+            command.arg(option).env("HOME", root.join("home"));
             for (key, value) in [("CHROME_CONFIG_HOME", chrome), ("XDG_CONFIG_HOME", xdg)] {
                 match value {
                     Some("") => command.env(key, ""),
@@ -70,7 +70,7 @@ fn linux_register_writes_both_manifests_and_preserves_identical_files() {
             assert!(output.status.success(), "{expected_base}: {output:?}");
             assert!(output.stdout.is_empty() && output.stderr.is_empty());
         };
-        run();
+        run("--register");
 
         let manifests = ["google-chrome", "chromium"].map(|browser| {
             let path = root
@@ -91,12 +91,22 @@ fn linux_register_writes_both_manifests_and_preserves_identical_files() {
             assert!(!root.join("xdg-config").exists());
         }
 
-        run();
-        for (path, bytes, inode) in manifests {
-            assert_eq!(fs::read(&path).unwrap(), bytes);
+        run("--register");
+        for (path, bytes, inode) in &manifests {
+            assert_eq!(&fs::read(path).unwrap(), bytes);
             let metadata = fs::metadata(path).unwrap();
-            assert_eq!(metadata.ino(), inode);
+            assert_eq!(metadata.ino(), *inode);
             assert_eq!(metadata.modified().unwrap(), modified);
+        }
+
+        run("--unregister");
+        for (path, _, _) in &manifests {
+            assert!(!path.exists());
+            assert!(path.parent().unwrap().is_dir());
+        }
+        run("--register");
+        for (path, bytes, _) in manifests {
+            assert_eq!(fs::read(path).unwrap(), bytes);
         }
     }
 }
