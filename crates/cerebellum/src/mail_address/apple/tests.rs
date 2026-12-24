@@ -700,6 +700,27 @@ fn a_text_comes_from_the_source_and_otherwise_from_what_mail_shows() {
     assert!(rig.one(1).is_none());
 }
 
+/// The caller gets the rest of the mail instead of an error.
+#[test]
+fn a_text_that_is_not_parsed_in_time_cannot_be_read() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    rig.hook(move |event, _| {
+        if *event == Event::Fact(1, Fact::Source) {
+            let end = deadline - ANSWER_RESERVE;
+            std::thread::sleep(end.saturating_duration_since(Instant::now()));
+        }
+        None
+    });
+    let lookup = Lookup::Number {
+        account: "a".into(),
+        number: 1,
+    };
+    let mail = rig.source.one(lookup, deadline).unwrap().unwrap();
+    assert_eq!(mail.details.subject.as_deref(), Some("Hello"));
+    assert_eq!((mail.body, mail.body_state), (None, BodyState::Undecodable));
+}
+
 #[test]
 fn one_unanswered_event_leaves_mail_alone_for_every_question() {
     let mut rig = rig((1..=9).map(|number| letter("a", number, 10)).collect());

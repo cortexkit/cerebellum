@@ -1,5 +1,7 @@
 //! The text of one mail.
 
+use std::{collections::HashMap, time::Instant};
+
 use cerebellum_ability::{items::BodyState, mime};
 
 use super::{
@@ -23,8 +25,11 @@ impl Text {
     /// Mail names attachments in an order of its own. Puts them in the order of
     /// the mail as far as that is known.
     pub(super) fn in_order(&self, mut names: Vec<String>) -> Vec<String> {
-        let place = |name: &String| self.parts.iter().position(|part| part == name);
-        names.sort_by_key(|name| place(name).unwrap_or(usize::MAX));
+        let mut places = HashMap::new();
+        for (place, part) in self.parts.iter().enumerate() {
+            places.entry(part).or_insert(place);
+        }
+        names.sort_by_key(|name| places.get(name).copied().unwrap_or(usize::MAX));
         names
     }
 }
@@ -44,8 +49,15 @@ pub(super) fn read<R: RawMail>(
         let source = asking
             .facts_of(inbox, number, &[Fact::Source])?
             .and_then(|mut facts| facts.text(Fact::Source)?);
-        if let Some(text) = source.and_then(|source| parsed(&source)) {
-            return Ok(text);
+        if let Some(source) = source {
+            if let Some(text) = parsed(&source, asking.deadline) {
+                return Ok(text);
+            }
+            // Parsing took all the time, so Mail can't be asked for its text.
+            // Everything else about the mail is known already.
+            if Instant::now() >= asking.deadline {
+                return Ok(undecodable());
+            }
         }
     }
     let shown = |fact| -> Result<Option<String>, SourceError> {
@@ -53,11 +65,7 @@ pub(super) fn read<R: RawMail>(
         Ok(facts.and_then(|mut facts| facts.text(fact)?))
     };
     let Some(content) = shown(Fact::Content)? else {
-        return Ok(Text {
-            body: None,
-            state: BodyState::Undecodable,
-            parts: Vec::new(),
-        });
+        return Ok(undecodable());
     };
     if content.trim().is_empty() {
         return Ok(Text {
@@ -66,7 +74,7 @@ pub(super) fn read<R: RawMail>(
             parts: Vec::new(),
         });
     }
-    let html = shown(Fact::Headers)?.is_some_and(|headers| is_html(&headers));
+    let html = shown(Fact::Headers)?.is_some_and(|headers| is_html(&headers, asking.deadline));
     Ok(Text {
         body: Some(content),
         state: if html { BodyState::Html } else { BodyState::Ok },
@@ -74,14 +82,22 @@ pub(super) fn read<R: RawMail>(
     })
 }
 
+fn undecodable() -> Text {
+    Text {
+        body: None,
+        state: BodyState::Undecodable,
+        parts: Vec::new(),
+    }
+}
+
 /// None for a source that isn't one character for each byte, or that the
-/// parser refuses.
-fn parsed(source: &str) -> Option<Text> {
+/// parser refuses or can't finish in time.
+fn parsed(source: &str, until: Instant) -> Option<Text> {
     let bytes: Option<Vec<u8>> = source
         .chars()
         .map(|character| u8::try_from(character).ok())
         .collect();
-    let message = mime::parse_uncut(&bytes?).ok()?;
+    let message = mime::parse_uncut(&bytes?, Some(until)).ok()?;
     // Mail knows more ways to write a text than the parser does.
     (message.body_state != BodyState::Undecodable).then(|| Text {
         body: message.body,
@@ -96,9 +112,9 @@ fn parsed(source: &str) -> Option<Text> {
 
 /// Whether the mail as a whole is HTML. For a mail of several parts Mail
 /// doesn't say which one it shows.
-fn is_html(headers: &str) -> bool {
+fn is_html(headers: &str, until: Instant) -> bool {
     let mut mail = headers.trim_end().to_owned();
     mail.push_str("\n\n");
-    mime::parse_uncut(mail.as_bytes())
+    mime::parse_uncut(mail.as_bytes(), Some(until))
         .is_ok_and(|message| message.parts[0].mime_type == "text/html")
 }

@@ -96,10 +96,6 @@ mod tests {
                 address: "ada@example.test".into()
             })
         );
-        assert!(decoded
-            .headers
-            .iter()
-            .any(|h| h.name == "Subject" && h.value == "Built fixture"));
         assert_eq!(
             decoded
                 .parts

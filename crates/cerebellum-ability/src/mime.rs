@@ -1,13 +1,25 @@
 //! Bounded, host-neutral MIME decoding. Attachment ancestry is never body text.
 
+mod fields;
+#[cfg(test)]
+mod hostile_tests;
+
+use std::time::Instant;
+
 use encoding_rs::Encoding;
-use mailparse::{DispositionType, MailAddr, MailHeaderMap};
+use mailparse::{body::Body, DispositionType, MailAddr, MailHeaderMap, ParsedContentType};
+
+use fields::Budget;
 
 use crate::{caps, html_text, items::Address, items::BodyState};
 
 pub const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_MIME_DEPTH: usize = 32;
 pub const MAX_MIME_PARTS: usize = 4096;
+/// The most bytes and encoded words of a `From` that names one sender. A name of
+/// 150 characters of three bytes each takes 10 words.
+const MAX_SENDER_BYTES: usize = 2 * 1024;
+const MAX_SENDER_WORDS: usize = 10;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ParseError {
@@ -35,7 +47,6 @@ pub struct Part {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
-    pub headers: Vec<Header>,
     pub parts: Vec<Part>,
     pub from: Option<Address>,
     pub to: Vec<Address>,
@@ -196,19 +207,21 @@ pub const CHARSET_NAMES: &[&str] = &[
 /// Structural failures refuse the message. A bad first eligible plain-text body
 /// is `undecodable`, rather than a reason to substitute a later MIME part.
 pub fn parse(input: &[u8]) -> Result<Message, ParseError> {
-    let mut message = parse_uncut(input)?;
+    let mut message = parse_uncut(input, None)?;
     normalize(&mut message);
     Ok(message)
 }
 
 /// Like `parse`, but without the limits on the length of the decoded texts, for
 /// a caller that applies them itself. `truncated` is empty.
-pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
+///
+/// The time grows only with the size of `input`, whatever it holds. Behind
+/// `until` it gives up as if the email were malformed.
+pub fn parse_uncut(input: &[u8], until: Option<Instant>) -> Result<Message, ParseError> {
     if input.len() > MAX_MESSAGE_BYTES {
         return Err(ParseError::InputTooLarge);
     }
     let mut result = Message {
-        headers: Vec::new(),
         parts: Vec::new(),
         from: None,
         to: Vec::new(),
@@ -224,6 +237,7 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
     // The first eligible text/html part, read only when the message turns
     // out to have no text/plain part.
     let mut html = None;
+    let mut budget = Budget::new(until);
     while let Some((raw, parent, inherited_exclusion, depth, digest_child)) = pending.pop() {
         if depth > MAX_MIME_DEPTH {
             return Err(ParseError::NestingTooDeep);
@@ -231,11 +245,15 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
         if result.parts.len() == MAX_MIME_PARTS {
             return Err(ParseError::TooManyParts);
         }
+        budget.check_time()?;
         // Only header parsing is used on containers. mailparse's recursive
         // multipart parser never sees attacker-controlled nesting.
-        let (headers, body_start) =
-            mailparse::parse_headers(raw).map_err(|_| ParseError::Malformed)?;
+        let (headers, body_start) = fields::read(raw, parent.is_none(), &mut budget)?;
         let content_type = headers.get_first_value("Content-Type");
+        let content_disposition = headers.get_first_value("Content-Disposition");
+        for value in [&content_type, &content_disposition].into_iter().flatten() {
+            fields::check_parameters(value.as_bytes())?;
+        }
         let ctype =
             mailparse::parse_content_type(content_type.as_deref().unwrap_or(if digest_child {
                 "message/rfc822"
@@ -243,9 +261,7 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
                 "text/plain"
             }));
         let disposition = mailparse::parse_content_disposition(
-            &headers
-                .get_first_value("Content-Disposition")
-                .unwrap_or_default(),
+            content_disposition.as_deref().unwrap_or_default(),
         );
         let named = |params: &std::collections::BTreeMap<String, String>| {
             params.keys().any(|key| {
@@ -270,18 +286,18 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
                 .cloned(),
         });
         if parent.is_none() {
-            result.from = addresses(&headers, "From").into_iter().next();
-            result.to = addresses(&headers, "To");
-            result.cc = addresses(&headers, "Cc");
+            result.from = addresses(&headers, "From", &budget)?.into_iter().next();
+            result.to = addresses(&headers, "To", &budget)?;
+            result.cc = addresses(&headers, "Cc", &budget)?;
             result.subject = headers.get_first_value("Subject");
-            result.headers = headers
-                .iter()
-                .map(|header| Header {
-                    name: header.get_key(),
-                    value: header.get_value(),
-                })
-                .collect();
         }
+        let text = |ctype| Text {
+            bytes: &raw[body_start..],
+            declares_charset: content_type
+                .is_some_and(|value| value.to_ascii_lowercase().contains("charset")),
+            transfer: headers.get_first_value("Content-Transfer-Encoding"),
+            ctype,
+        };
         if ctype.mimetype.starts_with("multipart/") {
             let boundary = ctype.params.get("boundary").ok_or(ParseError::Malformed)?;
             let children = split_multipart(&raw[body_start..], boundary)?;
@@ -299,7 +315,7 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
             }
         } else if !excluded && !selected && ctype.mimetype == "text/plain" {
             selected = true;
-            match decode_text(raw, &ctype.charset, &headers, TextPart::Plain) {
+            match text(ctype).decode(TextPart::Plain) {
                 Ok(text) => {
                     result.body = Some(text);
                     result.body_state = BodyState::Ok;
@@ -310,11 +326,11 @@ pub fn parse_uncut(input: &[u8]) -> Result<Message, ParseError> {
                 }
             }
         } else if !excluded && html.is_none() && ctype.mimetype == "text/html" {
-            html = Some((raw, ctype.charset.clone(), headers));
+            html = Some(text(ctype));
         }
     }
-    if let (false, Some((raw, charset, headers))) = (selected, html) {
-        match decode_text(raw, &charset, &headers, TextPart::Html) {
+    if let (false, Some(html)) = (selected, html) {
+        match html.decode(TextPart::Html) {
             Ok(text) => {
                 result.body = Some(html_text::to_text(&text));
                 result.body_state = BodyState::Html;
@@ -377,7 +393,8 @@ pub fn raw_headers(block: &str) -> Result<Vec<Header>, ParseError> {
 ///
 /// The address is what the header holds there and may still be invalid.
 pub fn sole_address(value: &str) -> Result<Option<String>, ParseError> {
-    if value.len() > caps::FREE_TEXT_BYTES {
+    // The address parser's time can grow with the cube of the length.
+    if value.len() > MAX_SENDER_BYTES || value.matches("=?").count() > MAX_SENDER_WORDS {
         return Err(ParseError::InputTooLarge);
     }
     if value.chars().any(|c| c.is_control() && c != '\t') {
@@ -484,9 +501,14 @@ fn encoded_word(text: &str) -> &str {
         .map_or("", |length| &word[..content + 1 + length + 2])
 }
 
-fn addresses(headers: &[mailparse::MailHeader<'_>], field: &str) -> Vec<Address> {
+fn addresses(
+    headers: &[mailparse::MailHeader<'_>],
+    field: &str,
+    budget: &Budget,
+) -> Result<Vec<Address>, ParseError> {
     let mut result = Vec::new();
     for header in headers.get_all_headers(field) {
+        budget.check_time()?;
         let Ok(addresses) = mailparse::addrparse_header(header) else {
             continue;
         };
@@ -501,74 +523,80 @@ fn addresses(headers: &[mailparse::MailHeader<'_>], field: &str) -> Vec<Address>
             }));
         }
     }
-    result
+    Ok(result)
 }
 
-fn decode_text(
-    raw: &[u8],
-    charset: &str,
-    headers: &[mailparse::MailHeader<'_>],
-    part: TextPart,
-) -> Result<String, TextFailure> {
-    let header = headers.get_first_value("Content-Transfer-Encoding");
-    let transfer = header
-        .as_deref()
-        .map(|value| value.trim().to_ascii_lowercase());
-    let declared = headers
-        .get_first_value("Content-Type")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("charset"));
-    let fail = |step| TextFailure {
-        part,
-        step,
-        charset: charset_name(charset, declared),
-        transfer: match transfer.as_deref() {
-            None => "absent",
-            Some("7bit") => "7bit",
-            Some("8bit") => "8bit",
-            Some("binary") => "binary",
-            Some("base64") => "base64",
-            Some("quoted-printable") => "quoted_printable",
-            Some(_) => "other",
-        },
-    };
-    if !matches!(
-        transfer.as_deref(),
-        None | Some("7bit" | "8bit" | "binary" | "base64" | "quoted-printable")
-    ) {
-        return Err(fail(TextFailureStep::TransferUnknown));
+/// The one part of an email that its text is taken from. It isn't a multipart.
+struct Text<'a> {
+    bytes: &'a [u8],
+    ctype: ParsedContentType,
+    declares_charset: bool,
+    transfer: Option<String>,
+}
+
+impl Text<'_> {
+    fn decode(&self, part: TextPart) -> Result<String, TextFailure> {
+        let charset = self.ctype.charset.as_str();
+        let transfer = self
+            .transfer
+            .as_deref()
+            .map(|value| value.trim().to_ascii_lowercase());
+        let fail = |step| TextFailure {
+            part,
+            step,
+            charset: charset_name(charset, self.declares_charset),
+            transfer: match transfer.as_deref() {
+                None => "absent",
+                Some("7bit") => "7bit",
+                Some("8bit") => "8bit",
+                Some("binary") => "binary",
+                Some("base64") => "base64",
+                Some("quoted-printable") => "quoted_printable",
+                Some(_) => "other",
+            },
+        };
+        if !matches!(
+            transfer.as_deref(),
+            None | Some("7bit" | "8bit" | "binary" | "base64" | "quoted-printable")
+        ) {
+            return Err(fail(TextFailureStep::TransferUnknown));
+        }
+        let encoding = self.transfer.as_ref().map(|value| value.to_lowercase());
+        let bytes = match Body::new(self.bytes, &self.ctype, &encoding) {
+            Body::Base64(body) | Body::QuotedPrintable(body) => body
+                .get_decoded()
+                .map_err(|_| fail(TextFailureStep::TransferDecode))?,
+            Body::SevenBit(body) | Body::EightBit(body) => body.get_raw().to_vec(),
+            Body::Binary(body) => body.get_raw().to_vec(),
+        };
+        let mismatch = |bytes: &[u8]| {
+            fail(if std::str::from_utf8(bytes).is_ok() {
+                TextFailureStep::CharsetMismatchUtf8
+            } else {
+                TextFailureStep::CharsetMismatch
+            })
+        };
+        if charset.eq_ignore_ascii_case("us-ascii") || charset.eq_ignore_ascii_case("ascii") {
+            // Many senders label 8-bit text as US-ASCII, and a part without a
+            // charset defaults to it. Mail and browsers still show such text, so
+            // read it as UTF-8 when the bytes are valid UTF-8 and otherwise as
+            // windows-1252, the encoding the WHATWG Encoding Standard maps the
+            // `us-ascii` label to. Every byte sequence is valid windows-1252.
+            return Ok(match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(error) => encoding_rs::WINDOWS_1252
+                    .decode_without_bom_handling(error.as_bytes())
+                    .0
+                    .into_owned(),
+            });
+        }
+        let encoding = Encoding::for_label(charset.as_bytes())
+            .ok_or_else(|| fail(TextFailureStep::CharsetUnknown))?;
+        encoding
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+            .map(|text| text.into_owned())
+            .ok_or_else(|| mismatch(&bytes))
     }
-    // This is a leaf with an already-parsed non-multipart Content-Type.
-    let bytes = mailparse::parse_mail(raw)
-        .ok()
-        .and_then(|leaf| leaf.get_body_raw().ok())
-        .ok_or_else(|| fail(TextFailureStep::TransferDecode))?;
-    let mismatch = |bytes: &[u8]| {
-        fail(if std::str::from_utf8(bytes).is_ok() {
-            TextFailureStep::CharsetMismatchUtf8
-        } else {
-            TextFailureStep::CharsetMismatch
-        })
-    };
-    if charset.eq_ignore_ascii_case("us-ascii") || charset.eq_ignore_ascii_case("ascii") {
-        // Many senders label 8-bit text as US-ASCII, and a part without a
-        // charset defaults to it. Mail and browsers still show such text, so
-        // read it as UTF-8 when the bytes are valid UTF-8 and otherwise as
-        // windows-1252, the encoding the WHATWG Encoding Standard maps the
-        // `us-ascii` label to. Every byte sequence is valid windows-1252.
-        return Ok(match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(error) => encoding_rs::WINDOWS_1252
-                .decode_without_bom_handling(error.as_bytes())
-                .0
-                .into_owned(),
-        });
-    }
-    let encoding = Encoding::for_label(charset.as_bytes())
-        .ok_or_else(|| fail(TextFailureStep::CharsetUnknown))?;
-    encoding
-        .decode_without_bom_handling_and_without_replacement(&bytes)
-        .map(|text| text.into_owned())
-        .ok_or_else(|| mismatch(&bytes))
 }
 
 /// The fixed name a failure reports for a charset label. `declared` is false
@@ -694,7 +722,7 @@ mod tests {
             "Content-Type: text/plain\r\nContent-Disposition: attachment; filename*=utf-8''%C3%BC.txt\r\n\r\n",
             "Content-Type: text/plain; name=\"=?utf-8?Q?=C3=A4.txt?=\"\r\n\r\n",
         ]);
-        let uncut = parse_uncut(raw.as_bytes()).unwrap();
+        let uncut = parse_uncut(raw.as_bytes(), None).unwrap();
         let names: Vec<_> = uncut
             .parts
             .iter()
@@ -1079,9 +1107,12 @@ mod tests {
             assert_eq!(sole_address(value), Err(ParseError::Malformed), "{value}");
         }
         assert_eq!(
-            sole_address(&format!("{} <ada@example.com>", "a".repeat(16 * 1024))),
+            sole_address(&format!("{} <ada@example.com>", "a".repeat(2 * 1024))),
             Err(ParseError::InputTooLarge)
         );
+        let words = |count| format!("{}<ada@example.com>", "=?utf-8?Q?a?= ".repeat(count));
+        assert_eq!(sole_address(&words(10)), ada);
+        assert_eq!(sole_address(&words(11)), Err(ParseError::InputTooLarge));
     }
 
     #[test]
