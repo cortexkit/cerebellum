@@ -18,7 +18,7 @@ from pathlib import Path
 # A workflow that matches one of these builds, signs or publishes the programs.
 RELEASE_WORK = re.compile(
     r"\brelease_build\b|\bgh release\b|\bpeer-signing\.sh\b|\bmacos-sign-notarize\.sh\b"
-    r"|\bfetch-key-list\.sh\b|\bcodesign\b|\bsecrets\.\w*(?:SIGNING|CERTIFICATE)"
+    r"|\bfetch-key-list\.sh\b|\bmacos-module-app\b|\bcodesign\b|\bsecrets\.\w*(?:SIGNING|CERTIFICATE)"
 )
 STEP = re.compile(r"""^\s*(?:-\s+)?["']?uses["']?\s*:""")
 # A second key on the same line, as in "{name: x, uses: y}".

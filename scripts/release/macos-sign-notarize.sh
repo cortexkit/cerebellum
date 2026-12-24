@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sign the binary, then package and notarize the exact ZIP. Compute its
+# Sign a plain program, then package and notarize the exact ZIP. Compute its
 # checksum only after this script returns.
 set -euo pipefail
 
@@ -27,8 +27,8 @@ if [[ -z "$identity" ]]; then
 fi
 [[ "$identity" != *$'\n'* ]] || fail 'More than one Developer ID Application identity; cannot choose a release signer.'
 
-# The module and native host authenticate each other using the deployed name
-# and Team ID 5R5846NBPW. Another valid Developer ID would notarize an unusable pair.
+# The module accepts the native host only under its deployed name and
+# Team ID 5R5846NBPW. Another valid Developer ID would notarize an unusable pair.
 name=${binary##*/}
 sign_args=(--force --options runtime --timestamp --identifier "$name" --sign "$identity")
 if [[ $# -ge 4 ]]; then

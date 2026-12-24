@@ -32,6 +32,9 @@ env:
   # A `signed` rehearsal signs and notarizes the macOS programs as a tag does,
   # because nothing else shows before the tag that this works.
   SIGN_MACOS: ${{ github.event_name == 'push' || inputs.rehearsal == 'signed' }}
+  # The Apple team that must have signed the macOS apps. The other rehearsals have
+  # no certificate; their apps are signed "ad hoc", which names no team.
+  MACOS_TEAM: ${{ (github.event_name == 'push' || inputs.rehearsal == 'signed') && '5R5846NBPW' || 'ad-hoc' }}
 
 jobs:
   gate:
@@ -78,6 +81,13 @@ jobs:
           host_version=$(jq -er '.packages[] | select(.name == "cerebellum-native-host") | .version' <<< "$versions")
           if [[ "$GITHUB_EVENT_NAME" == push && (! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$crate") ]]; then
             echo "::error::Expected tag v$crate in vMAJOR.MINOR.PATCH form, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          # The apps of the two reader programs carry the release's version, and
+          # packing starts each program and compares. Stop here, not an hour later.
+          readers=$(jq -er '[.packages[] | select(.name == "cerebellum-ability-pim" or .name == "cerebellum-ability-fda") | .version] | join(" ")' <<< "$versions")
+          if [[ "$readers" != "$crate $crate" ]]; then
+            echo "::error::Both reader programs need the module's version $crate, got: $readers"
             exit 1
           fi
           commit=$(git rev-parse HEAD)
@@ -471,33 +481,99 @@ jobs:
           umask 077
           printf '%s' "$APP_STORE_CONNECT_API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
 
-      - name: Sign, notarize, and package (darwin)
+      # macOS shows an app's name and a sentence of ours when it asks a person for a
+      # permission. For a plain program it shows only the file name. So the module and
+      # its two readers ship as apps. The native host asks for nothing and stays plain.
+      - name: Check the macOS programs and choose their entitlements
+        id: macos-programs
+        if: runner.os == 'macOS'
+        env:
+          PROGRAM_HASHES: ${{ steps.release-build.outputs.program_hashes }}
+        shell: bash
+        run: |
+          # Entitlements per program come from one script, which the check of the
+          # finished ZIPs below and scripts/stage.sh also ask.
+          source scripts/release/clean-env.sh
+          app_commands=$(release_build --app-commands-bound)
+          for program in cerebellum cerebellum-pim cerebellum-fda; do
+            entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "ck-$program")
+            printf '%s=%s\n' "$program" "$entitlements" >> "$GITHUB_OUTPUT"
+          done
+          checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
+          [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
+
+      - name: Pack the module as a macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          module-id: cerebellum
+          program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum }}
+          output: target/macos-apps
+          identity: ${{ env.SIGN_MACOS != 'true' && 'ad-hoc' || '' }}
+          api-key-path: ${{ env.SIGN_MACOS == 'true' && format('{0}/AuthKey.p8', runner.temp) || '' }}
+          api-key-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_KEY_ID || '' }}
+          api-issuer-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_ISSUER_ID || '' }}
+
+      - name: Pack the PIM reader as a macOS app
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          module-id: cerebellum-pim
+          program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-pim
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum-pim }}
+          output: target/macos-apps
+          identity: ${{ env.SIGN_MACOS != 'true' && 'ad-hoc' || '' }}
+          api-key-path: ${{ env.SIGN_MACOS == 'true' && format('{0}/AuthKey.p8', runner.temp) || '' }}
+          api-key-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_KEY_ID || '' }}
+          api-issuer-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_ISSUER_ID || '' }}
+
+      - name: Pack the FDA reader as a macOS app
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          module-id: cerebellum-fda
+          program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-fda
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum-fda }}
+          output: target/macos-apps
+          identity: ${{ env.SIGN_MACOS != 'true' && 'ad-hoc' || '' }}
+          api-key-path: ${{ env.SIGN_MACOS == 'true' && format('{0}/AuthKey.p8', runner.temp) || '' }}
+          api-key-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_KEY_ID || '' }}
+          api-issuer-id: ${{ env.SIGN_MACOS == 'true' && secrets.APP_STORE_CONNECT_API_ISSUER_ID || '' }}
+
+      # The step above also leaves the unpacked apps, which are no release files.
+      - name: Collect the ZIPs of the macOS apps and their checksums
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir assets
+          mv -- target/macos-apps/*.zip target/macos-apps/*.zip.sha256 assets/
+
+      # The first line of the script compares all programs with the build once more:
+      # the steps that packed the apps are written elsewhere and ran since then.
+      - name: Sign, notarize, and package the native host (darwin)
         if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
           APP_STORE_CONNECT_API_KEY_PATH: ${{ runner.temp }}/AuthKey.p8
           APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
           APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
-          SHIP_READERS: ${{ steps.shipped.outputs.readers }}
           PROGRAM_HASHES: ${{ steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
-          mkdir assets
-          binaries=(ck-cerebellum ck-cerebellum-native-host)
-          notices=target/release-notices/THIRD-PARTY-NOTICES.md
-          if [[ "$SHIP_READERS" == yes ]]; then
-            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
-          fi
-          # Entitlements per binary come from one script, which the archive
-          # check below and scripts/stage.sh also ask.
-          source scripts/release/clean-env.sh
-          app_commands=$(release_build --app-commands-bound)
           checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
           [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
-          for binary in "${binaries[@]}"; do
-            entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "$binary")
-            bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" \
-              "$notices" ${entitlements:+"$entitlements"}
-          done
+          source scripts/release/clean-env.sh
+          app_commands=$(release_build --app-commands-bound)
+          binary=ck-cerebellum-native-host
+          entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "$binary")
+          bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" \
+            target/release-notices/THIRD-PARTY-NOTICES.md ${entitlements:+"$entitlements"}
 
       - name: Remove temporary macOS signing credentials
         if: ${{ always() && runner.os == 'macOS' && env.SIGN_MACOS == 'true' }}
@@ -509,25 +585,25 @@ jobs:
           fi
 
       # The bridge verifies the appended Ed25519 trailer; it is not an Authenticode signature.
-      - name: Package unsigned darwin rehearsal or Linux and Windows executables
+      - name: Package the unsigned darwin native host or the Linux and Windows executables
         if: runner.os != 'macOS' || env.SIGN_MACOS != 'true'
         env:
           SHIP_HOST: ${{ steps.shipped.outputs.host }}
-          SHIP_READERS: ${{ steps.shipped.outputs.readers }}
           # Signing changes the programs, so it records them again.
           PROGRAM_HASHES: ${{ steps.signed.outputs.program_hashes || steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
-          mkdir assets
+          binaries=()
+          if [[ "$RUNNER_OS" != macOS ]]; then
+            # On macOS the module is packed above, into the same folder.
+            mkdir assets
+            binaries=(ck-cerebellum)
+          fi
           checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
           [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
-          binaries=(ck-cerebellum)
           notices=target/release-notices/THIRD-PARTY-NOTICES.md
           if [[ "$SHIP_HOST" == yes ]]; then
             binaries+=(ck-cerebellum-native-host)
-          fi
-          if [[ "$SHIP_READERS" == yes ]]; then
-            binaries+=(ck-cerebellum-pim ck-cerebellum-fda)
           fi
           for binary in "${binaries[@]}"; do
             archive="assets/$binary-$PLATFORM.zip"
@@ -608,6 +684,45 @@ jobs:
           program-name: Cerebellum
           archive: assets/ck-cerebellum-fda-${{ matrix.platform }}.zip
 
+      - name: Check the module's macOS app
+        if: runner.os == 'macOS'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          mode: check
+          module-id: cerebellum
+          archive: assets/ck-cerebellum-${{ matrix.platform }}.zip
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum }}
+          team-id: ${{ env.MACOS_TEAM }}
+          notarized: ${{ env.SIGN_MACOS }}
+
+      - name: Check the PIM reader's macOS app
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          mode: check
+          module-id: cerebellum-pim
+          archive: assets/ck-cerebellum-pim-${{ matrix.platform }}.zip
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum-pim }}
+          team-id: ${{ env.MACOS_TEAM }}
+          notarized: ${{ env.SIGN_MACOS }}
+
+      - name: Check the FDA reader's macOS app
+        if: steps.shipped.outputs.readers == 'yes'
+        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        with:
+          mode: check
+          module-id: cerebellum-fda
+          archive: assets/ck-cerebellum-fda-${{ matrix.platform }}.zip
+          version: ${{ env.RELEASE_VERSION }}
+          notices: target/release-notices/THIRD-PARTY-NOTICES.md
+          entitlements: ${{ steps.macos-programs.outputs.cerebellum-fda }}
+          team-id: ${{ env.MACOS_TEAM }}
+          notarized: ${{ env.SIGN_MACOS }}
+
       - name: Check Windows release ZIPs for dynamic Visual C++ runtime imports
         if: runner.os == 'Windows'
         shell: bash
@@ -621,6 +736,7 @@ jobs:
             signing=(bash ../scripts/release/peer-signing.sh "$PEER_MODE" "$PEER_TRAILER")
           fi
           for archive in *.zip; do
+            in_app=no
             wrapper=$(mktemp -d "$RUNNER_TEMP/cerebellum-release.XXXXXX")
             if [[ "$RUNNER_OS" == Windows ]]; then
               python -m zipfile -e "$archive" "$wrapper"
@@ -643,11 +759,16 @@ jobs:
               esac
               image="$wrapper/$binary$suffix"
               if [[ "$RUNNER_OS" == macOS ]]; then
-                if [[ "$SIGN_MACOS" == true ]]; then
+                if [[ -z "${app_commands:-}" ]]; then
+                  app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
+                fi
+                if [[ "$binary" != ck-cerebellum-native-host ]]; then
+                  # macOS ends a program that was taken out of its app, so it is
+                  # checked and started below where it lies.
+                  in_app=yes
+                  image=$(bash ../scripts/release/check-macos-app.sh "$wrapper" "$binary" "$MACOS_TEAM" "$app_commands")
+                elif [[ "$SIGN_MACOS" == true ]]; then
                   # Exactly the entitlements the signing step used for this binary, and an Info.plist only where it may have one.
-                  if [[ -z "${app_commands:-}" ]]; then
-                    app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
-                  fi
                   checks=$(bash ../scripts/release/signing-inputs.sh check-args "$app_commands" "$binary")
                   reviewed=()
                   while IFS= read -r argument; do
@@ -666,11 +787,7 @@ jobs:
                 "${signing[@]}" assert-unsigned "$image"
               fi
               if [[ "$role" == helper ]]; then
-                if [[ "$SIGN_MACOS" == true ]]; then
-                  bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
-                else
-                  bash ../scripts/release/check-helper-image.sh --unsigned "$image" "${binary##*-}"
-                fi
+                bash ../scripts/release/check-helper-image.sh "$image" "${binary##*-}"
                 CARGO_BUILD_BUILD_DIR="$RELEASE_TOOLS_TARGET" \
                   cargo run --locked --quiet --target-dir "$RELEASE_TOOLS_TARGET" \
                     --manifest-path ../Cargo.toml -p cerebellum \
@@ -683,7 +800,10 @@ jobs:
                 fi
               fi
             fi
-            if [[ "$RUNNER_OS" == Windows ]]; then
+            if [[ "$in_app" == yes ]]; then
+              # This one was written when the app was packed.
+              cmp "$archive.sha256" <(shasum -a 256 "$archive")
+            elif [[ "$RUNNER_OS" == Windows ]]; then
               checksum=$(sha256sum -b "$archive")
               printf '%s  %s\n' "${checksum%% *}" "$archive" > "$archive.sha256"
             else

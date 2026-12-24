@@ -3,6 +3,11 @@
 # checked against. stage.sh and the release workflow both ask this script, so
 # the signer and the hardening check cannot disagree about a binary.
 #
+# A release packs ck-cerebellum and the two helpers as apps, stage.sh places
+# them as plain programs. The entitlements are the same either way. The options
+# from check-args describe the plain program; check-macos-app.sh adapts them,
+# because an app always has an Info.plist.
+#
 # Usage:
 #   signing-inputs.sh entitlements <app commands bound: yes|no> <binary name>
 #     Prints the absolute path of the entitlements plist to sign with, or
@@ -27,7 +32,8 @@
 # Only the PIM and FDA helpers may embed an Info.plist (their own). The
 # module embeds none: macOS asks the person for Automation without a usage
 # text, and a bundle identifier could re-file the module's existing
-# path-keyed grants under that identifier.
+# path-keyed grants under that identifier. The app that a release packs has an
+# Info.plist too, but it is a file of the app and not part of the program.
 #
 # Exit status: 0 with the answer on stdout, 2 on a usage error.
 set -euo pipefail

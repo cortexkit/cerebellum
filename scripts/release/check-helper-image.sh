@@ -100,6 +100,20 @@ def check_info(binary, arch, role):
             raise Refusal(f"{label}: {key} must match approved wording {message!r}")
 
 
+def check_app_info(binary, role):
+    # Inside an app, macOS shows the sentences of the app's own Info.plist and
+    # ignores the one in the program. They must be the approved ones, too.
+    contents = binary.parent.parent
+    if binary.parent.name != "MacOS" or contents.name != "Contents":
+        return
+    label = f"{contents.parent.name} Info.plist"
+    info = plist_dict((contents / "Info.plist").read_bytes(), label)
+    shown = {key: value for key, value in info.items() if key.endswith("UsageDescription")}
+    approved = PIM_USAGE_MESSAGES if role == "pim" else {}
+    if shown != approved:
+        raise Refusal(f"{label}: the sentences for permission windows are {shown}, approved are {approved}")
+
+
 def check_entitlements(binary, arch, role):
     label = f"{binary} [{arch}] entitlements"
     data = output("codesign", "-d", "--entitlements", "-", "--xml", "--arch", arch, binary)
@@ -137,6 +151,7 @@ def check_image(binary, role, signed):
         raise Refusal(f"no Mach-O architectures: {binary}")
     if signed:
         output("codesign", "--verify", "--strict", "--all-architectures", binary)
+    check_app_info(binary, role)
     for arch in archs:
         check_info(binary, arch, role)
         if signed:

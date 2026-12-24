@@ -328,6 +328,7 @@ start_static_phase "release manifest format ceilings" bash scripts/release/verif
 start_static_phase "peer signing tool choice" bash scripts/release/peer-signing.test.sh
 start_static_phase "release key list fetch" bash scripts/release/fetch-key-list.test.sh
 start_static_phase "release programs unchanged before signing" bash scripts/release/program-hashes.test.sh
+start_static_phase "macOS apps in release ZIPs" bash scripts/release/check-macos-app.test.sh
 start_static_phase "release workflow steps pinned to full commits" \
   bash -c 'python3 scripts/release/check-workflow-pins.test.py && python3 scripts/release/check-workflow-pins.py'
 start_static_phase "Windows test list names existing tests" \
