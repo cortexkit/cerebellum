@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::agent_grants::GrantHolder;
-use crate::cingulate_client::{answer_time::THIRTY_MINUTES_MS, live_call::SessionKey};
+use crate::cingulate_client::answer_time::{self, Applying, THIRTY_MINUTES_MS};
+use crate::cingulate_client::live_call::SessionKey;
 use crate::consent_card::{Fact, Scope, Target, TargetKind};
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
@@ -363,7 +364,17 @@ impl ComputerGrants {
             .require_takeover_dispatch_inner(action, context, cancel, question.as_ref())
             .await?;
         if let Some(question) = question.as_ref().filter(|_| dispatch.timed()) {
-            self.remember_timed_takeover(question, context, cancel, clock.suspend_inclusive_now())?;
+            self.remember_timed_takeover(
+                question,
+                context,
+                cancel,
+                dispatch
+                    .admission
+                    .once
+                    .as_ref()
+                    .and_then(once::OnceUse::answered),
+                clock.suspend_inclusive_now(),
+            )?;
         }
         Ok(dispatch)
     }
@@ -373,6 +384,7 @@ impl ComputerGrants {
         question: &Question,
         context: &ConsentContext,
         cancel: &CancelHandle,
+        answered: Option<Applying>,
         now: MonoInstant,
     ) -> Result<(), ConsentRefusal> {
         let mut state = lock(&self.state);
@@ -391,6 +403,18 @@ impl ComputerGrants {
         // answer must not restore what the person just withdrew.
         let reading = self.takeover_reading(now);
         let now_ms = reading.now_ms;
+        // From the answer, on each clock, like a saved yes for 30 minutes.
+        let left = answer_time::applying_again(answered, || {
+            let uptime_ms = now.as_nanos() / 1_000_000;
+            answer_time::thirty_minute_window(now_ms)
+                .zip(answer_time::thirty_minutes_left(uptime_ms, now_ms))
+        });
+        let Some(((granted_at_ms, expires_at_ms), left_ms)) = left else {
+            return Err(ConsentRefusal::Unavailable {
+                reason: "grant_not_recorded",
+                remedy: ANSWER_NOT_SAVED,
+            });
+        };
         let entries = &mut state.timed_takeover.entries;
         let Some(entry) = entries.get_mut(&question.key) else {
             return Err(ConsentRefusal::GrantedNotExecuted);
@@ -409,10 +433,10 @@ impl ComputerGrants {
                 .is_some_and(|window| Some(window.granted_at_ms) == question.previous_granted_at_ms)
         {
             entry.wall_window = Some(WallWindow {
-                granted_at_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(THIRTY_MINUTES_MS),
+                granted_at_ms,
+                expires_at_ms,
             });
-            entry.expires = now.saturating_add(Duration::from_millis(THIRTY_MINUTES_MS));
+            entry.expires = now.saturating_add(Duration::from_millis(left_ms));
         }
         Ok(())
     }

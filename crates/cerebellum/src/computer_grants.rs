@@ -36,8 +36,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use cerebellum_core::consent::OnceDispatchToken;
@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::watch;
 
+use crate::cingulate_client::answer_time::applying_recorded;
 use crate::cingulate_client::card::{CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
     Apply, ApplyFailed, ConsentDesk, DeskSession, Ending as CardEnding, InCall, LetGo, NoCard,
@@ -1286,7 +1287,12 @@ pub const LOGIN_CONSENT_PENDING_REMEDY: &str = "The person hasn't answered yet; 
 /// How a question ended, as its waiters see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Settlement {
-    Once,
+    Once {
+        /// The answer's time, for the approval of a takeover for 30 minutes. It
+        /// is written by the waiting call, after the answer was applied.
+        #[cfg(takeover_timed_approval_reviewed)]
+        answered: Option<crate::cingulate_client::answer_time::Applying>,
+    },
     #[cfg(any(windows, test))]
     ProcessApproved,
     Allowed {
@@ -1353,6 +1359,9 @@ struct GrantState {
     #[cfg(takeover_timed_approval_reviewed)]
     timed_takeover: timed_takeover::Approvals,
     conversation_app_denies: HashSet<(String, String)>,
+    /// For each conversation and app that a call uses: what ends that call once
+    /// the person refuses the app there. See [`ComputerGrants::app_refusal`].
+    apps_in_use: HashMap<(String, String), Weak<AtomicBool>>,
     #[cfg(any(windows, test))]
     process_approvals: HashMap<
         (crate::scope_watch::ScopeKey, String, String),
@@ -1487,10 +1496,44 @@ impl ComputerGrants {
         caller: &GrantCaller,
         need: &GrantNeed,
     ) -> Option<crate::agent_grants::GrantUse> {
-        self.agent_grants.authorize(
+        self.agent_grants.authorize_until_refused(
             caller.holder.as_ref()?,
             crate::agent_grants::GrantDemand::computer(need),
+            |_| true,
+            self.app_refusal(caller, need),
         )
+    }
+
+    /// What turns true when the person refuses this app in the caller's
+    /// conversation. A call can use the app under a wider yes, such as one for
+    /// the whole computer, when the person answers an older card for the app
+    /// with "Don't allow". That refusal removes no row, so the call checks this
+    /// before each step.
+    ///
+    /// It is a flag, not a question to the grants, because the check also runs
+    /// where their lock is held and at a launch's last step, which can't wait.
+    fn app_refusal(&self, caller: &GrantCaller, need: &GrantNeed) -> Option<Arc<AtomicBool>> {
+        let GrantNeed::App {
+            bundle_identity, ..
+        } = need
+        else {
+            return None;
+        };
+        if caller.conversation_key.is_empty() {
+            return None;
+        }
+        let key = (caller.conversation_key.clone(), bundle_identity.clone());
+        let mut state = lock(&self.state);
+        if state.conversation_app_denies.contains(&key) {
+            return Some(Arc::new(AtomicBool::new(true)));
+        }
+        state.apps_in_use.retain(|_, app| app.strong_count() > 0);
+        if let Some(app) = state.apps_in_use.get(&key).and_then(Weak::upgrade) {
+            return Some(app);
+        }
+        let app = Arc::new(AtomicBool::new(false));
+        state.apps_in_use.insert(key, Arc::downgrade(&app));
+        Some(app)
     }
 
     pub fn store_error(&self) -> Option<GrantStoreError> {
@@ -1612,10 +1655,11 @@ impl ComputerGrants {
             .as_ref()
             .filter(|_| !excluded)
             .and_then(|holder| {
-                self.agent_grants.authorize_filtered(
+                self.agent_grants.authorize_until_refused(
                     holder,
                     crate::agent_grants::GrantDemand::computer(need),
                     |row| !unattended || !row.setting_issued(),
+                    self.app_refusal(caller, need),
                 )
             })
         {
@@ -1714,8 +1758,9 @@ impl ComputerGrants {
         self.holds_for(caller, need, false)
     }
 
-    /// Check a standing app grant without asking, and carry any process
-    /// approval into the routed call's dispatch gate.
+    /// Check a standing app grant without asking, and carry it into the routed
+    /// call's dispatch gate, so that the call ends when the person removes it or
+    /// refuses the app.
     pub(crate) fn holds_for_pointer_dispatch(
         &self,
         caller: &GrantCaller,
@@ -1724,12 +1769,17 @@ impl ComputerGrants {
         self.holds_for(caller, need, true)
     }
 
-    fn holds_for(&self, caller: &GrantCaller, need: &GrantNeed, _track_process: bool) -> bool {
+    fn holds_for(&self, caller: &GrantCaller, need: &GrantNeed, track: bool) -> bool {
         match self.standing(caller, need, false) {
-            Standing::Granted(_) => true,
+            Standing::Granted(used) => {
+                if track {
+                    crate::grant_enforcement::track(&used);
+                }
+                true
+            }
             #[cfg(any(windows, test))]
             Standing::ProcessApproved(process) if process.is_live() => {
-                if _track_process {
+                if track {
                     crate::grant_enforcement::track_process(&process);
                 }
                 true
@@ -1970,12 +2020,27 @@ impl ComputerGrants {
             result
         };
         match result {
-            Ending::Settled(Settlement::Once, executor) if executor == Some(waiter.id) => {
+            Ending::Settled(
+                Settlement::Once {
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    answered,
+                },
+                executor,
+            ) if executor == Some(waiter.id) => {
                 if let Some(terminal) = crate::TerminalArbiter::current() {
                     terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
                 }
                 let holder = caller.holder.clone();
-                let once = holder.map(|holder| once::OnceUse::new(holder, &self.agent_grants));
+                let once = holder.map(|holder| {
+                    let refused = self.app_refusal(caller, need);
+                    once::OnceUse::new(
+                        holder,
+                        &self.agent_grants,
+                        refused,
+                        #[cfg(takeover_timed_approval_reviewed)]
+                        answered,
+                    )
+                });
                 if let Some(once) = &once {
                     crate::grant_enforcement::track_once(once);
                 }
@@ -1985,7 +2050,7 @@ impl ComputerGrants {
                     ..GrantAdmission::default()
                 })
             }
-            Ending::Settled(Settlement::Once, _) => Err(ConsentRefusal::OnceNotExecuted),
+            Ending::Settled(Settlement::Once { .. }, _) => Err(ConsentRefusal::OnceNotExecuted),
             #[cfg(any(windows, test))]
             Ending::Settled(Settlement::ProcessApproved, executor) => {
                 if executor != Some(waiter.id) {
@@ -2028,7 +2093,7 @@ impl ComputerGrants {
                     );
                     return Err(ConsentRefusal::Unavailable {
                         reason: "grant_not_recorded",
-                        remedy: "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.",
+                        remedy: ANSWER_NOT_SAVED,
                     });
                 };
                 crate::grant_enforcement::track(&used);
@@ -2388,8 +2453,11 @@ impl ComputerGrants {
         cancelled: impl std::future::Future<Output = LetGo>,
     ) -> Ending {
         let park_end = tokio::time::Instant::now() + park;
+        let raised_at_ms = desk
+            .raised(&waiter.ask_id)
+            .and_then(|card| card.lifecycle.raised_at_ms);
         let result = tokio::select! {
-            result = session.park(&waiter.ask_id, park, cancelled) => Some(result),
+            result = session.park_recording(&waiter.ask_id, park, cancelled) => Some(result),
             completed = async { completion.wait_for(|done| *done).await.is_ok() } => {
                 if !completed {
                     if desk.raised(&waiter.ask_id).is_some() { let _ = session.withdraw(&waiter.ask_id).await; }
@@ -2399,8 +2467,15 @@ impl ComputerGrants {
             }
         };
         match result {
-            Some(InCall::Settled(ending)) => {
-                if let Ok(Some(signal)) = self.settle(&waiter.ask_id, &ending, Some(waiter.id)) {
+            Some((InCall::Settled(ending), record)) => {
+                let settle = || self.settle(&waiter.ask_id, &ending, Some(waiter.id));
+                // The computer can have slept since the person answered, so 30
+                // minutes don't start now.
+                let settled = match record {
+                    Some(record) => applying_recorded(&record, raised_at_ms, settle),
+                    None => settle(),
+                };
+                if let Ok(Some(signal)) = settled {
                     // No waiting call may use the grant before the desk knows it was applied.
                     let _ = desk.mark_applied(&waiter.ask_id);
                     signal.send_replace(true);
@@ -2414,10 +2489,10 @@ impl ComputerGrants {
                     return Ending::TimedOut;
                 }
             }
-            Some(InCall::Pending { .. }) => return Ending::TimedOut,
-            Some(InCall::Cancelled) => return Ending::Cancelled,
-            Some(InCall::RouteClosed) => return Ending::Cancelled,
-            Some(InCall::LeftToProgram(ending)) => return Ending::LeftToProgram(ending),
+            Some((InCall::Pending { .. }, _)) => return Ending::TimedOut,
+            Some((InCall::Cancelled, _)) => return Ending::Cancelled,
+            Some((InCall::RouteClosed, _)) => return Ending::Cancelled,
+            Some((InCall::LeftToProgram(ending), _)) => return Ending::LeftToProgram(ending),
             None => {}
         }
         let result = settled.borrow().clone();
@@ -2760,7 +2835,10 @@ impl ComputerGrants {
                 },
             },
             Some(ALLOW_ONCE) if agent_ended() => self.grant_not_recorded(),
-            Some(ALLOW_ONCE) => Settlement::Once,
+            Some(ALLOW_ONCE) => Settlement::Once {
+                #[cfg(takeover_timed_approval_reviewed)]
+                answered: crate::cingulate_client::answer_time::current(),
+            },
             Some(ALLOW_30M) | Some(ALLOW_ALWAYS) | Some(COMPUTER_30M) | Some(COMPUTER_ALWAYS) => match self
                 .write_card_answer(open, choice_id)
             {
@@ -2790,7 +2868,8 @@ impl ComputerGrants {
     }
 
     /// A refusal suppresses repeated questions in this conversation, without
-    /// changing the holder's independently revocable grants.
+    /// changing the holder's independently revocable grants. A call that uses the
+    /// refused app in this conversation ends as if its grant had been removed.
     fn remember_deny(&self, subject: &Subject) {
         let mut state = lock(&self.state);
         match subject {
@@ -2798,27 +2877,12 @@ impl ComputerGrants {
             Subject::AppProcess {
                 conversation_key,
                 process,
-                scope,
                 ..
-            } => {
-                let key = (conversation_key.clone(), process.bundle().to_owned());
-                if let Some(approval) =
-                    state
-                        .process_approvals
-                        .remove(&(scope.clone(), key.0.clone(), key.1.clone()))
-                {
-                    approval.revoke();
-                }
-                state.conversation_app_denies.insert(key);
-            }
+            } => refuse_app(&mut state, conversation_key, process.bundle()),
             Subject::App {
                 conversation_key,
                 bundle_identity,
-            } => {
-                state
-                    .conversation_app_denies
-                    .insert((conversation_key.clone(), bundle_identity.clone()));
-            }
+            } => refuse_app(&mut state, conversation_key, bundle_identity),
             Subject::Takeover { conversation_key } => {
                 state.takeover_denies.insert(conversation_key.clone());
             }
@@ -2830,6 +2894,8 @@ impl ComputerGrants {
             }
             Subject::Login { .. } => {}
         }
+        drop(state);
+        self.agent_grants.wake_running_uses();
     }
 
     /// Take a waiting call off its question, and withdraw the question when
@@ -2937,6 +3003,25 @@ impl ComputerGrants {
     pub fn revoke(&self, grantee: &str, bundle_identity: &str, dry_run: bool) -> Value {
         self.revoke_agent_app_grants(grantee, bundle_identity, dry_run)
     }
+}
+
+/// Refuse the app for the conversation and end what uses it there now.
+fn refuse_app(state: &mut GrantState, conversation: &str, app: &str) {
+    let key = (conversation.to_owned(), app.to_owned());
+    if let Some(in_use) = state.apps_in_use.remove(&key).and_then(|app| app.upgrade()) {
+        in_use.store(true, Ordering::Release);
+    }
+    #[cfg(any(windows, test))]
+    state
+        .process_approvals
+        .retain(|(_, conversation, app), approval| {
+            let refused = *conversation == key.0 && *app == key.1;
+            if refused {
+                approval.revoke();
+            }
+            !refused
+        });
+    state.conversation_app_denies.insert(key);
 }
 
 /// Subscribe before awaiting so a competing holder or drain can finish first.
@@ -3236,6 +3321,9 @@ impl ConsentEffects for ComputerGrants {
 }
 
 const ASK_AGAIN: &str = "The question to the person was taken back before they answered, so nothing was done. Call again to ask once more.";
+/// For an answer that granted nothing: the permission couldn't be written, or its
+/// 30 minutes were over before the answer could be applied.
+const ANSWER_NOT_SAVED: &str = "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.";
 const NOT_ASKED: &str = "The person couldn't be asked, so nothing was done. Call again once. If it's refused again, tell the person what you need.";
 
 fn no_card(why: NoCard) -> ConsentRefusal {

@@ -647,3 +647,114 @@ async fn a_deleted_fonso_loses_its_timed_takeover_before_it_is_removed() {
         .timed_takeover_rows(None, clock.suspend_inclusive_now(), |_| false)
         .is_empty());
 }
+
+/// Ask for the timed takeover and let `before_answer` run while the card is open.
+async fn answer_after(
+    (service, grants, context): (&Arc<CardService>, &Arc<ComputerGrants>, &ConsentContext),
+    clock: &impl MonotonicClock,
+    before_answer: impl FnOnce() -> Value,
+) -> Result<TakeoverDispatch, ConsentRefusal> {
+    let (target, cancel) = (editor(), CancelHandle::pending());
+    let call = grants.require_takeover_dispatch_for_process(
+        TakeoverAction::Move,
+        &target,
+        "Example Editor".into(),
+        context,
+        &cancel,
+        clock,
+    );
+    let answer = async {
+        let card = service.card(1, 1).await;
+        let answer = ScriptedAnswer::Answered(before_answer());
+        assert!(service.answer(card.header.corr, answer));
+    };
+    let (dispatch, ()) = tokio::join!(tokio::time::timeout(HANG_GUARD, call), answer);
+    dispatch.unwrap()
+}
+
+/// The computer sleeps after the person answered and before the call goes on.
+#[tokio::test]
+async fn a_timed_takeover_runs_from_the_answer() {
+    const MINUTE: u64 = 60_000;
+    for slept in [4, 30] {
+        let service = CardService::new();
+        let context = context(TestCarrier::new(&service));
+        let (grants, wall) = wall_clock_grants();
+        let clock = crate::agent_grants::TestWebsiteClock::new();
+        let dispatch = answer_after((&service, &grants, &context), &*clock, || {
+            let answer = json!({
+                "decision": "allow_once",
+                "answered_at_ms": APPROVED_AT_MS,
+                "answered_uptime_ms": clock.now_ms(),
+            });
+            clock.advance_ms(slept * MINUTE);
+            wall.0.fetch_add(slept * MINUTE, Ordering::Relaxed);
+            answer
+        })
+        .await;
+        let rows = || grants.timed_takeover_rows(None, clock.suspend_inclusive_now(), |_| false);
+        if slept == 30 {
+            assert!(matches!(
+                dispatch.err(),
+                Some(ConsentRefusal::Unavailable {
+                    reason: "grant_not_recorded",
+                    ..
+                })
+            ));
+            assert!(rows().is_empty());
+            continue;
+        }
+        assert!(dispatch.unwrap().timed());
+        assert_eq!(rows()[0].granted_at_ms, APPROVED_AT_MS);
+        assert_eq!(rows()[0].expires_at_ms, APPROVED_AT_MS + 30 * MINUTE);
+        clock.advance_ms(26 * MINUTE - 1);
+        assert_eq!(rows().len(), 1);
+        clock.advance_ms(1);
+        assert!(
+            rows().is_empty(),
+            "the elapsed clock counts from the answer"
+        );
+    }
+}
+
+/// Two conversations ask for the same approval. The person allows it in one,
+/// removes it, and only then the other's answer is applied.
+#[tokio::test]
+async fn an_older_card_does_not_bring_a_removed_timed_takeover_back() {
+    let service = CardService::new();
+    let first = context(TestCarrier::new(&service));
+    let mut second = first.clone();
+    second.caller.conversation_key = "another conversation".into();
+    let (grants, _) = wall_clock_grants();
+    let clock = FakeClock::new();
+    let rows = || grants.timed_takeover_rows(None, clock.now(), |_| false);
+
+    let (target, cancel) = (editor(), CancelHandle::pending());
+    let waiting = grants.require_takeover_dispatch_for_process(
+        TakeoverAction::Move,
+        &target,
+        "Example Editor".into(),
+        &first,
+        &cancel,
+        &clock,
+    );
+    let person = async {
+        let older = service.card(1, 1).await;
+        approve(&service, &grants, &second, &target, &clock).await;
+        let id = rows()[0].id.clone();
+        assert_eq!(
+            grants.revoke_timed_takeover(&id, clock.now()),
+            crate::permissions::RevokeOutcome::Revoked
+        );
+        assert!(service.answer(
+            older.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+        ));
+    };
+    let (refused, ()) = tokio::join!(tokio::time::timeout(HANG_GUARD, waiting), person);
+    assert_eq!(
+        refused.unwrap().err(),
+        Some(ConsentRefusal::GrantedNotExecuted)
+    );
+    assert!(rows().is_empty());
+}
