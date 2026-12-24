@@ -160,7 +160,7 @@ unique-member JSON scan and decoder. The object has exactly `to`, `subject`,
 and `body`, all required. `to` is an array of 1–50 strings. Each must be an
 ASCII addr-spec of at most 254 bytes, with exactly one `@` and no display
 names or header syntax. The local part is at most 64 bytes, split by dots into
-nonempty components of ASCII alphanumerics, `_`, `+`, or `-`. The domain has
+nonempty components of ASCII alphanumerics, `_`, `+`, `-`, or `'`. The domain has
 at least two dot-separated DNS labels of 1–63 ASCII alphanumeric or hyphen
 bytes, without a leading or trailing hyphen. Duplicates are detected at the
 later index by comparing the domain case-insensitively and the local part

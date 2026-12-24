@@ -168,8 +168,12 @@ fn checks_recipient_count_after_all_types() {
 
 #[test]
 fn only_conservative_ascii_addr_specs_are_accepted() {
-    let address = "A1_b+c-d.E9@sub-domain.example.com";
-    assert_eq!(accepted(one(address)).to(), [address]);
+    for address in [
+        "A1_b+c-d.E9@sub-domain.example.com",
+        "grace.o'neil@example.com",
+    ] {
+        assert_eq!(accepted(one(address)).to(), [address]);
+    }
     for bad in [
         "",
         "test",
@@ -598,7 +602,7 @@ fn an_email_put_together_here_follows_the_rules_of_a_decoded_one() {
     for (from, to, subject, body, field, reason) in [
         (
             ada,
-            "o'brien@example.com",
+            "o&brien@example.com",
             "s",
             "b",
             "/to/0",

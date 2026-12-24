@@ -145,7 +145,7 @@ mod tests {
             ("boss@gmail.com", "boss@mail.gmail.com", false),
             ("boss@gmail.com", "boss@example.org", false),
             // Mail can also list a sender that no email can be sent to.
-            ("o'neil@example.org", "O'Neil+x@example.org", true),
+            ("o&neil@example.org", "O&Neil+x@example.org", true),
         ] {
             for (one, other) in [(in_rule, address), (address, in_rule)] {
                 assert_eq!(Effect::Block.names(one, other), same, "{one} {other}");

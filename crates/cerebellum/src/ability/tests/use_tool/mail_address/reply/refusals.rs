@@ -45,7 +45,7 @@ async fn an_email_without_one_clear_sender_gets_no_card() {
 #[tokio::test]
 async fn an_address_that_no_rule_can_match_is_refused_by_itself() {
     for address in [
-        "o'brien@example.com",
+        "wera&writer@example.com",
         "\"wera writer\"@example.com",
         "wéra@example.com",
         "wera@exämple.com",
@@ -66,7 +66,11 @@ async fn an_address_that_no_rule_can_match_is_refused_by_itself() {
 
 #[tokio::test]
 async fn a_saved_address_that_mail_does_not_list_gets_no_card() {
-    for address in ["somebody@example.net", "o'brien@example.net"] {
+    for address in [
+        "somebody@example.net",
+        "o'brien@example.net",
+        "some&body@example.net",
+    ] {
         let rig = Replies::new();
         change(&rig.grants(), Some(address));
         rig.mail.change(|mail| {

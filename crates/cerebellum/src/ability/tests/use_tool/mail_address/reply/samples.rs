@@ -99,7 +99,7 @@ async fn replies_and_their_cards_match_the_recorded_samples() {
 
     for (name, from) in [
         ("recipient-unclear", "ada@example.com, eve@example.com"),
-        ("recipient-unsupported", "o'brien@example.com"),
+        ("recipient-unsupported", "wera&writer@example.com"),
     ] {
         let rig = Sampled::new(Fake::default());
         rig.0.mail.change(|mail| {

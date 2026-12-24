@@ -122,7 +122,8 @@ pub fn check_body(text: &str) -> Result<(), DraftReason> {
     check_text(text, TextField::Body)
 }
 
-/// Split a bare address only if it matches the command decoder's grammar.
+/// Split a bare address only if it matches the command decoder's grammar. The
+/// apostrophe is in it because people have one in their name.
 pub fn address_parts(address: &str) -> Option<(&str, &str)> {
     if address.len() > 254 {
         return None;
@@ -133,7 +134,7 @@ pub fn address_parts(address: &str) -> Option<(&str, &str)> {
             !part.is_empty()
                 && part
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'\''))
         });
     (valid_local && valid_domain(domain)).then_some((local, domain))
 }
