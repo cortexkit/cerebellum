@@ -424,7 +424,8 @@ async fn a_limit_reached_behind_the_first_look_restarts_mail_as_well() {
     assert_eq!(office.fake.steps(), after_restart());
 }
 
-/// The sentences come word for word from the decided design.
+/// The tool result shows these sentences as they are, not a general text for the
+/// outcome.
 #[test]
 fn the_fonso_reads_the_decided_sentences() {
     use crate::tool_result::refusal_text;
