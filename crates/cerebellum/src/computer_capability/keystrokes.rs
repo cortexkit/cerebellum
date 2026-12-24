@@ -755,6 +755,10 @@ fn flagged_focus(
     // An element that hides behind an unanswered question can be a password
     // field that has the focus. A marked element makes that unlikely, but not
     // for a password field that is known to be there and gave no answer itself.
+    // Beside a marked element, a tree that wasn't read to the end is accepted on
+    // purpose. The read has limits that large applications reach, and refusing
+    // here would stop typing in them. A password field in the part that wasn't
+    // read can therefore be missed.
     let unknown = flagged.is_empty() && (!read.is_complete() || read.limits_hit.focus);
     if unknown || read.limits_hit.password_focus {
         return Err(FocusRefusal::Unreadable);

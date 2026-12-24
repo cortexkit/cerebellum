@@ -42,6 +42,17 @@ async fn assert_gets_nothing_new(planes: &Planes, agent: &str) {
     let stamp = abilities.snapshot(agent, &row.ability).unwrap().stamp;
     assert!(abilities.compare_and_write(row, stamp).unwrap().is_none());
     assert!(add_rule(planes, agent, Effect::Allow).await.is_err());
+    // A login that was being filled in when the Fonso was deleted is recorded
+    // only now.
+    let signed_in = &planes.signed_in;
+    let named = signed_in.agents();
+    assert!(signed_in
+        .record(agent, "default", "https://example.org")
+        .is_err());
+    assert!(signed_in
+        .initialize_profile(agent, "default", "new-profile", true)
+        .is_err());
+    assert_eq!(signed_in.agents(), named);
 }
 
 #[tokio::test]

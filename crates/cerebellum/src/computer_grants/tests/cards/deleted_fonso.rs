@@ -164,12 +164,113 @@ async fn an_approval_that_is_still_there_allows_a_deleted_fonso_nothing() {
     allow(&service).await;
     let admitted = asked.await.unwrap().unwrap();
     assert!(admitted.commit());
+    // The last step of a launch asks only this.
+    let still_approved = || admitted.process.as_ref().unwrap().still_approved();
+    assert!(still_approved());
 
     grants.agent_grants().end_for_test(GONE);
 
     assert!(!admitted.commit(), "a call under way sends no more");
+    assert!(!still_approved(), "a launch under way starts nothing");
     assert!(!grants.holds(&consent.caller, &app()));
     assert!(!grants.has_live_process_approvals(consent.caller.scope.as_ref().unwrap()));
+}
+
+/// What a card offers "once" for: taking over the mouse, and an app when the
+/// saved permissions can't be read.
+fn offered_once() -> [(Arc<ComputerGrants>, GrantNeed); 2] {
+    let scratch = cortexkit_test_support::ScratchDir::new("once-unreadable-grants");
+    let file = scratch.join("agent-grants.json");
+    std::fs::write(&file, "{").unwrap();
+    let store = crate::agent_grants::AgentGrants::open_filesystem(
+        crate::agent_grants::FilesystemAgentGrantStorage::new(file),
+        Some("machine-card".into()),
+    );
+    assert!(store.store_error().is_some());
+    let unreadable = ComputerGrants::in_memory().with_agent_grants(Arc::new(store));
+    let app = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code: Arc::new(SignedByFixtureTeam),
+    };
+    [(grants(), GrantNeed::Takeover), (Arc::new(unreadable), app)]
+}
+
+/// Put `need` to the person and let `before_answer` run while the card is open.
+async fn allow_once(
+    grants: &Arc<ComputerGrants>,
+    need: &GrantNeed,
+    before_answer: impl FnOnce(),
+) -> Result<GrantAdmission, ConsentRefusal> {
+    let (service, consent) = session(GONE);
+    let cancel = CancelHandle::pending();
+    let answer = async {
+        let card = service.card(1, 1).await;
+        before_answer();
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once"})),
+        ));
+    };
+    let (admission, ()) = tokio::join!(grants.require(need, &consent, &cancel), answer);
+    admission
+}
+
+/// A session can outlive its Fonso, and so can a card that is open.
+#[tokio::test]
+async fn an_answer_for_one_call_allows_a_deleted_fonso_nothing() {
+    for ended_first in [true, false] {
+        for (grants, need) in offered_once() {
+            let end = || grants.agent_grants().end_for_test(GONE);
+            if ended_first {
+                end();
+            }
+            let refused = allow_once(&grants, &need, || {
+                if !ended_first {
+                    end();
+                }
+            })
+            .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(ConsentRefusal::Unavailable {
+                        reason: "grant_not_recorded",
+                        ..
+                    })
+                ),
+                "{need:?}: {refused:?}"
+            );
+        }
+    }
+}
+
+/// The Fonso is deleted after the person said yes to this one call and before
+/// the call is done.
+#[tokio::test]
+async fn a_call_that_was_allowed_once_ends_with_its_fonso() {
+    for (grants, need) in offered_once() {
+        let terminal = Arc::new(crate::TerminalArbiter::new(super::super::app_request(99)));
+        let call = async {
+            let admitted = allow_once(&grants, &need, || {}).await.unwrap();
+            assert!(admitted.commit());
+            assert!(terminal.gate.begin_mutation());
+
+            grants.agent_grants().end_for_test(OTHER);
+            assert!(admitted.commit());
+            assert!(terminal.gate.begin_mutation());
+
+            grants.agent_grants().end_for_test(GONE);
+            assert!(!admitted.commit(), "{need:?}");
+            assert!(!terminal.gate.begin_mutation(), "{need:?}");
+        };
+        crate::CALL_TERMINAL
+            .scope(
+                terminal.clone(),
+                crate::grant_enforcement::scope(CancelHandle::pending(), call),
+            )
+            .await;
+    }
 }
 
 /// The removal must find it all the same.

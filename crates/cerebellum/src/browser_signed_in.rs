@@ -13,6 +13,8 @@ use std::sync::Mutex;
 use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 
+use crate::deleted_fonso::EndedAgents;
+
 pub const SIGNED_IN_FORMAT: DurableFormat = DurableFormat::new("browser-signed-in-domains", 1);
 const FILE_NAME: &str = "signed-in-domains.json";
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -95,6 +97,10 @@ pub struct SignedInDomains {
     path: Option<PathBuf>,
     floor: FormatFloor,
     state: Mutex<Result<State, String>>,
+    /// Nothing is recorded for these. Asked with the state locked, which the
+    /// removal of a deleted agent locks after it marked the agent as ended, so
+    /// the removal finds every record that was made before.
+    ended: EndedAgents,
 }
 
 impl Default for SignedInDomains {
@@ -107,6 +113,7 @@ impl Default for SignedInDomains {
                 profiles: BTreeMap::new(),
                 seeded_legacy: BTreeSet::new(),
             })),
+            ended: EndedAgents::default(),
         }
     }
 }
@@ -146,7 +153,21 @@ impl SignedInDomains {
             floor: FormatFloor::governing(&path),
             path: Some(path),
             state: Mutex::new(state),
+            ended: EndedAgents::default(),
         }
+    }
+
+    /// Record nothing for the agents in this set, which the caller can add to.
+    pub(crate) fn with_ended_agents(mut self, ended: EndedAgents) -> Self {
+        self.ended = ended;
+        self
+    }
+
+    fn refuse_ended(&self, agent: &str) -> Result<(), String> {
+        if self.ended.contains(agent) {
+            return Err("the agent no longer exists".into());
+        }
+        Ok(())
     }
 
     pub fn with_format_floor(mut self, floor: FormatFloor) -> Self {
@@ -201,6 +222,7 @@ impl SignedInDomains {
             .state
             .lock()
             .map_err(|_| "signed-in domains lock poisoned".to_string())?;
+        self.refuse_ended(agent)?;
         let state = locked.as_mut().map_err(|error| error.clone())?;
         let profiles = state.profiles.entry(agent.to_string()).or_default();
         let coverage = if fresh {
@@ -272,6 +294,7 @@ impl SignedInDomains {
             .state
             .lock()
             .map_err(|_| "signed-in domains lock poisoned".to_string())?;
+        self.refuse_ended(agent)?;
         let state = locked.as_mut().map_err(|error| error.clone())?;
         let Some(facts) = state
             .profiles
@@ -346,6 +369,7 @@ impl SignedInDomains {
             .state
             .lock()
             .map_err(|_| "signed-in domains lock poisoned".to_string())?;
+        self.refuse_ended(agent)?;
         let state = locked.as_mut().map_err(|error| error.clone())?;
         let facts = state
             .profiles

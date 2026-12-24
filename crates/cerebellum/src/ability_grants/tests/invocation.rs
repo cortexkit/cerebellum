@@ -250,6 +250,9 @@ async fn a_row_that_is_still_there_allows_a_deleted_agent_nothing() {
     let live = || store.with_current_stamp(AGENT, ABILITY, stamp, |live| live);
     assert!(live());
     assert!(guard.hold_final(publication).is_some());
+    // The last check before an email is handed to Mail.
+    #[cfg(any(mail_command_worker, app_commands_reviewed))]
+    assert_eq!(guard.with_checked_grant(|_| ()), Ok(()));
     {
         let mut waiting = Box::pin(guard.wait_for_refusal());
         assert_waiting(waiting.as_mut()).await;
@@ -263,6 +266,11 @@ async fn a_row_that_is_still_there_allows_a_deleted_agent_nothing() {
     }
     assert!(!live());
     assert!(guard.hold_final(publication).is_none());
+    #[cfg(any(mail_command_worker, app_commands_reviewed))]
+    assert_eq!(
+        guard.with_checked_grant(|_| panic!("nothing is handed over")),
+        Err::<(), _>(GuardRefusal::GrantChanged)
+    );
     assert_eq!(snapshot(&store).row, None);
     assert_eq!(store.rows_for_agent(AGENT).unwrap(), []);
     // The removal must still find it.

@@ -23,7 +23,7 @@ pub(crate) const FILE: &str = "ended-fonsos.json";
 
 /// The ids of Fonsos that no longer exist. Every store that saves something for
 /// a Fonso holds the same set and asks it under its own lock.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct EndedAgents(Arc<Mutex<BTreeSet<String>>>);
 
 impl EndedAgents {
@@ -37,6 +37,10 @@ impl EndedAgents {
 
     pub(super) fn is_empty(&self) -> bool {
         self.ids().is_empty()
+    }
+
+    pub(super) fn all(&self) -> BTreeSet<String> {
+        self.ids().clone()
     }
 
     pub(crate) fn insert(&self, agent: &str) {
@@ -111,6 +115,11 @@ impl EndedFile {
 
     pub(super) fn is_settled(&self, agent: &str) -> bool {
         self.settled.contains(agent)
+    }
+
+    /// Whether none of `ended` needs another attempt to save it.
+    pub(super) fn has_all(&self, ended: &EndedAgents) -> bool {
+        ended.ids().is_subset(&self.settled)
     }
 
     /// Save the ids after `change`. When this fails, the next pass tries again.

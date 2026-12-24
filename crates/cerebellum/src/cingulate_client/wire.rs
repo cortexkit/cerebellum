@@ -234,11 +234,16 @@ impl Record {
     /// The choice a person made in the Alfonso app on this computer.
     ///
     /// That app asks the vault first and answers the card afterwards, so its
-    /// answer names no vault request and no envelope. Taking its Allow releases
-    /// nothing: the vault is asked again and decides from its own record.
-    fn local_app_decision(&self) -> Option<&'static str> {
+    /// answer has no envelope. The record still has the vault requests that the
+    /// card was raised for, and the answer counts only when that is exactly the
+    /// one asked about. Taking its Allow releases nothing: the vault is asked
+    /// again and decides from its own record.
+    fn local_app_decision(&self, request_id: &str) -> Option<&'static str> {
+        let items = self.raw["secret_use"]["items"].as_array()?;
         if self.raw["answered_surface"] != "operator_app"
             || self.raw.get("answered_device").is_some()
+            || items.len() != 1
+            || items[0]["request_id"] != request_id
         {
             return None;
         }
@@ -270,7 +275,7 @@ impl Record {
             decision: String,
         }
         let Some(answer) = self.raw.get("secret_use_answer") else {
-            return self.local_app_decision();
+            return self.local_app_decision(request_id);
         };
         let answer: Answer = serde_json::from_value(answer.clone()).ok()?;
         if answer.items.is_empty()
