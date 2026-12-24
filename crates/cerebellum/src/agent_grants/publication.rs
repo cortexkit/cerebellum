@@ -14,8 +14,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    lock, AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState,
-    GrantWriteDirection, GrantWriteFailure, PendingGrantHealth, WebsiteDeadline, WebsiteLeases,
+    lock, shared_rows::SharedRow, AgentGrant, AgentGrantStorage, AgentGrantStoreError,
+    AgentGrantStoreState, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth,
+    WebsiteDeadline, WebsiteLeases,
 };
 
 pub(super) struct GrantCell {
@@ -34,6 +35,9 @@ pub(super) struct GrantState {
     after_recovery: Option<AgentGrantStoreState>,
     /// Readers may end a lease that has run out. Issuing one needs a writer.
     pub(super) websites: WebsiteLeases,
+    /// What signed records allow here. [`GrantWriter::save`] takes only the
+    /// other list, so none of these can be written into its file.
+    shared: Vec<SharedRow>,
 }
 
 impl GrantState {
@@ -44,6 +48,24 @@ impl GrantState {
     /// The stored grants, together with the leases a reader may refresh.
     pub(super) fn stored_and_websites(&mut self) -> (&StoredGrants, &mut WebsiteLeases) {
         (&self.stored, &mut self.websites)
+    }
+
+    /// Every row of a signed record, also one that is paused.
+    pub(super) fn shared(&self) -> &[SharedRow] {
+        &self.shared
+    }
+
+    /// Every row that can allow something, from this computer's answers and
+    /// from signed records. Nothing at all while the stored grants can't be
+    /// read: a removal couldn't be saved then either.
+    pub(super) fn counting(&self) -> Option<impl Iterator<Item = &AgentGrant>> {
+        let stored = self.stored.as_ref().ok()?;
+        Some(
+            stored
+                .grants
+                .iter()
+                .chain(self.shared.iter().filter_map(SharedRow::counting)),
+        )
     }
 
     pub(super) fn after_recovery(&self) -> Option<&AgentGrantStoreState> {
@@ -59,6 +81,7 @@ impl GrantCell {
                 stored,
                 after_recovery: None,
                 websites: WebsiteLeases::default(),
+                shared: Vec::new(),
             }),
             publications: Mutex::new(0),
         }
@@ -136,6 +159,13 @@ impl GrantWriter<'_> {
         next: &AgentGrantStoreState,
         direction: GrantWriteDirection,
     ) -> Result<(), GrantWriteFailure> {
+        if next.grants.iter().any(AgentGrant::is_shared) {
+            return Err(GrantWriteFailure::NotReplaced(
+                AgentGrantStoreError::WriteFailed {
+                    detail: "a shared permission doesn't belong in this file".into(),
+                },
+            ));
+        }
         self.changed.set(true);
         self.storage.save_with_recovery(next, direction)
     }
@@ -144,6 +174,17 @@ impl GrantWriter<'_> {
     pub(super) fn install(&mut self, next: AgentGrantStoreState) {
         self.changed.set(true);
         self.state.stored = Ok(next);
+    }
+
+    /// Put the rows of signed records in force, all at once and after their own
+    /// file was saved. Returns whether anything changed.
+    pub(super) fn install_shared(&mut self, rows: Vec<SharedRow>) -> bool {
+        if self.state.shared == rows {
+            return false;
+        }
+        self.changed.set(true);
+        self.state.shared = rows;
+        true
     }
 
     pub(super) fn issue_websites(

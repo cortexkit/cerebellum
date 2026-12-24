@@ -119,6 +119,9 @@ cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
 cerebellum-computer = { path = "../cerebellum-computer", features = ["test-support"] }
 async-trait = "0.1"
+# Tests sign permission records as a phone and as a computer would.
+ed25519-dalek = "=2.2.0"
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "std"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 cortexkit-role-tool-provider-conformance = "=0.15.44"
 cortexkit-role-tool-provider = { version = "=0.15.39", features = ["test-vectors"] }

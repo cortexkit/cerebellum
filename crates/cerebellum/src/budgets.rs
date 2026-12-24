@@ -166,6 +166,8 @@ pub const VAULT_DEPOSIT_MS: u64 = 15_000;
 pub const RECORD_WRITE_MS: u64 = 2_000;
 pub const RECORD_COMPACT_MS: u64 = 2_000;
 pub const RECORD_SYNC_MS: u64 = 2_000;
+/// One call to Connected Devices about the permissions that computers share.
+pub const SHARED_KEY_BOOK_MS: u64 = 5_000;
 pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
@@ -939,6 +941,22 @@ budget!(
     crate::permissions::REVOKE,
     [("store", STORE_MS, 1)]
 );
+// The key book is read once more when the record names another group.
+budget!(
+    MANAGEMENT_SHARED_RECORD_DELIVER,
+    crate::fleet_permissions::operations::DELIVER,
+    [("key_book", SHARED_KEY_BOOK_MS, 2), ("store", STORE_MS, 2)]
+);
+budget!(
+    MANAGEMENT_SHARED_RECORDS_HELD,
+    crate::fleet_permissions::operations::HELD,
+    [("key_book", SHARED_KEY_BOOK_MS, 1), ("store", STORE_MS, 1)]
+);
+budget!(
+    MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
+    crate::fleet_permissions::operations::CAUGHT_UP,
+    [("key_book", SHARED_KEY_BOOK_MS, 1), ("store", STORE_MS, 1)]
+);
 // An in-memory lookup and a non-blocking pipe write; nothing is stored.
 budget!(
     MANAGEMENT_PRIVATE_CONTENT_QUERY,
@@ -1014,7 +1032,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 27] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1035,6 +1053,9 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 24] = [
     MANAGEMENT_REVOKE_ACCESS,
     MANAGEMENT_PERMISSIONS_LIST,
     MANAGEMENT_PERMISSIONS_REVOKE,
+    MANAGEMENT_SHARED_RECORD_DELIVER,
+    MANAGEMENT_SHARED_RECORDS_HELD,
+    MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
     MANAGEMENT_PRIVATE_CONTENT_QUERY,
     MANAGEMENT_SESSION_TURN_ENDED,
     MANAGEMENT_EMAIL_SENDERS_LIST,
@@ -1201,7 +1222,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 27] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1242,6 +1263,9 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 24] = [
     management_limits(MANAGEMENT_REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(MANAGEMENT_PERMISSIONS_LIST, 0, 0),
     management_limits(MANAGEMENT_PERMISSIONS_REVOKE, 0, 0),
+    management_limits(MANAGEMENT_SHARED_RECORD_DELIVER, 0, 0),
+    management_limits(MANAGEMENT_SHARED_RECORDS_HELD, 0, 0),
+    management_limits(MANAGEMENT_SHARED_RECORDS_CAUGHT_UP, 0, 0),
     management_limits(MANAGEMENT_PRIVATE_CONTENT_QUERY, 0, 0),
     management_limits(MANAGEMENT_SESSION_TURN_ENDED, 0, 0),
     management_limits(MANAGEMENT_EMAIL_SENDERS_LIST, 0, 0),
@@ -1598,6 +1622,18 @@ mod tests {
             (MANAGEMENT_DETECT_BROWSER, 10_000),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
             (MANAGEMENT_PERMISSIONS_REVOKE, STORE_MS),
+            (
+                MANAGEMENT_SHARED_RECORD_DELIVER,
+                2 * (SHARED_KEY_BOOK_MS + STORE_MS),
+            ),
+            (
+                MANAGEMENT_SHARED_RECORDS_HELD,
+                SHARED_KEY_BOOK_MS + STORE_MS,
+            ),
+            (
+                MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
+                SHARED_KEY_BOOK_MS + STORE_MS,
+            ),
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
             (MANAGEMENT_DISPLAY_READ, 3_000 + GRANT_LOOKUP_MS),
             (MANAGEMENT_SESSION_TURN_ENDED, GRANT_LOOKUP_MS),
@@ -1824,6 +1860,9 @@ mod tests {
             (management::DETECT_BROWSER, 0, 0),
             (crate::permissions::LIST, 0, 0),
             (crate::permissions::REVOKE, 0, 0),
+            (crate::fleet_permissions::operations::DELIVER, 0, 0),
+            (crate::fleet_permissions::operations::HELD, 0, 0),
+            (crate::fleet_permissions::operations::CAUGHT_UP, 0, 0),
             (crate::private_content::QUERY, 0, 0),
             (cortexkit_role_tool_display::DISPLAY_READ, 0, 0),
             (management::SESSION_TURN_ENDED, 0, 0),

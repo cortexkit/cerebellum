@@ -660,6 +660,7 @@ impl Driver {
                 codemode_head: None,
                 flow_id: None,
                 paired_device: None,
+                record_carrier: false,
             },
         }
     }

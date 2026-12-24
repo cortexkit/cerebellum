@@ -74,7 +74,7 @@ pub const REVOKE_ACCESS: &str = "browser.revoke_access";
 /// only. Interim: to be replaced by a subscription to the harness module's
 /// turn-ended event, after which core's direct call goes away.
 pub const SESSION_TURN_ENDED: &str = "session.turn_ended";
-pub const OPERATIONS: [&str; 24] = [
+pub const OPERATIONS: [&str; 27] = [
     cortexkit_role_tool_display::DISPLAY_READ,
     crate::management_dispatch::ability_access::CHOICES,
     crate::management_dispatch::ability_access::GRANT,
@@ -95,6 +95,9 @@ pub const OPERATIONS: [&str; 24] = [
     REVOKE_ACCESS,
     crate::permissions::LIST,
     crate::permissions::REVOKE,
+    crate::fleet_permissions::operations::DELIVER,
+    crate::fleet_permissions::operations::HELD,
+    crate::fleet_permissions::operations::CAUGHT_UP,
     crate::private_content::QUERY,
     SESSION_TURN_ENDED,
     crate::management_dispatch::email::SENDERS_LIST,

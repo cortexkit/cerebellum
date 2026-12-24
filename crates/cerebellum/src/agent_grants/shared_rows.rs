@@ -1,0 +1,155 @@
+//! The rows that signed records put in force on this computer.
+//!
+//! A person can give a lasting website permission once for all of their
+//! computers. It then travels as a signed record, and `fleet_permissions`
+//! decides whether it counts here. This file holds what comes out of that, in a
+//! type of its own: `agent-grants.json` is written from a list of [`AgentGrant`],
+//! and nothing turns a [`SharedRow`] into an entry of that list. An older version
+//! of this program reads that file, and it would keep such a permission after the
+//! person has removed it everywhere.
+
+use super::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::authorization::{HazardClass, Severity};
+
+/// How the id of every such row starts. No row of this computer has it: those
+/// ids start with `grt_`.
+pub(crate) const ID_PREFIX: &str = "fleet:";
+
+/// Where a row comes from, as the Permissions page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordOf {
+    pub(crate) grant_id: String,
+    pub(crate) record_digest: String,
+    pub(crate) row_key: String,
+    /// Every computer that the person allowed it on.
+    pub(crate) computers: Vec<String>,
+}
+
+/// What one row of a record allows.
+pub(crate) struct SharedTerms {
+    /// Its place in the record, which never changes.
+    pub(crate) index: usize,
+    pub(crate) agent_id: String,
+    pub(crate) subject: GrantSubject,
+    pub(crate) severity: Severity,
+    pub(crate) hazards: &'static [HazardClass],
+    pub(crate) granted_at_ms: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SharedRow {
+    row: AgentGrant,
+    record: RecordOf,
+    paused: bool,
+}
+
+impl SharedRow {
+    /// The row with exactly the terms that the person's answer on this computer
+    /// would have written. `None` when the store wouldn't accept such an answer.
+    pub(crate) fn new(
+        machine_uuid: &str,
+        terms: SharedTerms,
+        record: RecordOf,
+        paused: bool,
+    ) -> Option<Self> {
+        let row = AgentGrant {
+            id: format!("{ID_PREFIX}{}:{}", record.grant_id, terms.index),
+            holder: GrantHolder::Head {
+                agent_id: terms.agent_id,
+            },
+            subject: terms.subject,
+            browser_target: Some(BrowserTarget::AgentProfile),
+            machine_uuid: machine_uuid.to_owned(),
+            granted_at_ms: terms.granted_at_ms,
+            expires_at_ms: None,
+            card_ref: None,
+            max_level: terms.severity.tier,
+            hazards: terms.hazards.to_vec(),
+            team_id: None,
+            designated_requirement: None,
+        };
+        // A local row keeps only the tier and the hazards, and reads the rest of
+        // its severity from the hazards. The two must say the same.
+        (row.check().is_ok() && row.browser_severity() == terms.severity).then_some(Self {
+            row,
+            record,
+            paused,
+        })
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.row.id
+    }
+
+    pub(crate) fn agent_id(&self) -> &str {
+        self.row.holder.agent_id()
+    }
+
+    pub(crate) fn record(&self) -> &RecordOf {
+        &self.record
+    }
+
+    /// What it allows, whether or not it counts now. Only for showing it, and
+    /// for finding it again when it is to be removed.
+    pub(crate) fn terms(&self) -> &AgentGrant {
+        &self.row
+    }
+
+    /// The row if it counts now. While it is paused, a removal may be missing
+    /// here, so it allows nothing and the Fonso asks.
+    pub(super) fn counting(&self) -> Option<&AgentGrant> {
+        (!self.paused).then_some(&self.row)
+    }
+}
+
+impl AgentGrants {
+    /// Every row of a signed record whose Fonso still exists, also a paused one.
+    pub(crate) fn shared_rows(&self) -> Vec<SharedRow> {
+        let mut rows = self.state.lock().shared().to_vec();
+        rows.retain(|row| !self.has_ended(row.agent_id()));
+        rows
+    }
+
+    /// How many of them the Fonso has, whether or not it still exists.
+    pub(crate) fn shared_count(&self, agent: &str) -> usize {
+        let state = self.state.lock();
+        let of_agent = |row: &&SharedRow| row.agent_id() == agent;
+        state.shared().iter().filter(of_agent).count()
+    }
+
+    /// Put these rows in force in place of the ones before, and wake every
+    /// action whose row is gone. Returns the ids that are gone but were in use.
+    ///
+    /// Call it only after the records behind them were saved.
+    pub(crate) fn publish_shared(&self, rows: Vec<SharedRow>) -> Vec<String> {
+        // The same order as a person's removal: first the registry of running
+        // uses, so that none is registered under a row that is going.
+        let active = super::lock(&self.active);
+        let mut state = self.state.write();
+        let gone: Vec<String> = state
+            .shared()
+            .iter()
+            .filter(|old| old.counting().is_some())
+            .filter(|old| {
+                !rows
+                    .iter()
+                    .any(|row| row.id() == old.id() && row.counting().is_some())
+            })
+            .map(|old| old.id().to_owned())
+            .collect();
+        if !state.install_shared(rows) {
+            return Vec::new();
+        }
+        drop(state);
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
+        gone.into_iter()
+            .filter(|id| {
+                active
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .any(|call| call.uses_row(id))
+            })
+            .collect()
+    }
+}

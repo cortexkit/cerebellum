@@ -1,0 +1,182 @@
+//! `journal/fleet-permissions.json`, and the mark file outside `journal/`.
+//!
+//! The signed records have a file of their own instead of rows in
+//! `agent-grants.json`. An older version of this program doesn't know the file,
+//! so for it these permissions don't exist and the Fonso asks again. It raises no
+//! format floor for the same reason: going back to that version stays possible.
+//!
+//! `journal/` is backed up as a whole. A journal that comes back from a backup
+//! brings back permissions that the person has removed since, and nothing inside
+//! it can tell. The mark file says which removals this computer knows. It's kept
+//! out of every backup, so after a restore the two don't match, and the shared
+//! permissions pause until every removal was delivered again.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use cerebellum_core::format_floor::DurableFormat;
+use cortexkit_fleet_guard::{Mark, State, MARK_FILE};
+use serde::{Deserialize, Serialize};
+
+use crate::agent_grants::save_private_atomic;
+use crate::login_capture::BackupExclusion;
+
+pub(crate) const FORMAT: DurableFormat = DurableFormat::new("fleet-permissions", 1);
+pub(crate) const FILE: &str = "fleet-permissions.json";
+
+/// Beside `journal/`. The backup catalog names it as left out.
+pub(super) const MARK_FOLDER: &str = "fleet-guard";
+
+/// Which computer this is, and its group, as Connected Devices last said.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Computer {
+    /// Its id in the records: 32 lowercase hex characters.
+    pub(super) id: String,
+    /// `None` when it's in no group.
+    pub(super) fleet_id: Option<String>,
+}
+
+/// A removal on all computers that the Permissions page asked for. The request
+/// can arrive again long after it was carried out, and must then get the same
+/// answer instead of a second removal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestedRemoval {
+    pub(super) revoke_id: String,
+    pub(super) record_id: String,
+    pub(super) record_digest: String,
+    pub(super) removed: bool,
+    pub(super) at_ms: u64,
+}
+
+/// Approvals repeats a request daily until it's confirmed, and forgets a
+/// confirmed one after 30 days.
+const REQUESTS_KEPT_MS: u64 = 60 * 24 * 60 * 60 * 1_000;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Saved {
+    version: u64,
+    pub(super) computer: Computer,
+    pub(super) state: State,
+    /// What the records allow, for a person or a tool that looks into the file.
+    /// Never read back: it follows from `state` and from the rules of the running
+    /// version, which an update can change, so each start works it out anew.
+    pub(super) in_effect: serde_json::Value,
+    pub(super) requested_removals: Vec<RequestedRemoval>,
+}
+
+impl Saved {
+    pub(super) fn new(computer: Computer) -> Self {
+        Self {
+            version: FORMAT.version,
+            computer,
+            state: State::default(),
+            in_effect: serde_json::Value::Null,
+            requested_removals: Vec::new(),
+        }
+    }
+
+    pub(super) fn forget_old_requests(&mut self, now_ms: u64) {
+        self.requested_removals
+            .retain(|request| now_ms.saturating_sub(request.at_ms) < REQUESTS_KEPT_MS);
+    }
+}
+
+/// Why no shared permission counts, although there may be some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unusable {
+    /// The file can't be read or is damaged.
+    Damaged,
+    /// A newer version of this program wrote it.
+    Newer,
+}
+
+/// `Ok(None)` when nothing was ever saved.
+pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| Unusable::Damaged)?;
+    match value["version"].as_u64() {
+        Some(version) if version > FORMAT.version => Err(Unusable::Newer),
+        Some(version) if version == FORMAT.version => {
+            // The state has a format number of its own, which the library checks.
+            let newer_state = value["state"]["format"]
+                .as_u64()
+                .is_some_and(|format| format > cortexkit_fleet_guard::STATE_FORMAT);
+            serde_json::from_value(value).map_err(|_| {
+                if newer_state {
+                    Unusable::Newer
+                } else {
+                    Unusable::Damaged
+                }
+            })
+        }
+        _ => Err(Unusable::Damaged),
+    }
+}
+
+/// Where both files are.
+pub(super) struct Place {
+    file: PathBuf,
+    mark: PathBuf,
+    /// Keeps a folder out of the backups that the operating system makes.
+    /// `None` where it makes none.
+    exclusion: Option<Box<dyn BackupExclusion>>,
+}
+
+impl Place {
+    pub(super) fn new(module: &Path, exclusion: Option<Box<dyn BackupExclusion>>) -> Self {
+        Self {
+            file: module.join("journal").join(FILE),
+            mark: module.join(MARK_FOLDER).join(MARK_FILE),
+            exclusion,
+        }
+    }
+
+    pub(super) fn load(&self) -> Result<Option<Saved>, Unusable> {
+        match crate::permission_files::read(&self.file) {
+            Ok(bytes) => decode(&bytes).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(Unusable::Damaged),
+        }
+    }
+
+    pub(super) fn save(&self, saved: &Saved) -> io::Result<()> {
+        save_private_atomic(&self.file, &serde_json::to_vec(saved)?)
+    }
+
+    /// `None` when the file is missing, damaged, or could have been written by
+    /// another account. Each of these pauses the shared permissions once.
+    pub(super) fn load_mark(&self) -> Option<Mark> {
+        let bytes = crate::permission_files::read(&self.mark).ok()?;
+        Mark::parse(std::str::from_utf8(&bytes).ok()?)
+    }
+
+    /// Write the mark, but only into a folder that is known to stay out of
+    /// backups. Without a mark the next start pauses until the removals were
+    /// delivered again. That is the safe side: a mark that came back together
+    /// with an old journal would hide the removals that are missing.
+    pub(super) fn save_mark(&self, mark: &Mark) -> io::Result<()> {
+        let saved = self
+            .leave_folder_out_of_backups()
+            .and_then(|()| save_private_atomic(&self.mark, mark.as_str().as_bytes()));
+        if saved.is_err() {
+            // The old one belongs to a state that is gone.
+            let _ = std::fs::remove_file(&self.mark);
+        }
+        saved
+    }
+
+    fn leave_folder_out_of_backups(&self) -> io::Result<()> {
+        let folder = self.mark.parent().unwrap_or(Path::new("."));
+        cerebellum_core::private_fs::create_dir_all_durable(folder)?;
+        let Some(exclusion) = &self.exclusion else {
+            return Ok(());
+        };
+        let excluded = || matches!(exclusion.is_excluded(folder), Ok(true));
+        if excluded() || (exclusion.add_exclusion(folder).is_ok() && excluded()) {
+            return Ok(());
+        }
+        Err(io::Error::other("the folder would be backed up"))
+    }
+}

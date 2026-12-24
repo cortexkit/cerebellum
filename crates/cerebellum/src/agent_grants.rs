@@ -10,6 +10,7 @@ mod deleted;
 mod enforcement;
 mod legacy;
 mod publication;
+pub(crate) mod shared_rows;
 mod storage;
 mod store_version;
 mod website_lease;
@@ -30,6 +31,7 @@ pub(crate) mod fenced_fixture;
 mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
+pub(crate) use storage::save_private_atomic;
 #[cfg(all(test, unix))]
 pub(crate) use storage::{
     clear_grant_write_faults, fail_grant_write_at, fail_next_grant_directory_sync, FaultPoint,
@@ -160,6 +162,22 @@ impl AgentGrant {
     /// and counts for nothing.
     fn may_cover(&self, terminal: impl FnOnce() -> bool) -> bool {
         self.expires_at_ms.is_some() || !terminal()
+    }
+
+    /// Whether the row comes from a signed record of the person's group of
+    /// computers.
+    pub(crate) fn is_shared(&self) -> bool {
+        self.id.starts_with(shared_rows::ID_PREFIX)
+    }
+
+    /// Whether the row counts only for a page that came from a public address.
+    ///
+    /// "Eligible public sites" names no site, so its name alone proves nothing.
+    /// A shared permission does name one, but the person answered on another
+    /// computer: a name that is public there can lead to a machine in the home
+    /// or company network here.
+    pub(crate) fn needs_public_address(&self) -> bool {
+        self.subject == GrantSubject::AllSites || self.is_shared()
     }
 
     fn unexpired(&self, now_ms: u64) -> bool {
@@ -309,7 +327,10 @@ pub struct AgentGrants {
     legacy: Option<LegacyGrantStores>,
     /// Agents that no longer exist. Taken after `state`; no row is added for
     /// them, and a row they still have allows nothing.
-    ended: crate::deleted_fonso::EndedAgents,
+    pub(crate) ended: crate::deleted_fonso::EndedAgents,
+    /// The signed records behind the second list of rows. Taken before `active`
+    /// and `state`.
+    pub(crate) fleet: crate::fleet_permissions::Fleet,
 }
 
 type LiveGrant = (AgentGrant, Option<Arc<WebsiteDeadline>>);
@@ -342,6 +363,7 @@ impl AgentGrants {
             revoke_drain: Default::default(),
             legacy: None,
             ended: Default::default(),
+            fleet: Default::default(),
         }
     }
 
@@ -434,6 +456,12 @@ impl AgentGrants {
         relevant: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<LiveGrant>, AgentGrantStoreError> {
         let mut state = self.state.lock();
+        let shared: Vec<_> = state
+            .shared()
+            .iter()
+            .filter_map(|row| row.counting())
+            .cloned()
+            .collect();
         let (stored, websites) = state.stored_and_websites();
         let mut refreshed = false;
         Ok(stored
@@ -441,6 +469,7 @@ impl AgentGrants {
             .map_err(Clone::clone)?
             .grants
             .iter()
+            .chain(&shared)
             .filter(|row| {
                 self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
                     && !self.has_ended(row.holder.agent_id())

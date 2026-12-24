@@ -12,6 +12,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     email_rules,
+    fleet_permissions::{EverywhereRequest, RemovalRecord},
     mail_handoffs::{Drain, Settlement},
     permissions, Planes,
 };
@@ -25,6 +26,8 @@ pub(crate) mod mail_test_feed;
 pub(crate) mod tests;
 
 pub(crate) const CAPABILITY: &str = "grant-revoke/v1";
+/// The reader also understands a removal on all of the person's computers.
+pub(crate) const EVERYWHERE_CAPABILITY: &str = "grant-revoke-fleet/v1";
 const STARTUP_WAIT: Duration = Duration::from_secs(2);
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
@@ -123,6 +126,18 @@ struct Revoke {
     /// than failing to decode.
     #[serde(default, deserialize_with = "device_check")]
     check: email_rules::DenialCheck,
+    /// The person removed a shared permission on all of their computers.
+    /// Without it a removal counts on this computer only.
+    #[serde(default)]
+    fleet: Option<Everywhere>,
+}
+
+/// The exact permission that the person reviewed. A scope that this version
+/// doesn't know makes the whole event unreadable.
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+enum Everywhere {
+    AllComputers { grant_id: String, row_key: String },
 }
 
 fn device_check<'de, D: serde::Deserializer<'de>>(
@@ -150,6 +165,9 @@ struct Confirmation {
     grant_id: String,
     outcome: permissions::RevokeOutcome,
     applied_at_ms: u64,
+    /// The signed removal that goes to the other computers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fleet_revoke: Option<RemovalRecord>,
 }
 
 type BusResult<T> = Result<T, ()>;
@@ -282,19 +300,43 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         // gate: the malformed record could have revoked a remembered grant.
         return bounded(delivery.term()).await;
     };
-    let (outcome, _) = permissions::revoke(
-        planes,
-        &event.grant_id,
-        Some(event.requested_at_ms),
-        event.check,
-    )
-    .await
-    .map_err(|_| ())?;
+    let (outcome, fleet_revoke) = match &event.fleet {
+        Some(Everywhere::AllComputers { grant_id, row_key }) => {
+            // A repeated event gets the record of the first one.
+            let (removed, record) = store
+                .remove_shared_everywhere(EverywhereRequest {
+                    revoke_id: &event.revoke_id,
+                    grant_id,
+                    row_key,
+                    requested_at_ms: event.requested_at_ms,
+                })
+                .await
+                .map_err(|_| ())?;
+            let outcome = if removed {
+                permissions::RevokeOutcome::Revoked
+            } else {
+                permissions::RevokeOutcome::NotFound
+            };
+            (outcome, record)
+        }
+        None => {
+            let (outcome, _) = permissions::revoke(
+                planes,
+                &event.grant_id,
+                Some(event.requested_at_ms),
+                event.check,
+            )
+            .await
+            .map_err(|_| ())?;
+            (outcome, None)
+        }
+    };
     bounded(reader.confirm(&Confirmation {
         revoke_id: event.revoke_id,
         grant_id: event.grant_id,
         outcome,
         applied_at_ms: store.now_ms(),
+        fleet_revoke,
     }))
     .await?;
     bounded(delivery.ack()).await?;

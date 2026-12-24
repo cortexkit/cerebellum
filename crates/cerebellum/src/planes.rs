@@ -231,7 +231,9 @@ impl Planes {
                     agent_grants::AgentGrants::open_durable(machine_uuid.clone())
                         .unwrap_or_else(agent_grants::AgentGrants::unavailable)
                         .with_ended_agents(deleted_fonsos.agents())
-                        .with_lease_clock(lease_clock.clone()),
+                        .with_lease_clock(lease_clock.clone())
+                        // Last, because the records are looked at right here.
+                        .with_fleet(crate::fleet_permissions::Fleet::production()),
                 );
                 grants.note_durable_store_health();
                 (

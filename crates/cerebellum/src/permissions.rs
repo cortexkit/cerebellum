@@ -6,9 +6,11 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agent_grants::shared_rows::{self, SharedRow};
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
 use crate::email_rules;
+use crate::fleet_permissions::Problem;
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::management::StoredApp;
 use crate::website_access::WebsiteAccessOffer;
@@ -220,6 +222,8 @@ pub(crate) async fn handle(
 pub(crate) enum StoreError {
     Agent(crate::agent_grants::AgentGrantStoreError),
     EmailRules,
+    /// The records behind the permissions that count on several computers.
+    Shared(Problem),
     /// The rule is gone, but a Send it allowed is still being handed to Apple
     /// Mail, or that call has just timed out. A durable revoke request must
     /// stay outstanding.
@@ -233,6 +237,7 @@ impl StoreError {
                 "the agent grant store is unavailable: {}",
                 store.store_error_detail(error)
             ),
+            Self::Shared(problem) => problem.message().into(),
             Self::EmailRules => "the email rule store is unavailable".into(),
             Self::HandoffOutstanding => {
                 "a withdrawn send is still being handed to Apple Mail".into()
@@ -243,9 +248,11 @@ impl StoreError {
 
 async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError> {
     let store = planes.management.agent_grants();
-    let rows = store
+    let mut rows = store
         .shown_rows(agent, store.now_ms())
         .map_err(StoreError::Agent)?;
+    // Those of signed records follow below, together with the ones that pause.
+    rows.retain(|row| !row.is_shared());
     let rules = planes
         .management
         .email_rules
@@ -255,10 +262,36 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let names = app_names(planes, &rows).await;
     let mut grants: Vec<_> = rows.iter().map(|row| describe(row, &names)).collect();
     grants.extend(rules.iter().map(describe_email_rule));
+    let shared = store.shared_rows();
+    grants.extend(
+        shared
+            .iter()
+            .filter(|row| agent.is_none_or(|agent| agent == row.agent_id()))
+            .map(describe_shared),
+    );
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    Ok(json!({"grants": grants}))
+    let mut listed = json!({"grants": grants});
+    if store.fleet.unreadable() {
+        // Some permissions are missing here, and none of the missing ones applies.
+        listed["incomplete"] = json!(true);
+    }
+    Ok(listed)
+}
+
+/// A permission that counts on several computers. It reads like the same
+/// permission given on this computer alone, and says which record it is.
+fn describe_shared(row: &SharedRow) -> Value {
+    let mut described = describe(row.terms(), &BTreeMap::new());
+    let record = row.record();
+    described["fleet"] = json!({
+        "grant_id": record.grant_id,
+        "record_digest": record.record_digest,
+        "row_key": record.row_key,
+        "computers": record.computers,
+    });
+    described
 }
 
 /// The names of the applications that these rows name. The apps read this list
@@ -368,6 +401,16 @@ pub(crate) async fn revoke(
         return Ok((outcome, false));
     }
     let store = planes.management.agent_grants();
+    if id.starts_with(shared_rows::ID_PREFIX) {
+        let removed = store
+            .remove_shared_here(|row| row.id() == id)
+            .map_err(StoreError::Shared)?;
+        return Ok(if removed.count == 0 {
+            (RevokeOutcome::NotFound, false)
+        } else {
+            (RevokeOutcome::Revoked, removed.stopping)
+        });
+    }
     let now = store.now_ms();
     #[cfg(takeover_timed_approval_reviewed)]
     {

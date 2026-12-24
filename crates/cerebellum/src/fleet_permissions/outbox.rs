@@ -1,0 +1,266 @@
+//! Tells Connected Devices what this computer decided, until it has taken
+//! everything over.
+//!
+//! On an ordinary day this waits without a timer. A record that came or a
+//! removal wakes it. It tries again after a while only when a call failed, and
+//! after a restore it asks every minute until every removal was delivered.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use cortexkit_fleet_guard::{Answer, RemovalToSign};
+use serde_json::{json, Value};
+
+use super::{carrier, Keys, Problem};
+use crate::agent_grants::AgentGrants;
+
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
+/// While the shared permissions are paused, the Fonsos ask for each of them.
+const PAUSED_RETRY: Duration = Duration::from_secs(60);
+
+/// What is left to do.
+#[derive(Default)]
+struct Todo {
+    /// Records wait for keys, or weren't looked at yet in this start.
+    read_keys: bool,
+    answers: Vec<Answer>,
+    removals: Vec<RemovalToSign>,
+    paused: bool,
+    /// When time alone changes something: a record that is dated ahead.
+    due_at_ms: Option<u64>,
+}
+
+/// How long the outbox may rest if nothing wakes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rest {
+    UntilWoken,
+    /// A call failed. The waits grow.
+    Retry,
+    For(Duration),
+}
+
+/// Stops the work when the module ends.
+#[cfg(not(test))]
+pub(crate) struct Task(tokio::task::JoinHandle<()>);
+
+#[cfg(not(test))]
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn start(grants: std::sync::Arc<AgentGrants>) -> Task {
+    Task(tokio::spawn(async move { grants.run_fleet_outbox().await }))
+}
+
+impl AgentGrants {
+    pub(super) async fn run_fleet_outbox(&self) {
+        let mut retry = FIRST_RETRY;
+        let mut due = false;
+        loop {
+            let rest = self.clear_fleet_outbox(due).await;
+            let wait = match rest {
+                Rest::Retry => {
+                    let wait = retry;
+                    retry = (retry * 2).min(LAST_RETRY);
+                    Some(wait)
+                }
+                Rest::For(wait) => {
+                    retry = FIRST_RETRY;
+                    Some(wait)
+                }
+                Rest::UntilWoken => {
+                    retry = FIRST_RETRY;
+                    None
+                }
+            };
+            due = tokio::select! {
+                () = self.fleet.work.notified() => false,
+                () = after(wait) => true,
+            };
+        }
+    }
+
+    /// One pass over everything that is left. `due` looks at every record again,
+    /// because the time for one of them may have come.
+    pub(super) async fn clear_fleet_outbox(&self, due: bool) -> Rest {
+        let mut failed = false;
+        if due || self.fleet_todo().is_some_and(|todo| todo.read_keys) {
+            match self.look_at_shared_again().await {
+                Ok(()) => {}
+                // A computer without a group has nothing to tell anybody.
+                Err(Problem::Refused(_) | Problem::Unusable(_)) => return Rest::UntilWoken,
+                Err(Problem::ConnectedDevicesSilent | Problem::NotSaved) => failed = true,
+            }
+        }
+        let Some(todo) = self.fleet_todo() else {
+            return if failed {
+                Rest::Retry
+            } else {
+                Rest::UntilWoken
+            };
+        };
+        failed |= todo.read_keys;
+
+        let mut taken = Vec::new();
+        for answer in todo.answers {
+            if self.report(&answer).await {
+                taken.push(answer);
+            } else {
+                failed = true;
+            }
+        }
+        let mut signed = Vec::new();
+        for removal in todo.removals {
+            if self.hand_over(&removal).await {
+                signed.push(removal.id);
+            } else {
+                failed = true;
+            }
+        }
+        if !(taken.is_empty() && signed.is_empty()) {
+            failed |= self.note_taken_over(&taken, &signed).is_err();
+        }
+        if todo.paused && self.fleet.may_ask_for_all() {
+            // The answer comes as deliveries and a call of its own.
+            let _ = self.fleet.ask(carrier::RESYNC, json!({})).await;
+        }
+        if failed {
+            Rest::Retry
+        } else if todo.paused {
+            Rest::For(PAUSED_RETRY)
+        } else {
+            todo.due_at_ms.map_or(Rest::UntilWoken, |due| {
+                Rest::For(Duration::from_millis(
+                    due.saturating_sub(self.now_ms()).max(1),
+                ))
+            })
+        }
+    }
+
+    /// `None` before anything was ever shared here, and while the file can't be
+    /// read.
+    fn fleet_todo(&self) -> Option<Todo> {
+        let mut records = self.fleet.records();
+        if records.unusable.is_some() {
+            return None;
+        }
+        if !records.opened {
+            // Without a file there is nothing to do, except when its mark says
+            // that there was one.
+            return (records.saved.is_some() || records.mark.is_some()).then(|| Todo {
+                read_keys: true,
+                ..Todo::default()
+            });
+        }
+        let mut todo = Todo {
+            read_keys: records.keys_missing,
+            answers: records.answers.values().cloned().collect(),
+            ..Todo::default()
+        };
+        // Nothing is changed by this step, so it saves nothing.
+        let looked = self.fleet_step_locked(&mut records, Keys::Without, |work| {
+            Ok((
+                work.guard.removals_to_sign(&work.state, &work.env),
+                work.guard.paused(&work.state, &work.env),
+                work.guard.next_expiry(&work.state, &work.env),
+            ))
+        });
+        if let Ok(((removals, paused, due_at_ms), _)) = looked {
+            todo.removals = removals;
+            todo.paused = paused;
+            todo.due_at_ms = due_at_ms;
+        }
+        Some(todo)
+    }
+
+    /// With the keys as they are now, also after a start or a restore.
+    async fn look_at_shared_again(&self) -> Result<(), Problem> {
+        let book = self
+            .fleet
+            .read_book()
+            .await
+            .ok_or(Problem::ConnectedDevicesSilent)?;
+        self.fleet_step(Keys::Read(&book), |work| {
+            work.recheck();
+            Ok(())
+        })
+        .map(|_| ())
+    }
+
+    /// Whether Connected Devices took the answer over.
+    async fn report(&self, answer: &Answer) -> bool {
+        let Ok(mut params) = serde_json::to_value(answer) else {
+            return false;
+        };
+        params["seq"] = json!(self.fleet.reports.fetch_add(1, Ordering::Relaxed) + 1);
+        self.fleet.ask(carrier::REPORT, params).await
+    }
+
+    async fn hand_over(&self, removal: &RemovalToSign) -> bool {
+        let Ok(record) = serde_json::from_slice::<Value>(&removal.record) else {
+            return false;
+        };
+        self.fleet
+            .ask(carrier::SIGN_REMOVAL, json!({"record": record}))
+            .await
+    }
+
+    fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
+        self.fleet_step(Keys::Without, |work| {
+            for answer in answers {
+                let step = work.guard.answered(&work.state, answer);
+                work.take(step);
+            }
+            for id in signed {
+                let step = work.guard.signed(&work.state, id);
+                work.take(step);
+            }
+            Ok(())
+        })?;
+        let mut records = self.fleet.records();
+        for answer in answers {
+            // A newer answer about the same record still has to go out.
+            if records.answers.get(&answer.record_id) == Some(answer) {
+                records.answers.remove(&answer.record_id);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl super::Fleet {
+    /// At most once a minute. The records that come as the answer wake the outbox
+    /// one by one, and none of them may start the delivery from the beginning.
+    fn may_ask_for_all(&self) -> bool {
+        let mut records = self.records();
+        let may = records
+            .asked_for_all
+            .is_none_or(|asked| asked.elapsed() >= PAUSED_RETRY);
+        if may {
+            records.asked_for_all = Some(tokio::time::Instant::now());
+        }
+        may
+    }
+
+    async fn ask(&self, method: &'static str, params: Value) -> bool {
+        let Some(carrier) = self.carrier.get() else {
+            return false;
+        };
+        match carrier.call(method, params).await {
+            Ok(reply) => method == carrier::RESYNC || reply["queued"] == true,
+            Err(carrier::NoAnswer) => false,
+        }
+    }
+}
+
+/// Never, and without a timer, when there is no wait.
+async fn after(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
+}

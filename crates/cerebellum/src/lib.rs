@@ -139,6 +139,7 @@ mod egress;
 mod email_rules;
 mod event_publish;
 pub mod flat_tools;
+mod fleet_permissions;
 mod grant_enforcement;
 mod grant_revokes;
 mod image_handles;
@@ -2307,6 +2308,12 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         ));
+    planes.management.agent_grants().fleet.set_carrier(Arc::new(
+        fleet_permissions::ConnectedDevices::supervised(
+            config.connection_file_path.clone(),
+            config.module_id.clone(),
+        ),
+    ));
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
     // bind the extension listener leaves the Chrome extension disconnected;
@@ -3815,6 +3822,14 @@ async fn handle_route_request(
             .await;
         }
         return handle_management_request_observed(frame, writer, &facts, planes, None).await;
+    }
+    // The records of a person's group of computers. Nothing about them depends on
+    // a session or a consent answer, and this route may do nothing else.
+    if fleet_permissions::operations::is_carrier(&facts) {
+        return Box::pin(fleet_permissions::operations::handle(
+            &frame, writer, planes,
+        ))
+        .await;
     }
     if let Some(method) = permissions::refused_method(&frame, &facts) {
         return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",

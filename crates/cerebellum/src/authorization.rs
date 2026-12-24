@@ -640,7 +640,7 @@ impl GrantStore {
                     severity: required,
                     hazards: required_hazards.clone(),
                 },
-                |row| public_document || row.subject != crate::agent_grants::GrantSubject::AllSites,
+                |row| public_document || !row.needs_public_address(),
             )?;
             let row = used.row();
             let mut grant = ActionGrant::new(
@@ -951,8 +951,9 @@ impl GrantStore {
         self.authorize_document(request, attempted_origin, true)
     }
 
-    /// A connected private peer rules out implicit public-web access and grants
-    /// for all sites, but not a person's explicit grant for that site.
+    /// A connected private peer rules out implicit public-web access, grants for
+    /// all sites, and grants that the person gave on another computer. A grant
+    /// that they gave here for exactly that site still counts.
     pub(crate) fn authorize_document(
         &self,
         request: AuthorizationRequest<'_>,

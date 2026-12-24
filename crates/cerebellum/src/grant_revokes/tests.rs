@@ -164,12 +164,54 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
             grant_id: revoke.grant_id,
             outcome: permissions::RevokeOutcome::Revoked,
             applied_at_ms: 1_500_200,
-        };
+            fleet_revoke: None,
+    };
         if id == "grt_02" {
             assert_eq!(revoke.requested_at_ms, 1_500_000);
             assert_eq!(serde_json::to_value(confirmation).unwrap(), serde_json::from_slice::<Value>(SAMPLE_CONFIRMATION).unwrap());
         }
     }
+}
+
+// The addition of grant-revoke-fleet/v1 to the same event and confirmation.
+#[test]
+fn a_removal_on_all_computers_confirms_the_record_that_was_made_for_it() {
+    let event = |fleet: Value| {
+        json!({
+            "revoke_id": "rvk_7", "module": "cerebellum",
+            "grant_id": format!("fleet:{}:0", "0".repeat(32)),
+            "requested_at_ms": 1_500_000, "fleet": fleet,
+        })
+        .to_string()
+        .into_bytes()
+    };
+    let fleet = json!({
+        "scope": "all_computers", "grant_id": "0".repeat(32),
+        "row_key": "agent:agent-cedar|ability:browser|website:domain:example.com",
+    });
+    assert!(Revoke::decode(&event(fleet)).unwrap().fleet.is_some());
+    // A narrower or newer scope must not be taken for a removal on this computer.
+    let unknown = json!({"scope": "some_computers", "grant_id": "0".repeat(32), "row_key": "x"});
+    assert!(Revoke::decode(&event(unknown)).is_none());
+
+    let confirmation = Confirmation {
+        revoke_id: "rvk_7".into(),
+        grant_id: "fleet:1:0".into(),
+        outcome: permissions::RevokeOutcome::Revoked,
+        applied_at_ms: 1_500_200,
+        fleet_revoke: Some(RemovalRecord {
+            id: "1".repeat(32),
+            digest: "2".repeat(64),
+        }),
+    };
+    assert_eq!(
+        serde_json::to_value(confirmation).unwrap(),
+        json!({
+            "revoke_id": "rvk_7", "grant_id": "fleet:1:0", "outcome": "revoked",
+            "applied_at_ms": 1_500_200,
+            "fleet_revoke": {"id": "1".repeat(32), "digest": "2".repeat(64)},
+        })
+    );
 }
 
 #[tokio::test]
@@ -417,6 +459,7 @@ fn check_required_confirmation_has_the_contract_sample_shape() {
         grant_id: "plxr_deny".into(),
         outcome: permissions::RevokeOutcome::CheckRequired,
         applied_at_ms: 1_060_000,
+        fleet_revoke: None,
     };
     assert_eq!(
         serde_json::to_value(confirmation).unwrap(),

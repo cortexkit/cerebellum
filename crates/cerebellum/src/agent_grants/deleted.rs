@@ -13,13 +13,17 @@ impl AgentGrants {
     /// included: their rows are still to be removed.
     pub(crate) fn agents_with_rows(&self) -> BTreeSet<String> {
         let mut agents = BTreeSet::new();
-        if let Ok(stored) = self.state.lock().stored() {
-            agents.extend(
-                stored
-                    .grants
-                    .iter()
-                    .map(|row| row.holder.agent_id().to_owned()),
-            );
+        {
+            let state = self.state.lock();
+            if let Ok(stored) = state.stored() {
+                agents.extend(
+                    stored
+                        .grants
+                        .iter()
+                        .map(|row| row.holder.agent_id().to_owned()),
+                );
+            }
+            agents.extend(state.shared().iter().map(|row| row.agent_id().to_owned()));
         }
         agents.extend(lock(&self.app_approval_exceptions).agents());
         if let Some(legacy) = &self.legacy {
@@ -31,6 +35,18 @@ impl AgentGrants {
     /// Remove the agent's rows from all grant files and refuse every later one.
     /// `counts` has what is durably gone, also when a later file fails.
     pub(crate) fn remove_agent(
+        &self,
+        agent: &str,
+        counts: &mut Counts,
+    ) -> Result<(), AgentGrantStoreError> {
+        let local = self.remove_local_agent(agent, counts);
+        // The agent has ended by now, so its signed records are refused for good
+        // when all of them are looked at again.
+        let shared = self.drop_shared_of_ended(agent, counts);
+        local.and(shared)
+    }
+
+    fn remove_local_agent(
         &self,
         agent: &str,
         counts: &mut Counts,

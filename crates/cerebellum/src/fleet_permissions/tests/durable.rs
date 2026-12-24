@@ -1,0 +1,446 @@
+//! Saving, restarts, restores, and what an older version of the program sees.
+//! Whatever happens to the files, a permission that the person has removed never
+//! counts again.
+
+use super::*;
+use crate::agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+use crate::authorization::COMPOSE;
+
+const SITE: &str = "https://www.example.com";
+
+fn permission(number: u64) -> Vec<u8> {
+    Permission::new(number, vec![site(CEDAR, EXAMPLE, "browse")]).sign()
+}
+
+fn local(agent: &str, subject: GrantSubject) -> AgentGrant {
+    AgentGrant {
+        id: String::new(),
+        holder: GrantHolder::Head {
+            agent_id: agent.into(),
+        },
+        subject,
+        browser_target: Some(BrowserTarget::AgentProfile),
+        machine_uuid: "machine".into(),
+        granted_at_ms: NOW,
+        expires_at_ms: None,
+        card_ref: Some("card".into()),
+        max_level: 3,
+        hazards: Vec::new(),
+        team_id: None,
+        designated_requirement: None,
+    }
+}
+
+/// Make every save of the file fail, and return how to undo it.
+fn block(path: &Path) -> impl FnOnce() {
+    let aside = path.with_extension("aside");
+    let had = path.exists();
+    if had {
+        std::fs::rename(path, &aside).unwrap();
+    }
+    std::fs::create_dir(path).unwrap();
+    std::fs::write(path.join("in the way"), b"").unwrap();
+    let path = path.to_owned();
+    move || {
+        std::fs::remove_dir_all(&path).unwrap();
+        if had {
+            std::fs::rename(&aside, &path).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_record_counts_from_its_delivery_on_and_after_a_restart() {
+    let mut desk = Desk::ready().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    // The keys can't be read during a start, and what was proven needs none.
+    desk.devices.go_silent();
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn no_row_of_a_record_ever_reaches_the_file_of_this_computers_answers() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let clean = |desk: &Desk, step: &str| {
+        let text = std::fs::read_to_string(desk.local_file()).unwrap();
+        assert!(
+            !text.contains("fleet:") && !text.contains(CEDAR),
+            "{step}: {text}"
+        );
+    };
+    let grants = &desk.grants;
+    let marble = |domain: &str| local("agent-marble", GrantSubject::Domain(domain.into()));
+    let first = grants.upsert(marble("example.org"), NOW).unwrap();
+    clean(&desk, "an answer");
+    let second = grants.upsert(marble("example.net"), NOW).unwrap();
+    assert!(grants.revoke(&first, NOW).unwrap());
+    clean(&desk, "a withdrawal");
+    grants.resume_pending_write().unwrap();
+    clean(&desk, "a recovery");
+    grants
+        .remove_agent("agent-marble", &mut Counts::default())
+        .unwrap();
+    assert!(!grants.revoke(&second, NOW).unwrap());
+    clean(&desk, "a deleted Fonso");
+    grants.retry_cleanup_on_shutdown();
+    clean(&desk, "the clean-up at the stop");
+    desk.restart();
+    clean(&desk, "a restart");
+    assert!(desk.allows(SITE, COMPOSE), "the record still counts");
+
+    // Even a copy of such a row is refused at the file.
+    let row = desk.grants.shared_rows()[0].terms().clone();
+    let storage = FilesystemAgentGrantStorage::new(desk.local_file());
+    let before = std::fs::read(desk.local_file()).unwrap();
+    let copied = AgentGrants::open(
+        Arc::new(Copied(row)),
+        &crate::agent_grants::LegacyGrantStores::beside(storage.path()),
+        Some("machine".into()),
+    );
+    assert!(copied.upsert(marble("example.com"), NOW).is_err());
+    assert_eq!(std::fs::read(desk.local_file()).unwrap(), before);
+}
+
+/// Storage that already holds a row of a record, as if something had copied it.
+struct Copied(AgentGrant);
+
+impl crate::agent_grants::AgentGrantStorage for Copied {
+    fn load(
+        &self,
+    ) -> Result<Option<crate::agent_grants::AgentGrantStoreState>, AgentGrantStoreError> {
+        Ok(Some(crate::agent_grants::AgentGrantStoreState {
+            grants: vec![self.0.clone()],
+            ..Default::default()
+        }))
+    }
+    fn save(
+        &self,
+        _: &crate::agent_grants::AgentGrantStoreState,
+    ) -> Result<(), AgentGrantStoreError> {
+        panic!("a row of a record reached the storage");
+    }
+}
+
+#[tokio::test]
+async fn a_removal_that_comes_first_wins_and_a_second_delivery_changes_nothing() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    for _ in 0..2 {
+        desk.deliver(&permission(1)).await.unwrap();
+        assert!(!desk.allows(SITE, COMPOSE));
+        assert_eq!(desk.answer(1), Some(("removed".into(), None)));
+    }
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+
+    desk.deliver(&permission(2)).await.unwrap();
+    let saved = std::fs::read(desk.file()).unwrap();
+    desk.deliver(&permission(2)).await.unwrap();
+    assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
+    assert_eq!(desk.grants.shared_rows().len(), 1);
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn a_save_that_fails_changes_nothing_and_promises_nothing() {
+    let desk = Desk::ready().await;
+    desk.grants.clear_fleet_outbox(false).await;
+    let unblock = block(&desk.file());
+    let refused = desk.deliver(&permission(1)).await.unwrap_err();
+    assert_eq!(refused.code(), "shared_permissions_not_saved");
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.grants.clear_fleet_outbox(false).await;
+    assert!(desk.devices.calls_of(carrier::REPORT).is_empty());
+    unblock();
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+
+    // The same for a removal: it's refused, so the person sees that the
+    // permission is still there and tries again.
+    let unblock = block(&desk.file());
+    let id = desk.grants.shared_rows()[0].id().to_owned();
+    assert!(desk
+        .grants
+        .remove_shared_here(|row| row.id() == id)
+        .is_err());
+    assert!(desk.deliver(&removal(20, 1)).await.is_err());
+    assert!(desk.allows(SITE, COMPOSE));
+    unblock();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_stop_between_saving_and_reporting_loses_no_answer() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    // The module stops before its outbox ran.
+    assert!(desk.devices.calls_of(carrier::REPORT).is_empty());
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.grants.clear_fleet_outbox(false).await;
+    let mut reported: Vec<_> = desk
+        .devices
+        .calls_of(carrier::REPORT)
+        .into_iter()
+        .map(|answer| (answer["record_id"].clone(), answer["state"].clone()))
+        .collect();
+    reported.sort_by_key(|(id, _)| id.to_string());
+    assert_eq!(
+        reported,
+        [
+            (json!(id(1)), json!("removed")),
+            (json!(id(20)), json!("applied"))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.deliver(&permission(2)).await.unwrap();
+    let backup = std::fs::read(desk.file()).unwrap();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE), "the second one still counts");
+
+    std::fs::write(desk.file(), &backup).unwrap();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(
+        desk.grants.shared_rows().len(),
+        2,
+        "both can still be removed"
+    );
+    // Only the group of this computer ends the pause.
+    desk.grants
+        .shared_caught_up(9, Some("fleet-two"))
+        .await
+        .unwrap();
+    desk.grants.shared_caught_up(9, None).await.unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    let left: Vec<_> = desk
+        .grants
+        .shared_rows()
+        .iter()
+        .map(|row| row.record().grant_id.clone())
+        .collect();
+    assert_eq!(left, [id(2)]);
+}
+
+#[tokio::test]
+async fn a_lost_file_counts_as_a_restore() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.grants.clear_fleet_outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(
+        !desk.allows(SITE, COMPOSE),
+        "a removal may still be missing"
+    );
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_mark_is_written_only_into_a_folder_that_no_backup_holds() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(desk.mark().exists());
+    desk.restart_with_backed_up_mark();
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(!desk.mark().exists(), "neither a new mark nor the old one");
+    desk.deliver(&permission(2)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.restart_with_backed_up_mark();
+    assert!(!desk.allows(SITE, COMPOSE), "each start waits once");
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let good: Value = serde_json::from_slice(&std::fs::read(desk.file()).unwrap()).unwrap();
+    let changed = |change: fn(&mut Value)| {
+        let mut value = good.clone();
+        change(&mut value);
+        serde_json::to_vec(&value).unwrap()
+    };
+    for (case, bytes, advice) in [
+        ("damaged", b"{\"version\":1".to_vec(), "ask for help"),
+        ("not ours", b"{}".to_vec(), "ask for help"),
+        (
+            "an unknown member",
+            changed(|file| file["new"] = json!(1)),
+            "ask for help",
+        ),
+        (
+            "a newer file",
+            changed(|file| file["version"] = json!(2)),
+            "Update",
+        ),
+        (
+            "a newer state",
+            changed(|file| file["state"]["format"] = json!(2)),
+            "Update",
+        ),
+    ] {
+        std::fs::write(desk.file(), &bytes).unwrap();
+        desk.restart();
+        assert!(!desk.allows(SITE, COMPOSE), "{case}");
+        assert!(desk.grants.shared_rows().is_empty(), "{case}");
+        let code = "shared_permissions_unreadable";
+        assert_eq!(
+            desk.grants.held_shared(None).await.unwrap_err().code(),
+            code
+        );
+        assert_eq!(desk.deliver(&permission(2)).await.unwrap_err().code(), code);
+        assert_eq!(
+            desk.grants
+                .shared_caught_up(1, Some(FLEET))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+        desk.grants
+            .remove_agent(CEDAR, &mut Counts::default())
+            .unwrap();
+        desk.ended = EndedAgents::default();
+        assert_eq!(
+            desk.grants.clear_fleet_outbox(false).await,
+            super::super::outbox::Rest::UntilWoken
+        );
+        assert_eq!(std::fs::read(desk.file()).unwrap(), bytes, "{case}");
+        assert!(desk.grants.fleet.unreadable(), "{case}");
+        let health = desk.grants.fleet.health_message().unwrap();
+        assert!(health.contains(advice), "{case}: {health}");
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_fonso_loses_its_shared_permissions_for_good() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.deliver(&Permission::new(2, vec![site("agent-marble", EXAMPLE, "browse")]).sign())
+        .await
+        .unwrap();
+    assert!(desk.grants.agents_with_rows().contains(CEDAR));
+    let mut counts = Counts::default();
+    desk.grants.remove_agent(CEDAR, &mut counts).unwrap();
+    let mut expected = Counts::default();
+    expected.add("shared_permissions", 1);
+    assert_eq!(counts, expected);
+    assert_eq!(
+        desk.answer(1),
+        Some(("refused".into(), Some("agent_deleted".into())))
+    );
+    let agents = |desk: &Desk| {
+        let rows = desk.grants.shared_rows();
+        rows.iter()
+            .map(|row| row.agent_id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(agents(&desk), ["agent-marble"]);
+    desk.restart();
+    desk.deliver(&permission(1)).await.unwrap();
+    assert_eq!(agents(&desk), ["agent-marble"]);
+    assert!(!desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_deletion_that_cant_be_saved_is_tried_again_and_counts_at_once() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let unblock = block(&desk.file());
+    assert!(desk
+        .grants
+        .remove_agent(CEDAR, &mut Counts::default())
+        .is_err());
+    assert!(!desk.allows(SITE, COMPOSE));
+    unblock();
+    desk.grants
+        .remove_agent(CEDAR, &mut Counts::default())
+        .unwrap();
+    assert!(desk.grants.agents_with_rows().is_empty());
+}
+
+/// An older version has no idea of the new file. It works on the old one as
+/// before, asks for what only a record allowed, and leaves the new one alone.
+#[tokio::test]
+async fn an_older_version_beside_the_new_file_works_as_before() {
+    let mut desk = Desk::ready().await;
+    desk.grants
+        .upsert(
+            local(CEDAR, GrantSubject::Domain("example.org".into())),
+            NOW,
+        )
+        .unwrap();
+    desk.deliver(&permission(1)).await.unwrap();
+    let saved = std::fs::read(desk.file()).unwrap();
+    let mark = std::fs::read(desk.mark()).unwrap();
+    {
+        let storage = FilesystemAgentGrantStorage::new(desk.local_file())
+            .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
+        let older = Arc::new(
+            AgentGrants::open_filesystem(storage, Some("machine".into()))
+                .with_clock(desk.clock.clone()),
+        );
+        let allows = |origin| older.authorize(&cedar(), browse(origin, COMPOSE)).is_some();
+        assert!(allows("https://example.org"));
+        assert!(!allows(SITE));
+        older
+            .upsert(
+                local(CEDAR, GrantSubject::Domain("example.net".into())),
+                NOW,
+            )
+            .unwrap();
+    }
+    assert_eq!(std::fs::read(desk.file()).unwrap(), saved);
+    assert_eq!(std::fs::read(desk.mark()).unwrap(), mark);
+    desk.restart();
+    for origin in ["https://example.org", "https://example.net", SITE] {
+        assert!(desk.allows(origin, COMPOSE), "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn another_group_pauses_the_records_and_no_group_ends_them_here() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.devices
+        .say(|book| book["fleet_id"] = json!("fleet-two"));
+    let refused = desk.deliver(&permission(2)).await.unwrap_err();
+    assert_eq!(refused.code(), "fleet_mismatch");
+    assert!(!desk.allows(SITE, COMPOSE));
+    // A key book that doesn't say anything about the group changes nothing.
+    desk.devices.say(|_| {});
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.devices.say(|book| {
+        book.as_object_mut().unwrap().remove("fleet_id");
+    });
+    desk.deliver(&permission(2)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    let refused = desk.deliver(&permission(3)).await.unwrap_err();
+    assert_eq!(refused.code(), "no_current_fleet");
+    assert!(!desk.allows(SITE, COMPOSE));
+}
