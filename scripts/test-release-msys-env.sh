@@ -22,10 +22,19 @@ trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 # at all, or status 1 with release_build's missing-marker refusal and nothing
 # else. A working release script never produces either: an accepted run prints
 # the reader status or the success marker, and a refusal prints its reason.
-# Every other result counts at once.
+# There the child Bash can also end with status 4 before its first line. Only a
+# preflight run can show that, because its script notes its first line in the
+# progress file. Every other result counts at once.
 silent_runtime_death() {
   [[ $1 == 0 && -z $2 ]] ||
     [[ $1 == 1 && -n ${RELEASE_UNFINISHED_ERROR:-} && $2 == "$RELEASE_UNFINISHED_ERROR" ]]
+}
+
+# Whether the preflight's child Bash failed without output before its first line.
+never_began() {
+  [[ $# == 2 && $1 == release_build && $2 == --preflight ]] &&
+    [[ $attempt_status != 0 && -z $attempt_output && $preflight_progress_ready == yes ]] &&
+    ! grep -q '^child entry$' "$scratch/preflight-progress"
 }
 
 # Run "$@", leaving its combined output in attempt_output and its status in
@@ -42,7 +51,9 @@ release_attempt() {
     fi
     attempt_status=0
     attempt_output=$("$@" 2>&1) || attempt_status=$?
-    if (( attempt == 3 )) || ! silent_runtime_death "$attempt_status" "$attempt_output"; then
+    if (( attempt == 3 )) || ! {
+      silent_runtime_death "$attempt_status" "$attempt_output" || never_began "$@"
+    }; then
       return 0
     fi
     printf 'test-release-msys-env: runtime died silently, repeating (attempt %s of 3): %s\n' "$attempt" "$*" >&2
@@ -289,13 +300,17 @@ EOF
   chmod +x "$scratch/bin/rustc" || exit 1
 
   expect_status4() {
-    local arm=$1 want=$2 output status=0
+    local arm=$1 want=$2 repeats=$3 output status=0 attempt
+    local logged=
+    for ((attempt = 1; attempt <= repeats; attempt++)); do
+      logged+="test-release-msys-env: runtime died silently, repeating (attempt $attempt of 3): release_build --preflight"$'\n'
+    done
     output=$(
       exec 2>&1
       SystemRoot=private-system-root USERPROFILE=private-user-profile release_attempt release_build --preflight
       preflight_passed "$arm"
     ) || status=$?
-    if [[ $status == 1 && $output == $'\nrelease_build --preflight failed with status 4\n'"$want" ]]; then
+    if [[ $status == 1 && $output == "$logged"$'\nrelease_build --preflight failed with status 4\n'"$want" ]]; then
       printf 'preflight diagnostics test ok: %s\n' "$arm"
     else
       printf 'preflight diagnostics test FAILED: %s: status %s, output %q\n' "$arm" "$status" "$output" >&2
@@ -304,12 +319,13 @@ EOF
   }
 
   expect_status4 shell-overrides \
-    'release preflight: arm=shell-overrides child-entry=observed last-started=rustc-version last-completed=check-overrides' || exit 1
-  # Exit before the stand-in can write a probe. Reuse the progress file to
-  # check that the caller does not report the first arm's checkpoints again.
+    'release preflight: arm=shell-overrides child-entry=observed last-started=rustc-version last-completed=check-overrides' 0 || exit 1
+  # Exit before the stand-in can write a probe. That is repeated, and the third
+  # failure counts. Reuse the progress file to check that the caller does not
+  # report the first arm's checkpoints again.
   printf '#!/bin/sh\nexit 4\n' > "$scratch/bin/bash" && chmod +x "$scratch/bin/bash" || exit 1
   expect_status4 developer-prompt \
-    'release preflight: arm=developer-prompt child-entry=not-observed last-started=none last-completed=none'
+    'release preflight: arm=developer-prompt child-entry=not-observed last-started=none last-completed=none' 2
 )
 
 if [[ ${1:-} == --self-test ]]; then
