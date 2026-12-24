@@ -65,6 +65,9 @@ cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
+cortexkit-fleet-guard = { workspace = true }
+cortexkit-fleet-records = { workspace = true }
+cingulate-grant = { workspace = true }
 cortexkit-paths = "=0.1.3"
 cerebellum-core = { path = "../cerebellum-core" }
 cerebellum-computer = { path = "../cerebellum-computer" }
