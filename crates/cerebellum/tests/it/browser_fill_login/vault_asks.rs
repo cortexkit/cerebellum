@@ -91,6 +91,11 @@ impl LoginMaterialSource for AskingVault {
 }
 
 fn open() -> Step {
+    open_card("req_1", FAR_AWAY_MS)
+}
+
+/// The vault saved no card.
+fn no_card() -> Step {
     Step::Says(json!({"status": "approval_required"}))
 }
 
@@ -238,8 +243,9 @@ fn waiting_calls(fixture: &Fixture) -> (u64, u64) {
 
 #[tokio::test]
 async fn the_login_is_filled_when_the_vault_releases_it_and_no_card_is_filed() {
-    for first in [open(), open_card("req_1", FAR_AWAY_MS)] {
-        let vault = AskingVault::new([first.clone(), first.clone(), first, released()]);
+    // In the second case the vault could save its card only a moment later.
+    for first in [open(), no_card()] {
+        let vault = AskingVault::new([first, open(), open(), released()]);
         let fixture = asking_fixture(&vault).await;
         let reply = reply(&mut start(&fixture, None).await).await;
         assert_eq!(reply["outcome"], "ok", "{reply}");
@@ -310,30 +316,70 @@ async fn a_pending_limit_on_the_first_question_tells_a_no_from_too_many_question
 }
 
 #[tokio::test]
-async fn another_card_or_the_old_form_means_that_the_question_ran_out() {
-    for (first, second) in [
-        (
-            open_card("req_1", FAR_AWAY_MS),
-            open_card("req_2", FAR_AWAY_MS),
-        ),
-        // An older vault doesn't name its card at first; the first name it
-        // gives is the one later answers are compared with.
-        (open(), old_form()),
-    ] {
-        let (reply, asked) = refused([first, second, released()]).await;
+async fn no_card_after_an_open_one_or_the_old_form_means_that_the_question_ran_out() {
+    for second in [no_card(), old_form()] {
+        let (reply, asked) = refused([open(), second, released()]).await;
         assert_not_approved(&reply, "authorization_denied", "expired");
         assert_eq!(asked, [0, 2]);
     }
-    let (reply, asked) = refused([
+}
+
+/// Another call of the same Fonso can use up a yes for one use. The person is
+/// then asked again, and somebody has to wait for that answer.
+#[tokio::test]
+async fn a_new_card_before_the_end_of_the_known_one_is_waited_for() {
+    let vault = AskingVault::new([
         open(),
-        open_card("req_1", FAR_AWAY_MS),
-        open_card("req_1", FAR_AWAY_MS),
+        open_card("req_2", FAR_AWAY_MS),
         open_card("req_2", FAR_AWAY_MS),
         released(),
-    ])
-    .await;
-    assert_not_approved(&reply, "authorization_denied", "expired");
-    assert_eq!(asked, [0, 2, 4, 6]);
+    ]);
+    let fixture = asking_fixture(&vault).await;
+    let reply = reply(&mut start(&fixture, None).await).await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(vault.seconds(), [0, 2, 4, 6]);
+}
+
+#[tokio::test]
+async fn a_vault_that_saves_no_card_is_asked_for_ten_seconds() {
+    let (reply, asked) = refused([no_card()]).await;
+    assert_not_approved(&reply, "consent_unavailable", "not_asked");
+    assert_eq!(asked, [0, 2, 4, 6, 8, 10]);
+}
+
+/// The vault's own recordings of a saved login, with its times moved to now.
+#[tokio::test]
+async fn the_vaults_recorded_answers_fill_the_login_or_say_no() {
+    let cases: Vec<Value> = serde_json::from_str(include_str!(
+        "../../vectors/secret-use-v1/fleet/samples.json"
+    ))
+    .unwrap();
+    for (case, outcome, decision) in [
+        ("site_login_approved_once", "ok", None),
+        (
+            "site_login_declined",
+            "authorization_denied",
+            Some("declined"),
+        ),
+    ] {
+        let case = cases.iter().find(|found| found["case"] == case).unwrap();
+        let recorded = case["steps"].as_array().unwrap();
+        let later = wall_clock_ms() - recorded[0]["at_ms"].as_u64().unwrap();
+        let vault = AskingVault::new(recorded.iter().map(|step| {
+            let mut result = step["response"]["result"].clone();
+            if let Some(end) = result["expires_at_ms"].as_u64() {
+                result["expires_at_ms"] = json!(end + later);
+            }
+            Step::Says(result)
+        }));
+        let fixture = asking_fixture(&vault).await;
+        let reply = reply(&mut start(&fixture, None).await).await;
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        assert_eq!(reply["detail"]["decision"].as_str(), decision, "{reply}");
+        assert_eq!(vault.seconds(), [0, 2]);
+        let typed = decision.map_or("fixture-password", |_| "");
+        assert_eq!(fixture.page.value(PASSWORD_NODE), typed);
+    }
 }
 
 #[tokio::test]

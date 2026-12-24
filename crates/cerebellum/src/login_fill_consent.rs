@@ -47,6 +47,11 @@ const VAULT_LATER_AFTER: Duration = Duration::from_secs(120);
 /// reaches the vault after that files a new card nobody waits for.
 const VAULT_CARD_MARGIN: Duration = Duration::from_secs(5);
 
+/// How long to ask again when the vault names no card. It then couldn't save
+/// one, for example because the person's group of computers has no name yet, and
+/// nobody is asked. That can change within seconds.
+const VAULT_NO_CARD_AFTER: Duration = Duration::from_secs(10);
+
 /// A program can't be suspended on a card that isn't cerebellum's, so its call
 /// gets an answer soon even when the person hasn't given one.
 const VAULT_PROGRAM_WAIT: Duration = Duration::from_secs(20);
@@ -313,6 +318,12 @@ fn pending_limit(declined: bool) -> FillRefusal {
     }
 }
 
+/// The vault has saved no card, so the person doesn't know of the question.
+const NOT_ASKED: FillRefusal = FillRefusal::ApprovalNotGiven {
+    decision: "not_asked",
+    asked: false,
+};
+
 /// The vault's own card as this call knows it, with the time it must no longer
 /// be asked about.
 struct KnownCard {
@@ -415,13 +426,27 @@ async fn wait_for_vault(
         match answer {
             Err(_) => return VaultWait::ended("waiting"),
             Ok(Ok(SecretUseAnswer::Released(material))) => return VaultWait::Released(material),
-            Ok(Ok(SecretUseAnswer::VaultAsksPerson(card))) => match (&known, card) {
-                (Some(known), Some(card)) if known.card.request_id != card.request_id => {
+            Ok(Ok(SecretUseAnswer::VaultAsksPerson(Some(card)))) => {
+                // Another card before the end of the known one is a new question
+                // to the person: another call of this Fonso has used up a yes for
+                // one use. The wait goes on for it. After that end, the known
+                // card ran out.
+                if known.as_ref().is_some_and(|known| {
+                    known.card.request_id != card.request_id && known.running_out()
+                }) {
                     return VaultWait::ended("expired");
                 }
-                (None, Some(card)) => known = Some(KnownCard::new(card)),
-                _ => {}
-            },
+                // The end of a card moves while the vault checks an answer.
+                known = Some(KnownCard::new(card));
+            }
+            Ok(Ok(SecretUseAnswer::VaultAsksPerson(None))) => {
+                if known.is_some() {
+                    return VaultWait::ended("expired");
+                }
+                if started.elapsed() >= VAULT_NO_CARD_AFTER {
+                    return VaultWait::Refused(BrowserError::FillRefused(NOT_ASKED));
+                }
+            }
             // This question was open a moment ago, so a vault that gives no
             // reason means the person's no.
             Ok(Ok(SecretUseAnswer::PendingLimit { reason })) => {
@@ -457,9 +482,13 @@ async fn wait_for_vault_then_fill(
     let identity = &facts.identity;
     // Nobody follows such a call who could use a later answer. The vault has
     // filed its card all the same, so the refusal says that the person was asked.
-    let without_waiting = FillRefusal::ApprovalNotGiven {
-        decision: "asked_without_waiting",
-        asked: true,
+    let without_waiting = if card.is_some() {
+        FillRefusal::ApprovalNotGiven {
+            decision: "asked_without_waiting",
+            asked: true,
+        }
+    } else {
+        NOT_ASKED
     };
     if crate::codemode::legacy_run(facts) || facts.flow_id.is_some() {
         return refuse(planes, facts, without_waiting).await;

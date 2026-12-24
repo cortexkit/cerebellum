@@ -415,6 +415,7 @@ impl FillRefusal {
             Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
             Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
+            Self::ApprovalNotGiven { decision: "not_asked", .. } => "The person couldn't be asked about this saved login, so nothing was filled. Tell them. If they have just set up Alfonso, a later call may work.",
             Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
             Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
@@ -1860,6 +1861,7 @@ mod tests {
         const WAITING: &str = "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.";
         const NOT_WAITING: &str = "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.";
         const TOO_MANY: &str = "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.";
+        const NOT_ASKED: &str = "The person couldn't be asked about this saved login, so nothing was filled. Tell them. If they have just set up Alfonso, a later call may work.";
         for (decision, asked, outcome, remedy) in [
             ("waiting", true, "authorization_denied", WAITING),
             (
@@ -1871,6 +1873,7 @@ mod tests {
             ("declined", true, "authorization_denied", DECLINED),
             ("expired", true, "authorization_denied", INCOMPLETE),
             ("too_many_open", false, "consent_unavailable", TOO_MANY),
+            ("not_asked", false, "consent_unavailable", NOT_ASKED),
         ] {
             let refusal = FillRefusal::ApprovalNotGiven { decision, asked };
             assert_eq!(refusal.outcome(), outcome, "{decision}");
@@ -2319,6 +2322,10 @@ mod tests {
             },
             FillRefusal::ApprovalNotGiven {
                 decision: "too_many_open",
+                asked: false,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "not_asked",
                 asked: false,
             },
         ] {
