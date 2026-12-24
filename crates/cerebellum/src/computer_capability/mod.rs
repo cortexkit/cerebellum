@@ -24,12 +24,11 @@ use cerebellum_computer::app_state::render::{
 // The browser plane's reply field, shared so that both planes' state reaches a
 // host under one key.
 use crate::browser::state_text::STATE_TEXT_FIELD;
-use cerebellum_computer::app_state::person::{self, OwnInputLedger, SeenMarks};
+use cerebellum_computer::app_state::person::{self, ActsOn, OwnInputLedger, SeenMarks};
 use cerebellum_computer::app_state::session::{ElementResolution, RegisteredImage};
-use cerebellum_computer::app_state::source::RunningApp;
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementHandle, ElementReadError,
-    RawAppState, ReadBounds, RereadTiming,
+    RawAppState, ReadBounds, RereadTiming, RunningApp, RunningApps,
 };
 use cerebellum_computer::app_state::AuditImageCustody;
 use cerebellum_computer::audit::{AuditWriter, ComputerAudit, ComputerCapability, SharedAudit};
@@ -1565,6 +1564,12 @@ where
             clock,
             now_ms: _,
         } = context;
+        #[cfg(windows)]
+        if let SyntheticAction::TypeText { text } = &parsed.action {
+            if let Some(refusal) = keystrokes::windows_text_refusal::<D>(text) {
+                return unposted(refusal);
+            }
+        }
         if let SyntheticAction::KeyCombination { key, modifiers } = &parsed.action {
             if let Some(blocked) = current_blocked_chord_platform()
                 .and_then(|platform| blocked_chord(*modifiers, *key, platform))
@@ -1611,7 +1616,12 @@ where
             return unposted(locked);
         }
         if let Some(mut refusal) = self
-            .refuse_if_person_changed(management, &identity.conversation_key, &grant)
+            .refuse_if_person_changed(
+                management,
+                &identity.conversation_key,
+                &grant,
+                ActsOn::Focus,
+            )
             .await
         {
             admission.decorate(&mut refusal);
@@ -1668,9 +1678,9 @@ where
         // front. A refusal on that route is answered here, before foreground
         // mode fronts anything for a chord that would not be sent.
         let system_wide = match &parsed.action {
-            SyntheticAction::KeyCombination { key, modifiers } => current_blocked_chord_platform()
-                .and_then(|platform| system_wide_chord(*modifiers, *key, platform))
-                .is_some(),
+            SyntheticAction::KeyCombination { key, modifiers } => {
+                keystrokes::shortcut_leaves_app(*key, *modifiers, D::uses_windows_input_bracket())
+            }
             _ => false,
         };
         if system_wide {
@@ -1875,13 +1885,17 @@ where
                     return unposted(reply);
                 }
             }
-            bracket_bound = Some(
+            // Windows sends every shortcut the same way, and there the frozen
+            // bound is too short to wait for the focus and read it.
+            bracket_bound = Some(if cfg!(windows) && D::uses_windows_input_bracket() {
+                self.app_grant_keyboard_bound(capability)
+            } else {
                 cerebellum_computer::platform::vocabulary::frozen_row_bound_ms(
                     capability_id,
                     "maximum_fronting_bracket_interval_ms",
                 )
-                .unwrap_or(100),
-            );
+                .unwrap_or(100)
+            });
         }
 
         // Posted only once the badge is on the focused element, so the text or
@@ -1895,6 +1909,7 @@ where
                 management,
                 &identity.conversation_key,
                 &grant,
+                ActsOn::Focus,
             )
             .await
         {
@@ -1974,6 +1989,7 @@ where
                                     &grant,
                                 )
                             }),
+                            system_wide,
                         )
                     } else {
                         fronting::CellHooks::new(parts)
@@ -2682,12 +2698,14 @@ where
             move |mut running, mut installed| {
                 // The applications no agent may use are left out of the list
                 // rather than refusing all of it.
-                running.retain(|app| !lookup.running_app_hidden(app));
+                running.apps.retain(|app| !lookup.running_app_hidden(app));
                 installed
                     .apps
                     .retain(|app| !operator_apps::installed_app_blocked(app));
                 let filter = filter.as_deref();
-                running.retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
+                running
+                    .apps
+                    .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
                 installed
                     .apps
                     .retain(|app| listed_by_filter(filter, &app.name, &app.bundle_identity));
@@ -2698,7 +2716,7 @@ where
         if let (Some(picks), Ok((running, installed))) =
             (&context.consent.ability_apps, &mut listed)
         {
-            self.filter_ability_apps(context.management, picks, running, installed)
+            self.filter_ability_apps(context.management, picks, &mut running.apps, installed)
                 .await;
         }
         // Asked before the list is used, and answered once the read is on
@@ -2707,7 +2725,7 @@ where
         let audit = self.audit.clone();
         let identity = context.identity;
         let summary = match &listed {
-            Ok((apps, installed)) => {
+            Ok((RunningApps { apps, .. }, installed)) => {
                 json!({"app_count": (apps.len() + installed.apps.iter().filter(|app| !apps.iter().any(|running| running.bundle_identity == app.bundle_identity)).map(|app| (&app.name, &app.bundle_identity)).collect::<std::collections::BTreeSet<_>>().len()).min(500)})
             }
             Err(_) => json!({"app_count":0,"listed":false}),
@@ -2720,7 +2738,10 @@ where
             return screen_locked_reply();
         }
         match listed {
-            Ok((mut running, installed)) => {
+            Ok((listed_running, installed)) => {
+                let list_state = |complete| if complete { "complete" } else { "partial" };
+                let running_list = list_state(listed_running.complete);
+                let mut running = listed_running.apps;
                 running.sort_by(|a, b| {
                     a.name
                         .to_lowercase()
@@ -2760,7 +2781,7 @@ where
                 }
                 let mut apps: Vec<_> = running.iter().map(|app| json!({"name":app.name,"bundle_identity":app.bundle_identity,"running":true,"pid":app.pid,"frontmost":app.frontmost})).collect();
                 apps.extend(inactive.iter().map(|app| json!({"name":app.name,"bundle_identity":app.bundle_identity,"running":false,"frontmost":false})));
-                json!({"outcome":"completed", STATE_TEXT_FIELD:text, "apps":apps, "truncated":truncated,"installed_list":if installed.complete {"complete"} else {"partial"}})
+                json!({"outcome":"completed", STATE_TEXT_FIELD:text, "apps":apps, "truncated":truncated,"running_list":running_list,"installed_list":list_state(installed.complete)})
             }
             #[cfg(target_os = "linux")]
             Err(_) if self.linux_session.is_some() => {

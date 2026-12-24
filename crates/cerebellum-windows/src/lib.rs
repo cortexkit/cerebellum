@@ -79,6 +79,8 @@ mod file_identity;
 #[cfg(windows)]
 mod foreground_events;
 #[cfg(windows)]
+mod hot_key;
+#[cfg(windows)]
 pub mod identity;
 #[cfg(windows)]
 mod image_file_facts;
@@ -226,6 +228,8 @@ pub use file_identity::{
 };
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
+#[cfg(windows)]
+pub use hot_key::{try_hot_key, HotKey, RegisteredHotKey};
 #[cfg(all(windows, debug_assertions))]
 pub use image_file_facts::set_sparse_file;
 #[cfg(windows)]
@@ -293,7 +297,9 @@ pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFi
 #[doc(hidden)]
 pub use session_drive_fixture::SessionDriveLetter;
 #[cfg(windows)]
-pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
+pub use signer_facts::{
+    machine_root_certificates, AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields,
+};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]

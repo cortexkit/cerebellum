@@ -98,6 +98,8 @@ If the computer's clock moves back and Approvals can't establish which answer ca
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so.
 
+A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again.
+
 ### Approve a mouse takeover
 
 Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
@@ -199,13 +201,13 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Each site**, at the Browse, Edit or Full site access level shown on the card. The Fonso's own browser and your Chrome are approved separately.
 - **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions.
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
-- **Each app**, for reading and acting inside it.
+- **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
 - **Bringing apps to the front** for foreground app use.
 - **Filling in a saved login** from the vault, which the vault asks you to approve.
 
-Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused.
+Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused. A flow can't use a terminal at all.
 
 ### What it always refuses
 
@@ -219,7 +221,7 @@ No approval allows these:
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app (on macOS with one limit, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
-- **The Alfonso desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
+- **The Alfonso desktop app** on every platform, iPhone Mirroring on macOS and Phone Link on Windows, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits
@@ -233,7 +235,7 @@ Programs running under your own account are a different matter:
 
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
-**Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If the app takes longer, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
+**Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
 **Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
 
@@ -276,7 +278,7 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
+**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, terminal apps always ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
 
 ### `/computer_use/takeover_approval`
 
@@ -306,7 +308,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/approvals/device_check`
 
-**Verify it's you for approvals.** When `true`, approving website access, app access, or mouse and keyboard control asks you to verify it's you on your device. If the approval service cannot ask for that, the approval card is not shown. Default `false`. Saved sign-in approvals always ask you to verify it's you. Applies to the next call.
+Hidden former setting: whether everyday approvals, such as for a website, an app or your mouse, ask you to verify it's you is now set once for all modules in the settings of Approvals, and this value counts only with an older version of Approvals. Default `false`.
 
 ### `/browser/executable_path`
 

@@ -162,6 +162,13 @@ pub struct Approval {
     pub expires_at_ms: u64,
 }
 
+/// The card on which the vault itself is asking the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultCard {
+    pub request_id: String,
+    pub expires_at_ms: u64,
+}
+
 /// Why the vault refused a `secret.use` request, when its reply names one of
 /// the reasons this build knows. A closed set keeps an unfamiliar word from a
 /// newer vault from being passed on as if its meaning were known here.
@@ -193,10 +200,30 @@ impl SecretUseRefusalReason {
     }
 }
 
+/// Why the vault can't ask the person now, when its reply says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingLimitReason {
+    /// The person said no a moment ago.
+    Declined,
+    /// A reason this build doesn't know. It is still known not to be a no, so
+    /// it is kept apart from a reply without a reason.
+    Other,
+}
+
 #[derive(Debug)]
 pub enum SecretUseAnswer {
     Released(LoginMaterial),
+    /// The vault needs the person's approval and leaves asking to this module.
     ApprovalRequired(Approval),
+    /// The vault is asking the person itself. Repeating the same request files
+    /// no second card while this one is open. Older vaults don't identify it.
+    VaultAsksPerson(Option<VaultCard>),
+    /// The vault can't ask the person now: too many questions are open, or the
+    /// person said no less than a minute ago. Older vaults don't say which, and
+    /// then `reason` is `None`.
+    PendingLimit {
+        reason: Option<PendingLimitReason>,
+    },
     /// The vault refused to release a login, or sent a reply this module does
     /// not understand. Newer vaults name `reason` for a Fonso they tell why to;
     /// older vaults and other callers send none, and an unfamiliar word or a
@@ -385,9 +412,12 @@ impl FillRefusal {
             Self::Aborted { insertion_attempted: true, .. } => "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
+            Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
+            Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
+            Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
             Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
-            Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
+            Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
         }
     }
 
@@ -420,7 +450,7 @@ impl FillRefusal {
             }),
             Self::ApprovalServiceRefused(reason) => match reason {
                 crate::cingulate_client::desk::SecretUseRefusal::MissingCapability => {
-                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"})
+                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"})
                 }
                 crate::cingulate_client::desk::SecretUseRefusal::InvalidRequest => {
                     json!({"reason_code": "elicitation_invalid_request"})
@@ -1772,6 +1802,7 @@ mod tests {
             json!({"status": "released", "kind": "site_login", "password": "p"}),
             json!({"status": "released", "kind": "site_login", "username": "u", "password": "p", "totp": 1}),
             json!({"status": "approval_required", "request_id": "req_1"}),
+            json!({"status": "approval_required", "statement_b64url": "c3Q"}),
             json!({"status": "something_else"}),
         ] {
             assert!(
@@ -1819,6 +1850,35 @@ mod tests {
                 "detail": refusal.detail(),
             });
             assert_eq!(validate_fill_login_result(&reply), Ok(()), "{reply}");
+        }
+    }
+
+    #[test]
+    fn approval_endings_tell_the_agent_what_to_do() {
+        const DECLINED: &str = "the person did not approve using this saved login; call fill_login again only if they change their mind";
+        const INCOMPLETE: &str = "the approval to use this saved login did not complete; call fill_login again when the person is available";
+        const WAITING: &str = "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.";
+        const NOT_WAITING: &str = "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.";
+        const TOO_MANY: &str = "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.";
+        for (decision, asked, outcome, remedy) in [
+            ("waiting", true, "authorization_denied", WAITING),
+            (
+                "asked_without_waiting",
+                true,
+                "authorization_denied",
+                NOT_WAITING,
+            ),
+            ("declined", true, "authorization_denied", DECLINED),
+            ("expired", true, "authorization_denied", INCOMPLETE),
+            ("too_many_open", false, "consent_unavailable", TOO_MANY),
+        ] {
+            let refusal = FillRefusal::ApprovalNotGiven { decision, asked };
+            assert_eq!(refusal.outcome(), outcome, "{decision}");
+            assert_eq!(refusal.remedy(), remedy, "{decision}");
+            assert_eq!(
+                refusal.detail(),
+                json!({"reason_code": "login_approval_not_given", "decision": decision})
+            );
         }
     }
 
@@ -2244,6 +2304,22 @@ mod tests {
             FillRefusal::ApprovalNotGiven {
                 decision: "declined",
                 asked: true,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "waiting",
+                asked: true,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "expired",
+                asked: true,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "asked_without_waiting",
+                asked: true,
+            },
+            FillRefusal::ApprovalNotGiven {
+                decision: "too_many_open",
+                asked: false,
             },
         ] {
             replies.push(json!({

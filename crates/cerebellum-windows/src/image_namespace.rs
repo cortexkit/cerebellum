@@ -214,8 +214,7 @@ impl ImageNamespace<'_> {
         let device = device_information(root)
             .inspect_err(|error| observe_error("NtQueryVolumeInformationFile", error))?;
         Ok(ImageVolume {
-            fixed_local: device.device_type == FILE_DEVICE_DISK
-                && device.characteristics & (FILE_REMOVABLE_MEDIA | FILE_REMOTE_DEVICE) == 0,
+            fixed_local: device.fixed_local(),
             filesystem,
         })
     }
@@ -242,6 +241,18 @@ const FILE_REMOTE_DEVICE: u32 = 0x10;
 struct FileFsDeviceInformation {
     device_type: u32,
     characteristics: u32,
+}
+
+impl FileFsDeviceInformation {
+    fn fixed_local(&self) -> bool {
+        self.device_type == FILE_DEVICE_DISK
+            && self.characteristics & (FILE_REMOVABLE_MEDIA | FILE_REMOTE_DEVICE) == 0
+    }
+}
+
+/// Whether the volume of an open file is a local disk without removable media.
+pub(crate) fn on_fixed_local_volume(file: &File) -> io::Result<bool> {
+    device_information(file).map(|device| device.fixed_local())
 }
 
 fn device_information(root: &File) -> io::Result<FileFsDeviceInformation> {

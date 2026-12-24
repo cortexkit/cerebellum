@@ -231,6 +231,13 @@ pub trait TargetResolver: Send + Sync {
         None
     }
 
+    /// Whether the process is one of the person's own confirmation apps. Asked
+    /// only about a process that [`Self::process_for_pid`] has no answer for,
+    /// because on Windows it answers nothing for an app that no agent may use.
+    fn is_operator_app(&self, _pid: u32) -> bool {
+        false
+    }
+
     /// The code-signing identity of the resolved process, which every app
     /// grant is recorded against and checked against. Where no reader exists
     /// every reading is refused, so no app grant admits a process there.
@@ -379,6 +386,14 @@ impl AppCode for LinuxAppCode {
 
     fn satisfies(&self, designated_requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         Ok(self.prove()?.subject == designated_requirement)
+    }
+
+    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+        let app = self.prove()?;
+        Ok(app
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()))
     }
 
     fn provenance(&self) -> crate::computer_grants::AppProvenance {
@@ -613,6 +628,11 @@ impl TargetResolver for PlatformResolver {
     }
 
     #[cfg(windows)]
+    fn is_operator_app(&self, pid: u32) -> bool {
+        crate::computer_capability::windows_identity::is_operator_app(pid)
+    }
+
+    #[cfg(windows)]
     fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
         if Self::HAS_APP_IDENTITY_READER {
             Arc::new(crate::computer_capability::windows_identity::RunningCode(
@@ -658,7 +678,7 @@ pub struct ManagementPlane {
     pub(crate) email_fixture: crate::management_dispatch::email::Fixture,
     #[cfg(feature = "test-support")]
     pub(crate) ability_package_folder: Option<std::path::PathBuf>,
-    ability_fleet_identity: OnceLock<FleetIdentity>,
+    ability_fleet_identity: OnceLock<Arc<FleetIdentity>>,
     #[cfg(any(test, app_commands_test_support))]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
@@ -975,10 +995,10 @@ impl ClearSettlement {
 impl ManagementPlane {
     /// Publish the daemon-backed identity source after the plane is shared.
     pub(crate) fn set_ability_fleet_identity(&self, identity: FleetIdentity) {
-        let _ = self.ability_fleet_identity.set(identity);
+        let _ = self.ability_fleet_identity.set(Arc::new(identity));
     }
 
-    pub(crate) fn ability_fleet_identity(&self) -> Option<&FleetIdentity> {
+    pub(crate) fn ability_fleet_identity(&self) -> Option<&Arc<FleetIdentity>> {
         self.ability_fleet_identity.get()
     }
 
@@ -1362,6 +1382,11 @@ impl ManagementPlane {
     /// pid rather than a name, such as the application under a point.
     pub fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         self.resolver.process_for_pid(pid)
+    }
+
+    /// See [`TargetResolver::is_operator_app`].
+    pub(crate) fn is_operator_app(&self, pid: u32) -> bool {
+        self.resolver.is_operator_app(pid)
     }
 
     pub(crate) fn target_resolver(&self) -> Arc<dyn TargetResolver> {

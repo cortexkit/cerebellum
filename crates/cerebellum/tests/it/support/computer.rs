@@ -850,6 +850,8 @@ pub struct DeskState {
     /// name is matched against; `None` when the list cannot be read.
     pub running: Option<Vec<cerebellum_computer::app_state::source::RunningApp>>,
     pub installed: cerebellum_computer::app_state::source::InstalledApps,
+    /// Whether the list of running applications has all of them.
+    pub running_complete: bool,
     pub running_instances: Vec<cerebellum_computer::app_state::source::RunningAppInstance>,
     pub opened_paths: Vec<std::path::PathBuf>,
     pub observed_processes: Vec<ProcessGrant>,
@@ -940,6 +942,7 @@ impl Desk {
             window: None,
             input: Vec::new(),
             hardware_coverage: Some(std::time::Instant::now()),
+            running_complete: true,
             installed: cerebellum_computer::app_state::source::InstalledApps {
                 apps: Vec::new(),
                 complete: true,
@@ -1739,6 +1742,14 @@ impl AppStateSource for Desk {
             .running
             .clone()
             .ok_or(AppStateReadError::Unreadable)
+    }
+
+    fn listed_running_apps(
+        &self,
+    ) -> Result<cerebellum_computer::app_state::source::RunningApps, AppStateReadError> {
+        let complete = self.state().running_complete;
+        self.running_apps()
+            .map(|apps| cerebellum_computer::app_state::source::RunningApps { apps, complete })
     }
 }
 

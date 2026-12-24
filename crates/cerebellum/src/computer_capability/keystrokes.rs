@@ -86,6 +86,23 @@ pub(super) fn application_route<D: PlatformDriver>(
     chord_route(admission, frontmost, shortcut, system_wide)
 }
 
+/// Whether a shortcut acts outside the application it is meant for, so that it
+/// needs the takeover permission. On Windows, Windows itself is asked whether
+/// any program has registered the shortcut. Elsewhere a fixed list decides.
+pub(super) fn shortcut_leaves_app(
+    key: cerebellum_computer::platform::synthetic::SyntheticKey,
+    modifiers: cerebellum_computer::platform::synthetic::SyntheticKeyModifiers,
+    _windows_bracket: bool,
+) -> bool {
+    #[cfg(windows)]
+    if _windows_bracket {
+        return cerebellum_computer::platform::windows::fronting::chord_leaves_app(key, modifiers);
+    }
+    super::current_blocked_chord_platform()
+        .and_then(|platform| super::system_wide_chord(modifiers, key, platform))
+        .is_some()
+}
+
 pub(super) fn input_failure_detail(object: &serde_json::Map<String, Value>) -> bool {
     #[cfg(target_os = "linux")]
     if object.get("detail").is_some_and(|detail| {
@@ -122,6 +139,8 @@ pub(super) fn input_failure_detail(object: &serde_json::Map<String, Value>) -> b
                         | "input_empty"
                         | "input_unsupported"
                         | "key_unsupported"
+                        | "character_not_typable"
+                        | "modifier_chord_needs_foreground"
                 )
             })
 }
@@ -136,6 +155,23 @@ pub(super) fn windows_chord_refusal<D: PlatformDriver>(
         "reason": "key_unsupported",
         "remedy": "Windows app-scoped input cannot deliver this chord. Use an application control instead.",
     }))
+}
+
+/// The refusal of a text with a control character, which an app could act on
+/// instead of entering it. Linux gives the same reason for a character it has
+/// no key for.
+#[cfg(windows)]
+pub(super) fn windows_text_refusal<D: PlatformDriver>(text: &str) -> Option<Value> {
+    let typable = cerebellum_computer::platform::windows::fronting::text_typable;
+    (D::uses_windows_input_bracket() && !typable(text)).then(|| {
+        json!({
+            "outcome": "invalid_request",
+            "field": "text",
+            "reason": "character_not_typable",
+            "remedy": "The text holds a control character that can't be typed, so nothing was \
+                       typed. Take it out, then call type again. Tabs and line breaks are fine.",
+        })
+    })
 }
 
 #[cfg(windows)]
@@ -196,6 +232,8 @@ fn apply_windows_input_result(
     progress: Option<cerebellum_computer::platform::WindowsInputProgress>,
     bracket: Option<&BracketReport>,
 ) -> bool {
+    use cerebellum_computer::platform::windows::fronting::SHORTCUT_LEAVES_APP;
+
     let failure = bracket.and_then(|report| match report.stop.as_ref()? {
         BracketStop::PostFailed(failure) => Some(failure),
         _ => None,
@@ -203,12 +241,13 @@ fn apply_windows_input_result(
     if let Some(cerebellum_computer::platform::process_event::SequencePostFailure {
         refusal: ProcessEventRefusal::WindowServerUnreadable { reason },
         held_state,
-        ..
+        posts_returned,
     }) = failure
     {
         let outcome = match reason.as_str() {
             "secure_field_focused" | "focus_unreadable" => "secure_field_refused",
             "focus_not_known" => super::windows_input_field::FOCUS_NOT_KNOWN,
+            SHORTCUT_LEAVES_APP => SHORTCUT_LEAVES_APP,
             "person_active" => "state_changed_by_person",
             "observer_lost" => "observer_unavailable",
             "held_input_unconfirmed" => "held_state_unknown",
@@ -219,6 +258,27 @@ fn apply_windows_input_result(
             reply["outcome"] = json!(outcome);
         }
         reply["reason"] = json!(reason);
+        // The module refuses for these reasons too, before it asks the driver,
+        // and the agent has to read the same way out. Once something was sent,
+        // or a window was left in front, the remedy that says so stays.
+        let same_refusal = match reason.as_str() {
+            "secure_field_focused" => Some(FocusRefusal::Secure.reply()),
+            "focus_unreadable" => Some(FocusRefusal::Unreadable.reply()),
+            SHORTCUT_LEAVES_APP => Some(system_chord_refusal()),
+            _ => None,
+        };
+        let nothing_sent =
+            *posts_returned == 0 && bracket.is_some_and(|bracket| bracket.posts_returned == 0);
+        if let Some(refusal) =
+            same_refusal.filter(|_| nothing_sent && reply["outcome"] != "restore_failed")
+        {
+            reply["remedy"] = refusal["remedy"].clone();
+            if let Some(reply) = reply.as_object_mut() {
+                // Before the first front, this failure otherwise reads as a
+                // window list that couldn't be read.
+                reply.remove("unreadable");
+            }
+        }
         reply["detail"] = json!({
             "reason": reason,
             "held_state": match held_state {
@@ -296,6 +356,28 @@ mod windows_result_tests {
             windows_chord_refusal::<UnsupportedPlatformDriver>(SyntheticKey::C, modifiers)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn windows_control_character_refusal_names_the_text_and_the_way_out() {
+        use cerebellum_computer::platform::{
+            windows::WindowsPlatformDriver, UnsupportedPlatformDriver,
+        };
+
+        assert_eq!(
+            windows_text_refusal::<WindowsPlatformDriver>("a\tb\r\nc\rd"),
+            None
+        );
+        assert_eq!(
+            windows_text_refusal::<UnsupportedPlatformDriver>("\u{16}"),
+            None
+        );
+        let refusal = windows_text_refusal::<WindowsPlatformDriver>("name\u{16}").unwrap();
+        assert_eq!(refusal["field"], "text");
+        assert_eq!(refusal["reason"], "character_not_typable");
+        let envelope = super::super::synthetic_wire_envelope(refused_before_posting(refusal));
+        assert_eq!(envelope["effect_status"], "not_dispatched");
+        validate_capability_result("computer.type", &envelope).unwrap();
     }
 
     #[test]
@@ -416,6 +498,81 @@ mod windows_result_tests {
                 )
                 .unwrap();
             }
+        }
+    }
+
+    /// A refusal of the driver: before the front of an app that is behind, in
+    /// front, or after `posts` events of the text went out.
+    fn driver_refusal(reason: &str, chunks: u32, posts: u64) -> Value {
+        let failure = cerebellum_computer::platform::process_event::SequencePostFailure {
+            posts_returned: posts,
+            refusal: ProcessEventRefusal::WindowServerUnreadable {
+                reason: reason.into(),
+            },
+            held_state: HeldStateDisposition::NoneHeld,
+        };
+        let bracket = BracketReport {
+            previous_frontmost: Some(100),
+            chunks,
+            units_posted: 0,
+            posts_returned: posts,
+            generation_verifications: 0,
+            longest_fronted_interval_ms: 40,
+            slowest_unit_ms: 0,
+            slowest_restore_ms: 20,
+            restore: RestoreStatus::NotNeeded,
+            stop: Some(BracketStop::PostFailed(failure.clone())),
+            waiting_out_slow_post: false,
+            waiting_out_slow_restore: false,
+            restore_calibrated: false,
+            restore_started_by_cutoff: false,
+        };
+        let refusal = DispatchError::SyntheticSequenceFailed {
+            posts_returned: posts,
+            refusal: failure.refusal,
+            held_state: failure.held_state,
+        };
+        let mut reply = dispatch_refusal_reply(&refusal, Some(&bracket));
+        if post_call_made(&refusal, Some(&bracket)) == Some(false) {
+            reply = refused_before_posting(reply);
+        }
+        apply_windows_input_result(
+            &mut reply,
+            false,
+            Some(WindowsInputProgress::default()),
+            Some(&bracket),
+        );
+        super::super::synthetic_wire_envelope(reply)
+    }
+
+    #[test]
+    fn windows_driver_refusals_carry_the_remedy_of_the_module() {
+        for (reason, module) in [
+            ("secure_field_focused", FocusRefusal::Secure.reply()),
+            ("focus_unreadable", FocusRefusal::Unreadable.reply()),
+            ("modifier_chord_needs_foreground", system_chord_refusal()),
+        ] {
+            for chunks in [0, 1] {
+                let reply = driver_refusal(reason, chunks, 0);
+                assert_eq!(reply["outcome"], module["outcome"], "{reply}");
+                assert_eq!(reply["reason"], reason, "{reply}");
+                assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+                assert!(reply.get("unreadable").is_none(), "{reply}");
+                let remedy = reply["remedy"].as_str().unwrap();
+                assert!(
+                    remedy.ends_with(module["remedy"].as_str().unwrap()),
+                    "{remedy}"
+                );
+                validate_capability_result("computer.keys", &reply).unwrap();
+            }
+            let sent = driver_refusal(reason, 1, 2);
+            assert!(
+                sent["remedy"]
+                    .as_str()
+                    .unwrap()
+                    .contains(INPUT_MAY_HAVE_REACHED),
+                "{sent}"
+            );
         }
     }
 
@@ -556,6 +713,11 @@ pub(crate) enum FocusRefusal {
     /// The target's focus could not be read, so a secure field could not be
     /// ruled out.
     Unreadable,
+    /// A Tab in the text left the focus in the same field of one line. Either
+    /// the application hasn't handled the Tab yet, so the rest could still land
+    /// in a secure field, or it ignores this Tab and the rest would be added to
+    /// the wrong field.
+    TabStayed,
 }
 
 impl FocusRefusal {
@@ -564,6 +726,7 @@ impl FocusRefusal {
         match self {
             Self::Secure => "secure_field_focused",
             Self::Unreadable => "focus_unreadable",
+            Self::TabStayed => "focus_not_moved",
         }
     }
 
@@ -582,9 +745,17 @@ impl FocusRefusal {
                            field could not be ruled out; nothing was posted. Read the state and \
                            use write_text on a settable element instead",
             }),
+            Self::TabStayed => json!({
+                "outcome": "secure_field_refused",
+                "reason": self.reason(),
+                "remedy": format!("The typing stopped there. {TAB_STAYED_REMEDY}"),
+            }),
         }
     }
 }
+
+const TAB_STAYED_REMEDY: &str = "Call read_state to see what each field holds. Then fill the next \
+     field by its element, or press Tab with keys, before you type the rest.";
 
 /// Where a text stopped, in characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,6 +780,9 @@ impl FocusRefusal {
                     "the application's focused element could not be read after {typed} of {total} \
                      characters, so a secure field could not be ruled out, and the rest was not \
                      typed. Read the state before going on"
+                ),
+                Self::TabStayed => format!(
+                    "The typing stopped after {typed} of {total} characters. {TAB_STAYED_REMEDY}"
                 ),
             });
         }

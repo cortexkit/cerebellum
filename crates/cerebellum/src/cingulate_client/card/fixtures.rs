@@ -86,11 +86,8 @@ impl FixtureCard {
         }
     }
 
-    pub(crate) fn with_device_check(self, required: bool) -> Self {
-        match self {
-            Self::Ordinary(card) => Self::Ordinary(card.with_device_check(required)),
-            Self::Grant(card) => Self::Grant(card.with_device_check(required)),
-        }
+    pub(crate) fn everyday(self, device_check_setting: bool) -> Self {
+        Self::Grant(self.grant().everyday(device_check_setting))
     }
 
     pub(crate) fn ordinary(self) -> CardRequest {
@@ -157,5 +154,6 @@ pub(crate) fn saved_user_browser_offer(
         grant_ids,
         decline_id,
         next_steps,
+        everyday: None,
     })
 }

@@ -27,6 +27,7 @@ const OUTSIDE: FakeElement = FakeElement {
 
 struct MutationFixture {
     confirm_result: ReadResult<()>,
+    proof: ReadResult<()>,
     lock: Option<bool>,
     steps: RefCell<Vec<&'static str>>,
 }
@@ -36,6 +37,11 @@ impl MutationFixture {
         assert_eq!(found.runtime_id, VIRTUAL.runtime_id);
         self.steps.borrow_mut().push("confirm target");
         self.confirm_result
+    }
+
+    fn prove(&self) -> ReadResult<()> {
+        self.steps.borrow_mut().push("prove program");
+        self.proof
     }
 
     fn read_lock(&self) -> Option<bool> {
@@ -60,14 +66,29 @@ impl MutationFixture {
 }
 
 fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>) {
-    let refused = ["confirm target", "read lock"];
-    let posted = ["confirm target", "read lock", "post"];
-    for (confirm_result, lock, expected, steps) in [
-        (Ok(()), Some(false), Ok(()), posted.as_slice()),
-        (Ok(()), Some(true), Err(ReadError::Locked), &refused),
-        (Ok(()), None, Err(ReadError::NotInspectable), &refused),
+    let refused = ["confirm target", "prove program", "read lock"];
+    let posted = ["confirm target", "prove program", "read lock", "post"];
+    for (confirm_result, proof, lock, expected, steps) in [
+        (Ok(()), Ok(()), Some(false), Ok(()), posted.as_slice()),
+        (Ok(()), Ok(()), Some(true), Err(ReadError::Locked), &refused),
+        (
+            Ok(()),
+            Ok(()),
+            None,
+            Err(ReadError::NotInspectable),
+            &refused,
+        ),
+        // The program that runs is no longer proven to be the approved one.
+        (
+            Ok(()),
+            Err(ReadError::NotInspectable),
+            Some(false),
+            Err(ReadError::NotInspectable),
+            &["confirm target", "prove program"],
+        ),
         (
             Err(ReadError::Unreadable),
+            Ok(()),
             Some(false),
             Err(ReadError::Unreadable),
             &["confirm target"],
@@ -75,6 +96,7 @@ fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>
     ] {
         let fixture = MutationFixture {
             confirm_result,
+            proof,
             lock,
             steps: RefCell::default(),
         };
@@ -85,20 +107,22 @@ fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>
 }
 
 #[test]
-fn mutation_dispatch_press_requires_fresh_unlocked_console() {
+fn mutation_dispatch_press_requires_a_proven_program_and_fresh_unlocked_console() {
     check_mutation_dispatch(|fixture| {
         fixture.press(before_mutation(
             |found| fixture.confirm(found),
+            || fixture.prove(),
             || fixture.read_lock(),
         ))
     });
 }
 
 #[test]
-fn mutation_dispatch_set_value_requires_fresh_unlocked_console() {
+fn mutation_dispatch_set_value_requires_a_proven_program_and_fresh_unlocked_console() {
     check_mutation_dispatch(|fixture| {
         fixture.set_value(before_set_value(
             |found| fixture.confirm(found),
+            || fixture.prove(),
             || fixture.read_lock(),
         ))
     });
@@ -110,6 +134,8 @@ struct Provider {
     descendant: FakeElement,
     binding_reads: Cell<usize>,
     binding_lost_at: Option<usize>,
+    /// The element whose lookup below the window fails, and how.
+    lookup: Option<(i32, ReadError)>,
 }
 
 impl Provider {
@@ -124,6 +150,7 @@ impl Provider {
             descendant,
             binding_reads: Cell::new(0),
             binding_lost_at: None,
+            lookup: None,
         }
     }
 }
@@ -168,6 +195,12 @@ impl FocusScope for Provider {
     }
 
     fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref> {
+        if let Some((_, error)) = self
+            .lookup
+            .filter(|(runtime_id, _)| key.runtime_id == [*runtime_id])
+        {
+            return Err(error);
+        }
         [NATIVE, self.descendant]
             .into_iter()
             .find(|element| self.node(element).as_ref().is_ok_and(|found| found == key))
@@ -196,38 +229,82 @@ impl FocusScope for Provider {
 #[test]
 fn virtual_focus_accepts_a_current_scoped_descendant() {
     let provider = Provider::new(VIRTUAL, VIRTUAL, VIRTUAL);
-    assert_eq!(focused_node(&provider, HWND), provider.node(&VIRTUAL));
+    assert_eq!(focus_or_window(&provider, HWND), provider.node(&VIRTUAL));
+    let provider = Provider::new(VIRTUAL, VIRTUAL, VIRTUAL);
+    assert_eq!(focus_for_input(&provider, HWND), provider.node(&VIRTUAL));
+    let provider = Provider::new(NATIVE, NATIVE, VIRTUAL);
+    assert_eq!(focus_for_input(&provider, HWND), provider.node(&NATIVE));
+}
+
+/// A focus that can't be proven: the window stands in for it when the app is
+/// shown, and input gets nothing at all.
+fn assert_only_shown_as_the_window(provider: impl Fn() -> Provider) {
+    assert_eq!(focus_or_window(&provider(), HWND), provider().node(&NATIVE));
+    assert_eq!(
+        focus_for_input(&provider(), HWND),
+        Err(ReadError::Unreadable)
+    );
 }
 
 #[test]
-fn virtual_focus_outside_the_window_falls_back_to_native_focus() {
-    let provider = Provider::new(OUTSIDE, OUTSIDE, VIRTUAL);
-    assert_eq!(focused_node(&provider, HWND), provider.node(&NATIVE));
+fn virtual_focus_outside_the_window_falls_back_only_for_display() {
+    assert_only_shown_as_the_window(|| Provider::new(OUTSIDE, OUTSIDE, VIRTUAL));
 }
 
 #[test]
-fn virtual_focus_with_reused_runtime_id_falls_back_to_native_focus() {
+fn virtual_focus_with_reused_runtime_id_falls_back_only_for_display() {
     let changed = FakeElement {
         control_type: 50000,
         ..VIRTUAL
     };
-    let provider = Provider::new(VIRTUAL, VIRTUAL, changed);
-    assert_eq!(focused_node(&provider, HWND), provider.node(&NATIVE));
+    assert_only_shown_as_the_window(|| Provider::new(VIRTUAL, VIRTUAL, changed));
 }
 
 #[test]
-fn virtual_focus_that_changes_under_the_same_hwnd_falls_back_to_native_focus() {
-    let provider = Provider::new(VIRTUAL, OUTSIDE, VIRTUAL);
-    assert_eq!(focused_node(&provider, HWND), provider.node(&NATIVE));
+fn virtual_focus_that_changes_under_the_same_hwnd_falls_back_only_for_display() {
+    assert_only_shown_as_the_window(|| Provider::new(VIRTUAL, OUTSIDE, VIRTUAL));
+}
+
+#[test]
+fn windows_input_gets_no_window_in_place_of_a_missing_or_foreign_focus() {
+    let other = FakeElement {
+        native: Some(HWND + 1),
+        ..NATIVE
+    };
+    for focus in [None, Some(other)] {
+        assert_only_shown_as_the_window(|| Provider::new(focus, focus, VIRTUAL));
+    }
+}
+
+#[test]
+fn windows_input_to_a_field_nested_too_deeply_is_unreadable_not_a_long_text() {
+    assert_only_shown_as_the_window(|| Provider {
+        lookup: Some((VIRTUAL.runtime_id, ReadError::Bound)),
+        ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
+    });
+    // The same limit can stop the lookup of a field with its own window.
+    let native = Provider {
+        lookup: Some((NATIVE.runtime_id, ReadError::Bound)),
+        ..Provider::new(NATIVE, NATIVE, VIRTUAL)
+    };
+    assert_eq!(focus_for_input(&native, HWND), Err(ReadError::Unreadable));
+    // An error that ends every read is still reported as itself.
+    let late = Provider {
+        lookup: Some((VIRTUAL.runtime_id, ReadError::Deadline)),
+        ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
+    };
+    assert_eq!(focus_for_input(&late, HWND), Err(ReadError::Deadline));
 }
 
 #[test]
 fn virtual_focus_reports_no_element_when_the_native_binding_is_lost() {
-    let provider = Provider {
-        binding_lost_at: Some(1),
-        ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
-    };
-    assert_eq!(focused_node(&provider, HWND), Err(ReadError::Unreadable));
+    for read in [focus_or_window::<Provider>, focus_for_input::<Provider>] {
+        let provider = Provider {
+            binding_lost_at: Some(1),
+            ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
+        };
+        assert_eq!(read(&provider, HWND), Err(ReadError::Unreadable));
+    }
 }
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -238,7 +315,7 @@ fn assert_focus_trace(
 ) {
     let trace = cerebellum_windows::desk_trace::Trace::default();
     assert_eq!(
-        trace.observe("computer.read_state", || focused_node(&provider, HWND)),
+        trace.observe("computer.read_state", || focus_or_window(&provider, HWND)),
         selected.and_then(|element| provider.node(&element))
     );
     let (omitted, events) = trace.drain();

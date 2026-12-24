@@ -72,6 +72,44 @@ async fn safety_level_user_chrome_all_sites_records_public_grant_and_keeps_exclu
     }
 }
 
+/// The approvals here carry no `presence`, which an everyday card allows.
+#[tokio::test]
+async fn your_chrome_cards_leave_the_device_check_to_approvals_when_it_decides() {
+    let mut plain = None;
+    for (approvals_decides, setting, member) in [
+        (false, false, None),
+        (false, true, Some("require_presence")),
+        (true, false, Some("everyday")),
+        (true, true, Some("everyday")),
+    ] {
+        let fixture = Fixture::new();
+        fixture.planes.approvals.write().unwrap().device_check = setting;
+        {
+            let mut features = fixture.site.features.lock().unwrap();
+            features.card_picks = true;
+            features.card_check_setting = approvals_decides;
+        }
+        let request = ask(3, json!([]), "https://example.com");
+        let (reply, cards) = fixture.call(1, request, "allow_origin_always").await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(rows(&fixture).len(), 1);
+        let [card] = cards.try_into().unwrap();
+        let mut expected = plain.get_or_insert_with(|| card.clone()).clone();
+        if let Some(member) = member {
+            expected[member] = json!(true);
+        } else {
+            assert!(card.get("everyday").is_none(), "{card}");
+            assert!(card.get("require_presence").is_none(), "{card}");
+        }
+        assert_eq!(card, expected);
+        let raised = fixture.planes.consent.raised("el_site_1").unwrap();
+        assert_eq!(
+            raised.subject.ends_with(":require_presence=true"),
+            member == Some("require_presence")
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_peer_without_option_groups_keeps_only_the_legacy_site_choices() {
     for (choice, granted) in [("allow_30m", true), ("allow_all_sites_30m", false)] {
@@ -1389,6 +1427,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         option_presence: false,
         deny_revoke_check: false,
         answer_uptime: false,
+        card_check_setting: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")

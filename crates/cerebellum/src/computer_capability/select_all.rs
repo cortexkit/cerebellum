@@ -55,7 +55,7 @@ where
                 return None;
             }
             let length = focus.before.as_ref()?.encode_utf16().count();
-            match element_actions::person_check_before_action(source.as_ref(), &sessions, &identity.conversation_key, &grant) {
+            match element_actions::person_check_before_action(source.as_ref(), &sessions, &identity.conversation_key, &grant, ActsOn::Focus) {
                 Ok(element_actions::PersonCheck::Changed(change)) => return Some(keystrokes::refused_before_posting(element_actions::state_changed_by_person_reply(&name, change))),
                 Ok(element_actions::PersonCheck::Unreadable) => return Some(keystrokes::refused_before_posting(element_actions::person_change_unreadable_reply())),
                 Err(()) => return Some(keystrokes::refused_before_posting(json!({"outcome":"observer_unavailable","reason":"hardware_input_observer_unavailable","remedy":"The input watcher could not confirm whether the person used this app. Nothing was selected. Call read_state before you try again."}))),

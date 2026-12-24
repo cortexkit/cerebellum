@@ -48,10 +48,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
 #[cfg(test)]
 pub(crate) type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
+#[cfg(any(windows, test))]
+use cerebellum_core::clock::MonoInstant;
 use serde::{Deserialize, Serialize};
 
 use crate::authorization::HazardClass;
 use crate::browser_standing_grants::{StandingBrowserGrant, StandingSubject};
+use crate::computer_grants::terminal_apps::names_terminal;
 
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
@@ -149,6 +152,14 @@ impl AgentGrant {
                     .designated_requirement
                     .as_ref()
                     .is_some_and(|requirement| !requirement.trim().is_empty()))
+    }
+
+    /// Whether the row can count for an app that is a terminal, or isn't. A
+    /// terminal runs any command as the person, so only a yes that ends by
+    /// itself covers it. A lasting row from before this rule stays in the file
+    /// and counts for nothing.
+    fn may_cover(&self, terminal: impl FnOnce() -> bool) -> bool {
+        self.expires_at_ms.is_some() || !terminal()
     }
 
     fn unexpired(&self, now_ms: u64) -> bool {
@@ -385,13 +396,24 @@ impl AgentGrants {
         self
     }
 
+    /// The time on the service's elapsed clock, which counts sleep. `None`
+    /// without a clock or from one that can't be read. It takes no lock.
+    #[cfg(any(windows, test))]
+    pub(crate) fn elapsed_now(&self) -> Option<MonoInstant> {
+        #[cfg(not(test))]
+        use cerebellum_core::clock::MonotonicClock;
+        let now = self.lease_clock.as_deref()?.suspend_inclusive_now();
+        (now.as_nanos() != 0).then_some(now)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_website_clock(self) -> Self {
         self.with_lease_clock(TestWebsiteClock::new())
     }
 
     /// The rows that allow something now, for enforcement and for the lists a
-    /// person sees. A row whose agent no longer exists isn't among them.
+    /// person sees. A row whose agent no longer exists isn't among them, and
+    /// neither is a lasting one for a terminal.
     pub fn live_rows(
         &self,
         agent_id: Option<&str>,
@@ -423,6 +445,10 @@ impl AgentGrants {
                 self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
                     && !self.has_ended(row.holder.agent_id())
                     && relevant(row)
+                    && match &row.subject {
+                        GrantSubject::App(app) => row.may_cover(|| names_terminal(app)),
+                        _ => true,
+                    }
             })
             .filter_map(|row| {
                 // A temporary website row lives exactly as long as its

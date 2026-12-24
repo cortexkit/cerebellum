@@ -142,6 +142,9 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
         "secure_field_refused" if reason == Some("focus_unreadable") => {
             "Could not check the focused field.".into()
         }
+        "secure_field_refused" if reason == Some("focus_not_moved") => {
+            "The Tab in the text didn't move to another field.".into()
+        }
         // These person checks saw a focus, window or value change, or input
         // while the app was in front, none of which shows who caused it. The
         // remedy names what was seen, so no line blames the person.
@@ -943,6 +946,12 @@ pub(super) fn facts(
         lines.push(
             wait_evidence_line(evidence, outcome)
                 .unwrap_or_else(|| format!("Evidence: {evidence}.")),
+        );
+    }
+    if text(object, "running_list") == Some("partial") {
+        lines.push(
+            "Not every running app could be identified, so an app that isn't listed may still be running."
+                .into(),
         );
     }
     if text(object, "installed_list") == Some("partial") {

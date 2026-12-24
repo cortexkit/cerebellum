@@ -24,7 +24,10 @@ use windows_sys::Win32::{
                 CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
                 CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
             },
-            CertGetNameStringW, CERT_CHAIN_CONTEXT, CERT_CONTEXT, CERT_NAME_ATTR_TYPE,
+            CertCloseStore, CertEnumCertificatesInStore, CertGetNameStringW, CertOpenStore,
+            CERT_CHAIN_CONTEXT, CERT_CONTEXT, CERT_NAME_ATTR_TYPE, CERT_STORE_OPEN_EXISTING_FLAG,
+            CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+            HCERTSTORE,
         },
         WinTrust::*,
     },
@@ -243,6 +246,44 @@ fn signer_fields(signer: &CRYPT_PROVIDER_SGNR, leaf: &CERT_CONTEXT) -> Option<Si
         organization: name(leaf, c"2.5.4.10")?,
         root_der: certificate_der(root)?.to_vec(),
     })
+}
+
+/// The certificates in the computer's own list of trusted roots. Only
+/// administrators and Windows can add to it, unlike the account's own list.
+pub fn machine_root_certificates() -> io::Result<Vec<Vec<u8>>> {
+    struct Store(HCERTSTORE);
+    impl Drop for Store {
+        fn drop(&mut self) {
+            // This wrapper owns the open store and closes it exactly once.
+            unsafe { CertCloseStore(self.0, 0) };
+        }
+    }
+    let name: Vec<u16> = "ROOT\0".encode_utf16().collect();
+    // The name is terminated and outlives the call.
+    let store = Store(unsafe {
+        CertOpenStore(
+            CERT_STORE_PROV_SYSTEM_W,
+            0,
+            0,
+            CERT_SYSTEM_STORE_LOCAL_MACHINE
+                | CERT_STORE_READONLY_FLAG
+                | CERT_STORE_OPEN_EXISTING_FLAG,
+            name.as_ptr().cast(),
+        )
+    });
+    if store.0.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let mut roots = Vec::new();
+    let mut last = null_mut();
+    loop {
+        // Each call releases the previous certificate; the last one returns null.
+        last = unsafe { CertEnumCertificatesInStore(store.0, last) };
+        let Some(certificate) = (unsafe { last.as_ref() }) else {
+            return Ok(roots);
+        };
+        roots.extend(certificate_der(certificate).map(<[u8]>::to_vec));
+    }
 }
 
 fn certificate_der(cert: &CERT_CONTEXT) -> Option<&[u8]> {

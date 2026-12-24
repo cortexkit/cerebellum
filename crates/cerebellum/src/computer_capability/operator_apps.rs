@@ -192,7 +192,8 @@ const OPERATOR_APPS: &[OperatorApp] = &[
         class: Class::Always,
         platform: "macos",
     },
-    // iPhone Mirroring would let an agent drive the operator's phone app.
+    // iPhone Mirroring would let an agent drive the operator's phone app. Its
+    // counterpart on Windows, Phone Link, is on the Windows protected list.
     OperatorApp {
         identity: Identity::BundleIdentity("com.apple.ScreenContinuity"),
         class: Class::Always,
@@ -288,6 +289,14 @@ fn matching_operator_app<'a>(identity: &str, apps: &'a [OperatorApp]) -> Option<
 /// one of [`OPERATOR_APPS`], development builds included.
 pub(crate) fn identity_blocked(identity: &str) -> bool {
     identity_class(identity).is_some()
+}
+
+/// Whether `program`, the file name of an executable, is one of
+/// [`OPERATOR_APPS`]. Unlike [`identity_blocked`] this leaves out the Windows
+/// shell, which is in front whenever the person clicks the desktop.
+#[cfg(any(windows, test))]
+pub(crate) fn operator_program(program: &str) -> bool {
+    matching_operator_app(program, OPERATOR_APPS).is_some()
 }
 
 /// Whether a title names Alfonso: "Alfonso" is one of its words, ignoring
@@ -1088,6 +1097,9 @@ impl Lookup {
             let mut reply = self.process_refusal(&grant, Vec::new(), true)?;
             name_checked_app(&mut reply, "the frontmost app", &grant.bundle_identity);
             return Some(reply);
+        }
+        if self.management.is_operator_app(pid) {
+            return Some(self.refusal(failed_check("not_a_development_build")));
         }
         // The process could not be identified by its start time; its entry in
         // the running-application list and the names its pid goes by are all

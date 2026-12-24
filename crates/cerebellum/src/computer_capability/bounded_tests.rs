@@ -1147,6 +1147,7 @@ fn person_check_after_read(
         &sessions,
         "conversation",
         &target,
+        super::ActsOn::NamedElement,
     );
     (checked, sessions, desk)
 }
@@ -1225,6 +1226,7 @@ fn an_app_only_focus_move_proceeds_with_one_disclosed_line() {
         &sessions,
         "conversation",
         &grant(42, EDITOR),
+        super::ActsOn::NamedElement,
     );
     assert!(matches!(again, Ok(PersonCheck::Unchanged)), "{again:?}");
 }

@@ -536,11 +536,12 @@ fn missing_readers_are_reported_independently_and_executables_are_not() {
     use std::os::unix::fs::PermissionsExt;
 
     let fixture = Fixture::new();
+    let module = fixture.root.join("ck-cerebellum");
     for (id, file) in [
         (CALENDAR_HELPER_MISSING, "ck-cerebellum-pim"),
         (MAIL_HELPER_MISSING, "ck-cerebellum-fda"),
     ] {
-        let found: Vec<_> = reader_findings_at(&fixture.root, true)
+        let found: Vec<_> = reader_findings_at(&module, true)
             .into_iter()
             .filter(|finding| finding.id().as_str() == id)
             .collect();
@@ -549,12 +550,12 @@ fn missing_readers_are_reported_independently_and_executables_are_not() {
         assert_eq!(found[0].fix().class(), FixClass::None);
         fs::write(fixture.root.join(file), b"fixture").unwrap();
         fs::set_permissions(fixture.root.join(file), fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(reader_findings_at(&fixture.root, true)
+        assert!(reader_findings_at(&module, true)
             .iter()
             .all(|finding| finding.id().as_str() != id));
     }
-    assert!(reader_findings_at(&fixture.root, true).is_empty());
-    assert_eq!(reader_findings_at(&fixture.root, false).len(), 0);
+    assert!(reader_findings_at(&module, true).is_empty());
+    assert_eq!(reader_findings_at(&module, false).len(), 0);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

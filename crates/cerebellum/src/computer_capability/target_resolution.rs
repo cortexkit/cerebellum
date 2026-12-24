@@ -1,18 +1,18 @@
 use super::*;
-use cerebellum_computer::app_state::source::{InstalledApps, RunningApp};
+use cerebellum_computer::app_state::source::{InstalledApps, RunningApp, RunningApps};
 
-type Inventory = (Vec<RunningApp>, InstalledApps);
+type Inventory = (RunningApps, InstalledApps);
 
 pub(super) async fn read_inventory(
     source: Arc<dyn AppStateSource>,
     #[cfg(windows)] scheduling_hint: Option<String>,
-    filter: impl FnOnce(Vec<RunningApp>, InstalledApps) -> Inventory + Send + 'static,
+    filter: impl FnOnce(RunningApps, InstalledApps) -> Inventory + Send + 'static,
 ) -> Result<Inventory, AppStateReadError> {
     #[cfg(windows)]
     {
         let installed_source = source.clone();
         let (running, installed) = windows_source::list_apps(
-            move || source.running_apps(),
+            move || source.listed_running_apps(),
             move |timeout| {
                 installed_source.installed_apps_for_list(timeout, scheduling_hint.as_deref())
             },
@@ -26,7 +26,7 @@ pub(super) async fn read_inventory(
     #[cfg(not(windows))]
     tokio::task::spawn_blocking(move || {
         let start = std::time::Instant::now();
-        let running = source.running_apps()?;
+        let running = source.listed_running_apps()?;
         let installed = source
             .installed_apps(std::time::Duration::from_secs(2).saturating_sub(start.elapsed()));
         Ok(filter(running, installed))

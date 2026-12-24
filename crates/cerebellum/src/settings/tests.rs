@@ -113,18 +113,6 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
                 "locked": {"value": "by_level", "line": "Approve Browse, Edit or Full site access as needed"},
             }),
         ),
-        (
-            "approvals",
-            "device_check",
-            json!([false, true]),
-            json!(false),
-            json!({
-                "open": {"value": false, "line": "Approve with a tap"},
-                "balanced": {"value": false, "line": "Approve with a tap"},
-                "careful": {"value": true, "line": "Verify it's you to approve"},
-                "locked": {"value": true, "line": "Verify it's you to approve"},
-            }),
-        ),
     ] {
         let leaf = &schema.normalized()["properties"][group]["properties"][name];
         assert_eq!(leaf["x-ck-bound"], "raise_only", "{group}.{name}");
@@ -185,6 +173,31 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             website_access: WebsiteAccessMode::FullSite,
         }
     );
+}
+
+/// The switch lies with Approvals. Ours is kept, hidden, for files that set it
+/// and for an Approvals without that switch, and no safety level writes it.
+#[test]
+fn the_former_device_check_setting_is_hidden_and_still_read() {
+    let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
+    let schema = Schema::new(declaration.schema).unwrap();
+    let leaf = &schema.normalized()["properties"]["approvals"]["properties"]["device_check"];
+    assert_eq!(leaf["type"], "boolean");
+    assert_eq!(leaf["default"], false);
+    assert_eq!(leaf["x-ck-hidden"], true);
+    assert!(leaf.get("x-ck-safety").is_none());
+    assert!(leaf["description"]
+        .as_str()
+        .unwrap()
+        .contains("Approvals decides now"));
+    for value in [false, true] {
+        let text = json!({"approvals": {"device_check": value}}).to_string();
+        let reply = review_text(&text, Some(defaults(ConfigStatus::Active)));
+        assert!(reply.refusals.is_empty(), "{text}: {:?}", reply.refusals);
+        assert_eq!(reply.fields.len(), 1, "{text}");
+        assert_eq!(reply.fields[0].path, DEVICE_CHECK);
+        assert_eq!(reply.fields[0].apply, ApplyKind::Live);
+    }
 }
 
 /// The card for changed settings warns of a change only if the setting says
@@ -1183,6 +1196,7 @@ fn only_the_settings_for_macos_name_a_platform() {
                     | "/browser/browser_exit_observation_deadline_ms"
                     | "/browser/navigation_settle_deadline_ms"
                     | IDLE_MS
+                    | DEVICE_CHECK
             );
             assert_eq!(
                 object.get("x-ck-hidden"),

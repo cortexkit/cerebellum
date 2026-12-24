@@ -137,9 +137,16 @@ pub struct CardDetails {
     /// What cerebellum tells the agent after each option, by option id. Never
     /// on the card.
     pub next_steps: BTreeMap<String, String>,
+    /// Set only on an everyday card, for which the person decides in Approvals
+    /// whether allowing it needs the device check. Holds our own older
+    /// setting, which is used with an approval service that can't decide.
+    /// `for_features` turns this into request members right before sending.
+    pub(super) everyday: Option<bool>,
 }
 
 impl CardDetails {
+    /// Whether this card demands the check itself. For an everyday card that
+    /// is known only after `for_features`.
     pub(crate) fn requires_device_check(&self) -> bool {
         self.params["require_presence"] == Value::Bool(true)
     }
@@ -158,13 +165,6 @@ macro_rules! consent_builders {
             ) -> Result<Self, NotACard> {
                 map_consent(CardKind::$kind, body, deadline, requester_ref, dedup_key).map(Self)
             })+
-
-            pub(crate) fn with_device_check(mut self, required: bool) -> Self {
-                if required && self.kind != CardKind::SecretUse {
-                    self.0.params["require_presence"] = Value::Bool(true);
-                }
-                self
-            }
 
             pub(crate) fn into_details(self) -> CardDetails {
                 self.0
@@ -195,6 +195,23 @@ consent_builders!(GrantCardRequest {
     takeover => Takeover,
     user_browser_site => UserBrowserSite,
 });
+
+impl CardRequest {
+    /// Demand the device check whatever the person's settings say.
+    fn with_device_check(mut self) -> Self {
+        self.0.params["require_presence"] = Value::Bool(true);
+        self
+    }
+}
+
+impl GrantCardRequest {
+    /// Mark an everyday card. `device_check_setting` is our own older setting.
+    /// Cards that must always ask are `CardRequest`s, which have no such mark.
+    pub(crate) fn everyday(mut self, device_check_setting: bool) -> Self {
+        self.0.everyday = Some(device_check_setting);
+        self
+    }
+}
 
 /// Build the request and its deduplication key from the package and offer. The
 /// requester contract has no preselection field. The request omits
@@ -243,8 +260,9 @@ pub fn ability_turn_on(
         grant_ids: vec!["allow".into()],
         decline_id: "decline".into(),
         next_steps: BTreeMap::new(),
+        everyday: None,
     })
-    .with_device_check(true);
+    .with_device_check();
     (subject, card)
 }
 
@@ -549,6 +567,7 @@ impl CardRequest {
             grant_ids: vec!["allow".into()],
             decline_id: "decline".into(),
             next_steps: BTreeMap::new(),
+            everyday: None,
         }))
     }
 }
@@ -662,6 +681,7 @@ fn map_consent_params(
         grant_ids,
         decline_id,
         next_steps,
+        everyday: None,
     })
 }
 

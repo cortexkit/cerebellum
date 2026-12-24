@@ -3151,3 +3151,22 @@ pub fn v43_from_v42(previous: &Value, revision: &str) -> Value {
     }
     next
 }
+
+/// `list_apps` says whether its list of running applications may lack one, as it
+/// already does for the installed ones.
+pub fn v44_from_v43(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    let list = next["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["capability_id"] == "computer.list_apps")
+        .expect("list_apps vocabulary row");
+    list["result_schema"]["properties"]["running_list"] = json!({
+        "type": "string",
+        "enum": ["complete", "partial"],
+        "description": "Partial when the reading ran out of time or something that runs could not be identified. An application that is not listed may then still be running.",
+    });
+    next
+}

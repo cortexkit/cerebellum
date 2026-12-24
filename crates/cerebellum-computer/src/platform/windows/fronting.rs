@@ -1,6 +1,7 @@
 //! Windows foreground observations and HWND-bound activation.
 
 use super::app_state::windows;
+use super::identity::packaged::PackageCheckError;
 use super::identity::{
     frame_proof, frame_target_pid_for_route, reprove_package, FrameProof, IDENTITY_BOUND,
 };
@@ -27,7 +28,9 @@ pub(super) use bracket::{query_focus, run_native, FrontedHookSlot, NativeWork};
 pub(super) use observer::trial_install;
 pub use observer::untagged_mouse_echo_count;
 use observer::NativeObserver;
-pub use pieces::{chord_supported, FocusCheckedInFront};
+pub use pieces::{
+    chord_leaves_app, chord_supported, text_typable, FocusCheckedInFront, SHORTCUT_LEAVES_APP,
+};
 pub(super) use pieces::{release_booked, release_held};
 pub use takeover::WINDOWS_DOWN_GESTURE_RECOVERY_MEASURED;
 pub(super) use takeover::{dispatch_takeover, physical_pointer_pixel};
@@ -216,13 +219,21 @@ fn target_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, D
 }
 
 /// The target process for an input dispatch. The approval was matched against an
-/// earlier reading of this process, so a packaged program is proven again here,
-/// on the handle that the dispatch keeps until its last event.
-fn dispatch_process(target: &ProcessGrant) -> Result<Arc<RetainedProcessHandle>, DriverError> {
-    let process = target_process(target)?;
-    reprove_package(&process, Instant::now() + IDENTITY_BOUND)
+/// earlier reading of this process, so `prove` proves the program again here, on
+/// the handle that the dispatch keeps until its last event. Without that proof
+/// there is no process to bring to the front or to send anything to.
+fn dispatch_process<P>(
+    process: Result<P, DriverError>,
+    prove: impl FnOnce(&P) -> Result<(), PackageCheckError>,
+) -> Result<P, DriverError> {
+    let process = process?;
+    prove(&process)
         .map_err(|_| DriverError::Unsupported("Windows target program could not be proven"))?;
     Ok(process)
+}
+
+fn prove_program(process: &Arc<RetainedProcessHandle>) -> Result<(), PackageCheckError> {
+    reprove_package(process, Instant::now() + IDENTITY_BOUND)
 }
 
 pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, DriverError> {

@@ -551,8 +551,15 @@ impl AppStateSource for MacAppStateSource {
     /// read is left out rather than guessed at, because the list is what a
     /// name given as a target is matched against.
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {
+        self.listed_running_apps().map(|listed| listed.apps)
+    }
+
+    fn listed_running_apps(&self) -> Result<super::source::RunningApps, AppStateReadError> {
         let applications = cerebellum_macos::workspace_running_applications()
             .map_err(|_| AppStateReadError::Unreadable)?;
+        let complete = applications
+            .iter()
+            .all(|application| application.regular.is_some());
         let frontmost = self.frontmost_pid();
         let mut apps: Vec<RunningApp> = applications
             .into_iter()
@@ -572,7 +579,7 @@ impl AppStateSource for MacAppStateSource {
                 .cmp(&right.name.to_lowercase())
                 .then(left.pid.cmp(&right.pid))
         });
-        Ok(apps)
+        Ok(super::source::RunningApps { apps, complete })
     }
     fn installed_apps(&self, timeout: std::time::Duration) -> super::source::InstalledApps {
         let listed = cerebellum_macos::installed_applications(timeout);

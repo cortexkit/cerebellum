@@ -101,6 +101,16 @@ fn an_unreadable_focus_check_is_reported_as_unchecked_not_as_a_secure_field() {
     assert!(text.starts_with("Secure field refused.\n"), "{text}");
     assert!(!text.contains("Could not check"), "{text}");
     assert_eq!(structured["reason"], "secure_field_focused");
+
+    let part = keystrokes::TypedPart { typed: 3, total: 9 };
+    let (text, structured) = rendered(keystrokes::FocusRefusal::TabStayed.reply_after(part));
+    assert!(
+        text.starts_with(
+            "The Tab in the text didn't move to another field.\nThe typing stopped after 3 of 9"
+        ),
+        "{text}"
+    );
+    assert_eq!(structured["reason"], "focus_not_moved");
 }
 
 #[cfg(target_os = "linux")]

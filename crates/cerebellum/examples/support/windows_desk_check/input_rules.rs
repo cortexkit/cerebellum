@@ -15,9 +15,17 @@ pub(super) const TAB_TEXT: &str = "before\tafter it";
 /// How long each wait for a person lasts.
 pub(super) const PERSON_BOUND: Duration = Duration::from_secs(60);
 
+/// One piece of plain letters, so that the page can tell it in its title.
+pub(super) const WEB_TEXT: &str = "Desk-Web-2024";
+/// How the title of the check's own pages begins.
+pub(super) const WEB_TITLE: &str = "CK Desk Web";
+/// How deep the nested password field lies. The product looks 63 levels deep for
+/// the field that has the focus.
+pub(super) const WEB_LEVELS: usize = 70;
+
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 21] = [
+pub(super) const ROWS: [&str; 25] = [
     "I.front",
     "I.type.front",
     "I.type.behind.first",
@@ -30,6 +38,7 @@ pub(super) const ROWS: [&str; 21] = [
     "I.keys",
     "I.keys.behind",
     "I.keys.refused",
+    "I.keys.registered",
     "I.person.key",
     "I.person.mouse",
     "T.move",
@@ -37,6 +46,9 @@ pub(super) const ROWS: [&str; 21] = [
     "T.scroll.own",
     "T.click",
     "T.drag",
+    "I.type.web",
+    "I.type.web.password",
+    "I.type.web.password.nested",
     "I.keys_up",
     "I.clean_end",
 ];
@@ -254,6 +266,134 @@ pub(super) fn blocked_chord_problems(seen: &Seen<'_>, input_ticks: [Option<u32>;
         input_ticks[0].is_some() && input_ticks[0] == input_ticks[1],
         "input_was_sent",
     );
+    common(&mut problems, seen);
+    problems
+}
+
+/// A shortcut that a program has registered acts outside the app, so the app's
+/// permission doesn't cover it. While nobody has it, the same press is the app's.
+pub(super) fn registered_shortcut_problems(
+    while_free: &Value,
+    seen: &Seen<'_>,
+    input_ticks: [Option<u32>; 2],
+) -> Problems {
+    let mut problems = Problems::new();
+    check(
+        &mut problems,
+        matches!(
+            while_free["outcome"].as_str(),
+            Some("completed" | "delivery_unconfirmed")
+        ),
+        "refused_while_nobody_had_it",
+    );
+    check(
+        &mut problems,
+        seen.reply["outcome"] == "modifier_chord_needs_foreground"
+            && seen.reply["effect_status"] == "not_dispatched",
+        "not_refused_as_a_system_shortcut",
+    );
+    check(
+        &mut problems,
+        seen.reply["remedy"]
+            .as_str()
+            .is_some_and(|remedy| remedy.contains("takeover")),
+        "reply_does_not_name_the_permission",
+    );
+    check(
+        &mut problems,
+        input_ticks[0].is_some() && input_ticks[0] == input_ticks[1],
+        "input_was_sent",
+    );
+    common(&mut problems, seen);
+    problems
+}
+
+/// The field of one of the check's own pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WebField {
+    Ordinary,
+    Password,
+    /// A password field [`WEB_LEVELS`] deep.
+    NestedPassword,
+}
+
+/// What a page tells of its field, read from the title of its window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct WebPage {
+    pub(super) focused: bool,
+    pub(super) characters: usize,
+    pub(super) changes: usize,
+    pub(super) text: String,
+}
+
+impl WebPage {
+    /// The browser puts its own name behind the title of the page.
+    pub(super) fn from_title(title: &str) -> Option<Self> {
+        let told = title.strip_prefix(WEB_TITLE)?;
+        let value = |name: &str| {
+            let (_, rest) = told.split_once(&format!("|{name}="))?;
+            rest.split_once('|').map(|(value, _)| value)
+        };
+        Some(Self {
+            focused: value("focused")?.parse().ok()?,
+            characters: value("characters")?.parse().ok()?,
+            changes: value("changes")?.parse().ok()?,
+            text: value("text")?.into(),
+        })
+    }
+}
+
+/// Typing into a field without a window of its own. The ordinary field gets the
+/// text; the reply may leave it open when the caret can't be followed there. A
+/// password field gets nothing. One that is too deep to be found is refused as
+/// well, and it doesn't matter with which words.
+pub(super) fn web_problems(
+    field: WebField,
+    seen: &Seen<'_>,
+    before: &WebPage,
+    after: &WebPage,
+) -> Problems {
+    let mut problems = Problems::new();
+    check(
+        &mut problems,
+        before.focused && after.focused && before.characters == 0,
+        "the_field_was_not_ready",
+    );
+    let outcome = seen.reply["outcome"].as_str();
+    match field {
+        WebField::Ordinary => {
+            check(
+                &mut problems,
+                matches!(outcome, Some("completed" | "delivery_unconfirmed")),
+                "outcome_not_successful",
+            );
+            check(
+                &mut problems,
+                after.text == WEB_TEXT,
+                "field_holds_another_text",
+            );
+        }
+        WebField::Password | WebField::NestedPassword => {
+            check(
+                &mut problems,
+                seen.reply["effect_status"] == "not_dispatched",
+                "not_refused",
+            );
+            if field == WebField::Password {
+                check(
+                    &mut problems,
+                    outcome == Some("secure_field_refused")
+                        && seen.reply["reason"] == "secure_field_focused",
+                    "not_refused_as_a_password_field",
+                );
+            }
+            check(
+                &mut problems,
+                after.characters == 0 && after.changes == before.changes,
+                "something_arrived",
+            );
+        }
+    }
     common(&mut problems, seen);
     problems
 }
@@ -646,6 +786,99 @@ mod tests {
             blocked_chord_problems(&seen(&sent), [Some(5), Some(5)]),
             ["not_refused_as_a_blocked_shortcut"]
         );
+    }
+
+    #[test]
+    fn windows_desk_registered_shortcut_row_needs_both_presses() {
+        let sent = json!({"outcome": "delivery_unconfirmed"});
+        let refused = json!({
+            "outcome": "modifier_chord_needs_foreground",
+            "effect_status": "not_dispatched",
+            "remedy": "It needs the takeover permission.",
+        });
+        let still = [Some(5), Some(5)];
+        assert!(registered_shortcut_problems(&sent, &seen(&refused), still).is_empty());
+        assert_eq!(
+            registered_shortcut_problems(&refused, &seen(&refused), still),
+            ["refused_while_nobody_had_it"]
+        );
+        assert_eq!(
+            registered_shortcut_problems(&sent, &seen(&refused), [Some(5), Some(6)]),
+            ["input_was_sent"]
+        );
+        assert_eq!(
+            registered_shortcut_problems(&sent, &seen(&sent), still),
+            [
+                "not_refused_as_a_system_shortcut",
+                "reply_does_not_name_the_permission"
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_desk_web_rows_believe_the_page_and_not_the_reply() {
+        let title = |characters: usize, changes: usize, text: &str| {
+            format!(
+                "{WEB_TITLE}|focused=true|characters={characters}|changes={changes}|text={text}| - Microsoft Edge"
+            )
+        };
+        let page = |characters, changes, text: &str| {
+            WebPage::from_title(&title(characters, changes, text)).unwrap()
+        };
+        assert!(WEB_TEXT.len() < PIECE);
+        assert!(WEB_TEXT
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        assert_eq!(WebPage::from_title("CK Desk Web - Microsoft Edge"), None);
+        assert_eq!(WebPage::from_title("New tab - Microsoft Edge"), None);
+
+        let empty = page(0, 0, "");
+        let full = page(WEB_TEXT.len(), WEB_TEXT.len(), WEB_TEXT);
+        assert_eq!(full.text, WEB_TEXT);
+        let done =
+            json!({"outcome": "delivery_unconfirmed", "effect_status": "effect_indeterminate"});
+        let ordinary = WebField::Ordinary;
+        assert!(web_problems(ordinary, &seen(&done), &empty, &full).is_empty());
+        assert_eq!(
+            web_problems(ordinary, &seen(&done), &empty, &page(4, 4, "Desk")),
+            ["field_holds_another_text"]
+        );
+        let mut away = empty.clone();
+        away.focused = false;
+        assert_eq!(
+            web_problems(ordinary, &seen(&done), &away, &full),
+            ["the_field_was_not_ready"]
+        );
+
+        let secure = json!({
+            "outcome": "secure_field_refused",
+            "reason": "secure_field_focused",
+            "effect_status": "not_dispatched",
+        });
+        let mut unread = secure.clone();
+        unread["reason"] = json!("focus_unreadable");
+        for (field, reply, problems) in [
+            (WebField::Password, &secure, vec![]),
+            (
+                WebField::Password,
+                &unread,
+                vec!["not_refused_as_a_password_field"],
+            ),
+            (WebField::NestedPassword, &secure, vec![]),
+            (WebField::NestedPassword, &unread, vec![]),
+            (WebField::NestedPassword, &done, vec!["not_refused"]),
+        ] {
+            assert_eq!(
+                web_problems(field, &seen(reply), &empty, &empty),
+                problems,
+                "{field:?} {reply}"
+            );
+            // Typed and deleted again also counts.
+            for arrived in [page(3, 3, ""), page(0, 2, "")] {
+                assert!(web_problems(field, &seen(reply), &empty, &arrived)
+                    .contains(&"something_arrived"));
+            }
+        }
     }
 
     #[test]

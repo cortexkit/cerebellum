@@ -269,7 +269,7 @@ impl Fixture {
             timing,
             &question,
             false,
-            false,
+            self.planes.approval_settings().device_check,
         )
         .await
         .map(|(id, _)| id)
@@ -1113,4 +1113,95 @@ mod effect {
         assert_eq!(fixture.effect("held"), expected);
         assert!(fixture.planes.consent.raised("held").unwrap().applied);
     }
+}
+
+fn everyday_features(
+    approvals_decides: bool,
+) -> crate::cingulate_client::features::CingulateFeatures {
+    crate::cingulate_client::features::CingulateFeatures {
+        option_group: true,
+        card_picks: true,
+        answer_uptime: true,
+        card_check_setting: approvals_decides,
+        ..Default::default()
+    }
+}
+
+/// An open question can be joined exactly if the second call would file the
+/// same card. An answer without `presence` counts on an everyday card.
+#[tokio::test]
+async fn our_device_check_setting_separates_open_cards_only_while_approvals_cannot_decide() {
+    for approvals_decides in [false, true] {
+        let fixture = Fixture::new(false);
+        fixture
+            .service
+            .report_features(Some(everyday_features(approvals_decides)));
+        fixture.raised("first");
+        assert_eq!(
+            fixture.request_sites(&[FIRST], 2, &[]).await["ask_id"],
+            "first"
+        );
+        fixture.planes.approvals.write().unwrap().device_check = true;
+        if !approvals_decides {
+            fixture.service.then(
+                "consent.request",
+                Reply::Result(json!({"elicitation_id":"checked"})),
+            );
+        }
+        assert_eq!(
+            fixture.held_offer(&[FIRST], 2, false).await.unwrap(),
+            if approvals_decides {
+                "first"
+            } else {
+                "checked"
+            }
+        );
+        if !approvals_decides {
+            continue;
+        }
+        assert_eq!(fixture.request_params(0)["everyday"], true);
+        fixture.settle_choice("first", SITE).await;
+        let [row] = fixture.writer_rows().try_into().unwrap();
+        assert_eq!(row.card_ref.as_deref(), Some("first"));
+    }
+}
+
+/// After Approvals is updated, a card filed with our own demand stays
+/// readable, but it always asks, so an everyday call must not join it.
+#[tokio::test]
+async fn a_checked_card_from_before_the_update_is_answered_but_not_joined() {
+    let fixture = Fixture::new(false);
+    fixture.planes.approvals.write().unwrap().device_check = true;
+    fixture
+        .service
+        .report_features(Some(everyday_features(false)));
+    fixture.raised("before");
+    fixture.request_sites(&[FIRST], 2, &[]).await;
+    assert_eq!(fixture.request_params(0)["require_presence"], true);
+    assert!(fixture
+        .planes
+        .consent
+        .raised("before")
+        .unwrap()
+        .subject
+        .ends_with(":require_presence=true"));
+
+    fixture
+        .service
+        .report_features(Some(everyday_features(true)));
+    fixture.service.then(
+        "consent.request",
+        Reply::Result(json!({"elicitation_id":"after"})),
+    );
+    assert_eq!(
+        fixture.held_offer(&[FIRST], 2, false).await.unwrap(),
+        "after"
+    );
+    let after = fixture.request_params(1);
+    assert_eq!(after["everyday"], true);
+    assert!(after.get("require_presence").is_none(), "{after}");
+
+    fixture.settle_choice("before", SITE).await;
+    let [row] = fixture.writer_rows().try_into().unwrap();
+    assert_eq!(row.card_ref.as_deref(), Some("before"));
 }

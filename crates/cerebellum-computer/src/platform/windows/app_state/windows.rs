@@ -1,10 +1,11 @@
 use super::{ReadError, ReadResult};
 use crate::platform::windows::identity::{frame_proof, FrameProof};
+use crate::platform::windows::sign_in::same_sign_in;
 use cerebellum_windows::{
     desktop_window_numbers, gui_thread_windows, input_desktop_name, retain_image_process,
     window_identity_facts, window_state_facts, GuiThreadWindows, ProcessHandleError,
-    ProcessStartTime, RetainedProcessHandle, SessionProvenance, UiaRectangle, WindowIdentityFacts,
-    WindowStateFacts,
+    ProcessStartTime, RetainedProcessHandle, SessionProvenance, TokenFacts, UiaRectangle,
+    WindowIdentityFacts, WindowStateFacts,
 };
 use std::{collections::BTreeSet, time::Instant};
 
@@ -46,14 +47,23 @@ pub(in crate::platform::windows) fn retain(
         ProcessHandleError::Unclassified(_) => ReadError::Unreadable,
     })?;
     current(&process, generation)?;
-    // SECURITY_MANDATORY_MEDIUM_RID. Unknown token evidence never passes.
-    if !process
-        .token_facts()
-        .is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000)
-    {
-        return Err(ReadError::NotInspectable);
-    }
+    token_admission(process.token_facts(), || same_sign_in(&process))?;
     Ok(process)
+}
+
+/// Whether a target with this token may be read and acted on: it runs with
+/// ordinary rights, as the signed-in person. What can't be read never passes.
+fn token_admission(
+    token: Option<TokenFacts>,
+    same_sign_in: impl FnOnce() -> std::io::Result<bool>,
+) -> ReadResult<()> {
+    // 0x2000 is the integrity level of an ordinary program, `SECURITY_MANDATORY_MEDIUM_RID`.
+    let ordinary = token.is_some_and(|token| !token.elevated && token.integrity_rid <= 0x2000);
+    if ordinary && same_sign_in().unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(ReadError::NotInspectable)
+    }
 }
 
 pub(in crate::platform::windows) fn current(
@@ -300,6 +310,37 @@ mod tests {
             )),
             Err(ReadError::NotInspectable)
         );
+    }
+
+    #[test]
+    fn windows_target_of_another_user_or_with_more_rights_is_refused() {
+        let ordinary = TokenFacts {
+            elevated: false,
+            integrity_rid: 0x2000,
+        };
+        assert_eq!(token_admission(Some(ordinary), || Ok(true)), Ok(()));
+        let unread = || Err(std::io::ErrorKind::PermissionDenied.into());
+        for refused in [
+            token_admission(Some(ordinary), || Ok(false)),
+            token_admission(Some(ordinary), unread),
+            token_admission(None, || Ok(true)),
+            token_admission(
+                Some(TokenFacts {
+                    elevated: true,
+                    ..ordinary
+                }),
+                || Ok(true),
+            ),
+            token_admission(
+                Some(TokenFacts {
+                    integrity_rid: 0x3000,
+                    ..ordinary
+                }),
+                || Ok(true),
+            ),
+        ] {
+            assert_eq!(refused, Err(ReadError::NotInspectable));
+        }
     }
 
     #[test]

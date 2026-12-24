@@ -317,6 +317,7 @@ where
             self.sessions,
             self.conversation_key,
             self.grant,
+            ActsOn::NamedElement,
         ) {
             Ok(None) => true,
             Ok(Some(change)) => {
@@ -342,6 +343,7 @@ where
             self.sessions,
             self.conversation_key,
             self.grant,
+            ActsOn::NamedElement,
             true,
         ) {
             Ok(()) => Some(false),

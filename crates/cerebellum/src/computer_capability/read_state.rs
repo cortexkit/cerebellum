@@ -301,7 +301,12 @@ where
             && fronting_admission.may_front_image().is_ok()
         {
             if let Some(mut refusal) = self
-                .refuse_if_person_changed(management, &identity.conversation_key, &grant)
+                .refuse_if_person_changed(
+                    management,
+                    &identity.conversation_key,
+                    &grant,
+                    person::ActsOn::NamedElement,
+                )
                 .await
             {
                 admission.decorate(&mut refusal);

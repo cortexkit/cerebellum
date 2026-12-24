@@ -188,10 +188,10 @@ impl NoCard {
             }
             Self::GrantStoreUnavailable { remedy } => Some(remedy),
             Self::CallEnded => None,
-            Self::DeviceCheckUnsupported => Some("This approval needs you to verify it's you. Update Cingulate to a version that can ask you to verify it's you on consent cards."),
-            Self::AbilityCardUnsupported => Some("Update Cingulate to a version that supports choices on consent cards and can ask you to verify it's you."),
+            Self::DeviceCheckUnsupported => Some("This approval needs you to verify it's you. Update Approvals to a version that can ask you to verify it's you on consent cards."),
+            Self::AbilityCardUnsupported => Some("Update Approvals to a version that supports choices on consent cards and can ask you to verify it's you."),
             Self::AbilityCardBusy => Some(crate::ability_grants::card_text::BUSY_REMEDY),
-            Self::SecretUseRefused(_) => Some("Cingulate must advertise secret-use-approval/v1 and admit the dedicated vault approval; update Cingulate or report the refusal"),
+            Self::SecretUseRefused(_) => Some("This version of Approvals can't ask about saved logins. Update Approvals, or report this refusal."),
         }
     }
 }
@@ -1551,7 +1551,23 @@ impl DeskSession<'_> {
         check_ability_turn_on(super::features::negotiated(self.route.features()))
     }
 
-    pub(crate) fn check_device_presence(&self, required: bool) -> Result<(), Ending> {
+    /// Whether Approvals decides if everyday cards ask for the device check.
+    #[cfg(takeover_timed_approval_reviewed)]
+    pub(crate) fn approvals_decides_device_check(&self) -> bool {
+        super::features::negotiated(self.route.features()).card_check_setting
+    }
+
+    /// Whether an everyday card filed in this session demands the check
+    /// itself, given our own older setting. Refuses if it must and Approvals
+    /// can't ask. The result belongs in the subject the card is filed under,
+    /// so that a call joins only a card with the same demand.
+    pub(crate) fn everyday_device_check(&self, setting: bool) -> Result<bool, Ending> {
+        let required = super::features::negotiated(self.route.features()).own_device_check(setting);
+        self.check_device_presence(required)?;
+        Ok(required)
+    }
+
+    fn check_device_presence(&self, required: bool) -> Result<(), Ending> {
         if required && !super::features::negotiated(self.route.features()).card_picks {
             return Err(Ending::NoCard(NoCard::DeviceCheckUnsupported));
         }
@@ -1658,6 +1674,7 @@ impl DeskSession<'_> {
         }
         let features = super::features::negotiated(self.route.features());
         let secret_use = card.kind == CardKind::SecretUse;
+        let card = card.for_features(features);
         if card.kind == CardKind::AbilityTurnOn {
             check_ability_turn_on(features).map_err(Ending::NoCard)?;
             if !card.requires_device_check()
@@ -1677,7 +1694,6 @@ impl DeskSession<'_> {
                 SecretUseRefusal::MissingCapability,
             )));
         }
-        let card = card.for_features(features);
         if let Some((store, frozen_grant_ids)) = grant {
             if frozen_grant_ids.is_some_and(|ids| ids != card.grant_ids) {
                 return Err(Ending::DeliveryFailed);
@@ -2434,8 +2450,10 @@ impl DeskSession<'_> {
                         .applying(&card.elicitation_id, || apply(&card, record, application))
                         .map(|applied| (applied, None))
                 } else {
-                    applying(answered, || apply(&card, record, &ending))
-                        .map(|applied| (applied, None))
+                    applying(answered, record.answered_uptime_ms(), || {
+                        apply(&card, record, &ending)
+                    })
+                    .map(|applied| (applied, None))
                 };
                 let (applied, execution) = match result {
                     Ok(result) => result,

@@ -284,8 +284,13 @@ impl<'a> UiWindow<'a> {
         if !self.safe_path(found)? || !self.enabled(found)? {
             return Err(ReadError::Unsupported);
         }
-        // The approval was matched against an earlier reading of this process.
-        // Prove the program again on the handle this action holds.
+        Ok(())
+    }
+
+    /// The approval was matched against an earlier reading of this process.
+    /// Prove the program again on the handle this action holds, and then that
+    /// the process and its window are still the same.
+    fn prove_program(&self) -> ReadResult<()> {
         reprove_package(self.process, Instant::now() + IDENTITY_BOUND)
             .map_err(|_| ReadError::NotInspectable)?;
         current(self.process, self.generation)?;
@@ -307,6 +312,7 @@ impl<'a> UiWindow<'a> {
                 &key.runtime_id,
                 before_mutation(
                     |found| self.confirm_mutation_target(found, key),
+                    || self.prove_program(),
                     session_lock_state,
                 ),
                 sending,
@@ -322,6 +328,7 @@ impl<'a> UiWindow<'a> {
                 text,
                 before_set_value(
                     |found| self.confirm_mutation_target(found, key),
+                    || self.prove_program(),
                     session_lock_state,
                 ),
                 sending,
@@ -358,7 +365,7 @@ impl<'a> UiWindow<'a> {
         element: &UiaElementRef,
         caret_limit: Option<u32>,
     ) -> ReadResult<Option<(usize, usize)>> {
-        if !self.safe_path(element)? {
+        if !self.safe_path(element).map_err(too_deep_to_prove)? {
             return Err(ReadError::Unsupported);
         }
         match caret_limit {
@@ -367,12 +374,20 @@ impl<'a> UiWindow<'a> {
         }
     }
 
-    pub fn focused(&self, native: Option<u32>) -> ReadResult<Option<ElementHandle>> {
+    /// The element that would get keys now, when `hwnd` has the focus. See
+    /// [`focus_for_input`].
+    pub fn focus_for_input(&self, hwnd: u32) -> ReadResult<ElementHandle> {
+        Ok(focus_for_input(self, hwnd)?.handle())
+    }
+
+    /// The focus as `read_state` shows it. See [`focus_or_window`]; its answer
+    /// must never decide where input goes.
+    pub fn focus_or_window(&self, native: Option<u32>) -> ReadResult<Option<ElementHandle>> {
         let Some(hwnd) = native else {
             desk_note!("uia.focus.binding", "hwndFocus=None in_scope=false");
             return Ok(None);
         };
-        Ok(Some(focused_node(self, hwnd)?.handle()))
+        Ok(Some(focus_or_window(self, hwnd)?.handle()))
     }
 
     fn focused_binding(&self, hwnd: u32) -> ReadResult<()> {
@@ -648,10 +663,12 @@ impl<W, C, S> Search<W, C, S> {
 
 fn before_mutation<T>(
     confirm: impl FnOnce(&T) -> ReadResult<()>,
+    prove_program: impl FnOnce() -> ReadResult<()>,
     read_lock: impl FnOnce() -> Option<bool>,
 ) -> impl FnOnce(&T) -> ReadResult<()> {
     move |found| {
         confirm(found)?;
+        prove_program()?;
         // Read last, right before the action is sent: the person may have
         // locked the screen since the call was admitted, and UI Automation
         // still reaches a locked session's apps.
@@ -667,9 +684,10 @@ fn before_mutation<T>(
 
 fn before_set_value<T>(
     confirm: impl FnOnce(&T) -> ReadResult<()>,
+    prove_program: impl FnOnce() -> ReadResult<()>,
     read_lock: impl FnOnce() -> Option<bool>,
 ) -> impl FnOnce(&T, bool) -> ReadResult<()> {
-    let before = before_mutation(confirm, read_lock);
+    let before = before_mutation(confirm, prove_program, read_lock);
     move |found, read_only| {
         before(found)?;
         if read_only {
@@ -740,58 +758,102 @@ impl FocusScope for UiWindow<'_> {
     }
 }
 
-fn focused_node<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
-    check_focus_binding(scope, hwnd, "initial")?;
-    let found = match desk_step!("uia.focus.get_focused_element", scope.focused_element())? {
-        Some(focused) => {
-            match desk_step!("uia.focus.candidate_hwnd", scope.native_window(&focused))? {
-                Some(native) if native == hwnd => {
-                    desk_note!(
-                        "uia.focus.route",
-                        "virtual_candidate=false fallback=false reason=native_focused_element"
-                    );
-                    focused
-                }
-                None => {
-                    desk_note!("uia.focus.candidate", "virtual_candidate=true");
-                    match virtual_focus(scope, &focused, hwnd) {
-                        Ok(node) => {
-                            desk_note!("uia.focus.route", "fallback=false reason=virtual_accepted");
-                            return Ok(node);
-                        }
-                        Err(_error) => {
-                            desk_note!(
-                                "uia.focus.route",
-                                "fallback=true reason=virtual_refused error={_error:?}"
-                            );
-                            scope.at_window(hwnd)?
-                        }
-                    }
-                }
-                Some(_) => {
-                    desk_note!(
-                        "uia.focus.route",
-                        "virtual_candidate=false fallback=true reason=other_native_hwnd"
-                    );
-                    scope.at_window(hwnd)?
-                }
-            }
-        }
-        None => {
+/// What UI Automation says about the focus while `hwnd` has it.
+enum FocusCandidate<N> {
+    /// The focused element, proven to be in the window.
+    Proven(N),
+    /// The focused element couldn't be read, or couldn't be found again in the
+    /// window.
+    Refused(ReadError),
+    /// UI Automation names another native window than Windows does.
+    OtherWindow,
+    /// UI Automation names no focused element.
+    Nothing,
+}
+
+/// The focused element when it may get input, a proven one or an error.
+///
+/// Apps that draw their own controls, such as browsers and Electron apps, have
+/// fields without a window of their own. If such a field can't be read, the
+/// window around it says nothing about it: a window is never a password field,
+/// so it would let text into one.
+fn focus_for_input<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
+    let refusal = match focus_candidate(scope, hwnd).map_err(too_deep_to_prove)? {
+        FocusCandidate::Proven(node) => return Ok(node),
+        // These end the whole read, so the caller has to see which one it was.
+        FocusCandidate::Refused(error) if recoverable(error).is_err() => error,
+        _ => ReadError::Unreadable,
+    };
+    desk_note!(
+        "uia.focus.route",
+        "fallback=false reason=refused_for_input error={refusal:?}"
+    );
+    Err(refusal)
+}
+
+/// The focused element, or the window with the focus when no element is proven.
+///
+/// This is for showing the app and for noticing that its focus moved. Nothing
+/// may be typed or pressed on its word: the window can stand for any field in
+/// it, a password field included. Two fields that can't be proven also look the
+/// same here, so a move between them goes unnoticed.
+fn focus_or_window<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
+    let _reason = match focus_candidate(scope, hwnd)? {
+        FocusCandidate::Proven(node) => return Ok(node),
+        FocusCandidate::Refused(_error) => {
             desk_note!(
                 "uia.focus.route",
-                "virtual_candidate=false fallback=true reason=no_focused_element"
+                "fallback=true reason=virtual_refused error={_error:?}"
             );
-            scope.at_window(hwnd)?
+            return native_focus(scope, hwnd, &scope.at_window(hwnd)?);
         }
+        FocusCandidate::OtherWindow => "other_native_hwnd",
+        FocusCandidate::Nothing => "no_focused_element",
     };
+    desk_note!(
+        "uia.focus.route",
+        "virtual_candidate=false fallback=true reason={_reason}"
+    );
+    native_focus(scope, hwnd, &scope.at_window(hwnd)?)
+}
+
+fn focus_candidate<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<FocusCandidate<S::Node>> {
+    check_focus_binding(scope, hwnd, "initial")?;
+    let Some(focused) = desk_step!("uia.focus.get_focused_element", scope.focused_element())?
+    else {
+        return Ok(FocusCandidate::Nothing);
+    };
+    match desk_step!("uia.focus.candidate_hwnd", scope.native_window(&focused))? {
+        Some(native) if native == hwnd => {
+            desk_note!(
+                "uia.focus.route",
+                "virtual_candidate=false fallback=false reason=native_focused_element"
+            );
+            native_focus(scope, hwnd, &focused).map(FocusCandidate::Proven)
+        }
+        Some(_) => Ok(FocusCandidate::OtherWindow),
+        None => {
+            desk_note!("uia.focus.candidate", "virtual_candidate=true");
+            Ok(match virtual_focus(scope, &focused, hwnd) {
+                Ok(node) => {
+                    desk_note!("uia.focus.route", "fallback=false reason=virtual_accepted");
+                    FocusCandidate::Proven(node)
+                }
+                Err(error) => FocusCandidate::Refused(error),
+            })
+        }
+    }
+}
+
+/// Read `found` as the native window that has the focus.
+fn native_focus<S: FocusScope>(scope: &S, hwnd: u32, found: &S::Ref) -> ReadResult<S::Node> {
     focus_check!(
         "native.same_hwnd",
         scope
-            .native_window(&found)
+            .native_window(found)
             .map(|native| native == Some(hwnd))
     );
-    let node = desk_step!("uia.focus.native.node", scope.node(&found))?;
+    let node = desk_step!("uia.focus.native.node", scope.node(found))?;
     desk_step!(
         "uia.focus.native.content_root_lookup",
         scope.find(S::key(&node))
@@ -857,6 +919,16 @@ fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> Rea
     );
     check_focus_binding(scope, hwnd, "virtual_recheck")?;
     Ok(node)
+}
+
+/// An input read that meets `Bound` reports a text that is too long to find the
+/// caret in. A field nested too deeply to be proven has to say something else:
+/// it can't be read.
+pub(super) fn too_deep_to_prove(error: ReadError) -> ReadError {
+    match error {
+        ReadError::Bound => ReadError::Unreadable,
+        other => other,
+    }
 }
 
 fn menu_visibility(

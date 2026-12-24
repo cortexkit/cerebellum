@@ -7,6 +7,7 @@ use crate::dispatch::{
 use crate::platform::process_event::{
     HeldStateDisposition, ProcessEventRefusal, SequencePostFailure,
 };
+use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
 
 #[derive(Default)]
 pub(in crate::platform::windows) struct FrontedHookSlot(pub Option<Box<dyn FrontedDispatchHooks>>);
@@ -65,6 +66,12 @@ trait Desktop: Send + Sync + 'static {
         self.current(window) && self.safe_integrity(window)
     }
 
+    /// Whether the shortcut to send was allowed as one inside the app and now
+    /// belongs to another program.
+    fn shortcut_leaves_app(&self) -> bool {
+        false
+    }
+
     fn is_foreground(&self, window: &Self::Window) -> bool {
         self.foreground() == Some(self.number(window))
             && self.current(window)
@@ -80,6 +87,8 @@ struct NativeDesktop {
     /// The longest one check of a window may take. A restore can run after the
     /// bracket's own deadline, so each check counts from its own start.
     check_limit: Duration,
+    /// The shortcut to send, if it was allowed as one that stays in the app.
+    app_shortcut: Option<(SyntheticKey, SyntheticKeyModifiers)>,
 }
 
 impl NativeDesktop {
@@ -133,6 +142,10 @@ impl Desktop for NativeDesktop {
         window.current(self.check_deadline())
             && window.safe_integrity()
             && (!self.picture || super::super::picture::permits_picture_front(window.number))
+    }
+    fn shortcut_leaves_app(&self) -> bool {
+        self.app_shortcut
+            .is_some_and(|(key, modifiers)| super::pieces::chord_leaves_app(key, modifiers))
     }
 }
 
@@ -220,9 +233,15 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
         i64::from(std::process::id())
     }
     fn before_front(&mut self) -> Result<(), SequencePostFailure> {
-        self.safe_to_start()
-            .then_some(())
-            .ok_or_else(|| stop(ProcessEventRefusal::ProcessNotInspectable))
+        if !self.safe_to_start() {
+            return Err(stop(ProcessEventRefusal::ProcessNotInspectable));
+        }
+        // A program can have registered the shortcut since it was allowed. This
+        // also runs for an app that is in front already.
+        if self.desk.shortcut_leaves_app() {
+            return Err(super::pieces::failure(super::pieces::SHORTCUT_LEAVES_APP));
+        }
+        Ok(())
     }
     fn create_tap(&mut self) -> Option<Self::Tap> {
         self.safe_to_start().then(|| Arc::clone(&self.observer))
@@ -498,7 +517,7 @@ const FOCUS_READ_IN_FRONT: Duration = Duration::from_secs(1);
 
 pub(in crate::platform::windows) enum NativeWork<'a> {
     Read(&'a mut dyn FnMut()),
-    Dispatch(&'a crate::platform::synthetic::SyntheticAction),
+    Dispatch(&'a SyntheticAction),
 }
 
 #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -615,7 +634,7 @@ pub(in crate::platform::windows) fn run_native(
     // Windows names no active window and no focus for an app that is behind,
     // so its window is chosen as for a picture.
     let behind = previous.pid() != target.pid;
-    let retained = dispatch_process(target);
+    let retained = dispatch_process(target_process(target), prove_program);
     // The proof can take up to its whole time limit. A cancel in the meantime
     // is the reason to report, whether or not the proof succeeded.
     if cancelled() {
@@ -670,6 +689,14 @@ pub(in crate::platform::windows) fn run_native(
         picture,
         previous,
         check_limit: Duration::from_millis(bound),
+        app_shortcut: match &work {
+            NativeWork::Dispatch(SyntheticAction::KeyCombination { key, modifiers })
+                if hooks.shortcut_must_stay_in_app() =>
+            {
+                Some((*key, *modifiers))
+            }
+            _ => None,
+        },
     });
     let floor = || {
         !cancelled()
@@ -715,31 +742,26 @@ pub(in crate::platform::windows) fn run_native(
         );
     }
     let (pieces, input) = input.as_mut().expect("dispatch has pieces");
-    let report = run_pieces(
-        *pieces,
-        hooks,
-        || stop_between_pieces(&observer, cancelled),
-        |index, hooks| {
-            run(
-                Arc::clone(&desk),
-                || Ok(binding.clone()),
-                Some(observer.clone()),
-                plan,
-                hooks,
-                cancelled,
-                Work::Dispatch(&mut |binding, observed| {
-                    input.post(
-                        index,
-                        binding,
-                        &observer,
-                        observed.deadline_ms,
-                        observed.cutoff,
-                        observed.cancelled,
-                    )
-                }),
-            )
-        },
-    )?;
+    let report = run_watched_pieces(&observer, *pieces, hooks, cancelled, |index, hooks| {
+        run(
+            Arc::clone(&desk),
+            || Ok(binding.clone()),
+            Some(observer.clone()),
+            plan,
+            hooks,
+            cancelled,
+            Work::Dispatch(&mut |binding, observed| {
+                input.post(
+                    index,
+                    binding,
+                    &observer,
+                    observed.deadline_ms,
+                    observed.cutoff,
+                    observed.cancelled,
+                )
+            }),
+        )
+    })?;
     if let Some(field) = input.found.take() {
         hooks.input_field_found(field);
     }
@@ -779,6 +801,29 @@ fn stop_between_pieces(
     } else {
         None
     }
+}
+
+/// Send the pieces, and from then on keep nothing back from the person.
+///
+/// The observer can outlive this call by seconds when the person's window has
+/// to be brought back late. Its hooks would then swallow the first key the
+/// person types. Between two pieces they still have to: the next one is about
+/// to come.
+fn run_watched_pieces(
+    observer: &NativeObserver,
+    count: usize,
+    hooks: &mut dyn FrontedDispatchHooks,
+    cancelled: &dyn Fn() -> bool,
+    run_one: impl FnMut(usize, &mut dyn FrontedDispatchHooks) -> Result<BracketReport, DriverError>,
+) -> Result<BracketReport, DriverError> {
+    let report = run_pieces(
+        count,
+        hooks,
+        || stop_between_pieces(observer, cancelled),
+        run_one,
+    );
+    observer.only_watch();
+    report
 }
 
 fn run_pieces(

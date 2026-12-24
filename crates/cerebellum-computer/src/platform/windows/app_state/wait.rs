@@ -99,7 +99,9 @@ impl PredicatePoller for WindowsAppStatePoller {
         observed.enabled = enabled;
         observed.value = value;
         if attribute == AccessibilityReadbackAttribute::Focused {
-            let focus = focused_mark(&self.grant, true, end).map_err(read_reason)?;
+            // Nothing is sent on this answer, and waiting for one element is no
+            // reason to fail while the focus is on another that can't be proven.
+            let focus = focused_mark(&self.grant, MarkFocus::OrWindow, end).map_err(read_reason)?;
             observed.focused = Some(
                 focus
                     .and_then(|(_, element)| element)

@@ -1,6 +1,11 @@
 //! Read-only checks of the module's own durable state.
 
 use super::{finding, Doctor};
+#[cfg(any(
+    all(target_os = "macos", macos_ability_readers_reviewed),
+    all(test, unix)
+))]
+use crate::ability_source::UnitKind;
 use cortexkit_doctor::module::{FixOutcome, FixRefusal, PreflightError};
 use cortexkit_doctor::{
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, PathCategory, Severity,
@@ -258,11 +263,8 @@ pub(super) fn findings(doctor: &Doctor, mode: Mode) -> io::Result<Vec<Finding>> 
     }
 
     #[cfg(all(target_os = "macos", macos_ability_readers_reviewed))]
-    if let Some(directory) = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-    {
-        output.extend(reader_findings_at(&directory, true));
+    if let Ok(Some(program)) = cerebellum_macos::process_executable_path(std::process::id()) {
+        output.extend(reader_findings_at(&program, true));
     }
     Ok(output)
 }
@@ -440,24 +442,27 @@ fn not_found(result: &io::Result<Vec<u8>>) -> bool {
     all(target_os = "macos", macos_ability_readers_reviewed),
     all(test, unix)
 ))]
-fn reader_findings_at(directory: &Path, readers_bound: bool) -> Vec<Finding> {
+fn reader_findings_at(program: &Path, readers_bound: bool) -> Vec<Finding> {
     if !readers_bound {
         return Vec::new();
     }
-    let executable = |name: &str| {
+    let executable = |kind| {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::symlink_metadata(directory.join(name))
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        crate::ability_helper::helper_executable(program, kind)
+            .and_then(|helper| std::fs::symlink_metadata(helper).ok())
+            .is_some_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
     };
     let mut findings = Vec::new();
-    if !executable("ck-cerebellum-pim") {
+    if !executable(UnitKind::Pim) {
         findings.push(diagnosed(
             CALENDAR_HELPER_MISSING,
             Severity::Error,
             vec![code("reader", "calendar_reminders_contacts")],
         ));
     }
-    if !executable("ck-cerebellum-fda") {
+    if !executable(UnitKind::Fda) {
         findings.push(diagnosed(
             MAIL_HELPER_MISSING,
             Severity::Error,

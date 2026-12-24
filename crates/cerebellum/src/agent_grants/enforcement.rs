@@ -10,7 +10,7 @@ use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{
     domain_covers, origin_is_public, WallClock, MAX_ALL_SITES_LEVEL,
 };
-use crate::computer_grants::{AppCode, GrantNeed};
+use crate::computer_grants::{terminal_apps::is_terminal, AppCode, GrantNeed};
 
 #[cfg(any(windows, test))]
 use super::publication::HeldPublications;
@@ -105,6 +105,7 @@ impl GrantDemand {
                         }
                         _ => false,
                     }
+                    && row.may_cover(|| is_terminal(bundle, code.as_ref()))
             }
             Self::Takeover => {
                 row.browser_target.is_none() && row.subject == GrantSubject::WholeComputer
@@ -428,6 +429,16 @@ impl AgentGrants {
 
     pub fn can_record(&self) -> bool {
         self.machine_uuid.is_some() && self.store_error().is_none()
+    }
+
+    /// Whether this holder has a lasting yes for the whole computer.
+    pub(crate) fn lasting_whole_computer(&self, holder: &GrantHolder) -> bool {
+        self.live_grants(self.now_ms(), |row| {
+            row.holder == *holder
+                && row.subject == GrantSubject::WholeComputer
+                && row.expires_at_ms.is_none()
+        })
+        .is_ok_and(|rows| !rows.is_empty())
     }
 
     pub fn is_in_use(&self, id: &str) -> bool {

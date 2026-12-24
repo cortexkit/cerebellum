@@ -21,7 +21,7 @@ impl ComputerGrants {
         };
         let holder = caller.holder.as_ref()?;
         let identity = code.identity().ok()?;
-        if !self.offers_always(caller, Some(&identity))
+        if !self.offers_always(caller, need, Some(&identity))
             || !(identity
                 .team_id
                 .as_ref()

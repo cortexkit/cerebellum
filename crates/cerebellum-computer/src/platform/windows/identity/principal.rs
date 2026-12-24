@@ -213,6 +213,8 @@ impl FromStr for Principal {
 /// with the person's approval: the shell hosts below by image name, because
 /// `SearchHost.exe` and `TextInputHost.exe` share a package family with other
 /// components, and the packaged surfaces in [`PROTECTED_PACKAGES`] by package.
+/// `CredentialUIBroker.exe` draws the "Windows Security" prompt for a password
+/// or PIN, where a button press can confirm a sign-in.
 pub fn shell_image(name: &str) -> bool {
     [
         "explorer.exe",
@@ -221,6 +223,7 @@ pub fn shell_image(name: &str) -> bool {
         "ShellExperienceHost.exe",
         "SearchHost.exe",
         "TextInputHost.exe",
+        "CredentialUIBroker.exe",
     ]
     .iter()
     .any(|shell| name.eq_ignore_ascii_case(shell))
@@ -228,8 +231,10 @@ pub fn shell_image(name: &str) -> bool {
 
 /// The packaged lock screen, sign-in and account prompts, Windows Hello
 /// enrollment, SmartScreen's app-reputation prompt, family safety controls,
-/// the assigned-access lock screen, Take a Test, and Windows Security, by the
-/// package name that starts their family name. Windows Security is
+/// the assigned-access lock screen, Take a Test, Windows Security, and Phone
+/// Link, by the package name that starts their family name. Phone Link shows
+/// the person's phone, where they answer an agent's questions, so an agent in
+/// it could give itself an approval. Windows Security is
 /// `Microsoft.Windows.SecHealthUI` on Windows 10 and `Microsoft.SecHealthUI`
 /// on Windows 11; both stay listed. A name that isn't installed refuses
 /// nothing.
@@ -246,6 +251,7 @@ const PROTECTED_PACKAGES: &[&str] = &[
     "Microsoft.Windows.ParentalControls",
     "Microsoft.Windows.AssignedAccessLockApp",
     "Microsoft.Windows.SecureAssessmentBrowser",
+    "Microsoft.YourPhone",
 ];
 
 /// Whether a package family (`<name>_<publisher id>`) is one of
@@ -264,6 +270,94 @@ pub fn protected_surface(principal: &Principal) -> bool {
     match principal {
         Principal::Packaged { family, .. } => protected_package(family),
         other => other.executable().is_some_and(shell_image),
+    }
+}
+
+/// Windows' own command and script hosts. Agents have their own shell tools, so
+/// no agent may start or use one of these.
+pub const SYSTEM_SCRIPT_HOSTS: &[&str] = &[
+    "cmd.exe",
+    "powershell.exe",
+    "powershell_ise.exe",
+    "wscript.exe",
+    "cscript.exe",
+    "mshta.exe",
+    "rundll32.exe",
+    "msiexec.exe",
+];
+
+/// Whether `principal` is a script host by the original file name in a program
+/// that Microsoft signed. Windows keeps a second name for its own programs
+/// below `C:\Windows\WinSxS`, and anyone can copy one under another name. A
+/// program of another publisher that is called `cmd.exe` is an ordinary one.
+///
+/// `pwsh.dll` is the original file name of PowerShell 7's `pwsh.exe`.
+pub fn signed_script_host(principal: &Principal) -> bool {
+    let Principal::Signed {
+        organization,
+        program,
+        ..
+    } = principal
+    else {
+        return false;
+    };
+    organization.eq_ignore_ascii_case("Microsoft Corporation")
+        && SYSTEM_SCRIPT_HOSTS
+            .iter()
+            .chain(&["pwsh.exe", "pwsh.dll"])
+            .any(|host| program.eq_ignore_ascii_case(host))
+}
+
+/// Programs that run other programs' code, by the original file name of a
+/// signed program. The signer and the name are the same whichever app runs in
+/// such a program, so they can't say which app the person approved.
+const SHARED_RUNTIMES: &[&str] = &[
+    "java.exe",
+    "javaw.exe",
+    "python.exe",
+    "pythonw.exe",
+    "py.exe",
+    "pyw.exe",
+    "node.exe",
+    "dotnet.exe",
+    // What Microsoft's `dotnet.exe` states as its original file name.
+    ".NET Host",
+    "deno.exe",
+    "bun.exe",
+    "electron.exe",
+    "ruby.exe",
+    "rubyw.exe",
+    "perl.exe",
+    "wperl.exe",
+    "msedgewebview2.exe",
+];
+
+/// Whether `text` starts with `prefix`, without regard to ASCII case.
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether `principal` is a runtime that many apps share: one of
+/// [`SHARED_RUNTIMES`], any edition of AutoHotkey, or Python from the
+/// Microsoft Store. An approval of one app would cover every other app that
+/// runs in it, so an approval counts only for the running process and ends
+/// with it.
+pub fn shared_runtime(principal: &Principal) -> bool {
+    match principal {
+        Principal::Signed { program, .. } => {
+            SHARED_RUNTIMES
+                .iter()
+                .any(|runtime| program.eq_ignore_ascii_case(runtime))
+                || (starts_with_ignore_case(program, "AutoHotkey")
+                    && program
+                        .rsplit_once('.')
+                        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("exe")))
+        }
+        Principal::Packaged { family, .. } => {
+            starts_with_ignore_case(family, "PythonSoftwareFoundation.Python.")
+        }
+        Principal::Unsigned { .. } => false,
     }
 }
 
@@ -338,6 +432,7 @@ mod tests {
             "Microsoft.Windows.ParentalControls_cw5n1h2txyewy",
             "Microsoft.Windows.AssignedAccessLockApp_cw5n1h2txyewy",
             "Microsoft.Windows.SecureAssessmentBrowser_cw5n1h2txyewy",
+            "Microsoft.YourPhone_8wekyb3d8bbwe",
             "microsoft.lockapp_0000000000000",
         ] {
             assert!(protected_package(family), "{family}");
@@ -354,7 +449,12 @@ mod tests {
         ] {
             assert!(!protected_package(family), "{family}");
         }
-        for image in ["SearchHost.exe", "textinputhost.exe", "explorer.exe"] {
+        for image in [
+            "SearchHost.exe",
+            "textinputhost.exe",
+            "explorer.exe",
+            "CredentialUIBroker.exe",
+        ] {
             assert!(shell_image(image), "{image}");
             assert!(protected_surface(&Principal::Unsigned {
                 sha256: [0; 32],
@@ -362,6 +462,70 @@ mod tests {
             }));
         }
         assert!(!shell_image("SystemSettings.exe"));
+    }
+
+    fn signed(organization: &str, program: &str) -> Principal {
+        Principal::Signed {
+            root: [1; 32],
+            cn: "Publisher".into(),
+            organization: organization.into(),
+            program: program.into(),
+        }
+    }
+
+    #[test]
+    fn a_script_host_that_microsoft_signed_is_known_by_its_original_name() {
+        for program in
+            SYSTEM_SCRIPT_HOSTS
+                .iter()
+                .chain(&["Cmd.Exe", "PowerShell.EXE", "pwsh.exe", "pwsh.dll"])
+        {
+            assert!(
+                signed_script_host(&signed("Microsoft Corporation", program)),
+                "{program}"
+            );
+            assert!(
+                !signed_script_host(&signed("Contoso", program)),
+                "{program}"
+            );
+        }
+        assert!(!signed_script_host(&signed(
+            "Microsoft Corporation",
+            "notepad.exe"
+        )));
+        assert!(!signed_script_host(&Principal::Unsigned {
+            sha256: [0; 32],
+            image_name: "cmd.exe".into(),
+        }));
+    }
+
+    #[test]
+    fn a_runtime_that_many_apps_share_is_known_by_its_signed_name() {
+        for program in SHARED_RUNTIMES.iter().chain(&[
+            "JavaW.EXE",
+            "AutoHotkey.exe",
+            "autohotkey64.exe",
+            "AutoHotkeyU64.exe",
+        ]) {
+            assert!(shared_runtime(&signed("Contoso", program)), "{program}");
+        }
+        for program in ["javaws.exe", "AutoHotkey.dll", "code.exe", "é.exe", "py"] {
+            assert!(!shared_runtime(&signed("Contoso", program)), "{program}");
+        }
+        for (family, shared) in [
+            ("PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0", true),
+            (
+                "PythonSoftwareFoundation.PythonManager_qbz5n2kfra8p0",
+                false,
+            ),
+            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe", false),
+        ] {
+            let package = Principal::Packaged {
+                family: family.into(),
+                application: "Python".into(),
+            };
+            assert_eq!(shared_runtime(&package), shared, "{family}");
+        }
     }
 
     #[test]

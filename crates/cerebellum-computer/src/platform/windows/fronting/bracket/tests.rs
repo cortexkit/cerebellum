@@ -15,6 +15,8 @@ struct Screen {
     deny_front: bool,
     accept_without_move: bool,
     deny_restore: bool,
+    /// Another program has registered the shortcut that is to be sent.
+    shortcut_taken: bool,
     activate_after_ms: u64,
     writes: Vec<u32>,
     foreground_reads: usize,
@@ -30,6 +32,7 @@ impl Default for Screen {
             deny_front: false,
             accept_without_move: false,
             deny_restore: false,
+            shortcut_taken: false,
             activate_after_ms: 0,
             writes: Vec::new(),
             foreground_reads: 0,
@@ -79,6 +82,9 @@ impl Desktop for Desk {
     }
     fn safe_integrity(&self, window: &u32) -> bool {
         *window != ORIGINAL || self.screen.lock().unwrap().original_safe
+    }
+    fn shortcut_leaves_app(&self) -> bool {
+        self.screen.lock().unwrap().shortcut_taken
     }
     fn activate(&self, window: &u32) -> bool {
         let mut screen = self.screen.lock().unwrap();
@@ -688,6 +694,142 @@ fn windows_persons_keys_pass_after_a_stopped_picture_or_a_failed_return() {
     }
 }
 
+/// Send two pieces with the production observer, as a text to an app that is
+/// behind. The person types nothing until all of it is over.
+fn type_two_pieces(
+    screen: Screen,
+    observer: &Arc<NativeObserver>,
+    piece: Result<(), &'static str>,
+) -> BracketReport {
+    let desk = Arc::new(Desk {
+        screen: Mutex::new(screen),
+        start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
+    });
+    run_watched_pieces(observer, 2, &mut Hooks::default(), &|| false, |_, hooks| {
+        run(
+            Arc::clone(&desk),
+            || Ok(TARGET),
+            Some(observer.clone()),
+            BracketPlan {
+                target_pid: desk.pid(&TARGET),
+                units: 1,
+                maximum_interval_ms: 300,
+                maximum_seize_detection_latency_ms: 50,
+            },
+            hooks,
+            &|| false,
+            Work::Dispatch(&mut |_, _| {
+                assert!(
+                    !observer.only_watches_for_test(),
+                    "a further piece still needs the person's keys kept back"
+                );
+                piece.map_err(super::super::pieces::failure)?;
+                Ok(UnitPosted {
+                    posts_returned: 2,
+                    generation_verifications: 2,
+                })
+            }),
+        )
+    })
+    .unwrap()
+}
+
+#[test]
+fn windows_persons_keys_pass_after_typing_that_ended_well_or_badly() {
+    for (piece, deny_restore) in [
+        (Ok(()), false),
+        (Ok(()), true),
+        (Err("piece_uncertain"), false),
+        (Err("piece_uncertain"), true),
+    ] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let observer = observer_on_idle_desk();
+            let screen = Screen {
+                deny_restore,
+                ..Screen::default()
+            };
+            let report = type_two_pieces(screen, &observer, piece);
+            assert_eq!(
+                report.stop.is_some(),
+                piece.is_err() || deny_restore,
+                "{report:?}"
+            );
+            // The observer lives on while the person's window is brought back.
+            assert!(
+                !observer.person_types_for_test(),
+                "the keyboard seems dead: {report:?}"
+            );
+            assert!(observer.person(), "their key is still noticed");
+        });
+    }
+}
+
+#[test]
+fn windows_persons_keys_pass_after_a_piece_that_could_not_be_run() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = observer_on_idle_desk();
+        let ended = run_watched_pieces(&observer, 1, &mut Hooks::default(), &|| false, |_, _| {
+            Err(DriverError::Unsupported("the window is gone"))
+        });
+        assert!(ended.is_err());
+        assert!(!observer.person_types_for_test());
+    });
+}
+
+#[test]
+fn windows_shortcut_taken_right_before_the_front_is_not_sent() {
+    for (front, taken) in [
+        (ORIGINAL, true),
+        (TARGET, true),
+        (ORIGINAL, false),
+        (TARGET, false),
+    ] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let observer = observer_on_idle_desk();
+            let sent = std::cell::Cell::new(0);
+            let desk = Arc::new(Desk {
+                screen: Mutex::new(Screen {
+                    front: Some(front),
+                    shortcut_taken: taken,
+                    ..Screen::default()
+                }),
+                start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
+            });
+            let report = run(
+                Arc::clone(&desk),
+                || Ok(TARGET),
+                Some(observer.clone()),
+                BracketPlan {
+                    target_pid: desk.pid(&TARGET),
+                    units: 1,
+                    maximum_interval_ms: 300,
+                    maximum_seize_detection_latency_ms: 50,
+                },
+                &mut Hooks::default(),
+                &|| false,
+                Work::Dispatch(&mut |_, _| {
+                    sent.set(sent.get() + 1);
+                    Ok(UnitPosted::default())
+                }),
+            )
+            .unwrap();
+            assert_eq!(sent.get(), usize::from(!taken));
+            if taken {
+                assert_eq!(
+                    report.stop,
+                    Some(BracketStop::PostFailed(super::super::pieces::failure(
+                        "modifier_chord_needs_foreground"
+                    )))
+                );
+                assert_eq!(report.chunks, 0);
+                assert!(desk.screen.lock().unwrap().writes.is_empty());
+            } else {
+                assert_eq!(report.stop, None);
+            }
+        });
+    }
+}
+
 #[test]
 fn observer_absence_refuses_before_desktop_reads_or_writes() {
     let (report, desk) = picture(Screen::default(), None, |_| panic!("read without observer"));
@@ -916,6 +1058,53 @@ fn bounded_picture_restores_the_exact_original_window_once() {
     assert_eq!(desk.screen.lock().unwrap().writes, [TARGET, ORIGINAL]);
 }
 
+/// The proof that the target still runs the approved program comes before the
+/// window that is brought to the front is even chosen.
+#[test]
+fn windows_unproven_program_never_comes_to_the_front_and_gets_no_input() {
+    for proven in [true, false] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let desk = Arc::new(Desk {
+                screen: Mutex::default(),
+                start: crate::fronting_clock::now(),
+            });
+            let prove = |window: &u32| {
+                assert_eq!(*window, TARGET);
+                proven.then_some(()).ok_or(PackageCheckError::Unreadable)
+            };
+            let sent = std::cell::Cell::new(0);
+            let result = run(
+                Arc::clone(&desk),
+                || dispatch_process(Ok(TARGET), prove),
+                Some(Arc::new(Echo::default())),
+                BracketPlan {
+                    target_pid: desk.pid(&TARGET),
+                    units: 1,
+                    maximum_interval_ms: 300,
+                    maximum_seize_detection_latency_ms: 50,
+                },
+                &mut Hooks::default(),
+                &|| false,
+                Work::Dispatch(&mut |_, _| {
+                    sent.set(sent.get() + 1);
+                    Ok(UnitPosted {
+                        posts_returned: 1,
+                        generation_verifications: 1,
+                    })
+                }),
+            );
+            let writes = desk.screen.lock().unwrap().writes.clone();
+            if proven {
+                assert_eq!(result.unwrap().restore, RestoreStatus::Restored);
+                assert_eq!((writes, sent.get()), (vec![TARGET, ORIGINAL], 1));
+            } else {
+                assert!(matches!(result, Err(DriverError::Unsupported(_))));
+                assert_eq!((writes, sent.get()), (Vec::new(), 0));
+            }
+        });
+    }
+}
+
 #[test]
 fn activation_denial_never_runs_the_picture() {
     let (report, desk) = picture(
@@ -1121,6 +1310,7 @@ fn native_fronting_picture_interval_matches_win_event_clock() {
             picture: true,
             previous: Binding::read(original, None, soon()).expect("saved foreground binding"),
             check_limit: Duration::from_millis(BOUND),
+            app_shortcut: None,
         }),
         || Ok(bound),
         Some(Arc::new(Echo::default())),

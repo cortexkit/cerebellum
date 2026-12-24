@@ -296,6 +296,59 @@ async fn open_app_first_use_asks_and_granted_launch_does_not_activate() {
     assert_eq!(state.opens[0].window_timeout, Duration::from_secs(10));
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn open_app_asks_for_a_terminal_despite_a_lasting_yes() {
+    use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
+
+    const TERMINAL: &str = "com.mitchellh.ghostty";
+    let (planes, desk, _) = rig();
+    desk.state()
+        .installed
+        .apps
+        .push(installed("Ghostty", TERMINAL));
+    let store = planes.management.agent_grants();
+    let now = store.now_ms();
+    let requirement = desk
+        .state()
+        .signature
+        .as_ref()
+        .unwrap()
+        .designated_requirement
+        .clone();
+    for subject in [
+        GrantSubject::WholeComputer,
+        GrantSubject::App(TERMINAL.into()),
+    ] {
+        store
+            .upsert(
+                AgentGrant {
+                    id: String::new(),
+                    holder: GrantHolder::Head {
+                        agent_id: "test-project".into(),
+                    },
+                    subject,
+                    browser_target: None,
+                    machine_uuid: store.machine_uuid().unwrap().into(),
+                    granted_at_ms: now,
+                    expires_at_ms: None,
+                    card_ref: Some("card".into()),
+                    max_level: 4,
+                    hazards: vec![],
+                    team_id: None,
+                    designated_requirement: requirement.clone(),
+                },
+                now,
+            )
+            .unwrap();
+    }
+    for (target, asked) in [("Safari", 0), ("Ghostty", 1), ("Ghostty", 0)] {
+        let (reply, questions) = wire(&planes, "open_app", json!({"target":target})).await;
+        assert_eq!(questions, asked, "{target}: {reply}");
+        assert_eq!(reply["outcome"], "launched", "{target}: {reply}");
+    }
+}
+
 #[tokio::test]
 async fn open_app_unsigned_and_ad_hoc_bundles_refuse_before_consent() {
     let (planes, desk, _) = rig();
@@ -663,6 +716,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     assert_eq!(questions, 0);
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["installed_list"], "complete");
+    assert_eq!(reply["running_list"], "complete");
     assert_eq!(reply["truncated"], false);
     assert_eq!(reply["apps"][0]["running"], true);
     assert_eq!(reply["apps"][1]["name"], "Alpha");
@@ -676,6 +730,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     {
         let mut state = desk.state();
         state.installed.complete = false;
+        state.running_complete = false;
         state.installed.apps = (0..600)
             .rev()
             .map(|n| installed(&format!("App{n:03}"), &format!("com.app{n}")))
@@ -685,6 +740,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     assert_eq!(reply["apps"].as_array().unwrap().len(), 500);
     assert_eq!(reply["truncated"], true);
     assert_eq!(reply["installed_list"], "partial");
+    assert_eq!(reply["running_list"], "partial");
     assert_eq!(reply["apps"][1]["name"], "App000");
     assert_eq!(reply["apps"][499]["name"], "App498");
 }

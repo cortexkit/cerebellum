@@ -54,6 +54,10 @@ pub const LATE_RESULTS_CAPABILITY: &str = "late-results/v1";
 /// This module serves `session.turn_ended`, so the supervising module can tell it a
 /// head session's turn ended and that session's cursor badge should go.
 pub const SESSION_TURN_ENDED_CAPABILITY: &str = "session-turn-ended/v1";
+/// This module understands a vault that asks the person about a saved login
+/// itself. The vault starts doing so on its own only when every installed
+/// module that uses saved secrets declares this.
+pub const SECRET_USE_FLEET_CAPABILITY: &str = "secret-use-fleet/v1";
 
 pub(super) fn declare_permission_setup(manifest: &mut ModuleManifest, computer_admitted: bool) {
     if !crate::permission_setup::SETUP_BACKEND_AVAILABLE {
@@ -600,6 +604,7 @@ fn build_with_browser_config_and_provenance(
                 subc_protocol::peer::PEER_BUILD_CAPABILITY.to_string(),
                 LATE_RESULTS_CAPABILITY.to_string(),
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
+                SECRET_USE_FLEET_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_string(),
                 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]
@@ -1374,6 +1379,23 @@ mod tests {
             assert_eq!(
                 provides[scope + 1],
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY
+            );
+        }
+    }
+
+    /// The vault looks for this exact word before it starts asking the person
+    /// itself, with or without a configured browser.
+    #[test]
+    fn hello_manifest_declares_that_it_reads_the_vaults_own_questions() {
+        for browser_configured in [false, true] {
+            let manifest = build_with_browser_config("cerebellum", browser_configured);
+            let provides = &manifest.capabilities.as_ref().unwrap().provides;
+            assert_eq!(
+                provides
+                    .iter()
+                    .filter(|name| *name == "secret-use-fleet/v1")
+                    .count(),
+                1
             );
         }
     }

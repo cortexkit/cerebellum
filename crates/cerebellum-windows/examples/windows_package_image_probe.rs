@@ -220,10 +220,12 @@ mod probe {
         let folder = read("final_folder_name", held_folder.final_native_path())?;
         let held_program = read("open_program", open_native_file(&start))?;
         let program = read("final_program_name", held_program.final_native_path())?;
+        let fixed_volume = read("fixed_volume", held_program.fixed_local_volume())?;
         Some(ProgramNames {
             start,
             program,
             folder,
+            fixed_volume,
         })
     }
 

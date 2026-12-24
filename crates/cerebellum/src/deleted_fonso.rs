@@ -96,10 +96,15 @@ struct State {
     /// a browser. `None` before the first pass. Until one could, an earlier
     /// start may have left a browser of which nothing is known here.
     browsers_read: Option<bool>,
-    /// Whether the last pass got no answer to one of its questions, although
-    /// something is saved here for some Fonso. That one can have been deleted,
-    /// and perhaps no other change of the registry says so again.
+    /// Whether a question about one Fonso got no answer in the last pass, or
+    /// the list was incomplete while something is saved here. Such a Fonso can
+    /// have been deleted, and perhaps no other change of the registry says so
+    /// again.
     unanswered: bool,
+    /// Fonsos whose last question got no answer. In the next pass they are
+    /// asked after the others, and one that answers in any way leaves the set.
+    /// Kept only in memory: after a restart every Fonso is asked afresh.
+    silent: BTreeSet<String>,
     #[cfg(test)]
     before_removal: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -313,9 +318,17 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     // registry was restored from an older backup.
     let live = listed.live.iter();
     let live = live.filter(|agent| ended.has_ended(agent) || ended.file().is_settled(agent));
-    let to_ask: Vec<&String> = saved.chain(not_saved).chain(live).collect();
+    let list_complete = listed.complete;
+    let mut to_ask: Vec<&String> = saved.chain(not_saved).chain(live).collect();
+    {
+        // Those that gave no answer last time go last: two Fonsos that stay
+        // silent must not keep every other Fonso from being asked pass after
+        // pass. A stable sort keeps the order inside each group.
+        let state = ended.state();
+        to_ask.sort_by_key(|agent| state.silent.contains(agent.as_str()));
+    }
 
-    let mut unanswered = !listed.complete;
+    let mut questions = Questions::default();
     let mut gone = Vec::new();
     // Nothing is removed yet. A removal can take a while, and the permissions of
     // the other deleted Fonsos must not count for that long.
@@ -323,8 +336,11 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
         if *planes.drain_signal.borrow() {
             return;
         }
+        if questions.stopped() {
+            break;
+        }
         let fate = ask(planes, opener, agent).await;
-        unanswered |= fate == Fate::NoAnswer;
+        questions.note(fate);
         // One that the list has as live isn't plainly gone.
         if fate == Fate::Gone && !listed.live.contains(agent) {
             ended.state().unfinished.insert(agent.clone());
@@ -343,19 +359,51 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
             return;
         }
         // A wrong removal can't be undone, so the answer about exactly this Fonso
-        // must be a new one.
+        // must be a new one. Once the pass has stopped asking, an answer that got
+        // old waits for the next pass instead of holding up fresh ones.
         if answered_at.elapsed() > ANSWER_LASTS {
+            if questions.stopped() {
+                continue;
+            }
             let fate = ask(planes, opener, agent).await;
-            unanswered |= fate == Fate::NoAnswer;
+            questions.note(fate);
             if fate != Fate::Gone {
                 continue;
             }
         }
         remove(planes, agent).await;
     }
-    ended.state().unanswered = unanswered && something_saved;
+    // A question about one Fonso that went unanswered always calls for another
+    // pass: that Fonso can have been deleted, and perhaps no other change of the
+    // registry says so again. An incomplete list only calls for one while
+    // something is saved here, so a computer that uses nothing of this doesn't
+    // ask once an hour for ever.
+    ended.state().unanswered = questions.unanswered || (!list_complete && something_saved);
     // Last, because a large folder takes long and no permission depends on it.
     browser::finish_deletions(planes).await;
+}
+
+/// Counts the questions about one Fonso that went unanswered in one pass. Two
+/// in a row stop all further questions in that pass; a new pass starts over.
+#[derive(Default)]
+struct Questions {
+    unanswered: bool,
+    silent_in_a_row: usize,
+}
+
+impl Questions {
+    fn note(&mut self, fate: Fate) {
+        if fate == Fate::NoAnswer {
+            self.unanswered = true;
+            self.silent_in_a_row += 1;
+        } else {
+            self.silent_in_a_row = 0;
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.silent_in_a_row >= 2
+    }
 }
 
 /// Ask about exactly this Fonso, and keep in mind what the answer says. It is
@@ -365,6 +413,14 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
 async fn ask(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -> Fate {
     let fate = identity::fate(opener, agent).await;
     let ended = &planes.deleted_fonsos;
+    {
+        let mut state = ended.state();
+        if fate == Fate::NoAnswer {
+            state.silent.insert(agent.to_owned());
+        } else {
+            state.silent.remove(agent);
+        }
+    }
     match fate {
         Fate::Gone => crate::journal::off_worker(|| ended.remember(agent)),
         Fate::Live if ended.has_ended(agent) || ended.file().is_settled(agent) => {

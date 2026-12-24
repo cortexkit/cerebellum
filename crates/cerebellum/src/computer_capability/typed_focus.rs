@@ -28,13 +28,23 @@ use crate::terminal_arbiter::fronting_now;
 /// front after 8 to 46 ms, but twice in 20 Tabs only after 176 and 181 ms.
 /// Safari behind other windows names no focused element at all.
 ///
-/// Where a Tab stays in the text, as in TextEdit, or where the focus doesn't
-/// follow this Tab, as in Chrome and Electron, each Tab costs all of it.
+/// Where a Tab stays in the text, as in TextEdit, each Tab costs all of it. In a
+/// field of one line the text ends there: Chrome and Electron ignore this Tab,
+/// and a slower application could still move to a password field.
 pub(super) const FOCUS_MOVE_WAIT: Duration = Duration::from_millis(500);
 pub(super) const FOCUS_MOVE_POLL: Duration = Duration::from_millis(10);
 
 /// Why and where the text stopped, once it did.
 pub(super) type Stop = Arc<Mutex<Option<(FocusRefusal, TypedPart)>>>;
+
+#[derive(PartialEq)]
+enum Field {
+    Lines,
+    OneLine,
+    /// For example a cell of a table, where the same element can stay focused
+    /// although a Tab moved on.
+    Other,
+}
 
 pub(super) struct TypedFocus {
     pub(super) source: Arc<dyn AppStateSource>,
@@ -66,8 +76,8 @@ impl TypedFocus {
     }
 
     /// Take `element` for the field from now on, unless it is a secure one, and
-    /// say whether it is a text area.
-    fn enter(&mut self, element: &ElementHandle) -> Result<bool, FocusRefusal> {
+    /// say what kind of field it is.
+    fn enter(&mut self, element: &ElementHandle) -> Result<Field, FocusRefusal> {
         let facts = self
             .source
             .element_facts(element)
@@ -76,7 +86,11 @@ impl TypedFocus {
             return Err(FocusRefusal::Secure);
         }
         self.field = Some(element.clone());
-        Ok(facts.role.as_deref() == Some("AXTextArea"))
+        Ok(match facts.role.as_deref() {
+            Some("AXTextArea") => Field::Lines,
+            Some("AXTextField") => Field::OneLine,
+            _ => Field::Other,
+        })
     }
 
     /// Read where the focus is before a character that can move it. A secure
@@ -103,6 +117,7 @@ impl TypedFocus {
         let start = fronting_now();
         let end = start + FOCUS_MOVE_WAIT;
         let mut now = start;
+        let known_before = self.field.is_some();
         while !cancelled() {
             // An application that hangs costs no more than this wait.
             let focused = self.named(end);
@@ -114,14 +129,20 @@ impl TypedFocus {
                 if moved || (line_break && now == start) {
                     // A line break stays in a field with several lines, and long
                     // texts are full of them. A Tab leaves such a field on a page.
-                    let text_area = self.enter(element)?;
-                    if (moved && !first) || (line_break && text_area) {
+                    let field = self.enter(element)?;
+                    if (moved && !first) || (line_break && field == Field::Lines) {
                         return Ok(());
                     }
                 }
             }
             if now >= end {
-                if focused.is_none() {
+                if let Some(element) = &focused {
+                    // Still the field that the Tab should have left.
+                    let stayed = !line_break && known_before;
+                    if stayed && self.enter(element)? == Field::OneLine {
+                        return Err(FocusRefusal::TabStayed);
+                    }
+                } else {
                     // The application names no focused element, so look through
                     // all of it, as before the first character. Neither this nor
                     // the facts above notice a cancel before they end. Nothing

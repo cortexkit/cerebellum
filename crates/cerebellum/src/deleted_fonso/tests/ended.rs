@@ -172,6 +172,23 @@ async fn file_of_a_newer_version_stays_as_it_is() {
     assert_eq!(entorhinal.count("agent.resolve"), 1);
 }
 
+/// Staging refuses a build that doesn't know every format named in the floor. The
+/// last version without this list could then no longer be put back.
+#[tokio::test]
+async fn list_of_ended_fonsos_never_blocks_the_way_back() {
+    let home = Home::new().await;
+
+    sweep(&home.start(), &Entorhinal::with_gone(false)).await;
+
+    assert_eq!(remembered(&home), [GONE]);
+    let floor = fs::read(home.0.join("journal/format-floor.json")).unwrap();
+    let floor: Value = serde_json::from_slice(&floor).unwrap();
+    let floors = floor["floors"].as_object().unwrap();
+    // The other files that the removal wrote again did raise theirs.
+    assert!(!floors.is_empty(), "{floor}");
+    assert!(!floors.contains_key("ended-fonsos"), "{floor}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn list_alone_never_stops_a_living_fonso() {
     let home = Home::new().await;

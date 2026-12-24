@@ -15,7 +15,7 @@ use cerebellum_computer::platform::{MacOs26PlatformDriver, StartupProbeInput};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v43.json");
+const VOCABULARY: &str = include_str!("../../resources/computer_action_vocabulary-v44.json");
 const V33_ARTIFACT_SHA256: &str =
     "bec5b6cad004606960c684bafea3c7b219fc780cec9630158c29ff935833c849";
 const V34_ARTIFACT_SHA256: &str =
@@ -36,6 +36,8 @@ const V41_ARTIFACT_SHA256: &str =
     "5db799874283b2681065ff7cf61d3ee76c0837040888854e2903d618b79fe414";
 const V42_ARTIFACT_SHA256: &str =
     "f195675ac9c3deca805b9909c1123fe9a96c63801c36e5dc4ec8ed64967b6301";
+const V43_ARTIFACT_SHA256: &str =
+    "5d0eb182eeb0ca22d1aacd03693e3d29501cca7921ed879b1b38cd6caaae57fb";
 /// The digests of retained historical artifacts: operator-app refusal, image
 /// handles and terminal-keystroke result envelopes, respectively.
 const V30_ARTIFACT_SHA256: &str =
@@ -181,6 +183,8 @@ fn every_repository_vocabulary_mirror_names_the_current_revision() {
                 V41_ARTIFACT_SHA256
             } else if path.ends_with("v42.json") {
                 V42_ARTIFACT_SHA256
+            } else if path.ends_with("v43.json") {
+                V43_ARTIFACT_SHA256
             } else {
                 panic!("{path} is a vocabulary artifact with no pinned digest")
             };
@@ -292,6 +296,15 @@ fn historical_v42() -> Value {
     serde_json::from_slice(&bytes).expect("v42 is valid JSON")
 }
 
+fn historical_v43() -> Value {
+    let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+    let revision = historical_revision(43);
+    let bytes = std::fs::read(resources.join(format!("{}.json", revision.as_str().unwrap())))
+        .expect("read the historical v43 artifact");
+    assert_eq!(hex_digest(&bytes), V43_ARTIFACT_SHA256);
+    serde_json::from_slice(&bytes).expect("v43 is valid JSON")
+}
+
 #[test]
 fn v41_only_describes_the_session_restart_reason() {
     let previous = historical_v40();
@@ -329,7 +342,7 @@ fn v42_only_adds_optional_open_app_exit_confirmation() {
 #[test]
 fn v43_only_adds_the_unknown_focus_outcome_to_typing_and_keys() {
     let previous = historical_v42();
-    let mut current: Value = serde_json::from_str(VOCABULARY).unwrap();
+    let mut current = historical_v43();
     current["revision"] = previous["revision"].clone();
     let mut lists = 0;
     let mut remove = |outcome: &mut Value| {
@@ -355,6 +368,26 @@ fn v43_only_adds_the_unknown_focus_outcome_to_typing_and_keys() {
         }
     }
     assert_eq!(lists, 10, "both rows' shared list and each of their shapes");
+    assert_eq!(current, previous);
+}
+
+#[test]
+fn v44_only_says_whether_the_running_list_is_complete() {
+    let previous = historical_v43();
+    let mut current: Value = serde_json::from_str(VOCABULARY).unwrap();
+    current["revision"] = previous["revision"].clone();
+    let added = current["rows"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["capability_id"] == "computer.list_apps")
+        .unwrap()["result_schema"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("running_list")
+        .unwrap();
+    assert_eq!(added["type"], "string");
+    assert_eq!(added["enum"], json!(["complete", "partial"]));
     assert_eq!(current, previous);
 }
 
@@ -1038,7 +1071,9 @@ fn the_minted_artifact_is_the_generator_output_from_v12() {
         vocabulary_mint::v41_from_v40(&generated, historical_revision(41).as_str().unwrap());
     let generated =
         vocabulary_mint::v42_from_v41(&generated, historical_revision(42).as_str().unwrap());
-    let generated = vocabulary_mint::v43_from_v42(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
+    let generated =
+        vocabulary_mint::v43_from_v42(&generated, historical_revision(43).as_str().unwrap());
+    let generated = vocabulary_mint::v44_from_v43(&generated, COMPUTER_ACTION_VOCABULARY_REVISION);
     let bytes = canonical_json_bytes(&generated).unwrap();
     assert!(
         bytes == VOCABULARY.as_bytes(),
@@ -2291,7 +2326,7 @@ fn v33_only_adds_the_optional_development_diagnostic_to_results() {
 fn mint_current_vocabulary_artifact() {
     let resources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
     let revision = COMPUTER_ACTION_VOCABULARY_REVISION;
-    let generated = vocabulary_mint::v43_from_v42(&historical_v42(), revision);
+    let generated = vocabulary_mint::v44_from_v43(&historical_v43(), revision);
     let bytes = canonical_json_bytes(&generated).unwrap();
     std::fs::write(resources.join(format!("{revision}.json")), &bytes).unwrap();
     let source_lock = resources.join("../../cerebellum/resources/implementation-source-lock.json");

@@ -2351,6 +2351,17 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_running_list_says_that_an_app_may_be_missing() {
+        let result = decoded(
+            json!({"outcome":"completed", "apps":[], "truncated":false, "running_list":"partial", "installed_list":"complete"}),
+        );
+        assert_eq!(
+            texts(&result)[1],
+            "Not every running app could be identified, so an app that isn't listed may still be running."
+        );
+    }
+
+    #[test]
     fn name_refusals_list_candidates_by_name() {
         let result = decoded(
             json!({"outcome":"no_running_app_named", "target":"Magic", "remedy":"list_apps shows the running applications"}),
@@ -2597,10 +2608,10 @@ mod tests {
             (
                 refusal(
                     "consent_unavailable",
-                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
-                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"}),
+                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
+                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"}),
                 ),
-                vec!["Consent unavailable.", "Reason: Cingulate does not advertise secret-use-approval/v1."],
+                vec!["Consent unavailable.", "Reason: this version of Approvals can't ask about saved logins."],
             ),
             (
                 screenshot_refused,

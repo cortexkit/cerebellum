@@ -596,6 +596,11 @@ impl NativeObserver {
     }
 
     #[cfg(test)]
+    pub(super) fn only_watches_for_test(&self) -> bool {
+        self.record.only_watching.load(Acquire)
+    }
+
+    #[cfg(test)]
     pub(super) fn moved_pointer_probe_for_test(posts: Arc<AtomicUsize>) -> Arc<Self> {
         Self::probe_for_test(ProbeFixture {
             posts,
@@ -689,6 +694,12 @@ impl NativeObserver {
     /// Only a sequence that sent nothing else records its marker afterwards.
     fn clear_idle_history(&self) {
         lock_idle(&self.user_idle).clear_carry();
+    }
+
+    /// The sequence is over: from here on the person's input passes, and is only
+    /// noticed.
+    pub(super) fn only_watch(&self) {
+        self.record.only_watching.store(true, Release);
     }
 
     pub(super) fn held(&self) -> bool {
@@ -931,7 +942,7 @@ impl Observer for NativeObserver {
         // can stay for seconds after a failed return, and a keyboard that seems
         // dead for that long is worse. Letters that the hooks keep back are lost
         // in any case.
-        self.record.only_watching.store(true, Release);
+        self.only_watch();
         let alone = !self.lost() && !self.person() && !self.touched();
         let (last_input, now) = self.ticks();
         Some(self.trail().tail_evidence(alone, last_input, now))

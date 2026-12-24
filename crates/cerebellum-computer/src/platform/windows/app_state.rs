@@ -75,7 +75,8 @@ fn instances_for_principal(
         .filter(|app| &app.identity.principal == principal)
     {
         // Do not mistake a blocked instance for an absent one or make its sibling unique.
-        if blocked(&app.identity) || script_host(&app.identity.image_path) {
+        if blocked(&app.identity) || script_host(&app.identity.image_path, &app.identity.principal)
+        {
             return Err(AppStateReadError::Unreadable);
         }
         instances.push(RunningAppInstance {
@@ -240,8 +241,10 @@ pub(super) fn input_focus(
         let native =
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
         let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
-        let element = scope.focused(native.focus)?.ok_or(ReadError::Unreadable)?;
-        let found = scope.find(&element_token(&element)?.key)?;
+        let element = scope.focus_for_input(native.focus.ok_or(ReadError::Unreadable)?)?;
+        let found = scope
+            .find(&element_token(&element)?.key)
+            .map_err(uia::too_deep_to_prove)?;
         let caret = scope.input_selection(&found, caret_limit)?;
         scope.confirm()?;
         if cerebellum_windows::gui_thread_windows(thread)
@@ -286,7 +289,9 @@ pub(super) fn pointer_safe(
         let active = active_window(&reading)?;
         if let Some((window, native)) = active {
             let focused_scope = UiWindow::new(uia, process, pid, generation, window, end)?;
-            if let Some(element) = focused_scope.focused(native.focus)? {
+            // Without a focus in the window there is no field to protect.
+            if let Some(hwnd) = native.focus {
+                let element = focused_scope.focus_for_input(hwnd)?;
                 let found = focused_scope.find(&element_token(&element)?.key)?;
                 if !focused_scope.safe_path(&found)? {
                     return Err(ReadError::Unsupported);
@@ -485,7 +490,7 @@ impl WindowsAppStateSource {
                     let focus = active.filter(|_| is_active).and_then(|(_, info)| {
                         cerebellum_windows::desk_step!(
                             "uia.focus.tree_resolution",
-                            scope.focused(info.focus)
+                            scope.focus_or_window(info.focus)
                         )
                         .ok()
                         .flatten()
@@ -580,9 +585,21 @@ fn unreadable_children(root: &RawElement) -> usize {
     root.unreadable_children + root.children.iter().map(unreadable_children).sum::<usize>()
 }
 
+/// Which focus [`focused_mark`] reads beside the window.
+#[derive(Clone, Copy)]
+enum MarkFocus {
+    /// None at all.
+    WindowOnly,
+    /// The element that would get keys. Without a proven one it is an error.
+    ForInput,
+    /// The element, or its window when it can't be proven. It only shows whether
+    /// the focus moved and must never decide where input goes.
+    OrWindow,
+}
+
 fn focused_mark(
     target: &ProcessGrant,
-    read_focus: bool,
+    read_focus: MarkFocus,
     end: Instant,
 ) -> ReadResult<Option<(WindowMark, Option<ElementHandle>)>> {
     let (pid, generation) = (target.pid, grant_generation(target)?);
@@ -596,10 +613,13 @@ fn focused_mark(
             handle: ui.node(ui.root())?.handle(),
             title: Some(active.root.title.clone()).filter(|title| !title.is_empty()),
         };
-        let focus = if read_focus {
-            ui.focused(info.focus)?
-        } else {
-            None
+        let focus = match read_focus {
+            MarkFocus::WindowOnly => None,
+            MarkFocus::ForInput => info
+                .focus
+                .map(|hwnd| ui.focus_for_input(hwnd))
+                .transpose()?,
+            MarkFocus::OrWindow => ui.focus_or_window(info.focus)?,
         };
         let now = active_window(&windows)?;
         if !now.is_some_and(|(window, current)| {
@@ -750,14 +770,27 @@ impl AppStateSource for WindowsAppStateSource {
         &self,
         target: &ProcessGrant,
     ) -> Result<Option<WindowMark>, ElementActionError> {
-        Ok(focused_mark(target, false, read_deadline())?.map(|(window, _)| window))
+        Ok(focused_mark(target, MarkFocus::WindowOnly, read_deadline())?.map(|(window, _)| window))
     }
 
     fn focused_element(
         &self,
         target: &ProcessGrant,
     ) -> Result<Option<ElementHandle>, ElementActionError> {
-        Ok(focused_mark(target, true, read_deadline())?.and_then(|(_, focus)| focus))
+        Ok(
+            focused_mark(target, MarkFocus::ForInput, read_deadline())?
+                .and_then(|(_, focus)| focus),
+        )
+    }
+
+    fn focused_element_or_window(
+        &self,
+        target: &ProcessGrant,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        Ok(
+            focused_mark(target, MarkFocus::OrWindow, read_deadline())?
+                .and_then(|(_, focus)| focus),
+        )
     }
 
     fn text_value(&self, element: &ElementHandle) -> Result<Option<String>, ElementActionError> {
@@ -904,12 +937,17 @@ impl AppStateSource for WindowsAppStateSource {
     }
 
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {
-        let inventory = running_list(Instant::now() + IDENTITY_BOUND)
+        self.listed_running_apps().map(|listed| listed.apps)
+    }
+
+    fn listed_running_apps(&self) -> Result<RunningApps, AppStateReadError> {
+        let (inventory, complete) = running_list(Instant::now() + IDENTITY_BOUND)
             .map_err(|_| AppStateReadError::Unreadable)?;
-        Ok(inventory
+        let apps = inventory
             .into_iter()
             .filter(|(_, identity, _)| {
-                !(self.app_blocked)(identity) && !script_host(&identity.image_path)
+                !(self.app_blocked)(identity)
+                    && !script_host(&identity.image_path, &identity.principal)
             })
             .map(|(pid, identity, frontmost)| RunningApp {
                 name: identity.display_name,
@@ -917,7 +955,8 @@ impl AppStateSource for WindowsAppStateSource {
                 pid,
                 frontmost,
             })
-            .collect())
+            .collect();
+        Ok(RunningApps { apps, complete })
     }
 
     fn running_app_instances(

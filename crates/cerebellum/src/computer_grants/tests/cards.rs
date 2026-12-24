@@ -634,6 +634,71 @@ async fn safety_level_device_check_is_sent_on_app_and_takeover_cards_and_never_d
 }
 
 #[tokio::test]
+async fn app_and_takeover_cards_leave_the_device_check_to_approvals_when_it_decides() {
+    for (need, choice) in [
+        (approval_fixture_app(false), ALLOW_30M),
+        (GrantNeed::Takeover, COMPUTER_30M),
+    ] {
+        let mut plain = None;
+        for (approvals_decides, setting, member) in [
+            (false, false, None),
+            (false, true, Some("require_presence")),
+            (true, false, Some("everyday")),
+            (true, true, Some("everyday")),
+        ] {
+            let service = CardService::new();
+            service.enable_card_picks();
+            if approvals_decides {
+                service.enable_card_check_setting();
+            }
+            let mut consent = context(TestCarrier::new(&service));
+            consent.approvals.device_check = setting;
+            let card =
+                approve_settings_fixture_card(&service, &grants(), &need, &consent, choice).await;
+            let mut expected = plain.get_or_insert_with(|| card.clone()).clone();
+            if let Some(member) = member {
+                expected[member] = json!(true);
+            } else {
+                assert!(card.get("everyday").is_none(), "{card}");
+                assert!(card.get("require_presence").is_none(), "{card}");
+            }
+            assert_eq!(card, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn our_device_check_setting_separates_open_app_cards_only_while_approvals_cannot_decide() {
+    for approvals_decides in [false, true] {
+        let service = CardService::new();
+        service.enable_card_picks();
+        if approvals_decides {
+            service.enable_card_check_setting();
+        }
+        let grants = grants();
+        let need = approval_fixture_app(false);
+        let carrier = TestCarrier::new(&service);
+        let ask = |setting| {
+            let (grants, need) = (grants.clone(), need.clone());
+            let mut consent = context(carrier.clone()).with_park_limit(Duration::from_millis(5));
+            consent.approvals.device_check = setting;
+            async move {
+                match grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await
+                {
+                    Err(ConsentRefusal::Pending { ask_id }) => ask_id,
+                    other => panic!("expected an open card, got {:?}", other.err()),
+                }
+            }
+        };
+        let first = ask(false).await;
+        let second = ask(true).await;
+        assert_eq!(first == second, approvals_decides);
+    }
+}
+
+#[tokio::test]
 async fn non_process_bound_app_cards_keep_their_pinned_bytes() {
     let golden =
         include_str!("../../../tests/fixtures/cingulate-consent-cards-v1/app-control.json");
@@ -913,6 +978,34 @@ async fn writable_app_approval_only_covers_the_exact_running_process() {
     grants.revoke_process_scopes(|scope| Some(scope) == consent.caller.scope.as_ref());
     assert!(!new_admission.commit());
     assert!(!grants.holds(&consent.caller, &need));
+}
+
+/// The files of a runtime such as `node.exe` can't be changed by other programs,
+/// so its card doesn't say that they can.
+#[test]
+fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
+    struct Runtime;
+    impl AppCode for Runtime {
+        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+            SignedByFixtureTeam.identity()
+        }
+        fn satisfies(&self, _: &str) -> Result<bool, AppIdentityUnreadable> {
+            Ok(false)
+        }
+        fn process_approval_reason(&self) -> ProcessApprovalReason {
+            ProcessApprovalReason::SharedRuntime
+        }
+    }
+    let need = GrantNeed::App {
+        bundle_identity: "node.exe".into(),
+        display_name: "Node.js".into(),
+        code: Arc::new(Runtime),
+    };
+    let choices = [process_approval::ALLOW_RUNNING_APP, DENY];
+    let card = question_body(&need, &choices, false, None);
+    let option = &card["params"]["options"][0];
+    assert_eq!(option["label"], "Allow until the app closes");
+    assert_eq!(option["detail"], "Different apps can run in this program");
 }
 
 pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";
