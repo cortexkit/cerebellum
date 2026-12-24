@@ -396,12 +396,15 @@ fn text_that_the_person_cannot_see_is_refused() {
         "क\u{200d} ष",
         "٣\u{200d} م",
         "a\u{200d}. b",
+        // Behind an Arabic letter, but the word goes on in another script.
+        "م\u{200d}x",
         "ه\u{200d}\u{200d}.",
         // Two places for a line break, or one beside something else.
         "สวัสดี\u{200b}\u{200b}ครับ",
         "สวัสดี\u{200b} ครับ",
         "สวัสดี\u{200b}",
         "สวัสดี\u{200b}x",
+        "x\u{200b}ครับ",
         "๑\u{200b}ครับ",
         "日\u{200b}本",
         // The parts of a flag that aren't a flag, one letter in capitals, the
