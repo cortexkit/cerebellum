@@ -57,6 +57,11 @@ pub const ORIGINAL_ANSWERED: &str = "This email was answered while the person lo
 pub const ORIGINAL_ANSWER_UNKNOWN: &str = "Alfonso can't tell any more whether this email was already answered. Nothing was sent. If your reply is still needed, send it again: the person then gets a new card.";
 /// The note that a reply was sent has to be saved before it leaves.
 pub const REPLY_NOT_NOTED: &str = "Nothing was sent, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
+/// Mail has a setting that puts the text of a reply below the whole original.
+pub const REPLY_BELOW_ORIGINAL: &str = "Nothing was sent. Apple Mail would put the reply below the original email. Ask the person to switch on “Place signature above quoted text” in Mail's settings, under Signatures. Then try again.";
+/// The draft that shows where the text stands didn't come or couldn't be read.
+pub const REPLY_NOT_CHECKED: &str =
+    "Nothing was sent. Alfonso couldn't check how Apple Mail wrote the reply. Try again later.";
 /// Follows one of the texts above once Mail began the reply.
 pub const DRAFT_MAY_BE_LEFT: &str = "A draft of it may be in Drafts in Apple Mail.";
 

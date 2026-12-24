@@ -19,7 +19,7 @@ use crate::{
 
 use super::{
     kind::Kind, text::CLEAN_UP_TIMEOUT, Adapter, Command, Context, MailDraft, Outcome, Refusal,
-    Sender, Work, ADAPTER_BUDGET,
+    Sender, Work,
 };
 
 /// An automation waits about 25 s for a call.
@@ -95,6 +95,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
     const BEFORE_MAKE: Duration = A::ACCOUNTS_TIMEOUT
         .saturating_add(LONGEST_CHECK)
         .saturating_add(CLEAN_UP_TIMEOUT)
+        .saturating_add(K::BEFORE_MAKE_TIMEOUT)
         .saturating_add(K::LOOK_AGAIN_TIMEOUT);
 
     /// Whether this call can go on although Mail is at its limit, because the
@@ -119,7 +120,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         }
         self.runs_seen = runs;
         self.adapter.rebind();
-        self.budget.remaining = ADAPTER_BUDGET;
+        self.budget.remaining = Self::BUDGET;
         sender.check(&self.reread_accounts()?)
     }
 

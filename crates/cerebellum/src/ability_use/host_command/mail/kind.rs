@@ -6,7 +6,7 @@ use std::{future::Future, time::Duration};
 
 use tokio::time::Instant;
 
-use super::{send::Card, Adapter, Context, MailDraft, MailError, Refusal, Window};
+use super::{send::Card, Adapter, Budget, Context, MailDraft, MailError, Refusal, Window};
 
 /// Every method here has the answer for a new email. Another kind says only
 /// where it differs.
@@ -18,6 +18,24 @@ pub(super) trait Kind: Send + Sync + 'static {
     const ALLOWS_COUNT: bool = true;
     /// How long one [`Self::look_again`] may take.
     const LOOK_AGAIN_TIMEOUT: Duration = Duration::ZERO;
+    /// Event time for [`Self::before_make`] and for [`Self::check_saved`].
+    const BEFORE_MAKE_TIMEOUT: Duration = Duration::ZERO;
+    const CHECK_SAVED_TIMEOUT: Duration = Duration::ZERO;
+    /// Both together. The command gets this on top of the event time that every
+    /// email has, so nothing else has less.
+    const OWN_EVENTS_TIMEOUT: Duration =
+        Self::BEFORE_MAKE_TIMEOUT.saturating_add(Self::CHECK_SAVED_TIMEOUT);
+
+    /// Read what [`Self::check_saved`] needs to know from before the message.
+    /// `check` says whether anything may still be made.
+    fn before_make<A: Adapter>(
+        &mut self,
+        _mail: &mut A,
+        _budget: &mut Budget,
+        _check: &impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        Ok(())
+    }
 
     fn make<A: Adapter>(
         &self,
@@ -25,6 +43,19 @@ pub(super) trait Kind: Send + Sync + 'static {
         time: &mut Window,
     ) -> Result<A::Message, MailError> {
         adapter.make(time)
+    }
+
+    /// Look at what Mail saved of the finished message with this `text`, before
+    /// the commit. `left` is the time that the command has for it.
+    fn check_saved<A: Adapter>(
+        &self,
+        _mail: &mut A,
+        _budget: &mut Budget,
+        _left: Duration,
+        _text: &str,
+        _check: &impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        Ok(())
     }
 
     fn card(&self) -> Card {

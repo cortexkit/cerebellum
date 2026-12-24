@@ -14,6 +14,9 @@ server_pid=
 mail_checked=no
 mail_started_here=no
 account_asked=no
+# Arguments for each start of Mail. A script that needs some sets them after it has
+# sourced this file.
+mail_arguments=()
 
 refuse() {
   printf 'REFUSED: %s\n' "$*" >&2
@@ -142,11 +145,12 @@ end_mail() {
 # With `fresh`, Mail doesn't open the windows again that it had when it ended.
 open_mail() {
   mail_runs || mail_started_here=yes
-  if [ "${1:-}" = fresh ]; then
-    open -g -F -b com.apple.mail || stop "Mail could not be opened"
-  else
-    open -g -b com.apple.mail || stop "Mail could not be opened"
+  local options=(-g -b com.apple.mail)
+  [ "${1:-}" != fresh ] || options+=(-F)
+  if [ "${#mail_arguments[@]}" -gt 0 ]; then
+    options+=(--args "${mail_arguments[@]}")
   fi
+  open "${options[@]}" || stop "Mail could not be opened"
   local tries=0
   until mail_runs; do
     tries=$((tries + 1))

@@ -61,6 +61,7 @@ class ScriptTest(test_mail_answers.ScriptTest):
     test_the_script_takes_right_replies_through_every_case = None
     test_a_case_that_ends_early_is_not_measured_and_fails_the_run = None
     test_a_run_that_stops_early_still_ends_with_the_table = None
+    test_signatures_below_the_original_are_an_argument_of_each_start_of_mail = None
 
     def setUp(self):
         super().setUp()

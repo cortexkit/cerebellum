@@ -7,9 +7,13 @@
 # in Mail, as `run-mail-speed.sh --keep-account` leaves it, and mail_inbox_probe must
 # already be allowed to control Mail.
 #
-# Usage: ./run-mail-answers.sh [--remove-account]
+# Usage: ./run-mail-answers.sh [--signature-below] [--remove-account]
 #
-#   --remove-account  remove the made-up account afterwards; without this it stays
+#   --signature-below  start Mail as if its setting "Place signature above quoted text"
+#                      were off. That holds for this run only and changes no setting.
+#                      Mail then puts each reply below the original, so a case passes
+#                      when messages.reply refused it and nothing was sent
+#   --remove-account   remove the made-up account afterwards; without this it stays
 #
 # It takes about 10 minutes and ends after 40 in any case. It ends with a table of all
 # cases, and with status 0 only if every case passed. A case that could not be measured
@@ -32,11 +36,17 @@ loaded=no
 count=0
 table_printed=no
 watchdog=
+# The option for the judge.
+below=()
 # shellcheck source=mail-kit.sh
 source "$kit/mail-kit.sh" || exit 2
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --signature-below)
+      below=(--signature-below)
+      mail_arguments=(-SignaturePlacedAboveQuotedText NO)
+      ;;
     --remove-account) keep_account=no ;;
     *) refuse "unknown option $1" ;;
   esac
@@ -127,7 +137,8 @@ print_table() {
     printf '\nWhat the server got\n-------------------\n\n'
     judge mails
   } >>"$report"
-  judge table >"$scratch/table"
+  # In macOS's bash an empty list counts as unset.
+  judge table ${below[@]+"${below[@]}"} >"$scratch/table"
   result=$?
   {
     printf '\nmessages.reply in Apple Mail, on macOS %s\n\n' "$(sw_vers -productVersion)"
@@ -150,6 +161,7 @@ before_cleanup() {
 
 progress "Results go to $report"
 note "messages.reply with the real Mail, started $(date '+%Y-%m-%d %H:%M'). Made-up mail only."
+[ "${#below[@]}" = 0 ] || note "Mail puts signatures below the quoted text in this run."
 start_watchdog
 start_server 0
 open_mail

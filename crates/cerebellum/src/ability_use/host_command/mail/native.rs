@@ -141,6 +141,18 @@ impl Adapter for Native {
         time.native(|window| process.reply(window, original))
     }
 
+    #[cfg(mail_address_reviewed)]
+    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.draft_numbers(window))
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
+        let process = self.process(time)?;
+        time.native(|window| process.draft_content(window, number))
+    }
+
     fn set(
         &mut self,
         time: &mut Window,

@@ -16,6 +16,7 @@ use crate::{
 mod changes;
 mod memory;
 mod order;
+mod place;
 mod refusals;
 mod samples;
 
@@ -240,9 +241,21 @@ async fn receive(outgoing: &mut mpsc::Receiver<Frame>) -> Value {
 
 /// All steps in Mail until the reply is complete, after the accounts were read.
 fn built() -> Vec<Step> {
-    let mut steps = vec![ListSignatures, MakeReply, SetSender, SetSubject];
+    let mut steps = vec![
+        ListSignatures,
+        DraftsBefore,
+        MakeReply,
+        SetSender,
+        SetSubject,
+    ];
     steps.extend(TEXT);
-    steps.extend([ReadBack, ReReadAccounts, SaveBeforeSend]);
+    steps.extend([
+        ReadBack,
+        ReReadAccounts,
+        SaveBeforeSend,
+        DraftsAfter,
+        ReadDraft,
+    ]);
     steps
 }
 

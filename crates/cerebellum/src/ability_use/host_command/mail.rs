@@ -13,6 +13,8 @@ mod kind;
 mod native;
 #[cfg(target_os = "macos")]
 mod native_restart;
+#[cfg(mail_address_reviewed)]
+mod place;
 #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
 mod removal;
 #[cfg(mail_address_reviewed)]
@@ -446,6 +448,13 @@ trait Adapter: Send + 'static {
     /// its recipient, and a sender and a subject of its own.
     #[cfg(mail_address_reviewed)]
     fn reply(&mut self, time: &mut Window, original: u64) -> Result<Self::Message, MailError>;
+    /// Mail's number of every message in the drafts of all accounts.
+    #[cfg(mail_address_reviewed)]
+    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError>;
+    /// The text that the draft with this number shows, with the original email
+    /// that Mail quotes in a reply.
+    #[cfg(mail_address_reviewed)]
+    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError>;
     fn set(
         &mut self,
         time: &mut Window,
@@ -604,6 +613,9 @@ impl<A: Adapter> Work<A> {
 }
 
 impl<A: Adapter, K: Kind> Work<A, K> {
+    /// The event time for one command.
+    const BUDGET: Duration = ADAPTER_BUDGET.saturating_add(K::OWN_EVENTS_TIMEOUT);
+
     fn of_kind(
         kind: K,
         adapter: A,
@@ -617,7 +629,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             adapter,
             budget: Budget {
                 deadline,
-                remaining: ADAPTER_BUDGET,
+                remaining: Self::BUDGET,
             },
             draft,
             command,
@@ -732,6 +744,8 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         check_before_make()?;
         self.check_time_for_make()?;
         self.delete_leftovers(&check_before_make)?;
+        self.kind
+            .before_make(&mut self.adapter, &mut self.budget, &check_before_make)?;
         check_before_make()?;
         self.check_time_for_make()?;
         let made = self

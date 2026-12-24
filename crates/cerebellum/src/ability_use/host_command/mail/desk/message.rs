@@ -113,6 +113,18 @@ impl Adapter for Logged {
         self.log("reply", time, |mail, time| mail.reply(time, original))
     }
 
+    #[cfg(mail_address_reviewed)]
+    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
+        self.log("list the drafts", time, |mail, time| mail.drafts(time))
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
+        self.log("read a new draft", time, |mail, time| {
+            mail.draft_text(time, number)
+        })
+    }
+
     fn set(
         &mut self,
         time: &mut Window,

@@ -22,6 +22,14 @@ pub(crate) enum Step {
     /// Make the reply to a received mail.
     #[cfg(mail_address_reviewed)]
     MakeReply,
+    /// List the drafts before a reply is made.
+    #[cfg(mail_address_reviewed)]
+    DraftsBefore,
+    /// List them again after its Save.
+    #[cfg(mail_address_reviewed)]
+    DraftsAfter,
+    #[cfg(mail_address_reviewed)]
+    ReadDraft,
     SetSender,
     SetSubject,
     AddTo,
@@ -65,7 +73,7 @@ impl Step {
     /// Whether the event names the outgoing message.
     pub(crate) fn names_the_message(self) -> bool {
         #[cfg(mail_address_reviewed)]
-        if self == MakeReply {
+        if matches!(self, MakeReply | DraftsBefore | DraftsAfter | ReadDraft) {
             return false;
         }
         !matches!(
@@ -120,6 +128,9 @@ pub(crate) enum Change {
     /// Mail keeps the sender it chose itself, without an error.
     #[cfg(mail_address_reviewed)]
     KeepsSender,
+    /// Mail saves the message without making a draft.
+    #[cfg(mail_address_reviewed)]
+    NoDraft,
     SenderDisplayName,
     LostReply,
     /// The native call gave up waiting for Mail.
@@ -175,6 +186,15 @@ pub(crate) struct Fake {
     /// The number of each received mail that a reply was made to.
     #[cfg(mail_address_reviewed)]
     replied_to: Arc<Mutex<Vec<u64>>>,
+    /// Mail's drafts, each with its number and what it shows.
+    #[cfg(mail_address_reviewed)]
+    drafts: Arc<Mutex<Vec<(i32, String)>>>,
+    #[cfg(mail_address_reviewed)]
+    drafts_made: Arc<AtomicUsize>,
+    /// The person turned off "Place signature above quoted text", so Mail puts
+    /// the text of a reply below the original.
+    #[cfg(mail_address_reviewed)]
+    pub(crate) signature_below: bool,
     /// Another address that the enabled account lists, and who wrote the mail
     /// that is answered if it isn't [`WRITER`].
     #[cfg(mail_address_reviewed)]
@@ -215,6 +235,22 @@ impl Fake {
     #[cfg(all(test, mail_address_reviewed))]
     pub(crate) fn replied_to(&self) -> Vec<u64> {
         self.replied_to.lock().unwrap().clone()
+    }
+
+    /// A draft of the person's, of another device or of ours.
+    #[cfg(mail_address_reviewed)]
+    pub(crate) fn add_draft(&self, content: impl Into<String>) {
+        let number = self.drafts_made.fetch_add(1, Ordering::SeqCst) + 1;
+        let draft = (i32::try_from(number).unwrap(), content.into());
+        self.drafts.lock().unwrap().push(draft);
+    }
+
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn remove_draft(&self, content: &str) {
+        self.drafts
+            .lock()
+            .unwrap()
+            .retain(|(_, other)| other != content);
     }
 
     #[cfg(test)]
@@ -463,6 +499,20 @@ async fn the_wait_for_the_permissions_leaves_the_last_event_the_whole_time() {
     }
 }
 
+/// The questions about a reply's draft come on top of what every email has, so
+/// neither the Send nor anything before it has less time.
+#[cfg(all(test, mail_address_reviewed))]
+#[test]
+fn the_check_of_a_replys_draft_takes_no_time_from_anything_else() {
+    use super::{reply::Reply, send::reserve};
+
+    let spare = |budget: Duration, reserve| budget.checked_sub(reserve).unwrap();
+    let email = spare(ADAPTER_BUDGET, reserve::<Driver, NewEmail>(0));
+    let budget = Work::<Driver, Reply>::BUDGET;
+    assert_eq!(budget, Duration::from_secs(35));
+    assert_eq!(spare(budget, reserve::<Driver, Reply>(0)), email);
+}
+
 #[cfg(test)]
 pub(crate) fn check_single_mark() -> TestAdapter {
     Arc::new(|context, _| {
@@ -503,7 +553,13 @@ struct Driver {
     accounts: usize,
     lists: usize,
     names: usize,
+    #[cfg(mail_address_reviewed)]
+    listed_drafts: bool,
 }
+
+/// What Mail quotes in the draft of a reply.
+#[cfg(mail_address_reviewed)]
+pub(crate) const QUOTE: &str = "On Monday, Wera Writer wrote:\n\nPrivate question";
 
 /// Who wrote the received mail that a reply in a test answers.
 #[cfg(mail_address_reviewed)]
@@ -516,6 +572,9 @@ pub(crate) const OTHER_CALLS_SIGNATURE: &str =
 struct Message {
     id: usize,
     signature: Option<String>,
+    /// The text of the signature that it got.
+    #[cfg(mail_address_reviewed)]
+    text: String,
     data: super::ReadBack,
 }
 
@@ -528,6 +587,8 @@ impl Driver {
             accounts: 0,
             lists: 0,
             names: 0,
+            #[cfg(mail_address_reviewed)]
+            listed_drafts: false,
         }
     }
 
@@ -684,6 +745,8 @@ impl Adapter for Driver {
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
             signature: self.chosen_signature(),
+            #[cfg(mail_address_reviewed)]
+            text: String::new(),
             data: super::ReadBack {
                 sender: String::new(),
                 to: Vec::new(),
@@ -704,6 +767,7 @@ impl Adapter for Driver {
         Ok(Message {
             id: self.fake.ids.fetch_add(1, Ordering::SeqCst),
             signature: self.chosen_signature(),
+            text: String::new(),
             data: super::ReadBack {
                 sender: "chosen-by-mail@example.net".into(),
                 to: vec![writer.unwrap_or(WRITER).into()],
@@ -714,6 +778,25 @@ impl Adapter for Driver {
                 content: None,
             },
         })
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
+        let again = std::mem::replace(&mut self.listed_drafts, true);
+        let step = if again { DraftsAfter } else { DraftsBefore };
+        failure(self.event(step, time, None)?)?;
+        let drafts = self.fake.drafts.lock().unwrap();
+        Ok(drafts.iter().map(|(number, _)| *number).collect())
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
+        failure(self.event(ReadDraft, time, None)?)?;
+        let drafts = self.fake.drafts.lock().unwrap();
+        let found = drafts.iter().find(|(other, _)| *other == number);
+        found
+            .map(|(_, content)| content.clone())
+            .ok_or(MailError::ObjectGone)
     }
 
     fn set(
@@ -814,6 +897,8 @@ impl Adapter for Driver {
         let change = self.event(SetSignature, time, Some(target.id))?;
         if done(change) {
             let text = self.stored_text(name)?;
+            #[cfg(mail_address_reviewed)]
+            target.text.clone_from(&text);
             self.fake.texts.lock().unwrap().push(text);
             target.signature = Some(name.into());
         }
@@ -846,7 +931,20 @@ impl Adapter for Driver {
         time: &mut Window,
         target: &mut Message,
     ) -> Result<(), MailError> {
-        failure(self.event(SaveBeforeSend, time, Some(target.id))?)
+        let change = self.event(SaveBeforeSend, time, Some(target.id))?;
+        #[cfg(mail_address_reviewed)]
+        if done(change) && !matches!(change, Some(Change::NoDraft)) {
+            // Mail shows the spaces and blank lines of a signature in its own way.
+            let text = target.text.replace(' ', "\u{a0}").replace('\n', "\r\n");
+            let reply = target.data.content.is_none();
+            self.fake
+                .add_draft(match (reply, self.fake.signature_below) {
+                    (false, _) => text,
+                    (true, false) => format!("{text}\n{QUOTE}"),
+                    (true, true) => format!("{QUOTE}\n{text}"),
+                });
+        }
+        failure(change)
     }
 
     fn read_back(
