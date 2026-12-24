@@ -61,7 +61,7 @@ impl AgentGrants {
     /// Whether the agent's rows were removed because it no longer exists.
     #[cfg(any(windows, test))]
     pub(crate) fn has_ended(&self, agent: &str) -> bool {
-        lock(&self.ended).contains(agent)
+        self.ended.contains(agent)
     }
 
     /// Whether `next` has a new row for an agent that no longer exists.
