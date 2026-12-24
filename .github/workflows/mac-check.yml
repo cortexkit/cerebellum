@@ -1,0 +1,45 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-launch-26"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-launch-26
+  cancel-in-progress: true
+jobs:
+  check:
+    name: launch-26
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "6ae77eada5b1a143adb462ff7ce2e2a54ffd1988"
+          set +e; mkdir -p out; exec > >(tee out/run.log) 2>&1; sw_vers -productVersion; uname -m
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version; lipo -archs "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          lipo -archs /bin/zsh; cp /bin/zsh /tmp/zcopy; codesign --force --sign - --identifier ckdev.barred-shell /tmp/zcopy; lipo -archs /tmp/zcopy
+          for a in x86_64 arm64e arm64; do echo "-- $a"; codesign -dvvv --arch $a /tmp/zcopy 2>&1 | grep -i "format\|CDHash\|flags\|Candidate"; done
+          /tmp/zcopy -c 'sleep 8' & sleep 1; p=$!; echo "running:"; codesign -dvvv $p 2>&1 | grep -i "format\|CDHash\|flags"; ps -o arch= -p $p 2>/dev/null; vmmap $p 2>/dev/null | grep -i "code type"; sysctl -n sysctl.proc_translated
+          cargo test --locked -p cerebellum --lib browser_launch_service::automatic::tests::boundaries -- --nocapture 2>&1 | grep -v Compiling | tail -40
+          echo "#### live"; export XDG_DATA_HOME=$(mktemp -d /tmp/ck-live-launch.XXXXXX); perl -e 'alarm 240; exec @ARGV' cargo run --locked -p cerebellum --example live_launch 2>&1 | grep -v "Compiling\|Downloaded" | tail -60 | cut -c1-400; echo "live exit ${PIPESTATUS[0]}"
+          true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
