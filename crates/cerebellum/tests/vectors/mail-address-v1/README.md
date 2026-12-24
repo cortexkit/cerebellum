@@ -76,6 +76,7 @@ answer and never sends a second email.
 | `reply.sender-unavailable` | No enabled account in Mail lists the saved address. Nobody was asked. |
 | `reply.sender-unavailable.draft` | Mail didn't take the address as the sender, which shows only after the person approved the reply. `residual_message` and the end of `message` say that a draft may be left. Any refusal after Mail began the reply has them. |
 | `reply.original-changed` | The email changed or was moved while the person looked at the card. |
+| `reply.original-answered` | The same outcome for an email that was answered in that time, in Mail or by another reply, although the card didn't say so. Only `message` differs. A new reply gets a card with that note. |
 
 A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,
@@ -110,10 +111,12 @@ are replaced by fixed values.
 
 ## Checking and recording
 
-The recording tests need a build with the ability's release key; any value will
-do for a test. They compare every body byte for byte:
+The ability is compiled out unless the environment variable
+`CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION` is set when the module is built. The
+value below turns it on for tests. The recording tests compare every body byte for
+byte:
 
-    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=test \
+    CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci \
       cargo test --locked -p cerebellum --lib match_the_recorded_samples
 
 To record, also set `CEREBELLUM_RECORD_MAIL_ADDRESS_SAMPLES` to the absolute path

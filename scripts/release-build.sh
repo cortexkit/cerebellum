@@ -371,14 +371,21 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # The Apple Mail commands: making a draft and sending an email in Mail. The
 # key is deliberately UNSET until its review is issued. It covers the same
 # paths as the readers key above, and build.rs refuses to build when any of
-# them changed after the reviewed commit. Only a build with this key signs the
-# module with the Apple Events entitlement (see --app-commands-bound below).
+# them changed after the reviewed commit. Only a build with this key or with the
+# one for Mail to one address below signs the module with the Apple Events
+# entitlement (see --mail-events-bound below).
 #
 # Bind it with exactly one line of this form, unquoted, with nothing after the
 # value, placed directly below the anchor line that closes this block:
 #   export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=macos-app-commands-review/v1@<sha>
-# build.rs sets that one line aside, for this key and for the two above
-# (crates/cerebellum/app_commands_review.rs).
+#
+# Binding lines may go in after a reviewed commit, in any order, and several keys
+# may name the same commit. build.rs compares the tree with the commits of four
+# keys: the readers, picture text, the Mail commands and Mail to one address. For
+# each it sets aside the key's own line and the exact lines of the other three
+# that this build is bound with. A line in another place, a second one or one with
+# another value makes the keys stale (crates/cerebellum/readers_review_binding.rs,
+# app_commands_review.rs).
 # The app commands binding line goes directly below this line.
 
 # Notices about macOS's permission windows: one accessibility observer on
@@ -390,8 +397,12 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # form:
 #   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
 
-# Mail to one address is compiled out unless its review key is set. Only an
-# export in this script can bind it for release; preflight checks the ancestor.
+# Mail to one address, with replies: the key is UNSET until its review is issued,
+# and without it the ability is compiled out. It has the same form and the same
+# rules as the key of the Mail commands, because a reply leaves through the same
+# code. Bind it with exactly one line, directly below the line that closes this
+# block:
+#   export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-review/v1@<sha>
 # Mail address review binding (leave unbound until reviewed).
 
 # When a new identifier is added, leave it UNSET here until its review exists,
@@ -427,11 +438,16 @@ if [[ $# == 1 && $1 == --readers-bound ]]; then
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
-# Whether this build carries the Mail commands, for the scripts that sign
+# Whether this build may send events to Mail, for the scripts that sign
 # ck-cerebellum: only such a build is signed with the Apple Events
-# entitlement (scripts/release/signing-inputs.sh).
-if [[ $# == 1 && $1 == --app-commands-bound ]]; then
-  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-} ]]; then echo yes; else echo no; fi
+# entitlement (scripts/release/signing-inputs.sh). Both Mail abilities send them,
+# so either key is enough.
+if [[ $# == 1 && $1 == --mail-events-bound ]]; then
+  if [[ -n ${CEREBELLUM_APP_COMMANDS_REVIEW_REVISION:-}${CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION:-} ]]; then
+    echo yes
+  else
+    echo no
+  fi
   printf '%s\n' "$RELEASE_SUCCESS_MARKER"
   exit 0
 fi
@@ -464,7 +480,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --mail-events-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 

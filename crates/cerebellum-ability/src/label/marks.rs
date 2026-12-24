@@ -15,13 +15,18 @@ pub fn without_stray_marks(line: &str) -> String {
     let mut carries = false;
     line.chars()
         .filter(|&c| {
-            if within(MARKS, c) {
+            if is_mark(c) {
                 return carries;
             }
             carries = c.is_alphanumeric() && !is_lone_dot(c);
             true
         })
         .collect()
+}
+
+/// Whether `c` is a combining mark, which is drawn on the character before it.
+pub(crate) fn is_mark(c: char) -> bool {
+    within(MARKS, c)
 }
 
 /// Letters and digits that look like one dot. All have a full stop or a middle
@@ -42,7 +47,7 @@ fn is_lone_dot(c: char) -> bool {
 }
 
 /// Whether one of `ranges` holds `c`. They are in order and don't overlap.
-fn within(ranges: &[(char, char)], c: char) -> bool {
+pub(crate) fn within(ranges: &[(char, char)], c: char) -> bool {
     let at = ranges.partition_point(|(_, last)| *last < c);
     ranges.get(at).is_some_and(|(first, _)| *first <= c)
 }

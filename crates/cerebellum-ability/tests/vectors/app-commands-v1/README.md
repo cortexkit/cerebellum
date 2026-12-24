@@ -169,10 +169,21 @@ case-sensitively.
 `subject` must have 1–200 Unicode scalar values and `body` must have 1–65536
 UTF-8 bytes. Both reject Unicode general categories Cc and Cf (Unicode 15.1
 base set), including U+00AD, U+FEFF, and direction marks, embeddings,
-overrides, and isolates. Both allow U+200C and U+200D. Only the body allows
-LF, TAB, U+2028, and U+2029. A string made entirely of Unicode White_Space
-and/or the two joiners is blank. The decoder preserves accepted decoded
-strings and recipient order without trimming or normalization.
+overrides, and isolates. Only the body allows LF, TAB, U+2028, and U+2029.
+
+Both also reject every other character that shows nothing, such as a blank
+letter (U+2800, U+3164) or a variation selector, because the person approves
+the text from what a card shows. What ordinary writing needs is allowed: U+FE0E
+and U+FE0F directly after an emoji or in a keycap, U+200D between two emoji, and
+U+200C and U+200D between two letters of a script that uses them, such as
+Arabic or Devanagari. More than five lines in a row that are empty or hold only
+white space are rejected, too, and so are more than 200 white-space characters in
+a row, because they push the text after them out of sight on a phone. These
+rejections are `text_control`.
+
+A string made entirely of Unicode White_Space and characters that show nothing
+is blank. The decoder preserves accepted decoded strings and recipient order
+without trimming or normalization.
 
 The closed `DraftReason` set and its fields are:
 
@@ -193,7 +204,7 @@ The first failing check wins:
    All types are checked before any value checks, even recipient count.
 4. Recipient count, then each address in index order (syntax before
    uniqueness for the current address). Check `subject` before `body`, and
-   for each, length before controls before blank.
+   for each, length before controls before blank before hidden text.
 
 Errors do not include request text, addresses, or unknown keys. Draft reasons
 are separate from manifest review and join reasons.

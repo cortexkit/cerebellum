@@ -151,6 +151,9 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             self.temporary.leftovers.never_made(&name);
             return made.map_err(|error| self.adapter.refusal(self.budget.deadline, error));
         }
+        if made.is_err() {
+            self.temporary.leftovers.may_come_late();
+        }
         let set = made
             .map_err(|error| self.adapter.refusal(self.budget.deadline, error))
             .and_then(|()| self.use_signature(&name, &mut left, check_before_write));

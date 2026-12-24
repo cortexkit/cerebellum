@@ -402,6 +402,46 @@ async fn matching_requires_exact_sender_scope_all_recipients_and_no_block() {
     assert!(store.state.lock().await.reviews.is_empty());
 }
 
+/// Most mail systems deliver "Boss@" and "boss@" to the same person.
+#[tokio::test]
+async fn a_block_for_one_address_holds_in_upper_and_lower_case() {
+    let store = Store::default();
+    let drain = FirstDrain::default();
+    let written = ["BOSS@example.org".to_owned()];
+    let from_alias = SendScope {
+        sender: "aLIAS@Example.Test",
+        ..scope(&written)
+    };
+    add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+    let before = evaluate(&store, scope(&written), &drain).await;
+    let marked = store
+        .with_commit_rules(cutoff(), |rules| {
+            rules.authorize(scope(&written), &before, Some(&computer()), &drain)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let handoff = store
+        .with_commit_rules(cutoff(), |rules| {
+            rules.authorize_issue(scope(&written), &marked, Some(&computer()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let boss = RecipientScope::parse("exact", Some("boss@example.org")).unwrap();
+    let block = add(&store, &boss, Effect::Block).await;
+    // A new "Don't allow" waits for the email that is just leaving.
+    assert!(handoff.blocked_by(&block));
+    for query in [scope(&written), from_alias] {
+        let evaluated = evaluate(&store, query, &drain).await;
+        assert!(matches!(evaluated.path, Path::Blocked), "{}", query.sender);
+    }
+    let other = ["boss2@example.org".to_owned()];
+    let evaluated = evaluate(&store, scope(&other), &drain).await;
+    assert!(matches!(evaluated.path, Path::Covered(_)));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_drain_wait_releases_the_lock_rechecks_all_rows_and_waits_only_once() {
     let store = Store::default();

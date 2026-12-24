@@ -14,8 +14,10 @@
 //! fixed anchor comment. The anchor itself is compared like every other line,
 //! so it stays where the review saw it.
 //!
-//! The Mail commands key follows the same rules with its own anchor
+//! The two Mail keys follow the same rules with anchors of their own
 //! (`app_commands_review.rs`), so the comparison takes the key as a [`Binding`].
+//! Keys bound in one build set each other's lines aside
+//! ([`without_bound_lines`]), so they can be bound in any order.
 //!
 //! Kept free of Git and of any dependency so the integration tests can call it
 //! with plain text: build.rs reads each version of the script and passes it in.
@@ -135,6 +137,21 @@ impl Binding {
             .and_then(|line| line.strip_prefix('='))
             .is_some_and(|revision| self.reviewed_commit(revision).is_some())
     }
+}
+
+/// The script without the lines of the other keys that this build is bound with.
+/// Each key is reviewed on its own, so its line must not make another key's
+/// review stale. A line in another place, a second one or one with another value
+/// stays, and then the script differs from the reviewed one.
+pub(crate) fn without_bound_lines(
+    script: String,
+    others: &[(Binding, &str)],
+) -> Result<String, &'static str> {
+    others
+        .iter()
+        .try_fold(script, |script, (binding, revision)| {
+            binding.without_bound_line(&script, revision)
+        })
 }
 
 /// [`Binding::script_matches_review`] for the readers key.

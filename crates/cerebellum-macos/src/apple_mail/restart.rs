@@ -9,6 +9,8 @@ use std::time::Duration;
 use super::native::{code, Code, Desc, SendMode, Ticks};
 use super::{direct, wire, EventWindow, MailError, MailProcess, EVENT_TIMEOUT, REQUIREMENT};
 
+/// The class of all windows, and the property of a main window that names its
+/// window.
 const WINDOW: Code = code(b"cwin");
 /// A main window of Mail, with the list of mails.
 const VIEWER: Code = code(b"mvwr");
@@ -17,16 +19,19 @@ const OUTBOX: Code = code(b"oumb");
 const SIGNATURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum event time for [`MailProcess::contents`].
-pub const CONTENTS_TIMEOUT: Duration = Duration::from_secs(3);
+pub const CONTENTS_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Numbers only. No title or subject is read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Numbers only. No title or subject is read. A list is `None` when Mail answers
+/// with -1728, that it can't find the objects.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailContents {
-    /// Every window, also a minimised one: a message that the person writes, an
-    /// opened mail and the settings are windows, too.
-    pub windows: usize,
-    /// Mail's main windows, which are also among `windows`.
-    pub viewers: usize,
+    /// The id of every window, also of a minimised one: a message that the person
+    /// writes, an opened mail and the settings are windows, too.
+    pub windows: Option<Vec<i32>>,
+    /// The id of the window of every main window.
+    pub viewer_windows: Option<Vec<i32>>,
+    /// The number of windows, asked by an event of its own.
+    pub window_count: usize,
     pub outbox: usize,
 }
 
@@ -54,24 +59,21 @@ impl MailProcess {
 
     pub fn contents(&self, window: &mut EventWindow) -> Result<MailContents, MailError> {
         Ok(MailContents {
-            windows: self.count_every(window, WINDOW)?,
-            viewers: self.count_every(window, VIEWER)?,
-            outbox: self.outbox(window)?,
+            // The main windows come first. One that closes in between is missing
+            // in the list of all windows, and that is harmless.
+            viewer_windows: ids(self.plain_exchange(window, viewer_window_ids(self.pid)))?,
+            windows: ids(self.plain_exchange(window, window_ids(self.pid)))?,
+            window_count: self.count(window, window_count(self.pid))?,
+            outbox: self.count(window, outbox_count(self.pid))?,
         })
     }
 
-    /// Counts the ids that Mail lists, as a script does that asks for its
-    /// windows. That these lists hold a minimised message was measured.
-    fn count_every(&self, window: &mut EventWindow, class: Code) -> Result<usize, MailError> {
-        match self.plain_exchange(window, every_id(self.pid, class)) {
-            // Mail says that it can't find the objects when there is none.
-            Err(MailError::ObjectGone) => Ok(0),
-            reply => Ok(direct(&reply?)?.items().ok_or(MailError::BadReply)?.count()),
-        }
-    }
-
-    fn outbox(&self, window: &mut EventWindow) -> Result<usize, MailError> {
-        let reply = self.plain_exchange(window, outbox_count(self.pid))?;
+    fn count(
+        &self,
+        window: &mut EventWindow,
+        question: Result<Desc, i32>,
+    ) -> Result<usize, MailError> {
+        let reply = self.plain_exchange(window, question)?;
         direct(&reply)?
             .as_i32()
             .and_then(|count| usize::try_from(count).ok())
@@ -115,11 +117,37 @@ fn signed_as_mail(app: &Path) -> bool {
     )
 }
 
-pub(super) fn every_id(pid: i32, class: Code) -> Result<Desc, i32> {
+/// The ids in an answer. That these lists hold a minimised message was measured.
+pub(super) fn ids(reply: Result<Desc, MailError>) -> Result<Option<Vec<i32>>, MailError> {
+    if matches!(reply, Err(MailError::ObjectGone)) {
+        return Ok(None);
+    }
+    let list = direct(&reply?)?;
+    let ids = list.items().ok_or(MailError::BadReply)?;
+    ids.map(|id| id?.as_i32())
+        .collect::<Option<_>>()
+        .map(Some)
+        .ok_or(MailError::BadReply)
+}
+
+/// `id of every window`
+pub(super) fn window_ids(pid: i32) -> Result<Desc, i32> {
     wire::read(
         pid,
-        wire::property(wire::all(wire::root()?, class)?, wire::ID)?,
+        wire::property(wire::all(wire::root()?, WINDOW)?, wire::ID)?,
     )
+}
+
+/// `id of window of every message viewer`. The id of a message viewer itself is
+/// another number.
+pub(super) fn viewer_window_ids(pid: i32) -> Result<Desc, i32> {
+    let windows = wire::property(wire::all(wire::root()?, VIEWER)?, WINDOW)?;
+    wire::read(pid, wire::property(windows, wire::ID)?)
+}
+
+/// `count every window`
+pub(super) fn window_count(pid: i32) -> Result<Desc, i32> {
+    wire::count(pid, wire::root()?, WINDOW)
 }
 
 pub(super) fn outbox_count(pid: i32) -> Result<Desc, i32> {
@@ -132,4 +160,4 @@ pub(super) fn quit_event(pid: i32) -> Result<Desc, i32> {
     Desc::event(pid, code(b"aevt"), code(b"quit"))
 }
 
-const _: () = assert!(CONTENTS_TIMEOUT.as_millis() == 3 * EVENT_TIMEOUT.as_millis());
+const _: () = assert!(CONTENTS_TIMEOUT.as_millis() == 4 * EVENT_TIMEOUT.as_millis());

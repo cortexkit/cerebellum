@@ -7,7 +7,7 @@ scratch=$(cd "$scratch" && pwd -P)
 source "$here/lib/fail-closed-exit.sh"
 trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 unset CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION \
-  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+  CEREBELLUM_APP_COMMANDS_REVIEW_REVISION CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
 
 # Use the real build script in a small Cargo workspace so this checks Cargo's
 # cached build-script output, not just a fresh invocation of its stale check.
@@ -403,14 +403,59 @@ expect_refused 'release script edit beside the Mail binding line' \
   "$commands_key ($commands): scripts/release-build.sh changed after" commands_build
 git restore -- "$release_script"
 
+# The key for Mail to one address has the same rules. Here it names the same
+# reviewed commit, and its line goes in after that of the Mail commands.
+address_key=CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION
+address="mail-address-review/v1@$bound_tip"
+address_build() {
+  CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION="$address" commands_build
+}
+address_build
+for unreviewed in mail-address-ci desk-check-only/fixture; do
+  address="$unreviewed" expect_refused "Mail address key $unreviewed in a release build" \
+    'must not be used in a release build' address_build
+done
+for malformed in x "mail-address-review/v2@$bound_tip" "$commands" "$address "; do
+  address="$malformed" expect_refused "Mail address key '$malformed'" \
+    "$address_key: must have the form" address_build
+done
+address="mail-address-review/v1@$descendant" expect_refused 'non-ancestor Mail address review revision' \
+  'is not an ancestor of the commit being built' address_build
+address_anchor='# Mail address review binding (leave unbound until reviewed).'
+cp "$release_script" "$scratch/without-address"
+bind_address() {
+  awk -v a="$address_anchor" -v c="$1" '
+    {print}
+    $0 == a { print "export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=" c }
+  ' "$scratch/without-address" > "$release_script"
+}
+bind_address "$address"
+grep -Fqx -- "export $address_key=$address" "$release_script"
+git add "$release_script"
+git commit -qm 'Bind the Mail address fixture review'
+address_build
+expect_refused 'the Mail address binding line in a build without the key' 'the key is stale' commands_build
+printf 'export %s=%s\n' "$address_key" "$address" >> "$release_script"
+expect_refused 'a second Mail address binding line' 'the key is stale' address_build
+{ cat "$scratch/without-address"; printf 'export %s=%s\n' "$address_key" "$address"; } > "$release_script"
+expect_refused 'the Mail address binding line in another place' 'the key is stale' address_build
+bind_address "mail-address-review/v1@$tip"
+expect_refused 'a Mail address binding line with another value' 'the key is stale' address_build
+git restore -- "$release_script"
+address_build
+
 mail_source=crates/cerebellum-macos/src/apple_mail/native.rs
 printf '\n// unreviewed edit\n' >> "$mail_source"
 expect_refused 'uncommitted Mail source edit' \
-  "$commands_key ($commands): the reviewed app-commands paths hold files that differ" commands_build
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
+commands='' expect_refused 'uncommitted Mail source edit, with only the Mail address key' \
+  "$address_key ($address): the reviewed Mail paths hold files that differ" address_build
 git commit -qam 'Unreviewed Mail edit'
 expect_refused 'committed Mail source edit' \
-  "$commands_key ($commands): the reviewed app-commands paths changed after" commands_build
+  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
+commands='' expect_refused 'committed Mail source edit, with only the Mail address key' \
+  "$address_key ($address): the reviewed Mail paths changed after" address_build
 
 if [ "$failures" -ne 0 ]; then exit 1; fi
-echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and Mail commands reviews checked'
+echo 'Reader build review key cache: source, toolchain, catalog, Cargo configs, desk-probe, paired and both Mail reviews checked'
 finished=1

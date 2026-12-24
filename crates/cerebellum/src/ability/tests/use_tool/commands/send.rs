@@ -178,6 +178,18 @@ async fn covered_send_never_files_and_replays_while_block_stops_before_make() {
 }
 
 #[tokio::test]
+async fn other_capital_letters_do_not_pass_a_dont_allow() {
+    let fake = Fake::default();
+    let f = rig_for(&fake, true);
+    add(&f, Effect::Allow).await;
+    let other = RecipientScope::parse("exact", Some("Other@example.com")).unwrap();
+    add_for(&f, Effect::Block, &other).await;
+    assert_eq!(send(&f, SEND).await["outcome"], "blocked_by_rule");
+    assert_eq!(fake.steps(), [Accounts]);
+    no_card_or_read(&f);
+}
+
+#[tokio::test]
 async fn omitted_from_refuses_an_alias_added_before_send() {
     let mut fake = Fake::single_address();
     fake.hook = Some(Arc::new(|step| {

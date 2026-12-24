@@ -4,20 +4,22 @@
 # the signer and the hardening check cannot disagree about a binary.
 #
 # Usage:
-#   signing-inputs.sh entitlements <app commands bound: yes|no> <binary name>
+#   signing-inputs.sh entitlements <Mail events bound: yes|no> <binary name>
 #     Prints the absolute path of the entitlements plist to sign with, or
 #     nothing when the binary is signed with no entitlements.
-#   signing-inputs.sh check-args <app commands bound: yes|no> <binary name>
+#   signing-inputs.sh check-args <Mail events bound: yes|no> <binary name>
 #     Prints the scripts/check-placed-hardening.sh options for the binary, one
 #     argument per line (possibly none), to pass before its path.
 #
-# "App commands bound" is the answer of `release_build --app-commands-bound`:
-# whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION.
+# "Mail events bound" is the answer of `release_build --mail-events-bound`:
+# whether the build carries CEREBELLUM_APP_COMMANDS_REVIEW_REVISION, the key of
+# the Mail commands, or CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION, that of Mail to
+# one address.
 #
-# WHY. The Mail commands send Apple Events to Mail. macOS refuses that from a
+# WHY. Both abilities send Apple Events to Mail. macOS refuses that from a
 # hardened program unless its signature carries
 # com.apple.security.automation.apple-events, and refuses it without asking
-# the person. So a build with the Mail commands signs ck-cerebellum with that
+# the person. So a build with one of them signs ck-cerebellum with that
 # one entitlement, and a build without them signs it with none: a capability
 # the module never uses must not be granted to it.
 #

@@ -278,6 +278,36 @@ async fn only_what_mail_names_afterwards_says_that_the_text_is_gone() {
     assert_eq!(module.note(), None);
 }
 
+/// Mail names no text of ours when the call asks, and makes the signature after
+/// that. Without the note, nobody would look for it before the next email.
+#[tokio::test(start_paused = true)]
+async fn a_signature_that_mail_makes_after_the_call_has_asked_is_removed() {
+    for action in COMMANDS {
+        let fake = fake_while(MakeSignature, Change::MadeLate, first_only());
+        fake.add_signature("Work");
+        let module = Module::new(&fake).await;
+        let reply = module.call(action).await;
+        assert_eq!(reply["outcome"], "mail_failed", "{reply}");
+        assert_eq!(fake.signatures().len(), 2, "{action}: Mail made it late");
+        assert_eq!(module.note().as_deref(), Some(NOTE), "{action}");
+        // The first try comes after 5 s, and the second question 5 s later.
+        tokio::time::sleep(Duration::from_millis(10_500)).await;
+        assert_eq!(fake.signatures(), ["Work"]);
+        assert_eq!(module.note(), None);
+        assert!(!module.leftovers().watches());
+
+        // One that Mail never makes: the note goes when Mail has named none twice.
+        let fake = fake_while(MakeSignature, Change::ObjectGone, first_only());
+        let module = Module::new(&fake).await;
+        module.call(action).await;
+        assert!(module.note().is_some(), "{action}");
+        tokio::time::sleep(Duration::from_millis(5_500)).await;
+        assert!(module.note().is_some(), "Mail was only asked once");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(module.note(), None);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_tries_after_a_call_go_on_until_the_text_is_gone() {
     for (case, fails) in [

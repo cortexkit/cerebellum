@@ -118,6 +118,17 @@ impl ReplyRequest {
     }
 }
 
+impl Reply {
+    /// The person approved a second answer only if the card said that it is one.
+    fn told_that_it_was_answered(&self) -> Result<(), Refusal> {
+        if self.signs.contains(&Sign::Answered) {
+            Ok(())
+        } else {
+            Err(Refusal::told("original_changed", texts::ORIGINAL_ANSWERED))
+        }
+    }
+}
+
 impl Kind for Reply {
     const ADDS_RECIPIENTS: bool = false;
     const ALLOWS_COUNT: bool = false;
@@ -185,6 +196,9 @@ impl Kind for Reply {
         if !same {
             return Err(changed());
         }
+        if self.request.was_answered(&now) == Some(true) {
+            self.told_that_it_was_answered()?;
+        }
         // Mail can have given the same email another number.
         self.original.mail.key.number = now.mail.key.number;
         Ok(())
@@ -192,6 +206,12 @@ impl Kind for Reply {
 
     fn note_leaving(&mut self) -> Result<(), Refusal> {
         let email = named(&self.original);
+        // Another reply can have been noted since the last look at the email.
+        // Notes are written one after the other, so of two replies that were
+        // approved together the second one finds the first here.
+        if self.request.replies.answered(email) == Some(true) {
+            self.told_that_it_was_answered()?;
+        }
         let noted = self.request.replies.note(email, crate::wall_clock_ms());
         self.noted = Some(noted.map_err(|_| not_noted())?);
         Ok(())

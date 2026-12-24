@@ -16,6 +16,7 @@ mod marks;
 use sha2::{Digest, Sha256};
 
 pub use marks::without_stray_marks;
+pub(crate) use marks::{is_mark, within};
 
 pub const MAX_LABEL_BYTES: usize = 200;
 

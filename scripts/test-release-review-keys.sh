@@ -460,11 +460,11 @@ check_build_env() {
   observed=$(awk '/^release-build-env /' <<< "$output")
   expected=$(
     for package in cerebellum cerebellum-native-host; do
-      printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" '<unset>'
+      printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address"
     done
     if [[ $readers != '<unset>' ]]; then
       for package in cerebellum-ability-pim cerebellum-ability-fda; do
-        printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" '<unset>'
+        printf 'release-build-env %s %s %s %s %s\n' "$package" "$readers" "$picture" "$commands" "$mail_address"
       done
     fi
   )
@@ -485,6 +485,8 @@ ambient_commands="$commands_key=macos-app-commands-review/v1@$build_commit"
 ambient_mail_address="$mail_address_key=mail-address-review/v1@$build_commit"
 commands=$(sed -n "s/^export $commands_key=//p" scripts/release-build.sh | tr -d '"')
 commands=${commands:-<unset>}
+mail_address=$(sed -n "s/^export $mail_address_key=//p" scripts/release-build.sh | tr -d '"')
+mail_address=${mail_address:-<unset>}
 for readers in '<unset>' "$fixture_readers"; do
   for picture in '<unset>' "$fixture_picture"; do
     readers_export='' picture_export=''
@@ -510,6 +512,45 @@ git add scripts/release-build.sh
 git commit -qm 'Bind an unrelated Mail address review in the fixture'
 refuses "$mail_address_key (mail-address-review/v1@$later_commit) does not name an ancestor"
 set_macos_exports '' ''
+
+# Each Mail key alone, or both, let the build send events to Mail, and the signers
+# ask for that. Both lines can name the same reviewed commit, and both reach the
+# compiler. Neither an ambient value nor a missing one counts.
+set_mail_exports() {
+  git show "$review_commit:scripts/release-build.sh" | awk -v commands="$1" -v address="$2" '
+    { print }
+    $0 == "# The app commands binding line goes directly below this line." && commands != "" { print commands }
+    $0 == "# Mail address review binding (leave unbound until reviewed)." && address != "" { print address }
+  ' > scripts/release-build.sh
+  git add scripts/release-build.sh
+  git commit --allow-empty -qm 'Set the fixture Mail review exports'
+}
+fixture_commands="macos-app-commands-review/v1@$review_commit"
+fixture_mail_address="mail-address-review/v1@$review_commit"
+for commands in '<unset>' "$fixture_commands"; do
+  for mail_address in '<unset>' "$fixture_mail_address"; do
+    commands_export='' address_export='' wanted=no
+    [[ $commands == '<unset>' ]] || { commands_export="export $commands_key=$commands"; wanted=yes; }
+    [[ $mail_address == '<unset>' ]] || { address_export="export $mail_address_key=$mail_address"; wanted=yes; }
+    set_mail_exports "$commands_export" "$address_export"
+    accepts 'preflight-reached (<unset>)'
+    check_build_env '<unset>' '<unset>' Mail "$ambient_commands" "$ambient_mail_address"
+    checks=$((checks + 1))
+    status=0
+    output=$(PATH="$release_path" HOME="$scratch/machine-home" \
+      release_build --mail-events-bound 2>&1) || status=$?
+    if [[ $status != 0 || $output != "$wanted" ]]; then
+      printf 'Expected --mail-events-bound to say %s with the keys %s and %s, got status %s:\n%s\n' \
+        "$wanted" "$commands" "$mail_address" "$status" "$output" >&2
+      failures=$((failures + 1))
+    fi
+  done
+done
+commands='<unset>' mail_address='<unset>'
+set_mail_exports "export $commands_key=macos-app-commands-review/v1@$later_commit" ''
+refuses "$commands_key (macos-app-commands-review/v1@$later_commit) does not name an ancestor"
+set_macos_exports '' ''
+
 # Only the argument stage.sh passes names the agent that may drive the desktop
 # app's review copy. The variable alone never reaches the compiler, and a build
 # whose library reports another agent than the one asked for is refused.

@@ -5,7 +5,7 @@ mod draft_error;
 pub mod raw;
 
 pub use draft::{address_eq, address_parts, check_body, valid_domain, MailDraft};
-pub(crate) use draft::{refused_in_subject, MAX_SUBJECT_SCALARS};
+pub(crate) use draft::{clean_subject, MAX_SUBJECT_SCALARS};
 pub use draft_error::{DraftError, DraftReason};
 
 /// A checked argument value selected by the host registry.

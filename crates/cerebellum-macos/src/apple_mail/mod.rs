@@ -565,8 +565,10 @@ impl MailProcess {
         .map(drop)
     }
 
-    /// `on_issue` runs after identity, construction, and time checks. It must
-    /// not block. An error prevents the event from reaching Apple Event Manager.
+    /// `on_issue` runs after identity, construction, and time checks. It may wait
+    /// up to a second for the person's permissions, if `window` has that much time
+    /// beside the [`SAVE_TIMEOUT`] of the event: the event's own time is fixed
+    /// before. An error prevents the event from reaching Apple Event Manager.
     /// Its return value is dropped when the synchronous Apple Event returns;
     /// it must not hold any permission locks.
     pub fn save<T>(
@@ -586,10 +588,10 @@ impl MailProcess {
     }
 
     /// `Ok(true)` is Mail's explicit acceptance for sending, not delivery.
-    /// `prepare` runs after identity, construction and time checks. It may
-    /// take a brief readiness guard for the nonblocking issue decision it
-    /// returns. As with Save, the issue callback can return a handoff token,
-    /// but must release all permission locks before returning.
+    /// `prepare` runs after identity, construction and time checks. As with Save,
+    /// the issue callback that it returns may wait up to a second for the person's
+    /// permissions and can return a handoff token, but must release all permission
+    /// locks before returning.
     pub fn send<T, I: FnOnce() -> Result<T, MailError>>(
         &self,
         message: &mut OutgoingMessage,

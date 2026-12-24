@@ -29,7 +29,7 @@ target_dir="$repo_root/target/desk-mail"
 mkdir -p -- "$target_dir"
 
 # Without this key the build leaves out `messages.reply`, which the probe calls.
-# Any text turns it on, and this one says that the build is for a check only.
+# This value turns it on for tests and checks, never in a release build.
 export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci
 probe="$target_dir/mail_inbox_probe.signed"
 desk_build_example "$repo_root" "$target_dir" mail_inbox_probe "$probe"

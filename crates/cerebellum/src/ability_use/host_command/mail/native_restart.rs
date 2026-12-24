@@ -96,17 +96,18 @@ impl Mail for NativeMail {
         let contents = self.checked(mail)?.contents(&mut window).ok()?;
         Some(Contents {
             windows: contents.windows,
-            viewers: contents.viewers,
+            viewer_windows: contents.viewer_windows,
+            window_count: contents.window_count,
             outbox: contents.outbox,
         })
     }
 
     fn quit(&self, mail: &Process) -> Quit {
         let Some(mail) = self.checked(mail) else {
-            return Quit::Refused;
+            return Quit::NotSent;
         };
         match mail.quit(QUIT_EVENT_LIMIT) {
-            Err(MailError::Reply(CANCELLED)) => Quit::Refused,
+            Err(MailError::Reply(CANCELLED)) => Quit::Declined,
             // -1743 and -1744: macOS didn't let the event through.
             Err(
                 MailError::Transport(-1743 | -1744)
@@ -115,7 +116,7 @@ impl Mail for NativeMail {
                 | MailError::Expired
                 | MailError::BuildFailed
                 | MailError::EventsClosed,
-            ) => Quit::Refused,
+            ) => Quit::NotSent,
             // Any other error can be that of a Mail that ended before it
             // answered.
             Ok(()) | Err(_) => Quit::Asked,

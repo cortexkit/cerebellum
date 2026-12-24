@@ -4,6 +4,7 @@ use crate::{
     app_command::{
         check_body, decode, AppCommand, CommandArgs, DraftReason, DraftReason::*, MailDraft,
     },
+    label::is_invisible,
     package::review_manifest,
 };
 
@@ -280,7 +281,14 @@ fn accepts_joined_text_but_not_joiners_or_unicode_whitespace_alone() {
         assert_eq!(draft.subject(), text);
         assert_eq!(draft.body(), text);
     }
-    for blank in ["\u{200c}", "\u{200d}", "\u{3000}\u{a0}", "\u{3000}\u{200d}"] {
+    for blank in [
+        "\u{200c}",
+        "\u{200d}",
+        "\u{3000}\u{a0}",
+        "\u{3000}\u{200d}",
+        "\u{2800}\u{3164}",
+        "\u{fe0f}",
+    ] {
         refused(text_request(blank, "b"), "/subject", Blank);
         refused(text_request("s", blank), "/body", Blank);
     }
@@ -306,6 +314,91 @@ fn rejects_control_and_bidi_characters_without_echoing_text() {
         refused(text_request(&text, "b"), "/subject", TextControl);
         assert_eq!(accepted(text_request("s", &text)).body(), text);
     }
+}
+
+#[test]
+fn ordinary_greetings_and_composed_emoji_are_accepted() {
+    for text in [
+        // Japanese, Persian, Hindi, Sinhala and Urdu.
+        "こんにちは。お世話になっております。\u{3000}山田です。",
+        "سلام، امیدوارم خوب باشید. من می\u{200c}آیم و کتاب\u{200c}ها را می\u{200c}آورم.",
+        "नमस्ते, आप कैसे हैं? दुःख की बात है, पर र\u{94d}\u{200d}या और क\u{94d}\u{200c}ष भी लिखते हैं।",
+        "ශ\u{dca}\u{200d}රී ලංකාව",
+        "السلام علیکم، آپ کیسے ہیں؟",
+        "שלום, מה שלומך?",
+        "안녕하세요",
+        // Families, a couple, jobs, skin tones, flags, keycaps, and signs that
+        // are a text or an emoji.
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦 👩\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨",
+        "👩🏽\u{200d}💻 🕵\u{fe0f}\u{200d}♂\u{fe0f} 🏋🏿\u{200d}♀\u{fe0f}",
+        "👍🏻👍🏿 👋🏾",
+        "🇩🇪🇯🇵 🏳\u{fe0f}\u{200d}🌈 🏴\u{200d}☠\u{fe0f}",
+        "1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3} 2\u{20e3}",
+        "❤\u{fe0f} ❤\u{fe0e} ©\u{fe0f} ㊗\u{fe0f} ☺\u{fe0f}!",
+    ] {
+        let draft = accepted(text_request(text, text));
+        assert_eq!((draft.subject(), draft.body()), (text, text));
+    }
+}
+
+#[test]
+fn text_that_the_person_cannot_see_is_refused() {
+    let hidden = |text: &str| {
+        refused(text_request(text, "b"), "/subject", TextControl);
+        refused(text_request("s", text), "/body", TextControl);
+    };
+    for c in ('\0'..=char::MAX).filter(|c| is_invisible(*c)) {
+        // Behind a letter, a space, an emoji's own selector and by itself.
+        for before in ["Thanks!", "x", " ", "❤\u{fe0f}", "日"] {
+            hidden(&format!("Thanks{before}{c}"));
+            hidden(&format!("Thanks{before}{c}more"));
+        }
+    }
+    for text in [
+        // A second selector, a joiner without its second half, two joiners.
+        "❤\u{fe0f}\u{fe0e}",
+        "👩\u{200d}",
+        "👩\u{200d} 💻",
+        "👩\u{200d}\u{200d}💻",
+        "👩\u{200c}💻",
+        "👩\u{e0100}",
+        "می\u{200c}\u{200c}روم",
+        "می\u{200c} روم",
+        "a\u{200d}b",
+        "1\u{fe0f}",
+        "1\u{fe0f}2",
+        // The parts of a flag that aren't a flag.
+        "🏴\u{e0067}\u{e007f}",
+    ] {
+        hidden(text);
+    }
+}
+
+#[test]
+fn text_far_below_the_rest_is_refused() {
+    let below = |gap: &str| text_request("s", &format!("Thanks!{gap}and more"));
+    for gap in [
+        "\n".repeat(6),
+        "\n \t".repeat(5) + "\n",
+        "\n\u{3000}\u{a0}\n\n \n\n\n".into(),
+        "\u{2028}\u{2029}\n".repeat(2),
+    ] {
+        accepted(below(&gap));
+        refused(below(&format!("{gap}\n")), "/body", TextControl);
+    }
+    // Any number of them, as long as something stands in between.
+    accepted(below(&"\n\n\n.\n\n\n".repeat(50)));
+    // The same within one line, whatever kind of space it is.
+    for space in [" ", "\u{a0}", "\u{3000}"] {
+        accepted(below(&space.repeat(200)));
+        refused(below(&space.repeat(201)), "/body", TextControl);
+        accepted(below(&format!("{}.", space.repeat(150)).repeat(10)));
+    }
+    refused(
+        text_request("s", &format!("{}Hi", "\n".repeat(6))),
+        "/body",
+        TextControl,
+    );
 }
 
 #[test]

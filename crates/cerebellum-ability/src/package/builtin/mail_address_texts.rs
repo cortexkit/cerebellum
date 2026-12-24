@@ -52,6 +52,7 @@ pub const RECIPIENT_UNSUPPORTED: &str = "This sender's address has characters th
 pub const SENDER_UNAVAILABLE: &str = "Mail on this computer can't send from this address. Nothing was sent. Tell the person, who can add the address to the account in Mail's settings.";
 pub const ORIGINAL_CHANGED: &str =
     "The original email changed or was moved meanwhile. Nothing was sent. Read it again.";
+pub const ORIGINAL_ANSWERED: &str = "This email was answered while the person looked at the card. Nothing was sent. If your reply is still needed, send it again: the new card says that the email was already answered.";
 /// The note that a reply was sent has to be saved before it leaves.
 pub const REPLY_NOT_NOTED: &str = "Nothing was sent, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
 /// Follows one of the texts above once Mail began the reply.

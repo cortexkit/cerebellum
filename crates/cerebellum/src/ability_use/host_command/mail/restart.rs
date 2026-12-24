@@ -5,7 +5,7 @@
 //! restart doesn't widen what the email may do: afterwards everything is checked
 //! again before the email is made.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use cerebellum_ability::package::mail_address_texts as texts;
 use serde_json::{json, Value};
@@ -13,13 +13,13 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::{
     mail_address::MAIL_UNAVAILABLE,
-    mail_restart::{Ended, MailRestarts, Wait, NOT_REOPENED, RESTARTING},
+    mail_restart::{Ended, MailRestarts, NOT_REOPENED, RESTARTING},
     mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
 };
 
 use super::{
-    kind::Kind, text::CLEAN_UP_TIMEOUT, Adapter, Command, Context, Outcome, Refusal, Sender, Work,
-    ADAPTER_BUDGET,
+    kind::Kind, text::CLEAN_UP_TIMEOUT, Adapter, Command, Context, MailDraft, Outcome, Refusal,
+    Sender, Work, ADAPTER_BUDGET,
 };
 
 /// An automation waits about 25 s for a call.
@@ -90,10 +90,6 @@ fn stop_waiting(context: &Context, make_cutoff: Instant, before_make: Duration) 
         .unwrap_or_else(Instant::now)
 }
 
-async fn ended(wait: Wait, until: Instant) -> Ended {
-    timeout_at(until, wait.ended()).await.unwrap_or(Ended::Slow)
-}
-
 impl<A: Adapter, K: Kind> Work<A, K> {
     /// What comes before the message once Mail is back.
     const BEFORE_MAKE: Duration = A::ACCOUNTS_TIMEOUT
@@ -129,10 +125,20 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     /// Have Mail restarted, or join the restart that is under way. The caller
     /// has checked that the email is allowed, and checks it again afterwards.
-    pub(super) async fn restart_mail(&mut self, context: &Context) -> Result<(), Refusal> {
+    /// `still_wanted` checks it right before Mail is asked to quit.
+    pub(super) async fn restart_mail<'a, Asked>(
+        &'a mut self,
+        context: &Context,
+        still_wanted: impl Fn(&'a MailDraft) -> Asked,
+    ) -> Result<(), Refusal>
+    where
+        Asked: Future<Output = Result<(), Refusal>>,
+    {
         let until = stop_waiting(context, self.make_cutoff(), Self::BEFORE_MAKE);
         let wait = context.restarts.restart(self.runs_seen);
-        match ended(wait, until).await {
+        let draft = &self.draft;
+        let ended = timeout_at(until, wait.unless(|| still_wanted(draft))).await;
+        match ended.unwrap_or(Ok(Ended::Slow))? {
             Ended::Restarted => {}
             Ended::NotAllowed | Ended::NotQuit => return Err(Refusal::restart_needed()),
             Ended::Slow => return Err(Refusal::restarting()),
@@ -158,7 +164,8 @@ pub(super) async fn wait_for_running<A: Adapter, K: Kind>(
         .checked_sub(Work::<A, K>::COMMIT_RESERVE + A::MAKE_TIMEOUT)
         .unwrap_or_else(Instant::now);
     let until = stop_waiting(context, make_cutoff, Work::<A, K>::BEFORE_MAKE);
-    match ended(wait, until).await {
+    let ended = timeout_at(until, wait.ended()).await;
+    match ended.unwrap_or(Ended::Slow) {
         Ended::Slow => Err(Refusal::restarting()),
         Ended::NotReopened => Err(Refusal::not_reopened()),
         // The call finds out itself in which state Mail is.
@@ -211,7 +218,11 @@ mod tests {
         }
 
         let wait = restarts.restart(0);
-        wait_for_it.recv().unwrap();
+        let wait = tokio::spawn(wait.unless(|| async { Ok::<_, Refusal>(()) }));
+        // The runtime has only this thread, and it has to answer first.
+        while wait_for_it.try_recv().is_err() {
+            tokio::task::yield_now().await;
+        }
         let restarting = json!({"outcome": RESTARTING, "message": texts::RESTARTING});
         for refusal in due_to_a_restart() {
             let own = refusal.reply();
@@ -234,6 +245,6 @@ mod tests {
         let withdrawn = at_the_end_of(Refusal::new("withdrawn"), &restarts);
         assert_eq!(withdrawn["outcome"], "withdrawn");
         drop(go);
-        assert_eq!(wait.ended().await, Ended::Restarted);
+        assert!(matches!(wait.await.unwrap(), Ok(Ended::Restarted)));
     }
 }

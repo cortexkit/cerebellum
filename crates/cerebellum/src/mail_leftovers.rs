@@ -6,8 +6,9 @@
 //! or this process ends in between, the text stays in that list. So a note on
 //! disk says that this may have happened, from before the signature is made
 //! until Mail was asked for its signatures and named none of ours. A call removes
-//! only a note that it wrote itself: Mail has to name none twice before an older
-//! one goes, and that is the watch's work.
+//! only a note that it wrote itself, and only if Mail answered when it was asked
+//! to make the signature. Mail has to name none twice before any other note
+//! goes, and that is the watch's work.
 //!
 //! As long as the note exists and no call removes the text, a watch looks again
 //! every two minutes. While Mail is closed that look sends Mail nothing. Without
@@ -159,10 +160,12 @@ struct State {
     /// An earlier run of the module left the note, and Mail hasn't said since
     /// what it still has.
     unchecked: bool,
-    /// The note was there before the calls that run now. A Mail that has just
-    /// started can name no signatures although it has some, and a call asks only
-    /// once. So only the watch, which asks twice, removes this note.
-    older: bool,
+    /// One answer of Mail that names none isn't enough to remove the note. Either
+    /// it was there before the calls that run now, and a Mail that has just
+    /// started can name no signatures although it has some. Or Mail didn't
+    /// answer in time when it was asked to make one, and can still make it. A
+    /// call asks only once, so the watch, which asks twice, removes this note.
+    ask_twice: bool,
     /// The task that tries again until the note is gone.
     watch: Option<AbortHandle>,
 }
@@ -202,7 +205,7 @@ impl Leftovers {
                 expected: 0,
                 names: Vec::new(),
                 unchecked: exists,
-                older: exists,
+                ask_twice: exists,
                 watch: None,
             }),
             remover: OnceLock::new(),
@@ -266,7 +269,7 @@ impl Leftovers {
         let mut state = self.state();
         // Without another call that expects one, a note is left from before.
         if state.expected == 0 {
-            state.older = state.note.exists();
+            state.ask_twice = state.note.exists();
         }
         state.note.write()?;
         state.expected += 1;
@@ -286,12 +289,19 @@ impl Leftovers {
         self.state().names.retain(|other| other.name != name);
     }
 
+    /// Mail was asked to make a signature and didn't say whether it did. It can
+    /// still do so after it has answered later questions.
+    pub(crate) fn may_come_late(&self) {
+        self.state().ask_twice = true;
+    }
+
     /// A call has asked Mail once: `left` are the temporary signatures among the
-    /// names it answered with. If there is none, the call's own note goes.
+    /// names it answered with. If there is none, the call's own note goes, unless
+    /// Mail has to be asked twice.
     pub(crate) fn named_in_call(&self, left: &[String]) {
         let mut state = self.state();
         self.take_over(&mut state, left);
-        if !state.older {
+        if !state.ask_twice {
             self.remove_note(&mut state, left);
         }
     }
@@ -331,7 +341,7 @@ impl Leftovers {
 
     fn nothing_left(&self, state: &mut State) {
         state.unchecked = false;
-        state.older = false;
+        state.ask_twice = false;
         state.names.retain(|known| known.in_use);
         self.asked(true);
         state.stop_watch();

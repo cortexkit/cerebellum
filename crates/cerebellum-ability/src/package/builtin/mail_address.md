@@ -75,4 +75,5 @@ what to do; it also says when a draft may be left in Mail.
 - `blocked_by_rule`: the person doesn't allow email to this sender.
 - `reply_recipient_unclear`: this email can't be answered.
 - `reply_sender_unavailable`: Mail can't send from your address.
-- `original_changed`: the email changed or moved. Read it again.
+- `original_changed`: the email changed, moved or was answered meanwhile.
+  `message` says what to do.

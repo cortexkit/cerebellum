@@ -161,3 +161,26 @@ async fn a_store_without_a_folder_can_be_offered_and_saved_to() {
     drop(rules);
     assert!(save(&store, &zoe, &evaluation, &ready, true).await.is_ok());
 }
+
+/// The card was filed before the "Don't allow" was there.
+#[tokio::test]
+async fn a_block_in_other_capital_letters_keeps_the_rule_from_being_offered_and_saved() {
+    let store = Store::default();
+    let ready = FirstDrain::default();
+    let zoe = ["zoe@example.org".to_owned()];
+    let evaluation = evaluate(&store, scope(&zoe), &ready).await;
+    let offered = || async {
+        let rules = store.lock_commit_rules(cutoff()).await.unwrap();
+        let here = computer();
+        store.can_save_from_card(&rules, scope(&zoe), &here, Some(&here))
+    };
+    assert!(offered().await);
+    let block = RecipientScope::parse("exact", Some("Zoe@example.org")).unwrap();
+    add(&store, &block, Effect::Block).await;
+    assert!(!offered().await);
+    assert_eq!(
+        save(&store, &zoe, &evaluation, &ready, true).await,
+        Err(NotSaved::Refused(Refusal::Blocked))
+    );
+    assert_eq!(store.list(None).await.unwrap().len(), 1);
+}

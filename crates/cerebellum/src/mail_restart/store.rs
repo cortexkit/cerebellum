@@ -1,5 +1,5 @@
 //! What has to outlive the module: that a closed Mail has to be opened again,
-//! and when a restart last failed.
+//! and when Mail was last asked to quit.
 
 use std::{io, path::PathBuf};
 
@@ -22,21 +22,27 @@ pub(super) struct Duty {
 pub(super) struct Document {
     version: u64,
     pub(super) open_again: Option<Duty>,
-    pub(super) failed_at_ms: Option<u64>,
+    /// Of the last restart, whatever became of it.
+    pub(super) asked_at_ms: Option<u64>,
 }
 
 impl Default for Document {
     fn default() -> Self {
-        Self::new(None, None)
+        Self {
+            version: FORMAT.version,
+            open_again: None,
+            asked_at_ms: None,
+        }
     }
 }
 
 impl Document {
-    pub(super) fn new(open_again: Option<Duty>, failed_at_ms: Option<u64>) -> Self {
+    /// For a Mail that is asked to quit now.
+    pub(super) fn owing(duty: Duty) -> Self {
         Self {
-            version: FORMAT.version,
-            open_again,
-            failed_at_ms,
+            asked_at_ms: Some(duty.asked_at_ms),
+            open_again: Some(duty),
+            ..Self::default()
         }
     }
 }

@@ -75,6 +75,72 @@ async fn an_email_that_changes_while_the_reply_is_built_is_not_answered() {
     }
 }
 
+const ANSWERED: &str = "This email was answered while the person looked at the card. Nothing was sent. If your reply is still needed, send it again: the new card says that the email was already answered.";
+
+#[tokio::test]
+async fn an_email_that_the_person_answered_behind_the_card_is_not_answered_twice() {
+    let rig = Replies::new();
+    let shown = rig.shown().await;
+    rig.mail.change(|mail| mail.replied_to = Some(true));
+    let expected = json!({"outcome": "original_changed", "message": ANSWERED});
+    assert_eq!(shown.answer("approve").await, expected);
+    rig.assert_nothing_made();
+
+    // The next card says it, and then the person's yes counts.
+    let input = json!({"id": rig.id().await, "text": BODY});
+    let again = rig.shown_by(rig.start_with(input, "another-reply-key"));
+    let again = again.await;
+    assert_eq!(
+        again.card["facts"],
+        json!([{"label": "Note", "value": "This email was already answered."}])
+    );
+    assert_eq!(again.answer("approve").await["result"]["status"], "sent");
+}
+
+#[tokio::test]
+async fn an_answer_while_the_reply_is_built_stops_it() {
+    let (fake, building, release) = paused_at(SaveBeforeSend);
+    let rig = Replies::with(fake);
+    let mut outgoing = rig.shown().await.choose("approve");
+    entered(&building).await;
+    rig.mail.change(|mail| mail.replied_to = Some(true));
+    release.send(()).unwrap();
+    let draft = "A draft of it may be in Drafts in Apple Mail.";
+    let expected = json!({
+        "outcome": "original_changed", "message": format!("{ANSWERED} {draft}"),
+        "residual_message": true,
+    });
+    assert_eq!(receive(&mut outgoing).await, expected);
+    assert_eq!(rig.sent(), 0);
+}
+
+/// Two replies to one email, both filed before either card had its answer. The
+/// second one passed its last look at the email before the first one left.
+#[tokio::test]
+async fn of_two_replies_approved_together_only_one_goes_out() {
+    let (fake, leaving, release) = paused_at(FinalSignature);
+    let rig = Replies::with(fake);
+    let mut outgoing = rig.shown().await.choose("approve");
+    entered(&leaving).await;
+    let replies = &rig.f.planes.management.email_rules.replies;
+    let mail = original();
+    let key = &mail.full.details.mail.key;
+    let noted = replies.note(
+        crate::mail_replies::Answered {
+            account: &key.account,
+            message_id: key.message_id.as_deref(),
+            number: key.number,
+            received_second: key.received_second,
+        },
+        1_800_000_000_000,
+    );
+    noted.unwrap();
+    release.send(()).unwrap();
+    let reply = receive(&mut outgoing).await;
+    assert_eq!(reply["outcome"], "original_changed", "{reply}");
+    assert_eq!(rig.sent(), 0);
+}
+
 #[tokio::test]
 async fn the_same_email_under_another_number_is_answered_by_that_number() {
     let rig = Replies::new();

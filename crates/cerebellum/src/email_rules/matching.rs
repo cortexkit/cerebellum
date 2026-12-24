@@ -1,6 +1,5 @@
 use std::{future::Future, sync::Arc};
 
-use cerebellum_ability::app_command::address_eq;
 use tokio::{sync::watch, time::Instant};
 
 use super::{random_id, ComputerId, Effect, Rule, State, Store};
@@ -49,8 +48,8 @@ impl SendHandoff {
         rule.effect == Effect::Block
             && rule.computer == self.computer
             && rule.account.mail_account_id == self.mail_account_id
-            && rule.from.iter().any(|from| address_eq(from, &self.sender))
-            && self.recipients.iter().any(|to| rule.recipients.covers(to))
+            && rule.is_for_sender(&self.sender)
+            && self.recipients.iter().any(|to| rule.is_for_recipient(to))
     }
 }
 
@@ -156,6 +155,16 @@ impl State {
     }
 }
 
+impl Rule {
+    fn is_for_sender(&self, sender: &str) -> bool {
+        self.from.iter().any(|from| self.effect.names(from, sender))
+    }
+
+    fn is_for_recipient(&self, recipient: &str) -> bool {
+        self.recipients.covers(self.effect, recipient)
+    }
+}
+
 impl State {
     /// The Allow rules that let this email go. Every permission check of a Send,
     /// the one right before it is handed over included, reads the rules here. An
@@ -172,16 +181,16 @@ impl State {
             row.agent_id == scope.agent_id
                 && row.computer == *computer
                 && row.account.mail_account_id == scope.mail_account_id
-                && row.from.iter().any(|from| address_eq(from, scope.sender))
+                && row.is_for_sender(scope.sender)
         }) {
             match row.effect {
-                Effect::Block if scope.recipients.iter().any(|to| row.recipients.covers(to)) => {
+                Effect::Block if scope.recipients.iter().any(|to| row.is_for_recipient(to)) => {
                     return Err(Refusal::Blocked);
                 }
                 Effect::Allow
                     if !self.ended.contains(&row.agent_id)
                         && !scope.recipients.is_empty()
-                        && scope.recipients.iter().all(|to| row.recipients.covers(to)) =>
+                        && scope.recipients.iter().all(|to| row.is_for_recipient(to)) =>
                 {
                     allows.push(row.rule_id.clone());
                 }

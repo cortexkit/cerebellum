@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use cerebellum::mail_address_desk::MailOfAddress;
 use cerebellum::mail_desk::Replies;
 use cerebellum_macos::apple_mail::reply_probe::Change;
-use cerebellum_macos::apple_mail::{EventWindow, MailProcess, CONTENTS_TIMEOUT};
+use cerebellum_macos::apple_mail::{
+    EventWindow, MailContents, MailError, MailProcess, CONTENTS_TIMEOUT,
+};
 use serde_json::json;
 
 use crate::answers::{Case as Mail, THROWN_AWAY};
@@ -83,6 +85,8 @@ impl Probe {
             before.1,
             in_front == i32::try_from(self.process.pid()).ok()
         ))?;
+        // Shows whether the ids of the windows can be compared at all.
+        self.line(format!("  the module reads: {:?}", self.readings()))?;
         seen.unmet = replies.why_no_restart();
         self.line(format!("  why no restart: {:?}", seen.unmet))?;
 
@@ -114,15 +118,15 @@ impl Probe {
         ))?;
         seen.reply = answer.reply;
         seen.card = answer.card.is_some() && shown.load(Ordering::Acquire);
-        seen.rows = replies.restarts();
-        self.line(format!("  rows for the journal: {:?}", seen.rows))?;
-
         self.process = running(end)?;
         seen.same_mail = Some(self.process == before.0);
         if case == Case::Works {
             self.wait_for_arrival(before.2, issued, ARRIVAL + CASE, Instant::now() + ARRIVAL)?;
             sleep(ONLY_ONE);
         }
+        // The row is written after the call has its answer.
+        seen.rows = replies.restarts();
+        self.line(format!("  rows for the journal: {:?}", seen.rows))?;
         seen.sent = Some((before.2, arrived()?));
         seen.contents = before.1.zip(self.contents());
         seen.in_front = in_front.zip(cerebellum_macos::frontmost_process_id());
@@ -130,11 +134,16 @@ impl Probe {
         Ok(())
     }
 
-    fn contents(&self) -> Option<Contents> {
+    fn readings(&self) -> Result<MailContents, MailError> {
         let end = Instant::now() + CONTENTS_TIMEOUT;
         let mut window = EventWindow::new(end, CONTENTS_TIMEOUT);
-        let contents = self.process.contents(&mut window).ok()?;
-        Some([contents.windows, contents.viewers, contents.outbox])
+        self.process.contents(&mut window)
+    }
+
+    fn contents(&self) -> Option<Contents> {
+        let contents = self.readings().ok()?;
+        let main = contents.viewer_windows.unwrap_or_default().len();
+        Some([contents.window_count, main, contents.outbox])
     }
 
     /// As when a person began to write.

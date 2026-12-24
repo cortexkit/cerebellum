@@ -8,7 +8,7 @@
 mod checked;
 
 use crate::{
-    app_command::{address_eq, address_parts, refused_in_subject, MAX_SUBJECT_SCALARS},
+    app_command::{address_eq, address_parts, clean_subject, MAX_SUBJECT_SCALARS},
     mail_address::same_mail_address,
     mime::{self, Header},
 };
@@ -67,10 +67,7 @@ pub fn recipient(headers: &str, shown: &str, own: &str) -> Result<String, Unclea
 /// It never begins or ends with a space, so that a mail program that trims a
 /// subject doesn't change the one the person approved.
 pub fn subject(original: &str) -> String {
-    let text: String = original
-        .chars()
-        .map(|c| if refused_in_subject(c) { ' ' } else { c })
-        .collect();
+    let text = clean_subject(original);
     let text = text.trim();
     let is_reply = text
         .get(..3)
@@ -81,7 +78,8 @@ pub fn subject(original: &str) -> String {
         .chain(text.chars())
         .take(MAX_SUBJECT_SCALARS)
         .collect();
-    subject.trim_end().to_owned()
+    // The cut can fall behind a joiner, which then joins nothing.
+    clean_subject(&subject).trim_end().to_owned()
 }
 
 /// Something the card says about the original. One email can call for several.
@@ -197,6 +195,7 @@ fn automatic_name(local: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_command::MailDraft;
 
     const HEADERS: &str = concat!(
         "Authentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\n",
@@ -378,5 +377,39 @@ mod tests {
         // The cut falls directly behind a space.
         let cut = subject(&format!("{} b", "a".repeat(195)));
         assert_eq!(cut, format!("Re: {}", "a".repeat(195)));
+    }
+
+    /// Otherwise a stranger could write an email that can't be answered.
+    #[test]
+    fn a_reply_subject_is_always_one_that_can_be_sent() {
+        let family = "\u{1f469}\u{200d}\u{1f467}";
+        for (original, expected) in [
+            (
+                format!("{family} \u{2764}\u{fe0f}"),
+                format!("Re: {family} \u{2764}\u{fe0f}"),
+            ),
+            (
+                "\u{845b}\u{e0100}\u{fe00} x\u{200d}".into(),
+                "Re: \u{845b} x".into(),
+            ),
+            ("\u{3164}\u{2800}".into(), "Re:".into()),
+        ] {
+            assert_eq!(subject(&original), expected);
+        }
+        let parts = [
+            family,
+            "1\u{fe0f}\u{20e3}",
+            "\u{645}\u{200c}\u{631}",
+            "\u{fe0f}\u{202e}",
+        ];
+        for (part, before) in parts
+            .iter()
+            .flat_map(|part| (0..5).map(move |at| (part, at)))
+        {
+            let original = format!("{}{}", "x".repeat(before), part.repeat(100));
+            let subject = subject(&original);
+            let sent = MailDraft::new(None, &["ada@example.com"], &subject, "b");
+            assert!(sent.is_ok(), "{subject:?}");
+        }
     }
 }
