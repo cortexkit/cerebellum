@@ -3,8 +3,8 @@
 use super::*;
 use crate::deleted_fonso::remove_for_test;
 
-/// The grants can't be removed here, so only the withdrawal of the opt-in can
-/// end the card.
+/// The grants stay on disk here. They don't count any more, and the opt-in is
+/// withdrawn all the same.
 #[tokio::test]
 async fn an_open_card_ends_with_its_fonso_even_if_the_grants_cannot_be_removed() {
     let rig = ready_with(|rig| {
@@ -12,6 +12,8 @@ async fn an_open_card_ends_with_its_fonso_even_if_the_grants_cannot_be_removed()
         Arc::get_mut(grants).unwrap().fail_saves();
     })
     .await;
+    let (row, on) = rig.access().unwrap();
+    assert!(on);
     let (open, answer) = next_card(&rig);
     rig.expect_withdrawal();
     let delete = async {
@@ -20,8 +22,11 @@ async fn an_open_card_ends_with_its_fonso_even_if_the_grants_cannot_be_removed()
     };
     let (reply, ()) = join!(rig.complete("1"), delete);
     assert_eq!(reply["outcome"], "withdrawn", "{reply}");
-    let (_, on) = rig.access().unwrap();
-    assert!(!on);
+    assert!(rig.access().is_none());
+    // What is loaded holds the store's lock, which the last call below needs.
+    let changes = rig.changes().load(|| true).unwrap();
+    assert!(matches!(changes.live_opt_in(&row), Ok(None)));
+    drop(changes);
 
     let card = rig.cards().pop().unwrap();
     answer.send(chosen(&card, "always")).unwrap();
