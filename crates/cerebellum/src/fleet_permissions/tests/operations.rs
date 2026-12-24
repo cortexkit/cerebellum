@@ -145,6 +145,34 @@ async fn only_connected_devices_itself_may_call_and_it_may_call_nothing_else() {
     }
 }
 
+#[test]
+fn a_bind_for_records_is_admitted_to_the_management_surface_alone() {
+    use super::super::operations::bind_admitted;
+    use cerebellum_core::identity::PairedBind;
+    let module_id = || "cerebellum".to_owned();
+    let management = RouteTarget::ManagementSurface {
+        module_id: module_id(),
+    };
+    assert!(bind_admitted(PairedBind::RecordCarrier, &management));
+    for paired in [PairedBind::NotPaired, PairedBind::Refused] {
+        assert!(!bind_admitted(paired, &management), "{paired:?}");
+    }
+    for target in [
+        RouteTarget::ToolProvider {
+            module_id: module_id(),
+        },
+        RouteTarget::InternalService {
+            module_id: module_id(),
+            service_id: cortexkit_role_agent_data::SERVICE_ID.into(),
+        },
+    ] {
+        assert!(
+            !bind_admitted(PairedBind::RecordCarrier, &target),
+            "{target:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_computer_without_paired_computers_refuses_by_name_and_saves_nothing() {
     for (say, code) in [

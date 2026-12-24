@@ -28,9 +28,10 @@
 //! `cursor_invalid` is final: the caller has to begin again without a cursor.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cerebellum_core::identity::PairedBind;
 use cortexkit_fleet_guard::{Class, PageLimit, Refusal};
 use serde_json::{json, Map, Value};
-use subc_protocol::{Frame, Principal};
+use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 use super::{Keys, Problem};
@@ -53,6 +54,15 @@ const PAGE: PageLimit = PageLimit {
 
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, DELIVER | HELD | CAUGHT_UP)
+}
+
+/// A bind classified as the record carrier is admitted to this module's
+/// management surface alone, where [`handle`] serves it. No bind on another
+/// surface is classified as one today. This says so again where the bind is
+/// admitted, so that it doesn't depend on how binds are classified.
+pub(crate) fn bind_admitted(paired: PairedBind, target: &RouteTarget) -> bool {
+    RouteSurface::from_target(target) == RouteSurface::Management
+        && paired == PairedBind::RecordCarrier
 }
 
 /// Whether Callosum opened this route for itself, as was found when it was bound.

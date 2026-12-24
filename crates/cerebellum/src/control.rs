@@ -385,7 +385,7 @@ pub(super) async fn handle_control_request(
                 && !crate::agent_data::bind_admitted(&principal, &target)
                 && !catalog_consumer
                 && !management_dispatch::ability_access::bind_admitted(paired, &target)
-                && paired != PairedBind::RecordCarrier
+                && !crate::fleet_permissions::operations::bind_admitted(paired, &target)
                 && !view_reader
             {
                 return send_principal_denied(

@@ -39,14 +39,25 @@ async fn exchange(planes: &Planes, channel: u16, epoch: u32, body: Value) -> (Fr
 }
 
 async fn bind(planes: &Planes, channel: u16, module: &str, identity: BindIdentity) -> FrameType {
+    let target = RouteTarget::ManagementSurface {
+        module_id: "cerebellum".into(),
+    };
+    bind_to(planes, channel, module, identity, target).await.0
+}
+
+async fn bind_to(
+    planes: &Planes,
+    channel: u16,
+    module: &str,
+    identity: BindIdentity,
+    target: RouteTarget,
+) -> (FrameType, Value) {
     let request = ModuleControlRequest::RouteBind {
         role_versions: None,
         call_mode: None,
         route_channel: channel,
         epoch: 1,
-        target: RouteTarget::ManagementSurface {
-            module_id: "cerebellum".into(),
-        },
+        target,
         identity,
         principal: Some(Principal::Reserved {
             module_id: module.into(),
@@ -55,9 +66,7 @@ async fn bind(planes: &Planes, channel: u16, module: &str, identity: BindIdentit
         admission_facts: None,
         scope: None,
     };
-    exchange(planes, 0, 0, serde_json::to_value(request).unwrap())
-        .await
-        .0
+    exchange(planes, 0, 0, serde_json::to_value(request).unwrap()).await
 }
 
 fn calls() -> [Value; 3] {
@@ -121,4 +130,35 @@ async fn nobody_else_can_deliver_a_record() {
             assert_eq!(reply["code"], "principal_denied", "{module} {call}");
         }
     }
+}
+
+/// The route for records leads to the management surface and nowhere else.
+#[tokio::test]
+async fn the_route_for_records_is_refused_on_every_other_surface() {
+    let planes = Planes::new(Arc::new(HealthState::new()));
+    let module_id = || "cerebellum".to_owned();
+    let service = |service_id: &str| RouteTarget::InternalService {
+        module_id: module_id(),
+        service_id: service_id.into(),
+    };
+    for target in [
+        RouteTarget::ToolProvider {
+            module_id: module_id(),
+        },
+        service(cortexkit_role_agent_data::SERVICE_ID),
+        service("something-else"),
+    ] {
+        let own = BindIdentity::new(HARNESS, SESSION);
+        let (kind, reply) = bind_to(&planes, 26, "callosum", own, target.clone()).await;
+        assert_eq!(kind, FrameType::Error, "{target:?}: {reply}");
+        assert_eq!(reply["code"], "principal_denied", "{target:?}");
+        let call = json!({"name": "tool.catalog", "arguments": {}});
+        let (_, reply) = exchange(&planes, 26, 1, call).await;
+        assert_eq!(reply["code"], "route_not_bound", "{target:?}");
+    }
+    let own = BindIdentity::new(HARNESS, SESSION);
+    assert_eq!(
+        bind(&planes, 26, "callosum", own).await,
+        FrameType::Response
+    );
 }
