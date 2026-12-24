@@ -53,6 +53,8 @@ pub const SENDER_UNAVAILABLE: &str = "Mail on this computer can't send from this
 pub const ORIGINAL_CHANGED: &str =
     "The original email changed or was moved meanwhile. Nothing was sent. Read it again.";
 pub const ORIGINAL_ANSWERED: &str = "This email was answered while the person looked at the card. Nothing was sent. If your reply is still needed, send it again: the new card says that the email was already answered.";
+/// For a reply whose card gave no warning about it.
+pub const ORIGINAL_ANSWER_UNKNOWN: &str = "Alfonso can't tell any more whether this email was already answered. Nothing was sent. If your reply is still needed, send it again: the person then gets a new card.";
 /// The note that a reply was sent has to be saved before it leaves.
 pub const REPLY_NOT_NOTED: &str = "Nothing was sent, because Alfonso couldn't save a file that it needs first. Try again. If that fails too, tell the person that the disk may be full.";
 /// Follows one of the texts above once Mail began the reply.

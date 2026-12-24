@@ -1,7 +1,4 @@
-use cerebellum_ability::{
-    app_command::{address_eq, address_parts, valid_domain},
-    mail_address::same_mail_address,
-};
+use cerebellum_ability::app_command::{address_eq, address_parts, valid_domain};
 use serde::{Deserialize, Serialize};
 
 use super::Effect;
@@ -81,14 +78,33 @@ impl RecipientScope {
 
 impl Effect {
     /// Whether an address of a rule with this effect names `address`. An Allow
-    /// names only the address as the person saw it. A Block names it in upper
-    /// and lower case, because most mail systems deliver both to the same person.
+    /// names only the address as the person saw it. A Block names every
+    /// spelling that may reach the same mailbox.
     pub(super) fn names(self, in_rule: &str, address: &str) -> bool {
         match self {
             Self::Allow => address_eq(in_rule, address),
-            Self::Block => same_mail_address(in_rule, address),
+            Self::Block => may_be_one_mailbox(in_rule, address),
         }
     }
+}
+
+/// Whether mail to both addresses may land in the same mailbox. Most mail systems
+/// ignore upper and lower case, and many deliver `ada+anything@` to `ada@`. Gmail
+/// also ignores dots before the `@` and has a second domain. A system without
+/// these rules may have two people here, and a "Don't allow" for one then also
+/// holds for the other.
+fn may_be_one_mailbox(first: &str, second: &str) -> bool {
+    let mailbox = |address: &str| {
+        let address = address.to_ascii_lowercase();
+        let (local, domain) = address.rsplit_once('@')?;
+        let local = local.split('+').next().unwrap_or_default();
+        Some(match domain {
+            "gmail.com" | "googlemail.com" => (local.replace('.', ""), "gmail.com".to_owned()),
+            _ => (local.to_owned(), domain.to_owned()),
+        })
+    };
+    first.eq_ignore_ascii_case(second)
+        || mailbox(first).is_some_and(|first| Some(first) == mailbox(second))
 }
 
 fn public_domain(domain: &str) -> bool {
@@ -110,6 +126,33 @@ mod tests {
             format!("{:x}", Sha256::digest(PUBLIC_MAIL_DOMAINS)),
             "2f318389c89eb8c74e7106a5d8f78eaa9d3121256bc29ec8a797e2d8164c189c"
         );
+    }
+
+    #[test]
+    fn only_a_block_names_every_spelling_of_a_mailbox() {
+        for (in_rule, address, same) in [
+            ("boss@example.org", "BOSS@Example.ORG", true),
+            ("boss@example.org", "boss+x@example.org", true),
+            ("Boss+first@example.org", "boss+x+y@example.org", true),
+            ("boss+first@example.org", "boss@example.org", true),
+            ("boss@example.org", "b.oss@example.org", false),
+            ("boss@example.org", "boss2+boss@example.org", false),
+            ("boss@example.org", "boss+x@mail.example.org", false),
+            ("b.oss@gmail.com", "bo.ss@gmail.com", true),
+            ("boss@gmail.com", "B.O.S.S+x@GoogleMail.com", true),
+            ("b.oss+x@googlemail.com", "boss@gmail.com", true),
+            ("boss@gmail.com", "bos@gmail.com", false),
+            ("boss@gmail.com", "boss@mail.gmail.com", false),
+            ("boss@gmail.com", "boss@example.org", false),
+            // Mail can also list a sender that no email can be sent to.
+            ("o'neil@example.org", "O'Neil+x@example.org", true),
+        ] {
+            for (one, other) in [(in_rule, address), (address, in_rule)] {
+                assert_eq!(Effect::Block.names(one, other), same, "{one} {other}");
+                assert!(!Effect::Allow.names(one, other), "{one} {other}");
+            }
+        }
+        assert!(Effect::Allow.names("boss+x@example.org", "boss+x@Example.org"));
     }
 
     #[test]

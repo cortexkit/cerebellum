@@ -76,7 +76,7 @@ answer and never sends a second email.
 | `reply.sender-unavailable` | No enabled account in Mail lists the saved address. Nobody was asked. |
 | `reply.sender-unavailable.draft` | Mail didn't take the address as the sender, which shows only after the person approved the reply. `residual_message` and the end of `message` say that a draft may be left. Any refusal after Mail began the reply has them. |
 | `reply.original-changed` | The email changed or was moved while the person looked at the card. |
-| `reply.original-answered` | The same outcome for an email that was answered in that time, in Mail or by another reply, although the card didn't say so. Only `message` differs. A new reply gets a card with that note. |
+| `reply.original-answered` | The same outcome for an email that was answered in that time, in Mail or by another reply, although the card didn't say so. Only `message` differs. A new reply gets a card with that note. If nobody can tell any more whether the email was answered, and no note on the card said so, the outcome is the same with a `message` of its own. No file here shows it. |
 
 A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,

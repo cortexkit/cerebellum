@@ -445,6 +445,32 @@ git restore -- "$release_script"
 address_build
 
 mail_source=crates/cerebellum-macos/src/apple_mail/native.rs
+# Git's status and diff say nothing about a changed file with one of these flags.
+for flag in assume-unchanged skip-worktree; do
+  git update-index --"$flag" "$mail_source"
+  printf '\n// hidden edit\n' >> "$mail_source"
+  expect_refused "Mail source marked $flag" \
+    "$commands_key ($commands): the Mail index has entries Git cannot treat as ordinary tracked files" address_build
+  commands='' expect_refused "Mail source marked $flag, with only the Mail address key" \
+    "$address_key ($address): the Mail index has entries Git cannot treat as ordinary tracked files" address_build
+  git update-index --"no-$flag" "$mail_source"
+  git restore -- "$mail_source"
+done
+address_build
+
+# A submodule can ask Git to leave it out of every comparison.
+submodule=crates/cerebellum/src/fixture_module
+mkdir "$submodule"
+printf '[submodule "fixture"]\n\tpath = %s\n\turl = ./fixture\n\tignore = all\n' "$submodule" > .gitmodules
+git update-index --add --cacheinfo "160000,$tip,$submodule"
+git add .gitmodules
+git commit -qm 'Add a submodule that Git leaves out'
+expect_refused 'a new submodule that .gitmodules leaves out' \
+  "$commands_key ($commands): the reviewed Mail paths changed after" address_build
+git reset -q --hard HEAD^
+rm -rf "$submodule"
+address_build
+
 printf '\n// unreviewed edit\n' >> "$mail_source"
 expect_refused 'uncommitted Mail source edit' \
   "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build

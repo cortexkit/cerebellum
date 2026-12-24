@@ -393,6 +393,27 @@ mod tests {
                 "Re: \u{845b} x".into(),
             ),
             ("\u{3164}\u{2800}".into(), "Re:".into()),
+            // The rest of a row of marks goes, but not from a Burmese word.
+            (
+                format!("a{} b", "\u{338}".repeat(190)),
+                format!("Re: a{} b", "\u{338}".repeat(4)),
+            ),
+            ("မျှော်လင့်".into(), "Re: မျှော်လင့်".into()),
+            // Blanks that nobody can tell from a space become one, and a long row
+            // becomes shorter.
+            (
+                "a\u{2003}b\u{a0}c\u{a0}\u{a0}d \u{3000}e".into(),
+                "Re: a b\u{a0}c  d  e".into(),
+            ),
+            (
+                format!("a{}b", " ".repeat(100)),
+                format!("Re: a{}b", " ".repeat(40)),
+            ),
+            // A place for a line break goes where the script needs none.
+            (
+                "ที่\u{200b}นี่ foo\u{200b}bar".into(),
+                "Re: ที่\u{200b}นี่ foobar".into(),
+            ),
         ] {
             assert_eq!(subject(&original), expected);
         }
@@ -401,10 +422,20 @@ mod tests {
             "1\u{fe0f}\u{20e3}",
             "\u{645}\u{200c}\u{631}",
             "\u{fe0f}\u{202e}",
+            "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+            "\u{647}\u{200d}.",
+            "\u{e35}\u{e48}\u{200b}\u{e19}",
+            "\u{a0}\u{2003}x",
+            "x\u{a0}",
+            "\u{3000}\u{3000}",
+            "\u{301}\u{34f}\u{302}",
+            "a\u{103b}\u{103e}\u{1031}\u{102c}\u{103a}",
+            "a\u{1031}\u{103a}\u{103b}\u{301}\u{200d}\u{103a}",
+            "\u{645}\u{64b}\u{200d}\u{ad}\u{645}",
         ];
         for (part, before) in parts
             .iter()
-            .flat_map(|part| (0..5).map(move |at| (part, at)))
+            .flat_map(|part| (0..12).map(move |at| (part, at)))
         {
             let original = format!("{}{}", "x".repeat(before), part.repeat(100));
             let subject = subject(&original);

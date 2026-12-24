@@ -77,14 +77,41 @@ async fn an_email_that_changes_while_the_reply_is_built_is_not_answered() {
 
 const ANSWERED: &str = "This email was answered while the person looked at the card. Nothing was sent. If your reply is still needed, send it again: the new card says that the email was already answered.";
 
+const UNKNOWN: &str = "Alfonso can't tell any more whether this email was already answered. Nothing was sent. If your reply is still needed, send it again: the person then gets a new card.";
+
+/// Emails whose card says nothing about an answer, with the number of its notes.
+const NOTES_WITHOUT_AN_ANSWER: [(MailChange, usize); 3] = [
+    (|_| {}, 0),
+    (|mail| mail.server = None, 1),
+    (
+        |mail| mail.headers = Some(format!("List-Id: <news.example.com>\n{HEADERS}")),
+        1,
+    ),
+];
+
+fn count_notes(card: &Value) -> usize {
+    card["facts"].as_array().map_or(0, Vec::len)
+}
+
 #[tokio::test]
 async fn an_email_that_the_person_answered_behind_the_card_is_not_answered_twice() {
+    let expected = json!({"outcome": "original_changed", "message": ANSWERED});
+    // No other note tells the person that the email was answered.
+    let unchecked: MailChange = |mail| mail.replied_to = None;
+    for (note, notes) in NOTES_WITHOUT_AN_ANSWER.into_iter().chain([(unchecked, 1)]) {
+        let rig = Replies::new();
+        rig.mail.change(note);
+        let shown = rig.shown().await;
+        assert_eq!(count_notes(&shown.card), notes);
+        rig.mail.change(|mail| mail.replied_to = Some(true));
+        assert_eq!(shown.answer("approve").await, expected);
+        rig.assert_nothing_made();
+    }
+
     let rig = Replies::new();
     let shown = rig.shown().await;
     rig.mail.change(|mail| mail.replied_to = Some(true));
-    let expected = json!({"outcome": "original_changed", "message": ANSWERED});
     assert_eq!(shown.answer("approve").await, expected);
-    rig.assert_nothing_made();
 
     // The next card says it, and then the person's yes counts.
     let input = json!({"id": rig.id().await, "text": BODY});
@@ -95,6 +122,66 @@ async fn an_email_that_the_person_answered_behind_the_card_is_not_answered_twice
         json!([{"label": "Note", "value": "This email was already answered."}])
     );
     assert_eq!(again.answer("approve").await["result"]["status"], "sent");
+}
+
+/// The person said yes to a card that didn't warn of an earlier answer.
+#[tokio::test]
+async fn a_reply_stops_when_nobody_can_tell_any_more_whether_the_email_was_answered() {
+    let expected = json!({"outcome": "original_changed", "message": UNKNOWN});
+    for (note, notes) in NOTES_WITHOUT_AN_ANSWER {
+        let rig = Replies::new();
+        rig.mail.change(note);
+        let shown = rig.shown().await;
+        assert_eq!(count_notes(&shown.card), notes);
+        rig.mail.change(|mail| mail.replied_to = None);
+        assert_eq!(shown.answer("approve").await, expected);
+        rig.assert_nothing_made();
+    }
+
+    // A card that said the email was answered covers this.
+    let rig = Replies::new();
+    rig.mail.change(|mail| mail.replied_to = Some(true));
+    let shown = rig.shown().await;
+    rig.mail.change(|mail| mail.replied_to = None);
+    assert_eq!(shown.answer("approve").await["result"]["status"], "sent");
+}
+
+/// Alfonso's own file is lost at the first look after the yes, or only when the
+/// reply is about to leave.
+#[tokio::test]
+async fn a_reply_stops_when_the_file_of_the_answers_is_lost_behind_the_card() {
+    for at_the_end in [false, true] {
+        let home = ScratchDir::new("mail-reply-lost-behind-the-card");
+        let file = home.join("journal").join(crate::mail_replies::FILE);
+        let rig = Replies::with_disk(Fake::default(), &home);
+        assert_eq!(rig.approved().await["result"]["status"], "sent");
+
+        let lost = file.clone();
+        let rig = Replies::with_disk(
+            hooked(move |at| {
+                if at_the_end && at == FinalSignature {
+                    std::fs::remove_file(&lost).unwrap();
+                }
+                None
+            }),
+            &home,
+        );
+        // Another email, so that the card has no note.
+        rig.mail.change(|mail| {
+            mail.full.details.mail.key.message_id = Some("<another-private-id@example.com>".into());
+        });
+        let shown = rig.shown().await;
+        assert_eq!(count_notes(&shown.card), 0);
+        if !at_the_end {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let reply = shown.answer("approve").await;
+        assert_eq!(reply["outcome"], "original_changed", "{reply}");
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.starts_with(UNKNOWN), "{message}");
+        assert_eq!(reply["residual_message"] == true, at_the_end);
+        assert_eq!(rig.sent(), 0);
+    }
 }
 
 #[tokio::test]

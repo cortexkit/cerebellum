@@ -173,13 +173,32 @@ overrides, and isolates. Only the body allows LF, TAB, U+2028, and U+2029.
 
 Both also reject every other character that shows nothing, such as a blank
 letter (U+2800, U+3164) or a variation selector, because the person approves
-the text from what a card shows. What ordinary writing needs is allowed: U+FE0E
-and U+FE0F directly after an emoji or in a keycap, U+200D between two emoji, and
-U+200C and U+200D between two letters of a script that uses them, such as
-Arabic or Devanagari. More than five lines in a row that are empty or hold only
-white space are rejected, too, and so are more than 200 white-space characters in
-a row, because they push the text after them out of sight on a phone. These
-rejections are `text_control`.
+the text from what a card shows. What ordinary writing needs is allowed, one
+character at a time:
+
+- U+FE0E and U+FE0F directly after an emoji or in a keycap, and U+200D between
+  two emoji.
+- U+200C and U+200D between two letters of a script that uses them, such as
+  Arabic or Devanagari. U+200D also at the end of a word, directly after an Arabic
+  letter or after the virama, the sign that takes the vowel from a letter, of a
+  script of India or Sri Lanka.
+- U+200B between two letters of Thai, Lao, Khmer or Burmese.
+- The three complete tag sequences behind U+1F3F4 for the flags of England
+  (`gbeng`), Scotland (`gbsct`) and Wales (`gbwls`), and no other tags.
+
+The blanks within a line are limited as well, because most of them look alike and
+a long row pushes the text after it out of sight:
+
+- A row holds only spaces or only tabs, at most 40 of them. At the end of a line
+  or of the text it holds at most two.
+- U+00A0, U+202F and U+3000 stand alone, directly between two characters that
+  aren't blank. U+3000 may also begin a line, once, before such a character.
+- Every other character with the property White_Space is rejected.
+
+More than five lines in a row that are empty or hold only blanks are rejected. So
+are more than four combining marks in a row (Mn, Mc and Me), or more than six if
+all of them are Burmese, U+1000 to U+109F. A character that shows nothing doesn't
+end such a row. All these rejections are `text_control`.
 
 A string made entirely of Unicode White_Space and characters that show nothing
 is blank. The decoder preserves accepted decoded strings and recipient order
