@@ -220,7 +220,8 @@ impl AbilityGrants {
     }
 
     /// Read the pair without resolving the package. Rows with cleanup still
-    /// owed are hidden, including from rechecks of a running invocation.
+    /// owed, and rows of an agent that no longer exists, are hidden, including
+    /// from rechecks of a running invocation.
     pub fn snapshot(&self, agent_id: &str, ability: &str) -> Result<Snapshot, StoreError> {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;
@@ -265,7 +266,7 @@ impl AbilityGrants {
     }
 
     fn row_is_usable(&self, state: &ProcessState, row: &GrantRow) -> bool {
-        row.machine_uuid == self.machine_uuid && !state.removal_owed(&row.ability)
+        row.machine_uuid == self.machine_uuid && state.row_counts(&Pair::from(row))
     }
 
     /// Rows for one agent on this machine, before checking coverage of a version.

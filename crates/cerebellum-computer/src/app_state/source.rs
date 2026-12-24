@@ -143,6 +143,10 @@ pub struct ReadLimitsHit {
     /// know that nothing has the focus asks for it, so [`Self::any`] doesn't
     /// count it.
     pub focus: bool,
+    /// The application gave no answer about whether a password field has the
+    /// focus, or an element that may be one. [`Self::any`] doesn't count this
+    /// either.
+    pub password_focus: bool,
 }
 
 #[derive(Default)]
@@ -162,6 +166,7 @@ impl ReadLimitsHit {
         self.depth = self.depth.or(other.depth);
         self.time |= other.time;
         self.focus |= other.focus;
+        self.password_focus |= other.password_focus;
     }
 }
 

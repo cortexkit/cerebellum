@@ -1684,6 +1684,38 @@ async fn a_focus_that_got_no_answer_refuses_type_and_keys_before_dispatch() {
     assert_fallback_focus_refuses(false, unanswered, 0).await;
 }
 
+/// The application marks an ordinary field as focused, and gave no answer for a
+/// password field. For any other element without an answer the mark counts.
+#[tokio::test]
+async fn a_password_field_whose_focus_got_no_answer_refuses_beside_a_marked_field() {
+    for (password_focus, refused) in [(true, true), (false, false)] {
+        let shared = Shared::handle();
+        let desk = focused_text_desk();
+        {
+            let mut state = desk.state();
+            state.focus = DeskFocus::Nothing;
+            state.roots[0].children[0].focused = true;
+            state.limits_hit = ReadLimitsHit {
+                focus: true,
+                password_focus,
+                ..Default::default()
+            };
+        }
+        let plane = plane_on(&shared, &desk, true);
+        let management = granted_management().await;
+        for (name, request) in [
+            ("computer.type", type_request()),
+            ("computer.keys", keys_request(&["a"])),
+        ] {
+            let reply = serve(&plane, name, request, &management, &FakeClock::new()).await;
+            let says_unreadable =
+                reply["outcome"] == "secure_field_refused" && reply["reason"] == "focus_unreadable";
+            assert_eq!(says_unreadable, refused, "{name}: {reply}");
+        }
+        assert_eq!(dispatched_calls(&shared).is_empty(), refused);
+    }
+}
+
 async fn assert_fallback_focus_refuses(
     failed: bool,
     limits_hit: ReadLimitsHit,

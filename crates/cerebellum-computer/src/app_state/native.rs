@@ -150,6 +150,7 @@ fn convert_state(state: AxAppState) -> RawAppState {
             depth: state.limits_hit.depth,
             time: state.limits_hit.time,
             focus: state.limits_hit.focus,
+            password_focus: state.limits_hit.password_focus,
         },
     }
 }

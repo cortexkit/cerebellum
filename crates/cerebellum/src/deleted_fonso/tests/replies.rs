@@ -42,6 +42,8 @@ struct Script {
     /// Whom `agent.resolve` may be asked about, when that isn't [`GONE`].
     asked_about: Option<&'static str>,
     calls: Vec<(&'static str, Value)>,
+    /// When `agent.list` was called.
+    listed_at: Vec<tokio::time::Instant>,
     opened: usize,
     closed: usize,
 }
@@ -100,6 +102,13 @@ impl Entorhinal {
         self.methods().iter().filter(|m| **m == method).count()
     }
 
+    /// The seconds from `start` to each `agent.list`.
+    pub(super) fn listed_after(&self, start: tokio::time::Instant) -> Vec<u64> {
+        let script = self.script.lock().unwrap();
+        let after = |at: &tokio::time::Instant| at.duration_since(start).as_secs();
+        script.listed_at.iter().map(after).collect()
+    }
+
     /// How many routes were opened and closed.
     pub(super) fn routes(&self) -> (usize, usize) {
         let script = self.script.lock().unwrap();
@@ -132,6 +141,7 @@ impl CatalogReadRoute for Route {
         script.calls.push((method, params.clone()));
         let answer = match method {
             "agent.list" => {
+                script.listed_at.push(tokio::time::Instant::now());
                 assert_eq!(params["include_gone"], true);
                 assert_eq!(params["limit"], 200);
                 if script.list.len() > 1 {

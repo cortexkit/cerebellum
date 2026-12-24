@@ -7,13 +7,22 @@ use super::{AbilityGrants, AccessState, CommittedChange, Pair, StoreError};
 use crate::private_content::ReplaceError;
 
 impl AbilityGrants {
-    /// Save nothing for the agents in this set, which the caller can add to.
+    /// Save nothing for the agents in this set, which the caller can add to, and
+    /// let no saved row of theirs allow anything.
     pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
         self.grants.share_ended_agents(ended);
         self
     }
 
-    /// Every agent that the grant file names.
+    /// The agent no longer exists. This works also while its rows can't be
+    /// removed.
+    pub(crate) fn end_agent(&self, agent: &str) -> Result<(), StoreError> {
+        self.lock()?.end_agent(agent);
+        Ok(())
+    }
+
+    /// Every agent that the grant file names, those that no longer exist
+    /// included: their rows are still to be removed.
     pub(crate) fn agents_with_rows(&self) -> Result<BTreeSet<String>, StoreError> {
         let mut state = self.lock()?;
         let stored = self.load_locked(&mut state)?;

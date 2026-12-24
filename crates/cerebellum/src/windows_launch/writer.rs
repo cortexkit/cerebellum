@@ -192,6 +192,27 @@ impl LaunchState {
     }
 }
 
+/// Run `read` on the launch journal that belongs to the profiles in `profiles`.
+/// No writer changes it meanwhile, in this process or another one.
+pub(super) fn with_journal_beside<T>(
+    profiles: &Path,
+    read: impl FnOnce(&Journal) -> T,
+) -> Result<T, Failure> {
+    let journal_dir = profiles
+        .parent()
+        .ok_or(Failure::JournalOpen)?
+        .join("journal");
+    let open =
+        |path: &Path| HeldManagedRoot::open_windows(path, false).map_err(|_| Failure::JournalOpen);
+    let profile_root = open(profiles)?;
+    let writer = DurableWriter {
+        journal_dir: open(&journal_dir)?,
+    };
+    let _guard = writer.lock(&profile_root)?;
+    let journal = writer.open().map_err(|_| Failure::JournalOpen)?;
+    Ok(read(&journal))
+}
+
 fn open_profile_root(home: &Path) -> Result<(HeldManagedRoot, ProfileLifecycle), Failure> {
     let lifecycle = data_root::open_at_data_home(home)
         .map_err(|_| Failure::JournalOpen)?

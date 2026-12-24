@@ -1628,7 +1628,9 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
         // even one that checks only the wall clock, can grant it again.
         assert_eq!(durable.load().unwrap().unwrap().grants, Vec::new());
         assert!(
-            published.is_usable(store.now_ms(), store.machine_uuid()),
+            published
+                .expires_at_ms
+                .is_some_and(|end| store.now_ms() < end),
             "the answer's own wall-clock lifetime has not ended"
         );
         assert_eq!(

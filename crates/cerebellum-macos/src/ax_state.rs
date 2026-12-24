@@ -16,6 +16,8 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFEqual, CFHash, CFNumber, CFRetained, CFString, CFType,
 };
 
+use crate::ax_focus::leaves_focus_unknown;
+
 type CfTypeRef = *const c_void;
 
 const AX_ERROR_SUCCESS: i32 = 0;
@@ -179,6 +181,9 @@ pub struct AxStateLimitsHit {
     /// focus, or about which elements there are. So an element that has the
     /// focus can be missing here or look as if it hadn't.
     pub focus: bool,
+    /// The application gave no answer about whether a password field has the
+    /// focus, or an element that may be one (see [`may_be_password_field`]).
+    pub password_focus: bool,
 }
 
 /// Why an application could not be read at all.
@@ -320,6 +325,17 @@ fn may_be_password_field(values: &CFArray<CFType>) -> bool {
             string_at(values, 0).as_deref(),
             None | Some("AXTextField" | "AXTextArea" | "AXComboBox")
         )
+}
+
+/// Whether the application gave no answer about whether this element has the
+/// focus, and whether the element is a password field or may be one.
+fn unread_focus(values: &CFArray<CFType>) -> (bool, bool) {
+    let unread = values.get(8).is_some_and(|focused| {
+        is_error_marker(&focused) && marked_error(&focused).is_none_or(leaves_focus_unknown)
+    });
+    let says_password = |index| string_at(values, index).as_deref() == Some("AXSecureTextField");
+    let password = says_password(0) || says_password(1) || may_be_password_field(values);
+    (unread, unread && password)
 }
 
 /// The element's value and the description of its value. An application can
@@ -467,8 +483,9 @@ impl Reader {
                 .map(CFBoolean::as_bool)
         };
 
-        self.limits_hit.focus |=
-            values.get(8).as_deref().and_then(marked_error) == Some(AX_ERROR_CANNOT_COMPLETE);
+        let (focus, password_focus) = unread_focus(values);
+        self.limits_hit.focus |= focus;
+        self.limits_hit.password_focus |= password_focus;
 
         let (value, value_description) = value_and_description(values);
         // Asked only where there is a value to set, so an element without one
@@ -518,7 +535,7 @@ impl Reader {
         let name = CFString::from_static_str("AXChildren");
         let count = attribute_value_count(&read.element, &name).unwrap_or_else(|code| {
             self.limits_hit.time |= self.remaining_seconds().is_none();
-            self.limits_hit.focus |= code == AX_ERROR_CANNOT_COMPLETE;
+            self.limits_hit.focus |= leaves_focus_unknown(code);
             0
         });
         // Read only the count for a closed menu, unless the caller requested
@@ -553,7 +570,7 @@ impl Reader {
         })
         .unwrap_or_else(|code| {
             self.limits_hit.time |= self.remaining_seconds().is_none();
-            self.limits_hit.focus |= code == AX_ERROR_CANNOT_COMPLETE;
+            self.limits_hit.focus |= leaves_focus_unknown(code);
             Vec::new()
         });
         for child in children {
@@ -825,7 +842,7 @@ pub fn read_app_state_with_menus(
         deadline,
         &mut limits_hit,
     );
-    limits_hit.focus |= matches!(windows, Err(AX_ERROR_CANNOT_COMPLETE));
+    limits_hit.focus |= matches!(windows, Err(code) if leaves_focus_unknown(code));
     tops.extend(windows.unwrap_or_default());
     let focused = set_timeout_until(&application, deadline)
         .then(|| copy_attribute(&application, "AXFocusedUIElement"))
@@ -997,20 +1014,10 @@ mod tests {
 
     type Attribute = Result<&'static str, i32>;
 
-    /// What is taken from a reply with these attributes and nothing else.
-    fn value_of(
-        role: Attribute,
-        subrole: Attribute,
-        description: Attribute,
-        value: Attribute,
-    ) -> (AxStateValue, Option<String>) {
+    /// A reply with these attributes and nothing else.
+    fn reply_with(attributes: &[(&str, Attribute)]) -> CFRetained<CFArray<CFType>> {
         let mut reply = vec![Err(AX_ERROR_NO_VALUE); ATTRIBUTES.len()];
-        for (name, attribute) in [
-            ("AXRole", role),
-            ("AXSubrole", subrole),
-            ("AXValueDescription", description),
-            ("AXValue", value),
-        ] {
+        for &(name, attribute) in attributes {
             let index = ATTRIBUTES.iter().position(|known| *known == name).unwrap();
             reply[index] = attribute;
         }
@@ -1021,12 +1028,53 @@ mod tests {
                 Err(code) => failed(code),
             })
             .collect();
-        value_and_description(&CFArray::from_retained_objects(&reply))
+        CFArray::from_retained_objects(&reply)
+    }
+
+    /// What is taken from a reply with these attributes.
+    fn value_of(
+        role: Attribute,
+        subrole: Attribute,
+        description: Attribute,
+        value: Attribute,
+    ) -> (AxStateValue, Option<String>) {
+        value_and_description(&reply_with(&[
+            ("AXRole", role),
+            ("AXSubrole", subrole),
+            ("AXValueDescription", description),
+            ("AXValue", value),
+        ]))
     }
 
     const SECRET: &str = "hunter2";
     /// kAXErrorFailure, one of the errors that say nothing about the subrole.
     const FAILURE: i32 = -25_200;
+
+    /// Whether the focus is unknown, and whether it is that of a password field.
+    #[test]
+    fn a_focus_that_got_no_answer_is_unknown_whatever_the_error_is() {
+        let unread = |subrole, focused| {
+            unread_focus(&reply_with(&[
+                ("AXRole", Ok("AXTextField")),
+                ("AXSubrole", subrole),
+                ("AXFocused", focused),
+            ]))
+        };
+        let (ordinary, password) = (Err(AX_ERROR_NO_VALUE), Ok("AXSecureTextField"));
+        for silence in [AX_ERROR_CANNOT_COMPLETE, FAILURE] {
+            assert_eq!(unread(ordinary, Err(silence)), (true, false), "{silence}");
+            assert_eq!(unread(password, Err(silence)), (true, true), "{silence}");
+            // Nobody can tell that this isn't a password field.
+            assert_eq!(unread(Err(FAILURE), Err(silence)), (true, true));
+        }
+        for answer in [
+            AX_ERROR_NO_VALUE,
+            AX_ERROR_ATTRIBUTE_UNSUPPORTED,
+            AX_ERROR_INVALID_ELEMENT,
+        ] {
+            assert_eq!(unread(password, Err(answer)), (false, false), "{answer}");
+        }
+    }
 
     #[test]
     fn a_text_field_that_may_be_a_password_field_keeps_its_value_back() {

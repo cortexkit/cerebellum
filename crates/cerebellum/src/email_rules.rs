@@ -205,7 +205,8 @@ struct State {
     /// Ids of the rules removed while a Send they allowed was outstanding. Rule
     /// ids are never reused, so an id stays true for as long as this process.
     removed_during_send: HashSet<String>,
-    /// Agents that no longer exist. No rule is saved for them.
+    /// Agents that no longer exist. No rule is saved for them, and none that
+    /// they still have allows an email.
     ended: crate::deleted_fonso::EndedAgents,
 }
 
@@ -251,6 +252,8 @@ impl Store {
         Self::new(Storage::at(path, floor))
     }
 
+    /// The rules as they are stored. This doesn't say what is allowed: a rule can
+    /// belong to an agent that no longer exists.
     pub(crate) async fn list(&self, agent: Option<&str>) -> Result<Vec<Rule>, Error> {
         let mut state = self.state.lock().await;
         let (mut rows, _) = self.storage.load(&mut state, || true)?;
@@ -260,7 +263,8 @@ impl Store {
         Ok(rows)
     }
 
-    /// The rules Permissions lists: the stored ones, and each removed Allow that
+    /// The rules Permissions lists: the stored ones of agents that still exist,
+    /// and each removed Allow that
     /// a Send still outstanding relies on. Its removal isn't confirmed yet, so
     /// the row stays until then, though it no longer allows anything. Kept only
     /// in memory: no old call is left after a restart.
@@ -272,6 +276,7 @@ impl Store {
         // between leaving the store and being kept.
         let mut state = self.state.lock().await;
         let (mut rows, _) = self.storage.load(&mut state, || true)?;
+        rows.retain(|row| !state.ended.contains(&row.agent_id));
         for rule in self.handoffs.removed_rules() {
             if rows.iter().all(|row| row.rule_id != rule.rule_id) {
                 rows.push(rule);

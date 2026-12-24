@@ -55,7 +55,8 @@ impl Approval {
         {
             return None;
         }
-        if !entry.is_live(clock.suspend_inclusive_now(), grants.agent_grants.now_ms()) {
+        let reading = grants.takeover_reading(clock.suspend_inclusive_now());
+        if !entry.is_live(&self.key, &reading) {
             timed.entries.remove(&self.key);
             return None;
         }
@@ -157,15 +158,23 @@ struct WallWindow {
     expires_at_ms: u64,
 }
 
+/// What decides at one moment whether an approval still counts.
+struct Reading<'a> {
+    now: MonoInstant,
+    now_ms: u64,
+    /// Knows which agents no longer exist.
+    agents: &'a crate::agent_grants::AgentGrants,
+}
+
 impl Entry {
-    fn is_live(&self, now: MonoInstant, now_ms: u64) -> bool {
+    fn is_live(&self, key: &ApprovalKey, at: &Reading<'_>) -> bool {
         // The monotonic deadline counts sleep even if the wall clock moves
         // back. The displayed wall window can also end the approval sooner.
-        self.expires > now
-            && self
-                .wall_window
-                .as_ref()
-                .is_none_or(|window| (window.granted_at_ms..window.expires_at_ms).contains(&now_ms))
+        self.expires > at.now
+            && self.wall_window.as_ref().is_none_or(|window| {
+                (window.granted_at_ms..window.expires_at_ms).contains(&at.now_ms)
+            })
+            && !at.agents.has_ended(key.holder.agent_id())
     }
 
     fn matches_worker_scope(&self, current: Option<&ScopeKey>) -> bool {
@@ -191,11 +200,13 @@ impl Approvals {
     fn entry(
         &mut self,
         key: ApprovalKey,
-        now: MonoInstant,
-        now_ms: u64,
+        at: &Reading<'_>,
         device_check: bool,
         worker_scope: Option<&ScopeKey>,
     ) -> Option<&Entry> {
+        if at.agents.has_ended(key.holder.agent_id()) {
+            return None;
+        }
         if self.entries.iter().any(|(old, entry)| {
             old.holder == key.holder
                 && worker_scope
@@ -207,7 +218,7 @@ impl Approvals {
         // The freshly resolved target proves any previous process at this PID
         // is gone. Nothing for that process can be carried across PID reuse.
         self.entries.retain(|old, entry| {
-            entry.is_live(now, now_ms)
+            entry.is_live(old, at)
                 && !(old.holder == key.holder
                     && entry
                         .worker_scope
@@ -227,7 +238,7 @@ impl Approvals {
                 getrandom::getrandom(&mut nonce).ok()?;
                 entry.insert(Entry {
                     id: format!("takeover_{:032x}", u128::from_be_bytes(nonce)),
-                    expires: now.saturating_add(TAKEOVER_QUESTION_DEADLINE),
+                    expires: at.now.saturating_add(TAKEOVER_QUESTION_DEADLINE),
                     wall_window: None,
                     device_checked: device_check,
                     worker_scope: worker_scope.cloned(),
@@ -238,6 +249,14 @@ impl Approvals {
 }
 
 impl ComputerGrants {
+    fn takeover_reading(&self, now: MonoInstant) -> Reading<'_> {
+        Reading {
+            now,
+            now_ms: self.agent_grants.now_ms(),
+            agents: &self.agent_grants,
+        }
+    }
+
     /// Apply the live takeover setting without granting takeover to any caller.
     #[doc(hidden)]
     pub fn set_takeover_timed(&self, enabled: bool) {
@@ -288,8 +307,7 @@ impl ComputerGrants {
                 .then(|| {
                     state.timed_takeover.entry(
                         key.clone(),
-                        clock.suspend_inclusive_now(),
-                        self.agent_grants.now_ms(),
+                        &self.takeover_reading(clock.suspend_inclusive_now()),
                         context.approvals.device_check,
                         worker_scope,
                     )
@@ -346,12 +364,13 @@ impl ComputerGrants {
         }
         // Revocation and tightening remove the pending entry too. A delayed
         // answer must not restore what the person just withdrew.
-        let now_ms = self.agent_grants.now_ms();
+        let reading = self.takeover_reading(now);
+        let now_ms = reading.now_ms;
         let entries = &mut state.timed_takeover.entries;
         let Some(entry) = entries.get_mut(&question.key) else {
             return Err(ConsentRefusal::GrantedNotExecuted);
         };
-        if !entry.is_live(now, now_ms) {
+        if !entry.is_live(&question.key, &reading) {
             entries.remove(&question.key);
             return Err(ConsentRefusal::GrantedNotExecuted);
         }
@@ -381,11 +400,11 @@ impl ComputerGrants {
     ) -> Vec<TimedTakeoverRow> {
         let rows: Vec<_> = {
             let mut state = lock(&self.state);
-            let now_ms = self.agent_grants.now_ms();
+            let reading = self.takeover_reading(now);
             state
                 .timed_takeover
                 .entries
-                .retain(|_, entry| entry.is_live(now, now_ms));
+                .retain(|key, entry| entry.is_live(key, &reading));
             state
                 .timed_takeover
                 .entries
@@ -425,11 +444,11 @@ impl ComputerGrants {
     ) -> crate::permissions::RevokeOutcome {
         use crate::permissions::RevokeOutcome;
         let mut state = lock(&self.state);
-        let now_ms = self.agent_grants.now_ms();
+        let reading = self.takeover_reading(now);
         state
             .timed_takeover
             .entries
-            .retain(|_, entry| entry.is_live(now, now_ms));
+            .retain(|key, entry| entry.is_live(key, &reading));
         // A first card names an entry even before an approval can be listed.
         if !state
             .timed_takeover
@@ -466,10 +485,9 @@ impl ComputerGrants {
         clock: &impl MonotonicClock,
     ) -> bool {
         let mut state = lock(&self.state);
-        let now = clock.suspend_inclusive_now();
-        let now_ms = self.agent_grants.now_ms();
+        let reading = self.takeover_reading(clock.suspend_inclusive_now());
         let entries = &mut state.timed_takeover.entries;
-        entries.retain(|_, entry| entry.is_live(now, now_ms));
+        entries.retain(|key, entry| entry.is_live(key, &reading));
         entries
             .values()
             .any(|entry| entry.matches_worker_scope(Some(key)))
