@@ -416,6 +416,49 @@ mod tests {
         bytes
     }
 
+    /// The protected list and the script hosts are matched by the names that
+    /// Windows' own programs state, so read them from the real files.
+    #[cfg(windows)]
+    #[test]
+    fn windows_programs_state_the_original_names_that_are_matched() {
+        use crate::platform::windows_principal::{
+            shell_image, signed_script_host, Principal, SYSTEM_SCRIPT_HOSTS,
+        };
+
+        let system = cerebellum_windows::windows_system_directory().unwrap();
+        let original = |name: &str| {
+            let powershell = system.join(r"WindowsPowerShell\v1.0").join(name);
+            let mut file = [system.join(name), powershell]
+                .iter()
+                .find_map(|path| std::fs::File::open(path).ok())?;
+            let len = file.metadata().unwrap().len() as usize;
+            read_image_version(&mut file, len)
+                .unwrap()
+                .original_filename
+        };
+        let mut found = 0;
+        for name in SYSTEM_SCRIPT_HOSTS {
+            let Some(program) = original(name) else {
+                continue;
+            };
+            found += 1;
+            let principal = Principal::Signed {
+                root: [0; 32],
+                cn: "Microsoft Windows".into(),
+                organization: "Microsoft Corporation".into(),
+                program,
+            };
+            assert!(signed_script_host(&principal), "{name}: {principal}");
+        }
+        assert!(
+            found >= 5,
+            "only {found} of Windows' script hosts were read"
+        );
+        if let Some(prompt) = original("CredentialUIBroker.exe") {
+            assert!(shell_image(&prompt), "{prompt}");
+        }
+    }
+
     #[test]
     fn original_filename_comes_from_the_images_version_tables() {
         let found = image_version(&version_image(&["Fixture.exe", "Fixture.exe"])).unwrap();

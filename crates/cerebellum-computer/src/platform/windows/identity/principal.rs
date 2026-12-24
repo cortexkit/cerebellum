@@ -320,6 +320,8 @@ const SHARED_RUNTIMES: &[&str] = &[
     "pyw.exe",
     "node.exe",
     "dotnet.exe",
+    // What Microsoft's `dotnet.exe` states as its original file name.
+    ".NET Host",
     "deno.exe",
     "bun.exe",
     "electron.exe",
