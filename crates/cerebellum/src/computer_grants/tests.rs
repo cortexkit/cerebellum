@@ -1684,4 +1684,5 @@ mod holders;
 
 mod agent_app_ops;
 pub(crate) mod cards;
+mod terminal_apps;
 mod windows_package_signer;

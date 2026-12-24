@@ -67,16 +67,26 @@ impl ComputerGrants {
     ) -> Vec<&'static str> {
         let can_mint = caller.holder.is_some() && self.agent_grants.can_record();
         let head = matches!(caller.holder, Some(GrantHolder::Head { .. }));
+        let terminal = need.is_terminal();
         let mut choices = match need {
             GrantNeed::App { .. } if can_mint => vec![ALLOW_30M],
             _ => vec![ALLOW_ONCE],
         };
-        if matches!(need, GrantNeed::App { .. }) && self.offers_always(caller, identity) {
+        if matches!(need, GrantNeed::App { .. }) && self.offers_always(caller, need, identity) {
             choices.push(ALLOW_ALWAYS);
         }
-        if can_mint {
+        // Both whole-computer choices are kept in one row for each Fonso. Its
+        // lasting yes doesn't cover a terminal, so the terminal's card can be
+        // raised while that yes stands. An answer of 30 minutes would then
+        // replace it, and the person would lose what they allowed for good.
+        let keeps_lasting = terminal
+            && caller
+                .holder
+                .as_ref()
+                .is_some_and(|holder| self.agent_grants.lasting_whole_computer(holder));
+        if can_mint && !keeps_lasting {
             choices.push(COMPUTER_30M);
-            if head {
+            if head && !terminal {
                 choices.push(COMPUTER_ALWAYS);
             }
         }
@@ -146,7 +156,7 @@ pub(super) fn render_options(
                     .with_detail("Covers every app, including taking over your mouse and keyboard.")
                     .danger(),
                 COMPUTER_ALWAYS => ConsentOption::grant(*id, "Always allow the whole computer")
-                    .with_detail("Covers every app, including taking over your mouse and keyboard.")
+                    .with_detail("Covers every app except terminals, including taking over your mouse and keyboard.")
                     .danger(),
                 _ => return None,
             })

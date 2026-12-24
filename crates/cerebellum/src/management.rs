@@ -387,6 +387,14 @@ impl AppCode for LinuxAppCode {
         Ok(self.prove()?.subject == designated_requirement)
     }
 
+    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+        let app = self.prove()?;
+        Ok(app
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()))
+    }
+
     fn provenance(&self) -> crate::computer_grants::AppProvenance {
         self.prove()
             .map(|app| crate::computer_capability::linux::provenance(&app.subject, Some(&app.path)))
@@ -669,7 +677,7 @@ pub struct ManagementPlane {
     pub(crate) email_fixture: crate::management_dispatch::email::Fixture,
     #[cfg(feature = "test-support")]
     pub(crate) ability_package_folder: Option<std::path::PathBuf>,
-    ability_fleet_identity: OnceLock<FleetIdentity>,
+    ability_fleet_identity: OnceLock<Arc<FleetIdentity>>,
     #[cfg(any(test, app_commands_test_support))]
     pub(crate) ability_access_fixture: crate::management_dispatch::ability_access::Fixtures,
     unified_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
@@ -986,10 +994,10 @@ impl ClearSettlement {
 impl ManagementPlane {
     /// Publish the daemon-backed identity source after the plane is shared.
     pub(crate) fn set_ability_fleet_identity(&self, identity: FleetIdentity) {
-        let _ = self.ability_fleet_identity.set(identity);
+        let _ = self.ability_fleet_identity.set(Arc::new(identity));
     }
 
-    pub(crate) fn ability_fleet_identity(&self) -> Option<&FleetIdentity> {
+    pub(crate) fn ability_fleet_identity(&self) -> Option<&Arc<FleetIdentity>> {
         self.ability_fleet_identity.get()
     }
 

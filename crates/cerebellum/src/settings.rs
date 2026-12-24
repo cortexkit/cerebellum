@@ -149,7 +149,7 @@ fn schema_declaration() -> Value {
         "app_use": app_use,
         "app_approval": bounded_approval(
             "App approval",
-            "Choose whether each app asks or signed apps are allowed without asking.",
+            "Choose whether each app asks or signed apps are allowed without asking. Terminal apps always ask.",
             json!(["signed_apps", "each_app"]),
             json!("each_app"),
             safety_presets([("signed_apps", "Signed apps don't ask"), each_app, each_app, each_app]),

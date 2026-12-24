@@ -98,6 +98,8 @@ If the computer's clock moves back and Approvals can't establish which answer ca
 
 An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so.
 
+A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again.
+
 ### Approve a mouse takeover
 
 Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
@@ -198,13 +200,13 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Each site**, at the Browse, Edit or Full site access level shown on the card. The Fonso's own browser and your Chrome are approved separately.
 - **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions.
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
-- **Each app**, for reading and acting inside it.
+- **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
 - **Bringing apps to the front** for foreground app use.
 - **Filling in a saved login** from the vault, which the vault asks you to approve.
 
-Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused.
+Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused. A flow can't use a terminal at all.
 
 ### What it always refuses
 
@@ -275,7 +277,7 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/app_approval`
 
-**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
+**App approval.** With `each_app` (the default), each new app asks. The card names the app and, on lines of their own, its publisher and its identifier. The app chooses its name, but not those lines. An unknown publisher is shown as unknown. With `signed_apps`, an attended Fonso can use an app signed by a developer team or the system without asking. The permission is listed for that Fonso and you can withdraw it. Unsigned and ad-hoc-signed apps still ask, terminal apps always ask, and Fonsos still can't use the Alfonso app, iPhone Mirroring or approval windows. Applies to the next call.
 
 ### `/computer_use/takeover_approval`
 

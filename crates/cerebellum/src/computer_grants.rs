@@ -599,6 +599,12 @@ pub trait AppCode: Send + Sync {
         AppProvenance::default()
     }
 
+    /// The file name of the verified program, on Linux. The identity of a
+    /// program without a package is a digest, which doesn't say which app it is.
+    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+        Ok(None)
+    }
+
     /// The exact running process an approval can cover when it cannot outlive
     /// the app. No binding means ordinary signer-based grant policy applies.
     #[cfg(any(windows, test))]
@@ -701,6 +707,18 @@ impl std::fmt::Debug for GrantNeed {
 }
 
 impl GrantNeed {
+    /// Whether this is about a terminal, which no lasting yes covers.
+    fn is_terminal(&self) -> bool {
+        match self {
+            Self::App {
+                bundle_identity,
+                code,
+                ..
+            } => terminal_apps::is_terminal(bundle_identity, code.as_ref()),
+            Self::Takeover => false,
+        }
+    }
+
     fn grant_kind(&self) -> &'static str {
         match self {
             Self::App { .. } => "app",
@@ -894,6 +912,8 @@ pub struct ConsentContext {
     #[cfg(takeover_timed_approval_reviewed)]
     pub(crate) timed_worker_scopes: Option<Arc<crate::scope_watch::ScopeRevocation>>,
     pub(crate) approvals: crate::settings::ApprovalSettings,
+    /// Reads the asking Fonso's name for a card that says what it could do.
+    pub(crate) agent_names: Option<Arc<crate::ability_grants::card_text::FleetIdentity>>,
     /// A flow (see `AcceptedBindFacts::flow_id`) has no person to ask: it may use
     /// its owner's persistent app grants, but never raises a consent question.
     pub unattended: bool,
@@ -961,6 +981,7 @@ impl ConsentContext {
             #[cfg(takeover_timed_approval_reviewed)]
             timed_worker_scopes: None,
             approvals: Default::default(),
+            agent_names: None,
             carrier,
             route,
             drain,
@@ -1459,11 +1480,16 @@ impl ComputerGrants {
     /// Whether a question to this caller about this process may offer
     /// `allow_always`.
     ///
-    /// All four must hold: a daemon-attested identity to key the record by, a
+    /// All five must hold: a daemon-attested identity to key the record by, a
     /// machine identity to bind it to, a store that was read, so that writing
-    /// does not overwrite one that could not be, and an app identity that
-    /// lasts beyond this one build.
-    fn offers_always(&self, caller: &GrantCaller, identity: Option<&AppIdentity>) -> bool {
+    /// does not overwrite one that could not be, an app identity that
+    /// lasts beyond this one build, and an app that isn't a terminal.
+    fn offers_always(
+        &self,
+        caller: &GrantCaller,
+        need: &GrantNeed,
+        identity: Option<&AppIdentity>,
+    ) -> bool {
         matches!(
             caller.holder,
             Some(crate::agent_grants::GrantHolder::Head { .. })
@@ -1471,11 +1497,16 @@ impl ComputerGrants {
             && self.agent_grants.can_record()
             && self.machine_uuid.is_some()
             && identity.is_some_and(AppIdentity::names_a_lasting_signer)
+            && !need.is_terminal()
     }
 
     /// Used by flow installation to predict whether an app action would ask.
     /// Dispatch separately verifies the running application's code signature.
     pub(crate) fn has_standing_app_grant(&self, agent_project_id: &str, bundle: &str) -> bool {
+        // A flow never uses a terminal, whatever its Fonso may do: see `standing`.
+        if terminal_apps::names_terminal(bundle) {
+            return false;
+        }
         self.agent_grants
             .live_rows(Some(agent_project_id), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
@@ -1500,6 +1531,9 @@ impl ComputerGrants {
         bundle: &str,
         signer: &str,
     ) -> bool {
+        if terminal_apps::names_terminal(bundle) {
+            return false;
+        }
         self.agent_grants
             .live_rows(Some(agent), self.agent_grants.now_ms())
             .is_ok_and(|rows| {
@@ -1544,13 +1578,21 @@ impl ComputerGrants {
             Err(error) => return Standing::IdentityUnreadable(error),
             Ok(None) => {}
         }
-        if let Some(used) = caller.holder.as_ref().and_then(|holder| {
-            self.agent_grants.authorize_filtered(
-                holder,
-                crate::agent_grants::GrantDemand::computer(need),
-                |row| !unattended || !row.setting_issued(),
-            )
-        }) {
+        // A flow has nobody to ask, so it can't use a terminal at all, not even
+        // while a 30-minute yes for its Fonso still runs.
+        let excluded = unattended && need.is_terminal();
+        if let Some(used) = caller
+            .holder
+            .as_ref()
+            .filter(|_| !excluded)
+            .and_then(|holder| {
+                self.agent_grants.authorize_filtered(
+                    holder,
+                    crate::agent_grants::GrantDemand::computer(need),
+                    |row| !unattended || !row.setting_issued(),
+                )
+            })
+        {
             return Standing::Granted(used);
         }
         let subject = Subject::of(caller, need);
@@ -1803,6 +1845,13 @@ impl ComputerGrants {
             .carrier
             .as_ref()
             .ok_or_else(|| no_card(NoCard::NoAgentSession))?;
+        // Read before the session opens, so that a slow answer can't outlast it.
+        let agent_name = match (&context.agent_names, &caller.holder) {
+            (Some(names), Some(holder)) if need.is_terminal() => {
+                Box::pin(names.name(holder.agent_id())).await
+            }
+            _ => None,
+        };
         let live = carrier
             .live()
             .map_err(|why| no_card(NoCard::of_not_live(why)))?;
@@ -1835,6 +1884,7 @@ impl ComputerGrants {
                 &mut session,
                 identity,
                 signature_changed,
+                agent_name.as_deref(),
                 context.approvals.device_check,
                 #[cfg(takeover_timed_approval_reviewed)]
                 timed_takeover,
@@ -2357,6 +2407,7 @@ impl ComputerGrants {
         session: &mut DeskSession<'_>,
         identity: Option<AppIdentity>,
         signature_changed: bool,
+        agent_name: Option<&str>,
         device_check: bool,
         #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
@@ -2417,6 +2468,7 @@ impl ComputerGrants {
             &offered,
             signature_changed,
             identity.as_ref(),
+            agent_name,
             #[cfg(takeover_timed_approval_reviewed)]
             timed_takeover,
         );
@@ -2898,6 +2950,7 @@ pub(crate) fn question_body(
         offered,
         signature_changed,
         identity,
+        None,
         #[cfg(takeover_timed_approval_reviewed)]
         None,
     )
@@ -2908,6 +2961,7 @@ fn question_body_for_scope(
     offered: &[&'static str],
     signature_changed: bool,
     identity: Option<&AppIdentity>,
+    agent_name: Option<&str>,
     #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
 ) -> Value {
     use crate::consent_card::*;
@@ -2956,6 +3010,9 @@ fn question_body_for_scope(
         } => {
             facts.extend(code.provenance().facts(bundle_identity));
             facts.push(Fact::new("Covers", "Reading and acting inside this app."));
+            if need.is_terminal() {
+                facts.push(Fact::new("Commands", terminal_apps::warning(agent_name)));
+            }
         }
         GrantNeed::Takeover => {
             const WHOLE_SCREEN: &str = "Bringing apps to the front, typing into them and moving your real pointer, in any app on the screen.";
@@ -3095,7 +3152,7 @@ mod consent_card_tests {
                 r#"{"label":"To stop","value":"Touch your mouse or keyboard."}],"kind":"consent","late_execution":"execute","material_damage":true,"on_expiry":"deny","options":["#,
                 r#"{"effect":"grant","id":"allow_once","label":"Allow this takeover once"},"#,
                 r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_30m","label":"Use the whole computer for 30 minutes"},"#,
-                r#"{"detail":"Covers every app, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
+                r#"{"detail":"Covers every app except terminals, including taking over your mouse and keyboard.","effect":"grant","group":"danger","id":"computer_always","label":"Always allow the whole computer"},"#,
                 r#"{"effect":"decline","id":"deny","label":"Don't allow"}],"prompt":"Allow control of your mouse and keyboard?","scope":{"takeover":"machine"},"#,
                 r#""target":{"kind":"machine","label":"your mouse and keyboard"},"title":"Allow mouse and keyboard control","urgency":"high"}}"#,
             ),
@@ -3291,6 +3348,7 @@ pub use cards::AppProvenance;
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]
 pub use process_approval::ProcessApprovalReason;
+pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 #[cfg(takeover_timed_approval_reviewed)]
