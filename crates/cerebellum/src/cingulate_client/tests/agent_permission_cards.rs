@@ -158,10 +158,10 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                     );
                     assert_eq!(
                         option["detail"],
-                        if id.starts_with("computer_") {
-                            "Covers every app, including taking over your mouse and keyboard."
-                        } else {
-                            "Covers every public site. Sign-in and payment pages still ask."
+                        match id {
+                            "computer_always" => "Covers every app except terminals, including taking over your mouse and keyboard.",
+                            "computer_30m" => "Covers every app, including taking over your mouse and keyboard.",
+                            _ => "Covers every public site. Sign-in and payment pages still ask.",
                         }
                     );
                 }
