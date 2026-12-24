@@ -34,6 +34,10 @@ struct Applying {
     time: AnswerTime,
     /// The elapsed clock's reading, in milliseconds, when this computer
     /// accepted the answer. `None` when the record doesn't vouch for one.
+    #[cfg_attr(
+        not(any(windows, test)),
+        allow(dead_code, reason = "only an approval of one Windows process uses it")
+    )]
     uptime_ms: Option<u64>,
 }
 
