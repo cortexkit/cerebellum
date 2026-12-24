@@ -14,6 +14,7 @@ members = [
     "crates/cerebellum-native-host",
     "crates/cerebellum-windows",
 ]
+exclude = ["third_party"]
 
 # ck-cerebellum — the browser/computer-use motor-execution organ for the
 # CortexKit fleet. Spec A (this slice) stands up the subc wire seam: wire-v2
@@ -59,3 +60,10 @@ opt-level = 3
 # files over 512 MiB. Keep source locations without full DWARF in test builds.
 [profile.test]
 debug = "line-tables-only"
+
+# Temporary. The published 0.1.0 reads permission texts with cingulate-grant 0.4,
+# which doesn't know websites and refuses every such permission. The copy differs
+# in that one dependency. Remove this table, the `exclude` above and the folder
+# once a published version uses cingulate-grant 0.6.
+[patch.crates-io]
+cortexkit-fleet-guard = { path = "third_party/cortexkit-fleet-guard" }
