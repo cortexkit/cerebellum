@@ -36,6 +36,9 @@ impl Context<'_> {
         grant: &InvocationGrant,
         peer: PeerScope,
     ) -> Result<FrozenSiteOffer, Value> {
+        let device_check = session
+            .everyday_device_check(approvals.device_check)
+            .map_err(|ending| consent_unavailable(&ending))?;
         let demand = WebsiteAccessDemand::new(grant.severity, &grant.hazards)
             .ok_or_else(|| refusal("severity_ungrantable"))?;
         let site = demand.offer(approvals.website_access);
@@ -70,7 +73,7 @@ impl Context<'_> {
                 None,
             )
             .map_err(|_| delivery_failed())?
-            .with_device_check(approvals.device_check))
+            .everyday(approvals.device_check))
         };
 
         // Older peers omit public alternatives. Rebuild the text as well as
@@ -90,7 +93,7 @@ impl Context<'_> {
             &subject::user_browser_site(&grant.origin),
             grant_ids.clone(),
             site_terms.clone(),
-            approvals.device_check,
+            device_check,
         )
         .map_err(|_| delivery_failed())?;
         let intent = UserBrowserGrant {

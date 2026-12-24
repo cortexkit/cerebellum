@@ -233,6 +233,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             transient_preview_once: true,
             deny_revoke_check: false,
             answer_uptime: true,
+            card_check_setting: false,
         },
     )))
     .await;

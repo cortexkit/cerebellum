@@ -120,3 +120,41 @@ async fn asked_ahead_uses_one_approval_snapshot_after_session_open() {
 async fn in_call_uses_one_approval_snapshot_after_session_open() {
     assert_full_offer_after_session_open(CardKind::WebsiteAccessInCall, navigate_request()).await;
 }
+
+#[tokio::test]
+async fn website_cards_leave_the_device_check_to_approvals_when_it_decides() {
+    async fn filed(request: Value, approvals_decides: bool, setting: bool) -> (Value, String) {
+        let (planes, consent, _, _) = fixture().await;
+        planes.approvals.write().unwrap().device_check = setting;
+        consent.script.report_features(Some(CingulateFeatures {
+            option_group: true,
+            card_picks: true,
+            card_check_setting: approvals_decides,
+            ..Default::default()
+        }));
+        let reply = decode(exchange(&planes, 9, 3, request).await);
+        assert_held(&reply, "consent");
+        let [card] = consent.cards().try_into().unwrap();
+        (card, planes.consent.raised("browser-card").unwrap().subject)
+    }
+    for request in [grant_request(Some("everyday-card")), navigate_request()] {
+        let (plain, subject) = filed(request.clone(), false, false).await;
+        assert!(plain.get("everyday").is_none(), "{plain}");
+        assert!(plain.get("require_presence").is_none(), "{plain}");
+        assert!(!subject.ends_with(":require_presence=true"));
+        for (approvals_decides, setting, member) in [
+            (false, true, "require_presence"),
+            (true, false, "everyday"),
+            (true, true, "everyday"),
+        ] {
+            let mut expected = plain.clone();
+            expected[member] = json!(true);
+            let (card, subject) = filed(request.clone(), approvals_decides, setting).await;
+            assert_eq!(card, expected);
+            assert_eq!(
+                subject.ends_with(":require_presence=true"),
+                !approvals_decides
+            );
+        }
+    }
+}

@@ -168,6 +168,9 @@ pub fn ability_turn_on(agent_id: &str, ability: &str, reach_digest: &str, acts: 
 }
 
 /// A call requiring a device check cannot join a card raised without one.
+/// `required` is what the card itself demands. A card for which Approvals
+/// decides demands nothing: Approvals changes such an open card in place when
+/// the person flips the switch there, so a later call may join it.
 pub(crate) fn with_device_check(mut subject: String, required: bool) -> String {
     if required {
         subject.push_str(":require_presence=true");
