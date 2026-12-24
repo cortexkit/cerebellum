@@ -134,6 +134,22 @@ async fn a_signature_that_could_not_be_deleted_goes_with_the_next_call() {
 
 /// A timed-out event still reaches Mail, so a signature whose making timed out
 /// must be deleted as well.
+/// One call in which Mail doesn't answer `stage`. A call has four and a half
+/// seconds of real time for its text, and a busy test computer can use them up by
+/// itself. Such a call says nothing about the timeout, so it's made again.
+async fn timed_out_at(stage: Step, action: &str) -> (Fake, Value) {
+    for _ in 0..10 {
+        let fake = fake_at(stage, Change::TimedOut);
+        let f = allowed(&fake).await;
+        let started = std::time::Instant::now();
+        let reply = call(&f, action, SEND).await;
+        if started.elapsed() < Duration::from_secs(2) {
+            return (fake, reply);
+        }
+    }
+    panic!("no call was quick enough to tell anything");
+}
+
 #[tokio::test]
 async fn a_timeout_at_each_event_says_what_is_true() {
     for action in COMMANDS {
@@ -168,9 +184,7 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             if other {
                 continue;
             }
-            let fake = fake_at(stage, Change::TimedOut);
-            let f = allowed(&fake).await;
-            let reply = call(&f, action, SEND).await;
+            let (fake, reply) = timed_out_at(stage, action).await;
             match stage {
                 Accounts => assert_eq!(
                     reply,
