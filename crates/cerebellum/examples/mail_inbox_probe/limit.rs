@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cerebellum::mail_address_desk::MailOfAddress;
+use cerebellum::mail_address_desk::{notes, MailOfAddress};
 use cerebellum::mail_desk::{made_by_programs, CommandMessage, Email, Made, Replies};
 use cerebellum_macos::apple_mail::reply_probe::Change;
 use serde_json::json;
@@ -167,6 +167,8 @@ impl Probe {
     }
 
     fn ask_for_emails(&mut self, calls: &Calls<'_>, seen: &mut Vec<Asked>) -> Outcome<()> {
+        // The notes of earlier calls aren't about these.
+        drop(notes());
         for (what, send) in [("create_draft", false), ("send", true)] {
             let email = Email {
                 from: ADDRESS,
@@ -244,6 +246,13 @@ impl Probe {
 
     fn keep(&mut self, seen: &mut Vec<Asked>, asked: Asked) -> Outcome<()> {
         self.line(format!("    {}: {}", asked.what, asked.reply))?;
+        let notes = notes();
+        for note in &notes {
+            self.line(format!("      {note}"))?;
+        }
+        if !notes.iter().any(|note| note.contains("worker threads")) {
+            self.line("      Mail's worker threads: not read")?;
+        }
         seen.push(asked);
         Ok(())
     }

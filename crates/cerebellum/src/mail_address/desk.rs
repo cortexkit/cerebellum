@@ -34,6 +34,14 @@ pub struct Answer {
     pub pauses: u64,
 }
 
+/// How the calls since the last time found out about Mail: whether macOS told the
+/// permission, which events got no answer, and each reading of Mail's worker
+/// threads.
+#[cfg(all(feature = "desk-probe", target_os = "macos"))]
+pub fn notes() -> Vec<String> {
+    crate::mail_threads::take_notes()
+}
+
 /// The number that Mail had for a mail when the reader made this id for it.
 pub fn number(id: &str) -> Option<u64> {
     match MailId::parse(id)?.by_number() {

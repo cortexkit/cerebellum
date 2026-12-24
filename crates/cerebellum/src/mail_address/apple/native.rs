@@ -65,7 +65,7 @@ impl RawMail for Native {
     }
 
     fn worker_threads(&self, mail: MailProcess, deadline: Instant) -> Option<Threads> {
-        mail.worker_threads(deadline).map(Threads::from)
+        crate::mail_threads::read(&mail, deadline)
     }
 
     fn inboxes(&self, mail: MailProcess, limit: Duration) -> Result<Vec<Inbox>, EventError> {

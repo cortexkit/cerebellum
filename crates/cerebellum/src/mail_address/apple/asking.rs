@@ -10,6 +10,7 @@ use super::{
     super::SourceError,
     raw::{EventError, Fact, Inbox, RawMail, Value},
 };
+use crate::mail_threads::note;
 
 /// The most time for one event. With 30,000 mails Mail took up to 0.84 seconds
 /// for one about the whole inbox, and about 16 milliseconds for any other. But
@@ -95,6 +96,7 @@ impl<R: RawMail> Asking<'_, R> {
     fn whole(&self, error: EventError, limit: Duration) -> SourceError {
         if error == EventError::TimedOut {
             self.unanswered.set(true);
+            note(|| format!("no answer to an event within {} ms", limit.as_millis()));
         }
         whole(error, limit)
     }
