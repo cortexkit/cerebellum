@@ -181,6 +181,7 @@ pub(super) async fn run(
         #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
         if real_module {
             crate::ability_use::host_command::mail::remove_leftovers_at_start(&planes);
+            crate::ability_use::host_command::mail::connect_restarts(&planes);
         }
         #[cfg(all(target_os = "macos", permission_notice_reviewed, not(test)))]
         let _permission_notices = real_module

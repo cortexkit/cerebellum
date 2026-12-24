@@ -80,9 +80,15 @@ answer and never sends a second email.
 A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `expired`, `withdrawn`, `cancelled`, `blocked_by_rule`, `consent_unavailable`,
 `mail_failed`, `content_mismatch`, `automation_permission_required`,
-`mail_restart_needed`) and those of
+`mail_restart_needed`, `mail_restarting`, `mail_not_reopened`) and those of
 `messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
 operations give them.
+
+While nobody is at the computer, an approved reply restarts a Mail that can make no
+more messages for programs. Then `reply.sent` and `reply.uncertain` have a `message`
+that says so, or it follows the one they have. `mail_restarting` says that the call's
+time ended before Mail was back, and `mail_not_reopened` that Mail was closed and
+didn't open again. Nothing was sent then, and `message` says what to do.
 
 `reply.card`, `reply.card.not-proven` and `reply.card.two-notes` are the requests
 to Approvals for the card, `consent.request` with its `params`. The preview is

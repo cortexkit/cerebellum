@@ -128,8 +128,9 @@ pub(super) enum Saved {
     /// The card's answer asked for no rule.
     NotAsked,
     /// The other thread ended before the save. It has the reason, unless it
-    /// panicked.
-    NotReached,
+    /// panicked. The channel says that the card's answer was applied, for a call
+    /// that tries once more.
+    NotReached(oneshot::Sender<()>),
     Refused(Refusal),
     Done,
 }
@@ -168,7 +169,7 @@ impl Save {
         cutoff: Instant,
     ) -> Saved {
         let Ok(accounts) = self.accounts.await else {
-            return Saved::NotReached;
+            return Saved::NotReached(self.applied);
         };
         let scope = SendScope {
             agent_id: &services.agent,

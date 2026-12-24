@@ -43,6 +43,13 @@ pub(crate) struct Context {
     send: Option<mail::SendServices>,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     temporary: Arc<mail::Temporary>,
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    restarts: Arc<crate::mail_restart::MailRestarts>,
+    /// When an automation stops waiting for this call. It only matters if Mail
+    /// has to be restarted, because nothing else here takes that long without
+    /// a person.
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    automation_end: Option<Instant>,
     /// Releasing the agent to another computer waits for this. The native Mail
     /// work owns the context, so it is held after an early uncertain reply.
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -92,6 +99,9 @@ pub(crate) enum Outcome {
         outcome: Box<Outcome>,
         signature: Option<String>,
     },
+    /// The call ended with this after it had waited for a restart of Mail.
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    AfterRestart(Box<Outcome>),
 }
 
 impl Outcome {
@@ -106,7 +116,7 @@ impl Outcome {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            Self::TextMayRemain { outcome, .. } => outcome.code(),
+            Self::TextMayRemain { outcome, .. } | Self::AfterRestart(outcome) => outcome.code(),
         }
     }
 
@@ -114,7 +124,9 @@ impl Outcome {
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         match self {
             Self::MailRefused(refusal) => return refusal.residual_message(),
-            Self::TextMayRemain { outcome, .. } => return outcome.residual_message(),
+            Self::TextMayRemain { outcome, .. } | Self::AfterRestart(outcome) => {
+                return outcome.residual_message();
+            }
             _ => {}
         }
         false
@@ -146,6 +158,16 @@ impl Outcome {
             Self::TextMayRemain { outcome, signature } => {
                 let (mut reply, refused) = outcome.body();
                 mail::add_text_may_remain(&mut reply, code, signature.as_deref());
+                (reply, refused)
+            }
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::AfterRestart(outcome) => {
+                let (mut reply, refused) = outcome.body();
+                // A refusal says itself what to do, and its text may be a fixed
+                // one of its outcome.
+                if !refused {
+                    mail::add_restarted_first(&mut reply);
+                }
                 (reply, refused)
             }
         }
@@ -321,6 +343,10 @@ where
         send,
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         temporary: Arc::clone(&temporary),
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        restarts: Arc::clone(&call.planes.management.email_rules.restarts),
+        #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+        automation_end: (call.facts.flow_id.as_ref()).map(|_| call.started + mail::AUTOMATION_TIME),
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         _running: call.planes.agent_data.extend_call(call.facts),
         #[cfg(all(test, mail_reviewed))]

@@ -24,15 +24,17 @@ use crate::{
         },
         ComputerId, Store,
     },
-    mail_threads::LONGEST_CHECK,
+    mail_restart::LONGEST as LONGEST_RESTART,
+    mail_threads::{LONGEST_CHECK, RESTART_NEEDED},
     management::ManagementPlane,
 };
 
 use super::{
     authority::AuthorizedCommit,
     kind::{Kind, Request},
+    restart::{at_the_end, wait_for_running},
     text::{CLEAN_UP_TIMEOUT, TEXT_TIMEOUT},
-    Adapter, Command, Context, MailDraft, MailError, Outcome, Refusal, Sender, Work,
+    Account, Adapter, Command, Context, MailDraft, MailError, Outcome, Refusal, Sender, Work,
     FIELDS_TIMEOUT,
 };
 
@@ -130,6 +132,28 @@ impl Services {
             .map_err(|_| Refusal::new("expired"))?;
         context.commit.check_call(context, cutoff).await?;
         Ok((rules, current_self))
+    }
+
+    /// Check the call, its permission and the rule or the card's answer, and use
+    /// none of them up.
+    async fn still_allowed(
+        &self,
+        context: &Arc<Context>,
+        draft: &MailDraft,
+        sender: &Sender,
+        evaluation: &Evaluation,
+        cutoff: Instant,
+    ) -> Result<(), Refusal> {
+        let (rules, current_self) = self.lock_rules(context, cutoff).await?;
+        let drain = &self.management.agent_grants().revoke_drain;
+        rules
+            .still_holds(
+                self.scope(sender, draft),
+                evaluation,
+                current_self.as_ref(),
+                drain,
+            )
+            .map_err(rule_refusal)
     }
 
     async fn evaluate<K: Kind>(
@@ -299,9 +323,14 @@ pub(super) async fn run<R: Request, A: Adapter>(
     request: R,
     adapter: A,
 ) -> Outcome {
-    match prepare_and_send(context, request, adapter).await {
+    let restarts = Arc::clone(&context.restarts);
+    let refused = |outcome| match at_the_end(outcome, &restarts) {
         Outcome::MailRefused(refusal) => Outcome::MailRefused(R::Kind::refused(refusal)),
         outcome => outcome,
+    };
+    match prepare_and_send(context, request, adapter).await {
+        Outcome::AfterRestart(outcome) => Outcome::AfterRestart(Box::new(refused(*outcome))),
+        outcome => refused(outcome),
     }
 }
 
@@ -329,7 +358,10 @@ async fn prepare_and_send<R: Request, A: Adapter>(
     let prepared = tokio::select! {
         biased;
         _ = &mut stop => Err(stopped(&context)),
-        prepared = request.prepare(&context) => prepared,
+        prepared = async {
+            wait_for_running::<A, R::Kind>(&context, deadline).await?;
+            request.prepare(&context).await
+        } => prepared,
     };
     let (draft, kind) = match prepared {
         Ok(prepared) => prepared,
@@ -368,7 +400,10 @@ async fn prepare_and_send<R: Request, A: Adapter>(
         0
     };
     // Looking again at what the email depends on takes time of its own, twice.
-    let looks = R::Kind::LOOK_AGAIN_TIMEOUT * 2;
+    let mut looks = R::Kind::LOOK_AGAIN_TIMEOUT * 2;
+    if work.restart_expected {
+        looks += LONGEST_RESTART;
+    }
     let answer_by = |reserve| {
         (!work.budget.available(reserve).is_zero())
             .then(|| work.budget.cutoff(reserve).checked_sub(looks))
@@ -425,15 +460,24 @@ fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     assert!(before + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
 }
 
-async fn construct_and_send<A: Adapter, K: Kind>(
+/// What became of one try to make the message.
+enum Made<A: Adapter, K: Kind> {
+    /// Its accounts were read again, unless something went wrong.
+    Tried(Box<Work<A, K>>, Result<Vec<Account>, Refusal>),
+    /// Mail is at its limit and nothing was made. The approval still stands.
+    AtTheLimit(Box<Work<A, K>>, Approval),
+    Ended(Outcome),
+}
+
+async fn make<A: Adapter, K: Kind>(
     context: &Arc<Context>,
     services: &Services,
-    mut work: Work<A, K>,
-    sender: Sender,
+    mut work: Box<Work<A, K>>,
+    sender: &Sender,
     evaluation: &mut Evaluation,
     approval: Approval,
     stop: &mut oneshot::Receiver<()>,
-) -> Outcome {
+) -> Made<A, K> {
     let cutoff = work.commit_cutoff();
     let looked = tokio::select! {
         biased;
@@ -441,17 +485,18 @@ async fn construct_and_send<A: Adapter, K: Kind>(
         looked = work.kind.look_again(cutoff) => looked,
     };
     if let Err(refusal) = looked {
-        return work.give_up(refusal);
+        return Made::Ended(work.give_up(refusal));
     }
     let prepare_context = Arc::clone(context);
     let make_cutoff = work.make_cutoff();
     let (request, save) = match approval {
         Approval::Granted => (None, None),
         Approval::SaveRule(applied) => {
-            let (request, save) = rule::steps(work.draft.to(), &sender, applied);
+            let (request, save) = rule::steps(work.draft.to(), sender, applied);
             (Some(request), Some(save))
         }
     };
+    let sender = sender.clone();
     let worker = spawn_blocking(move || {
         let accounts = prepare_context
             .guard
@@ -468,26 +513,97 @@ async fn construct_and_send<A: Adapter, K: Kind>(
                     None => work.check_can_make(),
                 })
             });
-        (work, sender, accounts)
+        (work, accounts)
     });
     let saved = match save {
         Some(save) => save.run(context, services, evaluation, make_cutoff).await,
         None => rule::Saved::NotAsked,
     };
-    let (mut work, sender, accounts) = match (worker.await, saved) {
+    match (worker.await, saved) {
         // The worker made nothing: it goes on only once the rule is saved.
-        (Ok((work, ..)), rule::Saved::Refused(refusal)) => return work.give_up(refusal),
-        (Ok(joined), _) => joined,
-        (Err(_), rule::Saved::NotReached) => {
-            return Outcome::MailRefused(Refusal::new("rule_not_saved"));
+        (Ok((work, _)), rule::Saved::Refused(refusal)) => Made::Ended(work.give_up(refusal)),
+        (Ok((work, accounts)), saved) => {
+            let at_the_limit = !work.make_issued
+                && matches!(&accounts, Err(refusal) if refusal.code == RESTART_NEEDED);
+            let approval = match saved {
+                rule::Saved::NotReached(applied) => Approval::SaveRule(applied),
+                _ => Approval::Granted,
+            };
+            if at_the_limit {
+                Made::AtTheLimit(work, approval)
+            } else {
+                Made::Tried(work, accounts)
+            }
         }
-        (Err(_), rule::Saved::Refused(refusal)) => return Outcome::MailRefused(refusal),
+        (Err(_), rule::Saved::NotReached(_)) => {
+            Made::Ended(Outcome::MailRefused(Refusal::new("rule_not_saved")))
+        }
+        (Err(_), rule::Saved::Refused(refusal)) => Made::Ended(Outcome::MailRefused(refusal)),
         // The blocking worker owned the message. A JoinError cannot establish
         // that Make was never issued.
-        (Err(_), rule::Saved::NotAsked | rule::Saved::Done) => {
-            return Outcome::MailRefused(Refusal::possible_residual(Command::Send));
+        (Err(_), rule::Saved::NotAsked | rule::Saved::Done) => Made::Ended(Outcome::MailRefused(
+            Refusal::possible_residual(Command::Send),
+        )),
+    }
+}
+
+/// The email is allowed. If Mail has to be restarted first, that happens here,
+/// once for each call.
+async fn construct_and_send<A: Adapter, K: Kind>(
+    context: &Arc<Context>,
+    services: &Services,
+    work: Work<A, K>,
+    sender: Sender,
+    evaluation: &mut Evaluation,
+    approval: Approval,
+    stop: &mut oneshot::Receiver<()>,
+) -> Outcome {
+    let work = Box::new(work);
+    let made = make(context, services, work, &sender, evaluation, approval, stop).await;
+    let (mut work, approval) = match made {
+        Made::Ended(outcome) => return outcome,
+        Made::Tried(work, accounts) => {
+            return send_made(context, services, *work, sender, evaluation, accounts, stop).await;
         }
+        Made::AtTheLimit(work, approval) => (work, approval),
     };
+    let restarted = tokio::select! {
+        biased;
+        _ = &mut *stop => Err(stopped(context)),
+        restarted = async {
+            // The person may have taken it back while the card was open or the
+            // call waited for its turn. Then Mail isn't closed for it.
+            let cutoff = work.commit_cutoff();
+            services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await?;
+            work.restart_mail(context).await?;
+            let cutoff = work.commit_cutoff();
+            services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await
+        } => restarted,
+    };
+    if let Err(refusal) = restarted {
+        return work.give_up(refusal);
+    }
+    let made = make(context, services, work, &sender, evaluation, approval, stop).await;
+    let outcome = match made {
+        Made::Ended(outcome) => outcome,
+        Made::Tried(work, accounts) => {
+            send_made(context, services, *work, sender, evaluation, accounts, stop).await
+        }
+        Made::AtTheLimit(work, _) => work.give_up(Refusal::restart_needed()),
+    };
+    Outcome::AfterRestart(Box::new(outcome))
+}
+
+/// Check everything once more and send the finished message.
+async fn send_made<A: Adapter, K: Kind>(
+    context: &Arc<Context>,
+    services: &Services,
+    mut work: Work<A, K>,
+    sender: Sender,
+    evaluation: &Evaluation,
+    accounts: Result<Vec<Account>, Refusal>,
+    stop: &mut oneshot::Receiver<()>,
+) -> Outcome {
     let cutoff = work.commit_cutoff();
     let approved = tokio::select! {
         biased;

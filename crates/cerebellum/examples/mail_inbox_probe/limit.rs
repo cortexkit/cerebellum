@@ -130,7 +130,7 @@ impl Probe {
         Ok(true)
     }
 
-    fn make_until(&mut self, end: Instant, enough: impl Fn(&Made) -> bool) -> Outcome<()> {
+    pub fn make_until(&mut self, end: Instant, enough: impl Fn(&Made) -> bool) -> Outcome<()> {
         for _ in 0..MOST {
             if enough(&self.made()?) {
                 return Ok(());

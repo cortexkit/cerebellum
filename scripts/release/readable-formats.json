@@ -20,6 +20,7 @@
   "launch-attestation": 6,
   "launch-recovery-clear": 1,
   "mail-replies": 1,
+  "mail-restart": 1,
   "mail-temporary-signature": 1,
   "open-app-launch-history": 1,
   "private-content-marks": 4,

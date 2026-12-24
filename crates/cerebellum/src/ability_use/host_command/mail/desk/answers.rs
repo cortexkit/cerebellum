@@ -138,6 +138,12 @@ pub struct Replies {
     address: String,
     /// Where the note of the answered emails lies.
     notes: PathBuf,
+    /// What the restarts of Mail would write into the module's journal.
+    #[cfg_attr(
+        test,
+        allow(dead_code, reason = "only the attended program restarts Mail")
+    )]
+    restarts: Arc<Mutex<Vec<Value>>>,
 }
 
 impl Replies {
@@ -194,6 +200,7 @@ impl Replies {
             worker: mail.worker(),
             address: mail.address().to_owned(),
             notes,
+            restarts: Arc::default(),
         })
     }
 
@@ -338,7 +345,9 @@ fn session() -> AcceptedBindFacts {
 mod in_mail {
     use super::super::message::{BeforeSend, Logged, Seen};
     use super::*;
-    use crate::ability_use::host_command::mail::{native::Native, removal, send};
+    use crate::ability_use::host_command::mail::{
+        native::Native, native_restart::NativeMail, removal, send,
+    };
 
     /// What the reply did in Mail.
     pub struct InMail {
@@ -372,6 +381,28 @@ mod in_mail {
                 files: seen.files,
             };
             Ok((answered, in_mail))
+        }
+
+        /// From now on a reply may restart Mail, as in the module, except that
+        /// nobody has to have used the computer only for `nobody_there`. The
+        /// module's five minutes stay where this isn't called.
+        pub fn may_restart_mail(&self, nobody_there: Duration) {
+            let restarts = &self.planes.management.email_rules.restarts;
+            restarts.shorten_for_attended_check(nobody_there);
+            let rows = Arc::clone(&self.restarts);
+            let journal = Arc::new(move |row| locked(&rows).push(row));
+            restarts.connect(Arc::new(NativeMail::default()), journal);
+            restarts.resume();
+        }
+
+        /// Why Mail wouldn't be restarted at this moment.
+        pub fn why_no_restart(&self) -> Option<String> {
+            let restarts = &self.planes.management.email_rules.restarts;
+            restarts.possible().err().map(|unmet| format!("{unmet:?}"))
+        }
+
+        pub fn restarts(&self) -> Vec<Value> {
+            locked(&self.restarts).clone()
         }
 
         /// Remove what the replies left in Mail's list of signatures. The module

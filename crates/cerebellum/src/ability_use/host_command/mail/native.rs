@@ -112,6 +112,10 @@ impl Adapter for Native {
         read.map(Threads::from)
     }
 
+    fn rebind(&mut self) {
+        self.process = None;
+    }
+
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let process = self.process(time)?;
         Ok(time

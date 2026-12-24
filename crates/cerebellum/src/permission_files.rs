@@ -32,6 +32,7 @@ const JOURNAL_FILES: &[&str] = &[
     // Not permissions, but nobody else may remove or change them either.
     crate::mail_leftovers::FILE,
     crate::mail_replies::FILE,
+    crate::mail_restart::FILE,
 ];
 
 /// Names the folder or file with saved permissions that other accounts could

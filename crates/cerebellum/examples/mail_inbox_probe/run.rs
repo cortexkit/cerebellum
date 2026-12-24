@@ -23,6 +23,8 @@ use crate::guard::{held_back, only_the_made_up_account, ADDRESS};
 use crate::ids::{self, Ids};
 use crate::limit_case::has_room;
 use crate::order::{direction, newest_end, End, Tag};
+#[cfg(mail_address_reviewed)]
+use crate::restart_case::Case;
 use crate::signatures::Signatures;
 use crate::source;
 use crate::source_calls::{calls_path, simple_name, Source};
@@ -84,6 +86,8 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   signatures back                put the signatures back as they were
   limit NAME                     fill Mail up to its limit of messages, and ask the
                                  commands and the reader what they say then
+  restart NAME CASE              fill Mail up to where the commands stop, and see whether an
+                                 allowed reply restarts it: works, window, front or outbox
   room COUNT                     whether COUNT more messages keep Mail far from it
   quit-mail                      ask Mail to quit";
 
@@ -203,6 +207,13 @@ fn checked_run() -> Outcome<()> {
         ["limit", name] if simple_name(name) => Step::Limit(name),
         #[cfg(not(mail_address_reviewed))]
         ["limit", _] => return refuse("this program was built without messages.reply"),
+        #[cfg(mail_address_reviewed)]
+        ["restart", name, case] if simple_name(name) => match Case::read(case) {
+            Some(case) => Step::Restart(name, case),
+            None => return refuse(USAGE),
+        },
+        #[cfg(not(mail_address_reviewed))]
+        ["restart", ..] => return refuse("this program was built without messages.reply"),
         ["room", count] => match count.parse() {
             Ok(count) => Step::Room(count),
             Err(_) => return refuse(USAGE),
@@ -261,6 +272,8 @@ fn checked_run() -> Outcome<()> {
         Step::Signatures(signatures) => probe.signatures(&signatures),
         #[cfg(mail_address_reviewed)]
         Step::Limit(name) => probe.limit_case(name),
+        #[cfg(mail_address_reviewed)]
+        Step::Restart(name, case) => probe.restart_case(name, case),
         Step::Room(count) => probe.check_room(count),
         Step::Quit => probe.quit_mail(),
     }
@@ -294,6 +307,8 @@ enum Step<'a> {
     Signatures(Signatures<'a>),
     #[cfg(mail_address_reviewed)]
     Limit(&'a str),
+    #[cfg(mail_address_reviewed)]
+    Restart(&'a str, Case),
     Room(u32),
     Quit,
 }
