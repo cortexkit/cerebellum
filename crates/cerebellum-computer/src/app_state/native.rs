@@ -111,6 +111,7 @@ fn convert(element: AxStateElement) -> RawElement {
             AxStateValue::Boolean(flag) => ElementValue::Boolean(flag),
             AxStateValue::Number(number) => ElementValue::Number(number),
             AxStateValue::Other => ElementValue::Other,
+            AxStateValue::Withheld => ElementValue::Withheld,
         },
         value_settable: element.value_settable,
         selected: element.selected,

@@ -107,8 +107,9 @@ pub struct ElementDescription {
     pub value: Option<String>,
     /// An on/off reading from this observation, distinct from a missing or mixed value.
     pub toggle_value: Option<bool>,
-    /// Whether the element carries the secure-text subrole, so its value is
-    /// never shown and the value position says [`VALUE_WITHHELD`].
+    /// Whether the element is a secure text field, or may be one because the
+    /// application didn't say. Its value is never shown, and the value position
+    /// says [`VALUE_WITHHELD`].
     pub secure: bool,
 }
 
@@ -172,7 +173,7 @@ fn is_value_control(element: &RawElement) -> bool {
 
 /// Describe one element.
 pub fn describe(element: &RawElement) -> ElementDescription {
-    let secure = is_secure(element);
+    let secure = is_secure(element) || element.value == ElementValue::Withheld;
     let text_input = is_text_input(element);
     let string_value = match &element.value {
         ElementValue::Text(text) => Some(text.as_str()),
@@ -207,9 +208,10 @@ pub fn describe(element: &RawElement) -> ElementDescription {
             ElementValue::Boolean(on) if toggle => (*on, false, None),
             ElementValue::Number(number) => (false, false, Some(format_number(*number))),
             ElementValue::Boolean(on) => (false, false, Some(on.to_string())),
-            ElementValue::Absent | ElementValue::Text(_) | ElementValue::Other => {
-                (false, false, None)
-            }
+            ElementValue::Absent
+            | ElementValue::Text(_)
+            | ElementValue::Other
+            | ElementValue::Withheld => (false, false, None),
         }
     };
     let value = if secure {
