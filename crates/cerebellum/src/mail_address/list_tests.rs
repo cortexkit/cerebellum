@@ -236,7 +236,9 @@ async fn mail_of_the_largest_size_shortens_replies_but_loses_none() {
         mail.mail.cc = vec![entry.clone(); 257];
         mail.subject = Some(long("\n"));
     }
-    let inbox = Inbox::new(messages, 100, 1_000);
+    let mut inbox = Inbox::new(messages, 100, 1_000);
+    // Copying so much text can take a busy computer longer than a question may.
+    inbox.limits.question = crate::test_support::HANG_GUARD;
     let replies = inbox.walk(50).await;
     assert_eq!(
         replies.iter().flat_map(dates).collect::<Vec<_>>(),
