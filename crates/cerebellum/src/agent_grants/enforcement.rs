@@ -412,8 +412,8 @@ impl GrantUse {
     }
 
     /// Whether every proved row is still unexpired by its store's clocks, its
-    /// agent still exists and the person hasn't refused its app since. The last grant check before a launch's irreversible
-    /// step.
+    /// agent still exists and the person hasn't refused its app since. The last
+    /// grant check before a launch's irreversible step.
     pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
         uses.len() == proven.len()
             && uses.iter().zip(proven).all(|(grant, proof)| {

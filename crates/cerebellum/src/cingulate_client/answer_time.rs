@@ -142,8 +142,8 @@ pub(crate) fn answered_after(removed: Moment, now: Moment) -> bool {
 /// when its 30 minutes have already passed and nothing may be granted.
 ///
 /// Without an answer's time in effect the answer is being applied as it is
-/// given, so the window starts now. Otherwise it starts at the answer, never later than now (a
-/// clock that runs ahead must not lengthen the window).
+/// given, so the window starts now. Otherwise it starts at the answer, never
+/// later than now (a clock that runs ahead must not lengthen the window).
 pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
     let start = match APPLYING.with(Cell::get).map(|applying| applying.time) {
         None => now_ms,
