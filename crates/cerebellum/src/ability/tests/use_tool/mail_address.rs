@@ -16,7 +16,7 @@ use crate::{
         withdraw_answer, CallRecords, CallState, InMemoryCallRecordStorage, Lookup,
     },
     mail_address::{
-        fake::{FakeMail, Message, Question},
+        fake::{FakeMail, FakePermission, Message, Question},
         MailWorker, State,
     },
     test_support::HANG_GUARD,
@@ -503,4 +503,38 @@ async fn a_read_waiting_for_mail_never_starts_once_the_permission_is_gone() {
         [Question::State],
         "only the other one"
     );
+}
+
+#[tokio::test]
+async fn an_automation_can_read_no_mail_and_never_makes_macos_ask() {
+    let Some(mut rig) = Rig::new() else {
+        return;
+    };
+    rig.mail.set_state(State::NotAskedYet);
+    let (permission, _answer) = FakePermission::new(&rig.mail);
+    let worker = MailWorker::start(rig.mail.clone()).unwrap();
+    rig.f.planes.mail_address = Some(Arc::new(worker.asking_with(permission.clone())));
+    let flow = CHANNEL + 1;
+    let capability = ABILITY_USE_CAPABILITY;
+    rig.f
+        .bind(flow, "reading-flow", true, Some(AGENT), true, capability);
+    // Without an address the answer is the same: a missing permission would make
+    // Automations ask the person for one.
+    for address in [Some(ADDRESS), None] {
+        change(&rig.grants(), address);
+        for (action, input) in [
+            ("messages.list", json!({})),
+            ("messages.get", json!({"id": "made-up"})),
+        ] {
+            let call = rig.f.call(flow, MAIL_ADDRESS, action, input, None);
+            let (_, reply) = call.await;
+            let detail = json!({"tool": "ability_use", "mode": "flow", "action": action});
+            assert_eq!(
+                reply,
+                json!({"outcome": "call_mode_unsupported", "detail": detail})
+            );
+        }
+    }
+    assert_eq!(rig.mail.questions(), []);
+    assert_eq!(permission.counts(), (0, 0));
 }

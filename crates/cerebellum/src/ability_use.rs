@@ -498,6 +498,16 @@ impl Call<'_> {
             .expect("validated operation name");
         audit.operation = Some(action.to_owned());
         let version = AbilityVersion::from_package(package);
+        // An automation only learns whether new mail arrived, from a tool of its
+        // own. Reading could also make macOS ask for a permission while nobody is
+        // there. Its reply is refused later, before the mail is read, because
+        // nobody could answer the approval card.
+        if version.reach.mail_address && action != values::REPLY && self.facts.flow_id.is_some() {
+            return Err(Failure::Reply(json!({
+                "outcome": "call_mode_unsupported",
+                "detail": {"tool": crate::flat_tools::ABILITY_USE, "mode": "flow", "action": action},
+            })));
+        }
         let row = grant
             .row
             .filter(|row| row.covers(&version.reach, version.acts));
