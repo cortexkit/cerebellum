@@ -7,6 +7,9 @@
 //! An id gets in, and out again, only after Agents and Projects said so about
 //! exactly this id. So nothing here can stop a living Fonso, and a file that
 //! can't be read counts as empty: the next pass finds the same ids again.
+//!
+//! For the same reason the file raises no format floor. An older version of this
+//! program loses nothing by not knowing it, so it must not block the way back.
 
 use std::{
     collections::BTreeSet,
@@ -15,7 +18,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("ended-fonsos", 1);
@@ -71,16 +74,15 @@ enum OnDisk {
 pub(super) struct EndedFile {
     /// `None` in a test or probe that must not touch the person's data. Then
     /// the ids last as long as the process.
-    place: Option<(PathBuf, FormatFloor)>,
+    place: Option<PathBuf>,
     settled: BTreeSet<String>,
 }
 
 impl EndedFile {
     /// Read the file at `path` into `ended`.
     pub(super) fn open(path: PathBuf, ended: &EndedAgents) -> Self {
-        let floor = FormatFloor::governing(&path);
         let mut file = Self {
-            place: Some((path, floor)),
+            place: Some(path),
             settled: BTreeSet::new(),
         };
         if let OnDisk::Ids(ids) = file.read() {
@@ -91,7 +93,7 @@ impl EndedFile {
     }
 
     fn read(&self) -> OnDisk {
-        let Some((path, _)) = &self.place else {
+        let Some(path) = &self.place else {
             return OnDisk::Ids(BTreeSet::new());
         };
         let value: serde_json::Value = crate::permission_files::read(path)
@@ -133,9 +135,8 @@ impl EndedFile {
         };
         agents.extend(self.settled.iter().cloned());
         change(&mut agents);
-        if let Some((path, floor)) = self.place.as_ref().filter(|_| writable) {
+        if let Some(path) = self.place.as_ref().filter(|_| writable) {
             crate::permission_files::check(path)?;
-            floor.raise(FORMAT).map_err(io::Error::other)?;
             let saved = Saved {
                 version: FORMAT.version,
                 agents,
