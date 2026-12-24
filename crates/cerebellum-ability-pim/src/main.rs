@@ -11,6 +11,11 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
 
+    if asks_for_version(std::env::args_os().skip(1)) {
+        let version = version();
+        println!("{version}");
+        return ExitCode::SUCCESS;
+    }
     std::panic::set_hook(Box::new(|_| {}));
     // The launcher gives the helper an empty environment, so choose the
     // no-write test mode at build time and never enable it in installed builds.
@@ -21,6 +26,12 @@ fn main() -> ExitCode {
             HelperSandbox::Pim
         };
     after_helper_sandbox(|| apply_helper_sandbox(profile), serve)
+}
+
+/// The release starts each finished program once and compares its version.
+#[cfg(any(target_os = "macos", test))]
+fn asks_for_version(arguments: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    arguments.eq(["--version"])
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -34,13 +45,14 @@ fn after_helper_sandbox(
     serve()
 }
 
-/// The signing identifier of the module this helper serves. A desk build pairs
-/// only with the desk driver, whose identifier no installed helper accepts.
+/// The module this helper serves, under the names it can be signed with: its own
+/// as a plain program, and that of the app when a release packs it as one. A
+/// desk build pairs only with the desk driver, which no installed helper accepts.
 #[cfg(target_os = "macos")]
-const PEER_IDENTIFIER: &str = if cfg!(feature = "desk-probe") {
-    "ckdev-cerebellum-desk"
+const PEER: &str = if cfg!(feature = "desk-probe") {
+    "identifier \"ckdev-cerebellum-desk\""
 } else {
-    "ck-cerebellum"
+    "(identifier \"ck-cerebellum\" or identifier \"io.cortexkit.cerebellum\")"
 };
 
 #[cfg(target_os = "macos")]
@@ -83,14 +95,23 @@ fn requirement(limit: std::time::Duration) -> Result<String, cerebellum_macos::C
     use std::fmt::Write;
 
     let leaf = current_process_leaf_sha1(limit)?;
-    let mut requirement = format!(
-        "identifier \"{PEER_IDENTIFIER}\" and anchor apple generic and certificate leaf = H\""
-    );
+    let mut requirement = format!("{PEER} and anchor apple generic and certificate leaf = H\"");
     for byte in leaf {
         write!(requirement, "{byte:02x}").expect("writing to String cannot fail");
     }
     requirement.push('"');
     Ok(requirement)
+}
+
+/// Program, version and commit, as `ck-cerebellum --version` prints them.
+#[cfg(target_os = "macos")]
+fn version() -> String {
+    format!(
+        "{} {} ({})",
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        build_commit(env!("CEREBELLUM_BUILD_TREE"), env!("CEREBELLUM_BUILD_REV"))
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]

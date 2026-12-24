@@ -1,7 +1,7 @@
 //! Raw input observations and posts. The caller supplies the hook disposition.
 
 use crate::message_pump::{self, Stop};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::ptr::null_mut;
 use std::sync::{mpsc, Arc};
@@ -22,9 +22,10 @@ use windows_sys::Win32::{
             MOUSEEVENTF_MOVE_NOCOALESCE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, PeekMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-            EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
-            MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+            CallNextHookEx, GetAncestor, GetWindowThreadProcessId, PeekMessageW, SetWindowsHookExW,
+            UnhookWindowsHookEx, EVENT_OBJECT_FOCUS, EVENT_SYSTEM_FOREGROUND, GA_ROOT, HC_ACTION,
+            KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+            WINEVENT_OUTOFCONTEXT,
         },
     },
 };
@@ -62,6 +63,23 @@ pub enum RawInputEvent {
 type InputCallback = Box<dyn Fn(RawInputEvent) -> bool + Send>;
 thread_local! {
     static INPUT_CALLBACK: RefCell<Option<InputCallback>> = const { RefCell::new(None) };
+    /// The app whose focus this pump thread follows.
+    static FOCUS_PID: Cell<u32> = const { Cell::new(0) };
+}
+
+fn owner(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    // SAFETY: A window that is gone or null leaves the process id at zero.
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    pid
+}
+
+/// Whether a focus event is about the app: one of its own windows, or a window
+/// of another program inside one of them. The second has its own process, but
+/// keys for the app go there.
+fn concerns(hwnd: HWND, pid: u32) -> bool {
+    // SAFETY: A window that is gone or null has no root, which nobody owns.
+    pid != 0 && (owner(hwnd) == pid || owner(unsafe { GetAncestor(hwnd, GA_ROOT) }) == pid)
 }
 
 fn dispatch(event: RawInputEvent) -> bool {
@@ -116,7 +134,7 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
 unsafe extern "system" fn window_event(
     _: HWINEVENTHOOK,
     event: u32,
-    _: HWND,
+    hwnd: HWND,
     _: i32,
     _: i32,
     _: u32,
@@ -124,7 +142,9 @@ unsafe extern "system" fn window_event(
 ) {
     match event {
         EVENT_SYSTEM_FOREGROUND => dispatch(RawInputEvent::Foreground { event_tick }),
-        EVENT_OBJECT_FOCUS => dispatch(RawInputEvent::Focus { event_tick }),
+        EVENT_OBJECT_FOCUS if concerns(hwnd, FOCUS_PID.get()) => {
+            dispatch(RawInputEvent::Focus { event_tick })
+        }
         _ => false,
     };
 }
@@ -135,7 +155,8 @@ pub struct InputHooks {
 }
 
 impl InputHooks {
-    /// `focus_pid` installs the foreground hook and a process-filtered focus hook.
+    /// `focus_pid` installs the foreground hook and a focus hook for the windows
+    /// of that process, windows of other programs inside them included.
     /// The callback runs on the pump thread and must not block.
     /// Success means the pump thread created its message queue and installed
     /// every requested hook, not that any input has been observed yet.
@@ -169,16 +190,17 @@ impl InputHooks {
                     let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), null_mut(), 0);
                     let mut events = [null_mut(); 2];
                     if let Some(pid) = focus_pid.filter(|pid| *pid != 0) {
-                        for (slot, event, process) in [
-                            (0, EVENT_SYSTEM_FOREGROUND, 0),
-                            (1, EVENT_OBJECT_FOCUS, pid),
-                        ] {
+                        FOCUS_PID.set(pid);
+                        for (slot, event) in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_FOCUS]
+                            .into_iter()
+                            .enumerate()
+                        {
                             events[slot] = SetWinEventHook(
                                 event,
                                 event,
                                 null_mut(),
                                 Some(window_event),
-                                process,
+                                0,
                                 0,
                                 WINEVENT_OUTOFCONTEXT,
                             );

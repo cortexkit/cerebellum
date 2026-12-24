@@ -748,41 +748,62 @@ pub fn system_wide_chord(
 /// read counts as taken. A program that watches the keyboard itself, without
 /// registering anything, can't be found this way.
 ///
-/// Without a modifier only a function key is asked about, because programs do
-/// register those alone. Any other key is the app's own input, like a letter or
-/// an arrow.
+/// A key without a modifier is asked about as well, because programs register
+/// function keys, the keypad and keys like Page Down alone. Only the keys that
+/// every typed text consists of are the app's own input without asking.
 pub fn windows_chord_leaves_app(
     modifiers: SyntheticKeyModifiers,
     key: SyntheticKey,
     is_free: impl FnOnce() -> bool,
 ) -> bool {
     system_wide_chord(modifiers, key, BlockedChordPlatform::Windows).is_some()
-        || ((modifiers != SyntheticKeyModifiers::NONE || is_function_key(key)) && !is_free())
+        || ((modifiers != SyntheticKeyModifiers::NONE || !types_text(key)) && !is_free())
 }
 
-fn is_function_key(key: SyntheticKey) -> bool {
+/// The keys of the main block that typed text consists of.
+fn types_text(key: SyntheticKey) -> bool {
     use SyntheticKey::*;
     matches!(
         key,
-        F1 | F2
-            | F3
-            | F4
-            | F5
-            | F6
-            | F7
-            | F8
-            | F9
-            | F10
-            | F11
-            | F12
-            | F13
-            | F14
-            | F15
-            | F16
-            | F17
-            | F18
-            | F19
-            | F20
+        A | B
+            | C
+            | D
+            | E
+            | F
+            | G
+            | H
+            | I
+            | J
+            | K
+            | L
+            | M
+            | N
+            | O
+            | P
+            | Q
+            | R
+            | S
+            | T
+            | U
+            | V
+            | W
+            | X
+            | Y
+            | Z
+            | Digit0
+            | Digit1
+            | Digit2
+            | Digit3
+            | Digit4
+            | Digit5
+            | Digit6
+            | Digit7
+            | Digit8
+            | Digit9
+            | Space
+            | Return
+            | Tab
+            | Backspace
     )
 }
 
@@ -1081,7 +1102,9 @@ mod tests {
 
     #[test]
     fn windows_system_shortcuts_and_registered_ones_leave_the_app() {
-        use SyntheticKey::{LeftArrow, Space, A, F1, F20, F9, T};
+        use SyntheticKey::{
+            Digit7, Help, Keypad5, LeftArrow, PageDown, Return, Space, Tab, A, F1, F20, F9, T,
+        };
         let alt = modifiers(false, false, true, false);
         let shift = modifiers(false, false, false, true);
         let unasked = || -> bool { panic!("this chord needs no question") };
@@ -1089,7 +1112,7 @@ mod tests {
             assert!(system_wide_chord(modifiers, Space, BlockedChordPlatform::Windows).is_some());
             assert!(windows_chord_leaves_app(modifiers, Space, unasked));
         }
-        for key in [A, LeftArrow, Space] {
+        for key in [A, Digit7, Space, Return, Tab] {
             assert!(!windows_chord_leaves_app(NO_MODIFIER, key, unasked));
         }
         for (modifiers, key) in [
@@ -1098,6 +1121,10 @@ mod tests {
             (CONTROL_OPTION, Space),
             (NO_MODIFIER, F1),
             (NO_MODIFIER, F20),
+            (NO_MODIFIER, Keypad5),
+            (NO_MODIFIER, PageDown),
+            (NO_MODIFIER, LeftArrow),
+            (NO_MODIFIER, Help),
         ] {
             assert!(windows_chord_leaves_app(modifiers, key, || false));
             assert!(!windows_chord_leaves_app(modifiers, key, || true));

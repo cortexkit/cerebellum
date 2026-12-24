@@ -47,6 +47,11 @@ const VAULT_LATER_AFTER: Duration = Duration::from_secs(120);
 /// reaches the vault after that files a new card nobody waits for.
 const VAULT_CARD_MARGIN: Duration = Duration::from_secs(5);
 
+/// After a no the vault files no card for this long, and says so when it is
+/// asked. After a longer silence that answer may have been missed, and the next
+/// question would put a new card before a person who has just said no.
+const VAULT_REMEMBERS_A_NO: Duration = Duration::from_secs(60);
+
 /// How long to ask again when the vault names no card. It then couldn't save
 /// one, for example because the person's group of computers has no name yet, and
 /// nobody is asked. That can change within seconds.
@@ -352,6 +357,27 @@ impl KnownCard {
     }
 }
 
+/// When the vault last answered. Both clocks are kept, because the runtime's one
+/// can stand still while the computer sleeps.
+struct Heard {
+    at: tokio::time::Instant,
+    wall_ms: u64,
+}
+
+impl Heard {
+    fn now() -> Self {
+        Self {
+            at: tokio::time::Instant::now(),
+            wall_ms: crate::wall_clock_ms(),
+        }
+    }
+
+    fn longer_ago_than(&self, limit: Duration) -> bool {
+        self.at.elapsed() >= limit
+            || crate::wall_clock_ms().saturating_sub(self.wall_ms) >= limit.as_millis() as u64
+    }
+}
+
 /// How waiting for the person's answer to the vault's own card ended.
 enum VaultWait {
     Released(LoginMaterial),
@@ -386,6 +412,7 @@ async fn wait_for_vault(
     let started = tokio::time::Instant::now();
     let give_up = started + limit;
     let mut known = first.map(KnownCard::new);
+    let mut heard = Heard::now();
     tokio::pin!(stopped);
     loop {
         let pause = if started.elapsed() < VAULT_LATER_AFTER {
@@ -414,7 +441,9 @@ async fn wait_for_vault(
         if tokio::time::Instant::now() >= give_up {
             return VaultWait::ended("waiting");
         }
-        if known.as_ref().is_some_and(KnownCard::running_out) {
+        if known.as_ref().is_some_and(KnownCard::running_out)
+            || heard.longer_ago_than(VAULT_REMEMBERS_A_NO)
+        {
             return VaultWait::ended("expired");
         }
         // A question cut off here drops whatever its answer held.
@@ -423,6 +452,9 @@ async fn wait_for_vault(
             end = &mut stopped => return end,
             answer = tokio::time::timeout_at(give_up, ask(source, secret_use)) => answer,
         };
+        if matches!(answer, Ok(Ok(_))) {
+            heard = Heard::now();
+        }
         match answer {
             Err(_) => return VaultWait::ended("waiting"),
             Ok(Ok(SecretUseAnswer::Released(material))) => return VaultWait::Released(material),

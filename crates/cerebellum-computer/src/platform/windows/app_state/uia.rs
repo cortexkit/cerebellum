@@ -717,6 +717,10 @@ pub(super) trait FocusScope {
     fn is_root(&self, element: &Self::Ref) -> ReadResult<bool>;
     fn same(&self, left: &Self::Ref, right: &Self::Ref) -> ReadResult<bool>;
     fn focused_binding(&self, hwnd: u32) -> ReadResult<()>;
+    /// The window that the app draws in. For most apps it is the bound window.
+    fn content_window(&self) -> u32;
+    /// Whether the element offers its text or a value.
+    fn takes_text(&self, element: &Self::Ref) -> ReadResult<bool>;
 }
 
 impl FocusScope for UiWindow<'_> {
@@ -767,6 +771,14 @@ impl FocusScope for UiWindow<'_> {
     fn focused_binding(&self, hwnd: u32) -> ReadResult<()> {
         self.focused_binding(hwnd)
     }
+
+    fn content_window(&self) -> u32 {
+        self.window.content()
+    }
+
+    fn takes_text(&self, element: &Self::Ref) -> ReadResult<bool> {
+        Ok(self.uia.takes_text(element)?)
+    }
 }
 
 /// Follow the parents of `element` up to the root, and check on the way that
@@ -808,6 +820,17 @@ pub(super) fn focused_with_key<S: FocusScope>(scope: &S, key: &ElementKey) -> Op
         .is_ok_and(|focused| focused == *key)
         && scope.under_root(&focused).is_ok();
     proven.then_some(focused)
+}
+
+/// Whether all that is known of the focus is which window has it.
+///
+/// An app that draws its own fields, such as a Java or a Tk program, can tell
+/// Windows nothing about them, and then its window has the focus. A window is
+/// never a password field, but the field inside it can be one.
+pub(super) fn is_bare_window<S: FocusScope>(scope: &S, element: &S::Ref) -> ReadResult<bool> {
+    let is_window =
+        scope.is_root(element)? || scope.native_window(element)? == Some(scope.content_window());
+    Ok(is_window && !scope.takes_text(element)?)
 }
 
 /// What UI Automation says about the focus while `hwnd` has it.

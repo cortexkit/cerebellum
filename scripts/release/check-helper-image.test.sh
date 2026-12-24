@@ -60,6 +60,33 @@ sign fda
 "$checker" "$scratch/pim" pim
 "$checker" "$scratch/fda" fda
 
+# In an app, the sentences that people see come from the app's Info.plist.
+in_app() {
+  local role=$1 info=$2
+  contents="$scratch/$role app/Some Name.app/Contents"
+  rm -rf -- "$scratch/$role app"
+  mkdir -p "$contents/MacOS"
+  cp "$info" "$contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier io.cortexkit.cerebellum-$role" "$contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleExecutable string ck-cerebellum-$role" "$contents/Info.plist"
+  cp "$scratch/$role" "$contents/MacOS/ck-cerebellum-$role"
+}
+sign_app() {
+  codesign --force --sign - "$@" "${contents%/Contents}" > /dev/null 2>&1
+}
+in_app pim "$pim_info"
+sign_app --entitlements "$pim_entitlements"
+"$checker" "$contents/MacOS/ck-cerebellum-pim" pim
+/usr/libexec/PlistBuddy -c 'Set :NSContactsUsageDescription Other words.' "$contents/Info.plist"
+sign_app --entitlements "$pim_entitlements"
+refuses 'PIM app with another sentence' 'the sentences for permission windows are' "$contents/MacOS/ck-cerebellum-pim" pim
+in_app fda "$fda_info"
+sign_app
+"$checker" "$contents/MacOS/ck-cerebellum-fda" fda
+/usr/libexec/PlistBuddy -c 'Add :NSContactsUsageDescription string Other words.' "$contents/Info.plist"
+sign_app
+refuses 'FDA app with a sentence' 'the sentences for permission windows are' "$contents/MacOS/ck-cerebellum-fda" fda
+
 # libc requests libiconv for both helpers. Only the Mail and Messages helper
 # lists it as a dependency. Check the actual install name in the diff.
 build pim "$pim_info" pim-iconv -C 'link-arg=-Wl,-needed-liconv'

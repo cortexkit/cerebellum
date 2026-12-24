@@ -52,7 +52,9 @@ pub use trust_root::{key_list_data_dir, production_root, BuiltInKey};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const CEREBELLUM_REQUIREMENT: &str = "identifier \"ck-cerebellum\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\"";
+/// The module has two names: its own as a plain program, and that of the app
+/// when a macOS release packs it as one.
+pub const CEREBELLUM_REQUIREMENT: &str = "(identifier \"ck-cerebellum\" or identifier \"io.cortexkit.cerebellum\") and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\"";
 pub const HOST_REQUIREMENT: &str = "identifier \"ck-cerebellum-native-host\" and anchor apple generic and certificate leaf[subject.OU] = \"5R5846NBPW\"";
 pub const NATIVE_HOST_NAME: &str = "com.cortexkit.cerebellum";
 pub const EXTENSION_ID: &str = "ffbopfgglnaaeofdlccenjbaclhhfemi";

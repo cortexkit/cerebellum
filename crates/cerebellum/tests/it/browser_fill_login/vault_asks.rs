@@ -423,6 +423,15 @@ async fn a_vault_that_restarts_while_the_person_decides_is_asked_again() {
     assert_eq!(vault.seconds(), [0, 2, 4, 6, 8]);
 }
 
+/// The vault tells a no for a minute. After a longer silence the next question
+/// could be a new card for a person who has just said no.
+#[tokio::test]
+async fn a_vault_that_is_silent_for_a_minute_is_not_asked_again() {
+    let (reply, asked) = refused([open(), Step::Unreachable]).await;
+    assert_not_approved(&reply, "authorization_denied", "expired");
+    assert_eq!(asked.last(), Some(&58));
+}
+
 #[tokio::test]
 async fn a_vault_that_is_unreachable_at_first_is_not_waited_for() {
     let (reply, asked) = refused([Step::Unreachable, released()]).await;

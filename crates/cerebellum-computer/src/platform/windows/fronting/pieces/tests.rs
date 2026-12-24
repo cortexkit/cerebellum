@@ -398,7 +398,7 @@ impl PieceDesk for FakeDesk {
         self.step("recipient");
         Ok(())
     }
-    fn read_focus(&self, _: bool) -> Result<InputFocus, &'static str> {
+    fn read_focus(&self, _: FocusNeed) -> Result<InputFocus, &'static str> {
         self.step("read");
         if self.unreadable.get() {
             return Err("focus_unreadable");
@@ -655,4 +655,44 @@ fn windows_text_ends_where_its_own_tab_or_return_moved_the_focus() {
         );
         assert_eq!(desk.typed(), first);
     }
+}
+
+#[test]
+fn windows_keys_that_make_characters_need_a_field_that_says_what_it_is() {
+    let modifiers = |control, option, shift| SyntheticKeyModifiers {
+        control,
+        option,
+        shift,
+        ..SyntheticKeyModifiers::NONE
+    };
+    use SyntheticKey::{Digit4, DownArrow, KeypadPlus, Return, Space, Tab, A, E, F5, S, V};
+    let enters = |key, modifiers| {
+        let events = chord_events(key, modifiers).unwrap();
+        enters_text(&Piece { events, text: None })
+    };
+    let (none, shift) = (
+        modifiers(false, false, false),
+        modifiers(false, false, true),
+    );
+    for key in [A, Digit4, Space, KeypadPlus] {
+        assert!(enters(key, none) && enters(key, shift), "{key:?}");
+    }
+    // Paste, paste without formatting, and AltGr with E, which makes a euro sign.
+    assert!(enters(V, modifiers(true, false, false)));
+    assert!(enters(V, modifiers(true, false, true)));
+    assert!(enters(E, modifiers(true, true, false)));
+    for key in [Return, Tab, DownArrow, F5] {
+        assert!(!enters(key, none) && !enters(key, shift), "{key:?}");
+    }
+    assert!(!enters(S, modifiers(true, false, false)));
+    assert!(!enters(E, modifiers(false, true, false)));
+
+    let need = |action| Plan::new(&action, false).unwrap().need();
+    let typed = need(SyntheticAction::type_text("a"));
+    assert!(typed.enters_text && typed.caret);
+    let pressed = need(SyntheticAction::KeyCombination {
+        key: S,
+        modifiers: modifiers(true, false, false),
+    });
+    assert!(!pressed.enters_text && !pressed.caret);
 }
