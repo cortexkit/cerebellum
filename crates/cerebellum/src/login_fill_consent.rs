@@ -9,6 +9,11 @@
 //! records the approval from the person's answer itself, and the agent's next
 //! `browser.fill_login` call is the one that uses it. Cerebellum's part in a
 //! late answer is only to acknowledge it.
+//!
+//! A vault can also ask the person itself. Its `approval_required` then
+//! carries no statement, and the card isn't cerebellum's: there is nothing to
+//! file, withdraw or acknowledge. The call waits by repeating its question to
+//! the vault, which files no second card while the first is open.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::browser::fill::{
     Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, SecretUseAnswer,
-    SecretUseRequest, SourceUnavailable,
+    SecretUseRequest, SourceUnavailable, VaultCard,
 };
 use crate::browser::BrowserError;
 use crate::cingulate_client::card::{CardKind, CardRequest};
@@ -31,6 +36,20 @@ use cerebellum_computer::platform::vocabulary::CapabilityResultValidationError;
 
 /// The card's declining option, which is also its default.
 pub(crate) const DECLINE: &str = "decline";
+
+/// Pause between two questions to a vault that is asking the person itself.
+/// Most answers come soon after the card; later the vault is asked less often.
+const VAULT_PAUSE: Duration = Duration::from_secs(2);
+const VAULT_LATER_PAUSE: Duration = Duration::from_secs(5);
+const VAULT_LATER_AFTER: Duration = Duration::from_secs(120);
+
+/// Stop asking this long before the vault's card runs out: a question that
+/// reaches the vault after that files a new card nobody waits for.
+const VAULT_CARD_MARGIN: Duration = Duration::from_secs(5);
+
+/// A program can't be suspended on a card that isn't cerebellum's, so its call
+/// gets an answer soon even when the person hasn't given one.
+const VAULT_PROGRAM_WAIT: Duration = Duration::from_secs(20);
 
 /// The approval card for one vault request.
 ///
@@ -203,6 +222,27 @@ async fn serve_inner(
             ))
             .await;
         }
+        Ok(SecretUseAnswer::VaultAsksPerson(card)) => {
+            return Box::pin(wait_for_vault_then_fill(
+                planes,
+                facts,
+                request,
+                (plan, source.as_ref(), &secret_use),
+                card,
+                park_limit,
+            ))
+            .await;
+        }
+        Ok(SecretUseAnswer::PendingLimit { declined }) => {
+            Err(BrowserError::FillRefused(FillRefusal::ApprovalNotGiven {
+                decision: if declined {
+                    "declined"
+                } else {
+                    "too_many_open"
+                },
+                asked: declined,
+            }))
+        }
         Ok(SecretUseAnswer::Refused { reason }) => {
             Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
                 reason,
@@ -266,6 +306,195 @@ async fn not_approved(
         },
     )
     .await
+}
+
+/// The vault's own card as this call knows it, with the time it must no longer
+/// be asked about.
+struct KnownCard {
+    card: VaultCard,
+    /// The same moment as `card.expires_at_ms` less the margin, on the
+    /// runtime's clock. The wall clock is read as well, because this one can
+    /// stand still while the computer sleeps.
+    stop_at: Option<tokio::time::Instant>,
+}
+
+impl KnownCard {
+    fn new(card: VaultCard) -> Self {
+        let left = Duration::from_millis(card.expires_at_ms.saturating_sub(crate::wall_clock_ms()));
+        Self {
+            stop_at: tokio::time::Instant::now()
+                .checked_add(left.saturating_sub(VAULT_CARD_MARGIN)),
+            card,
+        }
+    }
+
+    fn running_out(&self) -> bool {
+        let margin = VAULT_CARD_MARGIN.as_millis() as u64;
+        self.stop_at
+            .is_some_and(|stop| tokio::time::Instant::now() >= stop)
+            || crate::wall_clock_ms().saturating_add(margin) > self.card.expires_at_ms
+    }
+}
+
+/// How waiting for the person's answer to the vault's own card ended.
+enum VaultWait {
+    Released(LoginMaterial),
+    Refused(BrowserError),
+    /// The caller stopped the call.
+    Cancelled,
+}
+
+impl VaultWait {
+    fn ended(decision: &'static str) -> Self {
+        Self::Refused(BrowserError::FillRefused(FillRefusal::ApprovalNotGiven {
+            decision,
+            asked: true,
+        }))
+    }
+}
+
+/// Repeat the question to a vault that is asking the person itself, until it
+/// answers with the login or a refusal or the wait has to end.
+///
+/// The planned page is checked right before every question. The vault spends a
+/// permission for one use when it releases the login, so it must not be asked
+/// for a page that changed while the person was deciding.
+async fn wait_for_vault(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    (plan, source, secret_use): (&FillPlan, &dyn LoginMaterialSource, &SecretUseRequest),
+    first: Option<VaultCard>,
+    limit: Duration,
+    stopped: impl std::future::Future<Output = VaultWait>,
+) -> VaultWait {
+    let started = tokio::time::Instant::now();
+    let give_up = started + limit;
+    let mut known = first.map(KnownCard::new);
+    tokio::pin!(stopped);
+    loop {
+        let pause = if started.elapsed() < VAULT_LATER_AFTER {
+            VAULT_PAUSE
+        } else {
+            VAULT_LATER_PAUSE
+        };
+        let next = (tokio::time::Instant::now() + pause).min(give_up);
+        tokio::select! {
+            biased;
+            end = &mut stopped => return end,
+            () = tokio::time::sleep_until(next) => {}
+        }
+        if tokio::time::Instant::now() >= give_up {
+            return VaultWait::ended("waiting");
+        }
+        if let Err(error) = planes
+            .browser
+            .check_planned_login(&facts.identity, plan)
+            .await
+        {
+            return VaultWait::Refused(error);
+        }
+        // The page check waits for other work in this conversation, so the time
+        // may be up now although it wasn't before.
+        if tokio::time::Instant::now() >= give_up {
+            return VaultWait::ended("waiting");
+        }
+        if known.as_ref().is_some_and(KnownCard::running_out) {
+            return VaultWait::ended("expired");
+        }
+        // A question cut off here drops whatever its answer held.
+        let answer = tokio::select! {
+            biased;
+            end = &mut stopped => return end,
+            answer = tokio::time::timeout_at(give_up, ask(source, secret_use)) => answer,
+        };
+        match answer {
+            Err(_) => return VaultWait::ended("waiting"),
+            Ok(Ok(SecretUseAnswer::Released(material))) => return VaultWait::Released(material),
+            Ok(Ok(SecretUseAnswer::VaultAsksPerson(card))) => match (&known, card) {
+                (Some(known), Some(card)) if known.card.request_id != card.request_id => {
+                    return VaultWait::ended("expired");
+                }
+                (None, Some(card)) => known = Some(KnownCard::new(card)),
+                _ => {}
+            },
+            // While a question is open, the vault can only mean the person's no.
+            Ok(Ok(SecretUseAnswer::PendingLimit { .. })) => return VaultWait::ended("declined"),
+            // The vault went back to leaving the question to this module, so
+            // the card it had filed is over. The agent's next call files one.
+            Ok(Ok(SecretUseAnswer::ApprovalRequired(_))) => return VaultWait::ended("expired"),
+            Ok(Ok(SecretUseAnswer::Refused { reason })) => {
+                return VaultWait::Refused(BrowserError::FillRefused(
+                    FillRefusal::LoginUnavailable { reason },
+                ));
+            }
+            // The vault may be restarting; its card stays open meanwhile.
+            Ok(Err(SourceUnavailable)) => {}
+        }
+    }
+}
+
+/// Hold the call while the vault asks the person itself, and fill only if the
+/// vault releases the login while the call waits.
+async fn wait_for_vault_then_fill(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    request: (u16, u32, u64),
+    (plan, source, secret_use): (FillPlan, &dyn LoginMaterialSource, &SecretUseRequest),
+    card: Option<VaultCard>,
+    park_limit: Duration,
+) -> Result<Value, CapabilityResultValidationError> {
+    let browser = &planes.browser;
+    let identity = &facts.identity;
+    if crate::codemode::legacy_run(facts) || facts.flow_id.is_some() {
+        // Nobody follows this call who could use a later answer.
+        return not_approved(planes, facts, &Ending::NoCard(NoCard::NoAgentSession)).await;
+    }
+    let Some(cancel) = planes.cancellations.get(request) else {
+        return not_approved(planes, facts, &Ending::NoCard(NoCard::CallEnded)).await;
+    };
+    if let Err(ending) = crate::browser_consent::live(facts, planes, request.0, request.1) {
+        return not_approved(planes, facts, &ending).await;
+    }
+    let limit = if crate::codemode::active() {
+        park_limit.min(VAULT_PROGRAM_WAIT)
+    } else {
+        park_limit
+    };
+    let mut drain = planes.drain_signal.subscribe();
+    let stopped = async {
+        tokio::select! {
+            biased;
+            _ = drain.wait_for(|value| *value) => VaultWait::ended("module_draining"),
+            _ = cancel.cancelled() => VaultWait::Cancelled,
+            () = planes.routes.closed(request.0, request.1) => VaultWait::ended("route_closed"),
+        }
+    };
+    let end = {
+        if let Some(terminal) = crate::terminal_arbiter::TerminalArbiter::current() {
+            terminal.set_step(crate::terminal_arbiter::CallStep::Consent);
+        }
+        // The call waits for a person, as on a card of ours, so it counts
+        // neither as busy work nor toward the time shown for its own work.
+        let guard = crate::call_context::ROUTE_GUARD.try_with(Arc::clone).ok();
+        let _parked = guard.as_ref().map(|guard| guard.park_on_consent());
+        let _person_wait = crate::tool_display::PersonWait::start();
+        Box::pin(wait_for_vault(
+            planes,
+            facts,
+            (&plan, source, secret_use),
+            card,
+            limit,
+            stopped,
+        ))
+        .await
+    };
+    let result = match end {
+        VaultWait::Released(material) => fill_released(planes, facts, plan, material).await,
+        VaultWait::Refused(error) => Err(error),
+        // Stopping the call didn't answer the question.
+        VaultWait::Cancelled => Ok(json!({"outcome": "cancelled"})),
+    };
+    browser.finish_fill_reply(browser.fill_reply(identity, result).await)
 }
 
 /// File the vault's approval card, hold the call on it, and fill only if the

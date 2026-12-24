@@ -53,6 +53,9 @@ use subc_protocol::{
 };
 use tokio::sync::mpsc;
 
+#[cfg(not(windows))] // Needs Windows fill_login.
+mod vault_asks;
+
 /// The planted secret every leak check scans for.
 const PASSWORD: &str = "hunter2-PLANTED-fill-pw";
 const USERNAME: &str = "agent-user@login.example";
