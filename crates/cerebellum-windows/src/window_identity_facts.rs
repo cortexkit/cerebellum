@@ -251,6 +251,19 @@ mod tests {
     }
 
     #[test]
+    fn a_console_window_counts_for_its_own_process_only() {
+        crate::test_desktop::with_window_fixture(|| {
+            let pid = std::process::id();
+            window("CkPlainFixture", std::ptr::null_mut());
+            assert!(!has_console_window(pid).unwrap());
+            window("ConsoleWindowClass", std::ptr::null_mut());
+            assert!(has_console_window(pid).unwrap());
+            // Process 4 is Windows itself.
+            assert!(!has_console_window(4).unwrap());
+        });
+    }
+
+    #[test]
     fn direct_children_report_owner_and_class_but_not_grandchildren() {
         crate::test_desktop::with_window_fixture(|| {
             let frame = window("ApplicationFrameWindow", std::ptr::null_mut());

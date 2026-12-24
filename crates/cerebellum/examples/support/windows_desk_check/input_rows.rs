@@ -346,7 +346,8 @@ impl Desk<'_> {
         self.tab("I.type.tab.dialog", true).await?;
         self.password("I.type.password", false).await?;
         self.password("I.type.password.behind", true).await?;
-        self.bare_window().await?;
+        self.bare_window("I.type.window", false).await?;
+        self.bare_window("I.type.window.inner", true).await?;
         self.keys("I.keys", false).await?;
         self.keys("I.keys.behind", true).await?;
         self.blocked_chord().await?;
@@ -566,9 +567,10 @@ impl Desk<'_> {
     }
 
     /// Type into an app that draws its own fields and tells Windows nothing about
-    /// them, then press a shortcut there.
-    async fn bare_window(&mut self) -> Result<()> {
-        self.window.focus_frame(&self.child)?;
+    /// them, then press a shortcut there. Such an app gives the focus to its
+    /// window, as Java does, or to a window inside it, as Tk does.
+    async fn bare_window(&mut self, id: &str, inner: bool) -> Result<()> {
+        self.window.focus_window(&self.child, inner)?;
         self.place_and_read(false).await?;
         let focus = self.native_focus();
         let before = self.window.frame_input()?;
@@ -582,7 +584,7 @@ impl Desk<'_> {
         let problems = rules::bare_window_problems(&typed.seen(), &pressed.seen(), arrived);
         self.window.reset(&self.child, false)?;
         self.row(
-            "I.type.window",
+            id,
             &problems,
             format!(
                 "characters_and_shortcuts={arrived:?} {focus} remedy={} typed=[{}] pressed=[{}]",
