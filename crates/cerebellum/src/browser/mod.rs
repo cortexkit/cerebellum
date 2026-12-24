@@ -7280,7 +7280,10 @@ mod tests {
                 field: "password_ref",
                 reason_code: "origin_not_https",
             },
-            fill::FillRefusal::LoginUnavailable,
+            fill::FillRefusal::LoginUnavailable { reason: None },
+            fill::FillRefusal::LoginUnavailable {
+                reason: Some(fill::SecretUseRefusalReason::OtherDestination),
+            },
             fill::FillRefusal::VaultUnavailable,
             fill::FillRefusal::Aborted {
                 reason_code: "document_changed",

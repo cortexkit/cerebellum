@@ -797,8 +797,8 @@ impl BrowserSessionLauncher for Launcher {
 // The vault double
 // ---------------------------------------------------------------------------
 
-/// Answers `secret.use` as the vault does: a closed request
-/// `{name, coverage?, stamp, target: {origin}}`; `released`,
+/// Answers `secret.use` as a vault that gives no `reason` does: a closed
+/// request `{name, coverage?, stamp, target: {origin}}`; `released`,
 /// `approval_required`, or one `{error}` for unknown, ungranted and
 /// wrong-origin requests alike.
 struct VaultState {
@@ -1730,9 +1730,10 @@ async fn an_origin_in_the_arguments_is_refused_before_the_vault_is_asked() {
     assert!(fixture.vault.requests().is_empty());
 }
 
-/// A login saved for another site is refused exactly like an unknown name:
-/// the vault is asked for the origin of the fields' frame (an iframe's, not
-/// the tab's) and its refusal says nothing about why.
+/// Without a `reason` in the vault's refusal (an older vault, or a caller it
+/// does not tell), a login saved for another site is refused like an unknown
+/// name: the vault is asked for the origin of the fields' frame (an iframe's,
+/// not the tab's) and its refusal says nothing about why.
 #[tokio::test]
 #[cfg(not(windows))] // Needs Windows fill_login.
 async fn a_login_saved_for_another_origin_is_refused_like_an_unknown_one() {
@@ -1772,6 +1773,158 @@ async fn a_login_saved_for_another_origin_is_refused_like_an_unknown_one() {
             .fill_window_open_for_test(&identity())
             .await
     );
+}
+
+#[tokio::test]
+#[cfg(not(windows))] // Needs Windows fill_login.
+async fn vault_refusal_reasons_reach_remedy_and_detail_through_the_real_source() {
+    use cerebellum::login_capture::secret_use::VaultLoginSource;
+    use cerebellum::login_capture::vault::{BoxFuture, CookieVault, VaultReachError, VaultRoute};
+
+    struct Script {
+        replies: Mutex<VecDeque<Vec<u8>>>,
+    }
+    struct ScriptVault(Arc<Script>);
+    struct Route(Arc<Script>);
+    impl CookieVault for ScriptVault {
+        fn open(&self) -> BoxFuture<'_, Result<Box<dyn VaultRoute>, VaultReachError>> {
+            let route: Box<dyn VaultRoute> = Box::new(Route(self.0.clone()));
+            Box::pin(async move { Ok(route) })
+        }
+    }
+    impl VaultRoute for Route {
+        fn call<'a>(&'a mut self, _: &'a [u8]) -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>> {
+            let reply = self
+                .0
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("one reply per call");
+            Box::pin(async move { Ok(reply) })
+        }
+    }
+    let source = |replies: Vec<Vec<u8>>| -> Arc<dyn LoginMaterialSource> {
+        Arc::new(VaultLoginSource::new(
+            Arc::new(ScriptVault(Arc::new(Script {
+                replies: Mutex::new(VecDeque::from(replies)),
+            }))),
+            HANG_GUARD,
+        ))
+    };
+
+    const UNKNOWN_NAME: &str =
+        "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.";
+    const OTHER_DESTINATION: &str =
+        "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.";
+    const NO_FONSO: &str =
+        "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.";
+    const NO_REASON: &str = "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site";
+
+    // Pre-tag samples: sample vault replies captured before the vault tagged
+    // this refusal format. Fonso callers get a reason; another caller gets none.
+    let samples: Value =
+        serde_json::from_str(include_str!("../vectors/secret-use-v1/reason/samples.json")).unwrap();
+    let response_for = |caller: &str, case: &str| {
+        let sample = samples
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|sample| sample["caller"] == caller && sample["case"] == case)
+            .unwrap_or_else(|| panic!("missing sample {caller}/{case}"));
+        serde_json::to_vec(&sample["response"]).unwrap()
+    };
+
+    for (case, remedy, detail_reason) in [
+        ("unknown_name", UNKNOWN_NAME, Some("unknown_name")),
+        (
+            "other_destination",
+            OTHER_DESTINATION,
+            Some("other_destination"),
+        ),
+        ("no_fonso", NO_FONSO, Some("no_fonso")),
+    ] {
+        let body = response_for("reserved:cerebellum", case);
+        let fixture = fixture_with_source(
+            Page::default(),
+            VaultState::default(),
+            Duration::from_secs(600),
+            Some(source(vec![body])),
+        )
+        .await;
+        let reply = fixture.fill(false).await;
+        assert_eq!(reply["outcome"], "authorization_denied", "{case}: {reply}");
+        assert_eq!(reason_code(&reply), "login_unavailable", "{case}: {reply}");
+        assert_eq!(
+            reply["detail"]["reason"],
+            json!(detail_reason),
+            "{case}: {reply}"
+        );
+        assert_eq!(reply["remedy"], remedy, "{case}: {reply}");
+        assert_eq!(fixture.page.insertions(), 0, "{case}");
+        assert!(fixture.carrier().questions().is_empty(), "{case}");
+        assert!(
+            fixture.planes.browser.result_schema_findings().is_empty(),
+            "{case}: the reply was outside fill_login's declared result schema"
+        );
+    }
+
+    let unknown_word = serde_json::to_vec(&json!({
+        "result": {"error": {"code": "not_found", "class": "permanent", "reason": "future_reason"}}
+    }))
+    .unwrap();
+    for (label, body) in [
+        (
+            "another_caller",
+            response_for("reserved:cingulate", "another_caller"),
+        ),
+        ("unknown_reason_word", unknown_word),
+    ] {
+        let fixture = fixture_with_source(
+            Page::default(),
+            VaultState::default(),
+            Duration::from_secs(600),
+            Some(source(vec![body])),
+        )
+        .await;
+        let reply = fixture.fill(false).await;
+        assert_eq!(reply["outcome"], "authorization_denied", "{label}: {reply}");
+        assert_eq!(reason_code(&reply), "login_unavailable", "{label}: {reply}");
+        assert_eq!(reply["detail"]["reason"], Value::Null, "{label}: {reply}");
+        assert_eq!(reply["remedy"], NO_REASON, "{label}: {reply}");
+        assert_eq!(fixture.page.insertions(), 0, "{label}");
+        assert!(
+            fixture.planes.browser.result_schema_findings().is_empty(),
+            "{label}"
+        );
+    }
+
+    // After an approval card, a second `secret.use` refusal keeps its reason too.
+    let mut approval_frame = b"{\"result\":".to_vec();
+    approval_frame.extend_from_slice(include_bytes!(
+        "../vectors/secret-use-v1/use.result.approval_required.json"
+    ));
+    approval_frame.push(b'}');
+    let after_approval = source(vec![
+        approval_frame,
+        response_for("reserved:cerebellum", "other_destination"),
+    ]);
+    let fixture = fixture_with_source(
+        Page::default(),
+        VaultState::default(),
+        Duration::from_secs(600),
+        Some(after_approval),
+    )
+    .await;
+    fixture
+        .carrier()
+        .queue(vault_approval_answer("01HF7YAT000000000000000001", "allow"));
+    let reply = fixture.fill(false).await;
+    assert_eq!(reply["outcome"], "authorization_denied", "{reply}");
+    assert_eq!(reason_code(&reply), "login_unavailable", "{reply}");
+    assert_eq!(reply["detail"]["reason"], "other_destination", "{reply}");
+    assert_eq!(reply["remedy"], OTHER_DESTINATION, "{reply}");
+    assert_eq!(fixture.page.insertions(), 0);
 }
 
 fn identity() -> cerebellum_core::identity::RouteIdentity {
