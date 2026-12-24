@@ -86,6 +86,11 @@ async fn replies_and_their_cards_match_the_recorded_samples() {
     rig.0.mail.change(|mail| mail.inbox = false);
     finish("original-changed", &mut shown.choose("approve")).await;
 
+    let rig = Sampled::new(Fake::default());
+    let shown = rig.shown().await;
+    rig.0.mail.change(|mail| mail.replied_to = Some(true));
+    finish("original-answered", &mut shown.choose("approve")).await;
+
     let rig = Sampled::new(hooked(|at| {
         (at == SetSender).then_some(Change::KeepsSender)
     }));
