@@ -1,0 +1,42 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-typing"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-typing
+  cancel-in-progress: true
+jobs:
+  check:
+    name: typing
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 -c clippy; export RUSTUP_TOOLCHAIN=1.100.0
+          cargo clippy -q --locked -p cerebellum-windows -p cerebellum-computer --all-targets -- -D warnings
+          # This account is an administrator, so the one test that needs an ordinary account runs in CI only.
+          cargo test --locked -p cerebellum-windows --lib -- --skip windows_profile_adopts_modify_only_inheritance_and_sets_owner
+          cargo test --locked -p cerebellum-computer --lib -- windows blocked_chord
+          cargo test --locked -p cerebellum --test it browser_fill_login::vault_asks
+          cargo clippy -q --locked -p cerebellum --features desk-probe --example windows_desk_check -- -D warnings
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
