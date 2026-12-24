@@ -284,8 +284,13 @@ impl<'a> UiWindow<'a> {
         if !self.safe_path(found)? || !self.enabled(found)? {
             return Err(ReadError::Unsupported);
         }
-        // The approval was matched against an earlier reading of this process.
-        // Prove the program again on the handle this action holds.
+        Ok(())
+    }
+
+    /// The approval was matched against an earlier reading of this process.
+    /// Prove the program again on the handle this action holds, and then that
+    /// the process and its window are still the same.
+    fn prove_program(&self) -> ReadResult<()> {
         reprove_package(self.process, Instant::now() + IDENTITY_BOUND)
             .map_err(|_| ReadError::NotInspectable)?;
         current(self.process, self.generation)?;
@@ -307,6 +312,7 @@ impl<'a> UiWindow<'a> {
                 &key.runtime_id,
                 before_mutation(
                     |found| self.confirm_mutation_target(found, key),
+                    || self.prove_program(),
                     session_lock_state,
                 ),
                 sending,
@@ -322,6 +328,7 @@ impl<'a> UiWindow<'a> {
                 text,
                 before_set_value(
                     |found| self.confirm_mutation_target(found, key),
+                    || self.prove_program(),
                     session_lock_state,
                 ),
                 sending,
@@ -648,10 +655,12 @@ impl<W, C, S> Search<W, C, S> {
 
 fn before_mutation<T>(
     confirm: impl FnOnce(&T) -> ReadResult<()>,
+    prove_program: impl FnOnce() -> ReadResult<()>,
     read_lock: impl FnOnce() -> Option<bool>,
 ) -> impl FnOnce(&T) -> ReadResult<()> {
     move |found| {
         confirm(found)?;
+        prove_program()?;
         // Read last, right before the action is sent: the person may have
         // locked the screen since the call was admitted, and UI Automation
         // still reaches a locked session's apps.
@@ -667,9 +676,10 @@ fn before_mutation<T>(
 
 fn before_set_value<T>(
     confirm: impl FnOnce(&T) -> ReadResult<()>,
+    prove_program: impl FnOnce() -> ReadResult<()>,
     read_lock: impl FnOnce() -> Option<bool>,
 ) -> impl FnOnce(&T, bool) -> ReadResult<()> {
-    let before = before_mutation(confirm, read_lock);
+    let before = before_mutation(confirm, prove_program, read_lock);
     move |found, read_only| {
         before(found)?;
         if read_only {

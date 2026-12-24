@@ -615,7 +615,7 @@ pub(in crate::platform::windows) fn run_native(
     // Windows names no active window and no focus for an app that is behind,
     // so its window is chosen as for a picture.
     let behind = previous.pid() != target.pid;
-    let retained = dispatch_process(target);
+    let retained = dispatch_process(target_process(target), prove_program);
     // The proof can take up to its whole time limit. A cancel in the meantime
     // is the reason to report, whether or not the proof succeeded.
     if cancelled() {

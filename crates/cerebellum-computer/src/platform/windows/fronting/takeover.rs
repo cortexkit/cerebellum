@@ -674,7 +674,7 @@ pub(in crate::platform::windows) fn dispatch_takeover(
         ));
     }
     let target = &request.synthetic.target;
-    let process = dispatch_process(target)?;
+    let process = dispatch_process(target_process(target), prove_program)?;
     let proof_end = Instant::now() + IDENTITY_BOUND;
     let window = Binding::read(hwnd, Some(process), proof_end)
         .filter(Binding::safe_integrity)
