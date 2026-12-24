@@ -48,7 +48,7 @@ impl LoginMaterialSource for Vault {
             (LOGIN, ORIGIN) => approval(APPROVED_REQUEST),
             (DECLINED_LOGIN, ORIGIN) => approval(DECLINED_REQUEST),
             (OTHER_ORIGIN_LOGIN, OTHER_ORIGIN) => released(),
-            _ => SecretUseAnswer::Refused,
+            _ => SecretUseAnswer::Refused { reason: None },
         };
         Box::pin(async move { Ok(answer) })
     }

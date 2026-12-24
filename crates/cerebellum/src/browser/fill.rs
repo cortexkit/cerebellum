@@ -162,13 +162,48 @@ pub struct Approval {
     pub expires_at_ms: u64,
 }
 
+/// Why the vault refused a `secret.use` request, when its reply names one of
+/// the reasons this build knows. A closed set keeps an unfamiliar word from a
+/// newer vault from being passed on as if its meaning were known here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretUseRefusalReason {
+    UnknownName,
+    OtherDestination,
+    NoFonso,
+}
+
+impl SecretUseRefusalReason {
+    /// The vault's reason words; any word this build does not know is `None`.
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "unknown_name" => Some(Self::UnknownName),
+            "other_destination" => Some(Self::OtherDestination),
+            "no_fonso" => Some(Self::NoFonso),
+            _ => None,
+        }
+    }
+
+    /// The vault's word for this reason, for the structured `detail` copy.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownName => "unknown_name",
+            Self::OtherDestination => "other_destination",
+            Self::NoFonso => "no_fonso",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum SecretUseAnswer {
     Released(LoginMaterial),
     ApprovalRequired(Approval),
-    /// Unknown, not granted, the wrong origin, or any reply this does not
-    /// understand. The vault answers these alike, and so does this module.
-    Refused,
+    /// The vault refused to release a login, or sent a reply this module does
+    /// not understand. Newer vaults name `reason` for a Fonso they tell why to;
+    /// older vaults and other callers send none, and an unfamiliar word or a
+    /// malformed reply leaves `reason` as `None` while still refusing.
+    Refused {
+        reason: Option<SecretUseRefusalReason>,
+    },
 }
 
 impl SecretUseAnswer {
@@ -293,10 +328,13 @@ pub enum FillRefusal {
         field: &'static str,
         reason_code: &'static str,
     },
-    /// The vault will not release this login for this agent on this site.
-    /// Whether the name is unknown, not shared with the agent, or saved for
-    /// another site is not said, because the vault does not say it either.
-    LoginUnavailable,
+    /// The vault will not release this login for this agent on this site, or
+    /// the call had no scope stamp to ask the vault with. `reason` carries the
+    /// vault's explanation when it gave one this build knows; it is `None` for
+    /// a refusal without one, an unknown word, or a vault that was not asked.
+    LoginUnavailable {
+        reason: Option<SecretUseRefusalReason>,
+    },
     /// The vault could not be asked.
     VaultUnavailable,
     /// The page changed or insertion could not be confirmed. Once insertion
@@ -326,7 +364,7 @@ impl FillRefusal {
             Self::ApprovalNotGiven { asked: false, .. } => "consent_unavailable",
             Self::ApprovalServiceRefused(_) => "consent_unavailable",
             Self::Origin { .. }
-            | Self::LoginUnavailable
+            | Self::LoginUnavailable { .. }
             | Self::FilledPasswordOnPage
             | Self::WindowExpired
             | Self::ApprovalNotGiven { asked: true, .. } => "authorization_denied",
@@ -336,7 +374,12 @@ impl FillRefusal {
     pub(super) fn remedy(self) -> &'static str {
         match self {
             Self::Origin { .. } => "a saved login goes only into fields whose frames are https and share one origin; choose the fields of such a form from a fresh snapshot",
-            Self::LoginUnavailable => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+            Self::LoginUnavailable { reason } => match reason {
+                Some(SecretUseRefusalReason::UnknownName) => "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.",
+                Some(SecretUseRefusalReason::OtherDestination) => "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                Some(SecretUseRefusalReason::NoFonso) => "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
+                None => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+            },
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
             Self::Aborted { insertion_attempted: false, .. } => "The login wasn't filled, and nothing was typed into the page. Take a new snapshot before you call fill_login again.",
             Self::Aborted { insertion_attempted: true, .. } => "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
@@ -354,7 +397,13 @@ impl FillRefusal {
                 "field": field,
                 "reason_code": reason_code,
             }),
-            Self::LoginUnavailable => json!({"reason_code": "login_unavailable"}),
+            Self::LoginUnavailable { reason } => match reason {
+                Some(reason) => json!({
+                    "reason_code": "login_unavailable",
+                    "reason": reason.as_str(),
+                }),
+                None => json!({"reason_code": "login_unavailable"}),
+            },
             Self::VaultUnavailable => json!({"reason_code": "vault_unavailable"}),
             Self::Aborted { reason_code, .. } => json!({"reason_code": reason_code}),
             Self::FilledPasswordOnPage => json!({
@@ -1726,9 +1775,50 @@ mod tests {
             json!({"status": "something_else"}),
         ] {
             assert!(
-                matches!(answer(refused.clone()), SecretUseAnswer::Refused),
+                matches!(
+                    answer(refused.clone()),
+                    SecretUseAnswer::Refused { reason: None }
+                ),
                 "{refused}"
             );
+        }
+    }
+
+    #[test]
+    fn login_unavailable_remedies_details_and_schema_follow_the_reason() {
+        let cases = [
+            (
+                None,
+                "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+                json!({"reason_code": "login_unavailable"}),
+            ),
+            (
+                Some(SecretUseRefusalReason::UnknownName),
+                "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.",
+                json!({"reason_code": "login_unavailable", "reason": "unknown_name"}),
+            ),
+            (
+                Some(SecretUseRefusalReason::OtherDestination),
+                "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                json!({"reason_code": "login_unavailable", "reason": "other_destination"}),
+            ),
+            (
+                Some(SecretUseRefusalReason::NoFonso),
+                "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
+                json!({"reason_code": "login_unavailable", "reason": "no_fonso"}),
+            ),
+        ];
+        for (reason, remedy, detail) in cases {
+            let refusal = FillRefusal::LoginUnavailable { reason };
+            assert_eq!(refusal.outcome(), "authorization_denied");
+            assert_eq!(refusal.remedy(), remedy);
+            assert_eq!(refusal.detail(), detail);
+            let reply = json!({
+                "outcome": refusal.outcome(),
+                "remedy": refusal.remedy(),
+                "detail": refusal.detail(),
+            });
+            assert_eq!(validate_fill_login_result(&reply), Ok(()), "{reply}");
         }
     }
 
@@ -2061,7 +2151,16 @@ mod tests {
                 field: "otp_ref",
                 reason_code: "origins_differ",
             },
-            FillRefusal::LoginUnavailable,
+            FillRefusal::LoginUnavailable { reason: None },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::UnknownName),
+            },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::OtherDestination),
+            },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::NoFonso),
+            },
             FillRefusal::VaultUnavailable,
             FillRefusal::Aborted {
                 reason_code: "document_changed",
@@ -2121,7 +2220,16 @@ mod tests {
                 field: "otp_ref",
                 reason_code: "origins_differ",
             },
-            FillRefusal::LoginUnavailable,
+            FillRefusal::LoginUnavailable { reason: None },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::UnknownName),
+            },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::OtherDestination),
+            },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::NoFonso),
+            },
             FillRefusal::VaultUnavailable,
             FillRefusal::Aborted {
                 reason_code: "document_changed",

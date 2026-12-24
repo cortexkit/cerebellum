@@ -172,7 +172,13 @@ async fn serve_inner(
         .as_ref()
         .and_then(|stamp| serde_json::to_value(stamp).ok())
     else {
-        return refuse(planes, facts, FillRefusal::LoginUnavailable).await;
+        // Without a scope stamp the vault is never asked, so it names no reason.
+        return refuse(
+            planes,
+            facts,
+            FillRefusal::LoginUnavailable { reason: None },
+        )
+        .await;
     };
     let secret_use = SecretUseRequest {
         name: plan.secret.clone(),
@@ -197,8 +203,10 @@ async fn serve_inner(
             ))
             .await;
         }
-        Ok(SecretUseAnswer::Refused) => {
-            Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable))
+        Ok(SecretUseAnswer::Refused { reason }) => {
+            Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
+                reason,
+            }))
         }
         Err(SourceUnavailable) => Err(BrowserError::FillRefused(FillRefusal::VaultUnavailable)),
     };
@@ -360,7 +368,14 @@ async fn approve_then_fill(
                     Ok(SecretUseAnswer::Released(material)) => {
                         fill_released(planes, facts, plan, material).await
                     }
-                    Ok(_) => Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable)),
+                    Ok(SecretUseAnswer::Refused { reason }) => {
+                        Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
+                            reason,
+                        }))
+                    }
+                    Ok(_) => Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
+                        reason: None,
+                    })),
                     Err(SourceUnavailable) => {
                         Err(BrowserError::FillRefused(FillRefusal::VaultUnavailable))
                     }
