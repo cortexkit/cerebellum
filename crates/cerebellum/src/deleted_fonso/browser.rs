@@ -3,6 +3,10 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use super::Counts;
+#[cfg(windows)]
+use crate::profile_custody::{
+    FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyLockError,
+};
 use crate::{
     profile::{deleted::DurableDeletion, ProfileRegistry, RegistryError},
     profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks},
@@ -131,17 +135,14 @@ fn delete(
     // runs, or couldn't be proven to have ended, it is taken.
     let mut locks =
         ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
-    let holder = locks.mint_holder().map_err(taken)?;
-    let key = ProfileCustodyKey::durable(agent);
     // A holder that died gives way. macOS and Linux then look at every process
-    // before anything is moved. On Windows only the registry can say that no
-    // browser is left, and a deleted Fonso never starts another one that would
-    // clear the lock.
+    // before anything is moved.
     #[cfg(not(windows))]
-    let acquired = locks.acquire(key, holder);
+    let acquired = locks
+        .mint_holder()
+        .and_then(|holder| locks.acquire(ProfileCustodyKey::durable(agent), holder));
     #[cfg(windows)]
-    let acquired =
-        locks.acquire_windows_at_rest(key, holder, || registry.durable_is_at_rest(agent));
+    let acquired = acquire_from_dead_holder(registry, &mut locks, agent);
     let ProfileCustodyAcquisition::Acquired(claim) = acquired.map_err(taken)? else {
         return Err(RegistryError::Conflict);
     };
@@ -149,6 +150,33 @@ fn delete(
         registry.delete_durable_for_good(agent, |folder| is_unused(folder, executable), |_| Ok(()));
     let _ = locks.release_exact(&claim);
     deleted
+}
+
+/// On Windows only the registry and the launch journal can say that a holder that
+/// died has left no browser. A deleted Fonso never starts another one that would
+/// clear the lock, so the deletion asks both.
+#[cfg(windows)]
+fn acquire_from_dead_holder(
+    registry: &ProfileRegistry,
+    locks: &mut ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLiveness>,
+    agent: &str,
+) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+    let holder = locks.mint_holder()?;
+    let acquired = locks.acquire_windows_at_rest(ProfileCustodyKey::durable(agent), holder, || {
+        registry.durable_is_at_rest(agent)
+    });
+    // The record can still name a browser that was never started.
+    #[cfg(windows_agent_browser_reviewed)]
+    if matches!(
+        acquired,
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ) {
+        let holder = locks.mint_holder()?;
+        return crate::browser_launch_service::take_from_holder_without_intent(
+            registry, locks, agent, holder,
+        );
+    }
+    acquired
 }
 
 #[cfg(unix)]

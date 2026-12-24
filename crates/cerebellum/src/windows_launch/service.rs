@@ -44,7 +44,7 @@ mod writer;
 
 pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_config};
 
-pub(crate) use live::reap_unpublished;
+pub(crate) use live::{reap_unpublished, take_from_holder_without_intent};
 
 static STRANDED_CAPTURE_RECORDS: AtomicUsize = AtomicUsize::new(0);
 

@@ -601,7 +601,7 @@ async fn browser_may_be_left_when_neither_it_nor_a_permission_can_be_read() {
         "{",
     )
     .unwrap();
-    // Only the attempt itself says so, not the pass around it.
+    // Without the pass that usually calls this, which reads the registry too.
     remove(&planes, GONE).await;
     assert!(health_says_browser_left(&planes));
 }
@@ -683,6 +683,55 @@ async fn holder_that_died_does_not_keep_the_browser() {
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
     assert!(!health_says_browser_left(&planes));
+}
+
+/// The module was killed right after a launch had attached its browser to the
+/// profile's record. It hadn't written yet that it would start one, so none was
+/// started. While that holder lives, nothing is taken from it.
+#[cfg(all(windows, windows_agent_browser_reviewed))]
+#[tokio::test]
+async fn windows_holder_that_died_before_its_intent_does_not_keep_the_browser() {
+    for died in [true, false] {
+        let home = Home::new().await;
+        let others = home.all_of(OTHER);
+        let mut supervisor = crate::profile_custody::current_supervisor_generation().unwrap();
+        if died {
+            supervisor.start_time -= 1;
+        }
+        let root = home.0.join("browser");
+        let custody = root.join(".ck-browser-profile-custody");
+        // Makes the custody folder as production does.
+        drop(ProfileCustodyLocks::open_filesystem(&root).unwrap());
+        let mut locks = ProfileCustodyLocks::open(
+            &root,
+            supervisor,
+            crate::profile_custody::FilesystemProfileCustodyJournal::open(&custody).unwrap(),
+            crate::profile_custody::KernelSupervisorLiveness,
+        )
+        .unwrap();
+        let holder = locks.mint_holder().unwrap();
+        let ProfileCustodyAcquisition::Acquired(mut claim) = locks
+            .acquire(ProfileCustodyKey::durable(GONE), holder.clone())
+            .unwrap()
+        else {
+            panic!("the profile was already held")
+        };
+        let planes = home.start();
+        let attach = |registry: &crate::profile::ProfileRegistry| {
+            Ok(registry.attach_for_test(GONE, holder.as_str(), "attempt-one", supervisor))
+        };
+        let profiles = planes.management.with_existing_profiles(attach);
+        locks
+            .bind_profile_directory(&mut claim, &profiles.unwrap().unwrap())
+            .unwrap();
+        drop(locks);
+
+        sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+        assert_eq!(home.files_naming(GONE).is_empty(), died);
+        assert_eq!(health_says_browser_left(&planes), !died);
+        assert_eq!(home.all_of(OTHER), others);
+    }
 }
 
 #[tokio::test]
