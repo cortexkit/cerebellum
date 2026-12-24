@@ -376,6 +376,9 @@ pub struct AcceptedBindFacts {
     /// fingerprint. `None` on every route Callosum did not open for a paired
     /// device, including any route whose harness merely resembles one.
     pub paired_device: Option<PairedDevice>,
+    /// Callosum opened this route for itself, to deliver signed permission
+    /// records. Set only from [`PairedBind::RecordCarrier`].
+    pub record_carrier: bool,
 }
 
 /// The module the daemon names as the opener of every Connected Devices route.
@@ -543,6 +546,7 @@ impl AcceptedBindFacts {
             codemode_head: None,
             flow_id: None,
             paired_device: None,
+            record_carrier: false,
         }
     }
 
@@ -787,6 +791,7 @@ impl AcceptedBindFacts {
             scope: None,
             flow_id: None,
             paired_device: None,
+            record_carrier: false,
         }
     }
 
@@ -2360,9 +2365,10 @@ mod tests {
         let callosum = reserved(PAIRED_DEVICE_CARRIER);
         let own = BindIdentity::new(RECORD_CARRIER_HARNESS, RECORD_CARRIER_SESSION);
         let bare = RouteBindPeer::new();
-        let classify = |principal: &Option<Principal>, identity: &BindIdentity, peer| {
-            PairedBind::classify(principal, identity, Some(peer), None)
-        };
+        let classify =
+            |principal: &Option<Principal>, identity: &BindIdentity, peer: &RouteBindPeer| {
+                PairedBind::classify(principal, identity, Some(peer), None)
+            };
         let carrier = classify(&callosum, &own, &bare);
         assert_eq!(carrier, PairedBind::RecordCarrier);
         assert_eq!(carrier.device(), None, "it stands for no paired device");
