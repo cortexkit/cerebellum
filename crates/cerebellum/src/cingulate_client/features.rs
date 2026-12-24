@@ -21,6 +21,20 @@ pub struct CingulateFeatures {
     pub deny_revoke_check: bool,
     /// Answers report the local, suspend-inclusive uptime at first acceptance.
     pub answer_uptime: bool,
+    /// The person decides in Approvals whether everyday cards ask for the
+    /// device check. Older versions refuse the `everyday` marker.
+    pub card_check_setting: bool,
+}
+
+impl CingulateFeatures {
+    /// Whether an everyday card must carry our own demand for the device
+    /// check. Our older setting (`/approvals/device_check`) counts only while
+    /// the approval service has no such setting itself. A card that carried
+    /// both would ask for the check even after the person switched it off
+    /// there.
+    pub(crate) fn own_device_check(self, setting: bool) -> bool {
+        setting && !self.card_check_setting
+    }
 }
 
 pub(crate) fn negotiated(reported: Option<CingulateFeatures>) -> CingulateFeatures {
@@ -41,89 +55,28 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
     else {
         return None;
     };
+    let provides = |capability: &str| provides(&modules, capability);
     Some(CingulateFeatures {
-        option_group: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "consent-option-group/v1")
-                })
-        }),
-        single_use: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "consent-single-use/v1")
-                })
-        }),
-        no_expiry: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "consent-no-expiry/v1")
-                })
-        }),
-        secret_use_approval: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "secret-use-approval/v1")
-                })
-        }),
-        card_picks: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "consent-card-picks/v1")
-                })
-        }),
-        card_presence: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "card-presence/v1")
-                })
-        }),
-        transient_preview_once: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "transient-preview-once/v1")
-                })
-        }),
-        deny_revoke_check: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "deny-revoke-check/v1")
-                })
-        }),
-        answer_uptime: modules.iter().any(|module| {
-            module.module_id == "cingulate"
-                && module.capabilities.as_ref().is_some_and(|capabilities| {
-                    capabilities
-                        .provides
-                        .iter()
-                        .any(|capability| capability == "answer-uptime/v1")
-                })
-        }),
+        option_group: provides("consent-option-group/v1"),
+        single_use: provides("consent-single-use/v1"),
+        no_expiry: provides("consent-no-expiry/v1"),
+        secret_use_approval: provides("secret-use-approval/v1"),
+        card_picks: provides("consent-card-picks/v1"),
+        card_presence: provides("card-presence/v1"),
+        transient_preview_once: provides("transient-preview-once/v1"),
+        deny_revoke_check: provides("deny-revoke-check/v1"),
+        answer_uptime: provides("answer-uptime/v1"),
+        card_check_setting: provides("card-check-setting/v1"),
     })
+}
+
+/// Whether Cingulate's own catalog entry names exactly this capability.
+fn provides(modules: &[subc_control::CatalogEntry], capability: &str) -> bool {
+    modules
+        .iter()
+        .filter(|module| module.module_id == "cingulate")
+        .filter_map(|module| module.capabilities.as_ref())
+        .any(|capabilities| capabilities.provides.iter().any(|name| name == capability))
 }
 
 pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<CingulateFeatures> {
@@ -172,6 +125,13 @@ impl super::card::CardDetails {
                 super::card::CardKind::LoginCapture | super::card::CardKind::LoginImport
             );
         let params = self.params.as_object_mut().expect("mapped card params");
+        if let Some(setting) = self.everyday {
+            if features.card_check_setting {
+                params.insert("everyday".into(), serde_json::Value::Bool(true));
+            } else if features.own_device_check(setting) {
+                params.insert("require_presence".into(), serde_json::Value::Bool(true));
+            }
+        }
         // An ability offer expires even on peers that accept cards with no deadline.
         if features.no_expiry && self.kind != super::card::CardKind::AbilityTurnOn {
             params.remove("expires_in_ms");
@@ -199,7 +159,7 @@ impl super::card::CardDetails {
 }
 
 #[cfg(test)]
-mod deny_revoke_check_tests {
+mod tests {
     use super::from_catalog;
     use subc_control::{CatalogEntry, ClientControlResponse};
     use subc_protocol::manifest::CapabilityDeclarations;
@@ -218,6 +178,20 @@ mod deny_revoke_check_tests {
             subc_ops: vec![],
         })
         .unwrap()
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_decides_on_everyday_cards() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides))
+                .unwrap()
+                .card_check_setting
+        };
+        assert!(read("cingulate", &["other/v1", "card-check-setting/v1"]));
+        assert!(!read("cingulate", &["card-check-setting/v10"]));
+        assert!(!read("cingulate", &["card-check-setting/v2"]));
+        assert!(!read("cingulate", &["card-presence/v1"]));
+        assert!(!read("unrelated", &["card-check-setting/v1"]));
     }
 
     #[test]

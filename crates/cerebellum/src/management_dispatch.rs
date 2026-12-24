@@ -1115,7 +1115,7 @@ pub(super) async fn handle_management_request_observed(
                 timing,
                 &question,
                 true,
-                settlement == CardKind::WebsiteAccessInAdvance && approvals.device_check,
+                approvals.device_check,
             )
             .await
         }

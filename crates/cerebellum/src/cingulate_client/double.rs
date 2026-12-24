@@ -130,6 +130,7 @@ impl ScriptedCingulate {
             transient_preview_once: false,
             deny_revoke_check: false,
             answer_uptime: false,
+            card_check_setting: false,
         }));
         service
     }

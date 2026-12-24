@@ -405,6 +405,112 @@ async fn turning_on_device_checks_requires_a_new_timed_approval() {
 }
 
 #[tokio::test]
+async fn timed_takeover_cards_leave_the_device_check_to_approvals_when_it_decides() {
+    let mut plain = None;
+    for (approvals_decides, setting, member) in [
+        (false, false, None),
+        (false, true, Some("require_presence")),
+        (true, false, Some("everyday")),
+        (true, true, Some("everyday")),
+    ] {
+        let service = CardService::new();
+        service.enable_card_picks();
+        if approvals_decides {
+            service.enable_card_check_setting();
+        }
+        let mut context = context(TestCarrier::new(&service));
+        context.approvals.device_check = setting;
+        let grants = grants();
+        grants.set_takeover_timed(true);
+        let card = approve(&service, &grants, &context, &editor(), &FakeClock::new()).await;
+        let mut expected = plain.get_or_insert_with(|| card.clone()).clone();
+        if let Some(member) = member {
+            expected[member] = json!(true);
+        } else {
+            assert!(card.get("everyday").is_none(), "{card}");
+            assert!(card.get("require_presence").is_none(), "{card}");
+        }
+        assert_eq!(card, expected);
+    }
+}
+
+/// Our setting says nothing about a check on which Approvals decides, so
+/// switching it on neither replaces the open card nor ends the approval
+/// before its 30 minutes are over.
+#[tokio::test]
+async fn our_device_check_setting_never_ends_a_timed_approval_that_approvals_decided_on() {
+    let service = CardService::new();
+    service.enable_card_check_setting();
+    let mut context = context(TestCarrier::new(&service));
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let target = editor();
+    let mut clock = FakeClock::new();
+
+    context.approvals.device_check = false;
+    let waiting = context.clone().with_park_limit(Duration::from_millis(5));
+    let cancel = CancelHandle::pending();
+    let pending = grants
+        .require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "Example Editor".into(),
+            &waiting,
+            &cancel,
+            &clock,
+        )
+        .await
+        .err();
+    assert!(matches!(pending, Some(ConsentRefusal::Pending { .. })));
+    let card = service.card(1, 1).await;
+
+    context.approvals.device_check = true;
+    let joined = grants.require_takeover_dispatch_for_process(
+        TakeoverAction::Move,
+        &target,
+        "Example Editor".into(),
+        &context,
+        &cancel,
+        &clock,
+    );
+    assert!(service.answer(
+        card.header.corr,
+        ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
+    ));
+    let joined = tokio::time::timeout(HANG_GUARD, joined)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(joined.admission().waited && joined.timed());
+
+    clock.advance(Duration::from_secs(1799));
+    let covered = tokio::time::timeout(
+        HANG_GUARD,
+        grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "Example Editor".into(),
+            &context,
+            &cancel,
+            &clock,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!covered.admission().waited);
+    let cards = service
+        .calls()
+        .iter()
+        .filter(|(method, _)| method == wire::CONSENT_REQUEST)
+        .count();
+    assert_eq!(cards, 1);
+
+    clock.advance(Duration::from_secs(1));
+    approve(&service, &grants, &context, &target, &clock).await;
+}
+
+#[tokio::test]
 async fn whole_computer_permission_keeps_its_own_enforcement_without_seeding_timed_takeover() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));

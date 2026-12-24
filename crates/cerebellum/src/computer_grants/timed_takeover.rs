@@ -105,6 +105,19 @@ impl Question {
         Approval::new(&self.key, &self.id)
     }
 
+    /// Record before filing this question's card that Approvals decides on its
+    /// device check.
+    pub(super) fn leave_device_check_to_approvals(&self, state: &mut GrantState) {
+        if let Some(entry) = state
+            .timed_takeover
+            .entries
+            .get_mut(&self.key)
+            .filter(|entry| entry.id == self.id)
+        {
+            entry.own_device_check = None;
+        }
+    }
+
     pub(super) fn subject(&self) -> Subject {
         Subject::TimedTakeover {
             id: self.id.clone(),
@@ -149,7 +162,9 @@ struct Entry {
     id: String,
     expires: MonoInstant,
     wall_window: Option<WallWindow>,
-    device_checked: bool,
+    /// Whether our own setting asked for the device check on this approval's
+    /// card, or `None` once a card was filed for which Approvals decides.
+    own_device_check: Option<bool>,
     worker_scope: Option<ScopeKey>,
 }
 
@@ -175,6 +190,16 @@ impl Entry {
                 (window.granted_at_ms..window.expires_at_ms).contains(&at.now_ms)
             })
             && !at.agents.has_ended(key.holder.agent_id())
+    }
+
+    /// Whether our own setting still lets this approval or open question
+    /// count. Switching the setting on must not leave a permission that was
+    /// given without the check. When Approvals decides, our setting says
+    /// nothing about the check, so changing it must not end an approval that
+    /// was valid when it was given.
+    fn satisfies_device_check(&self, setting: bool) -> bool {
+        self.own_device_check
+            .is_none_or(|checked| checked || !setting)
     }
 
     fn matches_worker_scope(&self, current: Option<&ScopeKey>) -> bool {
@@ -228,7 +253,7 @@ impl Approvals {
                 && (old.pid != key.pid
                     || (old.bundle == key.bundle && old.generation == key.generation))
                 && (*old != key
-                    || ((!device_check || entry.device_checked)
+                    || (entry.satisfies_device_check(device_check)
                         && entry.matches_worker_scope(worker_scope)))
         });
         Some(match self.entries.entry(key) {
@@ -240,7 +265,7 @@ impl Approvals {
                     id: format!("takeover_{:032x}", u128::from_be_bytes(nonce)),
                     expires: at.now.saturating_add(TAKEOVER_QUESTION_DEADLINE),
                     wall_window: None,
-                    device_checked: device_check,
+                    own_device_check: Some(device_check),
                     worker_scope: worker_scope.cloned(),
                 })
             }

@@ -2511,9 +2511,6 @@ impl Context<'_> {
             .await
             .map_err(|error| consent_unavailable(&Ending::of_refusal(&error)))?;
         let approvals = self.planes.approval_settings();
-        session
-            .check_device_presence(approvals.device_check)
-            .map_err(|ending| consent_unavailable(&ending))?;
         let website_offer::FrozenSiteOffer {
             card,
             subject,

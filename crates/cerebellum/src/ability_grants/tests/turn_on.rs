@@ -76,6 +76,10 @@ impl RegistryStore for Registry {
 }
 
 fn cingulate() -> Arc<ScriptedCingulate> {
+    cingulate_with(false)
+}
+
+fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
     let service = ScriptedCingulate::new().accept_execution_reports();
     service.report_features(Some(CingulateFeatures {
         card_picks: true,
@@ -87,6 +91,7 @@ fn cingulate() -> Arc<ScriptedCingulate> {
         secret_use_approval: false,
         transient_preview_once: false,
         deny_revoke_check: false,
+        card_check_setting,
     }));
     service
 }
@@ -178,6 +183,32 @@ fn sources(ids: &[&str]) -> Sources {
         listing: Mutex::new(Some(ids.iter().map(|id| choice(id)).collect())),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+async fn the_card_always_asks_for_the_check_even_if_approvals_decides_on_everyday_cards() {
+    let mut requests = Vec::new();
+    for approvals_decides in [false, true] {
+        let home = DataHome::new();
+        let store = home.store(None);
+        let service = cingulate_with(approvals_decides);
+        let desk = ConsentDesk::new(Arc::new(service.clone()));
+        let call = live("first");
+        let mut session = desk.session(&call).await.unwrap();
+        let package = package();
+        service.then(wire::CONSENT_REQUEST, raised(ASK));
+        file(
+            &store,
+            &mut session,
+            &package,
+            offer(&package, &["a"]).await,
+        )
+        .await;
+        requests.push(service.calls()[0].1.clone());
+    }
+    assert_eq!(requests[0]["require_presence"], true);
+    assert!(requests[0].get("everyday").is_none());
+    assert_eq!(requests[1], requests[0]);
 }
 
 #[tokio::test]
