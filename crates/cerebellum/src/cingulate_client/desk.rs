@@ -804,7 +804,9 @@ pub struct ConsentDesk {
     registry: Mutex<HashMap<String, RaisedCard>>,
     single_use: Mutex<SingleUse>,
     reporting: tokio::sync::Mutex<()>,
-    saving: Mutex<()>,
+    /// Held while the registry is written. Whether the last write failed, so
+    /// that the store lacks a change that this desk has made.
+    saving: Mutex<bool>,
     settlements: Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     website: Mutex<WebsiteState>,
     /// How many calls wait in place on each card right now, by elicitation id.
@@ -845,7 +847,7 @@ impl ConsentDesk {
             registry: Mutex::new(HashMap::new()),
             single_use: Mutex::new(SingleUse::default()),
             reporting: tokio::sync::Mutex::new(()),
-            saving: Mutex::new(()),
+            saving: Mutex::new(false),
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             waiting: Mutex::new(HashMap::new()),
@@ -869,7 +871,7 @@ impl ConsentDesk {
             registry: Mutex::new(cards),
             single_use: Mutex::new(SingleUse::default()),
             reporting: tokio::sync::Mutex::new(()),
-            saving: Mutex::new(()),
+            saving: Mutex::new(false),
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             waiting: Mutex::new(HashMap::new()),
@@ -1136,7 +1138,7 @@ impl ConsentDesk {
     }
 
     fn save_with_website(&self, website: &WebsiteState) -> Result<(), String> {
-        let _saving = lock(&self.saving);
+        let mut unsaved = lock(&self.saving);
         if !self.readable {
             // Never save over a registry this build could not read.
             return Err("the stored registry could not be read; it is not overwritten".into());
@@ -1157,10 +1159,12 @@ impl ConsentDesk {
                     .collect::<Vec<_>>()
             })
         };
-        match (&self.store, cards) {
+        let saved = match (&self.store, cards) {
             (Some(store), Some(cards)) => store.save(&cards),
             _ => Ok(()),
-        }
+        };
+        *unsaved = saved.is_err();
+        saved
     }
 
     /// Record that `elicitation_id`'s settlement has been acted on and its
@@ -1385,6 +1389,11 @@ impl ConsentDesk {
         };
         for session in &sessions {
             self.forget_session(session)?;
+        }
+        // An earlier attempt can have ended them here and failed to save that.
+        let unsaved = *lock(&self.saving);
+        if unsaved {
+            self.save()?;
         }
         Ok(open)
     }
