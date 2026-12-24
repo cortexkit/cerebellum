@@ -72,3 +72,26 @@ async fn a_restart_behind_the_answer_saves_the_rule_once_and_sends() {
     let methods = office.f.service.methods();
     assert!(methods.iter().all(|method| method != WITHDRAW));
 }
+
+/// A change of the rules for this account withdraws the card, also when its
+/// answer still waits to be applied.
+#[tokio::test]
+async fn an_answer_whose_card_was_withdrawn_leaves_mail_open() {
+    let (fake, entering, release) = pause_at_pass(ReReadAccounts, 1);
+    let f = rig_with(&fake);
+    let office = Office::in_fixture(f, fake, |_| {}, |_| {});
+    let asked = ask(&office.f, TO_ZOE).await;
+    let record = always(&asked.card, "local-desktop.json");
+    let (_writer, mut outgoing) = asked.answer(record);
+    tokio::time::timeout(HANG_GUARD, entering.notified())
+        .await
+        .unwrap();
+    let elsewhere = RecipientScope::parse("exact", Some("else@example.org")).unwrap();
+    let other = add_for(&office.f, Effect::Allow, &elsewhere).await;
+    release.send(()).unwrap();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["outcome"], "withdrawn", "{reply}");
+    assert_eq!(office.desk.asked_to_quit(), 0);
+    let saved = rules(&office.f).await.into_iter().map(|rule| rule.rule_id);
+    assert_eq!(saved.collect::<Vec<_>>(), [other]);
+}

@@ -617,6 +617,63 @@ async fn commit_uses_live_blocks_and_only_original_allow_ids() {
     store.remove_review(review).await;
 }
 
+async fn still_holds(
+    store: &Store,
+    query: SendScope<'_>,
+    evaluation: &Evaluation,
+    drain: &FirstDrain,
+) -> Result<(), Refusal> {
+    let holds = |rules: matching::CommitRules<'_>| {
+        rules.still_holds(query, evaluation, Some(&computer()), drain)
+    };
+    store.with_commit_rules(cutoff(), holds).await.unwrap()
+}
+
+#[tokio::test]
+async fn an_allowance_holds_only_until_the_card_is_used_or_withdrawn() {
+    let store = Store::default();
+    let drain = FirstDrain::default();
+    let to = ["person@example.test".into()];
+    let query = scope(&to);
+    let used = evaluate(&store, query, &drain).await;
+    let withdrawn = evaluate(&store, query, &drain).await;
+    let Path::Review(review) = &used.path else {
+        panic!("no rule covers it");
+    };
+    assert_eq!(still_holds(&store, query, &used, &drain).await, Ok(()));
+    store.approve(review, cutoff()).await.unwrap();
+    for _ in 0..2 {
+        // Asking doesn't use the answer up.
+        assert_eq!(still_holds(&store, query, &used, &drain).await, Ok(()));
+    }
+    assert_eq!(commit(&store, query, &used, &drain).await, Ok(()));
+    let gone = Err(Refusal::Withdrawn);
+    assert_eq!(still_holds(&store, query, &used, &drain).await, gone);
+
+    // A change of the account's rules withdraws a card that is still open.
+    let elsewhere = RecipientScope::parse("exact", Some("else@example.org")).unwrap();
+    assert_eq!(still_holds(&store, query, &withdrawn, &drain).await, Ok(()));
+    add(&store, &elsewhere, Effect::Allow).await;
+    assert_eq!(still_holds(&store, query, &withdrawn, &drain).await, gone);
+}
+
+#[tokio::test]
+async fn a_rule_does_not_hold_while_revocations_are_applied() {
+    let store = Store::default();
+    let drain = FirstDrain::default();
+    let to = ["person@example.test".into()];
+    let query = scope(&to);
+    add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+    let covered = evaluate(&store, query, &drain).await;
+    assert!(matches!(covered.path, Path::Covered(_)));
+    assert_eq!(still_holds(&store, query, &covered, &drain).await, Ok(()));
+    drain.begin();
+    assert_eq!(
+        still_holds(&store, query, &covered, &drain).await,
+        Err(Refusal::Withdrawn)
+    );
+}
+
 async fn commit(
     store: &Store,
     query: SendScope<'_>,

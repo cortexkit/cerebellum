@@ -165,3 +165,75 @@ pub(super) async fn wait_for_running<A: Adapter, K: Kind>(
         Ended::Restarted | Ended::NotAllowed | Ended::NotQuit => Ok(()),
     }
 }
+
+#[cfg(all(test, mail_reviewed))]
+mod tests {
+    use super::*;
+    use crate::mail_restart::tests::{Act, Desk};
+
+    fn at_the_end_of(refusal: Refusal, restarts: &MailRestarts) -> Value {
+        match at_the_end(Outcome::MailRefused(refusal), restarts) {
+            Outcome::MailRefused(refusal) => refusal.reply(),
+            _ => panic!("a refusal stays one"),
+        }
+    }
+
+    /// Everything that a call can be refused with because Mail is restarted.
+    fn due_to_a_restart() -> Vec<Refusal> {
+        let codes = [
+            MAIL_UNAVAILABLE,
+            "expired",
+            "mail_not_running",
+            "mail_identity_refused",
+            "mail_failed",
+        ];
+        let mut refusals: Vec<_> = codes.into_iter().map(Refusal::new).collect();
+        refusals.push(Refusal::restart_needed());
+        refusals
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_that_left_nothing_behind_says_that_mail_is_restarting() {
+        let (asked, wait_for_it) = std::sync::mpsc::channel();
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let desk = Desk::new(|_| {}).with(Arc::default(), move |act, _| {
+            if act == Act::AskedToQuit {
+                asked.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv();
+            }
+        });
+        let restarts = Arc::<MailRestarts>::default();
+        Arc::new(desk).connect(&restarts);
+        for refusal in due_to_a_restart() {
+            let own = refusal.reply();
+            assert_eq!(at_the_end_of(refusal, &restarts), own, "no restart");
+        }
+
+        let wait = restarts.restart(0);
+        wait_for_it.recv().unwrap();
+        let restarting = json!({"outcome": RESTARTING, "message": texts::RESTARTING});
+        for refusal in due_to_a_restart() {
+            let own = refusal.reply();
+            assert_eq!(at_the_end_of(refusal, &restarts), restarting, "{own}");
+        }
+        // Mail may have the message of these. "Nothing was sent, try again" would
+        // hide that a draft is left.
+        for command in [Command::Send, Command::CreateDraft] {
+            for refusal in due_to_a_restart() {
+                let refusal = Refusal {
+                    residual: Some(command),
+                    ..refusal
+                };
+                let own = refusal.reply();
+                assert_eq!(own["residual_message"], true);
+                assert_eq!(at_the_end_of(refusal, &restarts), own);
+            }
+        }
+        // And this one has another reason.
+        let withdrawn = at_the_end_of(Refusal::new("withdrawn"), &restarts);
+        assert_eq!(withdrawn["outcome"], "withdrawn");
+        drop(go);
+        assert_eq!(wait.ended().await, Ended::Restarted);
+    }
+}
