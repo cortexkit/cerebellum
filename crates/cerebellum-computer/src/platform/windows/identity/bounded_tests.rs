@@ -75,6 +75,7 @@ fn compare_program(
         start: start.into(),
         program: start.into(),
         folder: FOLDER.into(),
+        fixed_volume: true,
     }))
 }
 
@@ -219,6 +220,7 @@ fn compare_frame_host(
         start: start.into(),
         program: start.into(),
         folder: NATIVE_SYSTEM32.into(),
+        fixed_volume: true,
     }))
 }
 

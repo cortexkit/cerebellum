@@ -218,7 +218,7 @@ No approval allows these:
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
 - **Typing into password and payment card fields** in a browser, and into password fields in an app (on macOS with one limit, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
-- **The Alfonso desktop app** on every platform, and iPhone Mirroring on macOS, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
+- **The Alfonso desktop app** on every platform, iPhone Mirroring on macOS and Phone Link on Windows, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
 ### Known limits

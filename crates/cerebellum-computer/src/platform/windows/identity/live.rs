@@ -1020,8 +1020,11 @@ pub fn identity_inventory(deadline: Instant) -> Result<IdentityInventory, Identi
 type ListedIdentity = (u32, LiveIdentity, bool);
 
 /// Listing may omit unreadable identities; target resolution still needs the
-/// entire inventory to rule out another process with the same principal.
-pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, IdentityError> {
+/// entire inventory to rule out another process with the same principal. The
+/// second value tells whether the list has every app: see [`lists_every_app`].
+pub(crate) fn running_list(
+    deadline: Instant,
+) -> Result<(Vec<ListedIdentity>, bool), IdentityError> {
     let progress = Arc::new(Mutex::new(None));
     let worker = Arc::clone(&progress);
     let result = desk_step!(
@@ -1038,10 +1041,20 @@ pub(crate) fn running_list(deadline: Instant) -> Result<Vec<ListedIdentity>, Ide
     let mut progress = progress
         .lock()
         .map_err(|_| IdentityError::ReadingUnavailable)?;
-    desk_step!(
+    let apps = desk_step!(
         "running.identity_progress",
         progress.take().ok_or(IdentityError::ReadingUnavailable)
-    )
+    )?;
+    Ok((apps, lists_every_app(&result)))
+}
+
+/// Whether a list from this reading has every running app. It lacks some when
+/// time ran out, when a window's owner couldn't be read, and when a packaged
+/// app failed its check. Shell surfaces are left out on purpose and don't count.
+fn lists_every_app(reading: &Result<IdentityInventory, IdentityError>) -> bool {
+    reading
+        .as_ref()
+        .is_ok_and(|inventory| inventory.require_complete().is_ok() && inventory.refused.is_empty())
 }
 
 fn read_inventory(
@@ -1465,6 +1478,33 @@ mod tests {
     impl Drop for ImageFixture {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn windows_a_running_list_is_complete_only_when_no_app_is_missing() {
+        let whole = IdentityInventory {
+            blocked: vec!["explorer.exe".into()],
+            ..Default::default()
+        };
+        assert!(lists_every_app(&Ok(whole)));
+        for missing in [
+            Err(IdentityError::Deadline),
+            Ok(IdentityInventory {
+                unattributed_windows: 1,
+                ..Default::default()
+            }),
+            Ok(IdentityInventory {
+                refused: vec![RefusedPackage {
+                    pid: 7,
+                    names: Vec::new(),
+                    claimed: None,
+                    refusal: PackageRefusal::NotStoreSigned,
+                }],
+                ..Default::default()
+            }),
+        ] {
+            assert!(!lists_every_app(&missing), "{missing:?}");
         }
     }
 

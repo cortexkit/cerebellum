@@ -22,17 +22,23 @@ pub(super) use inventory::LaunchInventory;
 pub use reap::pending_reap_count;
 pub(super) use windows::{observe_running, open, Launch};
 
-use super::identity::{Principal, IDENTITY_BOUND};
+use super::identity::{signed_script_host, Principal, IDENTITY_BOUND, SYSTEM_SCRIPT_HOSTS};
 use crate::app_state::source::{AppStateReadError, BundleSignature, InstalledApp};
 use cerebellum_windows::{identity::ordinal_eq_ignore_case, system_windows_directory};
 use std::path::{Component, Path, Prefix};
 use std::time::Instant;
 
 // Agents have their own shell tools; these hosts can run arbitrary content passed
-// as arguments. Check the held image's final path, not the name of its shortcut.
-// They are left out of the launch list, refused as a launch, and refused as the
-// target of any read or action while already running.
-pub fn script_host(image: &Path) -> bool {
+// as arguments. Check the held image's final path, not the name of its shortcut,
+// and who signed the program under which original name: a hard link or a copy can
+// have any path. They are left out of the launch list, refused as a launch, and
+// refused as the target of any read or action while already running.
+pub fn script_host(image: &Path, principal: &Principal) -> bool {
+    script_host_path(image) || signed_script_host(principal)
+}
+
+/// The part of [`script_host`] that is known before the program was read.
+fn script_host_path(image: &Path) -> bool {
     let Some(name) = image.file_name() else {
         return false;
     };
@@ -40,17 +46,7 @@ pub fn script_host(image: &Path) -> bool {
     if name.eq_ignore_ascii_case("pwsh.exe") {
         return true;
     }
-    let system_hosts = [
-        "cmd.exe",
-        "powershell.exe",
-        "powershell_ise.exe",
-        "wscript.exe",
-        "cscript.exe",
-        "mshta.exe",
-        "rundll32.exe",
-        "msiexec.exe",
-    ];
-    if !system_hosts
+    if !SYSTEM_SCRIPT_HOSTS
         .iter()
         .any(|host| name.eq_ignore_ascii_case(host))
     {

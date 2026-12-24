@@ -663,6 +663,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     assert_eq!(questions, 0);
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["installed_list"], "complete");
+    assert_eq!(reply["running_list"], "complete");
     assert_eq!(reply["truncated"], false);
     assert_eq!(reply["apps"][0]["running"], true);
     assert_eq!(reply["apps"][1]["name"], "Alpha");
@@ -676,6 +677,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     {
         let mut state = desk.state();
         state.installed.complete = false;
+        state.running_complete = false;
         state.installed.apps = (0..600)
             .rev()
             .map(|n| installed(&format!("App{n:03}"), &format!("com.app{n}")))
@@ -685,6 +687,7 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
     assert_eq!(reply["apps"].as_array().unwrap().len(), 500);
     assert_eq!(reply["truncated"], true);
     assert_eq!(reply["installed_list"], "partial");
+    assert_eq!(reply["running_list"], "partial");
     assert_eq!(reply["apps"][1]["name"], "App000");
     assert_eq!(reply["apps"][499]["name"], "App498");
 }

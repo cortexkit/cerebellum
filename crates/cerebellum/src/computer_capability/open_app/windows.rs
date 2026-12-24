@@ -2,6 +2,7 @@ use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value
 use crate::computer_capability::{
     fronting::Fronting,
     target_resolution::names_in_part,
+    windows_identity::known_publisher,
     windows_identity_card::{program_card_name, program_provenance},
 };
 use crate::computer_grants::AppProvenance;
@@ -16,14 +17,19 @@ use cerebellum_computer::app_state::source::{
     WindowsLaunchGate, WindowsResumeFailure,
 };
 use cerebellum_computer::app_state::LaunchLatch;
-use cerebellum_computer::platform::windows::{fronting::BackgroundForeground, identity::Principal};
+use cerebellum_computer::platform::windows::{
+    fronting::BackgroundForeground,
+    identity::{shared_runtime, Principal},
+};
 use serde_json::json;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-const SESSION_WRITABLE_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
+/// The remedy for an app whose approval counts only for a running process, so
+/// that an approval of a start would never apply to the app that started.
+const START_BY_PERSON_REMEDY: &str = "Can't be opened from the app list. Ask the person to start it; once it runs, it can be approved for this session.";
 
 pub(super) enum WorkerLaunch {
     InJob(ResumeGate),
@@ -370,7 +376,8 @@ pub(super) fn provenance(app: &InstalledApp) -> Option<AppProvenance> {
         .windows_entry
         .as_ref()
         .is_some_and(|entry| entry.session_writable());
-    Some(program_provenance(&principal, None, files_can_change))
+    let shown = program_provenance(&principal, None, files_can_change);
+    Some(known_publisher(shown, &principal))
 }
 
 /// `app.name` is the title of a shortcut, which any program of the person's
@@ -474,11 +481,20 @@ fn resolve_entries<'a>(
         ),
         [entry] => {
             let app = entry.app;
-            if entry.session_writable {
+            let shared = app
+                .bundle_identity
+                .parse::<Principal>()
+                .is_ok_and(|principal| shared_runtime(&principal));
+            let refused = if entry.session_writable {
+                Some("app_install_session_writable")
+            } else {
+                shared.then_some("app_is_shared_runtime")
+            };
+            if let Some(reason) = refused {
                 return Err(json!({
                     "outcome": "launch_failed",
-                    "detail": {"reason": "app_install_session_writable"},
-                    "remedy": SESSION_WRITABLE_REMEDY,
+                    "detail": {"reason": reason},
+                    "remedy": START_BY_PERSON_REMEDY,
                 }));
             }
             let instances = running(&app.bundle_identity)
@@ -506,6 +522,7 @@ fn resolve_entries<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::computer_capability::windows_identity::machine_root_digest;
 
     fn app(name: &str, image: &str, hash: u8) -> InstalledApp {
         InstalledApp {
@@ -531,7 +548,7 @@ mod tests {
         let unsigned = provenance(&shortcut).unwrap();
         assert_eq!(unsigned.publisher, None);
         let signed = Principal::Signed {
-            root: [1; 32],
+            root: machine_root_digest(),
             cn: "Publisher".into(),
             organization: String::new(),
             program: "editor.exe".into(),
@@ -576,6 +593,34 @@ mod tests {
                 "{reply}"
             );
         }
+    }
+
+    #[test]
+    fn windows_open_app_never_starts_a_runtime_that_many_apps_share() {
+        let mut node = app("Node.js", "node.exe", 1);
+        node.bundle_identity = Principal::Signed {
+            root: [1; 32],
+            cn: "OpenJS Foundation".into(),
+            organization: String::new(),
+            program: "node.exe".into(),
+        }
+        .to_string();
+        let entry = Entry {
+            app: &node,
+            executable_name: Some("node.exe"),
+            session_writable: false,
+        };
+        let reply = resolve_entries("Node.js", [entry].into_iter(), |_| {
+            panic!("a shared runtime must be refused before running-instance lookup")
+        })
+        .err()
+        .expect("a shared runtime must not be launchable");
+        assert_eq!(reply["outcome"], "launch_failed", "{reply}");
+        assert_eq!(
+            reply["detail"]["reason"], "app_is_shared_runtime",
+            "{reply}"
+        );
+        assert_eq!(reply["remedy"], START_BY_PERSON_REMEDY, "{reply}");
     }
 
     #[test]

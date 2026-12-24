@@ -608,6 +608,12 @@ pub trait AppCode: Send + Sync {
         Ok(None)
     }
 
+    /// Why [`Self::process_approval`] limits the approval, for the card.
+    #[cfg(any(windows, test))]
+    fn process_approval_reason(&self) -> ProcessApprovalReason {
+        ProcessApprovalReason::default()
+    }
+
     #[cfg(any(windows, test))]
     fn approved_process_alive(
         &self,
@@ -3283,6 +3289,8 @@ pub(crate) mod once;
 pub use cards::AppProvenance;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
+#[cfg(any(windows, test))]
+pub use process_approval::ProcessApprovalReason;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
 #[cfg(takeover_timed_approval_reviewed)]

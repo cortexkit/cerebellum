@@ -75,7 +75,8 @@ fn instances_for_principal(
         .filter(|app| &app.identity.principal == principal)
     {
         // Do not mistake a blocked instance for an absent one or make its sibling unique.
-        if blocked(&app.identity) || script_host(&app.identity.image_path) {
+        if blocked(&app.identity) || script_host(&app.identity.image_path, &app.identity.principal)
+        {
             return Err(AppStateReadError::Unreadable);
         }
         instances.push(RunningAppInstance {
@@ -936,12 +937,17 @@ impl AppStateSource for WindowsAppStateSource {
     }
 
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {
-        let inventory = running_list(Instant::now() + IDENTITY_BOUND)
+        self.listed_running_apps().map(|listed| listed.apps)
+    }
+
+    fn listed_running_apps(&self) -> Result<RunningApps, AppStateReadError> {
+        let (inventory, complete) = running_list(Instant::now() + IDENTITY_BOUND)
             .map_err(|_| AppStateReadError::Unreadable)?;
-        Ok(inventory
+        let apps = inventory
             .into_iter()
             .filter(|(_, identity, _)| {
-                !(self.app_blocked)(identity) && !script_host(&identity.image_path)
+                !(self.app_blocked)(identity)
+                    && !script_host(&identity.image_path, &identity.principal)
             })
             .map(|(pid, identity, frontmost)| RunningApp {
                 name: identity.display_name,
@@ -949,7 +955,8 @@ impl AppStateSource for WindowsAppStateSource {
                 pid,
                 frontmost,
             })
-            .collect())
+            .collect();
+        Ok(RunningApps { apps, complete })
     }
 
     fn running_app_instances(

@@ -27,6 +27,7 @@ const OUTSIDE: FakeElement = FakeElement {
 
 struct MutationFixture {
     confirm_result: ReadResult<()>,
+    proof: ReadResult<()>,
     lock: Option<bool>,
     steps: RefCell<Vec<&'static str>>,
 }
@@ -36,6 +37,11 @@ impl MutationFixture {
         assert_eq!(found.runtime_id, VIRTUAL.runtime_id);
         self.steps.borrow_mut().push("confirm target");
         self.confirm_result
+    }
+
+    fn prove(&self) -> ReadResult<()> {
+        self.steps.borrow_mut().push("prove program");
+        self.proof
     }
 
     fn read_lock(&self) -> Option<bool> {
@@ -60,14 +66,29 @@ impl MutationFixture {
 }
 
 fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>) {
-    let refused = ["confirm target", "read lock"];
-    let posted = ["confirm target", "read lock", "post"];
-    for (confirm_result, lock, expected, steps) in [
-        (Ok(()), Some(false), Ok(()), posted.as_slice()),
-        (Ok(()), Some(true), Err(ReadError::Locked), &refused),
-        (Ok(()), None, Err(ReadError::NotInspectable), &refused),
+    let refused = ["confirm target", "prove program", "read lock"];
+    let posted = ["confirm target", "prove program", "read lock", "post"];
+    for (confirm_result, proof, lock, expected, steps) in [
+        (Ok(()), Ok(()), Some(false), Ok(()), posted.as_slice()),
+        (Ok(()), Ok(()), Some(true), Err(ReadError::Locked), &refused),
+        (
+            Ok(()),
+            Ok(()),
+            None,
+            Err(ReadError::NotInspectable),
+            &refused,
+        ),
+        // The program that runs is no longer proven to be the approved one.
+        (
+            Ok(()),
+            Err(ReadError::NotInspectable),
+            Some(false),
+            Err(ReadError::NotInspectable),
+            &["confirm target", "prove program"],
+        ),
         (
             Err(ReadError::Unreadable),
+            Ok(()),
             Some(false),
             Err(ReadError::Unreadable),
             &["confirm target"],
@@ -75,6 +96,7 @@ fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>
     ] {
         let fixture = MutationFixture {
             confirm_result,
+            proof,
             lock,
             steps: RefCell::default(),
         };
@@ -85,20 +107,22 @@ fn check_mutation_dispatch(dispatch: impl Fn(&MutationFixture) -> ReadResult<()>
 }
 
 #[test]
-fn mutation_dispatch_press_requires_fresh_unlocked_console() {
+fn mutation_dispatch_press_requires_a_proven_program_and_fresh_unlocked_console() {
     check_mutation_dispatch(|fixture| {
         fixture.press(before_mutation(
             |found| fixture.confirm(found),
+            || fixture.prove(),
             || fixture.read_lock(),
         ))
     });
 }
 
 #[test]
-fn mutation_dispatch_set_value_requires_fresh_unlocked_console() {
+fn mutation_dispatch_set_value_requires_a_proven_program_and_fresh_unlocked_console() {
     check_mutation_dispatch(|fixture| {
         fixture.set_value(before_set_value(
             |found| fixture.confirm(found),
+            || fixture.prove(),
             || fixture.read_lock(),
         ))
     });

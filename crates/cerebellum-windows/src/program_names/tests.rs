@@ -99,6 +99,7 @@ fn names(process: &RetainedProcessHandle, folder: &Path) -> io::Result<ProgramNa
     Ok(ProgramNames {
         program: held_program.final_native_path()?,
         folder: held_folder.final_native_path()?,
+        fixed_volume: held_program.fixed_local_volume()?,
         start,
     })
 }

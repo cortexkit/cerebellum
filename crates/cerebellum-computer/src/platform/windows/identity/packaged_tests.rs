@@ -13,6 +13,7 @@ struct Script {
     program: String,
     /// The final name of the registered install folder.
     folder: String,
+    fixed_volume: bool,
     /// What opening `start` finds when it is opened again, if not the same.
     program_later: Option<String>,
     logon: Result<(), PackageCheckError>,
@@ -53,6 +54,7 @@ impl Script {
             start: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
             program: format!(r"{CALCULATOR_NATIVE}\CalculatorApp.exe"),
             folder: CALCULATOR_NATIVE.into(),
+            fixed_volume: true,
             program_later: None,
             logon: Ok(()),
             asked: Vec::new(),
@@ -145,6 +147,7 @@ impl PackageReads for Script {
                 _ => self.program.clone(),
             },
             folder: self.folder.clone(),
+            fixed_volume: self.fixed_volume,
         }))
     }
 
@@ -403,6 +406,21 @@ fn a_package_with_a_mutable_folder_has_writable_files() {
 
 fn image_outside() -> Result<Option<VerifiedPackage>, PackageCheckError> {
     refused(PackageRefusal::ImageOutsidePackage)
+}
+
+#[test]
+fn a_package_on_a_removable_volume_is_refused_like_a_program_there() {
+    let mut script = Script::calculator();
+    script.fixed_volume = false;
+    assert_eq!(script.run(), image_outside());
+    assert!(!script.asked.contains(&"console_logon"));
+    // The proof right before an action finds it as well.
+    assert_eq!(
+        reprove_package(&mut script),
+        Err(PackageCheckError::Refused(
+            PackageRefusal::ImageOutsidePackage
+        ))
+    );
 }
 
 #[test]

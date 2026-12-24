@@ -297,7 +297,9 @@ pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFi
 #[doc(hidden)]
 pub use session_drive_fixture::SessionDriveLetter;
 #[cfg(windows)]
-pub use signer_facts::{AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields};
+pub use signer_facts::{
+    machine_root_certificates, AuthenticodeFacts, CatalogMember, MicrosoftRootFacts, SignerFields,
+};
 #[cfg(windows)]
 pub use spawn::{DevToolsProcess, LaunchEnvironment, PreparedSpawn, SpawnError};
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]

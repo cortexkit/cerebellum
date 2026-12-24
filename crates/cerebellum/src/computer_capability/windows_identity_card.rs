@@ -17,7 +17,8 @@ use cerebellum_ability::label::{
     marked_if_changed, replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES,
     MAX_APP_NAME_BYTES,
 };
-use cerebellum_computer::platform::windows_principal::Principal;
+use cerebellum_computer::platform::windows_principal::{shared_runtime, Principal};
+use sha2::{Digest, Sha256};
 
 /// A signer's name on the card, which leaves room for the longest words behind
 /// it within [`MAX_APP_NAME_BYTES`].
@@ -134,8 +135,9 @@ pub(crate) fn program_provenance(
 ) -> AppProvenance {
     let identifier = match principal {
         // The approval holds for this program from this publisher wherever it
-        // runs, unless other programs can change its files.
-        Principal::Signed { program, .. } if !files_can_change => {
+        // runs. When other programs can change its files, or many apps share it,
+        // the approval holds only for the running process.
+        Principal::Signed { program, .. } if !files_can_change && !shared_runtime(principal) => {
             fact(program, MAX_APP_IDENTIFIER_BYTES - ANY_SIGNED_PROGRAM.len())
                 .map(|program| format!("{ANY_SIGNED_PROGRAM}{program}"))
         }
@@ -147,6 +149,25 @@ pub(crate) fn program_provenance(
             .and_then(|name| fact(&name, MAX_SIGNER_BYTES)),
         identifier,
     }
+}
+
+/// `shown` without its publisher, unless one of `machine_roots` stands behind the
+/// signature. Windows also trusts root certificates that the account itself
+/// added, so any program of the person can sign itself with a well-known name.
+pub(crate) fn publisher_by_machine_root(
+    mut shown: AppProvenance,
+    principal: &Principal,
+    machine_roots: &[Vec<u8>],
+) -> AppProvenance {
+    if let Principal::Signed { root, .. } = principal {
+        if !machine_roots
+            .iter()
+            .any(|der| Sha256::digest(der)[..] == root[..])
+        {
+            shown.publisher = None;
+        }
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -310,6 +331,38 @@ mod tests {
 
     fn program_shown(principal: &Principal, path: &str, files_can_change: bool) -> [String; 2] {
         program_provenance(principal, Some(path), files_can_change).shown(&principal.to_string())
+    }
+
+    #[test]
+    fn a_runtime_that_many_apps_share_is_shown_by_its_path() {
+        // Its approval doesn't cover every program with that name.
+        let path = r"C:\Program Files\Java\bin\javaw.exe";
+        assert_eq!(
+            program_shown(&signed("Oracle", "", "javaw.exe"), path, false),
+            ["Oracle", path]
+        );
+    }
+
+    #[test]
+    fn a_publisher_is_shown_only_when_the_computer_trusts_the_root() {
+        let known_root = b"a root certificate".to_vec();
+        let program = Principal::Signed {
+            root: Sha256::digest(&known_root).into(),
+            cn: "Microsoft Windows".into(),
+            organization: "Microsoft Corporation".into(),
+            program: "notepad.exe".into(),
+        };
+        let facts = |roots: &[Vec<u8>]| {
+            let shown = program_provenance(&program, None, false);
+            publisher_by_machine_root(shown, &program, roots).shown("win-fixture")
+        };
+        let app = "any program this publisher signs as notepad.exe";
+        assert_eq!(
+            facts(&[b"another".to_vec(), known_root]),
+            ["Microsoft Windows, Microsoft Corporation", app]
+        );
+        assert_eq!(facts(&[b"another".to_vec()]), ["unknown", app]);
+        assert_eq!(facts(&[]), ["unknown", app]);
     }
 
     #[test]

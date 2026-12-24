@@ -1058,6 +1058,53 @@ fn bounded_picture_restores_the_exact_original_window_once() {
     assert_eq!(desk.screen.lock().unwrap().writes, [TARGET, ORIGINAL]);
 }
 
+/// The proof that the target still runs the approved program comes before the
+/// window that is brought to the front is even chosen.
+#[test]
+fn windows_unproven_program_never_comes_to_the_front_and_gets_no_input() {
+    for proven in [true, false] {
+        crate::fronting_clock::FakeClock::frozen().run(|| {
+            let desk = Arc::new(Desk {
+                screen: Mutex::default(),
+                start: crate::fronting_clock::now(),
+            });
+            let prove = |window: &u32| {
+                assert_eq!(*window, TARGET);
+                proven.then_some(()).ok_or(PackageCheckError::Unreadable)
+            };
+            let sent = std::cell::Cell::new(0);
+            let result = run(
+                Arc::clone(&desk),
+                || dispatch_process(Ok(TARGET), prove),
+                Some(Arc::new(Echo::default())),
+                BracketPlan {
+                    target_pid: desk.pid(&TARGET),
+                    units: 1,
+                    maximum_interval_ms: 300,
+                    maximum_seize_detection_latency_ms: 50,
+                },
+                &mut Hooks::default(),
+                &|| false,
+                Work::Dispatch(&mut |_, _| {
+                    sent.set(sent.get() + 1);
+                    Ok(UnitPosted {
+                        posts_returned: 1,
+                        generation_verifications: 1,
+                    })
+                }),
+            );
+            let writes = desk.screen.lock().unwrap().writes.clone();
+            if proven {
+                assert_eq!(result.unwrap().restore, RestoreStatus::Restored);
+                assert_eq!((writes, sent.get()), (vec![TARGET, ORIGINAL], 1));
+            } else {
+                assert!(matches!(result, Err(DriverError::Unsupported(_))));
+                assert_eq!((writes, sent.get()), (Vec::new(), 0));
+            }
+        });
+    }
+}
+
 #[test]
 fn activation_denial_never_runs_the_picture() {
     let (report, desk) = picture(

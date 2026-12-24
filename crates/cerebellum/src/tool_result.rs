@@ -2357,6 +2357,17 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_running_list_says_that_an_app_may_be_missing() {
+        let result = decoded(
+            json!({"outcome":"completed", "apps":[], "truncated":false, "running_list":"partial", "installed_list":"complete"}),
+        );
+        assert_eq!(
+            texts(&result)[1],
+            "Not every running app could be identified, so an app that isn't listed may still be running."
+        );
+    }
+
+    #[test]
     fn name_refusals_list_candidates_by_name() {
         let result = decoded(
             json!({"outcome":"no_running_app_named", "target":"Magic", "remedy":"list_apps shows the running applications"}),
