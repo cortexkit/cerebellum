@@ -1,0 +1,44 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-apps"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-apps
+  cancel-in-progress: true
+jobs:
+  check:
+    name: apps
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "a00ef81478515eab19ac53e57b478aa2278601e7"
+          rustup toolchain install 1.100.0 -c clippy; export RUSTUP_TOOLCHAIN=1.100.0
+          bash scripts/release/check-macos-app.test.sh
+          bash scripts/release/check-helper-image.test.sh
+          cargo clippy -q --locked -p cerebellum-ability-pim -p cerebellum-ability-fda --all-targets -- -D warnings
+          cargo build --locked -p cerebellum-ability-pim -p cerebellum-ability-fda
+          target/debug/ck-cerebellum-pim --version; target/debug/ck-cerebellum-fda --version
+          cargo test --locked -p cerebellum --test it -- no_runtime_output tests_never_headed
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
