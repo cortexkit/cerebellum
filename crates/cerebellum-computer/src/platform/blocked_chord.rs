@@ -748,15 +748,42 @@ pub fn system_wide_chord(
 /// read counts as taken. A program that watches the keyboard itself, without
 /// registering anything, can't be found this way.
 ///
-/// A key without a modifier is the app's own input, like a letter or an arrow,
-/// and isn't asked about.
+/// Without a modifier only a function key is asked about, because programs do
+/// register those alone. Any other key is the app's own input, like a letter or
+/// an arrow.
 pub fn windows_chord_leaves_app(
     modifiers: SyntheticKeyModifiers,
     key: SyntheticKey,
     is_free: impl FnOnce() -> bool,
 ) -> bool {
     system_wide_chord(modifiers, key, BlockedChordPlatform::Windows).is_some()
-        || (modifiers != SyntheticKeyModifiers::NONE && !is_free())
+        || ((modifiers != SyntheticKeyModifiers::NONE || is_function_key(key)) && !is_free())
+}
+
+fn is_function_key(key: SyntheticKey) -> bool {
+    use SyntheticKey::*;
+    matches!(
+        key,
+        F1 | F2
+            | F3
+            | F4
+            | F5
+            | F6
+            | F7
+            | F8
+            | F9
+            | F10
+            | F11
+            | F12
+            | F13
+            | F14
+            | F15
+            | F16
+            | F17
+            | F18
+            | F19
+            | F20
+    )
 }
 
 #[cfg(test)]
@@ -1054,7 +1081,7 @@ mod tests {
 
     #[test]
     fn windows_system_shortcuts_and_registered_ones_leave_the_app() {
-        use SyntheticKey::{LeftArrow, Space, A, F9, T};
+        use SyntheticKey::{LeftArrow, Space, A, F1, F20, F9, T};
         let alt = modifiers(false, false, true, false);
         let shift = modifiers(false, false, false, true);
         let unasked = || -> bool { panic!("this chord needs no question") };
@@ -1062,10 +1089,16 @@ mod tests {
             assert!(system_wide_chord(modifiers, Space, BlockedChordPlatform::Windows).is_some());
             assert!(windows_chord_leaves_app(modifiers, Space, unasked));
         }
-        for key in [A, LeftArrow, Space, F9] {
+        for key in [A, LeftArrow, Space] {
             assert!(!windows_chord_leaves_app(NO_MODIFIER, key, unasked));
         }
-        for (modifiers, key) in [(alt, F9), (CONTROL_OPTION, T), (CONTROL_OPTION, Space)] {
+        for (modifiers, key) in [
+            (alt, F9),
+            (CONTROL_OPTION, T),
+            (CONTROL_OPTION, Space),
+            (NO_MODIFIER, F1),
+            (NO_MODIFIER, F20),
+        ] {
             assert!(windows_chord_leaves_app(modifiers, key, || false));
             assert!(!windows_chord_leaves_app(modifiers, key, || true));
         }
