@@ -193,8 +193,8 @@ impl Fleet {
         let _ = self.carrier.set(carrier);
     }
 
-    /// Another step can hold the lock while it saves, so an async caller hands
-    /// its other tasks on while it waits.
+    /// Another step can hold the lock while it saves. While an async caller waits
+    /// for it, the other tasks of its runtime thread go on elsewhere.
     fn records(&self) -> MutexGuard<'_, Records> {
         crate::journal::off_worker(|| self.records.lock().unwrap_or_else(PoisonError::into_inner))
     }

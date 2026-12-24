@@ -38,8 +38,10 @@ fn a_computer_keeps_its_keys_after_it_was_unpaired() {
     }
 }
 
-/// This version can't tell a tap from a check, so it doesn't ask for the second
-/// keys. If they come all the same, none of them is a signer it knows.
+/// A phone has two keys: one signs only after the person confirmed with their face,
+/// finger or code, the other after a mere tap. This version can't treat the two
+/// differently, so it doesn't ask for the second kind. If such keys come all the
+/// same, none of them is a signer it knows.
 #[test]
 fn a_key_that_signs_without_a_check_is_no_known_signer() {
     let samples = samples();

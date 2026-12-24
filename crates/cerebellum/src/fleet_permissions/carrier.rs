@@ -80,7 +80,7 @@ pub(super) struct Book {
 impl Book {
     /// `None` when the reply isn't a key book. A row that can't be read is left
     /// out, so its signer isn't known. Members that this version doesn't know are
-    /// ignored, as the contract asks.
+    /// ignored, so that a newer Connected Devices can add some.
     pub(super) fn decode(reply: &Value) -> Option<Self> {
         let mut devices = BTreeMap::new();
         for row in reply.get("devices")?.as_array()? {
