@@ -117,7 +117,9 @@ async fn permissions_that_never_get_free_end_the_step_in_time_and_are_not_a_with
         let held = Mutex::new(Some(held));
         let (f, fake) = rig_at(event, move |store| {
             let held = held.lock().unwrap().take().unwrap();
-            hold_permissions(store, move || drop(held.recv_timeout(HANG_GUARD)));
+            hold_permissions(store, move || {
+                let _ = held.recv_timeout(HANG_GUARD);
+            });
             started.send(Instant::now()).unwrap();
         })
         .await;
