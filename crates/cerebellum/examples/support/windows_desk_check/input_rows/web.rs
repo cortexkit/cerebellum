@@ -166,7 +166,8 @@ impl Desk<'_> {
             .await
             .ok_or("the field of the page never had the focus")?;
         let witness = witness(&grant, window);
-        // The answer to the first question lasts for this one process.
+        // The product asks whether it may use this Edge. The window is the
+        // check's own, so the check allows it, for this one process.
         let _permit = self.probe.route.allow_running_app(&grant)?;
         let target = grant.bundle_identity.as_str();
         // An agent reads the app first, and the product compares with that read.

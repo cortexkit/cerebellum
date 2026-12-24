@@ -1680,7 +1680,7 @@ where
         // mode fronts anything for a chord that would not be sent.
         let system_wide = match &parsed.action {
             SyntheticAction::KeyCombination { key, modifiers } => {
-                keystrokes::shortcut_leaves_app::<D>(*key, *modifiers)
+                keystrokes::shortcut_leaves_app(*key, *modifiers, D::uses_windows_input_bracket())
             }
             _ => false,
         };

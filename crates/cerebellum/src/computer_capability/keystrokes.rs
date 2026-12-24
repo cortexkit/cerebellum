@@ -87,13 +87,15 @@ pub(super) fn application_route<D: PlatformDriver>(
 }
 
 /// Whether a shortcut acts outside the application it is meant for, so that it
-/// needs the takeover permission.
-pub(super) fn shortcut_leaves_app<D: PlatformDriver>(
+/// needs the takeover permission. A driver that sends through the Windows
+/// session asks Windows who has registered it; a list names the others.
+pub(super) fn shortcut_leaves_app(
     key: cerebellum_computer::platform::synthetic::SyntheticKey,
     modifiers: cerebellum_computer::platform::synthetic::SyntheticKeyModifiers,
+    _windows_bracket: bool,
 ) -> bool {
     #[cfg(windows)]
-    if D::uses_windows_input_bracket() {
+    if _windows_bracket {
         return cerebellum_computer::platform::windows::fronting::chord_leaves_app(key, modifiers);
     }
     super::current_blocked_chord_platform()
