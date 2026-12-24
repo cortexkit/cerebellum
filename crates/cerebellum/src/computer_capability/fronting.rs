@@ -995,6 +995,14 @@ struct HooksState {
     /// The decision of such a first front, once its obligation was replaced
     /// or a new one was refused.
     measured: Option<RestoreDecided>,
+    /// Whose focus is read once the target is in front, before each input that
+    /// a password field must not get.
+    front_focus: Option<(
+        Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
+        ProcessGrant,
+    )>,
+    /// What that reading refused the input for.
+    focus_refusal: Option<super::keystrokes::FocusRefusal>,
     /// The bracket's gate for this front, once registered.
     cutoff: Option<Arc<cerebellum_computer::dispatch::CutoffGate>>,
     #[cfg(windows)]
@@ -1111,6 +1119,26 @@ impl CellHooks {
     /// Without this, or when `second` refuses, it stops there.
     pub(crate) fn allow_second_front(&self, second: SecondFront) {
         self.state().second_front = Some(second);
+    }
+
+    /// Read the target's focus once more with the target in front, and refuse
+    /// the input when it is on a password field or can't be read. The reading
+    /// before the front says nothing about an application that moves its focus
+    /// as it comes forward, as a password manager does.
+    ///
+    /// Windows has its own reading in front, in its driver.
+    #[cfg(not(windows))]
+    pub(crate) fn check_focus_in_front(
+        &self,
+        source: Arc<dyn cerebellum_computer::app_state::source::AppStateSource>,
+        grant: ProcessGrant,
+    ) {
+        self.state().front_focus = Some((source, grant));
+    }
+
+    /// Why the target's focus in front refused the input, when it did.
+    pub(crate) fn focus_refusal(&self) -> Option<super::keystrokes::FocusRefusal> {
+        self.state().focus_refusal
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, HooksState> {
@@ -1386,6 +1414,22 @@ impl FrontedDispatchHooks for CellHooks {
         if let Some(cell) = self.cell() {
             cell.front_confirmed();
         }
+    }
+
+    fn checks_focus_in_front(&self) -> bool {
+        self.state().front_focus.is_some()
+    }
+
+    fn check_focus_in_front(&mut self, left: Duration) -> Result<(), &'static str> {
+        // Cloned, because the call's cleanup reads the hooks from another
+        // thread and must not wait for the application to answer.
+        let Some((source, grant)) = self.state().front_focus.clone() else {
+            return Ok(());
+        };
+        super::keystrokes::check_focus_within(source.as_ref(), &grant, left).map_err(|refusal| {
+            self.state().focus_refusal = Some(refusal);
+            refusal.reason()
+        })
     }
 
     fn decide_restore(&mut self) -> HookedRestore {

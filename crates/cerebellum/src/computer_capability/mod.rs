@@ -210,6 +210,7 @@ pub(crate) use permissions::live_for_test;
 pub(crate) use serialize::{arrive as computer_arrival, scope as serialized_call};
 mod takeover;
 mod target_resolution;
+mod typed_focus;
 use target_resolution::{match_target_name, TargetSyntax, MATCHED_APP};
 
 use crate::computer_grants::{ConsentContext, ConsentRefusal};
@@ -1911,6 +1912,28 @@ where
             return unposted(reply);
         }
 
+        // Foreground mode brought the application forward before its focus was
+        // read, and the badge has been on its way since. An application that
+        // first comes forward and then opens its password field, as a password
+        // manager does, has done it by now.
+        #[cfg(not(windows))]
+        if check_focus && foreground.is_some_and(|front| front.fronting.fronted) {
+            let source = self.app_state_source.clone();
+            let focus_grant = grant.clone();
+            let focus_work = work.clone();
+            let focus = tokio::task::spawn_blocking(move || {
+                let _ax = focus_work.bound_ax();
+                keystrokes::read_target_focus(source.as_ref(), &focus_grant).map(|_| ())
+            })
+            .await
+            .unwrap_or(Err(keystrokes::FocusRefusal::Unreadable));
+            if let Err(refusal) = focus {
+                let mut reply = refusal.reply();
+                admission.decorate(&mut reply);
+                return unposted(reply);
+            }
+        }
+
         // Both temporary chord routes need exclusive focus ownership and a
         // restore owner before activation, but retain distinct authorization.
         let mut chord_hooks = None;
@@ -2105,6 +2128,10 @@ where
                 );
             }
             hooks.allow_second_front(second);
+            #[cfg(not(windows))]
+            if check_focus {
+                hooks.check_focus_in_front(self.app_state_source.clone(), grant.clone());
+            }
         }
         if let Some(replacement) = replacement.as_ref() {
             let source = self.app_state_source.clone();
@@ -2168,6 +2195,23 @@ where
         #[cfg(target_os = "linux")]
         let reports_stopped_typing = reports_stopped_typing && self.linux_session.is_none();
 
+        // Text goes to whatever has the focus, and a Tab or a line break in it
+        // can move the focus to a password field. Only macOS posts it to the
+        // process; the drivers of Windows and Linux desktops check for themselves.
+        let typed_focus = typed_text
+            .as_ref()
+            .filter(|_| !cfg!(windows) && check_focus && bracket_bound.is_none())
+            .map(|text| typed_focus::TypedFocus {
+                source: self.app_state_source.clone(),
+                grant: grant.clone(),
+                field: focus.as_ref().map(|focus| focus.handle.clone()),
+                total: text.chars().count(),
+                work: work.clone(),
+                posting_end: None,
+                stop: Default::default(),
+            });
+        let focus_stop = typed_focus.as_ref().map(|focus| focus.stop.clone());
+
         // Posting is synchronous and may take seconds. Keep the frame reader
         // runnable even on a single-thread runtime so Cancel can set the signal.
         let make_driver = self.make_synthetic_driver.clone();
@@ -2207,6 +2251,9 @@ where
                 // fronted dispatch, so nothing is fronted without the hooks.
                 driver.accept_fronted_dispatch_hooks(fronting::boxed_hooks(hooks));
             }
+            if let Some(guard) = typed_focus {
+                driver.accept_typed_text_guard(Box::new(guard));
+            }
             let mut dispatcher = Dispatcher::new(driver, &cancelled).with_typing_interval(
                 std::time::Duration::from_millis(crate::budgets::TYPE_CHARACTER_INTERVAL_MS),
             );
@@ -2230,8 +2277,16 @@ where
             #[cfg(not(target_os = "linux"))]
             let dispatched = dispatcher.dispatch(&mut token, identity, request);
             own_input.end_posting(posting);
-            if let (true, Err(DispatchError::Cancelled { posts_returned, .. }), Some(terminal)) =
-                (reports_stopped_typing, &dispatched, &dispatch_work.terminal)
+            // The time of a call can end while the focus is looked for, which then
+            // reads as a focus that can't be read.
+            if let (
+                true,
+                Err(
+                    DispatchError::Cancelled { posts_returned, .. }
+                    | DispatchError::SyntheticSequenceFailed { posts_returned, .. },
+                ),
+                Some(terminal),
+            ) = (reports_stopped_typing, &dispatched, &dispatch_work.terminal)
             {
                 terminal.report_stopped_typing(*posts_returned);
             }
@@ -2316,11 +2371,29 @@ where
                 // posts_returned: see `post_call_made` for why the two differ.
                 unposted_refusal =
                     keystrokes::post_call_made(&refusal, bracket.as_ref()) == Some(false);
-                let mut refused = self.keyboard_dispatch_reply(
-                    &refusal,
-                    bracket.as_ref(),
-                    chord_names.as_deref(),
-                );
+                // The focus that refuses in front refuses in the same words as
+                // the one that is read before the front.
+                let focus_refusal = chord_hooks
+                    .as_ref()
+                    .and_then(fronting::CellHooks::focus_refusal);
+                let stopped_text = focus_stop.and_then(|stop| *stop.lock().unwrap());
+                let mut refused = match (focus_refusal, stopped_text) {
+                    (Some(focus), _) => focus.reply(),
+                    (None, Some((focus, part))) => {
+                        let mut reply = focus.reply_after(part);
+                        if let DispatchError::SyntheticSequenceFailed { posts_returned, .. } =
+                            &refusal
+                        {
+                            reply["posts_returned"] = json!(posts_returned);
+                        }
+                        reply
+                    }
+                    (None, None) => self.keyboard_dispatch_reply(
+                        &refusal,
+                        bracket.as_ref(),
+                        chord_names.as_deref(),
+                    ),
+                };
                 // A bracket that stopped part-way may already have posted
                 // earlier chunks. Saying how many keeps a caller from retrying
                 // text that partly landed as though none of it had.

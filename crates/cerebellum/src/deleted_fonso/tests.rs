@@ -784,3 +784,57 @@ async fn each_registry_change_is_looked_at_once_more() {
     });
     guarded.await.expect("every pass ended");
 }
+
+/// Windows allows an app until it closes in memory only. The session goes on
+/// running after its Fonso was deleted, and no file names the Fonso.
+#[tokio::test]
+async fn a_running_session_loses_its_app_although_nothing_is_saved() {
+    use crate::computer_grants::{
+        tests::cards::{approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE},
+        GrantNeed,
+    };
+    const AGENT: &str = "test-project";
+    let code = writable_code();
+    let planes = writable_app_planes(&code);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    approve_writable_app(&planes, &tx, &mut rx).await;
+    let facts = planes.routes.get(1, 1).unwrap();
+    let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let grants = planes.management.computer_grants();
+    assert!(grants.holds(&consent.caller, &need));
+    // The card of the approval is saved for a while. Without it only the
+    // approval itself still names the Fonso.
+    planes.consent.forget_agent(AGENT).unwrap();
+    assert!(planes.consent.agents_with_cards().is_empty());
+    assert_eq!(known_agents(&planes).await, [AGENT.to_owned()].into());
+
+    let terminal = Arc::new(crate::TerminalArbiter::new(
+        crate::computer_grants::tests::app_request(99),
+    ));
+    let cancel = crate::CancelHandle::pending();
+    let action = async {
+        let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
+        assert!(admitted.commit());
+        assert!(terminal.gate.begin_mutation());
+
+        sweep(&planes, &Entorhinal::with_deleted(AGENT)).await;
+
+        assert!(!admitted.commit());
+        assert!(
+            !terminal.gate.begin_mutation(),
+            "the action that is under way does nothing more"
+        );
+        assert!(!grants.holds(&consent.caller, &need));
+    };
+    crate::CALL_TERMINAL
+        .scope(
+            terminal.clone(),
+            crate::grant_enforcement::scope(cancel.clone(), action),
+        )
+        .await;
+}
