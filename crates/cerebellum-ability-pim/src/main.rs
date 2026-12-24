@@ -11,6 +11,14 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
 
+    if asks_for_version(std::env::args_os().skip(1)) {
+        println!(concat!(
+            env!("CARGO_BIN_NAME"),
+            " ",
+            env!("CARGO_PKG_VERSION")
+        ));
+        return ExitCode::SUCCESS;
+    }
     std::panic::set_hook(Box::new(|_| {}));
     // The launcher gives the helper an empty environment, so choose the
     // no-write test mode at build time and never enable it in installed builds.
@@ -21,6 +29,12 @@ fn main() -> ExitCode {
             HelperSandbox::Pim
         };
     after_helper_sandbox(|| apply_helper_sandbox(profile), serve)
+}
+
+/// The release starts each finished program once and compares its version.
+#[cfg(any(target_os = "macos", test))]
+fn asks_for_version(arguments: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    arguments.eq(["--version"])
 }
 
 #[cfg(any(target_os = "macos", test))]
