@@ -351,7 +351,7 @@ async fn saved_permissions_of_a_deleted_fonso_allow_nothing_in_a_new_start() {
     assert_eq!(home.all_of(GONE), rows);
 
     // The removal finds the rows although they count no more.
-    assert!(known_agents(&planes).await.contains(GONE));
+    assert!(known_agents(&planes).await.agents.contains(GONE));
     assert!(planes
         .management
         .agent_grants()

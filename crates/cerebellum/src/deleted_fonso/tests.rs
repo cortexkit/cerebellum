@@ -535,6 +535,77 @@ fn health_says_browser_left(planes: &Planes) -> bool {
     said
 }
 
+/// A registry of a newer version, or a damaged one, doesn't say who has a
+/// browser, so nobody may conclude that the deleted Fonso has none.
+#[tokio::test]
+async fn registry_that_cannot_be_read_does_not_say_that_the_browser_is_gone() {
+    let home = Home::new().await;
+    let registry = home.0.join("browser/.ck-browser-profile-registry-v1.json");
+    let saved = fs::read(&registry).unwrap();
+    // Otherwise this file would still name the Fonso.
+    fs::remove_file(home.0.join("browser/signed-in-domains.json")).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    // The rest is removed. Only the second pass finds nothing else that names
+    // the Fonso.
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(health_says_browser_left(&planes));
+        assert!(planes.deleted_fonsos.has_something_left());
+    }
+    assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+
+    // A new start knows only that this Fonso is gone.
+    fs::write(&registry, &saved).unwrap();
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(health_says_browser_left(&planes));
+
+    fs::write(&registry, &saved).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    // What was read once in this start isn't doubted later.
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+}
+
+#[tokio::test]
+async fn registry_that_cannot_be_read_says_nothing_when_no_fonso_was_deleted() {
+    let home = Home::new().await;
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
+/// One permission can't be removed, so the browser wasn't tried, and whether
+/// there is one can't be read.
+#[tokio::test]
+async fn browser_may_be_left_when_neither_it_nor_a_permission_can_be_read() {
+    let home = Home::new().await;
+    fs::write(home.0.join("journal/email-rules.json"), "not a rule file").unwrap();
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    // Only the attempt itself says so, not the pass around it.
+    remove(&planes, GONE).await;
+    assert!(health_says_browser_left(&planes));
+}
+
 /// The browser is gone, but some of its folder is still on the disk.
 #[cfg(unix)]
 #[tokio::test]
@@ -812,7 +883,10 @@ async fn a_running_session_loses_its_app_although_nothing_is_saved() {
     // approval itself still names the Fonso.
     planes.consent.forget_agent(AGENT).unwrap();
     assert!(planes.consent.agents_with_cards().is_empty());
-    assert_eq!(known_agents(&planes).await, [AGENT.to_owned()].into());
+    assert_eq!(
+        known_agents(&planes).await.agents,
+        [AGENT.to_owned()].into()
+    );
 
     let terminal = Arc::new(crate::TerminalArbiter::new(
         crate::computer_grants::tests::app_request(99),

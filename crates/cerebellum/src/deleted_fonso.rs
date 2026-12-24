@@ -86,6 +86,10 @@ struct State {
     browsers_left: BTreeSet<String>,
     /// Whether a folder of a removed browser is still partly on the disk.
     folders_left: bool,
+    /// Whether a pass in this start of the module could read which Fonsos have
+    /// a browser. `None` before the first pass. Until one could, an earlier
+    /// start may have left a browser of which nothing is known here.
+    browsers_read: Option<bool>,
     #[cfg(test)]
     before_removal: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -155,7 +159,9 @@ impl Ended {
     /// Whether sign-ins of a deleted Fonso may still be on this computer.
     pub(crate) fn has_browser_left(&self) -> bool {
         let state = self.state();
-        state.folders_left || !state.browsers_left.is_empty()
+        state.folders_left
+            || !state.browsers_left.is_empty()
+            || (state.browsers_read == Some(false) && !self.agents.is_empty())
     }
 
     /// Whether another attempt has something to do.
@@ -252,11 +258,20 @@ async fn after(wait: Option<Duration>) {
 async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     write_missing_journal_rows(planes).await;
     browser::finish_deletions(planes).await;
-    let mut known = known_agents(planes).await;
+    let Known {
+        agents: mut known,
+        browsers_read,
+    } = known_agents(planes).await;
     {
         let ended = &planes.deleted_fonsos;
         let mut state = ended.state();
-        state.browsers_left.retain(|agent| known.contains(agent));
+        if browsers_read {
+            state.browsers_read = Some(true);
+            state.browsers_left.retain(|agent| known.contains(agent));
+        } else {
+            // What was known about the browsers still holds.
+            state.browsers_read.get_or_insert(false);
+        }
         // Also those that an earlier start of the module couldn't finish.
         let unfinished = known.iter().filter(|agent| ended.has_ended(agent));
         state.unfinished.extend(unfinished.cloned());
@@ -282,8 +297,6 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
         if end_if_gone(planes, opener, agent).await == Fate::NoAnswer {
             break;
         }
-        // Without anything saved it had no browser that could be left.
-        planes.deleted_fonsos.state().browsers_left.remove(agent);
     }
     // Agents and Projects lists a deleted Fonso as live again only when its own
     // registry was restored from an older backup.
@@ -321,10 +334,16 @@ async fn end_if_gone(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -
     fate
 }
 
+struct Known {
+    agents: BTreeSet<String>,
+    /// Whether the Fonsos that have a browser are all among them.
+    browsers_read: bool,
+}
+
 /// Every Fonso that a file of ours names, or that may use an app until it closes,
 /// which no file says. A file that can't be read names none here, and nothing in
 /// it is changed.
-async fn known_agents(planes: &Planes) -> BTreeSet<String> {
+async fn known_agents(planes: &Planes) -> Known {
     let mut known = permissions::known_agents(planes).await;
     known.extend(planes.consent.agents_with_cards());
     known.extend(planes.signed_in.agents());
@@ -335,9 +354,14 @@ async fn known_agents(planes: &Planes) -> BTreeSet<String> {
             .computer_grants()
             .agents_with_process_approvals(),
     );
-    known.extend(browser::known_agents(planes).await);
+    let browsers = browser::known_agents(planes).await;
+    let browsers_read = browsers.is_some();
+    known.extend(browsers.unwrap_or_default());
     known.remove("");
-    known
+    Known {
+        agents: known,
+        browsers_read,
+    }
 }
 
 async fn remove(planes: &Planes, agent: &str) {
@@ -350,7 +374,9 @@ async fn remove(planes: &Planes, agent: &str) {
     let has_browser = if permissions {
         !browser::delete_profile(planes, agent, &mut counts).await
     } else {
-        browser::known_agents(planes).await.contains(agent)
+        // One may be left when that can't be read.
+        let browsers = browser::known_agents(planes).await;
+        browsers.is_none_or(|agents| agents.contains(agent))
     };
     let mut finished = permissions && cards && !has_browser;
     if permissions && !has_browser {

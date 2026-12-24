@@ -78,10 +78,10 @@ pub(super) async fn end_live_work(
     cards.is_ok()
 }
 
-pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
-    on_profiles(planes, |registry| registry.durable_projects())
-        .await
-        .unwrap_or_default()
+/// The Fonsos that have a browser here. `None` when that can't be read, which
+/// doesn't mean that there is none.
+pub(super) async fn known_agents(planes: &Planes) -> Option<BTreeSet<String>> {
+    on_profiles(planes, |registry| registry.durable_projects()).await
 }
 
 /// Delete the folders of a deletion that was interrupted after its Fonso was
