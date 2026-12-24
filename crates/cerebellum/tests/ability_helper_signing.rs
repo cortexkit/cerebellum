@@ -326,8 +326,8 @@ mod macos_tests {
         let executable = std::env::current_exe().unwrap();
         // Find the helper the way the service does, from this process's own
         // executable path, and check that this is the fixture directory.
-        let directory =
-            super::macos::installed_directory().expect("the launcher's installed directory");
+        let directory = super::macos::installed_directory(UnitKind::Fda)
+            .expect("the launcher's installed directory");
         assert_eq!(
             fs::canonicalize(&directory).unwrap(),
             fs::canonicalize(executable.parent().unwrap()).unwrap()
