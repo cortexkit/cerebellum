@@ -13,6 +13,7 @@ mod text;
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap},
+    io,
     sync::{
         atomic::AtomicU64,
         mpsc::{self, RecvTimeoutError, TryRecvError},
@@ -134,6 +135,10 @@ pub(crate) struct AppleMail<R: RawMail> {
     /// The question for the permission that macOS hasn't answered yet, and the run
     /// of Mail it is about.
     asked_state: Option<(R::Process, mpsc::Receiver<State>)>,
+    /// Set by a test to let the start of every thread fail, as it does when the
+    /// computer has no room for another one.
+    #[cfg(test)]
+    no_threads: bool,
 }
 
 impl<R: RawMail> AppleMail<R> {
@@ -147,7 +152,18 @@ impl<R: RawMail> AppleMail<R> {
             pause: Pause::new(pauses),
             used_up: None,
             asked_state: None,
+            #[cfg(test)]
+            no_threads: false,
         }
+    }
+
+    fn start_thread(&self, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        #[cfg(test)]
+        if self.no_threads {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let thread = thread::Builder::new().name("mail-permission".into());
+        thread.spawn(work).map(drop)
     }
 
     /// Whether macOS lets this program control Mail, or `Unknown` if macOS doesn't
@@ -170,9 +186,10 @@ impl<R: RawMail> AppleMail<R> {
             None => {
                 let (sender, answer) = mpsc::channel();
                 let raw = Arc::clone(&self.raw);
-                let asking = thread::Builder::new()
-                    .name("mail-permission".into())
-                    .spawn(move || sender.send(raw.state(deadline)));
+                let asking = self.start_thread(move || {
+                    // Nobody may be waiting any more.
+                    let _ = sender.send(raw.state(deadline));
+                });
                 if asking.is_err() {
                     return State::Unknown;
                 }

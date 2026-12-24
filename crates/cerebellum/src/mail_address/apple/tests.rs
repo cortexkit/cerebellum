@@ -82,8 +82,11 @@ struct Mail {
     letters: Vec<Letter>,
     events: Vec<Event>,
     /// This run of Mail lets everybody wait: an event for all of its time, and
-    /// macOS's answer about the permission until the run has ended.
+    /// macOS's answer about the permission as long as this is set, even when
+    /// another run has begun.
     unresponsive: Option<u32>,
+    /// What macOS answers. Without it, the thread that asks ends in a panic.
+    permission: Option<State>,
     /// By the run of Mail. The number of another run can't be read.
     threads: Vec<(u32, Threads)>,
     /// Sees each event before it is answered, can change the mail and can let
@@ -115,6 +118,7 @@ fn rig(letters: Vec<Letter>) -> Rig {
             letters,
             events: vec![],
             unresponsive: None,
+            permission: Some(State::Ready),
             threads: vec![],
             hook: None,
         }),
@@ -187,11 +191,17 @@ impl RawMail for Fake {
     type Process = u32;
 
     fn state(&self, _: Instant) -> State {
+        let asked = self.mail.lock().unwrap().process;
         self.states.fetch_add(1, Ordering::SeqCst);
-        while self.unresponsive() {
+        let permission = loop {
+            let mail = self.mail.lock().unwrap();
+            if mail.unresponsive != Some(asked) {
+                break mail.permission;
+            }
+            drop(mail);
             std::thread::sleep(Duration::from_millis(5));
-        }
-        State::Ready
+        };
+        permission.expect("this thread ends without an answer")
     }
 
     fn process(&self, _: Instant) -> Result<u32, EventError> {
@@ -779,6 +789,71 @@ fn a_mail_that_answers_is_read_however_many_threads_it_blocks() {
     // Another error than silence keeps its meaning.
     rig.hook(|event, _| (*event == Event::Inboxes).then_some(EventError::Unreadable));
     assert_eq!(rig.newest(9).err(), Some(SourceError::Internal));
+}
+
+/// A question for the permission whose caller has left before macOS answered.
+fn unanswered_permission() -> Rig {
+    let mut rig = rig(vec![]);
+    rig.change(|mail| mail.unresponsive = Some(1));
+    let short = Instant::now() + Duration::from_millis(50);
+    assert_eq!(rig.source.state(short), Ok(State::Unknown));
+    // On a busy computer its thread may begin only now.
+    wait_until(|| rig.raw.states.load(Ordering::SeqCst) == 1);
+    rig
+}
+
+fn wait_until(reached: impl Fn() -> bool) {
+    let end = soon();
+    while !reached() {
+        assert!(Instant::now() < end, "it must happen");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn after_a_restart_macos_is_asked_anew_while_the_old_question_is_still_open() {
+    let mut rig = unanswered_permission();
+    rig.change(|mail| {
+        mail.process = 2;
+        mail.permission = Some(State::Refused);
+    });
+    assert_eq!(rig.source.state(soon()), Ok(State::Refused));
+    assert_eq!(rig.raw.states.load(Ordering::SeqCst), 2);
+    rig.change(|mail| mail.unresponsive = None);
+}
+
+/// The person may have changed the permission since.
+#[test]
+fn an_answer_that_came_after_its_caller_had_left_is_not_used_later() {
+    let mut rig = unanswered_permission();
+    rig.change(|mail| mail.unresponsive = None);
+    // The thread lets go of its Mail only after it has sent the answer.
+    wait_until(|| Arc::strong_count(&rig.raw) == 2);
+    rig.change(|mail| mail.permission = Some(State::Refused));
+    assert_eq!(rig.source.state(soon()), Ok(State::Refused));
+    assert_eq!(rig.raw.states.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn without_an_answer_the_permission_is_unknown_and_never_given() {
+    let silent = unanswered_permission();
+    silent.change(|mail| mail.unresponsive = None);
+
+    let mut ends_early = rig(vec![]);
+    ends_early.change(|mail| mail.permission = None);
+    assert_eq!(ends_early.source.state(soon()), Ok(State::Unknown));
+    assert_eq!(ends_early.raw.states.load(Ordering::SeqCst), 1);
+
+    let mut never_starts = rig(vec![]);
+    never_starts.source.no_threads = true;
+    assert_eq!(never_starts.source.state(soon()), Ok(State::Unknown));
+    assert_eq!(never_starts.raw.states.load(Ordering::SeqCst), 0);
+    // Each of them is asked again as soon as that is possible.
+    never_starts.source.no_threads = false;
+    ends_early.change(|mail| mail.permission = Some(State::Ready));
+    for mut rig in [ends_early, never_starts] {
+        assert_eq!(rig.source.state(soon()), Ok(State::Ready));
+    }
 }
 
 /// What a call answers with, with a call's own limits.
