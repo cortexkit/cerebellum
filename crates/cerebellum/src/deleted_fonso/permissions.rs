@@ -92,6 +92,9 @@ fn remove_abilities(
     let Some(store) = &management.ability_grants else {
         return Ok((None, true));
     };
+    // An update of the abilities can be on its way, and then nothing can be
+    // removed yet. The Fonso's running calls end all the same.
+    store.end_agent(agent)?;
     let catalog = reconcile::installations(planes)?;
     let _commit = catalog.map(Reconciler::serving).transpose()?;
     let (changes, drain) =

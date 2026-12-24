@@ -4,6 +4,7 @@
 mod ended;
 mod formats;
 mod replies;
+mod retries;
 
 use std::{
     collections::BTreeMap,
@@ -534,6 +535,77 @@ fn health_says_browser_left(planes: &Planes) -> bool {
     said
 }
 
+/// A registry of a newer version, or a damaged one, doesn't say who has a
+/// browser, so nobody may conclude that the deleted Fonso has none.
+#[tokio::test]
+async fn registry_that_cannot_be_read_does_not_say_that_the_browser_is_gone() {
+    let home = Home::new().await;
+    let registry = home.0.join("browser/.ck-browser-profile-registry-v1.json");
+    let saved = fs::read(&registry).unwrap();
+    // Otherwise this file would still name the Fonso.
+    fs::remove_file(home.0.join("browser/signed-in-domains.json")).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    // The rest is removed. Only the second pass finds nothing else that names
+    // the Fonso.
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(health_says_browser_left(&planes));
+        assert!(planes.deleted_fonsos.has_something_left());
+    }
+    assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+
+    // A new start knows only that this Fonso is gone.
+    fs::write(&registry, &saved).unwrap();
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(health_says_browser_left(&planes));
+
+    fs::write(&registry, &saved).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    // What was read once in this start isn't doubted later.
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+}
+
+#[tokio::test]
+async fn registry_that_cannot_be_read_says_nothing_when_no_fonso_was_deleted() {
+    let home = Home::new().await;
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
+/// One permission can't be removed, so the browser wasn't tried, and whether
+/// there is one can't be read.
+#[tokio::test]
+async fn browser_may_be_left_when_neither_it_nor_a_permission_can_be_read() {
+    let home = Home::new().await;
+    fs::write(home.0.join("journal/email-rules.json"), "not a rule file").unwrap();
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    // Without the pass that usually calls this, which reads the registry too.
+    remove(&planes, GONE).await;
+    assert!(health_says_browser_left(&planes));
+}
+
 /// The browser is gone, but some of its folder is still on the disk.
 #[cfg(unix)]
 #[tokio::test]
@@ -611,6 +683,55 @@ async fn holder_that_died_does_not_keep_the_browser() {
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
     assert!(!health_says_browser_left(&planes));
+}
+
+/// The module was killed right after a launch had attached its browser to the
+/// profile's record. It hadn't written yet that it would start one, so none was
+/// started. While that holder lives, nothing is taken from it.
+#[cfg(all(windows, windows_agent_browser_reviewed))]
+#[tokio::test]
+async fn windows_holder_that_died_before_its_intent_does_not_keep_the_browser() {
+    for died in [true, false] {
+        let home = Home::new().await;
+        let others = home.all_of(OTHER);
+        let mut supervisor = crate::profile_custody::current_supervisor_generation().unwrap();
+        if died {
+            supervisor.start_time -= 1;
+        }
+        let root = home.0.join("browser");
+        let custody = root.join(".ck-browser-profile-custody");
+        // Makes the custody folder as production does.
+        drop(ProfileCustodyLocks::open_filesystem(&root).unwrap());
+        let mut locks = ProfileCustodyLocks::open(
+            &root,
+            supervisor,
+            crate::profile_custody::FilesystemProfileCustodyJournal::open(&custody).unwrap(),
+            crate::profile_custody::KernelSupervisorLiveness,
+        )
+        .unwrap();
+        let holder = locks.mint_holder().unwrap();
+        let ProfileCustodyAcquisition::Acquired(mut claim) = locks
+            .acquire(ProfileCustodyKey::durable(GONE), holder.clone())
+            .unwrap()
+        else {
+            panic!("the profile was already held")
+        };
+        let planes = home.start();
+        let attach = |registry: &crate::profile::ProfileRegistry| {
+            Ok(registry.attach_for_test(GONE, holder.as_str(), "attempt-one", supervisor))
+        };
+        let profiles = planes.management.with_existing_profiles(attach);
+        locks
+            .bind_profile_directory(&mut claim, &profiles.unwrap().unwrap())
+            .unwrap();
+        drop(locks);
+
+        sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+        assert_eq!(home.files_naming(GONE).is_empty(), died);
+        assert_eq!(health_says_browser_left(&planes), !died);
+        assert_eq!(home.all_of(OTHER), others);
+    }
 }
 
 #[tokio::test]
@@ -811,7 +932,10 @@ async fn a_running_session_loses_its_app_although_nothing_is_saved() {
     // approval itself still names the Fonso.
     planes.consent.forget_agent(AGENT).unwrap();
     assert!(planes.consent.agents_with_cards().is_empty());
-    assert_eq!(known_agents(&planes).await, [AGENT.to_owned()].into());
+    assert_eq!(
+        known_agents(&planes).await.agents,
+        [AGENT.to_owned()].into()
+    );
 
     let terminal = Arc::new(crate::TerminalArbiter::new(
         crate::computer_grants::tests::app_request(99),

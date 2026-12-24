@@ -43,7 +43,7 @@ const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
-mod display;
+pub(crate) mod display;
 mod keyboard;
 mod record;
 pub(crate) mod server;

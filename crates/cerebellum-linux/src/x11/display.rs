@@ -3,77 +3,94 @@
 use std::io;
 use std::path::Path;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
 use x11rb::reexports::x11rb_protocol::connect::Connect;
-use x11rb::reexports::x11rb_protocol::parse_display::{parse_display, ConnectAddress};
+use x11rb::reexports::x11rb_protocol::parse_display::{parse_display, ParsedDisplay};
 use x11rb::rust_connection::DefaultStream;
 
+use super::server::SOCKET_DIRECTORY;
 use super::{auth_cookie, MIT_COOKIE};
+use crate::bridge::PeerCredentials;
+use crate::session::{connect_peer, DisplayOwner};
 
 /// Connect to `display` with the cookie `authority` holds for it, complete the
-/// X11 connection set-up and disconnect.
+/// X11 connection set-up and disconnect. Returns the number of the display and
+/// who runs its server.
 ///
 /// An error means this account can't open the display. A plain connection
 /// wouldn't show that: every account may connect to the socket in
 /// `/tmp/.X11-unix`, and the server refuses only in its set-up reply. The caller
 /// bounds the wait, because a server may accept and then stay silent.
-pub async fn open_display(display: &str, authority: Option<&Path>) -> io::Result<()> {
+///
+/// `admit` sees who listens on the socket, before the cookie is sent.
+pub async fn open_display(
+    display: &str,
+    authority: Option<&Path>,
+    admit: &(dyn Fn(&PeerCredentials) -> Option<DisplayOwner> + Sync),
+) -> io::Result<(u16, DisplayOwner)> {
+    let parsed = parse_local(display)?;
+    let (stream, owner) = connect_local(parsed.display, admit).await?;
+    let stream = stream.into_std()?;
+    // An authority file lists each cookie under the family and host of its
+    // server. x11rb tells these two only while it wraps a stream, so it gets a
+    // duplicate that is dropped again.
+    let (_, (family, host)) = DefaultStream::from_unix_stream(stream.try_clone()?)?;
+    let stream = UnixStream::from_std(stream)?;
+    let cookie = match authority.map(Path::to_owned) {
+        // A home directory that hangs must not hold up the caller's limit.
+        Some(path) => {
+            tokio::task::spawn_blocking(move || auth_cookie(&path, family, &host, parsed.display))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        }
+        None => None,
+    };
+    set_up(stream, cookie, parsed.screen.into()).await?;
+    Ok((parsed.display, owner))
+}
+
+/// Parse the name of a display that has a socket on this computer. A display
+/// with a host name is refused: it is reached through a TCP port, and a port
+/// doesn't tell who listens. `DISPLAY=localhost:10.0` stays behind after its SSH
+/// login has ended, and any account can then listen on that port.
+pub(crate) fn parse_local(display: &str) -> io::Result<ParsedDisplay> {
     let parsed = parse_display(Some(display)).map_err(io::Error::other)?;
-    // The library adds the display number to TCP port 6000 without a check.
-    if parsed.display.checked_add(6000).is_none() {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    let mut failure = io::Error::from(io::ErrorKind::InvalidInput);
-    for address in parsed.connect_instruction() {
-        // Like an X11 client, take the first address that connects. Its answer
-        // counts, whatever another address would say.
-        let (stream, (family, host)) = match connect(&address).await {
-            Ok(connected) => connected,
-            Err(error) => {
-                failure = error;
-                continue;
-            }
-        };
-        let cookie = authority
-            .and_then(|path| auth_cookie(path, family, &host, parsed.display).ok())
-            .flatten();
-        return set_up(stream, cookie, parsed.screen.into()).await;
-    }
-    Err(failure)
-}
-
-trait Wire: AsyncRead + AsyncWrite + Send + Unpin {}
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> Wire for T {}
-
-type Connected = (
-    Box<dyn Wire>,
-    (x11rb::reexports::x11rb_protocol::xauth::Family, Vec<u8>),
-);
-
-/// The stream, and its peer as an authority file names it. x11rb tells the peer
-/// only while it wraps a stream, so it gets a duplicate that is dropped again.
-async fn connect(address: &ConnectAddress<'_>) -> io::Result<Connected> {
-    match address {
-        ConnectAddress::Socket(path) => {
-            let stream = UnixStream::connect(path).await?.into_std()?;
-            let (_, peer) = DefaultStream::from_unix_stream(stream.try_clone()?)?;
-            Ok((Box::new(UnixStream::from_std(stream)?), peer))
-        }
-        ConnectAddress::Hostname(host, port) => {
-            let stream = TcpStream::connect((*host, *port)).await?.into_std()?;
-            let (_, peer) = DefaultStream::from_tcp_stream(stream.try_clone()?)?;
-            Ok((Box::new(TcpStream::from_std(stream)?), peer))
-        }
-        _ => Err(io::ErrorKind::Unsupported.into()),
+    if parsed.host.starts_with('/') {
+        // Some X libraries take this as the path of the socket, others don't.
+        Err(io::ErrorKind::InvalidInput.into())
+    } else if parsed.host.is_empty() || parsed.protocol.as_deref() == Some("unix") {
+        Ok(parsed)
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
     }
 }
 
-async fn set_up(
-    mut stream: Box<dyn Wire>,
-    cookie: Option<Vec<u8>>,
-    screen: usize,
-) -> io::Result<()> {
+/// Connect to the socket a browser would use for this display number. Its X
+/// library tries the abstract name first, then the file. It would even go on to
+/// TCP port 6000 and up, where anyone may listen, but only without a socket, and
+/// then there is no display here.
+async fn connect_local(
+    number: u16,
+    admit: &(dyn Fn(&PeerCredentials) -> Option<DisplayOwner> + Sync),
+) -> io::Result<(UnixStream, DisplayOwner)> {
+    let file = format!("{SOCKET_DIRECTORY}/X{number}");
+    match connect_peer(Path::new(&format!("\0{file}")), admit).await {
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            connect_peer(Path::new(&file), admit).await
+        }
+        result => result,
+    }
+}
+
+async fn set_up(mut stream: UnixStream, cookie: Option<Vec<u8>>, screen: usize) -> io::Result<()> {
     let name = cookie
         .as_ref()
         .map_or_else(Vec::new, |_| MIT_COOKIE.to_vec());
@@ -102,6 +119,10 @@ mod tests {
     use std::time::Duration;
     use tokio::net::{TcpListener, UnixListener};
 
+    fn ours(_: &PeerCredentials) -> Option<DisplayOwner> {
+        Some(DisplayOwner::ThisAccount)
+    }
+
     const COOKIE: [u8; 16] = *b"0123456789abcdef";
 
     /// The smallest set-up reply that accepts a client and names one screen.
@@ -122,23 +143,12 @@ mod tests {
     }
 
     /// Answer one client as an X server does that admits only `COOKIE`.
-    async fn serve(mut client: impl AsyncRead + AsyncWrite + Unpin) {
+    async fn serve(mut client: UnixStream) {
         let mut request = vec![0; 1024];
         let read = client.read(&mut request).await.unwrap();
         let admitted = request[..read].windows(16).any(|part| part == COOKIE);
         let reply = if admitted { accepted() } else { refused() };
         client.write_all(&reply).await.unwrap();
-    }
-
-    /// A TCP listener and the display name that leads to it.
-    async fn tcp_display() -> (TcpListener, String) {
-        loop {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            if let Some(number) = port.checked_sub(6000) {
-                return (listener, format!("127.0.0.1:{number}.0"));
-            }
-        }
     }
 
     struct Scratch(PathBuf);
@@ -166,6 +176,39 @@ mod tests {
         }
     }
 
+    /// The listeners here never answer, so a display that was connected to by
+    /// mistake would wait forever.
+    async fn refused_at_once<T>(opening: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), opening)
+            .await
+            .expect("a server that must not be asked was asked")
+    }
+
+    /// A display number of this test alone, with its socket file.
+    struct LocalDisplay {
+        name: String,
+        file: PathBuf,
+    }
+
+    impl LocalDisplay {
+        fn new(case: u32) -> Self {
+            let number = 20_000 + 8 * (std::process::id() % 3_500) + case;
+            let _ = std::fs::DirBuilder::new()
+                .mode(0o1777)
+                .create(SOCKET_DIRECTORY);
+            let file = Path::new(SOCKET_DIRECTORY).join(format!("X{number}"));
+            let _ = std::fs::remove_file(&file);
+            let name = format!(":{number}");
+            Self { name, file }
+        }
+    }
+
+    impl Drop for LocalDisplay {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.file);
+        }
+    }
+
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
@@ -173,51 +216,109 @@ mod tests {
     }
 
     /// A display of another account accepts the connection and refuses the
-    /// set-up. Only the right cookie opens it, by socket and by host name.
+    /// set-up. Only the right cookie opens it.
     #[tokio::test]
     async fn only_an_accepted_set_up_opens_a_display() {
         let scratch = Scratch::new("setup");
-        let ours = scratch.authority("ours", &COOKIE);
+        let cookie = scratch.authority("ours", &COOKIE);
         let other = scratch.authority("other", b"fedcba9876543210");
 
-        let number = 20_000 + std::process::id() % 30_000;
-        let socket = Path::new(super::super::server::SOCKET_DIRECTORY).join(format!("X{number}"));
-        let _ = std::fs::DirBuilder::new()
-            .mode(0o1777)
-            .create(socket.parent().unwrap());
-        let _ = std::fs::remove_file(&socket);
-        let local = UnixListener::bind(&socket).unwrap();
-        let (tcp, forwarded) = tcp_display().await;
-        for (authority, opens) in [(None, false), (Some(&other), false), (Some(&ours), true)] {
+        let display = LocalDisplay::new(1);
+        let local = UnixListener::bind(&display.file).unwrap();
+        for (authority, opens) in [(None, false), (Some(&other), false), (Some(&cookie), true)] {
             let authority = authority.map(PathBuf::as_path);
-            let display = format!(":{number}");
-            let (opened, ()) = tokio::join!(open_display(&display, authority), async {
+            let (opened, ()) = tokio::join!(open_display(&display.name, authority, &ours), async {
                 serve(local.accept().await.unwrap().0).await;
             });
             assert_eq!(opened.is_ok(), opens, "{authority:?}: {opened:?}");
-            let (opened, ()) = tokio::join!(open_display(&forwarded, authority), async {
-                serve(tcp.accept().await.unwrap().0).await;
-            });
-            assert_eq!(opened.is_ok(), opens, "{authority:?}: {opened:?}");
         }
-        std::fs::remove_file(&socket).unwrap();
     }
 
     #[tokio::test]
     async fn a_display_without_a_server_or_a_usable_name_does_not_open() {
-        let (listener, stale) = tcp_display().await;
-        drop(listener);
-        for display in [stale.as_str(), "", ":", "nonsense", ":59536", ":0.x"] {
-            assert!(open_display(display, None).await.is_err(), "{display}");
+        let stale = LocalDisplay::new(4);
+        drop(UnixListener::bind(&stale.file).unwrap());
+        assert!(stale.file.exists());
+        for display in [stale.name.as_str(), "", ":", "nonsense", ":65536", ":0.x"] {
+            assert!(
+                open_display(display, None, &ours).await.is_err(),
+                "{display}"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_silent_server_leaves_the_wait_to_the_callers_limit() {
-        let (listener, display) = tcp_display().await;
+        let display = LocalDisplay::new(5);
+        let _listener = UnixListener::bind(&display.file).unwrap();
         let limit = Duration::from_millis(50);
-        let waited = tokio::time::timeout(limit, open_display(&display, None)).await;
+        let waited = tokio::time::timeout(limit, open_display(&display.name, None, &ours)).await;
         assert!(waited.is_err(), "{waited:?}");
-        drop(listener);
+    }
+
+    /// Another account can answer in place of a server that has ended. It must
+    /// not get the cookie either, so the refusal comes before anything is sent.
+    #[tokio::test]
+    async fn a_listener_of_another_account_is_refused_before_anything_is_sent() {
+        let scratch = Scratch::new("stranger");
+        let cookie = scratch.authority("ours", &COOKIE);
+        let display = LocalDisplay::new(2);
+        let listener = UnixListener::bind(&display.file).unwrap();
+        let opened = open_display(&display.name, Some(&cookie), &|_| None);
+        let (opened, sent) = tokio::join!(opened, async {
+            let mut sent = [0; 64];
+            let (mut client, _) = listener.accept().await.unwrap();
+            let read = client.read(&mut sent).await.unwrap();
+            sent[..read].to_vec()
+        });
+        assert_eq!(opened.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    /// The browser's X library takes the abstract name first, so a stranger
+    /// there counts although the socket file belongs to this account.
+    #[tokio::test]
+    async fn a_stranger_on_the_abstract_name_refuses_the_display() {
+        let display = LocalDisplay::new(3);
+        let abstract_name = format!("\0{}", display.file.display());
+        let _stranger = UnixListener::bind(abstract_name).unwrap();
+        let own = UnixListener::bind(&display.file).unwrap();
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let only_the_second = |peer: &PeerCredentials| {
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if first {
+                None
+            } else {
+                ours(peer)
+            }
+        };
+        let opened = refused_at_once(open_display(&display.name, None, &only_the_second)).await;
+        assert_eq!(opened.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let file = tokio::time::timeout(Duration::from_millis(50), own.accept()).await;
+        assert!(file.is_err(), "the socket file was tried");
+    }
+
+    /// Not for a host name, and not for a display number whose socket is
+    /// missing, where an X library would go on to the TCP port.
+    #[tokio::test]
+    async fn a_display_is_never_opened_through_tcp() {
+        let (listener, number) = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            if let Some(number) = port.checked_sub(6000) {
+                break (listener, number);
+            }
+        };
+        for display in [
+            format!(":{number}"),
+            format!("127.0.0.1:{number}.0"),
+            format!("localhost:{number}"),
+            format!("tcp/localhost:{number}"),
+        ] {
+            let opened = refused_at_once(open_display(&display, None, &ours)).await;
+            assert!(opened.is_err(), "{display}");
+        }
+        let connected = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(connected.is_err(), "a connection reached the TCP port");
     }
 }

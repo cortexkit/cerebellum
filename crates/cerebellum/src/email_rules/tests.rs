@@ -688,3 +688,63 @@ async fn commit(
         })
         .await?
 }
+
+/// The Fonso is deleted while its email is on its way, and its rules are still
+/// in the file.
+#[tokio::test]
+async fn an_allow_rule_that_is_still_there_sends_nothing_for_a_deleted_fonso() {
+    let disk = Disk::new();
+    let ended = crate::deleted_fonso::EndedAgents::default();
+    let store = disk.open().with_ended_agents(ended.clone());
+    let allowed = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+    let to = ["reader@example.org".to_owned()];
+    let drain = FirstDrain::default();
+    let covered = evaluate(&store, scope(&to), &drain).await;
+    assert!(matches!(covered.path, Path::Covered(_)));
+    let marked = store
+        .with_commit_rules(cutoff(), |rules| {
+            rules
+                .authorize(scope(&to), &covered, Some(&computer()), &drain)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+
+    ended.insert("agent-alf");
+
+    store
+        .with_commit_rules(cutoff(), |rules| {
+            assert!(matches!(
+                rules.authorize(scope(&to), &covered, Some(&computer()), &drain),
+                Err(Refusal::Withdrawn)
+            ));
+            // Asked again right before the email is handed over.
+            assert!(matches!(
+                rules.authorize_issue(scope(&to), &marked, Some(&computer())),
+                Err(Refusal::Withdrawn)
+            ));
+        })
+        .await
+        .unwrap();
+    let asks = evaluate(&store, scope(&to), &drain).await;
+    assert!(matches!(asks.path, Path::Review(_)));
+    assert_eq!(store.list_for_permissions(None).await.unwrap(), []);
+    // The removal must still find it.
+    assert_eq!(store.list(None).await.unwrap(), [allowed]);
+    assert_eq!(
+        store.agents_with_rules().await.unwrap(),
+        ["agent-alf".to_owned()].into()
+    );
+}
+
+#[tokio::test]
+async fn a_dont_allow_rule_of_a_deleted_fonso_still_refuses() {
+    let disk = Disk::new();
+    let ended = crate::deleted_fonso::EndedAgents::default();
+    let store = disk.open().with_ended_agents(ended.clone());
+    add(&store, &RecipientScope::Anyone {}, Effect::Block).await;
+    ended.insert("agent-alf");
+    let to = ["reader@example.org".to_owned()];
+    let refused = evaluate(&store, scope(&to), &FirstDrain::default()).await;
+    assert!(matches!(refused.path, Path::Blocked));
+}

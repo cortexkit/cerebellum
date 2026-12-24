@@ -60,6 +60,9 @@ pub(crate) struct InvocationGuard {
     cancel: Option<CancelHandle>,
     ending: OnceLock<&'static str>,
     changed: Arc<Notify>,
+    /// Asked at a launch's last step, which can't wait for the store.
+    #[cfg(any(windows, test))]
+    ended_agents: crate::deleted_fonso::EndedAgents,
 }
 
 impl InvocationGuard {
@@ -74,6 +77,7 @@ impl InvocationGuard {
         let reach = row
             .allowed_reach(&version.reach, version.acts)
             .ok_or(GuardRefusal::GrantChanged)?;
+        let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
         let guard = Arc::new(Self {
             store: Arc::clone(store),
             pair: Pair::from(row),
@@ -85,8 +89,9 @@ impl InvocationGuard {
             cancel,
             ending: OnceLock::new(),
             changed: Arc::new(Notify::new()),
+            #[cfg(any(windows, test))]
+            ended_agents: state.ended_agents(),
         });
-        let mut state = store.lock().map_err(|_| GuardRefusal::StoreUnavailable)?;
         state.invocations.retain(|_, signals| {
             signals.retain(|signal| signal.strong_count() != 0);
             !signals.is_empty()
@@ -167,12 +172,12 @@ impl InvocationGuard {
     /// grant store, never waits and never notifies. It refuses when a grant
     /// publication is in progress, has completed since `publication` was read
     /// or left the count poisoned, and when the invocation has ended, been
-    /// cancelled or passed its deadline. On success no publication can start
-    /// until the returned value is dropped.
+    /// cancelled or passed its deadline, and when its agent no longer exists.
+    /// On success no publication can start until the returned value is dropped.
     #[cfg(any(windows, test))]
     pub(crate) fn hold_final(&self, publication: u64) -> Option<impl Sized + '_> {
         let held = self.store.grants.exclude_writers(publication)?;
-        self.lifetime_open().then_some(held)
+        (self.lifetime_open() && !self.ended_agents.contains(&self.pair.agent_id)).then_some(held)
     }
 
     /// `check_lifetime` without recording or announcing a cancellation.
@@ -202,7 +207,8 @@ impl InvocationGuard {
 
     /// Run a nonblocking issue step against a grant already checked by
     /// `check_grant`. Mutations under the process lock advance the stamp, so
-    /// an unchanged stamp still identifies the row and reach we checked.
+    /// an unchanged stamp still identifies the row and reach we checked. The
+    /// agent can have been deleted since, before its row is removed.
     ///
     /// Another call may hold the store at this moment, only to read it, so this
     /// blocks the thread for up to `wait`. The caller must hold nothing that a
@@ -219,7 +225,7 @@ impl InvocationGuard {
             .grants
             .lock_within(wait)
             .ok_or(GuardRefusal::StoreUnavailable)?;
-        if state.stamp(&self.pair) != self.stamp || state.removal_owed(&self.pair.ability) {
+        if state.stamp(&self.pair) != self.stamp || !state.row_counts(&self.pair) {
             return Err(GuardRefusal::GrantChanged);
         }
         Ok(issue(&self.pair.agent_id))
@@ -250,9 +256,10 @@ impl AbilityGrants {
         step: impl FnOnce(bool) -> T,
     ) -> T {
         let state = self.lock();
-        let live = state.as_ref().is_ok_and(|state| {
-            state.stamp(&Pair::new(agent_id, ability)) == stamp && !state.removal_owed(ability)
-        });
+        let pair = Pair::new(agent_id, ability);
+        let live = state
+            .as_ref()
+            .is_ok_and(|state| state.stamp(&pair) == stamp && state.row_counts(&pair));
         step(live)
     }
 }

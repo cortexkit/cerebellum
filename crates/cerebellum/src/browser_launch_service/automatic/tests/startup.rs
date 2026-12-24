@@ -117,11 +117,11 @@ async fn a_sign_in_browser_that_ends_by_itself_says_so() {
     ResolutionWorkers::shared().wait_until_idle().await;
 }
 
-/// Both kinds of start get the chosen screen, and neither starts a browser
+/// Both kinds of start get the chosen screen and the switch that names it, and neither starts a browser
 /// without one.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn a_browser_is_started_only_on_a_screen_and_gets_its_variables() {
+async fn a_browser_is_started_only_on_a_screen_and_is_told_which() {
     let _serial = TESTS.lock().await;
     const NO_DESKTOP: &str = "This computer shows no desktop that the browser can open its windows on. Repeating the call won't help. Ask the person to sign in to a Linux desktop session on this computer first.";
     for shown in [true, false] {
@@ -138,14 +138,15 @@ async fn a_browser_is_started_only_on_a_screen_and_gets_its_variables() {
                 effects.releases.load(SeqCst) > 1
             })
             .await;
-        let environments = effects.environments.lock().unwrap().clone();
+        let requests = effects.requests.lock().unwrap().clone();
         if shown {
-            assert_eq!(environments.len(), 2);
-            for environment in environments {
+            assert_eq!(requests.len(), 2);
+            for (environment, arguments) in requests {
                 assert!(environment.contains(&("DISPLAY".into(), ":77".into())));
+                assert_eq!(arguments.last().unwrap(), "--ozone-platform=x11");
             }
         } else {
-            assert!(environments.is_empty());
+            assert!(requests.is_empty());
             assert_eq!(
                 reply,
                 json!({

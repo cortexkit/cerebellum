@@ -11,6 +11,13 @@
 //! The change time is there to catch a write whose write time was set back.
 //! Equal bytes, read while nobody can write to the file, answer that question
 //! directly, so a moved change time alone doesn't refuse a launch.
+//!
+//! This settles what is on the disk. Windows keeps a program's image in memory
+//! as long as something uses it, and starts the same file from that image, also
+//! when its bytes were changed and put back through a handle that stayed open.
+//! That takes an account which may write to the program while the person may
+//! not. It could as well replace the program for the next time that the person
+//! opens it, so a launch from here gives it nothing new.
 
 /// What a file system says about a file without reading its contents.
 pub(in crate::platform::windows) trait Stamp: Copy + Eq {

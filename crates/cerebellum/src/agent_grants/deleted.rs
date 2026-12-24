@@ -9,7 +9,8 @@ use super::{
 use crate::deleted_fonso::Counts;
 
 impl AgentGrants {
-    /// Every agent that a readable grant file names.
+    /// Every agent that a readable grant file names, those that no longer exist
+    /// included: their rows are still to be removed.
     pub(crate) fn agents_with_rows(&self) -> BTreeSet<String> {
         let mut agents = BTreeSet::new();
         if let Ok(stored) = self.state.lock().stored() {
@@ -58,10 +59,18 @@ impl AgentGrants {
         }
     }
 
-    /// Whether the agent's rows were removed because it no longer exists.
-    #[cfg(any(windows, test))]
+    /// Whether the agent no longer exists. A row it still has allows nothing,
+    /// whether or not its removal worked. [`Self::usable_row`] and
+    /// `live_grants`, through which every permission is found or checked again,
+    /// ask this. Only what writes or removes rows reads them without it.
     pub(crate) fn has_ended(&self, agent: &str) -> bool {
         self.ended.contains(agent)
+    }
+
+    /// The agent has ended, and nothing of it was removed yet.
+    #[cfg(test)]
+    pub(crate) fn end_for_test(&self, agent: &str) {
+        self.ended.insert(agent);
     }
 
     /// Whether `next` has a new row for an agent that no longer exists.

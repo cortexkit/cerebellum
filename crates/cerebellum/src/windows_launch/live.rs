@@ -1,6 +1,10 @@
 //! Compose verified launch, pinned profile custody and the live session owner.
 
-use std::{cell::Cell, path::PathBuf, sync::Arc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use cerebellum_core::identity::{AcceptedBindFacts, ControlOperationRefusal, SessionKind};
 use cerebellum_windows::identity::checked_path_forms;
@@ -24,9 +28,12 @@ use crate::{
     },
     profile::{
         DispatchCommitmentToken, InvocationToken, JournalReservationHandle, ProfileDisposition,
-        ProfileLifecycle, StampedBindContext,
+        ProfileLifecycle, ProfileRegistry, StampedBindContext,
     },
-    profile_custody::{current_supervisor_generation, with_lease_holder, ProfileCustodyKey},
+    profile_custody::{
+        current_supervisor_generation, with_lease_holder, HolderId, ProfileCustodyAcquisition,
+        ProfileCustodyKey, ProfileCustodyLockError, SupervisorGeneration,
+    },
     windows_launch::{
         discovery::DiscoveryError, launcher::ProfileLaunchInput, recovery::CustodyLocks,
         teardown::Released,
@@ -339,21 +346,14 @@ impl ProductionLaunchService {
                         holder,
                         |directory, old, supervisor, still_gone| {
                             capture_id.is_none()
-                                && journal.windows_pre_intent(old.as_str(), None)
-                                && directory.is_none_or(|directory| {
-                                    lifecycle
-                                        .recover_windows_attachment(
-                                            directory,
-                                            old.as_str(),
-                                            supervisor,
-                                            |attempt| {
-                                                journal
-                                                    .windows_pre_intent(old.as_str(), Some(attempt))
-                                            },
-                                            still_gone,
-                                        )
-                                        .is_ok()
-                                })
+                                && died_before_intent(
+                                    journal,
+                                    lifecycle.registry(),
+                                    directory,
+                                    old,
+                                    supervisor,
+                                    still_gone,
+                                )
                         },
                     )
                 },
@@ -390,6 +390,59 @@ impl ProductionLaunchService {
             capture: capture_id.is_some(),
         })
     }
+}
+
+/// Whether the dead holder `old` of a profile started no browser: the journal has
+/// no intent of it, and what it may have attached to the profile's record is
+/// exactly its own and is released now.
+fn died_before_intent(
+    journal: &Journal,
+    registry: &ProfileRegistry,
+    directory: Option<&Path>,
+    old: &HolderId,
+    supervisor: SupervisorGeneration,
+    still_gone: &dyn Fn() -> bool,
+) -> bool {
+    let before_intent = |attempt: Option<&str>| journal.windows_pre_intent(old.as_str(), attempt);
+    before_intent(None)
+        && directory.is_none_or(|directory| {
+            registry
+                .recover_windows_attachment(
+                    directory,
+                    old.as_str(),
+                    supervisor,
+                    |attempt| before_intent(Some(attempt)),
+                    still_gone,
+                )
+                .is_ok()
+        })
+}
+
+/// Take the profile of a Fonso that no longer exists from a holder that died
+/// after it attached its browser to the record and before it wrote its intent.
+/// A launch takes a profile with the same proof, but this Fonso never launches
+/// again. No launch service is needed, only the journal beside the profiles.
+pub(crate) fn take_from_holder_without_intent(
+    registry: &ProfileRegistry,
+    locks: &mut CustodyLocks,
+    project: &str,
+    holder: HolderId,
+) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+    super::writer::with_journal_beside(registry.root().canonical_path(), |journal| {
+        let settled = journal
+            .windows_has_unsettled_durable_profile(project)
+            .is_ok_and(|unsettled| !unsettled);
+        locks.acquire_windows_recovering(
+            ProfileCustodyKey::durable(project),
+            holder,
+            |directory, old, supervisor, still_gone| {
+                settled
+                    && directory.is_some()
+                    && died_before_intent(journal, registry, directory, old, supervisor, still_gone)
+            },
+        )
+    })
+    .unwrap_or(Err(ProfileCustodyLockError::SupervisorLivenessUnavailable))
 }
 
 fn retain_on_cleanup_failure(state: &LaunchState, outcome: BrowserLaunchOutcome) -> Value {

@@ -1,6 +1,7 @@
 //! Read-only logind and session-bus queries. No query starts a D-Bus service.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,7 +11,9 @@ use tokio::time::{timeout_at, Instant};
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
 use crate::atspi::{guarded_call, unique_owner, CallError};
+use crate::bridge::{read_peer_credentials, PeerCredentials};
 use crate::identity::IdentityReader;
+use crate::x11::display::parse_local;
 use crate::x11::server::{ServerPeer, SOCKET_DIRECTORY};
 use crate::x11::ProvenX11Server;
 
@@ -18,6 +21,10 @@ const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const A11Y: &str = "org.a11y.Bus";
+const SYSTEM_BUS: &str = "unix:path=/run/dbus/system_bus_socket";
+
+/// One entry of logind's `ListSessions`: id, account, account name, seat, path.
+type ListedSession = (String, u32, String, String, OwnedObjectPath);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionKind {
@@ -109,9 +116,7 @@ pub async fn resolve_with_logind(
     let system = desk_step!(
         "session::resolve",
         "connect system D-Bus",
-        connect("unix:path=/run/dbus/system_bus_socket")
-            .await
-            .map_err(|_| NoSupportedSession)
+        connect(SYSTEM_BUS).await.map_err(|_| NoSupportedSession)
     )?;
     // SAFETY: geteuid has no arguments and returns the caller's effective uid.
     let uid = unsafe { libc::geteuid() };
@@ -253,6 +258,63 @@ fn require_x11_peer_uid(peer_uid: u32, session_uid: u32) -> Result<(), SessionRe
         uid if uid == session_uid => Ok(()),
         _ => Err(NoSupportedSession),
     }
+}
+
+/// Who runs a display server that a browser may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayOwner {
+    ThisAccount,
+    /// Root can read everything of this account anyway, but it may run this
+    /// display for another account.
+    Root,
+}
+
+/// Who runs the display server at the other end of a socket, or `None` for
+/// another account than this one or root.
+pub fn display_owner(peer: &PeerCredentials) -> Option<DisplayOwner> {
+    if peer.uid == crate::bridge::read_effective_uid() {
+        Some(DisplayOwner::ThisAccount)
+    } else {
+        (peer.uid == 0).then_some(DisplayOwner::Root)
+    }
+}
+
+/// Connect to a display server's socket. `admit` sees who listens there before
+/// anything is sent, and `None` from it ends the connection. After a desktop has
+/// ended, any account can listen in its place, for example in `/tmp/.X11-unix`,
+/// which is open to everyone.
+pub async fn connect_peer(
+    socket: &Path,
+    admit: &(dyn Fn(&PeerCredentials) -> Option<DisplayOwner> + Sync),
+) -> std::io::Result<(tokio::net::UnixStream, DisplayOwner)> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    let owner = admit(&read_peer_credentials(stream.as_fd())?)
+        .ok_or(std::io::ErrorKind::PermissionDenied)?;
+    Ok((stream, owner))
+}
+
+/// The accounts of the logind sessions that have the display with this number on
+/// this computer. `None` when logind can't be reached or doesn't answer as
+/// expected. The caller bounds the wait.
+pub async fn accounts_of_display(number: u16) -> Option<Vec<u32>> {
+    accounts_of_display_on(&connect(SYSTEM_BUS).await.ok()?, number).await
+}
+
+async fn accounts_of_display_on(system: &Connection, number: u16) -> Option<Vec<u32>> {
+    let owner = unique_owner(system, LOGIN).await.ok()?;
+    let sessions: Vec<ListedSession> = logind(system, &owner, "ListSessions", &()).await.ok()?;
+    let mut accounts = Vec::new();
+    for (_, account, _, _, path) in sessions {
+        // A session that can't be read has probably ended since it was listed.
+        let display = session_property::<String>(system, &owner, &path, "Display").await;
+        // Logind may write `:0` where a program writes `:0.0`. A display with a
+        // host name is on another computer or behind an SSH login.
+        let display = display.ok().and_then(|display| parse_local(&display).ok());
+        if display.is_some_and(|display| display.display == number) {
+            accounts.push(account);
+        }
+    }
+    Some(accounts)
 }
 
 #[derive(Clone)]
@@ -412,7 +474,6 @@ async fn resolve_bound_on(
         "select caller's logind session",
         selected_session(system, &logind_owner, uid, pid).await
     )?;
-    type ListedSession = (String, u32, String, String, OwnedObjectPath);
     let sessions: Vec<ListedSession> = logind(system, &logind_owner, "ListSessions", &())
         .await
         .map_err(|_| NoSupportedSession)?;
@@ -657,7 +718,6 @@ mod tests {
     const SECOND: &str = "/org/freedesktop/login1/session/second";
     const USER: &str = "/org/freedesktop/login1/user/fixture";
     const CALLER: u32 = u32::MAX;
-    type Listed = (String, u32, String, String, OwnedObjectPath);
 
     const DAEMON: &str = "org.freedesktop.DBus";
     const SERVICE: &str = ":1.42";
@@ -671,6 +731,28 @@ mod tests {
             require_x11_peer_uid(0, 1001),
             Err(SessionRefusal::RootX11Server)
         );
+    }
+
+    #[test]
+    fn a_display_server_may_run_as_this_account_or_as_root_only() {
+        let own = crate::bridge::read_effective_uid();
+        let root = if own == 0 {
+            DisplayOwner::ThisAccount
+        } else {
+            DisplayOwner::Root
+        };
+        for (uid, expected) in [
+            (own, Some(DisplayOwner::ThisAccount)),
+            (0, Some(root)),
+            (own + 1, None),
+        ] {
+            let peer = PeerCredentials {
+                pid: 1,
+                uid,
+                gid: 0,
+            };
+            assert_eq!(display_owner(&peer), expected, "{uid}");
+        }
     }
 
     async fn reply_owner(fixture: &mut ReplyFixture, name: &str, sender: &str, owner: &str) {
@@ -855,6 +937,7 @@ mod tests {
 
     #[derive(Clone)]
     struct Seat {
+        account: u32,
         active: bool,
         state: &'static str,
         kind: &'static str,
@@ -899,12 +982,22 @@ mod tests {
             assert_eq!(uid, self.1);
             path(USER)
         }
-        fn list_sessions(&self) -> Vec<Listed> {
-            [FIRST, SECOND]
-                .into_iter()
-                .zip(["first", "second"])
-                .map(|(p, id)| (id.into(), self.1, "fixture".into(), "seat0".into(), path(p)))
-                .collect()
+        fn list_sessions(&self) -> Vec<ListedSession> {
+            let fixture = self.0.lock().unwrap();
+            [
+                (FIRST, "first", fixture.first.account),
+                (SECOND, "second", fixture.second.account),
+            ]
+            .map(|(p, id, account)| {
+                (
+                    id.into(),
+                    account,
+                    "fixture".into(),
+                    "seat0".into(),
+                    path(p),
+                )
+            })
+            .into()
         }
     }
 
@@ -970,6 +1063,78 @@ mod tests {
         }
     }
 
+    /// The accounts are named by the display's number, whichever way the session
+    /// writes it. A computer without logind gives no answer.
+    #[tokio::test]
+    async fn logind_names_the_accounts_that_have_a_display() {
+        const OURS: u32 = 1001;
+        const OTHERS: u32 = 1002;
+        let address = format!(
+            "unix:abstract=ck-display-accounts-{}-{}",
+            std::process::id(),
+            NEXT_BUS.fetch_add(1, Ordering::Relaxed)
+        );
+        let _bus = Bus::start(&address);
+        let connection = connect(&address).await.unwrap();
+        assert_eq!(accounts_of_display_on(&connection, 7).await, None);
+
+        let first = Seat {
+            account: OTHERS,
+            active: true,
+            state: "active",
+            kind: "x11",
+            display: ":7.0",
+            locked: Some(false),
+        };
+        let second = Seat {
+            account: OURS,
+            ..first.clone()
+        };
+        let state = Arc::new(Mutex::new(Fixture {
+            selected: None,
+            peer: None,
+            first,
+            second,
+            environment: vec![],
+        }));
+        let services = Builder::address(address.as_str())
+            .name(LOGIN)
+            .serve_at(LOGIN_PATH, Logind(state.clone(), OURS))
+            .serve_at(FIRST, LoginSession(state.clone(), |f| &f.first))
+            .serve_at(SECOND, LoginSession(state.clone(), |f| &f.second))
+            .build()
+            .await
+            .unwrap();
+        for (display, accounts) in [
+            (":7", vec![OTHERS, OURS]),
+            (":7.1", vec![OTHERS, OURS]),
+            // `startx` leaves the session without a display name.
+            ("", vec![OTHERS]),
+            (":70", vec![OTHERS]),
+            ("localhost:7.0", vec![OTHERS]),
+        ] {
+            state.lock().unwrap().second.display = display;
+            assert_eq!(
+                accounts_of_display_on(&connection, 7).await,
+                Some(accounts),
+                "{display}"
+            );
+        }
+        assert_eq!(accounts_of_display_on(&connection, 0).await, Some(vec![]));
+
+        // A session that ended after it was listed doesn't hide the others.
+        state.lock().unwrap().second.display = ":7";
+        services
+            .object_server()
+            .remove::<LoginSession, _>(FIRST)
+            .await
+            .unwrap();
+        assert_eq!(
+            accounts_of_display_on(&connection, 7).await,
+            Some(vec![OURS])
+        );
+    }
+
     #[tokio::test]
     async fn selects_and_revalidates_the_session_with_private_bus_doubles() {
         let prefix = format!(
@@ -1015,6 +1180,7 @@ mod tests {
             format!("DBUS_SESSION_BUS_ADDRESS={address}"),
         ];
         let first = Seat {
+            account: uid,
             active: true,
             state: "active",
             kind: "x11",
@@ -1260,6 +1426,7 @@ mod tests {
         {
             let mut f = state.lock().unwrap();
             f.second = Seat {
+                account: uid,
                 active: true,
                 state: "active",
                 kind: "wayland",

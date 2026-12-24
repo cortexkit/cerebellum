@@ -504,3 +504,40 @@ async fn reopening_the_same_grant_store_cannot_restore_timed_takeover() {
     reopened.set_takeover_timed(true);
     approve(&service, &reopened, &context, &target, &clock).await;
 }
+
+#[tokio::test]
+async fn a_deleted_fonso_loses_its_timed_takeover_before_it_is_removed() {
+    let service = CardService::new();
+    let context = context(TestCarrier::new(&service));
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let clock = FakeClock::new();
+    approve(&service, &grants, &context, &editor(), &clock).await;
+    let dispatch = grants
+        .require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &editor(),
+            "Example Editor".into(),
+            &context,
+            &CancelHandle::pending(),
+            &clock,
+        )
+        .await
+        .unwrap();
+    let approval = dispatch.into_timed_parts().1.unwrap();
+    let begins = || {
+        approval
+            .begin_posting(&grants, &clock, None, || ())
+            .is_some()
+    };
+    assert!(begins());
+
+    grants
+        .agent_grants()
+        .end_for_test(context.caller.holder.as_ref().unwrap().agent_id());
+
+    assert!(!begins(), "what is under way posts no more");
+    assert!(grants
+        .timed_takeover_rows(None, clock.suspend_inclusive_now(), |_| false)
+        .is_empty());
+}

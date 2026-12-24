@@ -22,13 +22,15 @@ use crate::browser_choice::resolution::TEST_LOCK as TESTS;
 const UNVERIFIED: &str = "executable_probe_failed";
 const SHORT_LAUNCH_BUDGET_MS: u64 = 10_000;
 
+type EnvironmentAndArguments = (Vec<(OsString, OsString)>, Vec<OsString>);
+
 #[derive(Default)]
 struct Effects {
     resolves: AtomicUsize,
     spawns: AtomicUsize,
     releases: AtomicUsize,
     acquisitions: Mutex<Vec<Acquisition>>,
-    environments: Mutex<Vec<Vec<(OsString, OsString)>>>,
+    requests: Mutex<Vec<EnvironmentAndArguments>>,
 }
 
 struct Acquisition {
@@ -122,10 +124,10 @@ impl VerifiedLauncher for FixtureExecutable {
         );
         self.effects.spawns.fetch_add(1, SeqCst);
         self.effects
-            .environments
+            .requests
             .lock()
             .unwrap()
-            .push(request.environment.clone());
+            .push((request.environment.clone(), request.arguments.clone()));
         let args = [
             OsString::from("-c"),
             OsString::from(self.script.unwrap_or(concat!(

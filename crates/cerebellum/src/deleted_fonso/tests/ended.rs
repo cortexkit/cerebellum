@@ -204,3 +204,195 @@ async fn fonso_that_lives_again_is_taken_out_when_asked_about_exactly_it() {
         add_rule(&planes, GONE, Effect::Allow).await.unwrap();
     }
 }
+
+/// The permissions that still allow this Fonso something, one store after the
+/// other. Whatever [`Home`] or the test itself saved for it is still there.
+async fn allowed(planes: &Planes, agent: &str) -> Vec<&'static str> {
+    use crate::{
+        agent_grants::{BrowserTarget, GrantDemand},
+        email_rules::matching::{Path, SendScope},
+    };
+    let management = &planes.management;
+    let grants = management.agent_grants();
+    let holder = GrantHolder::Head {
+        agent_id: agent.into(),
+    };
+    let website = GrantDemand::Browser {
+        target: BrowserTarget::AgentProfile,
+        origin: "https://example.com".into(),
+        severity: crate::authorization::Severity::new(1, false, false),
+        hazards: Default::default(),
+    };
+    let abilities = management.ability_grants.as_ref().unwrap();
+    let to = ["reader@example.org".to_owned()];
+    let email = management
+        .email_rules
+        .evaluate(
+            SendScope {
+                agent_id: agent,
+                mail_account_id: "mail-1",
+                sender: "personal@example.test",
+                recipients: &to,
+            },
+            || {
+                std::future::ready(email_rules::ComputerId::from_connected_devices_self(
+                    "0123456789abcdef0123456789abcdef".into(),
+                ))
+            },
+            &grants.revoke_drain,
+            tokio::time::Instant::now() + crate::test_support::HANG_GUARD,
+        )
+        .await
+        .unwrap();
+    let listed = grants.shown_rows(Some(agent), grants.now_ms()).unwrap();
+    [
+        (
+            "takeover",
+            grants.authorize(&holder, GrantDemand::Takeover).is_some(),
+        ),
+        ("website", grants.authorize(&holder, website).is_some()),
+        (
+            "app",
+            management.computer_grants().has_exact_standing_app_grant(
+                agent,
+                "com.example.notes",
+                "signed requirement",
+            ),
+        ),
+        (
+            "ability",
+            abilities.snapshot(agent, ABILITY).unwrap().row.is_some(),
+        ),
+        (
+            "listed ability",
+            !abilities.rows_for_agent(agent).unwrap().is_empty(),
+        ),
+        ("email", matches!(email.path, Path::Covered(_))),
+        ("listed permission", !listed.is_empty()),
+        (
+            "listed email rule",
+            !management
+                .email_rules
+                .list_for_permissions(Some(agent))
+                .await
+                .unwrap()
+                .is_empty(),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, allowed)| allowed.then_some(name))
+    .collect()
+}
+
+const ALL: [&str; 8] = [
+    "takeover",
+    "website",
+    "app",
+    "ability",
+    "listed ability",
+    "email",
+    "listed permission",
+    "listed email rule",
+];
+
+/// Adds what [`allowed`] needs beside the rows of [`Home`].
+async fn allow_more(planes: &Planes, agent: &str) {
+    use crate::agent_grants::{BrowserTarget, GrantSubject};
+    let grants = planes.management.agent_grants();
+    for (subject, target) in [
+        (GrantSubject::WholeComputer, None),
+        (
+            GrantSubject::Origin("https://example.com".into()),
+            Some(BrowserTarget::AgentProfile),
+        ),
+    ] {
+        let mut row: AgentGrant = serde_json::from_value(app_row(agent)).unwrap();
+        row.subject = subject;
+        row.browser_target = target;
+        row.max_level = 3;
+        row.team_id = None;
+        row.designated_requirement = None;
+        grants.upsert(row, grants.now_ms()).unwrap();
+    }
+    let rules = &planes.management.email_rules;
+    for rule in rules.list(Some(agent)).await.unwrap() {
+        if rule.effect == Effect::Block {
+            assert!(rules.revoke(&rule.rule_id).await.unwrap());
+        }
+    }
+}
+
+/// The computer stops after it is saved that the Fonso is gone and before the
+/// first of its rows goes.
+async fn stopped_before_the_removal() -> Home {
+    let home = Home::new().await;
+    let planes = home.start();
+    for agent in [GONE, OTHER] {
+        allow_more(&planes, agent).await;
+        assert_eq!(allowed(&planes, agent).await, ALL);
+    }
+    planes.deleted_fonsos.state().before_removal = Some(Box::new(|| panic!("the computer stops")));
+    let stopped =
+        tokio::spawn(async move { sweep(&planes, &Entorhinal::with_gone(false)).await }).await;
+    assert!(stopped.unwrap_err().is_panic());
+    home
+}
+
+#[tokio::test]
+async fn saved_permissions_of_a_deleted_fonso_allow_nothing_in_a_new_start() {
+    let home = stopped_before_the_removal().await;
+    let rows = home.all_of(GONE);
+    let others = home.all_of(OTHER);
+
+    // Agents and Projects hasn't been asked in this start.
+    let planes = home.start();
+    assert_eq!(allowed(&planes, GONE).await, Vec::<&str>::new());
+    assert_eq!(allowed(&planes, OTHER).await, ALL);
+    assert_eq!(home.all_of(GONE), rows);
+
+    // The removal finds the rows although they count no more.
+    assert!(known_agents(&planes).await.agents.contains(GONE));
+    assert!(planes
+        .management
+        .agent_grants()
+        .agents_with_rows()
+        .contains(GONE));
+    sweep(&planes, &Entorhinal::with_gone(false)).await;
+    assert_eq!(home.all_of(GONE), Vec::<String>::new());
+    assert_eq!(home.all_of(OTHER), others);
+}
+
+#[tokio::test]
+async fn saved_permissions_count_again_when_the_fonso_lives_after_all() {
+    let home = stopped_before_the_removal().await;
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    entorhinal.resolve(Answer::Reply(replies::live(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(allowed(&planes, GONE).await, ALL);
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
+/// A permission that an action has already chosen is asked about once more
+/// right before it is used.
+#[tokio::test]
+async fn permission_that_was_already_chosen_ends_with_the_fonso() {
+    use crate::agent_grants::{GrantDemand, GrantUse};
+    let home = Home::new().await;
+    let planes = home.start();
+    allow_more(&planes, GONE).await;
+    let grants = planes.management.agent_grants();
+    let holder = GrantHolder::Head {
+        agent_id: GONE.into(),
+    };
+    let chosen = [grants.authorize(&holder, GrantDemand::Takeover).unwrap()];
+    let proven = [chosen[0].prove_for_launch().unwrap()];
+    assert!(GrantUse::proven_rows_unexpired(&chosen, &proven));
+
+    planes.deleted_fonsos.agents().insert(GONE);
+
+    assert!(!chosen[0].is_live());
+    assert!(chosen[0].prove_for_launch().is_err());
+    assert!(!GrantUse::proven_rows_unexpired(&chosen, &proven));
+}

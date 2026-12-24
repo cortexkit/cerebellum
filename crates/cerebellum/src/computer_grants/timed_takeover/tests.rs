@@ -37,7 +37,7 @@ fn assert_remember_refuses(
     let (key, scope) = approval_key(&target, &context, &cancel).unwrap();
     let id = lock(&grants.state)
         .timed_takeover
-        .entry(key.clone(), now, grants.agent_grants.now_ms(), false, None)
+        .entry(key.clone(), &grants.takeover_reading(now), false, None)
         .unwrap()
         .id
         .clone();

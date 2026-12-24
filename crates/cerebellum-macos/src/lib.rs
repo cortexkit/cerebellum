@@ -62,6 +62,9 @@ mod accessibility;
 mod applications;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod ax_actions;
+// Pure Rust, so its tests run on every host.
+#[cfg(all(feature = "computer-use", any(target_os = "macos", test)))]
+mod ax_focus;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]
 mod ax_state;
 #[cfg(all(target_os = "macos", feature = "computer-use"))]

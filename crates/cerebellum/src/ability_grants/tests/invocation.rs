@@ -235,3 +235,36 @@ fn input_origins_and_expected_apps_must_match_the_bound_pick_and_target() {
         Err(CommitRefused::Guard(GuardRefusal::Ended("cancelled")))
     );
 }
+
+/// The agent is deleted while its ability works, and its row can't be removed
+/// yet.
+#[tokio::test(start_paused = true)]
+async fn a_row_that_is_still_there_allows_a_deleted_agent_nothing() {
+    let home = DataHome::new();
+    let ended = crate::deleted_fonso::EndedAgents::default();
+    let store = Arc::new(home.store(Some(MACHINE)).with_ended_agents(ended.clone()));
+    save(&store, row());
+    let guard = bind(&store, None, None);
+    let stamp = snapshot(&store).stamp;
+    let publication = guard.launch_publication().unwrap();
+    let live = || store.with_current_stamp(AGENT, ABILITY, stamp, |live| live);
+    assert!(live());
+    assert!(guard.hold_final(publication).is_some());
+    {
+        let mut waiting = Box::pin(guard.wait_for_refusal());
+        assert_waiting(waiting.as_mut()).await;
+        store.end_agent(AGENT).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), waiting)
+                .await
+                .unwrap(),
+            GuardRefusal::GrantChanged
+        );
+    }
+    assert!(!live());
+    assert!(guard.hold_final(publication).is_none());
+    assert_eq!(snapshot(&store).row, None);
+    assert_eq!(store.rows_for_agent(AGENT).unwrap(), []);
+    // The removal must still find it.
+    assert_eq!(store.agents_with_rows().unwrap(), [AGENT.to_owned()].into());
+}

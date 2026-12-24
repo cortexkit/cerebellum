@@ -291,10 +291,14 @@ impl AgentGrants {
         row.temporary_website() && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
     }
 
-    /// Whether `row` is current at wall time `now_ms`, apart from any
-    /// issuance the caller must check as well. This computer's temporary
-    /// website rows ignore the wall expiry; every other row keeps it.
+    /// Whether `row` is current at wall time `now_ms` and its agent still
+    /// exists, apart from any issuance the caller must check as well. This
+    /// computer's temporary website rows ignore the wall expiry; every other
+    /// row keeps it.
     pub(super) fn usable_row(&self, row: &AgentGrant, now_ms: u64) -> bool {
+        if self.has_ended(row.holder.agent_id()) {
+            return false;
+        }
         if self.temporary_here(row) {
             return true;
         }

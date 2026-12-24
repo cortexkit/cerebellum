@@ -117,6 +117,8 @@ pub(super) struct ProcessApproval {
     holder: GrantHolder,
     card_ref: String,
     code: Arc<dyn AppCode>,
+    /// Knows which agents no longer exist.
+    agents: Arc<crate::agent_grants::AgentGrants>,
 }
 
 impl ProcessApproval {
@@ -124,10 +126,16 @@ impl ProcessApproval {
         self.active.store(false, Ordering::Release);
     }
 
+    /// Whether it wasn't revoked and its agent still exists. Everything that
+    /// uses an approval asks this.
+    fn in_force(&self) -> bool {
+        self.active.load(Ordering::Acquire) && !self.agents.has_ended(self.holder.agent_id())
+    }
+
     fn is_live(&self) -> bool {
-        self.active.load(Ordering::Acquire)
+        self.in_force()
             && self.code.approved_process_alive(&(&self.process).into())
-            && self.active.load(Ordering::Acquire)
+            && self.in_force()
     }
 }
 
@@ -162,7 +170,7 @@ impl ProcessApprovalUse {
     /// approval is still in force, without asking the OS about the process.
     #[cfg(any(windows, test))]
     pub(crate) fn still_approved(&self) -> bool {
-        self.approval.active.load(Ordering::Acquire)
+        self.approval.in_force()
     }
 
     pub(super) fn card_ref(&self) -> &str {
@@ -284,6 +292,7 @@ impl ComputerGrants {
             holder: holder.clone(),
             card_ref: open.card_ref.clone(),
             code: code.clone(),
+            agents: Arc::clone(&self.agent_grants),
         });
         if let Some(previous) = state.process_approvals.insert(
             (
@@ -310,7 +319,10 @@ impl ComputerGrants {
             caller.conversation_key.clone(),
             process.bundle.clone(),
         ))?;
-        if caller.holder.as_ref() != Some(&approval.holder) || *process != approval.process {
+        if caller.holder.as_ref() != Some(&approval.holder)
+            || *process != approval.process
+            || !approval.in_force()
+        {
             return None;
         }
         Some(ProcessApprovalUse {

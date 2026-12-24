@@ -720,7 +720,8 @@ pub(super) fn ordinary_focus(
 /// The one element below the windows that carries its own focused flag, when
 /// the application reports none. A secure field among several flagged
 /// elements refuses, since which one receives the keystrokes cannot be
-/// told; several without a secure one leave nothing to confirm against.
+/// told, and so does a secure field that gave no answer about its focus.
+/// Several without a secure one leave nothing to confirm against.
 fn flagged_focus(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
@@ -752,8 +753,10 @@ fn flagged_focus(
         }
     }
     // An element that hides behind an unanswered question can be a password
-    // field that has the focus.
-    if flagged.is_empty() && (!read.is_complete() || read.limits_hit.focus) {
+    // field that has the focus. A marked element makes that unlikely, but not
+    // for a password field that is known to be there and gave no answer itself.
+    let unknown = flagged.is_empty() && (!read.is_complete() || read.limits_hit.focus);
+    if unknown || read.limits_hit.password_focus {
         return Err(FocusRefusal::Unreadable);
     }
     Ok(match flagged.len() {

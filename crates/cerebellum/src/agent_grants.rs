@@ -134,13 +134,15 @@ impl AgentGrant {
         self.card_ref.as_deref().filter(|_| !self.setting_issued())
     }
 
-    pub fn is_live(&self, now_ms: u64, machine_uuid: Option<&str>) -> bool {
+    fn is_live(&self, now_ms: u64, machine_uuid: Option<&str>) -> bool {
         machine_uuid == Some(self.machine_uuid.as_str()) && self.unexpired(now_ms)
     }
 
     /// App authority must still be checked against this requirement by the
     /// dispatcher. Old records without it can be inventoried but grant nothing.
-    pub fn is_usable(&self, now_ms: u64, machine_uuid: Option<&str>) -> bool {
+    /// The row can't know whether its agent still exists, so only
+    /// [`AgentGrants::usable_row`] may take this for a permission.
+    fn is_usable(&self, now_ms: u64, machine_uuid: Option<&str>) -> bool {
         self.is_live(now_ms, machine_uuid)
             && (!matches!(self.subject, GrantSubject::App(_))
                 || self
@@ -294,7 +296,8 @@ pub struct AgentGrants {
     pub(crate) revoke_drain: crate::grant_revokes::FirstDrain,
     /// The files from before `agent-grants.json`, beside it.
     legacy: Option<LegacyGrantStores>,
-    /// Agents that no longer exist. Taken after `state`; no row is added for them.
+    /// Agents that no longer exist. Taken after `state`; no row is added for
+    /// them, and a row they still have allows nothing.
     ended: crate::deleted_fonso::EndedAgents,
 }
 
@@ -350,7 +353,8 @@ impl AgentGrants {
         grants
     }
 
-    /// Save nothing for the agents in this set, which the caller can add to.
+    /// Save nothing for the agents in this set, which the caller can add to, and
+    /// let no saved row of theirs allow anything.
     pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
         self.ended = ended;
         self
@@ -386,6 +390,8 @@ impl AgentGrants {
         self.with_lease_clock(TestWebsiteClock::new())
     }
 
+    /// The rows that allow something now, for enforcement and for the lists a
+    /// person sees. A row whose agent no longer exists isn't among them.
     pub fn live_rows(
         &self,
         agent_id: Option<&str>,
@@ -414,7 +420,9 @@ impl AgentGrants {
             .grants
             .iter()
             .filter(|row| {
-                self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str()) && relevant(row)
+                self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+                    && !self.has_ended(row.holder.agent_id())
+                    && relevant(row)
             })
             .filter_map(|row| {
                 // A temporary website row lives exactly as long as its

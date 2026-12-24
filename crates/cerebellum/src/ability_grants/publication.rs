@@ -27,7 +27,8 @@ pub(super) struct ProcessState {
     removal_epochs: BTreeMap<String, u64>,
     removal_owed: BTreeMap<String, BTreeSet<String>>,
     catalog_commit: Option<String>,
-    /// Agents that no longer exist. No row is saved for them.
+    /// Agents that no longer exist. No row is saved for them, and a row they
+    /// still have allows nothing.
     ended: crate::deleted_fonso::EndedAgents,
     /// Pairs whose "off" notice is still owed because their withdrawal hasn't
     /// been confirmed, with the generation of the latest one. This is evidence
@@ -92,11 +93,26 @@ impl ProcessState {
         self.removal_owed.contains_key(ability)
     }
 
-    /// Refuse every later row of an agent that no longer exists, and drop its
-    /// open turn-on offers.
+    /// Whether a saved row for `pair` counts: no cleanup of its ability is owed,
+    /// and its agent still exists. Every check of a permission asks this.
+    pub(super) fn row_counts(&self, pair: &Pair) -> bool {
+        !self.removal_owed(&pair.ability) && !self.ended(&pair.agent_id)
+    }
+
+    /// From here on no row of this agent counts and none is saved for it,
+    /// because it no longer exists. Drops its open turn-on offers and lets its
+    /// running calls check their permission again.
     pub(super) fn end_agent(&mut self, agent: &str) {
         self.ended.insert(agent);
         self.offers.remove_agent(agent);
+        self.signal_invocations(|pair| pair.agent_id == agent);
+    }
+
+    /// The set of agents that no longer exist, for a check that can't wait for
+    /// this state.
+    #[cfg(any(windows, test))]
+    pub(super) fn ended_agents(&self) -> crate::deleted_fonso::EndedAgents {
+        self.ended.clone()
     }
 
     pub(super) fn ended(&self, agent: &str) -> bool {
