@@ -25,7 +25,7 @@ pub(super) const WEB_LEVELS: usize = 70;
 
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 26] = [
+pub(super) const ROWS: [&str; 27] = [
     "I.front",
     "I.type.front",
     "I.type.behind.first",
@@ -35,6 +35,7 @@ pub(super) const ROWS: [&str; 26] = [
     "I.type.tab.dialog",
     "I.type.password",
     "I.type.password.behind",
+    "I.type.window",
     "I.keys",
     "I.keys.behind",
     "I.keys.refused",
@@ -224,6 +225,34 @@ pub(super) fn password_problems(seen: &Seen<'_>, changes: usize, field: &str) ->
         "something_arrived",
     );
     common(&mut problems, seen);
+    problems
+}
+
+/// The app names only its window as the focus. Text is refused there, and a
+/// shortcut that makes no characters goes.
+pub(super) fn bare_window_problems(
+    typed: &Seen<'_>,
+    pressed: &Seen<'_>,
+    [characters, shortcuts]: [usize; 2],
+) -> Problems {
+    let mut problems = Problems::new();
+    check(
+        &mut problems,
+        typed.reply["outcome"] != "completed" && typed.reply["effect_status"] == "not_dispatched",
+        "text_not_refused",
+    );
+    check(&mut problems, characters == 0, "something_arrived");
+    check(
+        &mut problems,
+        matches!(
+            pressed.reply["outcome"].as_str(),
+            Some("completed" | "delivery_unconfirmed")
+        ),
+        "shortcut_refused",
+    );
+    check(&mut problems, shortcuts == 1, "shortcut_did_not_arrive");
+    common(&mut problems, typed);
+    common(&mut problems, pressed);
     problems
 }
 

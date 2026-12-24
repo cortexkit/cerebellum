@@ -13,7 +13,8 @@ use std::{cell::Cell, io, ptr::null};
 
 pub(in super::super) const MODE: &str = "--fixture-input";
 
-/// Empty both fields and give one of them the focus: 1 for the password field.
+/// Empty both fields and say what gets the focus: 1 for the password field, 2 for
+/// the frame itself, as in an app that draws its own fields.
 const RESET: u32 = 0x8010;
 /// The window in front hands the front to window `w` of process `l`. Windows
 /// lets only the program in front give it away.
@@ -38,8 +39,15 @@ const OWN_ROW: i32 = 20;
 const ROWS: usize = 200;
 const OWN_OFFSET: &str = "CerebellumDeskInputOffset";
 const PASSWORD_CHANGES: &str = "CerebellumDeskInputPassword";
+/// How many characters and shortcuts the frame itself got.
+const FRAME_CHARACTERS: &str = "CerebellumDeskInputCharacters";
+const FRAME_SHORTCUTS: &str = "CerebellumDeskInputShortcuts";
+/// The focus stays with the frame.
+const NO_FIELD: i32 = 0;
 
 const WM_SETFOCUS: u32 = 0x0007;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
 const WM_GETTEXTLENGTH: u32 = 0x000E;
@@ -72,6 +80,7 @@ struct Paint {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetFocus(window: Hwnd) -> Hwnd;
+    fn GetKeyState(key: i32) -> i16;
     fn IsDialogMessageW(dialog: Hwnd, message: *const super::Message) -> i32;
     fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
     fn SetWindowLongW(window: Hwnd, index: i32, value: i32) -> i32;
@@ -104,7 +113,12 @@ pub(super) fn start(frame: Hwnd) -> io::Result<()> {
     if fixture_title(frame) != Some(FIRST.into()) {
         return Ok(());
     }
-    for property in [OWN_OFFSET, PASSWORD_CHANGES] {
+    for property in [
+        OWN_OFFSET,
+        PASSWORD_CHANGES,
+        FRAME_CHARACTERS,
+        FRAME_SHORTCUTS,
+    ] {
         if !set_window_count(frame, property, 0) {
             return Err(io::Error::last_os_error());
         }
@@ -190,7 +204,11 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
     unsafe {
         match message {
             RESET => {
-                FOCUS.set(if w == 1 { PASSWORD } else { EDIT });
+                FOCUS.set(match w {
+                    1 => PASSWORD,
+                    2 => NO_FIELD,
+                    _ => EDIT,
+                });
                 for field in [EDIT, PASSWORD] {
                     SendMessageW(
                         GetDlgItem(window, field),
@@ -200,7 +218,10 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
                     );
                 }
                 if foreground_window_number() == Some(window as usize as u32) {
-                    SetFocus(GetDlgItem(window, FOCUS.get()));
+                    SetFocus(match FOCUS.get() {
+                        NO_FIELD => window,
+                        field => GetDlgItem(window, field),
+                    });
                 }
                 Some(1)
             }
@@ -216,8 +237,17 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
             )),
             // Windows gives the focus to the frame when it comes forward, and
             // typing needs a field that has it.
-            WM_SETFOCUS => {
+            WM_SETFOCUS if FOCUS.get() != NO_FIELD => {
                 SetFocus(GetDlgItem(window, FOCUS.get()));
+                Some(0)
+            }
+            // Control makes a control character of a letter, below the space.
+            WM_CHAR if w >= 0x20 => {
+                increment(window, FRAME_CHARACTERS);
+                Some(0)
+            }
+            WM_KEYDOWN if w == 0x53 && GetKeyState(0x11) < 0 => {
+                increment(window, FRAME_SHORTCUTS);
                 Some(0)
             }
             WM_MOUSEWHEEL => {
@@ -245,7 +275,12 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
                 Some(0)
             }
             WM_NCDESTROY => {
-                for property in [OWN_OFFSET, PASSWORD_CHANGES] {
+                for property in [
+                    OWN_OFFSET,
+                    PASSWORD_CHANGES,
+                    FRAME_CHARACTERS,
+                    FRAME_SHORTCUTS,
+                ] {
                     RemovePropW(window, wide(property).as_ptr());
                 }
                 None
@@ -300,6 +335,20 @@ impl Surface {
             0,
         )
         .map(|_| ())
+    }
+
+    /// Take the focus away from every field, so that the frame itself has it.
+    pub(in super::super) fn focus_frame(self, owner: &Process) -> io::Result<()> {
+        ask(owner, self.0 as usize as Hwnd, RESET, 2, 0).map(|_| ())
+    }
+
+    /// How many characters, and how many Control+S, the frame itself got.
+    pub(in super::super) fn frame_input(self) -> io::Result<[usize; 2]> {
+        let count = |property| {
+            window_count(self.0 as usize as Hwnd, property)
+                .ok_or_else(|| io::Error::other("the frame's count is gone"))
+        };
+        Ok([count(FRAME_CHARACTERS)?, count(FRAME_SHORTCUTS)?])
     }
 
     pub(in super::super) fn dialog_keys(self, owner: &Process, on: bool) -> io::Result<()> {

@@ -346,6 +346,7 @@ impl Desk<'_> {
         self.tab("I.type.tab.dialog", true).await?;
         self.password("I.type.password", false).await?;
         self.password("I.type.password.behind", true).await?;
+        self.bare_window().await?;
         self.keys("I.keys", false).await?;
         self.keys("I.keys.behind", true).await?;
         self.blocked_chord().await?;
@@ -562,6 +563,34 @@ impl Desk<'_> {
         );
         self.window.reset(&self.child, false)?;
         self.row(id, &problems, format!("behind={behind} {detail}"))
+    }
+
+    /// Type into an app that draws its own fields and tells Windows nothing about
+    /// them, then press a shortcut there.
+    async fn bare_window(&mut self) -> Result<()> {
+        self.window.focus_frame(&self.child)?;
+        self.place_and_read(false).await?;
+        let focus = self.native_focus();
+        let before = self.window.frame_input()?;
+        let args = json!({"target": self.target, "text": SENTENCE});
+        let typed = self.call("computer.type", args, true).await?;
+        let args = json!({"target": self.target, "keys": ["control", "s"]});
+        let pressed = self.call("computer.keys", args, true).await?;
+        tokio::time::sleep(QUIET).await;
+        let after = self.window.frame_input()?;
+        let arrived = [0, 1].map(|index| after[index].saturating_sub(before[index]));
+        let problems = rules::bare_window_problems(&typed.seen(), &pressed.seen(), arrived);
+        self.window.reset(&self.child, false)?;
+        self.row(
+            "I.type.window",
+            &problems,
+            format!(
+                "characters_and_shortcuts={arrived:?} {focus} remedy={} typed=[{}] pressed=[{}]",
+                typed.reply["remedy"],
+                typed.describe(),
+                pressed.describe()
+            ),
+        )
     }
 
     async fn keys(&mut self, id: &str, behind: bool) -> Result<()> {
