@@ -132,6 +132,7 @@ struct Provider {
     focus: Cell<Option<FakeElement>>,
     next_focus: Option<FakeElement>,
     descendant: FakeElement,
+    takes_text: bool,
     binding_reads: Cell<usize>,
     binding_lost_at: Option<usize>,
     /// The element whose place in the window can't be proven, and why.
@@ -148,6 +149,7 @@ impl Provider {
             focus: Cell::new(focus.into()),
             next_focus: next_focus.into(),
             descendant,
+            takes_text: false,
             binding_reads: Cell::new(0),
             binding_lost_at: None,
             lookup: None,
@@ -215,6 +217,14 @@ impl FocusScope for Provider {
 
     fn same(&self, left: &Self::Ref, right: &Self::Ref) -> ReadResult<bool> {
         Ok(left.runtime_id == right.runtime_id)
+    }
+
+    fn content_window(&self) -> u32 {
+        HWND
+    }
+
+    fn takes_text(&self, _: &Self::Ref) -> ReadResult<bool> {
+        Ok(self.takes_text)
     }
 
     fn focused_binding(&self, hwnd: u32) -> ReadResult<()> {
@@ -735,4 +745,29 @@ fn the_field_with_the_focus_is_found_without_a_search() {
     assert!(!found(Provider::new(NATIVE, None, VIRTUAL)));
     // The same field, but no longer in this window.
     assert!(!found(Provider::new(VIRTUAL, None, OUTSIDE)));
+}
+
+#[test]
+fn a_window_that_says_nothing_of_its_fields_is_no_field() {
+    let mut provider = Provider::new(NATIVE, None, VIRTUAL);
+    // The bound window, and the window inside it that a Store app draws in.
+    let content = FakeElement {
+        runtime_id: 9,
+        ..NATIVE
+    };
+    // A native field has a window of its own, and any other field has none.
+    let field = FakeElement {
+        native: Some(HWND + 1),
+        runtime_id: 9,
+        ..VIRTUAL
+    };
+    for (takes_text, bare) in [(false, true), (true, false)] {
+        provider.takes_text = takes_text;
+        for window in [NATIVE, content] {
+            assert_eq!(is_bare_window(&provider, &window), Ok(bare));
+        }
+        for field in [VIRTUAL, field] {
+            assert_eq!(is_bare_window(&provider, &field), Ok(false));
+        }
+    }
 }

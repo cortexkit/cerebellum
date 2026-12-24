@@ -223,6 +223,15 @@ pub(super) struct InputFocus {
     pub caret: Option<(usize, usize)>,
 }
 
+/// What a read of the focus is for.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FocusRead {
+    /// Read where the caret is, in a text of at most this many UTF-16 units.
+    pub caret_limit: Option<u32>,
+    /// The input can enter text, so it needs a field that says what it is.
+    pub enters_text: bool,
+}
+
 /// Resolve live Windows UI Automation focus inside the bound HWND. A
 /// protected or unclassifiable element never supplies document text.
 pub(super) fn input_focus(
@@ -230,7 +239,7 @@ pub(super) fn input_focus(
     generation: u64,
     hwnd: u32,
     proof: FrameProof,
-    caret_limit: Option<u32>,
+    read: FocusRead,
     end: Instant,
 ) -> ReadResult<InputFocus> {
     operation(pid, generation, end, move |uia, process| {
@@ -242,7 +251,11 @@ pub(super) fn input_focus(
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
         let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
         let (found, element) = scope.focus_for_input(native.focus.ok_or(ReadError::Unreadable)?)?;
-        let caret = scope.input_selection(&found, caret_limit)?;
+        if read.enters_text && uia::is_bare_window(&scope, &found)? {
+            cerebellum_windows::desk_note!("uia.focus.route", "bare_window=true");
+            return Err(ReadError::Unreadable);
+        }
+        let caret = scope.input_selection(&found, read.caret_limit)?;
         scope.confirm()?;
         if cerebellum_windows::gui_thread_windows(thread)
             .is_ok_and(|current| current.focus == native.focus && current.active == native.active)

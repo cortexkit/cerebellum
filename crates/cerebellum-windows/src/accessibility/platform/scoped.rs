@@ -378,6 +378,15 @@ impl ScopedUia {
         })
     }
 
+    pub fn takes_text(&self, element: &UiaElementRef) -> Result<bool, Failure> {
+        for id in [UIA_TextPatternId, UIA_ValuePatternId] {
+            if self.pattern(element, id, None)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The raw current ValuePattern string. Callers classify the element before using this getter.
     pub fn current_value(&self, element: &UiaElementRef) -> Result<Option<String>, Failure> {
         let Some(value) = self.pattern(element, UIA_ValuePatternId, Some(&IID_VALUE))? else {

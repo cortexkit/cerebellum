@@ -10,7 +10,7 @@ use crate::platform::process_event::{
     HeldStateDisposition, ProcessEventRefusal, SequencePostFailure,
 };
 use crate::platform::synthetic::{SyntheticAction, SyntheticKey, SyntheticKeyModifiers};
-use crate::platform::windows::app_state::{input_focus, InputFocus, ReadError};
+use crate::platform::windows::app_state::{input_focus, FocusRead, InputFocus, ReadError};
 use crate::platform::windows::front_focus::{self, known_field, wait_for_focus, FrontedApp};
 use crate::platform::windows::held_keys::{
     held_after_batch, release_late, release_until_up, SessionKeys, UnlockLooks,
@@ -454,21 +454,60 @@ pub fn desk_leave_down(action: &SyntheticAction) -> bool {
         && post_own(|| post_input(process_input_tag() as usize, &downs)) == downs.len()
 }
 
-fn read_focus(target: &Binding, text: bool, end: Instant) -> Result<InputFocus, &'static str> {
+/// What the focus is read for before input.
+#[derive(Clone, Copy, Debug)]
+struct FocusNeed {
+    /// Where the caret is.
+    caret: bool,
+    /// See [`FocusRead::enters_text`].
+    enters_text: bool,
+}
+
+/// Only that something in the window has the focus, and that it isn't a password
+/// field.
+const ANY_FOCUS: FocusNeed = FocusNeed {
+    caret: false,
+    enters_text: false,
+};
+
+/// Whether a piece can put characters into a field.
+fn enters_text(piece: &Piece) -> bool {
+    const V: u16 = 0x56;
+    if piece.text.is_some() {
+        return true;
+    }
+    let Some(chord) = hot_key(&piece.events) else {
+        return true;
+    };
+    match (chord.control, chord.alt) {
+        // Windows sees AltGr as Control and Alt, and it makes characters.
+        (false, false) | (true, true) => {
+            matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F)
+        }
+        (true, false) => chord.key == V,
+        (false, true) => false,
+    }
+}
+
+fn read_focus(target: &Binding, need: FocusNeed, end: Instant) -> Result<InputFocus, &'static str> {
     let _began = Instant::now();
     let focus = input_focus(
         target.pid(),
         target.target_start,
         target.number,
         target.proof.clone(),
-        text.then_some(WINDOWS_CARET_READ_MAX_UTF16),
+        FocusRead {
+            caret_limit: need.caret.then_some(WINDOWS_CARET_READ_MAX_UTF16),
+            enters_text: need.enters_text,
+        },
         end,
     );
     cerebellum_windows::desk_note!(
         "input_focus.read",
-        "took={:?} left={:?} with_caret={text} error={:?}",
+        "took={:?} left={:?} with_caret={} error={:?}",
         _began.elapsed(),
         end.saturating_duration_since(Instant::now()),
+        need.caret,
         focus.as_ref().err()
     );
     focus.map_err(|error| match error {
@@ -504,9 +543,16 @@ impl Plan {
         self.pieces.len()
     }
 
+    fn need(&self) -> FocusNeed {
+        FocusNeed {
+            caret: self.text,
+            enters_text: self.pieces.iter().any(enters_text),
+        }
+    }
+
     /// Aim at the element that has the focus now.
     fn aim(self, target: &Binding, end: Instant) -> Result<Sequence, &'static str> {
-        let focus = read_focus(target, self.text, end)?;
+        let focus = read_focus(target, self.need(), end)?;
         self.aimed_at(focus)
     }
 
@@ -618,7 +664,7 @@ impl Input {
             target,
             observer,
             bound: &bound,
-            text: self.waiting.as_ref().is_some_and(|plan| plan.text),
+            need: self.waiting.as_ref().map_or(ANY_FOCUS, Plan::need),
             #[cfg(all(feature = "desk-probe", debug_assertions))]
             desk: DeskLooks::default(),
         };
@@ -646,7 +692,7 @@ struct InFront<'a> {
     target: &'a Binding,
     observer: &'a NativeObserver,
     bound: &'a PostBound<'a>,
-    text: bool,
+    need: FocusNeed,
     #[cfg(all(feature = "desk-probe", debug_assertions))]
     desk: DeskLooks,
 }
@@ -740,7 +786,7 @@ impl FrontedApp for InFront<'_> {
         focus
     }
     fn read(&self) -> Result<(ElementHandle, InputFocus), &'static str> {
-        let focus = read_focus(self.target, self.text, self.bound.end)?;
+        let focus = read_focus(self.target, self.need, self.bound.end)?;
         Ok((focus.element.clone(), focus))
     }
 }
@@ -749,9 +795,12 @@ impl Sequence {
     fn read_same_focus(
         &self,
         desk: &impl PieceDesk,
-        text: bool,
+        caret: bool,
     ) -> Result<InputFocus, &'static str> {
-        let focus = desk.read_focus(text)?;
+        let focus = desk.read_focus(FocusNeed {
+            caret,
+            enters_text: self.pieces.iter().any(enters_text),
+        })?;
         if !self.focus.element.same_element(focus.element.as_ref()) {
             return Err("focus_changed");
         }
@@ -760,7 +809,9 @@ impl Sequence {
 }
 
 pub(super) fn query(target: &Binding, end: Instant) -> bool {
-    target.is_foreground(end) && read_focus(target, false, end).is_ok() && target.is_foreground(end)
+    target.is_foreground(end)
+        && read_focus(target, ANY_FOCUS, end).is_ok()
+        && target.is_foreground(end)
 }
 
 #[derive(Clone, Copy)]
@@ -811,7 +862,7 @@ trait PieceDesk {
     /// rights than we have.
     fn recipient(&self) -> Result<(), &'static str>;
     /// The focused element, with its caret when `text` is to follow.
-    fn read_focus(&self, text: bool) -> Result<InputFocus, &'static str>;
+    fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str>;
     fn person(&self) -> bool;
     fn touched(&self) -> bool;
     fn held(&self) -> bool;
@@ -847,8 +898,8 @@ impl PieceDesk for NativeDesk<'_> {
     fn recipient(&self) -> Result<(), &'static str> {
         recipient(self.target, self.bound.deadline)
     }
-    fn read_focus(&self, text: bool) -> Result<InputFocus, &'static str> {
-        read_focus(self.target, text, self.bound.end)
+    fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str> {
+        read_focus(self.target, need, self.bound.end)
     }
     fn person(&self) -> bool {
         self.observer.person()
