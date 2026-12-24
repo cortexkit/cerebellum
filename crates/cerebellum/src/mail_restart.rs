@@ -877,13 +877,18 @@ impl Running {
         let duty = &asked.duty;
         let mut somebody_there = None;
         loop {
+            // In this order: if Mail ended because another restart asked it, that
+            // restart is still under way behind this look, or it has counted its
+            // event.
+            let ended = !mail.runs(&duty.process);
+            let another = self.restarts.state().running.is_some();
             if self.restarts.events.load(Ordering::Acquire) != asked.number {
                 return Late::AskedAgain;
             }
             // A restart that is under way may be about to ask the same Mail. If it
             // does, it also waits for its end.
-            if self.restarts.state().running.is_none() {
-                if !mail.runs(&duty.process) {
+            if !another {
+                if ended {
                     return Late::Ended;
                 }
                 let ago = asked.ago(mail);
