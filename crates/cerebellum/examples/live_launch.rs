@@ -756,7 +756,7 @@ fn browser_identity(path: &Path) -> Result<String, String> {
     {
         let probe_profile = browser_probe_profile_path();
         let crash_dumps_directory = probe_profile.join("crash-dumps");
-        let arguments = cerebellum::browser_launch_service::browser_launch_arguments(
+        let mut arguments = cerebellum::browser_launch_service::browser_launch_arguments(
             &probe_profile,
             &crash_dumps_directory,
         );
@@ -765,6 +765,7 @@ fn browser_identity(path: &Path) -> Result<String, String> {
         // browser with no display -- a process the real launch never runs.
         let screen = cerebellum::browser_launch_service::BrowserScreen::read(None)
             .ok_or("no desktop that this account can open")?;
+        arguments.push(screen.argument());
         let environment =
             cerebellum::browser_launch_service::browser_launch_environment(&probe_profile, &screen);
         let result = (|| {

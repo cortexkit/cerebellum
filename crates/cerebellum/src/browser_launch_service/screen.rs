@@ -12,15 +12,24 @@
 //!
 //! A variable that is set proves nothing. Some computers preset `DISPLAY=:0`
 //! for every login, also where that display belongs to another account or
-//! doesn't exist. Only a screen that this account can open counts.
+//! doesn't exist. Only a screen that this account can open counts, and only if
+//! its server runs as this account or as root: whoever runs the server sees the
+//! browser's signed-in pages and can send it keys and clicks.
+//!
+//! The browser connects again by itself, so another account could still take the
+//! socket's place in between, but only if the real server ends at that moment.
 
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::session::{user_manager_environment, Environment};
+use cerebellum_linux::bridge::PeerCredentials;
+use cerebellum_linux::session::{
+    connect_peer, own_or_root_peer, user_manager_environment, Environment,
+};
 use serde_json::{json, Value};
+use tokio::time::timeout_at;
 
 /// The limit for reading the manager's environment and opening its screen, and
 /// again for opening the screen of this process's own environment. These are
@@ -51,12 +60,18 @@ pub(super) fn no_desktop_refusal() -> Value {
     })
 }
 
-/// A screen this account could open: the variables that lead a browser to it,
-/// all from one environment.
+/// Sees who runs a display server, before anything is sent to it.
+type AdmitPeer<'a> = &'a (dyn Fn(&PeerCredentials) -> bool + Sync);
+
+type Variables = Vec<(OsString, OsString)>;
+
+/// The display server this account could open and the browser must use, with the
+/// variables that lead to it, all from one environment.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserScreen {
-    variables: Vec<(OsString, OsString)>,
+    argument: &'static str,
+    variables: Variables,
 }
 
 impl BrowserScreen {
@@ -67,80 +82,130 @@ impl BrowserScreen {
             call_deadline,
             user_manager_environment(),
             std::env::vars_os(),
+            &own_or_root_peer,
         )
+    }
+
+    /// The browser argument that names the display server. Without it, the
+    /// browser could pick another one than the one that was opened here. The
+    /// start scripts of Google Chrome and Debian's Chromium pass the caller's
+    /// arguments last, and Chromium takes the last value of a switch, so this
+    /// one wins over a switch from the computer's own configuration.
+    pub fn argument(&self) -> OsString {
+        self.argument.into()
     }
 
     fn choose(
         call_deadline: Option<Instant>,
         manager: impl Future<Output = Option<Environment>> + Send,
         own: impl IntoIterator<Item = (OsString, OsString)>,
+        admit: AdmitPeer<'_>,
     ) -> Option<Self> {
-        within_limit(call_deadline, async {
-            let manager = manager.await?.into_iter();
-            Self::from_environment(manager.map(|(name, value)| (name.into(), value.into())))
-                .opened()
-                .await
-        })
-        .or_else(|| within_limit(call_deadline, Self::from_environment(own).opened()))
-    }
-
-    fn from_environment(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
-        let mut environment = environment
-            .into_iter()
-            .collect::<std::collections::HashMap<_, _>>();
-        Self {
-            variables: SCREEN_VARIABLES
+        let own = screen_variables(own);
+        within_limit(call_deadline, |deadline| async move {
+            let manager = timeout_at(deadline, manager).await.ok()??;
+            let manager = manager
                 .into_iter()
-                .filter_map(|name| environment.remove_entry(OsStr::new(name)))
-                .collect(),
-        }
+                .map(|(name, value)| (name.into(), value.into()));
+            // The manager keeps `DISPLAY=localhost:10.0` after the SSH login
+            // behind it has ended. Any account can then listen on that port,
+            // and a port doesn't tell who does. So `tcp` is false here.
+            Self::open(deadline, screen_variables(manager), false, admit).await
+        })
+        .or_else(|| {
+            within_limit(call_deadline, |deadline| {
+                Self::open(deadline, own, true, admit)
+            })
+        })
     }
 
-    fn variable(&self, name: &str) -> Option<&OsStr> {
-        self.variables
-            .iter()
-            .find_map(|(known, value)| (known == name).then_some(value.as_os_str()))
-    }
-
-    /// This screen, if a Wayland or X11 server really lets this account in.
-    async fn opened(self) -> Option<Self> {
-        if let (Some(directory), Some(display)) = (
-            self.variable("XDG_RUNTIME_DIR"),
-            self.variable("WAYLAND_DISPLAY")
-                .filter(|display| !display.is_empty()),
-        ) {
-            // An absolute display name replaces the directory, as it does in
-            // the Wayland library.
-            let socket = Path::new(directory).join(display);
-            if tokio::net::UnixStream::connect(socket).await.is_ok() {
-                return Some(self);
-            }
-        }
-        let display = self.variable("DISPLAY")?.to_str()?;
-        let authority = self.variable("XAUTHORITY").map(PathBuf::from).or_else(|| {
-            // The browser gets this process's HOME, so it looks there too.
-            std::env::var_os("HOME").map(|home| Path::new(&home).join(".Xauthority"))
-        });
-        cerebellum_linux::x11::open_display(display, authority.as_deref())
-            .await
-            .ok()?;
-        Some(self)
+    /// The X11 server of this environment if it lets this account in, or else
+    /// its Wayland server. Only the variables of the chosen one are kept: the
+    /// other may be stale or lead to another account's server. `tcp` allows an
+    /// X11 display with a host name.
+    async fn open(
+        deadline: tokio::time::Instant,
+        mut variables: Variables,
+        tcp: bool,
+        admit: AdmitPeer<'_>,
+    ) -> Option<Self> {
+        // First, because it takes no time, while an X11 server may use it all.
+        let wayland = wayland_opens(&variables, admit).await;
+        let x11 = timeout_at(deadline, x11_opens(&variables, tcp, admit));
+        let (argument, others): (_, &[&str]) = if x11.await.unwrap_or(false) {
+            ("--ozone-platform=x11", &["WAYLAND_DISPLAY"])
+        } else if wayland {
+            ("--ozone-platform=wayland", &["DISPLAY", "XAUTHORITY"])
+        } else {
+            return None;
+        };
+        variables.retain(|(name, _)| !others.iter().any(|other| name == other));
+        Some(Self {
+            argument,
+            variables,
+        })
     }
 
     #[cfg(test)]
     pub(super) fn for_test() -> Self {
         Self {
+            argument: "--ozone-platform=x11",
             variables: vec![("DISPLAY".into(), ":77".into())],
         }
     }
 }
 
-/// Run `reading` until it ends, until `STEP_LIMIT` or until `call_deadline`. It
-/// gets a thread of its own because a caller may already run inside an async
-/// runtime, which can't wait for another one.
-fn within_limit(
+fn screen_variables(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Variables {
+    let mut environment = environment
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    SCREEN_VARIABLES
+        .into_iter()
+        .filter_map(|name| environment.remove_entry(OsStr::new(name)))
+        .collect()
+}
+
+fn variable<'a>(variables: &'a Variables, name: &str) -> Option<&'a OsStr> {
+    variables
+        .iter()
+        .find_map(|(known, value)| (known == name).then_some(value.as_os_str()))
+}
+
+async fn wayland_opens(variables: &Variables, admit: AdmitPeer<'_>) -> bool {
+    let (Some(directory), Some(display)) = (
+        variable(variables, "XDG_RUNTIME_DIR"),
+        variable(variables, "WAYLAND_DISPLAY").filter(|display| !display.is_empty()),
+    ) else {
+        return false;
+    };
+    // An absolute display name replaces the directory, as it does in the
+    // Wayland library.
+    connect_peer(&Path::new(directory).join(display), admit)
+        .await
+        .is_ok()
+}
+
+async fn x11_opens(variables: &Variables, tcp: bool, admit: AdmitPeer<'_>) -> bool {
+    let Some(display) = variable(variables, "DISPLAY").and_then(OsStr::to_str) else {
+        return false;
+    };
+    let authority = variable(variables, "XAUTHORITY")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // The browser gets this process's HOME, so it looks there too.
+            std::env::var_os("HOME").map(|home| Path::new(&home).join(".Xauthority"))
+        });
+    cerebellum_linux::x11::open_display(display, authority.as_deref(), tcp, admit)
+        .await
+        .is_ok()
+}
+
+/// Run `reading`, which must end by the deadline it is given: `STEP_LIMIT` from
+/// now or `call_deadline`. It gets a thread of its own because a caller may
+/// already run inside an async runtime, which can't wait for another one.
+fn within_limit<F: Future<Output = Option<BrowserScreen>>>(
     call_deadline: Option<Instant>,
-    reading: impl Future<Output = Option<BrowserScreen>> + Send,
+    reading: impl FnOnce(tokio::time::Instant) -> F + Send,
 ) -> Option<BrowserScreen> {
     let limit = Instant::now() + STEP_LIMIT;
     let deadline = call_deadline.map_or(limit, |deadline| deadline.min(limit));
@@ -152,11 +217,11 @@ fn within_limit(
                     .enable_all()
                     .build()
                     .ok()?;
-                let read = runtime
-                    .block_on(async { tokio::time::timeout_at(deadline.into(), reading).await });
-                // Looking up a host name can't be cancelled, so don't wait for it.
+                let screen = runtime.block_on(reading(deadline.into()));
+                // Looking up a host name and reading the authority file can't
+                // be cancelled, so don't wait for them.
                 runtime.shutdown_background();
-                read.ok().flatten()
+                screen
             })
             .ok()?
             .join()

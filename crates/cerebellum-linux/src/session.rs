@@ -1,6 +1,7 @@
 //! Read-only logind and session-bus queries. No query starts a D-Bus service.
 
 use std::collections::BTreeMap;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,6 +11,7 @@ use tokio::time::{timeout_at, Instant};
 use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
 
 use crate::atspi::{guarded_call, unique_owner, CallError};
+use crate::bridge::{read_peer_credentials, PeerCredentials};
 use crate::identity::IdentityReader;
 use crate::x11::server::{ServerPeer, SOCKET_DIRECTORY};
 use crate::x11::ProvenX11Server;
@@ -252,6 +254,30 @@ fn require_x11_peer_uid(peer_uid: u32, session_uid: u32) -> Result<(), SessionRe
         0 => Err(SessionRefusal::RootX11Server),
         uid if uid == session_uid => Ok(()),
         _ => Err(NoSupportedSession),
+    }
+}
+
+/// Whether a display server runs as this account or as root. Root is told apart
+/// by the rule above, but it can read everything of this account anyway.
+pub fn own_or_root_peer(peer: &PeerCredentials) -> bool {
+    matches!(
+        require_x11_peer_uid(peer.uid, crate::bridge::read_effective_uid()),
+        Ok(()) | Err(SessionRefusal::RootX11Server)
+    )
+}
+
+/// Connect to a display server's socket. `admit` sees who listens there before
+/// anything is sent. After a desktop has ended, any account can listen in its
+/// place, for example in `/tmp/.X11-unix`, which is open to everyone.
+pub async fn connect_peer(
+    socket: &Path,
+    admit: &(dyn Fn(&PeerCredentials) -> bool + Sync),
+) -> std::io::Result<tokio::net::UnixStream> {
+    let stream = tokio::net::UnixStream::connect(socket).await?;
+    if admit(&read_peer_credentials(stream.as_fd())?) {
+        Ok(stream)
+    } else {
+        Err(std::io::ErrorKind::PermissionDenied.into())
     }
 }
 
@@ -671,6 +697,19 @@ mod tests {
             require_x11_peer_uid(0, 1001),
             Err(SessionRefusal::RootX11Server)
         );
+    }
+
+    #[test]
+    fn a_display_server_may_run_as_this_account_or_as_root_only() {
+        let own = crate::bridge::read_effective_uid();
+        for (uid, expected) in [(own, true), (0, true), (own + 1, false)] {
+            let peer = PeerCredentials {
+                pid: 1,
+                uid,
+                gid: 0,
+            };
+            assert_eq!(own_or_root_peer(&peer), expected, "{uid}");
+        }
     }
 
     async fn reply_owner(fixture: &mut ReplyFixture, name: &str, sender: &str, owner: &str) {
