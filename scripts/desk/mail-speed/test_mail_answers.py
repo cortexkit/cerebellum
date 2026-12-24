@@ -38,6 +38,8 @@ ROOT = HERE.parents[2]
 PROBE = ROOT / "crates/cerebellum/examples/mail_inbox_probe/answers.rs"
 ADAPTER = ROOT / "crates/cerebellum/src/ability_use/host_command/mail/desk/message.rs"
 SENT = {"result": {"status": "sent"}}
+BELOW = {"outcome": "reply_below_original", "residual_message": True}
+BELOW_ARGUMENTS = "--args -SignaturePlacedAboveQuotedText NO"
 
 
 # ---------------------------------------------------------------------------
@@ -76,7 +78,12 @@ def reply_to(original, text):
 
 
 class Mail:
-    """Answers the mails in the inbox of the server whose private folder is given."""
+    """Answers the mails in the inbox of the server whose private folder is given.
+
+    If `below` is set, this Mail puts signatures below the original, and the command
+    refuses each reply and leaves its draft."""
+
+    below = False
 
     def __init__(self, folder, imap_port=mail_lab.IMAP_PORT, smtp_port=mail_lab.SMTP_PORT):
         self.folder, self.imap_port, self.smtp_port = folder, imap_port, smtp_port
@@ -123,7 +130,12 @@ class Mail:
     def answer(self, name, **more):
         """A right answer. `more` replaces what the probe writes down."""
         case = self.read("answer-%s.json" % name)
-        self.send(reply_to(self.original(name), case["text"]))
+        reply = reply_to(self.original(name), case["text"])
+        if self.below:
+            self.draft(reply)
+            more = dict({"reply": BELOW}, **more)
+        else:
+            self.send(reply)
         self.keep(name, dict(self.fine(name), **more))
 
     def fine(self, name):
@@ -175,14 +187,14 @@ class JudgeTest(unittest.TestCase):
         for step in mail_answers.STEPS:
             self.mail.step(*step)
 
-    def judged(self, name):
+    def judged(self, name, below=False):
         contents = mail_lab.ask(self.folder, {"command": "contents"})
         with open(os.path.join(self.folder, "answers-after.json"), "w", encoding="utf-8") as file:
             json.dump(contents, file)
-        return mail_answers.judge(mail_answers.Run(self.folder), name)
+        return mail_answers.judge(mail_answers.Run(self.folder, below), name)
 
-    def check(self, name, verdict, *words):
-        found, why = self.judged(name)
+    def check(self, name, verdict, *words, below=False):
+        found, why = self.judged(name, below)
         self.assertEqual(found, verdict, why)
         for word in words:
             self.assertIn(word, why)
@@ -206,6 +218,49 @@ class JudgeTest(unittest.TestCase):
         shown = "\n".join(mail_answers.describe(mail_answers.Run(self.folder)))
         self.assertIn("Email 12 of 12", shown)
         self.assertIn("To: answer-long@example.com", shown)
+
+    # -- a run in which Mail puts signatures below the original
+
+    def test_only_refused_replies_pass_when_mail_puts_them_below(self):
+        self.mail.below = True
+        self.all_right()
+        self.mail.end()
+        words = "0 replies noted, no signature, 12 drafts of the refused replies"
+        self.check(mail_answers.AFTERWARDS, PASSED, words, below=True)
+        self.check("plain", PASSED, "refused as reply_below_original", below=True)
+        self.check("moved", PASSED, "refused as original_changed", below=True)
+        self.check("open", PASSED, "the other message is as before", below=True)
+        lines, right = mail_answers.table(mail_answers.Run(self.folder, True))
+        self.assertTrue(right, "\n".join(lines))
+        # The same run is wrong when Mail puts signatures on top.
+        for name in ("plain", "reply-to", "open", "long", mail_answers.AFTERWARDS):
+            self.check(name, FAILED)
+
+        # Any other refusal, a missing one, and an email all the same.
+        for name in ("plain", "reply-to"):
+            fine = self.mail.fine(name)
+            for reply in (
+                SENT,
+                {"outcome": "reply_not_checked", "residual_message": True},
+                {"outcome": "content_mismatch", "cause": "recipients"},
+                {"outcome": "original_changed"},
+            ):
+                self.mail.keep(name, dict(fine, reply=reply))
+                self.check(name, FAILED, "not reply_below_original", below=True)
+                self.check(mail_answers.AFTERWARDS, FAILED, below=True)
+            self.mail.keep(name, dict(fine, reply=BELOW))
+        self.mail.send(reply_to(self.mail.original("plain"), mail_answers.answer("plain")))
+        self.check("plain", FAILED, "1 email arrived", below=True)
+
+    def test_a_draft_that_no_refusal_explains_is_still_named(self):
+        self.mail.below = True
+        # It is no longer in the inbox after the run.
+        moved = self.mail.original("moved")
+        self.all_right()
+        self.mail.end()
+        self.mail.draft(reply_to(moved, "Hi"))
+        self.check(mail_answers.AFTERWARDS, FAILED, "a draft is left: moved", below=True)
+        self.check("moved", FAILED, "a draft of it is left", below=True)
 
     def test_a_run_that_never_began_measured_nothing(self):
         run = mail_answers.Run(self.folder)
@@ -533,7 +588,7 @@ STUBS = {
     "xcode-select": "exit 0",
     # The script's time limit has to last longer than the run.
     "sleep": '[ "$1" -lt 600 ] || exec /bin/sleep 300; exec /bin/sleep 0.02',
-    "open": 'touch "$STAND_IN/mail-runs"',
+    "open": 'echo "$*" >>"$STAND_IN/opened"; touch "$STAND_IN/mail-runs"',
     # Only Mail is looked for by its name.
     "pgrep": '[ "$1" = -x ] || exec /usr/bin/pgrep "$@"; [ -e "$STAND_IN/mail-runs" ]',
     "pkill": 'rm -f "$STAND_IN/mail-runs"',
@@ -553,6 +608,9 @@ def stand_in(args):
         os.unlink(runs)
         return 0
     mail = Mail(os.environ["XDG_DATA_HOME"])
+    # As the arguments of its last start say.
+    opened = pathlib.Path(os.environ["STAND_IN"], "opened").read_text(encoding="utf-8")
+    mail.below = opened.splitlines()[-1].endswith(BELOW_ARGUMENTS)
     # A Mail that runs reads new mails from the server by itself.
     mails = mail.inbox()
     if command[0].startswith("wait-"):
@@ -633,6 +691,19 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("Email 12 of 12", text)
         self.assertIn("14 passed", text)
         self.assertFalse((self.folder / "mail-runs").exists())
+        # Mail starts as the person has set it.
+        opened = (self.folder / "opened").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(set(opened), {"-g -b com.apple.mail"})
+
+    def test_signatures_below_the_original_are_an_argument_of_each_start_of_mail(self):
+        code, screen = self.start("--signature-below")
+        self.assertEqual(code, 0, screen)
+        self.assertIn("14 passed, 0 not passed, 0 not measured", screen)
+        self.assertIn("refused as reply_below_original, nothing sent", screen)
+        opened = (self.folder / "opened").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(opened, ["-g -b com.apple.mail " + BELOW_ARGUMENTS] * 2)
+        (report,) = self.desk.iterdir()
+        self.assertIn("The server got no email.", report.read_text(encoding="utf-8"))
 
     def test_a_case_that_ends_early_is_not_measured_and_fails_the_run(self):
         code, screen = self.start(STAND_IN_FAULT="file")

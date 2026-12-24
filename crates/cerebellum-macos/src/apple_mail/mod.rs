@@ -2,6 +2,7 @@
 //! belong on a blocking worker. The caller owns consent, the comparison of what
 //! was read, the temporary signature and the decision to save or send.
 
+mod drafts;
 mod inbox;
 #[cfg(feature = "desk-probe")]
 pub mod inbox_probe;

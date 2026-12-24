@@ -1,0 +1,236 @@
+//! A reply leaves only after a draft of it showed its text above the original.
+
+use std::sync::OnceLock;
+
+use super::*;
+use crate::{
+    ability_use::host_command::mail::tests::QUOTE,
+    mail_replies::{Answered, MailReplies},
+};
+
+const BELOW: &str = "Nothing was sent. Apple Mail would put the reply below the original email. Ask the person to switch on “Place signature above quoted text” in Mail's settings, under Signatures. Then try again. A draft of it may be in Drafts in Apple Mail.";
+const NOT_CHECKED: &str = "Nothing was sent. Alfonso couldn't check how Apple Mail wrote the reply. Try again later. A draft of it may be in Drafts in Apple Mail.";
+
+fn refused(code: &str, message: &str) -> Value {
+    json!({"outcome": code, "message": message, "residual_message": true})
+}
+
+/// How a draft shows the reply when it stands where it belongs.
+fn right() -> String {
+    format!("{BODY}\n{QUOTE}")
+}
+
+fn wrong() -> String {
+    format!("{QUOTE}\n{BODY}")
+}
+
+/// Calls `hook` with the pretend Mail, the step, and how often that step came
+/// before.
+fn mail(
+    hook: impl Fn(&Fake, Step, usize) -> Option<Change> + std::marker::Send + Sync + 'static,
+) -> Fake {
+    let mut fake = Fake::default();
+    let inner = fake.clone();
+    fake.hook = Some(Arc::new(move |step| {
+        let steps = inner.steps();
+        let so_far = steps.iter().filter(|other| **other == step).count();
+        // Every step but the Send is already in the list itself.
+        let before = so_far.saturating_sub(1);
+        hook(&inner, step, before)
+    }));
+    fake
+}
+
+fn is_noted(replies: &MailReplies) -> bool {
+    let mail = original();
+    let key = &mail.full.details.mail.key;
+    let answered = replies.answered(Answered {
+        account: &key.account,
+        message_id: key.message_id.as_deref(),
+        number: key.number,
+        received_second: key.received_second,
+    });
+    answered.unwrap()
+}
+
+impl Replies {
+    fn assert_not_sent_and_not_noted(&self) {
+        let steps = self.fake.steps();
+        assert_eq!(self.sent(), 0);
+        // This is asked after the commit is marked.
+        assert!(!steps.contains(&FinalReadBack), "{steps:?}");
+        assert!(!is_noted(&self.f.planes.management.email_rules.replies));
+        assert_eq!(self.fake.signatures(), Vec::<String>::new());
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_mail_puts_below_the_original_is_refused_at_once() {
+    let mut fake = Fake::default();
+    fake.signature_below = true;
+    // The same reply, refused earlier for another reason. It says nothing about
+    // the one that is made now.
+    fake.add_draft(right());
+    let rig = Replies::with(fake);
+    assert_eq!(rig.approved().await, refused("reply_below_original", BELOW));
+    let mut steps = vec![Accounts];
+    steps.extend(built());
+    assert_eq!(rig.fake.steps(), steps);
+    rig.assert_not_sent_and_not_noted();
+    assert_eq!(rig.journal().await[0]["outcome"], "reply_below_original");
+}
+
+#[tokio::test]
+async fn a_reply_without_a_draft_is_refused_after_three_seconds() {
+    let rig = Replies::with(hooked(|at| {
+        (at == SaveBeforeSend).then_some(Change::NoDraft)
+    }));
+    assert_eq!(
+        rig.approved().await,
+        refused("reply_not_checked", NOT_CHECKED)
+    );
+    let steps = rig.fake.steps();
+    let looks = steps.iter().filter(|step| **step == DraftsAfter).count();
+    // Each look takes 5 ms here, with 200 ms between two.
+    assert_eq!(looks, 15);
+    rig.assert_not_sent_and_not_noted();
+}
+
+#[tokio::test]
+async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() {
+    // The draft comes later than the Save.
+    let late = mail(|mail, step, before| match step {
+        SaveBeforeSend => Some(Change::NoDraft),
+        DraftsAfter if before == 2 => {
+            mail.add_draft(right());
+            None
+        }
+        _ => None,
+    });
+    // It has no text at first. Mail gives a saved message a new number.
+    let empty = mail(|mail, step, before| match step {
+        SaveBeforeSend => {
+            mail.add_draft("\u{a0}\n");
+            Some(Change::NoDraft)
+        }
+        DraftsAfter if before == 1 => {
+            mail.remove_draft("\u{a0}\n");
+            mail.add_draft(right());
+            None
+        }
+        _ => None,
+    });
+    let unanswered = |lost: Step, change: Change| {
+        mail(move |_, step, before| (step == lost && before == 0).then_some(change))
+    };
+    for (case, fake) in [
+        late,
+        empty,
+        unanswered(DraftsAfter, Change::LostReply),
+        unanswered(ReadDraft, Change::LostReply),
+        // The draft is gone between the two questions.
+        unanswered(ReadDraft, Change::ObjectGone),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rig = Replies::with(fake);
+        let reply = rig.approved().await;
+        assert_eq!(reply["result"]["status"], "sent", "{case}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_stays_unreadable_lets_no_reply_out() {
+    for lost in [DraftsAfter, ReadDraft] {
+        let rig = Replies::with(hooked(move |at| (at == lost).then_some(Change::LostReply)));
+        let expected = refused("reply_not_checked", NOT_CHECKED);
+        assert_eq!(rig.approved().await, expected, "{lost:?}");
+        rig.assert_not_sent_and_not_noted();
+    }
+
+    // Without the numbers from before nothing is made.
+    let rig = Replies::with(hooked(|at| {
+        (at == DraftsBefore).then_some(Change::LostReply)
+    }));
+    let reply = rig.approved().await;
+    assert_eq!(reply["outcome"], "mail_failed", "{reply}");
+    assert_eq!(reply.get("residual_message"), None);
+    assert_eq!(rig.fake.replied_to(), Vec::<u64>::new());
+
+    // A Mail that was closed says so, and isn't asked again.
+    let rig = Replies::with(hooked(|at| (at == ReadDraft).then_some(Change::NotRunning)));
+    assert_eq!(rig.approved().await["outcome"], "mail_not_running");
+    assert_eq!(rig.fake.steps().last(), Some(&ReadDraft));
+    rig.assert_not_sent_and_not_noted();
+}
+
+/// Mail lists the other draft first, and it doesn't stop a right reply.
+#[tokio::test]
+async fn another_new_draft_never_stops_a_right_reply_nor_lets_a_wrong_one_out() {
+    for other in ["Dear Ada,".to_owned(), String::new(), wrong()] {
+        for (below, unread) in [(false, false), (false, true), (true, false)] {
+            let content = other.clone();
+            let mut fake = mail(move |mail, step, before| match step {
+                SaveBeforeSend => {
+                    mail.add_draft(content.clone());
+                    None
+                }
+                // The second question is the one for our own draft.
+                ReadDraft if unread && before == 1 => Some(Change::LostReply),
+                _ => None,
+            });
+            fake.signature_below = below;
+            let rig = Replies::with(fake);
+            let reply = rig.approved().await;
+            if below {
+                assert_eq!(reply, refused("reply_below_original", BELOW), "{other:?}");
+                rig.assert_not_sent_and_not_noted();
+            } else {
+                assert_eq!(reply["result"]["status"], "sent", "{other:?}: {reply}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_draft_is_read_before_the_commit_and_the_note() {
+    let replies: Arc<OnceLock<Arc<MailReplies>>> = Arc::default();
+    let known = Arc::clone(&replies);
+    let mut fake = hooked(move |at| {
+        if at == ReadDraft {
+            assert!(!is_noted(known.get().unwrap()));
+        }
+        None
+    });
+    let marked = Arc::<Mutex<Vec<Step>>>::default();
+    let (at_mark, inner) = (Arc::clone(&marked), fake.clone());
+    fake.checks.after_mark = Some(Arc::new(move || {
+        *at_mark.lock().unwrap() = inner.steps();
+    }));
+    let rig = Replies::with(fake);
+    let store = Arc::clone(&rig.f.planes.management.email_rules.replies);
+    assert!(replies.set(Arc::clone(&store)).is_ok());
+    assert_eq!(rig.approved().await["result"]["status"], "sent");
+    assert_eq!(marked.lock().unwrap().last(), Some(&ReadDraft));
+    assert!(is_noted(&store));
+}
+
+#[tokio::test]
+async fn a_permission_that_ends_while_the_draft_is_waited_for_ends_the_reply() {
+    let grants: Arc<OnceLock<Arc<AbilityGrants>>> = Arc::default();
+    let known = Arc::clone(&grants);
+    let rig = Replies::with(mail(move |_, step, before| match step {
+        SaveBeforeSend => Some(Change::NoDraft),
+        DraftsAfter if before == 1 => {
+            change(known.get().unwrap(), None);
+            None
+        }
+        _ => None,
+    }));
+    assert!(grants.set(rig.grants()).is_ok());
+    let expected = refused("withdrawn", NOT_SENT);
+    assert_eq!(rig.approved().await, expected);
+    assert_eq!(rig.fake.steps().last(), Some(&DraftsAfter));
+    rig.assert_not_sent_and_not_noted();
+}

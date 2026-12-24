@@ -329,6 +329,8 @@ fn mail_address_texts_use_the_words_the_person_knows() {
         texts::ORIGINAL_ANSWERED,
         texts::ORIGINAL_ANSWER_UNKNOWN,
         texts::REPLY_NOT_NOTED,
+        texts::REPLY_BELOW_ORIGINAL,
+        texts::REPLY_NOT_CHECKED,
         texts::DRAFT_MAY_BE_LEFT,
         texts::NO_MORE_EMAILS,
         texts::NO_MORE_ANSWERS,

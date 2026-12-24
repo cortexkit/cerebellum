@@ -295,7 +295,7 @@ fn rule_refusal(reason: RuleRefusal) -> Refusal {
     })
 }
 
-fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
+pub(super) fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
     // The fields are sender, subject and one per recipient. Both read-backs,
     // the last look at the message's signature and the account read before the
     // commit may use their full event budgets.
@@ -309,6 +309,7 @@ fn reserve<A: Adapter, K: Kind>(recipients: usize) -> Duration {
         + A::EVENT_TIMEOUT // the message's signature
         + A::ACCOUNTS_TIMEOUT
         + A::EVENT_TIMEOUT // the Save before the commit
+        + K::OWN_EVENTS_TIMEOUT
         + Work::<A, K>::COMMIT_RESERVE
 }
 
@@ -458,6 +459,11 @@ fn production_event_reserve_leaves_budget_for_a_full_size_review() {
     let before = LONGEST_CHECK + Native::ACCOUNTS_TIMEOUT;
     assert!(before + reserve::<Native, NewEmail>(50) < ADAPTER_BUDGET);
     assert!(before + rule_reserve::<Native, NewEmail>() < ADAPTER_BUDGET);
+    #[cfg(mail_address_reviewed)]
+    {
+        use super::reply::Reply;
+        assert!(before + reserve::<Native, Reply>(0) < Work::<Native, Reply>::BUDGET);
+    }
 }
 
 /// What became of one try to make the message.
@@ -706,7 +712,26 @@ async fn send_made<A: Adapter, K: Kind>(
 impl<A: Adapter, K: Kind> Work<A, K> {
     fn save_before_send(&mut self, context: &Context) -> Result<(), Refusal> {
         context.check_before_write()?;
-        self.issue_save_before_send()
+        self.issue_save_before_send()?;
+        let left = self.time_to_check_saved();
+        self.kind.check_saved(
+            &mut self.adapter,
+            &mut self.budget,
+            left,
+            self.draft.body(),
+            &|| context.check_before_write(),
+        )
+    }
+
+    /// The time that everything after this check doesn't need.
+    fn time_to_check_saved(&self) -> Duration {
+        let after = A::READ_BACK_TIMEOUT + A::EVENT_TIMEOUT + Self::COMMIT_RESERVE;
+        // Looking again at what the email depends on takes no event time of the
+        // command, but it takes time.
+        let end = self.budget.cutoff(after + K::LOOK_AGAIN_TIMEOUT);
+        self.budget
+            .available(after)
+            .min(end.saturating_duration_since(Instant::now()))
     }
 
     /// The caller has checked that the message may still be written.

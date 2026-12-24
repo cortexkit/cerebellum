@@ -17,8 +17,9 @@ use tokio::time::Instant;
 
 use super::{
     kind::{Kind, Request},
+    place::{self, Drafts},
     send::{Card, Note},
-    Adapter, Context, MailDraft, MailError, Refusal, Window,
+    Adapter, Budget, Context, MailDraft, MailError, Refusal, Window,
 };
 use crate::{
     ability_grants::{GuardRefusal, InvocationGuard},
@@ -56,6 +57,8 @@ pub(super) struct Reply {
     recipient: String,
     signs: Vec<Sign>,
     noted: Option<Noted>,
+    /// What was in Mail's drafts before the reply was made.
+    drafts: Option<Drafts>,
 }
 
 impl Request for ReplyRequest {
@@ -99,6 +102,7 @@ impl Request for ReplyRequest {
             recipient,
             signs,
             noted: None,
+            drafts: None,
         };
         Ok((draft, reply))
     }
@@ -139,6 +143,19 @@ impl Kind for Reply {
     const ADDS_RECIPIENTS: bool = false;
     const ALLOWS_COUNT: bool = false;
     const LOOK_AGAIN_TIMEOUT: Duration = LOOK_AGAIN_TIMEOUT;
+    const BEFORE_MAKE_TIMEOUT: Duration = place::BEFORE_TIMEOUT;
+    const CHECK_SAVED_TIMEOUT: Duration = place::CHECK_TIMEOUT;
+
+    fn before_make<A: Adapter>(
+        &mut self,
+        mail: &mut A,
+        budget: &mut Budget,
+        check: &impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        check()?;
+        self.drafts = Some(Drafts::now(mail, budget)?);
+        Ok(())
+    }
 
     fn make<A: Adapter>(
         &self,
@@ -146,6 +163,20 @@ impl Kind for Reply {
         time: &mut Window,
     ) -> Result<A::Message, MailError> {
         adapter.reply(time, self.original.mail.key.number)
+    }
+
+    /// The person approved the reply with the original below it. If they turned
+    /// off "Place signature above quoted text", Mail puts the original on top.
+    fn check_saved<A: Adapter>(
+        &self,
+        mail: &mut A,
+        budget: &mut Budget,
+        left: Duration,
+        text: &str,
+        check: &impl Fn() -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        let before = self.drafts.as_ref().ok_or_else(place::not_checked)?;
+        before.check_new(mail, budget, left, text, check)
     }
 
     fn card(&self) -> Card {
@@ -244,7 +275,7 @@ impl Kind for Reply {
 const NOT_FOUND: &str = "mail_not_found";
 
 impl Refusal {
-    fn told(code: &'static str, told: &'static str) -> Self {
+    pub(super) fn told(code: &'static str, told: &'static str) -> Self {
         Self {
             told: Some(told),
             ..Self::new(code)

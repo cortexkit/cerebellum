@@ -964,6 +964,48 @@ fn a_question_about_every_signature_is_answered_with_none_when_there_is_none() {
 }
 
 #[test]
+fn drafts_are_asked_for_by_number_in_the_drafts_of_all_accounts() {
+    let numbers = drafts::numbers_event(PID).unwrap();
+    assert_event(&numbers, b"core", b"getd");
+    let every = assert_property(&direct_object(&numbers), b"ID  ");
+    let mailbox = assert_all(&every, b"mssg");
+    assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
+
+    let content = drafts::content_event(PID, FIRST).unwrap();
+    assert_event(&content, b"core", b"getd");
+    let plain = content.get(code(b"rtyp")).unwrap();
+    assert_eq!(plain.as_code(code(b"type")), Some(code(b"utxt")));
+    let draft = assert_property(&direct_object(&content), b"ctnt");
+    let number = assert_selector(&draft, b"mssg", b"ID  ");
+    assert_eq!(number.as_i32(), Some(FIRST));
+    let mailbox = draft.get(code(b"from")).unwrap();
+    assert_eq!(assert_property(&mailbox, b"drmb").kind(), code(b"null"));
+}
+
+#[test]
+fn a_list_of_drafts_counts_only_when_every_number_in_it_can_be_read() {
+    use wire::numbers_of_every as numbers;
+    assert_eq!(numbers(Err(MailError::ObjectGone)), Ok(Vec::new()));
+    for error in [MailError::Reply(-1712), MailError::BadReply] {
+        assert_eq!(numbers(Err(error)), Err(error));
+    }
+    let reply_with = |value: Desc| {
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        reply.put(code(b"----"), &value).unwrap();
+        reply
+    };
+    let integer = |n: i32| Desc::data(code(b"long"), &n.to_ne_bytes()).unwrap();
+    let text = || Desc::text("59").unwrap();
+    let list = |items: &[Desc]| reply_with(Desc::list(items).unwrap());
+    assert_eq!(numbers(Ok(list(&[]))), Ok(vec![]));
+    let two = list(&[integer(FIRST), integer(SECOND)]);
+    assert_eq!(numbers(Ok(two)), Ok(vec![FIRST, SECOND]));
+    let bad = list(&[integer(FIRST), text()]);
+    assert_eq!(numbers(Ok(bad)), Err(MailError::BadReply));
+    assert_eq!(numbers(Ok(reply_with(text()))), Err(MailError::BadReply));
+}
+
+#[test]
 fn a_message_without_a_signature_has_nothing_and_not_an_error() {
     let nothing = [
         Desc::tagged(code(b"type"), code(b"msng")).unwrap(),

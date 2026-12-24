@@ -30,8 +30,8 @@ async fn an_old_text_is_deleted_before_the_reply_is_made() {
     let rig = Replies::with(fake);
     assert_eq!(rig.approved().await["result"]["status"], "sent");
     assert_eq!(rig.fake.chosen(), Vec::<String>::new());
-    let made = [&CLEANED_UP[..], &[MakeReply]].concat();
-    assert_eq!(rig.fake.steps()[..5], made);
+    let made = [&CLEANED_UP[..], &[DraftsBefore, MakeReply]].concat();
+    assert_eq!(rig.fake.steps()[..6], made);
     assert_eq!(rig.fake.signatures(), Vec::<String>::new());
 }
 

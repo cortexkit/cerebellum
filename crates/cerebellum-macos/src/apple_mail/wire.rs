@@ -35,6 +35,8 @@ pub(super) const DELETE: (Code, Code) = (code(b"core"), code(b"delo"));
 
 /// The unified inbox. The accounts' own inboxes are the mailboxes in it.
 pub(super) const INBOX: Code = code(b"inmb");
+/// The drafts of all accounts together.
+pub(super) const DRAFTS: Code = code(b"drmb");
 pub(super) const MAILBOX: Code = code(b"mbxp");
 /// A received message.
 pub(super) const MESSAGE: Code = code(b"mssg");
@@ -227,6 +229,20 @@ pub(super) fn texts_of_every(reply: Result<Desc, MailError>) -> Result<Vec<Strin
         reply => {
             let list = reply?.get(DIRECT).map_err(|_| MailError::BadReply)?;
             text_list(&list).ok_or(MailError::BadReply)
+        }
+    }
+}
+
+/// The same for whole numbers.
+pub(super) fn numbers_of_every(reply: Result<Desc, MailError>) -> Result<Vec<i32>, MailError> {
+    match reply {
+        Err(MailError::ObjectGone) => Ok(Vec::new()),
+        reply => {
+            let list = reply?.get(DIRECT).map_err(|_| MailError::BadReply)?;
+            let numbers = list
+                .items()
+                .and_then(|items| items.map(|item| item?.as_i32()).collect());
+            numbers.ok_or(MailError::BadReply)
         }
     }
 }

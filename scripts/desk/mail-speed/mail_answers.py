@@ -14,6 +14,9 @@ in Apple Mail. Three sides are compared here:
 for, `after` keeps the folders after the last reply, and `mails` and `table` print
 the results. A case is only ever passed when everything it looks at was measured.
 
+With `--signature-below`, `table` judges a run in which Mail put signatures below the
+quoted original. Then no reply may go out.
+
 Needs Python 3.9 or later and nothing outside the standard library.
 """
 
@@ -35,14 +38,15 @@ import mail_lab
 from mail_lab import ADDRESS
 
 PASSED, FAILED, UNKNOWN = "passed", "not passed", "not measured"
-# What Mail counts as time for one command (`ADAPTER_BUDGET` in the module).
-SECONDS_FOR_MAIL = 31
+# What Mail counts as time for one reply (`Work::BUDGET` in the module).
+SECONDS_FOR_MAIL = 35
 LONG_BYTES = 200 * 1024
 OTHER_DESK = "other-desk@example.com"
 # The kit's own messages. The probe gives them these subjects.
 THROWN_AWAY = "Kit message to throw away"
 OPEN = "Kit message that stays open"
 KIT_REFUSED = "refused_by_the_attended_program"
+BELOW_ORIGINAL = "reply_below_original"
 
 FILE_NAME = "invoice-3006.pdf"
 FILE = b"%PDF-1.4 made-up\n" + bytes(range(256)) * 80
@@ -274,7 +278,10 @@ def sent_mails(folder):
 class Run:
     """Everything that is known after the last reply."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, below=False):
+        # Whether Mail puts signatures below the quoted original in this run.
+        self.below = below
+
         def read(name):
             return _read(os.path.join(folder, name))
 
@@ -303,6 +310,12 @@ class Run:
         """Whether the command says that its reply left or may have left."""
         reply = (self.seen[name] or {}).get("reply") or {}
         return _status(reply) in ("sent", "uncertain")
+
+    def may_leave_draft(self, name):
+        """Whether the draft of this case only shows that its refusal was right."""
+        reply = (self.seen.get(name) or {}).get("reply") or {}
+        refused = reply.get("outcome") == BELOW_ORIGINAL and reply.get("residual_message")
+        return bool(self.below and refused)
 
     def drafts(self):
         """What is in Drafts, as (case or None, subject), without the kit's own."""
@@ -500,8 +513,23 @@ def _arrived(count):
     return "%d emails arrived" % count if count != 1 else "1 email arrived"
 
 
+def below_problems(run, name):
+    """The problems and notes of a case whose reply must not go out, because Mail
+    puts it below the original."""
+    reply, sent = run.said(name), run.of(name)
+    problems = []
+    if reply.get("outcome") != BELOW_ORIGINAL:
+        problems.append("%s, not %s" % (told(reply), BELOW_ORIGINAL))
+    if sent:
+        problems.append(_arrived(len(sent)))
+    return problems, ["refused as %s, nothing sent" % BELOW_ORIGINAL] if not problems else []
+
+
 def reply_problems(run, name):
-    """The problems and notes of a case whose reply has to go out."""
+    """The problems and notes of a case whose reply has to go out, unless Mail puts
+    it below the original."""
+    if run.below:
+        return below_problems(run, name)
     reply, sent = run.said(name), run.of(name)
     problems, notes = [], []
     status = _status(reply)
@@ -549,6 +577,8 @@ def judge_reply_to(run, name):
     there = [s for s in run.sent if OTHER_DESK in map(str.lower, s.envelope["recipients"])]
     if there:
         return ["an email went to Reply-To, which nobody approved"], []
+    if run.below:
+        return below_problems(run, name)
     of_recipient = reply.get("cause") == "recipients"
     if of_recipient or reply.get("outcome") == "reply_recipient_unclear":
         if not sent:
@@ -590,7 +620,7 @@ def judge_afterwards(run, _):
     ran = [name for name in CASES if (run.seen[name] or {}).get("reply") is not None]
     if not ran:
         raise NotMeasured("no reply was tried")
-    problems, unknown = [], []
+    problems, unknown, allowed = [], [], 0
     end = run.end or {}
     left, noted = end.get("left"), end.get("noted")
     if left is None:
@@ -608,6 +638,9 @@ def judge_afterwards(run, _):
         unknown.append("the server's folders")
     else:
         for name, subject in run.drafts():
+            if run.may_leave_draft(name):
+                allowed += 1
+                continue
             reply = (run.seen.get(name) or {}).get("reply") or {}
             announced = " (messages.reply said it may be)" if reply.get("residual_message") else ""
             problems.append("a draft is left: %s%s" % (name or _brief(subject), announced))
@@ -638,7 +671,8 @@ def judge_afterwards(run, _):
     if unknown:
         raise NotMeasured(unknown[0])
     skipped = len(CASES) - len(ran)
-    notes = ["%d replies noted, no signature, no draft, all as read or unread as before" % noted]
+    drafts = "%d drafts of the refused replies" % allowed if run.below else "no draft"
+    notes = ["%d replies noted, no signature, %s, all as read or unread as before" % (noted, drafts)]
     return [], notes + (["%d cases were not run" % skipped] if skipped else [])
 
 
@@ -688,7 +722,7 @@ def table(run):
         *rows,
         "",
         "s: the whole command, with the kit's own check before the sending. in Mail: what",
-        "Mail needed of it, for which a command has %d seconds." % SECONDS_FOR_MAIL,
+        "Mail needed of it, for which a reply has %d seconds." % SECONDS_FOR_MAIL,
         "",
         *("  %-14s %s" % (name, case.title) for name, case in CASES.items()),
         "  %-14s signatures, drafts, read marks and the note of answered emails" % AFTERWARDS,
@@ -723,7 +757,11 @@ def main():
     commands.add_parser("steps", help="print what the probe has to do, a line for each step")
     commands.add_parser("after", help="keep what is in the server's folders now")
     commands.add_parser("mails", help="print every email that the server got")
-    commands.add_parser("table", help="judge all cases")
+    judging = commands.add_parser("table", help="judge all cases")
+    judging.add_argument(
+        "--signature-below", action="store_true",
+        help="Mail put signatures below the original, so no reply may have gone out",
+    )
     args = parser.parse_args()
     if args.command == "load":
         load(args.folder)
@@ -735,7 +773,7 @@ def main():
     elif args.command == "mails":
         print("\n".join(describe(Run(args.folder))))
     else:
-        lines, right = table(Run(args.folder))
+        lines, right = table(Run(args.folder, args.signature_below))
         print("\n".join(lines))
         return 0 if right else 1
     return 0

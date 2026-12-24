@@ -20,7 +20,7 @@ const REPLY: (Code, Code) = (code(b"emal"), code(b"rpms"));
 const REPLY_WINDOW: Code = code(b"ropw");
 const REPLY_TO_ALL: Code = code(b"rpal");
 /// More than any text that is asked for. A longer one can't be read.
-const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceivedField {
