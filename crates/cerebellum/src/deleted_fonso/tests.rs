@@ -534,6 +534,49 @@ fn health_says_browser_left(planes: &Planes) -> bool {
     said
 }
 
+/// The browser is gone, but some of its folder is still on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn health_says_a_left_folder_until_a_later_pass_removes_it() {
+    let home = Home::new().await;
+    let cookies = home
+        .files()
+        .into_iter()
+        .find(|(path, bytes)| path.ends_with("Default/Cookies") && bytes == GONE.as_bytes())
+        .unwrap()
+        .0;
+    // A removal doesn't go down this far.
+    let profile = cookies.ancestors().nth(2).unwrap();
+    fs::create_dir_all(profile.join("n/".repeat(80))).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let only_a_folder_is_left = |planes: &Planes| {
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        assert!(planes.deleted_fonsos.state().browsers_left.is_empty());
+        health_says_browser_left(planes)
+    };
+
+    let planes = home.start();
+    assert!(!health_says_browser_left(&planes));
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(only_a_folder_is_left(&planes));
+    }
+    let planes = home.start();
+    sweep(&planes, &entorhinal).await;
+    assert!(only_a_folder_is_left(&planes));
+
+    let left: Vec<PathBuf> = fs::read_dir(home.0.join("browser"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/.deleted-"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    fs::rename(left[0].join("n/".repeat(40)), left[0].join("other half")).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!left[0].exists());
+    assert!(!only_a_folder_is_left(&planes));
+}
+
 /// The module was killed while it held the profile, for a launch that started
 /// nothing or for the deletion itself.
 #[tokio::test]
