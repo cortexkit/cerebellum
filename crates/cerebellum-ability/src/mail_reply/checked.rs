@@ -1,24 +1,38 @@
 //! Whether the provider that received an email proved its sender, read from the
 //! `Authentication-Results` headers (RFC 8601).
 //!
-//! A sender can put such a header into the email too, with any text in it. Each
-//! server adds its own headers above the ones that are already there, so only
-//! the topmost header with the provider's name counts.
+//! A sender can put such a header into the email too, with any text in it, and a
+//! provider doesn't always write or remove one. So the provider's name has to
+//! stand on exactly one header, and anything that could be a second one means
+//! that nothing is proven.
 
 use crate::{caps, mime};
 
 use super::named;
 
-/// The name under which the provider of an account writes its DMARC result.
-/// None for every provider whose headers aren't known: a header with another
-/// name could come from the sender.
-fn writes_as(server: &str) -> Option<&'static str> {
+/// How a provider writes the results of its checks.
+#[derive(Debug, Eq, PartialEq)]
+struct Provider {
+    /// The name on the header with its DMARC result.
+    dmarc: &'static str,
+    /// The names on the headers of the checks it makes before that one. A server
+    /// adds its headers on top, so these stand below. One that a sender wrote is
+    /// below all of them.
+    earlier: &'static [&'static str],
+}
+
+/// The provider of an account. None for every one whose headers aren't known: a
+/// header with another name could come from the sender.
+fn provider(server: &str) -> Option<Provider> {
     let server = server.to_ascii_lowercase();
     // Emails received by Gmail, exported by Google, with this name:
     // `samples/google-takeout/takeout.mbox` in
     // https://github.com/GAM-team/got-your-back
     if server == "imap.gmail.com" {
-        return Some("mx.google.com");
+        return Some(Provider {
+            dmarc: "mx.google.com",
+            earlier: &[],
+        });
     }
     // Apple documents `imap.mail.me.com` (https://support.apple.com/102525).
     // Mail names the part of iCloud that holds the account, such as
@@ -27,7 +41,10 @@ fn writes_as(server: &str) -> Option<&'static str> {
     // the tests of Thunderbird for iOS (`mime-body-976C6A94.eml`):
     // https://github.com/thunderbird/thunderbird-ios
     if server == "imap.mail.me.com" || server.ends_with("-imap.mail.me.com") {
-        return Some("dmarc.icloud.com");
+        return Some(Provider {
+            dmarc: "dmarc.icloud.com",
+            earlier: &["dkim-verifier.icloud.com", "spf.icloud.com"],
+        });
     }
     None
 }
@@ -35,23 +52,31 @@ fn writes_as(server: &str) -> Option<&'static str> {
 /// Whether the provider behind `server` wrote that a DMARC check passed for
 /// `domain`.
 pub(super) fn proven(headers: &[mime::Header], server: &str, domain: &str) -> bool {
-    let Some(provider) = writes_as(server) else {
+    let Some(provider) = provider(server) else {
         return false;
     };
+    let mut dmarc = None;
+    let mut earlier = Vec::new();
     for value in named(headers, "Authentication-Results") {
         let (tokens, complete) = read(value);
-        let name = tokens.iter().find(|token| **token != Token::Space);
-        match name {
-            Some(Token::Text(name) | Token::Quoted(name)) => {
-                if name.eq_ignore_ascii_case(provider) {
-                    return complete && passed(&tokens, domain);
-                }
-            }
-            // This could be the provider's own header, so none below it counts.
+        let name = match tokens.iter().find(|token| **token != Token::Space) {
+            Some(Token::Text(name) | Token::Quoted(name)) => name.to_ascii_lowercase(),
+            // This could be one of the provider's own headers.
             _ => return false,
+        };
+        if name == provider.dmarc {
+            if dmarc.is_some() {
+                return false;
+            }
+            dmarc = Some(complete && passed(&tokens, domain));
+        } else if provider.earlier.contains(&name.as_str()) {
+            if dmarc.is_none() || earlier.contains(&name) {
+                return false;
+            }
+            earlier.push(name);
         }
     }
-    false
+    dmarc == Some(true) && earlier.len() == provider.earlier.len()
 }
 
 /// Whether a header says exactly once that DMARC passed, for this domain.
@@ -246,7 +271,11 @@ mod tests {
             ("imap.example.com", None),
             ("", None),
         ] {
-            assert_eq!(writes_as(server), name, "{server}");
+            assert_eq!(
+                provider(server).map(|provider| provider.dmarc),
+                name,
+                "{server}"
+            );
         }
     }
 
@@ -308,23 +337,54 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_header_that_cannot_be_read_hides_the_ones_below() {
-        let below = "Authentication-Results: mx.google.com; dmarc=pass";
-        for (above, expected) in [
+    fn any_header_that_could_be_a_second_one_of_the_provider_proves_nothing() {
+        let own = "Authentication-Results: mx.google.com; dmarc=pass";
+        for (other, expected) in [
             ("Authentication-Results: mx.example.org; dmarc=fail", true),
             ("Authentication-Results: mx.example.org (x", true),
             ("X: y", true),
             ("Authentication-Results: mx.google.com (x", false),
             ("Authentication-Results: \"mx.google.com", false),
+            ("Authentication-Results: MX.google.com; dmarc=pass", false),
+            ("Authentication-Results: \"mx.google.com\"; none", false),
             ("Authentication-Results: (mx.google.com", false),
             ("Authentication-Results:", false),
         ] {
-            let headers = mime::raw_headers(&format!("{above}\r\n{below}")).unwrap();
-            let proven = proven(&headers, "imap.gmail.com", "example.com");
-            assert_eq!(proven, expected, "{above}");
+            for block in [format!("{other}\r\n{own}"), format!("{own}\r\n{other}")] {
+                let headers = mime::raw_headers(&block).unwrap();
+                let proven = proven(&headers, "imap.gmail.com", "example.com");
+                assert_eq!(proven, expected, "{block}");
+            }
         }
         let long = format!("Authentication-Results: {}", "x".repeat(16 * 1024 + 1));
-        let headers = mime::raw_headers(&format!("{long}\r\n{below}")).unwrap();
+        let headers = mime::raw_headers(&format!("{long}\r\n{own}")).unwrap();
         assert!(!proven(&headers, "imap.gmail.com", "example.com"));
+    }
+
+    #[test]
+    fn an_icloud_result_counts_only_above_one_header_of_each_earlier_check() {
+        let line = |check: &str| match check {
+            "dmarc" => "Authentication-Results: dmarc.icloud.com; dmarc=pass".to_owned(),
+            "dkim" => "Authentication-Results: dkim-verifier.icloud.com; dkim=none".to_owned(),
+            other => format!("Authentication-Results: {other}.icloud.com; {other}=none"),
+        };
+        for (checks, expected) in [
+            ("bimi arc dmarc dkim spf", true),
+            ("dmarc spf dkim", true),
+            ("dmarc", false),
+            ("dmarc dkim", false),
+            ("dmarc spf", false),
+            // iCloud's own ones, and below them what a sender wrote.
+            ("dkim spf dmarc", false),
+            ("dkim spf dmarc dkim spf", false),
+            ("spf dmarc dkim", false),
+            ("dmarc dkim spf dmarc", false),
+            ("dmarc dkim spf spf", false),
+        ] {
+            let lines: Vec<_> = checks.split(' ').map(line).collect();
+            let headers = mime::raw_headers(&lines.join("\r\n")).unwrap();
+            let proven = proven(&headers, "imap.mail.me.com", "example.com");
+            assert_eq!(proven, expected, "{checks}");
+        }
     }
 }

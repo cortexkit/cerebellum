@@ -47,8 +47,8 @@ The expected result:
     always `null`.
   - `unchecked` has `null`: it comes from `answered` being `null`, or from a
     header block that can't be read as a whole, so no single header decides.
-  - `not_proven` has `Authentication-Results` when a topmost result header with
-    the provider's own name was found and didn't prove the sender, and `null`
+  - `not_proven` has `Authentication-Results` when a result header with the
+    provider's own name was found and didn't prove the sender, and `null`
     when the provider wrote no result of its own (an unknown provider, or only
     result headers under other names, which are ignored).
   - `automatic` names the header that says it is automatic. When several do, it
@@ -60,8 +60,21 @@ The expected result:
   when a `From` header led to the refusal, or `[]` when no header decided (a
   line that is no header, or a header name cut short).
 
-Only the topmost `Authentication-Results` header with the provider's name
-counts. For Gmail that name is `mx.google.com`, for iCloud's DMARC result
-`dmarc.icloud.com`. An account at any other provider has no known result name,
+A sender can write `Authentication-Results` headers too, and a provider doesn't
+always write or remove one. So a result counts only under these conditions:
+
+- The provider's name stands on exactly one `Authentication-Results` header of
+  the email. For Gmail that name is `mx.google.com`, for iCloud's DMARC result
+  `dmarc.icloud.com`. Any second one means `not_proven`, and so does a header
+  whose server name can't be read, because it could be one.
+- For iCloud, exactly one header named `dkim-verifier.icloud.com` and exactly
+  one named `spf.icloud.com` stand in the email, both below the DMARC result.
+  iCloud makes these checks first, and each header is added above the earlier
+  ones. A result that the sender wrote stands below all of iCloud's own.
+
+These conditions don't recognize forged results in an email to which the
+provider added none at all, such as one moved there from another account.
+
+An account at any other provider has no known result name,
 so the check for its sender never passes: its emails get `not_proven` (beside
 `answered` if they were answered) unless `unchecked` applies to them.

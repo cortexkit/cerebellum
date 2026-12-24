@@ -720,15 +720,19 @@
    "decided_by": []
   },
   {
-   "name": "the sender's result below Google's changes nothing",
+   "name": "a second result under Google's name, whatever it says",
    "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id a1si1\r\n        for <billing@example.net>;\r\n        Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nAuthentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=sel1 header.b=\"aB3/xY9=\";\r\n       spf=pass (google.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com\r\nAuthentication-Results: mx.google.com; dmarc=fail header.from=example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
    "shown": "Ada Lovelace <ada@example.com>",
    "own": "billing@example.net",
    "server": "imap.gmail.com",
    "answered": false,
    "recipient": "ada@example.com",
-   "signs": [],
-   "decided_by": []
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
   },
   {
    "name": "Google's name in capital letters and quotation marks",
@@ -769,6 +773,111 @@
    ],
    "decided_by": [
     null
+   ]
+  },
+  {
+   "name": "the sender's own DMARC result below iCloud's other ones",
+   "headers": "Return-path: <ada@example.com>\r\nOriginal-recipient: rfc822;billing@example.net\r\nReceived: from mail.example.com (mail.example.com [192.0.2.10])\r\n\tby p00-icloudmta-smtpin (Postfix) with ESMTPS id A1\r\n\tfor <billing@example.net>; Mon, 21 Dec 2026 09:02:03 +0000 (UTC)\r\nAuthentication-Results: bimi.icloud.com; bimi=skipped reason=\"insufficient dmarc\"\r\nX-ARC-Info: policy=fail; arc=none; r1=-20; r2=0\r\nAuthentication-Results: arc.icloud.com; arc=none\r\nX-DMARC-Policy: v=DMARC1; p=none;\r\nX-DMARC-Info: pass=pass; dmarc-policy=none; s=r0; d=r1; pdomain=example.com\r\nAuthentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.com header.i=@example.com header.b=DXlAz4Lc\r\nAuthentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "p42-imap.mail.me.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "the sender's own results of all checks below iCloud's",
+   "headers": "Return-path: <ada@example.com>\r\nOriginal-recipient: rfc822;billing@example.net\r\nReceived: from mail.example.com (mail.example.com [192.0.2.10])\r\n\tby p00-icloudmta-smtpin (Postfix) with ESMTPS id A1\r\n\tfor <billing@example.net>; Mon, 21 Dec 2026 09:02:03 +0000 (UTC)\r\nAuthentication-Results: bimi.icloud.com; bimi=skipped reason=\"insufficient dmarc\"\r\nX-ARC-Info: policy=fail; arc=none; r1=-20; r2=0\r\nAuthentication-Results: arc.icloud.com; arc=none\r\nX-DMARC-Policy: v=DMARC1; p=none;\r\nX-DMARC-Info: pass=pass; dmarc-policy=none; s=r0; d=r1; pdomain=example.com\r\nAuthentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.com header.i=@example.com header.b=DXlAz4Lc\r\nAuthentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nAuthentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.com\r\nAuthentication-Results: spf.icloud.com; spf=pass smtp.mailfrom=ada@example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "p42-imap.mail.me.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "the sender's own results of the checks that iCloud's lack",
+   "headers": "Return-path: <ada@example.com>\r\nOriginal-recipient: rfc822;billing@example.net\r\nReceived: from mail.example.com (mail.example.com [192.0.2.10])\r\n\tby p00-icloudmta-smtpin (Postfix) with ESMTPS id A1\r\n\tfor <billing@example.net>; Mon, 21 Dec 2026 09:02:03 +0000 (UTC)\r\nAuthentication-Results: bimi.icloud.com; bimi=skipped reason=\"insufficient dmarc\"\r\nX-ARC-Info: policy=fail; arc=none; r1=-20; r2=0\r\nAuthentication-Results: arc.icloud.com; arc=none\r\nX-DMARC-Policy: v=DMARC1; p=none;\r\nX-DMARC-Info: pass=pass; dmarc-policy=none; s=r0; d=r1; pdomain=example.com\r\nAuthentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nAuthentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "p42-imap.mail.me.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "a second DMARC result under iCloud's name",
+   "headers": "Return-path: <ada@example.com>\r\nOriginal-recipient: rfc822;billing@example.net\r\nReceived: from mail.example.com (mail.example.com [192.0.2.10])\r\n\tby p00-icloudmta-smtpin (Postfix) with ESMTPS id A1\r\n\tfor <billing@example.net>; Mon, 21 Dec 2026 09:02:03 +0000 (UTC)\r\nAuthentication-Results: bimi.icloud.com; bimi=skipped reason=\"insufficient dmarc\"\r\nX-ARC-Info: policy=fail; arc=none; r1=-20; r2=0\r\nAuthentication-Results: arc.icloud.com; arc=none\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nX-DMARC-Policy: v=DMARC1; p=none;\r\nX-DMARC-Info: pass=pass; dmarc-policy=none; s=r0; d=r1; pdomain=example.com\r\nAuthentication-Results: dkim-verifier.icloud.com; dkim=pass header.d=example.com header.i=@example.com header.b=DXlAz4Lc\r\nAuthentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com\r\nThread-Topic: Invoice 42\r\nThread-Index: AQHcabcdefg==\r\nAccept-Language: en-US, de-DE\r\nContent-Language: en-US\r\nX-MS-Has-Attach:\r\nX-MS-TNEF-Correlator:\r\nx-ms-exchange-messagesentrepresentingtype: 1\r\nx-ms-publictraffictype: Email\r\nX-MS-Exchange-CrossTenant-AuthAs: Internal\r\nARC-Authentication-Results: i=1; mx.example.com 1; spf=pass smtp.mailfrom=example.com; dmarc=pass action=none header.from=example.com; dkim=pass header.d=example.com; arc=none\r\nImportance: normal\r\nAuto-Submitted: no\r\nMIME-Version: 1.0\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "p42-imap.mail.me.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "an iCloud result without the DKIM check",
+   "headers": "Return-path: <ada@example.com>\r\nOriginal-recipient: rfc822;billing@example.net\r\nReceived: from mail.example.com (mail.example.com [192.0.2.10])\r\n\tby p00-icloudmta-smtpin (Postfix) with ESMTPS id A1\r\n\tfor <billing@example.net>; Mon, 21 Dec 2026 09:02:03 +0000 (UTC)\r\nAuthentication-Results: bimi.icloud.com; bimi=skipped reason=\"insufficient dmarc\"\r\nX-ARC-Info: policy=fail; arc=none; r1=-20; r2=0\r\nAuthentication-Results: arc.icloud.com; arc=none\r\nAuthentication-Results: dmarc.icloud.com; dmarc=pass header.from=example.com\r\nX-DMARC-Policy: v=DMARC1; p=none;\r\nX-DMARC-Info: pass=pass; dmarc-policy=none; s=r0; d=r1; pdomain=example.com\r\nAuthentication-Results: spf.icloud.com; spf=pass (spf.icloud.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com\r\nThread-Topic: Invoice 42\r\nThread-Index: AQHcabcdefg==\r\nAccept-Language: en-US, de-DE\r\nContent-Language: en-US\r\nX-MS-Has-Attach:\r\nX-MS-TNEF-Correlator:\r\nx-ms-exchange-messagesentrepresentingtype: 1\r\nx-ms-publictraffictype: Email\r\nX-MS-Exchange-CrossTenant-AuthAs: Internal\r\nARC-Authentication-Results: i=1; mx.example.com 1; spf=pass smtp.mailfrom=example.com; dmarc=pass action=none header.from=example.com; dkim=pass header.d=example.com; arc=none\r\nImportance: normal\r\nAuto-Submitted: no\r\nMIME-Version: 1.0\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "p42-imap.mail.me.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "a second passed result under Google's name",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id a1si1\r\n        for <billing@example.net>;\r\n        Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nAuthentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=sel1 header.b=\"aB3/xY9=\";\r\n       spf=pass (google.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nAuthentication-Results: mx.google.com; dmarc=pass header.from=example.com\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
+   ]
+  },
+  {
+   "name": "a result below Google's whose server can't be read",
+   "headers": "Delivered-To: billing@example.net\r\nReceived: by 2002:a05:7022:1b03:b0:9c:1 with SMTP id x3csp1; Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nReturn-Path: <ada@example.com>\r\nReceived: from mail.example.com (mail.example.com. [192.0.2.10])\r\n        by mx.google.com with ESMTPS id a1si1\r\n        for <billing@example.net>;\r\n        Mon, 21 Dec 2026 01:02:03 -0800 (PST)\r\nAuthentication-Results: mx.google.com;\r\n       dkim=pass header.i=@example.com header.s=sel1 header.b=\"aB3/xY9=\";\r\n       spf=pass (google.com: domain of ada@example.com designates 192.0.2.10 as permitted sender) smtp.mailfrom=ada@example.com;\r\n       dmarc=pass (p=REJECT sp=REJECT dis=NONE) header.from=example.com\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\nMime-Version: 1.0 (Mac OS X Mail 16.0 \\(3864.100.1.1.5\\))\r\nX-Mailer: Apple Mail (2.3864.100.1.1.5)\r\nX-Universally-Unique-Identifier: 0F0F0F0F-0000-4000-8000-000000000042\r\nAuthentication-Results: (mx.google.com; dmarc=pass\r\nFrom: Ada Lovelace <ada@example.com>\r\nTo: billing@example.net\r\nSubject: Invoice 42\r\nDate: Mon, 21 Dec 2026 10:02:01 +0100\r\nMessage-ID: <42@example.com>\r\n",
+   "shown": "Ada Lovelace <ada@example.com>",
+   "own": "billing@example.net",
+   "server": "imap.gmail.com",
+   "answered": false,
+   "recipient": "ada@example.com",
+   "signs": [
+    "not_proven"
+   ],
+   "decided_by": [
+    "Authentication-Results"
    ]
   },
   {
