@@ -388,6 +388,20 @@ const LINUX: &[LinuxTerminal] = &[
         snap: &[],
         programs: &["blackbox", "blackbox-terminal"],
     },
+    // Wave
+    LinuxTerminal {
+        dpkg: &["waveterm"],
+        rpm: &["waveterm"],
+        snap: &["waveterm"],
+        programs: &["waveterm"],
+    },
+    // Termius
+    LinuxTerminal {
+        dpkg: &["termius-app"],
+        rpm: &["termius-app"],
+        snap: &["termius-app"],
+        programs: &["termius-app"],
+    },
 ];
 
 /// Upper and lower case never matter: macOS and Windows don't tell such names

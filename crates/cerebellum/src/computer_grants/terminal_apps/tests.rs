@@ -178,6 +178,8 @@ fn linux_recognises_terminals_by_the_package_of_each_manager() {
         "dpkg:hyper",
         "rpm:tabby-terminal",
         "dpkg:blackbox-terminal",
+        "snap:waveterm",
+        "dpkg:termius-app",
     ] {
         assert!(terminal(identity), "{identity}");
     }
