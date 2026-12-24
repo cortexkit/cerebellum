@@ -122,7 +122,7 @@ impl ProductionLaunchService {
             profile_directory,
             holder_id,
             profile_uuid,
-            arguments,
+            mut arguments,
             rollback,
         } = self.take_launch_profile_checked(
             accepted,
@@ -148,11 +148,14 @@ impl ProductionLaunchService {
             agent_project_id: accepted.identity.agent_project_id.clone(),
             session_kind: accepted.identity.session_kind,
         };
-        let (environment, crash_reports) =
-            match prepare_launch_environment(&profile_directory, executable.attempt()) {
-                Ok(prepared) => prepared,
-                Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
-            };
+        let (environment, crash_reports) = match prepare_launch_environment(
+            &profile_directory,
+            executable.attempt(),
+            &mut arguments,
+        ) {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
+        };
         let (path, verified_executable_identity, pre_spawn_identity_verification) =
             executable.evidence();
         let request = AttestedLaunchRequest {
@@ -285,6 +288,7 @@ type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportD
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
+    _arguments: &mut [OsString],
 ) -> Result<PreparedLaunchEnvironment, Value> {
     let crash_reports = match automatic {
         Some(attempt) => attempt.crash_reports()?,
@@ -297,16 +301,19 @@ pub(super) fn prepare_launch_environment(
     ))
 }
 
-/// Refuse the launch if this account can open no screen. Linux needs no
+/// Refuse the launch if this account can open no screen, and add the argument
+/// that names the screen, which is known only now. Linux needs no
 /// crash-report directory of its own; see its [`browser_launch_environment`].
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
+    arguments: &mut Vec<OsString>,
 ) -> Result<PreparedLaunchEnvironment, Value> {
     let screen = automatic
         .map_or_else(|| BrowserScreen::read(None), automatic::Attempt::screen)
         .ok_or_else(screen::no_desktop_refusal)?;
+    arguments.push(screen.argument());
     Ok((browser_launch_environment(profile_directory, &screen), None))
 }
 

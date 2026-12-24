@@ -5,15 +5,15 @@ use std::os::unix::net::UnixListener;
 /// A runtime directory with a Wayland server that accepts connections.
 struct Desktop {
     directory: PathBuf,
-    _server: UnixListener,
+    server: Option<UnixListener>,
 }
 
 impl Desktop {
     fn new(case: &str) -> Self {
         let directory = PathBuf::from(format!("/tmp/ck-screen-{case}-{}", std::process::id()));
         cerebellum_core::private_fs::create_dir(&directory).unwrap();
-        let _server = UnixListener::bind(directory.join("wayland-0")).unwrap();
-        Self { directory, _server }
+        let server = Some(UnixListener::bind(directory.join("wayland-0")).unwrap());
+        Self { directory, server }
     }
 
     fn variables(&self) -> Vec<(OsString, OsString)> {
@@ -49,7 +49,8 @@ fn choose(
     manager: Option<Environment>,
     own: Vec<(OsString, OsString)>,
 ) -> Option<Vec<(OsString, OsString)>> {
-    BrowserScreen::choose(None, std::future::ready(manager), own).map(|screen| screen.variables)
+    BrowserScreen::choose(None, std::future::ready(manager), own, &|_| true)
+        .map(|screen| screen.variables)
 }
 
 /// A listener that never answers, and the `DISPLAY` that leads to it.
@@ -61,6 +62,23 @@ fn silent_display() -> (TcpListener, String) {
             return (listener, format!("127.0.0.1:{number}"));
         }
     }
+}
+
+/// A server that lets one client in, and the `DISPLAY` that leads to it.
+fn open_display() -> String {
+    use std::io::{Read, Write};
+
+    let (listener, display) = silent_display();
+    std::thread::spawn(move || {
+        let (mut client, _) = listener.accept().unwrap();
+        assert_ne!(client.read(&mut [0; 1024]).unwrap(), 0);
+        // The smallest set-up reply that accepts a client and names one screen.
+        let mut reply = [0_u8; 80];
+        (reply[0], reply[2], reply[28]) = (1, 11, 1);
+        reply[6..8].copy_from_slice(&18_u16.to_ne_bytes());
+        client.write_all(&reply).unwrap();
+    });
+    display
 }
 
 fn stale_display() -> String {
@@ -112,7 +130,8 @@ fn our_own_screen_is_used_whole_when_the_managers_cannot_be_opened() {
 fn a_manager_that_never_answers_ends_in_time_and_leaves_our_own_screen() {
     let desktop = Desktop::new("slow");
     let started = Instant::now();
-    let screen = BrowserScreen::choose(None, std::future::pending(), desktop.variables());
+    let screen =
+        BrowserScreen::choose(None, std::future::pending(), desktop.variables(), &|_| true);
     assert_eq!(
         screen.map(|screen| screen.variables),
         Some(desktop.variables())
@@ -134,6 +153,7 @@ fn a_silent_display_server_ends_in_time_and_the_launch_deadline_shortens_it() {
         Some(started + Duration::from_millis(50)),
         std::future::pending(),
         silent,
+        &|_| true,
     );
     assert_eq!(screen, None);
     assert!(started.elapsed() < STEP_LIMIT);
@@ -143,7 +163,12 @@ fn a_silent_display_server_ends_in_time_and_the_launch_deadline_shortens_it() {
 fn without_a_server_there_is_no_screen_whatever_the_variables_say() {
     let stale = pairs(&[("DISPLAY", &stale_display())]);
     let gone = Desktop::new("gone").variables();
-    for named in [vec![], pairs(&[("DISPLAY", "")]), stale, gone] {
+    // A compositor that crashed leaves its socket file behind.
+    let mut crashed = Desktop::new("crashed");
+    crashed.server.take();
+    assert!(crashed.directory.join("wayland-0").exists());
+    let crashed = crashed.variables();
+    for named in [vec![], pairs(&[("DISPLAY", "")]), stale, gone, crashed] {
         assert_eq!(choose(None, named.clone()), None, "{named:?}");
         assert_eq!(choose(Some(manager(&named)), vec![]), None, "{named:?}");
     }
@@ -156,11 +181,68 @@ async fn a_screen_can_be_found_inside_a_runtime() {
     assert_eq!(choose(None, desktop.variables()), Some(desktop.variables()));
 }
 
+/// Another account may listen where an ended desktop did.
+#[test]
+fn a_wayland_server_of_another_account_is_no_screen() {
+    let desktop = Desktop::new("stranger");
+    let manager = std::future::ready(Some(manager(&desktop.variables())));
+    let screen = BrowserScreen::choose(None, manager, desktop.variables(), &|_| false);
+    assert_eq!(screen, None);
+}
+
+/// The browser gets the variables and the switch of one display server that
+/// opened. X11 comes first. The variables of the other server must not reach
+/// the browser.
+#[test]
+fn the_browser_is_told_only_the_display_server_that_opened() {
+    let desktop = Desktop::new("chosen");
+    let runtime = &desktop.variables()[..1];
+    let (_listener, silent) = silent_display();
+    for (display, admitted, x11) in [
+        (open_display(), true, true),
+        // The Wayland server belongs to another account.
+        (open_display(), false, true),
+        (stale_display(), true, false),
+        (silent, true, false),
+    ] {
+        let named = pairs(&[("DISPLAY", &display), ("XAUTHORITY", "/own/xauth")]);
+        let own = [named.clone(), desktop.variables()].concat();
+        let admit = move |_: &PeerCredentials| admitted;
+        let screen =
+            BrowserScreen::choose(None, std::future::ready(None), own, &admit).expect(&display);
+        if x11 {
+            assert_eq!(screen.argument(), "--ozone-platform=x11");
+            assert_eq!(screen.variables, [&named, runtime].concat());
+        } else {
+            assert_eq!(screen.argument(), "--ozone-platform=wayland");
+            assert_eq!(screen.variables, desktop.variables());
+        }
+        assert!(crate::custody::arguments_are_quarantinable(&[screen
+            .argument()
+            .into_string()
+            .unwrap()]));
+    }
+}
+
+#[test]
+fn a_display_with_a_host_name_counts_only_from_our_own_environment() {
+    let (listener, display) = silent_display();
+    listener.set_nonblocking(true).unwrap();
+    let named = pairs(&[("DISPLAY", &display)]);
+    assert_eq!(choose(Some(manager(&named)), vec![]), None);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert_eq!(choose(None, named), None, "the server stays silent");
+    listener.accept().unwrap();
+}
+
 #[test]
 fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
     let desktop = Desktop::new("hostile");
     let mut named = pairs(&[
-        ("DISPLAY", ":7"),
+        ("DISPLAY", open_display().as_str()),
         ("XAUTHORITY", "/run/user/1000/xauthority"),
     ]);
     named.extend(desktop.variables());
@@ -179,11 +261,18 @@ fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
         ("SUBC_LAUNCH_NONCE", "0123456789abcdef"),
         ("SUBC_LAUNCH_NONCE_FD", "3:12345"),
     ]));
-    let mut expected = pairs(&[("XDG_CONFIG_HOME", "/tmp/browser-profile/config")]);
-    expected.extend(named);
-    expected.extend(std::env::var_os("HOME").map(|home| ("HOME".into(), home)));
-    for (manager, own) in [(Some(manager(&hostile)), vec![]), (None, hostile)] {
-        let screen = BrowserScreen::choose(None, std::future::ready(manager), own).unwrap();
+    // The browser gets X11 from our own set. The manager's X11 display has a
+    // host name, so from there it gets Wayland.
+    named.truncate(3);
+    for (manager, own, screen) in [
+        (Some(manager(&hostile)), vec![], desktop.variables()),
+        (None, hostile, named),
+    ] {
+        let mut expected = pairs(&[("XDG_CONFIG_HOME", "/tmp/browser-profile/config")]);
+        expected.extend(screen);
+        expected.extend(std::env::var_os("HOME").map(|home| ("HOME".into(), home)));
+        let manager = std::future::ready(manager);
+        let screen = BrowserScreen::choose(None, manager, own, &|_| true).unwrap();
         assert_eq!(
             browser_launch_environment(Path::new("/tmp/browser-profile"), &screen),
             expected
