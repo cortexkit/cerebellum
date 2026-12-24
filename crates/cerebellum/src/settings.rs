@@ -102,17 +102,13 @@ fn schema_declaration() -> Value {
         default: Value,
         safety: Value,
     ) -> Value {
-        let boolean = default.is_boolean();
-        let kind = if boolean { "boolean" } else { "string" };
         let mut value = level(
-            field(kind, title, description, default, ApplyKind::Live),
+            field("string", title, description, default, ApplyKind::Live),
             "simple",
         );
         directed(&mut value, order.clone());
         value["x-ck-safety"] = safety;
-        if !boolean {
-            value["enum"] = order;
-        }
+        value["enum"] = order;
         value
     }
     // Limits a setting to the systems where it does anything; apps hide it elsewhere.
@@ -248,8 +244,20 @@ fn schema_declaration() -> Value {
     directed(&mut browser_mode, json!(["automatic", "off"]));
     let each_site = ("each_site", "Each new website asks you");
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
-    let tap = (false, "Approve with a tap");
-    let device_check = (true, "Verify it's you to approve");
+    // The person now decides this once, in the settings of Approvals. The
+    // value still counts with an Approvals that has no such setting. It stays
+    // out of the safety levels, which can't write a hidden setting.
+    let mut device_check = hidden(level(
+        field(
+            "boolean",
+            "Verify it's you for approvals",
+            "Former setting. Approvals decides now whether approving needs a check; this value counts only with an older version of Approvals.",
+            json!(false),
+            Live,
+        ),
+        "simple",
+    ));
+    directed(&mut device_check, json!([false, true]));
     let full_site = (
         "full_site",
         "One approval gives Full site access on named sites",
@@ -325,13 +333,7 @@ fn schema_declaration() -> Value {
                 ),
             })),
             "approvals": group("Approvals", json!({
-                "device_check": bounded_approval(
-                    "Verify it's you for approvals",
-                    "Verify it's you when approving website access, app access, or mouse and keyboard control.",
-                    json!([false, true]),
-                    json!(false),
-                    safety_presets([tap, tap, device_check, device_check]),
-                ),
+                "device_check": device_check,
                 "website_access": website_access,
             }))
         }

@@ -1861,7 +1861,7 @@ impl ComputerGrants {
             .await
             .map_err(|error| card_refusal(&CardEnding::of_refusal(&error)))?;
         session
-            .check_device_presence(context.approvals.device_check)
+            .everyday_device_check(context.approvals.device_check)
             .map_err(|ending| card_refusal(&ending))?;
         let identity = match need {
             GrantNeed::App { code, .. } => {
@@ -2408,7 +2408,7 @@ impl ComputerGrants {
         identity: Option<AppIdentity>,
         signature_changed: bool,
         agent_name: Option<&str>,
-        device_check: bool,
+        device_check_setting: bool,
         #[cfg(takeover_timed_approval_reviewed)] timed_takeover: Option<&timed_takeover::Question>,
     ) -> Result<(Waiter<'_>, SettledWatch, watch::Receiver<bool>), ConsentRefusal> {
         let _creation = self.creation.lock().await;
@@ -2438,6 +2438,9 @@ impl ComputerGrants {
                 }
                 None => (subject, None),
             };
+        let device_check = session
+            .everyday_device_check(device_check_setting)
+            .map_err(|ending| card_refusal(&ending))?;
         let subject_key = (subject.clone(), device_check);
         if let Some((ask_id, id, settled, completion)) =
             join_open(&mut lock(&self.state), &subject_key)
@@ -2519,7 +2522,13 @@ impl ComputerGrants {
         } else {
             let card = build(&body, deadline, carrier.requester_ref().as_deref(), None)
                 .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
-                .with_device_check(device_check);
+                .everyday(device_check_setting);
+            #[cfg(takeover_timed_approval_reviewed)]
+            if let Some(question) = timed_takeover {
+                if session.approvals_decides_device_check() {
+                    question.leave_device_check_to_approvals(&mut lock(&self.state));
+                }
+            }
             session
                 .raise_grant(
                     card,

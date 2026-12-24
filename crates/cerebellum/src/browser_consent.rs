@@ -184,9 +184,12 @@ pub(crate) async fn raise(
     website_timing: WebsiteTiming,
     question: &Question,
     detached: bool,
-    device_check: bool,
+    device_check_setting: bool,
 ) -> Result<(String, Arc<Completion>), Ending> {
-    session.check_device_presence(device_check)?;
+    // Only website cards are everyday cards. The profile questions raised here
+    // follow no device check setting.
+    let device_check = matches!(question.prepared, PreparedConsent::Browser(_))
+        && session.everyday_device_check(device_check_setting)?;
     // A caller that suspends on the card is held on it instead (see
     // `DeskSession::hold_for_program`).
     let detached = detached && !crate::codemode::accepts_held();
@@ -217,14 +220,14 @@ pub(crate) async fn raise(
     let request = match &question.prepared {
         PreparedConsent::Browser(_) => website_timing
             .build(body, deadline, reference)
-            .map(|card| Request::Website(card.with_device_check(device_check))),
+            .map(|card| Request::Website(card.everyday(device_check_setting))),
         PreparedConsent::Rebind(_) => {
             CardRequest::profile_reidentification(body, deadline, reference, None)
-                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+                .map(Request::Ordinary)
         }
         PreparedConsent::Clear(_) => {
             CardRequest::stuck_profile_clearance(body, deadline, reference, None)
-                .map(|card| Request::Ordinary(card.with_device_check(device_check)))
+                .map(Request::Ordinary)
         }
     }
     .map_err(|_| Ending::DeliveryFailed)?;

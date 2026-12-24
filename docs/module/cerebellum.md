@@ -307,7 +307,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/approvals/device_check`
 
-**Verify it's you for approvals.** When `true`, approving website access, app access, or mouse and keyboard control asks you to verify it's you on your device. If the approval service cannot ask for that, the approval card is not shown. Default `false`. Saved sign-in approvals always ask you to verify it's you. Applies to the next call.
+Hidden former setting: whether everyday approvals, such as for a website, an app or your mouse, ask you to verify it's you is now set once for all modules in the settings of Approvals, and this value counts only with an older version of Approvals. Default `false`.
 
 ### `/browser/executable_path`
 

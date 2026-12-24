@@ -13,6 +13,7 @@ use subc_protocol::{Flags, Principal, Priority, PROTOCOL_VERSION};
 #[derive(Default)]
 struct ServiceState {
     card_picks: bool,
+    card_check_setting: bool,
     defer_awaits: bool,
     requests: Vec<Value>,
     consumed: usize,
@@ -33,6 +34,11 @@ pub(crate) struct CardService {
 impl CardService {
     fn enable_card_picks(&self) {
         lock(&self.state).card_picks = true;
+    }
+
+    /// Let Approvals decide whether everyday cards ask for the device check.
+    fn enable_card_check_setting(&self) {
+        lock(&self.state).card_check_setting = true;
     }
 
     pub(crate) fn new() -> Arc<Self> {
@@ -209,16 +215,21 @@ impl CingulateOpener for Arc<CardService> {
 struct ServiceRoute(Arc<CardService>);
 impl CingulateRoute for ServiceRoute {
     fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
+        let (card_picks, card_check_setting) = {
+            let state = lock(&self.0.state);
+            (state.card_picks, state.card_check_setting)
+        };
         Some(crate::cingulate_client::features::CingulateFeatures {
             option_group: true,
             single_use: false,
             no_expiry: false,
             secret_use_approval: false,
-            card_picks: lock(&self.0.state).card_picks,
+            card_picks,
             card_presence: false,
             transient_preview_once: false,
             deny_revoke_check: false,
             answer_uptime: true,
+            card_check_setting,
         })
     }
     fn call<'a>(
