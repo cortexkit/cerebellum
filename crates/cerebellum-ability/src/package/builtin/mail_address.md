@@ -20,8 +20,8 @@ the result object. A direct `ability_use` call shows only “Done.”
   empty; keep going while `next_cursor` is present. Each item includes an opaque
   `id`, `date_ms`, `from`, `to`, `cc`, `subject`, `read`, `attachments` (a count)
   and `truncated` (members shortened to fit). `skipped`, if there is one, is how
-  many messages are missing here because Mail didn't answer about them in time.
-  They may be for you or for somebody else, and Mail is asked again after a day.
+  many messages Mail didn't answer about in time. They may be for you or for
+  somebody else, and Mail is asked again after a day.
 - `tools.mail_address.messages_get` (action `messages.get`) takes `id` from
   the list. It returns `item`, with the same members plus `body` (text or null),
   `body_state` and `attachment_names`. The attachment contents are not available.
@@ -78,8 +78,6 @@ what to do; it also says when a draft may be left in Mail.
 - `reply_recipient_unclear`: this email can't be answered.
 - `reply_sender_unavailable`: Mail can't send from your address.
 - `original_changed`: the email changed, moved or was answered meanwhile.
-  `message` says what to do.
-- `reply_below_original`: a setting in Mail would put the reply below the
-  original email. `message` names the setting; the person has to change it.
+- `reply_below_original`: the person has to change a setting in Mail first.
 - `reply_not_checked`: where Mail put the reply couldn't be checked. Try again
   later.
