@@ -111,6 +111,17 @@ impl Entorhinal {
         self.methods().iter().filter(|m| **m == method).count()
     }
 
+    /// The Fonsos `agent.resolve` asked about, in the order it asked.
+    pub(super) fn resolved(&self) -> Vec<String> {
+        let script = self.script.lock().unwrap();
+        script
+            .calls
+            .iter()
+            .filter(|(method, _)| *method == "agent.resolve")
+            .map(|(_, params)| params["agent_id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
     /// The seconds from `start` to each `agent.list`.
     pub(super) fn listed_after(&self, start: tokio::time::Instant) -> Vec<u64> {
         let script = self.script.lock().unwrap();
