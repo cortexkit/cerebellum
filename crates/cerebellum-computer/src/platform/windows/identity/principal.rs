@@ -309,8 +309,9 @@ pub fn signed_script_host(principal: &Principal) -> bool {
 }
 
 /// Programs that run other programs' code, by the original file name of a
-/// signed program. The signer and the name are the same whichever app runs in
-/// such a program, so they can't say which app the person approved.
+/// signed program or the file name of an unsigned one. Signer, name and bytes
+/// are the same whichever app runs in such a program, so they can't say which
+/// app the person approved.
 const SHARED_RUNTIMES: &[&str] = &[
     "java.exe",
     "javaw.exe",
@@ -345,7 +346,11 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 /// with it.
 pub fn shared_runtime(principal: &Principal) -> bool {
     match principal {
-        Principal::Signed { program, .. } => {
+        Principal::Signed { program, .. }
+        | Principal::Unsigned {
+            image_name: program,
+            ..
+        } => {
             SHARED_RUNTIMES
                 .iter()
                 .any(|runtime| program.eq_ignore_ascii_case(runtime))
@@ -357,7 +362,6 @@ pub fn shared_runtime(principal: &Principal) -> bool {
         Principal::Packaged { family, .. } => {
             starts_with_ignore_case(family, "PythonSoftwareFoundation.Python.")
         }
-        Principal::Unsigned { .. } => false,
     }
 }
 
@@ -508,6 +512,12 @@ mod tests {
             "AutoHotkeyU64.exe",
         ]) {
             assert!(shared_runtime(&signed("Contoso", program)), "{program}");
+            // Git for Windows comes with an unsigned perl.exe.
+            let unsigned = Principal::Unsigned {
+                sha256: [0; 32],
+                image_name: (*program).into(),
+            };
+            assert!(shared_runtime(&unsigned), "{program}");
         }
         for program in ["javaws.exe", "AutoHotkey.dll", "code.exe", "é.exe", "py"] {
             assert!(!shared_runtime(&signed("Contoso", program)), "{program}");

@@ -140,7 +140,14 @@ pub(super) fn render_options(
                     ConsentOption::grant(*id, label)
                         .with_detail(code.process_approval_reason().warning())
                 }
-                ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
+                ALLOW_30M => {
+                    let option = ConsentOption::grant(*id, format!("Use {app} for 30 minutes"));
+                    if need.is_shared_runtime() {
+                        option.with_detail(super::shared_runtimes::WARNING)
+                    } else {
+                        option
+                    }
+                }
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),
                 ALLOW_ONCE => {
                     #[cfg(takeover_timed_approval_reviewed)]

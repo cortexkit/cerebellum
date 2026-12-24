@@ -16,6 +16,10 @@ use std::{sync::Arc, time::Instant};
 
 const MAX_PATH: usize = 64;
 
+/// How far up a chain of parents is followed. A web page can nest a field more
+/// deeply than a tree is read. The operation's own time limit still applies.
+const MAX_ANCESTORS: usize = 256;
+
 pub(super) struct TreeBudget {
     max_elements: usize,
     max_depth: usize,
@@ -263,7 +267,7 @@ impl<'a> UiWindow<'a> {
             return Ok(true);
         }
         let mut current = self.uia.parent(element)?;
-        for _ in 0..MAX_PATH {
+        for _ in 0..MAX_ANCESTORS {
             let parent = current.ok_or(ReadError::Unreadable)?;
             if self.node(&parent)?.hazard() {
                 return Ok(false);
@@ -376,8 +380,9 @@ impl<'a> UiWindow<'a> {
 
     /// The element that would get keys now, when `hwnd` has the focus. See
     /// [`focus_for_input`].
-    pub fn focus_for_input(&self, hwnd: u32) -> ReadResult<ElementHandle> {
-        Ok(focus_for_input(self, hwnd)?.handle())
+    pub fn focus_for_input(&self, hwnd: u32) -> ReadResult<(UiaElementRef, ElementHandle)> {
+        let (element, node) = focus_for_input(self, hwnd)?;
+        Ok((element, node.handle()))
     }
 
     /// The focus as `read_state` shows it. See [`focus_or_window`]; its answer
@@ -707,7 +712,8 @@ trait FocusScope {
     fn node(&self, element: &Self::Ref) -> ReadResult<Self::Node>;
     fn key(node: &Self::Node) -> &ElementKey;
     fn element_key(&self, element: &Self::Ref) -> ReadResult<ElementKey>;
-    fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref>;
+    /// Prove that the element is in the bound window.
+    fn under_root(&self, element: &Self::Ref) -> ReadResult<()>;
     fn is_root(&self, element: &Self::Ref) -> ReadResult<bool>;
     fn same(&self, left: &Self::Ref, right: &Self::Ref) -> ReadResult<bool>;
     fn focused_binding(&self, hwnd: u32) -> ReadResult<()>;
@@ -741,8 +747,13 @@ impl FocusScope for UiWindow<'_> {
         self.element_key(element)
     }
 
-    fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref> {
-        self.find(key)
+    fn under_root(&self, element: &Self::Ref) -> ReadResult<()> {
+        reaches_root(
+            element,
+            |element| Ok(self.uia.same(element, &self.root)?),
+            |element| self.contained(element),
+            |element| Ok(self.uia.parent(element)?),
+        )
     }
 
     fn is_root(&self, element: &Self::Ref) -> ReadResult<bool> {
@@ -758,12 +769,39 @@ impl FocusScope for UiWindow<'_> {
     }
 }
 
+/// Follow the parents of `element` up to the root, and check on the way that
+/// each of them belongs to the app and its window.
+///
+/// Looking for the element from the root downwards proves the same, but it reads
+/// everything before it: a whole web page for a field at its end. An input read
+/// has no time for that.
+fn reaches_root<T>(
+    element: &T,
+    is_root: impl Fn(&T) -> ReadResult<bool>,
+    contained: impl Fn(&T) -> ReadResult<()>,
+    parent: impl Fn(&T) -> ReadResult<Option<T>>,
+) -> ReadResult<()> {
+    contained(element)?;
+    if is_root(element)? {
+        return Ok(());
+    }
+    let mut above = parent(element)?;
+    for _ in 0..MAX_ANCESTORS {
+        let current = above.ok_or(ReadError::Unreadable)?;
+        contained(&current)?;
+        if is_root(&current)? {
+            return Ok(());
+        }
+        above = parent(&current)?;
+    }
+    Err(ReadError::Bound)
+}
+
 /// What UI Automation says about the focus while `hwnd` has it.
-enum FocusCandidate<N> {
+enum FocusCandidate<R, N> {
     /// The focused element, proven to be in the window.
-    Proven(N),
-    /// The focused element couldn't be read, or couldn't be found again in the
-    /// window.
+    Proven(R, N),
+    /// The focused element couldn't be read, or isn't in the window.
     Refused(ReadError),
     /// UI Automation names another native window than Windows does.
     OtherWindow,
@@ -777,9 +815,9 @@ enum FocusCandidate<N> {
 /// fields without a window of their own. If such a field can't be read, the
 /// window around it says nothing about it: a window is never a password field,
 /// so it would let text into one.
-fn focus_for_input<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
+fn focus_for_input<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<(S::Ref, S::Node)> {
     let refusal = match focus_candidate(scope, hwnd).map_err(too_deep_to_prove)? {
-        FocusCandidate::Proven(node) => return Ok(node),
+        FocusCandidate::Proven(element, node) => return Ok((element, node)),
         // These end the whole read, so the caller has to see which one it was.
         FocusCandidate::Refused(error) if recoverable(error).is_err() => error,
         _ => ReadError::Unreadable,
@@ -799,7 +837,7 @@ fn focus_for_input<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
 /// same here, so a move between them goes unnoticed.
 fn focus_or_window<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
     let _reason = match focus_candidate(scope, hwnd)? {
-        FocusCandidate::Proven(node) => return Ok(node),
+        FocusCandidate::Proven(_, node) => return Ok(node),
         FocusCandidate::Refused(_error) => {
             desk_note!(
                 "uia.focus.route",
@@ -817,7 +855,10 @@ fn focus_or_window<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<S::Node> {
     native_focus(scope, hwnd, &scope.at_window(hwnd)?)
 }
 
-fn focus_candidate<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<FocusCandidate<S::Node>> {
+fn focus_candidate<S: FocusScope>(
+    scope: &S,
+    hwnd: u32,
+) -> ReadResult<FocusCandidate<S::Ref, S::Node>> {
     check_focus_binding(scope, hwnd, "initial")?;
     let Some(focused) = desk_step!("uia.focus.get_focused_element", scope.focused_element())?
     else {
@@ -829,7 +870,8 @@ fn focus_candidate<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<FocusCandi
                 "uia.focus.route",
                 "virtual_candidate=false fallback=false reason=native_focused_element"
             );
-            native_focus(scope, hwnd, &focused).map(FocusCandidate::Proven)
+            let node = native_focus(scope, hwnd, &focused)?;
+            Ok(FocusCandidate::Proven(focused, node))
         }
         Some(_) => Ok(FocusCandidate::OtherWindow),
         None => {
@@ -837,7 +879,7 @@ fn focus_candidate<S: FocusScope>(scope: &S, hwnd: u32) -> ReadResult<FocusCandi
             Ok(match virtual_focus(scope, &focused, hwnd) {
                 Ok(node) => {
                     desk_note!("uia.focus.route", "fallback=false reason=virtual_accepted");
-                    FocusCandidate::Proven(node)
+                    FocusCandidate::Proven(focused, node)
                 }
                 Err(error) => FocusCandidate::Refused(error),
             })
@@ -854,10 +896,7 @@ fn native_focus<S: FocusScope>(scope: &S, hwnd: u32, found: &S::Ref) -> ReadResu
             .map(|native| native == Some(hwnd))
     );
     let node = desk_step!("uia.focus.native.node", scope.node(found))?;
-    desk_step!(
-        "uia.focus.native.content_root_lookup",
-        scope.find(S::key(&node))
-    )?;
+    desk_step!("uia.focus.native.under_root", scope.under_root(found))?;
     check_focus_binding(scope, hwnd, "native_recheck")?;
     Ok(node)
 }
@@ -874,7 +913,7 @@ fn check_focus_binding<S: FocusScope>(scope: &S, hwnd: u32, _phase: &str) -> Rea
 
 fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> ReadResult<S::Node> {
     // Global UIA focus can name an HWND-less element in another window, even
-    // in the same process. Read its node only after a lookup from the bound root.
+    // in the same process. Read its node only after proving where it is.
     let key = desk_step!(
         "uia.focus.virtual.candidate_key",
         scope.element_key(candidate)
@@ -884,22 +923,12 @@ fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> Rea
         "runtime_id={:?}",
         key.runtime_id
     );
-    let resolved = desk_step!("uia.focus.virtual.content_root_lookup", scope.find(&key))?;
+    desk_step!("uia.focus.virtual.under_root", scope.under_root(candidate))?;
     focus_check!(
         "virtual.not_root",
-        scope.is_root(&resolved).map(|root| !root)
+        scope.is_root(candidate).map(|root| !root)
     );
-    focus_check!(
-        "virtual.no_native_hwnd",
-        scope
-            .native_window(&resolved)
-            .map(|native| native.is_none())
-    );
-    focus_check!(
-        "virtual.same_resolved_element",
-        scope.same(candidate, &resolved)
-    );
-    let node = desk_step!("uia.focus.virtual.node", scope.node(&resolved))?;
+    let node = desk_step!("uia.focus.virtual.node", scope.node(candidate))?;
     // UIA focus can move between virtual elements without changing hwndFocus.
     let now = desk_step!(
         "uia.focus.virtual.current_focus",
@@ -912,7 +941,7 @@ fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> Rea
         "virtual.current_has_no_hwnd",
         scope.native_window(&now).map(|native| native.is_none())
     );
-    focus_check!("virtual.same_current_element", scope.same(&resolved, &now));
+    focus_check!("virtual.same_current_element", scope.same(candidate, &now));
     focus_check!(
         "virtual.same_current_key",
         scope.element_key(&now).map(|current| current == key)
@@ -924,7 +953,7 @@ fn virtual_focus<S: FocusScope>(scope: &S, candidate: &S::Ref, hwnd: u32) -> Rea
 /// An input read that meets `Bound` reports a text that is too long to find the
 /// caret in. A field nested too deeply to be proven has to say something else:
 /// it can't be read.
-pub(super) fn too_deep_to_prove(error: ReadError) -> ReadError {
+fn too_deep_to_prove(error: ReadError) -> ReadError {
     match error {
         ReadError::Bound => ReadError::Unreadable,
         other => other,

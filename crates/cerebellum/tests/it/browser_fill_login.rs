@@ -2750,10 +2750,10 @@ async fn dedicated_approval_requires_the_capability_and_maps_filing_refusals() {
         assert_eq!(reply["outcome"], outcome, "{reply}");
         assert_eq!(reason_code(&reply), reason, "{reply}");
         if code.is_none() {
-            assert!(reply["detail"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("secret-use-approval/v1"));
+            assert_eq!(
+                reply["detail"]["reason"],
+                "this version of Approvals can't ask about saved logins"
+            );
             assert!(carrier
                 .calls()
                 .iter()

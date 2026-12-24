@@ -241,10 +241,7 @@ pub(super) fn input_focus(
         let native =
             cerebellum_windows::gui_thread_windows(thread).map_err(|_| ReadError::Unreadable)?;
         let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
-        let element = scope.focus_for_input(native.focus.ok_or(ReadError::Unreadable)?)?;
-        let found = scope
-            .find(&element_token(&element)?.key)
-            .map_err(uia::too_deep_to_prove)?;
+        let (found, element) = scope.focus_for_input(native.focus.ok_or(ReadError::Unreadable)?)?;
         let caret = scope.input_selection(&found, caret_limit)?;
         scope.confirm()?;
         if cerebellum_windows::gui_thread_windows(thread)
@@ -291,8 +288,7 @@ pub(super) fn pointer_safe(
             let focused_scope = UiWindow::new(uia, process, pid, generation, window, end)?;
             // Without a focus in the window there is no field to protect.
             if let Some(hwnd) = native.focus {
-                let element = focused_scope.focus_for_input(hwnd)?;
-                let found = focused_scope.find(&element_token(&element)?.key)?;
+                let (found, _) = focused_scope.focus_for_input(hwnd)?;
                 if !focused_scope.safe_path(&found)? {
                     return Err(ReadError::Unsupported);
                 }
@@ -617,7 +613,7 @@ fn focused_mark(
             MarkFocus::WindowOnly => None,
             MarkFocus::ForInput => info
                 .focus
-                .map(|hwnd| ui.focus_for_input(hwnd))
+                .map(|hwnd| ui.focus_for_input(hwnd).map(|(_, focus)| focus))
                 .transpose()?,
             MarkFocus::OrWindow => ui.focus_or_window(info.focus)?,
         };

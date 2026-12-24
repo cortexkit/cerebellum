@@ -49,7 +49,7 @@ const KEYS: [u8; 16] = [
 /// held on a thread of its own, as another program would hold it.
 struct TakenShortcut {
     end: Option<mpsc::Sender<()>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<bool>>,
 }
 
 impl TakenShortcut {
@@ -59,9 +59,10 @@ impl TakenShortcut {
         let thread = std::thread::spawn(move || {
             let held = RegisteredHotKey::register(hot_key);
             let _ = started.send(held.as_ref().map(|_| ()).map_err(ToString::to_string));
-            if held.is_ok() {
+            held.is_ok_and(|held| {
                 let _ = ended.recv();
-            }
+                held.was_pressed()
+            })
         });
         let held = Self {
             end: Some(end),
@@ -70,14 +71,23 @@ impl TakenShortcut {
         ready.recv()??;
         Ok(held)
     }
+
+    /// Give the shortcut back and say whether it was pressed meanwhile.
+    fn give_back(mut self) -> bool {
+        self.end()
+    }
+
+    fn end(&mut self) -> bool {
+        drop(self.end.take());
+        self.thread
+            .take()
+            .is_some_and(|thread| thread.join().unwrap_or(true))
+    }
 }
 
 impl Drop for TakenShortcut {
     fn drop(&mut self) {
-        drop(self.end.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.end();
     }
 }
 
@@ -628,15 +638,14 @@ impl Desk<'_> {
             shift: true,
         })?;
         let call = self.call("computer.keys", args, true).await?;
-        drop(taken);
-        let problems = rules::registered_shortcut_problems(&free.reply, &call.seen(), call.ticks);
+        let pressed = taken.give_back();
+        let problems = rules::registered_shortcut_problems(&free.reply, &call.seen(), pressed);
         self.row(
             "I.keys.registered",
             &problems,
             format!(
-                "keys={keys:?} while_free=[{}] last_input_ticks={:?} remedy={} {}",
+                "keys={keys:?} while_free=[{}] pressed_while_taken={pressed} remedy={} {}",
                 free.describe(),
-                call.ticks,
                 call.reply["remedy"],
                 call.describe()
             ),

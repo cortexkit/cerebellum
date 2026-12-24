@@ -1096,9 +1096,16 @@ impl Sequence {
                 return Err("piece_uncertain");
             }
             let track = start.zip(text);
-            let focused = self
-                .read_same_focus(desk, track.is_some())
-                .map_err(|_| "piece_uncertain")?;
+            let focused = match self.read_same_focus(desk, track.is_some()) {
+                Ok(focused) => focused,
+                // A web page changes while it takes the text, and a reading can
+                // fail for that. Nothing more is sent before one succeeds.
+                Err("focus_unreadable") => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Err(_) => return Err("piece_uncertain"),
+            };
             if desk.route_changed() || desk.recipient().is_err() || desk.late() {
                 return Err("piece_uncertain");
             }

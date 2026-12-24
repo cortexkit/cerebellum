@@ -59,6 +59,18 @@ impl RegisteredHotKey {
         released
     }
 
+    /// Whether the shortcut was pressed since it was registered. Windows tells
+    /// the thread that registered it.
+    #[cfg(feature = "desk-probe")]
+    pub fn was_pressed(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE, WM_HOTKEY};
+        // SAFETY: An all-zero `MSG` is valid, and the call only fills it.
+        unsafe {
+            let mut message = std::mem::zeroed();
+            PeekMessageW(&mut message, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0
+        }
+    }
+
     fn unregister(&self) -> io::Result<()> {
         // SAFETY: This value can't leave the thread that registered the ID.
         if unsafe { UnregisterHotKey(null_mut(), self.id) } == 0 {
