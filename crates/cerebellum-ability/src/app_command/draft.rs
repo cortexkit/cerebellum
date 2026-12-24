@@ -2,10 +2,11 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use crate::package::contains_control;
+use crate::{label::shows_something, package::contains_control};
 
 use super::{raw::unique_all_levels, DraftError, DraftReason, DraftReason::*};
 
+mod hidden;
 #[cfg(test)]
 mod tests;
 
@@ -183,15 +184,29 @@ fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
     }) {
         return Err(TextControl);
     }
-    if text.chars().all(|c| c.is_whitespace() || is_joiner(c)) {
+    if !shows_something(text) {
         return Err(Blank);
+    }
+    if hidden::has_invisible(text) || hidden::has_long_gap(text) {
+        return Err(TextControl);
     }
     Ok(())
 }
 
-/// Whether a subject with this character is refused.
-pub(crate) fn refused_in_subject(c: char) -> bool {
+fn refused_in_subject(c: char) -> bool {
     matches!(c, '\u{2028}' | '\u{2029}') || control(c)
+}
+
+/// `text` without what a subject may not hold. A control character becomes a
+/// space, because it can stand between two words. A character that shows
+/// nothing goes.
+pub(crate) fn clean_subject(text: &str) -> String {
+    let text: Vec<char> = text.chars().collect();
+    let clean = |(at, &c): (usize, &char)| match c {
+        c if refused_in_subject(c) => Some(' '),
+        c => (!hidden::is_hidden(&text, at)).then_some(c),
+    };
+    text.iter().enumerate().filter_map(clean).collect()
 }
 
 fn control(c: char) -> bool {
