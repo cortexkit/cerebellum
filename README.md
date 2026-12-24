@@ -71,7 +71,8 @@ Linux 5.3 or newer) or `.rpm` package (with Linux 5.6 or newer). The
 to connect your own Chrome.
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
-Monitoring permission for `ck-cerebellum`, granted in System Settings.
+Monitoring permission for "Browser and Computer Use", granted in System Settings.
+A build of your own is listed there as `ck-cerebellum`.
 
 On Windows, a Fonso can list and open apps, read an app's contents, press
 buttons and other controls, write into fields, take pictures of an app's
