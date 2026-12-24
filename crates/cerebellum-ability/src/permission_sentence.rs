@@ -11,8 +11,10 @@
 
 use crate::label::app_name_or_identity;
 
-/// The start of the table's keys for the questions; the rest names the service.
-const QUESTION_KEY: &str = "REQUEST_ACCESS_SERVICE_";
+/// How the table's keys for the questions start; the rest names the service. The
+/// second kind asks a program's way from a part of something to all of it. Other
+/// keys, such as `REQUEST_ACCESS_FULL_`, are labels of buttons.
+const QUESTION_KEYS: [&str; 2] = ["REQUEST_ACCESS_SERVICE_", "REQUEST_ACCESS_UPGRADE_"];
 
 /// The longest name that is passed on, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
@@ -52,7 +54,9 @@ impl PermissionSentences {
         let mut patterns: Vec<_> = table
             .into_iter()
             .filter_map(|entry| {
-                let service = entry.key.strip_prefix(QUESTION_KEY)?;
+                let service = QUESTION_KEYS
+                    .iter()
+                    .find_map(|start| entry.key.strip_prefix(start))?;
                 let pattern = Pattern::parse(service, &entry.sentence)?;
                 Some((
                     language_rank(&entry.language, preferred),
@@ -270,8 +274,14 @@ mod tests {
             "REQUEST_ACCESS_SERVICE_Machines",
             "Allow the applications below to use 100%% of the network?",
         ),
+        (
+            "en",
+            "REQUEST_ACCESS_UPGRADE_Calendar",
+            "Allow “%@” full access to your calendar?",
+        ),
         // Not a question, so a window with this text is no permission window.
         ("en", "TITLE_Downloads", "“%@” is happy."),
+        ("en", "REQUEST_ACCESS_FULL_Calendar", "Allow Full Access"),
         (
             "de",
             "REQUEST_ACCESS_SERVICE_Downloads",
@@ -318,6 +328,14 @@ mod tests {
                 sentence: text.into(),
             })
         );
+    }
+
+    #[test]
+    fn a_question_for_more_than_before_counts_and_the_label_of_a_button_does_not() {
+        let question = read("Allow “Notes” full access to your calendar?").unwrap();
+        assert_eq!(question.service, "Calendar");
+        assert_eq!(question.program.as_deref(), Some("Notes"));
+        assert_eq!(read("Allow Full Access"), None);
     }
 
     #[test]

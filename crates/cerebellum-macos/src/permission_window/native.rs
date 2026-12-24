@@ -5,6 +5,7 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
 use objc2::runtime::AnyObject;
@@ -236,7 +237,13 @@ fn elements(list: &CFType) -> Vec<AxRetainedElement> {
         .collect()
 }
 
-struct Window;
+/// How long reading a window may take altogether. The follower thread also moves
+/// the agents' cursors, and each element may take as long as one message may.
+const READ_LIMIT: Duration = Duration::from_secs(3);
+
+struct Window {
+    until: Instant,
+}
 
 impl Elements for Window {
     type Element = AxRetainedElement;
@@ -255,6 +262,10 @@ impl Elements for Window {
             Ok(Some(children)) => elements(&children),
             _ => Vec::new(),
         }
+    }
+
+    fn out_of_time(&self) -> bool {
+        Instant::now() >= self.until
     }
 }
 
@@ -343,7 +354,10 @@ fn appeared(id: u64, window: AxRetainedElement) {
     if subscribe(&observer, &window, DESTROYED, number).is_err() {
         return;
     }
-    let first_text = first_static_text(&Window, &window);
+    let reading = Window {
+        until: Instant::now() + READ_LIMIT,
+    };
+    let first_text = first_static_text(&reading, &window);
     WATCHES.with(|watches| {
         if let Some(watch) = watches.borrow_mut().get_mut(&id) {
             watch.windows.push((number, window));
