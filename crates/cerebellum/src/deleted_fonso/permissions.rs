@@ -54,6 +54,11 @@ pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) ->
     #[cfg(any(test, organizer_changes_reviewed))]
     let (changes, started_changes) = off_worker(|| remove_changes(planes, agent, counts));
     let grants = off_worker(|| management.agent_grants().remove_agent(agent, counts)).is_ok();
+    // These two are kept in memory only, for sessions that may still run.
+    #[cfg(any(windows, test))]
+    management
+        .computer_grants()
+        .revoke_process_approvals_for_agent(agent);
     #[cfg(takeover_timed_approval_reviewed)]
     management
         .computer_grants()
@@ -125,6 +130,9 @@ fn remove_abilities(
     let Some(store) = &management.ability_grants else {
         return Ok((None, true));
     };
+    // An update of the abilities can be on its way, and then nothing can be
+    // removed yet. The Fonso's running calls end all the same.
+    store.end_agent(agent)?;
     let catalog = reconcile::installations(planes)?;
     let _commit = catalog.map(Reconciler::serving).transpose()?;
     let (changes, drain) =

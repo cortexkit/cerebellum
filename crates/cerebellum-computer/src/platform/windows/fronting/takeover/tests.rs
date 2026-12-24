@@ -320,6 +320,17 @@ fn windows_touch_stops_a_drag_at_its_next_step_and_lets_the_button_go() {
 }
 
 #[test]
+fn windows_takeover_names_the_person_before_a_missed_echo() {
+    crate::fronting_clock::FakeClock::frozen().run(|| {
+        let observer = NativeObserver::keyboard_only_probe_for_test(Arc::default());
+        observer.probe();
+        assert_eq!(left_alone(&observer), Err(Stop::Observer));
+        observer.person_types_for_test();
+        assert_eq!(left_alone(&observer), Err(Stop::Person));
+    });
+}
+
+#[test]
 fn takeover_refuses_the_keyboard_only_probe_before_any_payload() {
     let posted = Arc::new(AtomicUsize::new(0));
     let observer = NativeObserver::keyboard_only_probe_for_test(Arc::clone(&posted));

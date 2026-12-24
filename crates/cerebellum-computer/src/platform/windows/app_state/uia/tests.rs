@@ -453,7 +453,7 @@ fn windows_tree_reports_the_element_and_effective_depth_limits() {
         ReadLimitsHit {
             elements: Some(16),
             depth: Some(MAX_PATH - 1),
-            time: false
+            ..Default::default()
         }
     );
 }

@@ -5,7 +5,7 @@
 use super::*;
 use crate::computer_grants::{AppCode, AppIdentity, AppIdentityUnreadable, ExpectedApp, GrantNeed};
 use crate::open_app_history::{AppKey, Observation, Outcome};
-use cerebellum_ability::label::app_name_or_identity;
+use cerebellum_ability::label::{app_name_or_identity, clean_publisher};
 use cerebellum_computer::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_computer::app_state::source::{OpenAppError, OpenAppRequest, OpenedApp};
 use cerebellum_computer::app_state::LaunchLatch;
@@ -89,7 +89,7 @@ impl AppCode for BundleCode {
                 .source
                 .bundle_signature(&self.app)
                 .ok()
-                .and_then(|signature| signature.publisher),
+                .and_then(|signature| clean_publisher(&signature.publisher?)),
             identifier: None,
         }
     }

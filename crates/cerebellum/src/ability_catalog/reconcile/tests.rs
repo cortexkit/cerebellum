@@ -241,6 +241,13 @@ pub(crate) fn mark_withdrawn(install: &Reconciler, agent: &str) {
     install.records.write_withdrawn(&markers).unwrap();
 }
 
+/// Whether an update of the installed abilities is being committed.
+pub(crate) fn set_committing(install: &Reconciler, committing: bool) {
+    install
+        .committing
+        .store(committing, std::sync::atomic::Ordering::Release);
+}
+
 /// Fail every later change to the withdrawn markers.
 pub(crate) fn fail_marker_writes(install: &Reconciler) {
     install.marker_writes_fail.store(true, Relaxed);

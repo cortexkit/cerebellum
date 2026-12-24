@@ -79,6 +79,8 @@ impl PermissionNotices {
 
 /// What the watched process reports.
 enum Report {
+    /// This program may watch, and is about to.
+    Permitted,
     /// The watch runs, and every window that was open has been reported.
     Watching,
     /// A window has appeared, with its first text. Any program may have

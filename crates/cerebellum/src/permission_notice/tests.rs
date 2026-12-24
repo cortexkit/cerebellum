@@ -23,6 +23,8 @@ struct MacState {
     /// How many watches the process still refuses.
     refusals: usize,
     table: bool,
+    /// How often macOS's sentences were read.
+    readings: usize,
     last_input: Instant,
     open: Vec<(u64, Option<String>)>,
     reports: Option<Reports>,
@@ -42,6 +44,7 @@ impl FakeMac {
             startable: true,
             refusals: 0,
             table: true,
+            readings: 0,
             // Nobody has used it for a long time.
             last_input: Instant::now(),
             open: Vec::new(),
@@ -136,7 +139,12 @@ impl Desktop for FakeMac {
     }
 
     fn sentences(&self) -> Option<PermissionSentences> {
-        self.state().table.then(|| {
+        let table = {
+            let mut state = self.state();
+            state.readings += 1;
+            state.table
+        };
+        table.then(|| {
             PermissionSentences::new(
                 [TableEntry {
                     language: "en".into(),
@@ -346,10 +354,9 @@ async fn the_next_window_is_posted_only_after_the_last_notice_was_taken_back() {
         (vec![Answer::TakenAfter(seconds(10))], 121),
         // The answer comes after the next window is due.
         (vec![Answer::TakenAfter(seconds(25))], 126),
-        // Tried again after 30 seconds.
+        // Tried again after 30 seconds, and after another minute.
         (vec![Answer::Failed, Answer::Taken], 131),
-        // Given up after the second try.
-        (vec![Answer::Failed, Answer::Failed], 131),
+        (vec![Answer::Failed, Answer::Failed, Answer::Taken], 191),
     ] {
         let test = Test::watching().await;
         test.mac.open(1, QUESTION);
@@ -392,22 +399,67 @@ async fn the_next_window_is_posted_only_after_the_last_notice_was_taken_back() {
     }
 }
 
+/// Agent Coordination can be away for longer than one pause, and the window waits
+/// until somebody answers it.
 #[tokio::test(start_paused = true)]
-async fn a_failed_message_is_tried_once_more_with_the_same_id() {
+async fn a_notice_is_tried_again_with_the_same_id_as_long_as_the_window_is_open() {
     let test = Test::watching().await;
-    test.answer([Answer::Failed, Answer::Failed]);
+    test.answer([Answer::Failed; 7]);
     test.mac.open(1, QUESTION);
-    test.at(49).await;
+    test.at(21).await;
     let first = test.sent();
     assert_eq!(first.len(), 1);
-    test.at(51).await;
-    assert_eq!(test.sent(), first);
-    test.at(4000).await;
-    assert!(test.taken().is_empty(), "a third try");
-    // The first one may have arrived although its answer was lost.
+    // After 30 seconds, one minute, two minutes, and then every five minutes.
+    for tried in [50, 110, 230, 530, 830, 1130, 1430] {
+        test.at(tried - 1).await;
+        assert!(test.taken().is_empty(), "before {tried}");
+        test.at(tried + 1).await;
+        assert_eq!(test.sent(), first, "at {tried}");
+    }
+    // The last one was taken.
+    test.at(9000).await;
+    assert!(test.taken().is_empty());
     test.mac.close(1);
     test.settle().await;
     assert_eq!(test.taken(), ["resolve"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_try_waits_while_the_person_is_back() {
+    let test = Test::watching().await;
+    test.answer([Answer::Failed]);
+    test.mac.open(1, QUESTION);
+    test.at(45).await;
+    assert_eq!(test.taken(), ["post 1"]);
+    test.mac.input_now();
+    test.at(69).await;
+    assert!(test.taken().is_empty(), "five seconds without input");
+    test.at(71).await;
+    assert_eq!(test.taken(), ["post 1"]);
+}
+
+/// Without a window nobody waits for this message, so it isn't tried for ever.
+/// The next window asks for it again: under a key that is still open its notice
+/// would alert nobody.
+#[tokio::test(start_paused = true)]
+async fn a_notice_that_cannot_be_taken_back_is_left_until_the_next_window() {
+    let test = Test::watching().await;
+    test.mac.open(1, QUESTION);
+    test.at(100).await;
+    assert_eq!(test.taken(), ["post 1"]);
+    test.answer([Answer::Failed; 5]);
+    test.mac.close(1);
+    test.at(4000).await;
+    assert_eq!(test.taken(), ["resolve"; 5]);
+    test.at(40_000).await;
+    assert!(test.taken().is_empty(), "a timer without a window");
+
+    test.answer([Answer::Failed]);
+    test.mac.open(2, OTHER);
+    test.at(40_021).await;
+    assert_eq!(test.taken(), ["resolve"]);
+    test.at(40_051).await;
+    assert_eq!(test.taken(), ["resolve", "post 2"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -548,6 +600,32 @@ async fn without_macos_table_there_is_no_notice() {
     test.mac.open(1, QUESTION);
     test.at(100).await;
     assert!(test.taken().is_empty() && test.notices.open_questions().is_empty());
+    // It can be read by now.
+    test.mac.state().table = true;
+    test.mac.close(1);
+    test.mac.open(2, OTHER);
+    test.at(121).await;
+    assert_eq!(test.taken(), ["post 2"]);
+}
+
+/// The window can be the sign that macOS's permission checks stand still, and then
+/// no file can be opened any more.
+#[tokio::test(start_paused = true)]
+async fn macos_table_is_read_before_there_is_a_window_and_only_once() {
+    let test = Test::watching().await;
+    assert_eq!(test.mac.state().readings, 1);
+    test.mac.state().table = false;
+    test.mac.open(1, QUESTION);
+    test.at(21).await;
+    assert_eq!(test.taken(), ["post 1"]);
+    test.mac.end_process();
+    test.at(100).await;
+    assert_eq!(test.mac.state().readings, 1);
+
+    // Nobody reads it where there will be no watch.
+    let test = Test::with(Arc::default(), |mac| mac.permitted = false).await;
+    test.at(100).await;
+    assert_eq!(test.mac.state().readings, 0);
 }
 
 #[tokio::test(start_paused = true)]

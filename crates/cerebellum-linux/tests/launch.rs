@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use cerebellum_linux::{
     executed_image_identity, process_descriptors, process_generation, process_start_time,
-    spawn_barred, terminate_exact_generation, BarredChild, GenerationMatch, ProcessControlError,
-    ProcessGenerationReading, ProcessStartTime, TerminationOutcome,
+    spawn_barred, terminate_exact_generation, BarredChild, DesktopExit, GenerationMatch,
+    ProcessControlError, ProcessGenerationReading, ProcessStartTime, TerminationOutcome,
 };
 
 /// The exact-equality verdict a caller supplies for a generation it recorded in
@@ -347,4 +347,31 @@ fn the_exact_generation_is_signalled() {
     .expect("terminate exact generation");
     assert_eq!(outcome, TerminationOutcome::Signalled);
     let _ = target.wait();
+}
+
+#[test]
+fn an_ended_target_tells_how_it_ended_and_is_still_there_to_reap() {
+    let _guard = launch_lock();
+    for (script, expected) in [
+        ("exit 3", DesktopExit::Code(3)),
+        ("kill -KILL $$", DesktopExit::Signal(libc::SIGKILL)),
+    ] {
+        let released = spawn_shell(script).release().expect("release");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let ended = loop {
+            if let Some(ended) = released.ended().expect("read the wait status") {
+                break ended;
+            }
+            assert!(Instant::now() < deadline, "{script}: no exit was seen");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(ended, expected);
+        released.wait().expect("the exit is still there to reap");
+    }
+
+    let released = spawn_shell("while :; do :; done")
+        .release()
+        .expect("release");
+    assert_eq!(released.ended().expect("read the wait status"), None);
+    released.terminate_and_reap().expect("stop the target");
 }

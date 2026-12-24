@@ -115,13 +115,8 @@ impl Attached {
         proof: impl FnOnce(&str) -> bool,
         still_gone: &dyn Fn() -> bool,
     ) -> Result<(), RegistryError> {
-        self.lifecycle.as_ref().unwrap().recover_windows_attachment(
-            &self.directory,
-            holder,
-            generation,
-            proof,
-            still_gone,
-        )
+        let registry = self.lifecycle.as_ref().unwrap().registry();
+        registry.recover_windows_attachment(&self.directory, holder, generation, proof, still_gone)
     }
 
     fn state(&self) -> ProfileState {

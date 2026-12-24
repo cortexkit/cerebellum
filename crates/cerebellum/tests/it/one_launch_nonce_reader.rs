@@ -18,7 +18,7 @@ const READER: &str = "crates/cerebellum/src/launch_nonce.rs";
 
 /// Mentions allowed elsewhere, each with the reason it is not a read.
 const ALLOWED_MENTIONS: &[(&str, &str)] = &[(
-    "crates/cerebellum/src/browser_launch_service.rs",
+    "crates/cerebellum/src/browser_launch_service/screen/tests.rs",
     "a test feeding the variables into the browser's explicit environment \
      builder and expecting them dropped",
 )];

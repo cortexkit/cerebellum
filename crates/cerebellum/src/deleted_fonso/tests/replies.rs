@@ -39,7 +39,11 @@ struct Script {
     /// Pages in order. The last one is given again and again.
     list: VecDeque<Answer>,
     resolve: Option<Answer>,
+    /// Whom `agent.resolve` may be asked about, when that isn't [`GONE`].
+    asked_about: Option<&'static str>,
     calls: Vec<(&'static str, Value)>,
+    /// When `agent.list` was called.
+    listed_at: Vec<tokio::time::Instant>,
     opened: usize,
     closed: usize,
 }
@@ -80,6 +84,15 @@ impl Entorhinal {
         self.script.lock().unwrap().resolve = Some(answer);
     }
 
+    /// `agent` was deleted, and nobody else may be asked about.
+    pub(super) fn with_deleted(agent: &'static str) -> Self {
+        let entorhinal = Self::default();
+        entorhinal.list(vec![page(&[OTHER], &[agent], None)]);
+        entorhinal.resolve(Answer::Reply(retired(agent)));
+        entorhinal.script.lock().unwrap().asked_about = Some(agent);
+        entorhinal
+    }
+
     pub(super) fn methods(&self) -> Vec<&'static str> {
         let script = self.script.lock().unwrap();
         script.calls.iter().map(|(method, _)| *method).collect()
@@ -87,6 +100,13 @@ impl Entorhinal {
 
     pub(super) fn count(&self, method: &str) -> usize {
         self.methods().iter().filter(|m| **m == method).count()
+    }
+
+    /// The seconds from `start` to each `agent.list`.
+    pub(super) fn listed_after(&self, start: tokio::time::Instant) -> Vec<u64> {
+        let script = self.script.lock().unwrap();
+        let after = |at: &tokio::time::Instant| at.duration_since(start).as_secs();
+        script.listed_at.iter().map(after).collect()
     }
 
     /// How many routes were opened and closed.
@@ -121,6 +141,7 @@ impl CatalogReadRoute for Route {
         script.calls.push((method, params.clone()));
         let answer = match method {
             "agent.list" => {
+                script.listed_at.push(tokio::time::Instant::now());
                 assert_eq!(params["include_gone"], true);
                 assert_eq!(params["limit"], 200);
                 if script.list.len() > 1 {
@@ -130,7 +151,8 @@ impl CatalogReadRoute for Route {
                 }
             }
             "agent.resolve" => {
-                assert_eq!(params, json!({"agent_id": GONE}));
+                let agent = script.asked_about.unwrap_or(GONE);
+                assert_eq!(params, json!({ "agent_id": agent }));
                 script.resolve.clone().unwrap()
             }
             other => panic!("unexpected call: {other}"),

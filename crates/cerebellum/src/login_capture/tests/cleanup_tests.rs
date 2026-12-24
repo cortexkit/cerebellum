@@ -911,6 +911,57 @@ async fn an_entry_vanishing_mid_removal_is_never_reported_as_removed() {
     assert!(!directory.exists());
 }
 
+/// Two folders of one browser folder can't be removed, each for another reason.
+/// Everything else goes, and the caller gets the reason of the first.
+#[tokio::test]
+async fn the_first_entry_that_stays_is_reported_and_the_rest_goes() {
+    const FOLDER: &str = "stays-folder-7c41e2-";
+    const INSIDE: &str = "stays-inside-7c41e2";
+    let _guard = HookGuard::take().await;
+    let tree = Tree::new();
+    let profile = tree.root.join(STALE_PROFILE);
+    for number in ["1", "2"] {
+        let folder = profile.join(format!("{FOLDER}{number}"));
+        cerebellum_core::private_fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(INSIDE), b"synthetic").unwrap();
+    }
+    // The listing has no order. With this many files, some come after a folder
+    // that stays.
+    for number in 0..20 {
+        std::fs::write(profile.join(format!("file {number}")), b"synthetic").unwrap();
+    }
+    let met = Arc::new(std::sync::Mutex::new(Vec::<PathBuf>::new()));
+    let (seen, inside, away) = (Arc::clone(&met), profile.clone(), tree.base.join("away"));
+    *super::super::host_fs::BEFORE_CHILD.lock().unwrap() = Some(Box::new(move |child| {
+        let mut met = seen.lock().unwrap();
+        if child.to_string_lossy().starts_with(FOLDER) {
+            met.push(inside.join(child));
+            if met.len() == 2 {
+                // The second folder can't even be opened.
+                std::fs::rename(&met[1], &away).unwrap();
+            }
+        } else if child == INSIDE && met.len() == 1 {
+            // The first one was listed already, so it isn't empty at the end.
+            std::fs::write(met[0].join("late"), b"synthetic").unwrap();
+        }
+    }));
+
+    let held = std::fs::File::open(&profile).unwrap();
+    let error = super::super::remove_everything_in(&held).unwrap_err();
+
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::DirectoryNotEmpty,
+        "{error}"
+    );
+    let met = met.lock().unwrap();
+    assert_eq!(met.len(), 2);
+    assert_eq!(
+        tree_of(&profile),
+        [profile.clone(), met[0].clone(), met[0].join("late")]
+    );
+}
+
 /// Entries planted only by the gate-order tests below, so their removal
 /// hook ignores every other removal running at the same time.
 const GATE_FILE: &str = "gate-order-file-3b9d27";

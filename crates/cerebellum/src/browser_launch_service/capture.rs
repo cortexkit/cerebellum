@@ -159,7 +159,7 @@ impl ProductionLaunchService {
 
         let profile_directory = placement.profile_directory().to_path_buf();
         let crash_dumps_directory = profile_directory.join("crash-dumps");
-        let arguments = browser_launch_arguments(&profile_directory, &crash_dumps_directory);
+        let mut arguments = browser_launch_arguments(&profile_directory, &crash_dumps_directory);
         let argument_text = arguments
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -176,8 +176,8 @@ impl ProductionLaunchService {
         }
         let (environment, crash_reports) = control_launch::prepare_launch_environment(
             &profile_directory,
-            #[cfg(target_os = "macos")]
             executable.attempt(),
+            &mut arguments,
         )?;
 
         let (path, expected_identity, pre_spawn_identity_verification) = executable.evidence();

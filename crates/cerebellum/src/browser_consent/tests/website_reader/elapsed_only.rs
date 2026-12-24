@@ -481,7 +481,7 @@ async fn a_rollback_reader_cannot_use_the_saved_profile_row_past_its_elapsed_lea
     // Older readers compared the decoded row's expiry to wall time; they did
     // not require a live lease on the elapsed clock.
     let store = fixture.planes.management.agent_grants();
-    let old_reader_can_use = || saved.is_live(store.now_ms(), store.machine_uuid());
+    let old_reader_can_use = || saved.expires_at_ms.is_none_or(|end| store.now_ms() < end);
     assert!(old_reader_can_use());
     fixture.advance_ms(29 * MINUTE - 1);
     assert!(old_reader_can_use());

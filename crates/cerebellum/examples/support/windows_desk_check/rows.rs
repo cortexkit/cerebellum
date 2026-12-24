@@ -6,13 +6,14 @@ use super::{
 };
 use crate::readback::{
     app_state_readback, element_id, fixture_root_element_ids, fixture_zoom_matches,
-    foreground_block_refused, password_element_id, stall_recovered, text, EDGE_FOCUS_MARKER,
+    foreground_press_delivered, password_element_id, stall_recovered, text, EDGE_FOCUS_MARKER,
 };
 use crate::setup::Checkpoint;
 use cerebellum_computer::platform::ProcessGrant;
 use cerebellum_windows::{
-    desktop_window_numbers, desktop_z_order, input_tick, last_input_tick,
-    retain_process_handle_for_image, window_state_facts, ProcessStartTime,
+    desktop_window_numbers, desktop_z_order, input_tick, last_input_tick, post_input,
+    retain_process_handle_for_image, set_foreground_window, window_state_facts, ProcessStartTime,
+    RawInputPost,
 };
 use std::{process::Command, sync::OnceLock};
 
@@ -303,39 +304,38 @@ async fn edge_identity(run: &mut Run, child: &mut Process) -> Result<Option<Proc
     let Some(generation) = owned_generation(child) else {
         return record_identity_result(run, "Edge", pid, Err(IdentityError::ProcessChanged));
     };
-    let (mut evidence, worker) = run.trace.observe("Edge identity attempt 1", || {
-        identity::live_identity_for_desk_probe(pid, Instant::now() + identity::IDENTITY_BOUND)
-    });
-    run.line(format_args!(
-        "  Edge identity attempt=1 pid={pid} generation={generation} result={evidence:?}"
-    ))?;
-    run.trace_lines()?;
-    if matches!(evidence, Err(IdentityError::Deadline)) {
-        let end = tokio::time::Instant::now() + identity::IDENTITY_BOUND;
-        if let Some(worker) = worker.as_ref() {
-            while !worker.is_finished() && tokio::time::Instant::now() < end {
-                tokio::time::sleep_until(
-                    (tokio::time::Instant::now() + Duration::from_millis(20)).min(end),
-                )
-                .await;
-            }
+    // Edge has just started, and on a busy machine its program file comes from
+    // the disk slowly. A reading that runs out of time keeps what it has hashed,
+    // and the product says so and is asked again. This asks again as well.
+    const ATTEMPTS: usize = 5;
+    let mut evidence = Err(IdentityError::Deadline);
+    for attempt in 1..=ATTEMPTS {
+        let worker;
+        (evidence, worker) = run.trace.observe("Edge identity", || {
+            identity::live_identity_for_desk_probe(pid, Instant::now() + identity::IDENTITY_BOUND)
+        });
+        run.line(format_args!(
+            "  Edge identity attempt={attempt} pid={pid} generation={generation} result={evidence:?}"
+        ))?;
+        run.trace_lines()?;
+        if !matches!(evidence, Err(IdentityError::Deadline)) {
+            break;
         }
-        if !worker.is_some_and(|worker| worker.is_finished()) {
+        let end = tokio::time::Instant::now() + identity::IDENTITY_BOUND;
+        while worker.as_ref().is_some_and(|worker| !worker.is_finished())
+            && tokio::time::Instant::now() < end
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if worker.is_some_and(|worker| !worker.is_finished()) {
             run.line(format_args!(
-                "  Edge identity retry not attempted: first worker did not report exit"
+                "  Edge identity not asked again: the last worker didn't report its exit"
             ))?;
-        } else if owned_generation(child) != Some(generation) {
-            run.line(format_args!(
-                "  Edge identity retry not attempted: owned process or generation changed"
-            ))?;
+            break;
+        }
+        if owned_generation(child) != Some(generation) {
             evidence = Err(IdentityError::ProcessChanged);
-        } else {
-            evidence = run.trace.observe("Edge identity attempt 2", || {
-                identity::live_identity(pid, Instant::now() + identity::IDENTITY_BOUND)
-            });
-            run.line(format_args!(
-                "  Edge identity attempt=2 pid={pid} generation={generation} result={evidence:?}"
-            ))?;
+            break;
         }
     }
     if evidence.as_ref().is_ok_and(|live| {
@@ -715,7 +715,7 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
         format_args!("expected_a={a} actual_a={observed_a:?} expected_b={b} actual_b={observed_b:?} zoom={az} outcome={}", zoom["outcome"]),
     )?;
     actions(run, probe, target, az, a).await?;
-    let row = "E.blocking_foreground_refusal";
+    let row = "E.blocking_foreground";
     let handoff_permitted = if run.front_by_keys {
         front_by_keys::fixture_in_front(run, row, &mut child, a, b).await?
     } else {
@@ -723,7 +723,7 @@ async fn fixture_rows(run: &mut Run, probe: &Probe) -> Result<()> {
     };
     let front = Foreground::observe();
     if handoff_permitted && front.matches(a, child.pid()) {
-        blocking_foreground_refusal(run, probe, &child, target, az, a).await?;
+        blocking_foreground_press(run, probe, &child, target, az, a).await?;
     } else {
         run.row(
             row,
@@ -879,7 +879,7 @@ async fn actions(run: &mut Run, probe: &Probe, target: &str, az: &str, a: u32) -
     Ok(())
 }
 
-async fn blocking_foreground_refusal(
+async fn blocking_foreground_press(
     run: &mut Run,
     probe: &Probe,
     child: &Process,
@@ -887,7 +887,7 @@ async fn blocking_foreground_refusal(
     az: &str,
     a: u32,
 ) -> Result<()> {
-    let row = "E.blocking_foreground_refusal";
+    let row = "E.blocking_foreground";
     let read = probe
         .call(
             run,
@@ -936,7 +936,7 @@ async fn blocking_foreground_refusal(
         .count(a, fixture::BLOCK_POSTS)
         .and_then(|after| after.checked_sub(posts_before));
     let effect = posts.is_some_and(|posts| posts != 0);
-    let pass = same_placement && foreground_block_refused(&reply, posts);
+    let pass = same_placement && foreground_press_delivered(&reply, posts);
     run.row(row, FIXTURE, pass, format_args!("hwnd={a} element_id={id} foreground_before={front_before:?} foreground_after={front_after:?} outcome={} block_posts={posts:?} effect_on_exact_target={effect} counts_before=({posts_before},{completed_before}) elapsed_ms={elapsed_ms}", reply["outcome"]))?;
     Ok(())
 }
@@ -1331,11 +1331,11 @@ async fn fronting(
             && match row {
                 "F.person" => {
                     independent == Some(true)
-                        && report["input_coverage_unavailable"] == false
-                        && report["person_input_during_fronting"] == true
-                        && report["restore"]
-                            .as_str()
-                            .is_some_and(|restore| restore.starts_with("SkippedPerson"))
+                        && crate::setup::person_stopped_the_bracket(
+                            &report,
+                            (previous, target),
+                            after,
+                        )
                 }
                 "F.coverage" => {
                     report["input_coverage_unavailable"] == true
@@ -1352,7 +1352,7 @@ async fn fronting(
                 _ => report["restore"] == "Restored" && after == Some(previous),
             };
         let decision = match (pass, row) {
-            (true, "F.person") => "skipped_person",
+            (true, "F.person") => "stopped_for_the_person",
             (true, "F.coverage") => "skipped_coverage",
             (true, "F.expiry") => "handed_off_then_settled",
             (true, _) => "restored",
@@ -1367,6 +1367,43 @@ async fn fronting(
         }
         run.row(row, FIXTURE, pass, format_args!("native view bracket (not advertised app-use fronting) decision={decision} before={previous} expected={target} during={during_detail} after={after:?} initial_console_idle_ms={idle_ms} bound_ms={bound_ms} person_simulated_by_independent_SendInput={independent:?} simulated_loss={} route_reply={report}", row == "F.coverage"))?;
         run.trace_lines()?;
+        if row == "F.person" {
+            way_back(run, target, previous).await?;
+        }
     }
+    Ok(())
+}
+
+/// Whether Windows lets this process give the front back after someone else's
+/// key. It grants the right to the program that got the last input, and that is
+/// no longer this one. Tried as it is first, then after a harmless key of our
+/// own, both between this check's own windows. It decides no row.
+async fn way_back(run: &mut Run, target: u32, previous: u32) -> Result<()> {
+    let mut tries = Vec::new();
+    for with_own_key in [false, true] {
+        if foreground_window_number() != Some(target) {
+            break;
+        }
+        if with_own_key {
+            // The release of a key that no keyboard has.
+            post_input(
+                0,
+                &[RawInputPost::VirtualKey {
+                    key: 0xE8,
+                    up: true,
+                    extended: false,
+                }],
+            );
+        }
+        let accepted = set_foreground_window(previous);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tries.push(format!(
+            "own_key_first={with_own_key} accepted={accepted} back={}",
+            foreground_window_number() == Some(previous)
+        ));
+    }
+    run.line(format_args!(
+        "  F.person way back after someone else's key: {tries:?}"
+    ))?;
     Ok(())
 }

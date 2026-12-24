@@ -1,7 +1,7 @@
 # ck-cerebellum
 
 > [!WARNING]
-> **Alpha.** Cerebellum is in early development and is not yet released for general use.
+> **Alpha.** Cerebellum is in early development.
 > Breaking changes will happen between versions, including changes to its settings,
 > stored data and interfaces. Pin an exact version if you depend on it.
 
@@ -14,8 +14,8 @@ Fonso sees two tools: `browser_use` and `computer_use`.
 
 ## What it does
 
-**The Fonso's own browser.** Cerebellum starts your installed Chrome-family
-browser with a profile of its own for each Fonso, and drives it over the
+**The Fonso's own browser.** Cerebellum starts your installed Google Chrome
+with a profile of its own for each Fonso, and drives it over the
 DevTools protocol through an inherited pipe, never a debugging port. A login you
 set up once in a Fonso's profile stays there. Actions: open and close the
 browser, open and claim tabs, navigate, read the page as an outline, take
@@ -60,8 +60,15 @@ screen text.
 | | Fonso's own browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Linux | Yes | Not yet | Partly (see below) |
-| Windows | Not yet | Not yet | Not yet |
+| Linux | Yes | Yes | Partly (see below) |
+| Windows | Yes | Yes | Not yet |
+
+The Fonso's own browser needs Google Chrome (the Stable version), and on Linux a
+desktop to open its window on. "Your Chrome" needs a Chrome that is installed
+for everyone on Windows, and on Linux one from a `.deb` package and Linux 6.5
+or newer. The
+[module page](docs/module/cerebellum.md#install-the-alfonso-extension) says how
+to connect your own Chrome.
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
 Monitoring permission for `ck-cerebellum`, granted in System Settings.
@@ -74,6 +81,7 @@ registration. Browser and Computer Use checks that the running program was
 started from the registered install folder and refuses packages that declare
 external or user-modifiable installation locations. It also refuses Windows
 Security and the protected sign-in and lock screens, even with your approval.
+[Desktop apps on Windows](docs/windows-desktop.md) has the details.
 
 In builds that enable the macOS Mail and Messages readers, those readers
 require system SQLite 3.37 or newer. Older versions do not provide the table

@@ -382,7 +382,7 @@ pub fn post_event_sequence_with_visibility<T: PerProcessEventTransport>(
     post_paced_with_visibility(
         target,
         steps,
-        Duration::ZERO,
+        Duration::ZERO.into(),
         transport,
         visibility,
         OpenMenus::Allow,
@@ -414,10 +414,10 @@ pub fn post_event_sequence_paced<T: PerProcessEventTransport>(
 /// [`post_event_sequence_paced`] that also says what an open menu means for
 /// the action. The menu is read before every press, so a text stops at the
 /// character before which a menu opened. Releases are never held back.
-pub fn post_action_sequence<T: PerProcessEventTransport>(
+pub fn post_action_sequence<'a, T: PerProcessEventTransport>(
     target: ProcessEventTarget,
     steps: Vec<SyntheticStep<T::Event>>,
-    character_interval: Duration,
+    pacing: impl Into<TextPacing<'a>>,
     menus: OpenMenus,
     transport: &mut T,
     cancelled: &dyn Fn() -> bool,
@@ -425,7 +425,7 @@ pub fn post_action_sequence<T: PerProcessEventTransport>(
     post_paced_with_visibility(
         target,
         steps,
-        character_interval,
+        pacing.into(),
         transport,
         &mut VisibilityMemo::new(VISIBLE_READING_MAX_AGE),
         menus,
@@ -433,10 +433,41 @@ pub fn post_action_sequence<T: PerProcessEventTransport>(
     )
 }
 
+/// Says whether typed text may go on after a character that can move the focus.
+pub trait TypedTextGuard: Send {
+    /// `typed` characters were posted so far, the last of them `previous`, and
+    /// `next` follows. Nothing is held down now, so this may wait. It
+    /// returns early, with any answer, once `cancelled` says so. The error is
+    /// the reason why the rest of the text is not posted.
+    fn before_next(
+        &mut self,
+        previous: Option<char>,
+        next: char,
+        typed: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), &'static str>;
+}
+
+/// What happens between two characters of typed text.
+pub struct TextPacing<'a> {
+    pub interval: Duration,
+    /// The characters of the text and who is asked between them.
+    pub guard: Option<(Vec<char>, &'a mut dyn TypedTextGuard)>,
+}
+
+impl From<Duration> for TextPacing<'_> {
+    fn from(interval: Duration) -> Self {
+        Self {
+            interval,
+            guard: None,
+        }
+    }
+}
+
 fn post_paced_with_visibility<T: PerProcessEventTransport>(
     target: ProcessEventTarget,
     steps: Vec<SyntheticStep<T::Event>>,
-    character_interval: Duration,
+    mut pacing: TextPacing<'_>,
     transport: &mut T,
     visibility: &mut VisibilityMemo,
     menus: OpenMenus,
@@ -461,11 +492,21 @@ fn post_paced_with_visibility<T: PerProcessEventTransport>(
                 routed.map(|(_, checks)| checks)
             }
             None => {
-                if index > 0
-                    && roles[index] == SyntheticStepRole::Press
-                    && !character_interval.is_zero()
-                {
-                    transport.wait_between_characters(character_interval);
+                if recovery || roles[index] != SyntheticStepRole::Press {
+                    return Ok(0);
+                }
+                if index > 0 && !pacing.interval.is_zero() {
+                    transport.wait_between_characters(pacing.interval);
+                }
+                if let Some((characters, guard)) = &mut pacing.guard {
+                    // Each character is a press and a release.
+                    let typed = index / 2;
+                    let previous = typed.checked_sub(1).map(|last| characters[last]);
+                    guard
+                        .before_next(previous, characters[typed], typed, cancelled)
+                        .map_err(|reason| ProcessEventRefusal::WindowServerUnreadable {
+                            reason: reason.into(),
+                        })?;
                 }
                 Ok(0)
             }

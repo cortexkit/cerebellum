@@ -3241,6 +3241,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_path_with_hidden_characters_is_cleaned_and_marked() {
+        use cerebellum_ability::label::is_invisible;
+        let subject = "sha256:00";
+        let described = |path: &str| {
+            let provenance = provenance(subject, Some(std::path::Path::new(path)));
+            let [publisher, shown] = provenance.shown(subject);
+            assert_eq!(publisher, "unknown");
+            // The card shows the line as it left this function.
+            assert_eq!(provenance.identifier.as_ref(), Some(&shown), "{path:?}");
+            shown
+        };
+        let known = "/opt/tools/editor";
+        assert_eq!(described(known), known);
+        for hidden in [
+            "/opt/\u{200b}tools/editor",
+            "/opt/tools/\u{202e}editor",
+            "/opt/tools/editor\u{2066}",
+        ] {
+            let shown = described(hidden);
+            assert!(!shown.contains(is_invisible), "{shown:?}");
+            let digest = shown
+                .strip_prefix(known)
+                .and_then(|rest| rest.strip_prefix('…'))
+                .and_then(|rest| rest.strip_suffix('…'))
+                .unwrap_or_else(|| panic!("{hidden:?} is shown as {shown}"));
+            assert_eq!(digest.len(), 16, "{shown}");
+            // A file whose real name is that whole line still looks different.
+            let copied = described(&shown);
+            assert_ne!(copied, shown);
+            assert!(!copied.contains(&format!("…{digest}…")), "{copied}");
+        }
+    }
+
+    #[test]
     fn linux_identity_reader_binds_exactly_with_k1() {
         let bound = compiled_reviews().bound(LinuxReleaseInputs::IDENTITY);
         assert_eq!(

@@ -26,12 +26,24 @@ pub mod launch;
 mod launch_queue;
 #[cfg(all(feature = "desk-probe", debug_assertions, any(windows, test)))]
 #[path = "windows/fronting/observer/desk_events.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod observer_desk_events;
 #[cfg(any(windows, test))]
 #[path = "windows/fronting/observer/heartbeat.rs"]
 mod observer_heartbeat;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/observer/pace.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod observer_pace;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/observer/pointer_echo.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod observer_pointer_echo;
 #[cfg(windows)]
 mod person_input;
+#[cfg(any(windows, test))]
+#[path = "windows/person_input/own_marker.rs"]
+mod person_input_own_marker;
 #[cfg(any(windows, test))]
 #[path = "windows/person_input/reading.rs"]
 mod person_input_reading;

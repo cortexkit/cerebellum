@@ -7,13 +7,15 @@ use super::{AddError, Effect, Error, Store};
 use crate::mail_handoffs::Drain;
 
 impl Store {
-    /// Save nothing for the agents in this set, which the caller can add to.
+    /// Save nothing for the agents in this set, which the caller can add to, and
+    /// let no saved rule of theirs allow an email.
     pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
         self.state.get_mut().ended = ended;
         self
     }
 
-    /// Every agent that the rule file names.
+    /// Every agent that the rule file names, those that no longer exist included:
+    /// their rules are still to be removed.
     pub(crate) async fn agents_with_rules(&self) -> Result<BTreeSet<String>, Error> {
         Ok(self
             .list(None)

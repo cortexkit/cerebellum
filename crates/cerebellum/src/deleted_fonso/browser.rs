@@ -3,6 +3,10 @@
 use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use super::Counts;
+#[cfg(windows)]
+use crate::profile_custody::{
+    FilesystemProfileCustodyJournal, KernelSupervisorLiveness, ProfileCustodyLockError,
+};
 use crate::{
     profile::{deleted::DurableDeletion, ProfileRegistry, RegistryError},
     profile_custody::{ProfileCustodyAcquisition, ProfileCustodyKey, ProfileCustodyLocks},
@@ -45,16 +49,16 @@ fn has_other_agent(planes: &Planes, agent: &str, conversation: &str) -> bool {
 }
 
 /// Withdraw its cards, give back its tabs in the person's Chrome and close its
-/// browsers, each as at the end of a session.
+/// browsers, each as at the end of a session. Whether the cards are durably
+/// withdrawn.
 pub(super) async fn end_live_work(
     planes: &Planes,
     agent: &str,
     launched: BTreeSet<String>,
     counts: &mut Counts,
-) {
-    if let Ok(cards) = planes.consent.forget_agent(agent) {
-        counts.add("open_cards", cards);
-    }
+) -> bool {
+    let cards = planes.consent.forget_agent(agent);
+    counts.add("open_cards", *cards.as_ref().unwrap_or(&0));
     let mut conversations = launched;
     for ((channel, epoch), facts) in routes_of(planes, agent) {
         if let Some(stamp) = &facts.scope {
@@ -75,12 +79,13 @@ pub(super) async fn end_live_work(
         planes.image_handles.end_conversation(conversation);
     }
     crate::revoke_scope(planes, &conversations).await;
+    cards.is_ok()
 }
 
-pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
-    on_profiles(planes, |registry| registry.durable_projects())
-        .await
-        .unwrap_or_default()
+/// The Fonsos that have a browser here. `None` when that can't be read, which
+/// doesn't mean that there is none.
+pub(super) async fn known_agents(planes: &Planes) -> Option<BTreeSet<String>> {
+    on_profiles(planes, |registry| registry.durable_projects()).await
 }
 
 /// Delete the folders of a deletion that was interrupted after its Fonso was
@@ -130,17 +135,14 @@ fn delete(
     // runs, or couldn't be proven to have ended, it is taken.
     let mut locks =
         ProfileCustodyLocks::open_filesystem(registry.root().canonical_path()).map_err(taken)?;
-    let holder = locks.mint_holder().map_err(taken)?;
-    let key = ProfileCustodyKey::durable(agent);
     // A holder that died gives way. macOS and Linux then look at every process
-    // before anything is moved. On Windows only the registry can say that no
-    // browser is left, and a deleted Fonso never starts another one that would
-    // clear the lock.
+    // before anything is moved.
     #[cfg(not(windows))]
-    let acquired = locks.acquire(key, holder);
+    let acquired = locks
+        .mint_holder()
+        .and_then(|holder| locks.acquire(ProfileCustodyKey::durable(agent), holder));
     #[cfg(windows)]
-    let acquired =
-        locks.acquire_windows_at_rest(key, holder, || registry.durable_is_at_rest(agent));
+    let acquired = acquire_from_dead_holder(registry, &mut locks, agent);
     let ProfileCustodyAcquisition::Acquired(claim) = acquired.map_err(taken)? else {
         return Err(RegistryError::Conflict);
     };
@@ -148,6 +150,33 @@ fn delete(
         registry.delete_durable_for_good(agent, |folder| is_unused(folder, executable), |_| Ok(()));
     let _ = locks.release_exact(&claim);
     deleted
+}
+
+/// On Windows only the registry and the launch journal can say that a holder that
+/// died has left no browser. A deleted Fonso never starts another one that would
+/// clear the lock, so the deletion asks both.
+#[cfg(windows)]
+fn acquire_from_dead_holder(
+    registry: &ProfileRegistry,
+    locks: &mut ProfileCustodyLocks<FilesystemProfileCustodyJournal, KernelSupervisorLiveness>,
+    agent: &str,
+) -> Result<ProfileCustodyAcquisition, ProfileCustodyLockError> {
+    let holder = locks.mint_holder()?;
+    let acquired = locks.acquire_windows_at_rest(ProfileCustodyKey::durable(agent), holder, || {
+        registry.durable_is_at_rest(agent)
+    });
+    // The record can still name a browser that was never started.
+    #[cfg(windows_agent_browser_reviewed)]
+    if matches!(
+        acquired,
+        Err(ProfileCustodyLockError::SupervisorLivenessUnavailable)
+    ) {
+        let holder = locks.mint_holder()?;
+        return crate::browser_launch_service::take_from_holder_without_intent(
+            registry, locks, agent, holder,
+        );
+    }
+    acquired
 }
 
 #[cfg(unix)]

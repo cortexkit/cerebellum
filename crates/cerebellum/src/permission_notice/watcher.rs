@@ -52,6 +52,7 @@ async fn watch_until_hopeless(
         if !on_desktop(desktop, |desktop| desktop.permitted()).await {
             return;
         }
+        let _ = reports.send(Report::Permitted);
         if on_desktop(desktop, |desktop| desktop.process())
             .await
             .is_none()

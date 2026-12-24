@@ -486,11 +486,13 @@ fn cut_app_name(line: String) -> String {
     format!("{}…", cut_label(&line, MAX_APP_NAME_BYTES - "…".len()))
 }
 
-/// The name of an application's publisher, cleaned and cut like
-/// [`clean_app_name`]. It keeps its brackets, because it comes from a checked
-/// signature or package record and not from the application.
+/// The name of an application's publisher as one visible line of at most
+/// [`MAX_APP_NAME_BYTES`], with a digest when that isn't exactly `name` (see
+/// [`marked_if_changed`]). It keeps its brackets, because it comes from a
+/// checked signature or package record and not from the application.
 pub fn clean_publisher(name: &str) -> Option<String> {
-    clean_app_description(name).map(cut_app_name)
+    let line = clean_app_description(&name.replace('…', ""))?;
+    Some(marked_if_changed(name, &line, MAX_APP_NAME_BYTES))
 }
 
 /// The identifier or path of an application as one visible line of at most
@@ -1010,11 +1012,14 @@ mod tests {
     #[test]
     fn a_publisher_and_an_identifier_stay_one_short_visible_line() {
         assert_eq!(
-            clean_publisher("Contoso\n(UK)\u{202e} Ltd").as_deref(),
+            clean_publisher("Contoso (UK) Ltd").as_deref(),
             Some("Contoso (UK) Ltd")
         );
         assert_eq!(clean_publisher("\u{200b}"), None);
-        assert!(clean_publisher(&"é".repeat(300)).unwrap().len() <= MAX_APP_NAME_BYTES);
+        let long = "é".repeat(300);
+        let shown = clean_publisher(&long).unwrap();
+        assert!(shown.len() <= MAX_APP_NAME_BYTES, "{shown}");
+        assert_ne!(clean_publisher(&format!("{long}a")).unwrap(), shown);
         assert_eq!(
             clean_app_identifier("C:\\Tools\\a b.exe").as_deref(),
             Some("C:\\Tools\\a b.exe")
@@ -1027,6 +1032,32 @@ mod tests {
         assert_eq!(shown.matches('…').count(), 2, "{shown}");
         let other = format!("/start/{}a{}/end.exe", "é".repeat(150), "é".repeat(149));
         assert_ne!(clean_app_identifier(&other).unwrap(), shown);
+    }
+
+    #[test]
+    fn a_publisher_that_cleaning_changed_never_looks_like_another() {
+        let known = "Example, Inc.";
+        assert_eq!(clean_publisher(known).as_deref(), Some(known));
+        let mut shown = std::collections::BTreeSet::from([known.to_owned()]);
+        for forged in [
+            "Exam\u{200b}ple, Inc.",
+            "\u{202e}Example, Inc.",
+            "Example,\nInc.",
+            "Example,\u{a0}Inc.",
+            "Example, Inc. ",
+            "Example, Inc.…",
+        ] {
+            let line = clean_publisher(forged).unwrap();
+            let digest = line
+                .strip_prefix(known)
+                .and_then(|rest| rest.strip_prefix('…'))
+                .and_then(|rest| rest.strip_suffix('…'))
+                .unwrap_or_else(|| panic!("{forged:?} is shown as {line}"));
+            assert_eq!(digest.len(), 16, "{line}");
+            // A name that spells out another one's digest gets its own.
+            assert_ne!(clean_publisher(&line).unwrap(), line);
+            assert!(shown.insert(line), "{forged:?}");
+        }
     }
 
     #[test]

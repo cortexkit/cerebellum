@@ -111,6 +111,7 @@ fn convert(element: AxStateElement) -> RawElement {
             AxStateValue::Boolean(flag) => ElementValue::Boolean(flag),
             AxStateValue::Number(number) => ElementValue::Number(number),
             AxStateValue::Other => ElementValue::Other,
+            AxStateValue::Withheld => ElementValue::Withheld,
         },
         value_settable: element.value_settable,
         selected: element.selected,
@@ -148,6 +149,8 @@ fn convert_state(state: AxAppState) -> RawAppState {
             elements: state.limits_hit.elements,
             depth: state.limits_hit.depth,
             time: state.limits_hit.time,
+            focus: state.limits_hit.focus,
+            password_focus: state.limits_hit.password_focus,
         },
     }
 }

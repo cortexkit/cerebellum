@@ -75,11 +75,16 @@ impl Step {
                 if horizontal { HWHEEL } else { WHEEL },
             ),
         };
+        let wheel = match self {
+            Self::Wheel { delta, .. } => Some(delta),
+            _ => None,
+        };
         Some((
             event,
             PointerEcho {
                 message,
                 point,
+                wheel,
                 release,
             },
         ))
@@ -448,10 +453,10 @@ impl Native<'_> {
 /// mouse nor screen since it started. An app that handles touch itself gives
 /// the hooks no mouse event for it, so the touch is asked for separately.
 fn left_alone(observer: &NativeObserver) -> Result<(), Stop> {
-    if observer.lost() {
-        Err(Stop::Observer)
-    } else if observer.person() || observer.held() || observer.touched() {
+    if observer.person() || observer.held() || observer.touched() {
         Err(Stop::Person)
+    } else if observer.lost() {
+        Err(Stop::Observer)
     } else {
         Ok(())
     }
@@ -482,7 +487,16 @@ impl Transport for Native<'_> {
             } else {
                 self.stopped()?;
             }
-            let (event, echo) = self.prepare(step, held, release)?;
+            let _preparing = Instant::now();
+            let prepared = self.prepare(step, held, release);
+            cerebellum_windows::desk_note!(
+                "pointer.prepare",
+                "took={:?} left={:?} refused={:?}",
+                _preparing.elapsed(),
+                self.deadline.saturating_duration_since(Instant::now()),
+                prepared.as_ref().err()
+            );
+            let (event, echo) = prepared?;
             if release {
                 if self.observer.lost() {
                     return Err(Stop::Observer);
@@ -506,47 +520,52 @@ impl Transport for Native<'_> {
             }
         };
         let before = self.observer.counts();
-        let submitted = self.observer.post_pointer(event, echo);
-        if !submitted {
-            return Post {
-                submitted,
-                passed_hook: false,
-                result: Err(Stop::Uncertain),
-            };
-        }
-        if !self.safe_desktop()
-            || self.recipient(step, held, echo.point).is_err()
-            || Instant::now() >= self.deadline
-        {
+        let sent = self.observer.post_pointer(event, echo);
+        cerebellum_windows::desk_note!(
+            "pointer.sent",
+            "accepted={sent} echoes_at_return={:?} person={}",
+            {
+                let now = self.observer.counts();
+                (now.0 - before.0, now.1 - before.1)
+            },
+            self.observer.person()
+        );
+        let submitted = sent != 0;
+        if sent != 2 {
             return Post {
                 submitted,
                 passed_hook: self.observer.pointer_passed(),
-                result: Err(Stop::Route),
+                result: Err(Stop::Uncertain),
             };
         }
-        let fenced = self.observer.post(&[super::observer::MARKER]) == 1
-            && self.observer.fence(
-                before,
-                1,
-                now_ms().saturating_add(
-                    self.deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64,
-                ),
-            );
-        let result = if !fenced || self.observer.lost() {
-            Err(Stop::Observer)
-        } else if !release && self.observer.person() {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        let until = now_ms().saturating_add(left.as_millis() as u64);
+        let fenced = self.observer.fence(before, 1, until);
+        // The person comes first: their input also keeps our echoes from
+        // coming, and it is the reason that the reply has to name.
+        let result = if !release && self.observer.person() {
             Err(Stop::Person)
+        } else if !fenced || self.observer.lost() {
+            Err(Stop::Observer)
         } else if !self.observer.pointer_passed()
             || (!release && self.observer.route_changed())
             || cursor_position().ok() != Some(echo.point)
+            || !self.safe_desktop()
             || self.recipient(step, held, echo.point).is_err()
+            || Instant::now() >= self.deadline
         {
             Err(Stop::Route)
         } else {
             Ok(())
         };
+        cerebellum_windows::desk_note!(
+            "pointer.end",
+            "fenced={fenced} passed={} at_the_point={} route_changed={} person={} result={result:?}",
+            self.observer.pointer_passed(),
+            cursor_position().ok() == Some(echo.point),
+            self.observer.route_changed(),
+            self.observer.person()
+        );
         Post {
             submitted,
             passed_hook: self.observer.pointer_passed(),

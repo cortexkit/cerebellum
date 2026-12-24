@@ -316,6 +316,7 @@ async fn windows_picture_restore_panic_completes_the_claimed_obligation() {
                 screen: screen.clone(),
                 hooks: None,
                 pointer_guard: None,
+                typed_text_guard: None,
             },
         )
     }));
@@ -393,6 +394,7 @@ async fn read_with_backend<
             screen: driver_screen.clone(),
             hooks: None,
             pointer_guard: None,
+            typed_text_guard: None,
         },
     )
     .with_permission_liveness(permissions)
@@ -785,6 +787,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
             screen: screen.clone(),
             hooks: None,
             pointer_guard: None,
+            typed_text_guard: None,
         },
     )
     .expect("successful fallback captured a real JPEG fixture");

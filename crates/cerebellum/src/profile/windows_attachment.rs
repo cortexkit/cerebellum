@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::{
     release_attachment, DispatchCommitmentToken, LaunchResult, PreparedOpen, ProcessIdentity,
-    ProfileKind, ProfileLifecycle, ProfileState, RegistryError,
+    ProfileKind, ProfileLifecycle, ProfileRegistry, ProfileState, RegistryError,
 };
 use crate::profile_custody::SupervisorGeneration;
 
@@ -197,7 +197,9 @@ impl ProfileLifecycle {
             Some((attachment.id, attachment.process)),
         )
     }
+}
 
+impl ProfileRegistry {
     /// The caller holds journal and exact-holder coordination. `proven` must
     /// decide this attempt from that journal; an empty process read is not proof.
     pub(crate) fn recover_windows_attachment(
@@ -208,11 +210,11 @@ impl ProfileLifecycle {
         proven: impl FnOnce(&str) -> bool,
         still_gone: &dyn Fn() -> bool,
     ) -> Result<(), RegistryError> {
-        let slot = self.registry.acquire_slot_lock()?;
-        let Some(document) = self.registry.read_document()? else {
+        let slot = self.acquire_slot_lock()?;
+        let Some(document) = self.read_document()? else {
             return Ok(());
         };
-        let root = self.registry.root().canonical_path();
+        let root = self.root().canonical_path();
         let Some((key, record)) = document.records.iter().find(|(_, record)| {
             root.join(&record.target) == directory && record.state == ProfileState::Attached
         }) else {
@@ -232,11 +234,11 @@ impl ProfileLifecycle {
         {
             return Err(RegistryError::Conflict);
         }
-        let held = self.registry.open_pinned_profile(record, false)?;
+        let held = self.open_pinned_profile(record, false)?;
         if held.path() != directory {
             return Err(RegistryError::Conflict);
         }
-        self.registry.update_record_by_key_locked(key, |current| {
+        self.update_record_by_key_locked(key, |current| {
             if current != record || !still_gone() {
                 return Err(RegistryError::Conflict);
             }
@@ -246,6 +248,28 @@ impl ProfileLifecycle {
         })?;
         drop(slot);
         Ok(())
+    }
+
+    /// The record as a launch leaves it that was stopped after it attached its
+    /// browser and before anything else.
+    #[cfg(all(test, windows_agent_browser_reviewed))]
+    pub(crate) fn attach_for_test(
+        &self,
+        project: &str,
+        holder: &str,
+        attempt: &str,
+        supervisor: SupervisorGeneration,
+    ) -> std::path::PathBuf {
+        let attachment = WindowsAttachment::new(holder, attempt, supervisor).unwrap();
+        let record = self
+            .update_record(project, |record| {
+                record.state = ProfileState::Attached;
+                record.attachment_id = Some(attachment.id.clone());
+                record.process = Some(attachment.process.clone());
+                Ok(())
+            })
+            .unwrap();
+        self.root().canonical_path().join(&record.target)
     }
 }
 

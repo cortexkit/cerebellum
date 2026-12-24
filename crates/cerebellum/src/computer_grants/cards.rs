@@ -5,13 +5,15 @@ use crate::agent_grants::{GrantHolder, GrantSubject};
 use crate::consent_card::{ConsentOption, Fact};
 use cerebellum_ability::label::{
     clean_app_description, clean_app_identifier, clean_publisher, MAX_APP_IDENTIFIER_BYTES,
+    MAX_APP_NAME_BYTES,
 };
 
 /// What an app's card says about it that the app can't choose for itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppProvenance {
     /// Who published the app, taken from a verified signature or package
-    /// record only. `None` is shown as unknown.
+    /// record only, as a line that the card can show unchanged, such as one from
+    /// [`clean_publisher`]. `None` is shown as unknown.
     pub publisher: Option<String>,
     /// Which program it is, as a line that the card can show unchanged, such as
     /// one from [`clean_app_identifier`]. `None` shows the identity the grant is
@@ -29,21 +31,12 @@ impl AppProvenance {
         let publisher = self
             .publisher
             .as_deref()
-            .and_then(clean_publisher)
+            .and_then(|line| finished_or(line, MAX_APP_NAME_BYTES, clean_publisher))
             .unwrap_or_else(|| "unknown".into());
         let app = self
             .identifier
             .as_deref()
-            .and_then(|line| {
-                // Cleaning a finished line again would take its digest for text.
-                let finished = line.len() <= MAX_APP_IDENTIFIER_BYTES
-                    && clean_app_description(line).as_deref() == Some(line);
-                if finished {
-                    Some(line.to_owned())
-                } else {
-                    clean_app_identifier(line)
-                }
-            })
+            .and_then(|line| finished_or(line, MAX_APP_IDENTIFIER_BYTES, clean_app_identifier))
             .or_else(|| clean_app_identifier(identity))
             .unwrap_or_else(|| "unknown".into());
         [Fact::new("Publisher", publisher), Fact::new("App", app)]
@@ -54,6 +47,15 @@ impl AppProvenance {
     pub(crate) fn shown(&self, identity: &str) -> [String; 2] {
         self.facts(identity).map(|fact| fact.value)
     }
+}
+
+/// `line` as it is when a card can show all of it, or else what `clean` makes of
+/// it. Cleaning a finished line again would take its digest for text.
+fn finished_or(line: &str, max: usize, clean: fn(&str) -> Option<String>) -> Option<String> {
+    if line.len() <= max && clean_app_description(line).as_deref() == Some(line) {
+        return Some(line.to_owned());
+    }
+    clean(line)
 }
 
 impl ComputerGrants {

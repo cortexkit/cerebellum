@@ -204,6 +204,7 @@ pub(crate) fn release_exact(
             &recorded.profile,
             |still_gone| {
                 lifecycle
+                    .registry()
                     .recover_windows_attachment(
                         &recorded.profile,
                         recorded.holder,

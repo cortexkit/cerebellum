@@ -282,6 +282,8 @@ start_parallel_phase "release key list fetch" bash scripts/release/fetch-key-lis
 start_parallel_phase "release programs unchanged before signing" bash scripts/release/program-hashes.test.sh
 start_parallel_phase "release workflow steps pinned to full commits" \
   bash -c 'python3 scripts/release/check-workflow-pins.test.py && python3 scripts/release/check-workflow-pins.py'
+start_parallel_phase "Windows test list names existing tests" \
+  bash -c 'python3 scripts/lib/windows-cases-scan.test.py && python3 scripts/lib/windows-cases-scan.py .'
 start_parallel_phase "false tests stop scripts under macOS's bash 3.2 too" \
   bash -c 'python3 scripts/lib/bare-test-scan.test.py && python3 scripts/lib/bare-test-scan.py .'
 wait_parallel_phases

@@ -122,7 +122,7 @@ impl ProductionLaunchService {
             profile_directory,
             holder_id,
             profile_uuid,
-            arguments,
+            mut arguments,
             rollback,
         } = self.take_launch_profile_checked(
             accepted,
@@ -150,8 +150,8 @@ impl ProductionLaunchService {
         };
         let (environment, crash_reports) = match prepare_launch_environment(
             &profile_directory,
-            #[cfg(target_os = "macos")]
             executable.attempt(),
+            &mut arguments,
         ) {
             Ok(prepared) => prepared,
             Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
@@ -288,6 +288,7 @@ type PreparedLaunchEnvironment = (Vec<(OsString, OsString)>, Option<CrashReportD
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
     automatic: Option<&automatic::Attempt<'_>>,
+    _arguments: &mut [OsString],
 ) -> Result<PreparedLaunchEnvironment, Value> {
     let crash_reports = match automatic {
         Some(attempt) => attempt.crash_reports()?,
@@ -300,13 +301,20 @@ pub(super) fn prepare_launch_environment(
     ))
 }
 
-/// Linux needs no crash-report directory of its own; see its
-/// [`browser_launch_environment`].
+/// Refuse the launch if this account can open no screen, and add the argument
+/// that names the screen, which is known only now. Linux needs no
+/// crash-report directory of its own; see its [`browser_launch_environment`].
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
+    automatic: Option<&automatic::Attempt<'_>>,
+    arguments: &mut Vec<OsString>,
 ) -> Result<PreparedLaunchEnvironment, Value> {
-    Ok((browser_launch_environment(profile_directory), None))
+    let screen = automatic
+        .map_or_else(|| BrowserScreen::read(None), automatic::Attempt::screen)
+        .ok_or_else(screen::no_desktop_refusal)?;
+    arguments.push(screen.argument());
+    Ok((browser_launch_environment(profile_directory, &screen), None))
 }
 
 pub(super) enum Executable<'a> {
@@ -322,7 +330,6 @@ pub(super) enum Executable<'a> {
 }
 
 impl Executable<'_> {
-    #[cfg(target_os = "macos")]
     pub(super) fn attempt(&self) -> Option<&automatic::Attempt<'_>> {
         match self {
             Self::Explicit { .. } => None,

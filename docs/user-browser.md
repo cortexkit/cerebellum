@@ -4,10 +4,9 @@ When a Fonso, your AI partner in Alfonso, calls `browser_use`, it works in its
 own browser by default. Use `browser: "user"` to work in your signed-in Google
 Chrome.
 
-You need a Browser and Computer Use build that supports **Your Chrome**, its
-matching extension and a [registered native host](module/cerebellum.md#install-the-alfonso-extension).
-On Windows the build must also support the Fonso's own browser. You do not
-need to start the Fonso's own browser to hand over a tab.
+You need the Alfonso extension in Chrome and a
+[registered native host](module/cerebellum.md#install-the-alfonso-extension).
+You do not need to start the Fonso's own browser to hand over a tab.
 
 ## Hand over a tab and take it back
 

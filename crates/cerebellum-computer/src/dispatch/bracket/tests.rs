@@ -8,6 +8,7 @@ use crate::platform::{HeldStateDisposition, ProcessEventRefusal};
 
 mod calibration;
 mod cutoff;
+mod focus_in_front;
 mod key_checks;
 mod listing;
 mod marker_idle;
@@ -100,6 +101,8 @@ struct FakeDesk {
     /// The hardware table and the tap's state, on a host whose marker counts
     /// as input.
     evidence: Option<MarkerTailEvidence>,
+    /// How the target answers for its focus in front, when the call asks.
+    focus: Option<focus_in_front::Focus>,
     /// Unit post costs kept as a keystroke host keeps them, when set.
     unit_costs: Option<latency::UnitPostCosts>,
     /// The instant the desk clock's zero stands for, plus an offset, so a
@@ -154,6 +157,7 @@ impl FakeDesk {
             between_fronts: None,
             tap_events: Vec::new(),
             evidence: None,
+            focus: None,
             unit_costs: None,
             clock_origin: std::time::Instant::now(),
             clock_offset_ms: 0,
@@ -334,6 +338,12 @@ impl FrontingBracketHost for FakeDesk {
             source_unix_process_id: OUR_PID,
             observed_at_ms: probe.posted_at_ms,
         }
+    }
+    fn checks_focus_in_front(&self) -> bool {
+        self.focus.is_some()
+    }
+    fn check_focus_in_front(&mut self, left_ms: u64) -> Result<(), SequencePostFailure> {
+        focus_in_front::check(self, left_ms)
     }
     fn post_unit(&mut self, index: usize) -> Result<UnitPosted, SequencePostFailure> {
         self.frontmost_at_post.push(self.frontmost);

@@ -1284,6 +1284,66 @@ async fn capture_scope_ended_before_consent_approval_never_launches_or_deposits(
     assert!(fixture.launcher.placements.lock().unwrap().is_empty());
 }
 
+/// The person signed in, and the Fonso is deleted while the browser closes.
+#[tokio::test]
+async fn capture_of_a_fonso_deleted_while_its_browser_closes_saves_nothing() {
+    for deleted in [true, false] {
+        let fixture = login_capture::test_support::fixture_with(|env| {
+            env.poll_interval = Duration::from_millis(10);
+        });
+        let closing = Arc::new(login_capture::test_support::BlockingGate::default());
+        *fixture.launcher.close_gate.lock().unwrap() = Some(Arc::clone(&closing));
+        let consent = tests::ScriptedConsent::new();
+        consent.raises("deleted-card");
+        let planes = attach_consent(tests::capture_planes(&fixture), &consent);
+        bind_held(&planes).await;
+        assert_held(
+            &decode(exchange(&planes, 9, 3, capture_request("scope-held")).await),
+            "consent",
+        );
+        let finalized = planes.capture.expect_journal_finalization();
+        consent.feed(json!([answered("deleted-card", "allow")]));
+        let _ = late(&planes, 9).await;
+        capture_waiting(&planes).await;
+        tokio::time::timeout(HANG_GUARD, async {
+            while !closing.entered() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the cookies were read and the browser closes");
+        if deleted {
+            let agent = planes
+                .routes
+                .inner
+                .read()
+                .unwrap()
+                .iter()
+                .find(|((channel, _), _)| *channel == 9)
+                .unwrap()
+                .1
+                .identity
+                .agent_project_id
+                .clone();
+            planes.deleted_fonsos.agents().insert(&agent);
+        }
+        closing.open();
+        tokio::time::timeout(HANG_GUARD, finalized)
+            .await
+            .expect("the capture ends")
+            .unwrap();
+        assert_eq!(fixture.vault.calls(), usize::from(!deleted));
+        let result = held_scope_entries(&planes);
+        let entry = &result["entries"][0];
+        let outcome = if deleted {
+            "handoff_interrupted"
+        } else {
+            "captured"
+        };
+        assert_eq!(entry["result"]["outcome"], outcome, "{entry}");
+    }
+}
+
 #[tokio::test]
 async fn capture_scope_ended_during_deposit_preserves_the_observed_result_or_unknown() {
     use login_capture::test_support::FakeReply;

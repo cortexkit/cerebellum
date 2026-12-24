@@ -13,7 +13,9 @@ const CERTIFICATE_FROM_APPLE: &str = "anchor apple generic";
 /// doesn't name the developer.
 const APP_STORE_CERTIFICATE: &str = "Apple Mac OS Application Signing";
 
-/// The publisher, or `None` when no checked certificate names one.
+/// The publisher, or `None` when no checked certificate names one. The name is
+/// as it is in the certificate, without the kind and the team ID around it, so
+/// that a card can tell when it can't show the name unchanged.
 /// `common_name` belongs to the certificate that signed the program, and
 /// `satisfies` checks the program's signature against a requirement.
 pub fn publisher(common_name: Option<&str>, satisfies: impl Fn(&str) -> bool) -> Option<String> {
@@ -36,7 +38,7 @@ pub fn publisher(common_name: Option<&str>, satisfies: impl Fn(&str) -> bool) ->
         return None;
     }
     let (name, _) = holder.strip_suffix(')')?.rsplit_once(" (")?;
-    (!name.trim().is_empty()).then(|| name.trim().to_owned())
+    (!name.trim().is_empty()).then(|| name.to_owned())
 }
 
 #[cfg(test)]
@@ -71,6 +73,11 @@ mod tests {
             ),
             ("Apple", None),
             ("Other: Example (ABCDE12345)", None),
+            // The card says that this isn't the name it looks like.
+            (
+                "Developer ID Application: Example, Inc.  (ABCDE12345)",
+                Some("Example, Inc. "),
+            ),
             ("Developer ID Application:  (ABCDE12345)", None),
             ("Developer ID Application: Example", None),
         ] {

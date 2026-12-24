@@ -5,6 +5,7 @@ mod changes;
 mod ended;
 mod formats;
 mod replies;
+mod retries;
 
 use std::{
     collections::BTreeMap,
@@ -540,6 +541,120 @@ fn health_says_browser_left(planes: &Planes) -> bool {
     said
 }
 
+/// A registry of a newer version, or a damaged one, doesn't say who has a
+/// browser, so nobody may conclude that the deleted Fonso has none.
+#[tokio::test]
+async fn registry_that_cannot_be_read_does_not_say_that_the_browser_is_gone() {
+    let home = Home::new().await;
+    let registry = home.0.join("browser/.ck-browser-profile-registry-v1.json");
+    let saved = fs::read(&registry).unwrap();
+    // Otherwise this file would still name the Fonso.
+    fs::remove_file(home.0.join("browser/signed-in-domains.json")).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    // The rest is removed. Only the second pass finds nothing else that names
+    // the Fonso.
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(health_says_browser_left(&planes));
+        assert!(planes.deleted_fonsos.has_something_left());
+    }
+    assert!(home.files_naming(GONE).contains(&"Cookies".to_owned()));
+
+    // A new start knows only that this Fonso is gone.
+    fs::write(&registry, &saved).unwrap();
+    let planes = home.start();
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(health_says_browser_left(&planes));
+
+    fs::write(&registry, &saved).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+    // What was read once in this start isn't doubted later.
+    fs::write(&registry, "{").unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+}
+
+#[tokio::test]
+async fn registry_that_cannot_be_read_says_nothing_when_no_fonso_was_deleted() {
+    let home = Home::new().await;
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    sweep(&planes, &entorhinal).await;
+    assert!(!health_says_browser_left(&planes));
+    assert!(!planes.deleted_fonsos.has_something_left());
+}
+
+/// One permission can't be removed, so the browser wasn't tried, and whether
+/// there is one can't be read.
+#[tokio::test]
+async fn browser_may_be_left_when_neither_it_nor_a_permission_can_be_read() {
+    let home = Home::new().await;
+    fs::write(home.0.join("journal/email-rules.json"), "not a rule file").unwrap();
+    let planes = home.start();
+    fs::write(
+        home.0.join("browser/.ck-browser-profile-registry-v1.json"),
+        "{",
+    )
+    .unwrap();
+    // Without the pass that usually calls this, which reads the registry too.
+    remove(&planes, GONE).await;
+    assert!(health_says_browser_left(&planes));
+}
+
+/// The browser is gone, but some of its folder is still on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn health_says_a_left_folder_until_a_later_pass_removes_it() {
+    let home = Home::new().await;
+    let cookies = home
+        .files()
+        .into_iter()
+        .find(|(path, bytes)| path.ends_with("Default/Cookies") && bytes == GONE.as_bytes())
+        .unwrap()
+        .0;
+    // A removal doesn't go down this far.
+    let profile = cookies.ancestors().nth(2).unwrap();
+    fs::create_dir_all(profile.join("n/".repeat(80))).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let only_a_folder_is_left = |planes: &Planes| {
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        assert!(planes.deleted_fonsos.state().browsers_left.is_empty());
+        health_says_browser_left(planes)
+    };
+
+    let planes = home.start();
+    assert!(!health_says_browser_left(&planes));
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(only_a_folder_is_left(&planes));
+    }
+    let planes = home.start();
+    sweep(&planes, &entorhinal).await;
+    assert!(only_a_folder_is_left(&planes));
+
+    let left: Vec<PathBuf> = fs::read_dir(home.0.join("browser"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/.deleted-"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    fs::rename(left[0].join("n/".repeat(40)), left[0].join("other half")).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!left[0].exists());
+    assert!(!only_a_folder_is_left(&planes));
+}
+
 /// The module was killed while it held the profile, for a launch that started
 /// nothing or for the deletion itself.
 #[tokio::test]
@@ -574,6 +689,55 @@ async fn holder_that_died_does_not_keep_the_browser() {
     assert_eq!(home.files_naming(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
     assert!(!health_says_browser_left(&planes));
+}
+
+/// The module was killed right after a launch had attached its browser to the
+/// profile's record. It hadn't written yet that it would start one, so none was
+/// started. While that holder lives, nothing is taken from it.
+#[cfg(all(windows, windows_agent_browser_reviewed))]
+#[tokio::test]
+async fn windows_holder_that_died_before_its_intent_does_not_keep_the_browser() {
+    for died in [true, false] {
+        let home = Home::new().await;
+        let others = home.all_of(OTHER);
+        let mut supervisor = crate::profile_custody::current_supervisor_generation().unwrap();
+        if died {
+            supervisor.start_time -= 1;
+        }
+        let root = home.0.join("browser");
+        let custody = root.join(".ck-browser-profile-custody");
+        // Makes the custody folder as production does.
+        drop(ProfileCustodyLocks::open_filesystem(&root).unwrap());
+        let mut locks = ProfileCustodyLocks::open(
+            &root,
+            supervisor,
+            crate::profile_custody::FilesystemProfileCustodyJournal::open(&custody).unwrap(),
+            crate::profile_custody::KernelSupervisorLiveness,
+        )
+        .unwrap();
+        let holder = locks.mint_holder().unwrap();
+        let ProfileCustodyAcquisition::Acquired(mut claim) = locks
+            .acquire(ProfileCustodyKey::durable(GONE), holder.clone())
+            .unwrap()
+        else {
+            panic!("the profile was already held")
+        };
+        let planes = home.start();
+        let attach = |registry: &crate::profile::ProfileRegistry| {
+            Ok(registry.attach_for_test(GONE, holder.as_str(), "attempt-one", supervisor))
+        };
+        let profiles = planes.management.with_existing_profiles(attach);
+        locks
+            .bind_profile_directory(&mut claim, &profiles.unwrap().unwrap())
+            .unwrap();
+        drop(locks);
+
+        sweep(&planes, &Entorhinal::with_gone(false)).await;
+
+        assert_eq!(home.files_naming(GONE).is_empty(), died);
+        assert_eq!(health_says_browser_left(&planes), !died);
+        assert_eq!(home.all_of(OTHER), others);
+    }
 }
 
 #[tokio::test]
@@ -657,10 +821,8 @@ async fn always_allow_that_is_being_saved_does_not_survive() {
     add_rule(&planes, OTHER, Effect::Allow).await.unwrap();
 }
 
-#[tokio::test]
-async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
-    let home = Home::new().await;
-    let card = |agent: &str| RaisedCard {
+fn card(agent: &str) -> RaisedCard {
+    RaisedCard {
         elicitation_id: format!("el of {agent}"),
         session: SessionKey {
             owner: "{}".into(),
@@ -677,7 +839,12 @@ async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
             agent_id: Some(agent.into()),
             ..Default::default()
         },
-    };
+    }
+}
+
+#[tokio::test]
+async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
+    let home = Home::new().await;
     let registry = Arc::new(FileRegistryStore::new(home.0.join("journal/raised.json")));
     registry.save(&[card(GONE), card(OTHER)]).unwrap();
     let planes = home
@@ -746,4 +913,61 @@ async fn each_registry_change_is_looked_at_once_more() {
         }
     });
     guarded.await.expect("every pass ended");
+}
+
+/// Windows allows an app until it closes in memory only. The session goes on
+/// running after its Fonso was deleted, and no file names the Fonso.
+#[tokio::test]
+async fn a_running_session_loses_its_app_although_nothing_is_saved() {
+    use crate::computer_grants::{
+        tests::cards::{approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE},
+        GrantNeed,
+    };
+    const AGENT: &str = "test-project";
+    let code = writable_code();
+    let planes = writable_app_planes(&code);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    approve_writable_app(&planes, &tx, &mut rx).await;
+    let facts = planes.routes.get(1, 1).unwrap();
+    let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let grants = planes.management.computer_grants();
+    assert!(grants.holds(&consent.caller, &need));
+    // The card of the approval is saved for a while. Without it only the
+    // approval itself still names the Fonso.
+    planes.consent.forget_agent(AGENT).unwrap();
+    assert!(planes.consent.agents_with_cards().is_empty());
+    assert_eq!(
+        known_agents(&planes).await.agents,
+        [AGENT.to_owned()].into()
+    );
+
+    let terminal = Arc::new(crate::TerminalArbiter::new(
+        crate::computer_grants::tests::app_request(99),
+    ));
+    let cancel = crate::CancelHandle::pending();
+    let action = async {
+        let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
+        assert!(admitted.commit());
+        assert!(terminal.gate.begin_mutation());
+
+        sweep(&planes, &Entorhinal::with_deleted(AGENT)).await;
+
+        assert!(!admitted.commit());
+        assert!(
+            !terminal.gate.begin_mutation(),
+            "the action that is under way does nothing more"
+        );
+        assert!(!grants.holds(&consent.caller, &need));
+    };
+    crate::CALL_TERMINAL
+        .scope(
+            terminal.clone(),
+            crate::grant_enforcement::scope(cancel.clone(), action),
+        )
+        .await;
 }

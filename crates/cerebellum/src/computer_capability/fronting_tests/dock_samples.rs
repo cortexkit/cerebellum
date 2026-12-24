@@ -195,6 +195,7 @@ async fn take(scene: Scene) -> Taken {
             screen: screen.clone(),
             hooks: None,
             pointer_guard: None,
+            typed_text_guard: None,
         },
         &DockFreshness {
             screen: screen.clone(),

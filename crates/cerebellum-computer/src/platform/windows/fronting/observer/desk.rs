@@ -1,11 +1,15 @@
 use super::super::super::observer_desk_events::{ExtraInfo, Hook, HookEvents, HookReading, Use};
-use cerebellum_windows::{desk_trace, RawInputEvent};
+use cerebellum_windows::{desk_trace, input_tick, RawInputEvent};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) struct Diagnostics {
     trace: desk_trace::Context,
     events: Mutex<Option<HookEvents>>,
     consumed: OnceLock<&'static str>,
+    started: u32,
+    /// What first made our input's window or focus count as changed, and how
+    /// long after we began to follow it.
+    pub(super) route: OnceLock<(&'static str, u32)>,
     pub(super) probe: OnceLock<ProbeResult>,
 }
 
@@ -22,6 +26,8 @@ impl Diagnostics {
             trace: desk_trace::Context::capture()?,
             events: Mutex::new(Some(HookEvents::new())),
             consumed: OnceLock::new(),
+            started: input_tick(),
+            route: OnceLock::new(),
             probe: OnceLock::new(),
         })
     }
@@ -38,6 +44,8 @@ impl Diagnostics {
             tag if tag == our_tag || tag == heartbeat_tag => ExtraInfo::OurTag,
             _ => ExtraInfo::Other,
         };
+        let now = input_tick();
+        let timing = |tick: u32| (now.wrapping_sub(self.started), now.wrapping_sub(tick));
         let event = match event {
             RawInputEvent::Keyboard {
                 tag,
@@ -54,6 +62,8 @@ impl Diagnostics {
                 extra_info: extra_info(tag),
                 point: None,
                 tick: event_tick,
+                at_ms: timing(event_tick).0,
+                late_ms: timing(event_tick).1,
             },
             RawInputEvent::Mouse {
                 tag,
@@ -62,6 +72,7 @@ impl Diagnostics {
                 flags,
                 injected,
                 event_tick,
+                ..
             } => HookReading {
                 hook: Hook::Mouse,
                 message,
@@ -70,6 +81,8 @@ impl Diagnostics {
                 extra_info: extra_info(tag),
                 point: Some(point),
                 tick: event_tick,
+                at_ms: timing(event_tick).0,
+                late_ms: timing(event_tick).1,
             },
             _ => return,
         };
@@ -85,7 +98,14 @@ impl Diagnostics {
         let _ = self.consumed.set(phase);
     }
 
-    pub(super) fn finish(&self, callback_slow: bool, observer_lost: bool, fallback_accepted: bool) {
+    pub(super) fn finish(
+        &self,
+        (markers, payload): (usize, usize),
+        callback_slow: bool,
+        (longest_callback, callbacks_over_2ms): (std::time::Duration, u64),
+        observer_lost: bool,
+        fallback_accepted: bool,
+    ) {
         let Ok(mut events) = self.events.lock() else {
             return;
         };
@@ -103,6 +123,16 @@ impl Diagnostics {
             } else {
                 cerebellum_windows::desk_note!("input_observer.liveness", "stage=not_attempted callback_slow={callback_slow} observer_lost={observer_lost}");
             }
+            cerebellum_windows::desk_note!(
+                "input_observer.callbacks",
+                "longest={longest_callback:?} over_2ms={callbacks_over_2ms} limit={:?} too_slow={callback_slow}",
+                super::super::super::observer_pace::CALLBACK_LIMIT
+            );
+            cerebellum_windows::desk_note!(
+                "input_observer.own_events",
+                "markers={markers} payload={payload} route_changed_by={:?}",
+                self.route.get()
+            );
             for line in samples.lines(self.consumed.get().copied(), fallback_accepted) {
                 cerebellum_windows::desk_note!("input_observer.hook", "{line}");
             }

@@ -1646,7 +1646,7 @@ where
         let linux_exact_window = linux_pointer
             && self.pointer_fronting_for_takeover()
             && !matches!(takeover_request, TakeoverRequest::Scroll { .. });
-        let dispatched = tokio::task::spawn_blocking(move || {
+        let dispatch = move || {
             #[cfg(windows)]
             let _windows_lock = windows_lock;
             let _ax = work.bound_ax();
@@ -1740,9 +1740,12 @@ where
                 super::fronting::finish_after_release(hooks, held, settled_at, None);
             }
             dispatched
-        })
-        .await
-        .unwrap_or(Err(DispatchError::Platform));
+        };
+        #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
+        let dispatch = cerebellum_windows::desk_trace::carry(dispatch);
+        let dispatched = tokio::task::spawn_blocking(dispatch)
+            .await
+            .unwrap_or(Err(DispatchError::Platform));
         let mut reply = match dispatched {
             Ok(_) => json!({"outcome": "completed"}),
             #[cfg(target_os = "linux")]

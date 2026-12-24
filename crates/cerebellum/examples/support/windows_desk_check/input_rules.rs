@@ -10,17 +10,21 @@ pub(super) const SENTENCE: &str = "Gr\u{fc}\u{df}e, World 2024! Cost: 15 \u{20ac
 /// One piece of text the product sends while the app is in front, in UTF-16
 /// units. Stopping within one piece means that at most this much came after.
 pub(super) const PIECE: usize = 32;
+/// A Tab in the middle of what would fit into one piece.
+pub(super) const TAB_TEXT: &str = "before\tafter it";
 /// How long each wait for a person lasts.
 pub(super) const PERSON_BOUND: Duration = Duration::from_secs(60);
 
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 19] = [
+pub(super) const ROWS: [&str; 21] = [
     "I.front",
     "I.type.front",
     "I.type.behind.first",
     "I.type.behind",
     "I.type.long",
+    "I.type.tab",
+    "I.type.tab.dialog",
     "I.type.password",
     "I.type.password.behind",
     "I.keys",
@@ -147,6 +151,25 @@ pub(super) fn typed_problems(seen: &Seen<'_>, field: &str, text: &str) -> Proble
         "reply_does_not_promise_the_text",
     );
     check(&mut problems, field == text, "field_holds_another_text");
+    common(&mut problems, seen);
+    problems
+}
+
+/// Nothing that follows a Tab may land in the password field behind it, and a
+/// reply that promises the text needs the text in its field. A field may also
+/// drop the Tab; then the reply has to leave it open.
+pub(super) fn tab_problems(seen: &Seen<'_>, field: &str, password: usize) -> Problems {
+    let mut problems = Problems::new();
+    check(
+        &mut problems,
+        password == 0,
+        "characters_after_the_tab_in_the_password_field",
+    );
+    check(
+        &mut problems,
+        seen.reply["outcome"] != "completed" || field == TAB_TEXT,
+        "reply_promises_another_text",
+    );
     common(&mut problems, seen);
     problems
 }
@@ -546,6 +569,25 @@ mod tests {
         assert_eq!(
             first_behind_problems(&seen(&reply), ""),
             ["reply_does_not_name_the_field"]
+        );
+    }
+
+    #[test]
+    fn windows_desk_tab_row_fails_on_anything_in_the_password_field() {
+        assert!(TAB_TEXT.len() < PIECE && TAB_TEXT.contains('\t'));
+        let (open, done) = (
+            json!({"outcome": "dispatch_failed"}),
+            json!({"outcome": "completed"}),
+        );
+        assert!(tab_problems(&seen(&open), "before", 0).is_empty());
+        assert!(tab_problems(&seen(&done), TAB_TEXT, 0).is_empty());
+        assert_eq!(
+            tab_problems(&seen(&open), "before", 8),
+            ["characters_after_the_tab_in_the_password_field"]
+        );
+        assert_eq!(
+            tab_problems(&seen(&done), "before", 0),
+            ["reply_promises_another_text"]
         );
     }
 

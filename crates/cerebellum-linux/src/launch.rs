@@ -279,6 +279,16 @@ impl ReleasedChild {
         self.generation
     }
 
+    /// How the target ended, or `None` while it runs. The target is not
+    /// reaped: until [`Self::wait`] reaps it, its `/proc` entry stays and
+    /// looks like that of a running process with the same start time.
+    pub fn ended(&self) -> io::Result<Option<DesktopExit>> {
+        read_exit(
+            self.generation.pid,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    }
+
     /// Wait until the target exits and reap it in the launcher.
     pub fn wait(mut self) -> Result<(), ProcessControlError> {
         let result = wait_for_pid(self.generation.pid as c_int);
@@ -434,23 +444,34 @@ impl DesktopChild {
 }
 
 fn wait_for_exit(pid: u32) -> io::Result<DesktopExit> {
+    read_exit(pid, libc::WEXITED)?
+        .ok_or_else(|| io::Error::other("a blocking wait returned without an exit"))
+}
+
+/// `Ok(None)` only with `WNOHANG` in `options`, while the child still runs.
+fn read_exit(pid: u32, options: c_int) -> io::Result<Option<DesktopExit>> {
     loop {
         // SAFETY: waitid initializes info on success, and never reads the buffer.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED) } != 0 {
+        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) } != 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(error);
         }
+        // SAFETY: the buffer was zeroed, and waitid writes a child's PID only
+        // when it reports that child.
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(None);
+        }
         return match info.si_code {
             // SAFETY: these SIGCHLD codes carry a status in siginfo_t.
-            libc::CLD_EXITED => Ok(DesktopExit::Code(unsafe { info.si_status() })),
+            libc::CLD_EXITED => Ok(Some(DesktopExit::Code(unsafe { info.si_status() }))),
             libc::CLD_KILLED | libc::CLD_DUMPED => {
-                Ok(DesktopExit::Signal(unsafe { info.si_status() }))
+                Ok(Some(DesktopExit::Signal(unsafe { info.si_status() })))
             }
-            _ => Err(io::Error::other("unexpected desktop child wait status")),
+            _ => Err(io::Error::other("unexpected child wait status")),
         };
     }
 }

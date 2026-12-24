@@ -64,6 +64,8 @@ pub(super) async fn capture_browser_login(
     let deposit_calls = Arc::clone(&planes.calls);
     let deposit_principal = journal::call_records::principal_label(facts.principal.as_ref());
     let deposit_key = call_key.to_owned();
+    let deposit_fonsos = Arc::clone(&planes.deleted_fonsos);
+    let deposit_agent = agent.clone();
     let mut running = Box::pin(async move {
         capture
             .run_notifying(
@@ -88,7 +90,10 @@ pub(super) async fn capture_browser_login(
                 },
                 Some(ready),
                 Some(Box::new(move || {
-                    deposit_calls.begin_capture_deposit(&deposit_principal, &deposit_key)
+                    // The browser took a while to close, and the Fonso can have
+                    // been deleted meanwhile.
+                    !deposit_fonsos.has_ended(&deposit_agent)
+                        && deposit_calls.begin_capture_deposit(&deposit_principal, &deposit_key)
                 })),
             )
             .await

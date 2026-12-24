@@ -371,15 +371,14 @@ impl GrantUse {
             .then_some(Some(publications))
     }
 
-    /// Whether every proved row is still unexpired by its store's clock. The
-    /// last grant check before a launch's irreversible step.
+    /// Whether every proved row is still unexpired by its store's clock and its
+    /// agent still exists. The last grant check before a launch's irreversible
+    /// step.
     pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
         uses.len() == proven.len()
             && uses.iter().zip(proven).all(|(grant, proof)| {
-                proof.row.is_usable(
-                    grant.inner.store.now_ms(),
-                    grant.inner.store.machine_uuid.as_deref(),
-                )
+                let store = &grant.inner.store;
+                store.usable_row(&proof.row, store.now_ms())
             })
     }
 }
@@ -594,10 +593,7 @@ impl AgentGrants {
             .ok()?;
         rows.into_iter()
             .filter(|(row, _)| {
-                eligible(row)
-                    && (row.temporary_website()
-                        || row.is_usable(self.now_ms(), self.machine_uuid.as_deref()))
-                    && demand.covers(row)
+                eligible(row) && self.usable_row(row, self.now_ms()) && demand.covers(row)
             })
             .max_by(|(left, _), (right, _)| compare_specificity(left, right))
             .map(|(row, issuance)| (row, issuance, None))

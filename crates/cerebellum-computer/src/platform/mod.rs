@@ -1941,6 +1941,11 @@ pub trait PlatformDriver {
         drop(hooks);
         false
     }
+    /// Ask `guard` between the characters of the next text posted to a process.
+    /// `false`, the default, when this driver doesn't ask.
+    fn accept_typed_text_guard(&mut self, _guard: Box<dyn TypedTextGuard>) -> bool {
+        false
+    }
     fn query_focus(&mut self, request: FocusQueryRequest) -> Result<FocusQueryResult, DriverError>;
     fn fronting_snapshot(&mut self, target: &ProcessGrant)
         -> Result<FrontingSnapshot, DriverError>;
@@ -2310,6 +2315,17 @@ pub trait FrontedDispatchHooks: Send {
     fn front_attempt_denied(&mut self) {}
     /// The action observed its target frontmost, not merely a request return.
     fn front_confirmed(&mut self) {}
+    /// Whether [`Self::check_focus_in_front`] has anything to check.
+    fn checks_focus_in_front(&self) -> bool {
+        false
+    }
+    /// Whether the focus of the target, which is in front now, may get the
+    /// action's input; see
+    /// [`crate::dispatch::FrontingBracketHost::check_focus_in_front`]. The error
+    /// is the reason why not. It has to answer within `left`.
+    fn check_focus_in_front(&mut self, _left: std::time::Duration) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// Run the one restore decision, on the bracket's thread: the bracket
     /// owns the front, and nothing else performs its restore while the call
     /// runs.
@@ -2565,6 +2581,21 @@ impl<H: crate::dispatch::FrontingBracketHost + RestoreHostSource>
     }
     fn before_front(&mut self) -> Result<(), SequencePostFailure> {
         self.inner.before_front()
+    }
+    fn checks_focus_in_front(&self) -> bool {
+        self.hooks.checks_focus_in_front()
+    }
+    fn check_focus_in_front(&mut self, left_ms: u64) -> Result<(), SequencePostFailure> {
+        self.returned();
+        self.hooks
+            .check_focus_in_front(std::time::Duration::from_millis(left_ms))
+            .map_err(|reason| SequencePostFailure {
+                posts_returned: 0,
+                refusal: ProcessEventRefusal::WindowServerUnreadable {
+                    reason: reason.into(),
+                },
+                held_state: HeldStateDisposition::NoneHeld,
+            })
     }
     fn prepare_second_front(&mut self) -> bool {
         self.returned();

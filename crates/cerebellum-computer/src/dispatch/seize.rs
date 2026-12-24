@@ -198,6 +198,10 @@ impl SeizeWatcher {
     }
 }
 
+/// How soon the person's own input must stop an action, in milliseconds. Every
+/// action records it in the journal as its longest detection latency.
+pub const FRONT_SEIZE_LATENCY_MS: u32 = 50;
+
 /// Bound within which a posted heartbeat marker must reappear in the observed
 /// stream.
 ///

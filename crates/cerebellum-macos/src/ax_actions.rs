@@ -484,18 +484,35 @@ pub struct AxElementFacts {
     pub selected_text_settable: bool,
 }
 
+/// The element's role and subrole, or the error of the one that can't be read.
+///
+/// An ordinary password field has the role of any other text field, and only
+/// its subrole says that it is one. So a subrole that couldn't be read must
+/// not look like an element without a subrole: the caller would type into it.
+fn role_and_subrole(
+    read: impl Fn(&'static str) -> Result<Option<String>, i32>,
+) -> Result<(Option<String>, Option<String>), AxElementActionError> {
+    Ok((
+        read("AXRole").map_err(classify)?,
+        read("AXSubrole").map_err(classify)?,
+    ))
+}
+
 /// Read what an action on `element` needs to decide: whose it is, what it is,
 /// what it can do, and which of its text attributes may be written.
 pub fn element_facts(element: &AxRetainedElement) -> Result<AxElementFacts, AxElementActionError> {
     require_trust()?;
     let pointer = element.as_ptr();
-    bound_messages(pointer);
-    let role = match string(pointer, "AXRole") {
-        Ok(role) => role,
-        Err(code) => return Err(classify(code)),
+    // The time left is set again before each message. With one setting for all,
+    // an application that answers each of them at the last moment would use the
+    // caller's time several times over.
+    let bounded_string = |name: &'static str| {
+        bound_messages(pointer);
+        string(pointer, name)
     };
-    let subrole = string(pointer, "AXSubrole").unwrap_or(None);
-    let title = string(pointer, "AXTitle").unwrap_or(None);
+    let (role, subrole) = role_and_subrole(bounded_string)?;
+    let title = bounded_string("AXTitle").unwrap_or(None);
+    bound_messages(pointer);
     let mut names: CfTypeRef = std::ptr::null();
     // SAFETY: the element is retained for the call; `names` is writable
     // storage for one returned reference.
@@ -519,14 +536,18 @@ pub fn element_facts(element: &AxRetainedElement) -> Result<AxElementFacts, AxEl
     } else {
         Vec::new()
     };
+    let bounded_settable = |name: &'static str| {
+        bound_messages(pointer);
+        settable(pointer, name)
+    };
     Ok(AxElementFacts {
         pid: element_pid(pointer),
         role,
         subrole,
         title,
         actions,
-        value_settable: settable(pointer, "AXValue"),
-        selected_text_settable: settable(pointer, "AXSelectedText"),
+        value_settable: bounded_settable("AXValue"),
+        selected_text_settable: bounded_settable("AXSelectedText"),
     })
 }
 
@@ -801,6 +822,37 @@ mod frontmost_write_tests {
     fn an_unreplaced_pid_is_written() {
         let result = write_if_still_ours(|| Ok(()), &mut || true, |_: &()| AX_ERROR_SUCCESS);
         assert_eq!(result, Ok(AX_ERROR_SUCCESS));
+    }
+}
+
+#[cfg(test)]
+mod role_tests {
+    use super::*;
+
+    #[test]
+    fn a_subrole_that_cannot_be_read_is_not_an_element_without_one() {
+        let element = |subrole: Result<Option<String>, i32>| {
+            role_and_subrole(move |name| match name {
+                "AXRole" => Ok(Some("AXTextField".into())),
+                "AXSubrole" => subrole.clone(),
+                other => panic!("{other} was read"),
+            })
+        };
+        assert_eq!(
+            element(Err(AX_ERROR_CANNOT_COMPLETE)),
+            Err(AxElementActionError::Failed {
+                ax_error: AX_ERROR_CANNOT_COMPLETE
+            })
+        );
+        assert_eq!(
+            element(Err(AX_ERROR_INVALID_ELEMENT)),
+            Err(AxElementActionError::ElementGone)
+        );
+        assert_eq!(element(Ok(None)), Ok((Some("AXTextField".into()), None)));
+        assert_eq!(
+            element(Ok(Some("AXSecureTextField".into()))),
+            Ok((Some("AXTextField".into()), Some("AXSecureTextField".into())))
+        );
     }
 }
 

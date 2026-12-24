@@ -19,6 +19,13 @@ const RESET: u32 = 0x8010;
 /// lets only the program in front give it away.
 const GIVE_FRONT: u32 = 0x8011;
 
+/// Let the dialog manager handle the keys, which moves the focus with Tab: 1 is
+/// on, 0 off.
+const DIALOG: u32 = 0x8012;
+/// Answers how many characters the password field holds. Windows doesn't tell
+/// another program.
+const PASSWORD_LENGTH: u32 = 0x8013;
+
 const LIST: i32 = 110;
 /// Where the frame's own list starts, in its client area. The child list is
 /// above it, and the shared controls above that.
@@ -31,6 +38,7 @@ const PASSWORD_CHANGES: &str = "CerebellumDeskInputPassword";
 const WM_SETFOCUS: u32 = 0x0007;
 const WM_SETTEXT: u32 = 0x000C;
 const WM_GETTEXT: u32 = 0x000D;
+const WM_GETTEXTLENGTH: u32 = 0x000E;
 const WM_PAINT: u32 = 0x000F;
 const WM_COMMAND: u32 = 0x0111;
 const EN_CHANGE: usize = 0x0300;
@@ -43,6 +51,8 @@ const LB_GETTOPINDEX: u32 = 0x018E;
 thread_local! {
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
     static FOCUS: Cell<i32> = const { Cell::new(EDIT) };
+    /// The frame whose keys go through the dialog manager.
+    static DIALOG_FRAME: Cell<usize> = const { Cell::new(0) };
 }
 
 #[repr(C)]
@@ -58,6 +68,9 @@ struct Paint {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetFocus(window: Hwnd) -> Hwnd;
+    fn IsDialogMessageW(dialog: Hwnd, message: *const super::Message) -> i32;
+    fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
+    fn SetWindowLongW(window: Hwnd, index: i32, value: i32) -> i32;
     fn SendMessageW(window: Hwnd, message: u32, w: usize, l: isize) -> isize;
     fn SetWindowPos(
         window: Hwnd,
@@ -97,6 +110,18 @@ pub(super) fn start(frame: Hwnd) -> io::Result<()> {
     unsafe {
         // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE.
         SetWindowPos(frame, std::ptr::null_mut(), 0, 0, 510, 620, 0x0016);
+        // Both fields are stops of the Tab key: the password field is the next
+        // one after the ordinary field.
+        for field in [EDIT, PASSWORD] {
+            const GWL_STYLE: i32 = -16;
+            const WS_TABSTOP: i32 = 0x0001_0000;
+            let field = GetDlgItem(frame, field);
+            SetWindowLongW(
+                field,
+                GWL_STYLE,
+                GetWindowLongW(field, GWL_STYLE) | WS_TABSTOP,
+            );
+        }
         let list = super::CreateWindowExW(
             0,
             wide("ListBox").as_ptr(),
@@ -120,6 +145,15 @@ pub(super) fn start(frame: Hwnd) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Give `message` to the dialog manager while a row asks for it. True when it
+/// dealt with the message.
+pub(super) fn dialog_message(message: &super::Message) -> bool {
+    let frame = DIALOG_FRAME.get();
+    // SAFETY: the frame belongs to this thread, and the message lives for the
+    // call.
+    frame != 0 && unsafe { IsDialogMessageW(frame as Hwnd, message) } != 0
 }
 
 fn fixture_title(frame: Hwnd) -> Option<String> {
@@ -166,6 +200,16 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
                 }
                 Some(1)
             }
+            DIALOG => {
+                DIALOG_FRAME.set(if w == 1 { window as usize } else { 0 });
+                Some(1)
+            }
+            PASSWORD_LENGTH => Some(SendMessageW(
+                GetDlgItem(window, PASSWORD),
+                WM_GETTEXTLENGTH,
+                0,
+                0,
+            )),
             // Windows gives the focus to the frame when it comes forward, and
             // typing needs a field that has it.
             WM_SETFOCUS => {
@@ -252,6 +296,14 @@ impl Surface {
             0,
         )
         .map(|_| ())
+    }
+
+    pub(in super::super) fn dialog_keys(self, owner: &Process, on: bool) -> io::Result<()> {
+        ask(owner, self.0 as usize as Hwnd, DIALOG, usize::from(on), 0).map(|_| ())
+    }
+
+    pub(in super::super) fn password_length(self, owner: &Process) -> io::Result<usize> {
+        ask(owner, self.0 as usize as Hwnd, PASSWORD_LENGTH, 0, 0)
     }
 
     pub(in super::super) fn set_text(self, owner: &Process, text: &str) -> io::Result<()> {

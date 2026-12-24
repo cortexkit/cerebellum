@@ -35,6 +35,10 @@ impl EndedAgents {
         self.ids().contains(agent)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids().is_empty()
+    }
+
     pub(crate) fn insert(&self, agent: &str) {
         self.ids().insert(agent.to_owned());
     }

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 mod boundaries;
 mod capture_and_navigate;
+mod startup;
 
 // Resolution permits are process-wide. These tests deliberately leave one
 // reader blocked, so do not compete for its second permit with each other.
@@ -21,12 +22,15 @@ use crate::browser_choice::resolution::TEST_LOCK as TESTS;
 const UNVERIFIED: &str = "executable_probe_failed";
 const SHORT_LAUNCH_BUDGET_MS: u64 = 10_000;
 
+type EnvironmentAndArguments = (Vec<(OsString, OsString)>, Vec<OsString>);
+
 #[derive(Default)]
 struct Effects {
     resolves: AtomicUsize,
     spawns: AtomicUsize,
     releases: AtomicUsize,
     acquisitions: Mutex<Vec<Acquisition>>,
+    requests: Mutex<Vec<EnvironmentAndArguments>>,
 }
 
 struct Acquisition {
@@ -50,6 +54,8 @@ struct FixtureExecutable {
     expire_on_release: Option<Arc<AtomicU64>>,
     dropped: Option<tokio::sync::oneshot::Sender<()>>,
     fixture_with_navigation: bool,
+    /// What the shell runs instead of answering the DevTools handshake.
+    script: Option<&'static str>,
 }
 
 impl FixtureExecutable {
@@ -69,6 +75,7 @@ impl FixtureExecutable {
             expire_on_release: None,
             dropped: None,
             fixture_with_navigation: false,
+            script: None,
         }
     }
 }
@@ -116,12 +123,17 @@ impl VerifiedLauncher for FixtureExecutable {
             crate::browser_launch::PreSpawnIdentityVerification::Established
         );
         self.effects.spawns.fetch_add(1, SeqCst);
+        self.effects
+            .requests
+            .lock()
+            .unwrap()
+            .push((request.environment.clone(), request.arguments.clone()));
         let args = [
             OsString::from("-c"),
-            OsString::from(concat!(
+            OsString::from(self.script.unwrap_or(concat!(
                 r#"printf '%s\000' '{"id":1,"result":{"product":"Chrome/151.0.0.0","protocolVersion":"1.3"}}' >&4; "#,
                 "read -r ignored <&3",
-            )),
+            ))),
         ];
         // A shell with only builtins answers the DevTools handshake. Keep the
         // platform's suspended spawn, generation, release and reap unchanged.
@@ -311,6 +323,9 @@ fn hooks_with_budget(
                 });
         })),
         journal: Some(InMemoryJournalStorage::new()),
+        // These tests start no real browser, so they need no real screen.
+        #[cfg(target_os = "linux")]
+        screen: Some(Some(super::super::BrowserScreen::for_test())),
         ..Hooks::default()
     }
 }

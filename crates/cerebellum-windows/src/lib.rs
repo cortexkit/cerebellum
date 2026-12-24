@@ -100,6 +100,8 @@ mod launch_facts;
 #[cfg(any(windows, test))]
 mod launch_reply_slots;
 #[cfg(windows)]
+mod message_pump;
+#[cfg(windows)]
 mod named_pipe;
 #[cfg(windows)]
 mod named_pipe_server;

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use cerebellum_ability::permission_sentence::PermissionSentences;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tokio::time::{sleep_until, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 
 use super::message::{Message, Phone};
 use super::watcher::on_desktop;
@@ -20,9 +20,18 @@ use crate::login_capture::vault::BoxFuture;
 /// How long a question has to be open, and how long nobody may have used the
 /// Mac. Somebody who is typing sees the window anyway.
 const QUIET: Duration = Duration::from_secs(20);
-/// The pause before the one repeated try. After that the message is dropped:
-/// the window is still on the Mac.
-const SECOND_TRY: Duration = Duration::from_secs(30);
+/// The pauses between the tries of a message that wasn't taken. The last one
+/// repeats. Agent Coordination can be away for a while, for example when it is
+/// being updated, and the window waits until somebody answers it.
+const PAUSES: [Duration; 4] = [
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(5 * 60),
+];
+/// How long to wait for macOS's sentences. A computer whose permission checks
+/// stand still can keep a program waiting for a file for minutes.
+const READ_LIMIT: Duration = Duration::from_secs(5);
 
 struct Waiting {
     window: u64,
@@ -30,7 +39,7 @@ struct Waiting {
     client_id: String,
     /// When to look next whether the person is away.
     due: Instant,
-    /// Its notice was sent, or given up.
+    /// Its notice was sent, or is being sent.
     handled: bool,
 }
 
@@ -41,6 +50,8 @@ enum OnPhone {
     Nothing,
     /// Perhaps one from before this module started.
     Earlier,
+    /// Perhaps one that couldn't be taken back.
+    Left,
     Window(u64),
 }
 
@@ -49,12 +60,14 @@ enum Sending {
     UnderWay {
         message: Message,
         answer: BoxFuture<'static, bool>,
-        last_try: bool,
+        /// How often it failed before.
+        failed: usize,
     },
-    /// The first try failed.
+    /// It wasn't taken, `failed` times by now.
     Again {
         message: Message,
         at: Instant,
+        failed: usize,
     },
 }
 
@@ -116,6 +129,7 @@ fn answer(sending: &mut Sending) -> impl Future<Output = bool> + '_ {
 impl Desk<'_> {
     async fn take(&mut self, report: Report) {
         match report {
+            Report::Permitted => self.read_sentences().await,
             Report::Watching => self.watching = true,
             Report::Appeared { window, text } => {
                 let opened = Instant::now();
@@ -143,17 +157,23 @@ impl Desk<'_> {
     /// The question in a window's text. The text itself ends here.
     async fn question(&mut self, text: Option<String>, since_ms: u64) -> Option<OpenQuestion> {
         let text = text?;
-        if self.sentences.is_none() {
-            // Read with the first window, and again with the next one if that
-            // failed.
-            self.sentences = on_desktop(&self.desktop, |desktop| desktop.sentences()).await;
-        }
+        // Known already, unless the reading before the watch failed.
+        self.read_sentences().await;
         let question = self.sentences.as_ref()?.read(&text)?;
         Some(OpenQuestion {
             program: question.program,
             sentence: question.sentence,
             since_ms,
         })
+    }
+
+    /// Read macOS's sentences, once. This happens before there is a window,
+    /// because the window may be the sign that macOS stands still.
+    async fn read_sentences(&mut self) {
+        if self.sentences.is_none() {
+            let read = on_desktop(&self.desktop, |desktop| desktop.sentences());
+            self.sentences = timeout(READ_LIMIT, read).await.unwrap_or_default();
+        }
     }
 
     fn open(&self, window: u64) -> bool {
@@ -164,13 +184,30 @@ impl Desk<'_> {
     fn decide(&mut self, allowed: bool) {
         match &self.sending {
             Sending::UnderWay { .. } => return,
-            Sending::Again { message, at } => {
-                let obsolete = matches!(message, Message::Post { window, .. }
-                    if !allowed || !self.open(*window));
-                if !obsolete {
-                    if *at <= Instant::now() {
-                        let message = message.clone();
-                        self.send(message, true);
+            Sending::Again {
+                message,
+                at,
+                failed,
+            } => {
+                let window = match message {
+                    Message::Post { window, .. } => Some(*window),
+                    Message::Resolve => None,
+                };
+                if window.is_none_or(|window| allowed && self.open(window)) {
+                    let now = Instant::now();
+                    if *at <= now {
+                        let (message, failed) = (message.clone(), *failed);
+                        if window.is_some() && self.desktop.idle() < QUIET {
+                            // Somebody is back and sees the window.
+                            let at = now + QUIET;
+                            self.sending = Sending::Again {
+                                message,
+                                at,
+                                failed,
+                            };
+                        } else {
+                            self.send(message, failed);
+                        }
                     }
                     return;
                 }
@@ -179,12 +216,12 @@ impl Desk<'_> {
             Sending::Nothing => {}
         }
         let over = match self.on_phone {
-            OnPhone::Nothing => false,
+            OnPhone::Nothing | OnPhone::Left => false,
             OnPhone::Earlier => self.watching && self.waiting.is_empty(),
             OnPhone::Window(window) => !allowed || !self.open(window),
         };
         if over {
-            self.send(Message::Resolve, false);
+            self.send(Message::Resolve, 0);
         } else if allowed && !matches!(self.on_phone, OnPhone::Window(_)) {
             self.look_for_an_absent_person();
         }
@@ -202,9 +239,9 @@ impl Desk<'_> {
             next.due = now + QUIET;
             return;
         }
-        if self.on_phone == OnPhone::Earlier {
-            // An open notice of an earlier start would only change its text.
-            self.send(Message::Resolve, false);
+        if matches!(self.on_phone, OnPhone::Earlier | OnPhone::Left) {
+            // A notice that is still open would only change its text.
+            self.send(Message::Resolve, 0);
             return;
         }
         next.handled = true;
@@ -214,32 +251,41 @@ impl Desk<'_> {
             client_id: next.client_id.clone(),
             sentence: next.question.sentence.clone(),
         };
-        self.send(post, false);
+        self.send(post, 0);
     }
 
-    fn send(&mut self, message: Message, last_try: bool) {
+    fn send(&mut self, message: Message, failed: usize) {
         self.sending = Sending::UnderWay {
             answer: self.phone.send(&message),
             message,
-            last_try,
+            failed,
         };
     }
 
     fn answered(&mut self, taken: bool) {
         let Sending::UnderWay {
-            message, last_try, ..
+            message, failed, ..
         } = std::mem::replace(&mut self.sending, Sending::Nothing)
         else {
             return;
         };
-        if !taken && !last_try {
-            self.sending = Sending::Again {
-                message,
-                at: Instant::now() + SECOND_TRY,
-            };
-        } else if message == Message::Resolve {
-            self.on_phone = OnPhone::Nothing;
+        let resolve = message == Message::Resolve;
+        if taken {
+            if resolve {
+                self.on_phone = OnPhone::Nothing;
+            }
+            return;
         }
+        if resolve && failed >= PAUSES.len() && self.waiting.is_empty() {
+            // No window waits for this. The next one asks for it again.
+            self.on_phone = OnPhone::Left;
+            return;
+        }
+        self.sending = Sending::Again {
+            message,
+            at: Instant::now() + PAUSES[failed.min(PAUSES.len() - 1)],
+            failed: failed + 1,
+        };
     }
 
     /// When to decide again if nothing happens before.
