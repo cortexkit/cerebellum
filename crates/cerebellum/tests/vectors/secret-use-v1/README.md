@@ -41,3 +41,12 @@ SHA-256 pinned individually in the decoder tests. The partial sample records
 one allowed item and the omitted envelope item's effective decline. Cerebellum
 still files exactly one item per fill call; the answer decoder selects that
 request's effective decision rather than treating a card-level Allow as a grant.
+
+## Answers from the Alfonso app on the same computer
+
+`secret-use-site-login-allow.json` and `secret-use-site-login-decline.json` are
+copied byte-for-byte from Cingulate's `desktop-answers-requester-v1`. They show
+what `consent.await`, `consent.get` and `consent.answers` give the requester when
+the person answers in that app. The app asks the vault first, so such an answer
+has `answered_surface: "operator_app"` and no `secret_use_answer`. Its `allow`
+means "ask the vault now"; the vault decides.

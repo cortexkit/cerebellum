@@ -44,6 +44,18 @@ const FILER_VECTORS: &[(&str, &[u8], &str)] = &[
         include_bytes!("../../../tests/vectors/secret-use-v1/filer-refusals.json"),
         "66740bda26d96c0abd25e22244965209fcdee04e120bcd4d7214644e0580fa65",
     ),
+    // The same record as `consent.await`, `consent.get` and `consent.answers`
+    // give it when the person answers in the Alfonso app on this computer.
+    (
+        "secret-use-site-login-allow.json",
+        include_bytes!("../../../tests/vectors/secret-use-v1/secret-use-site-login-allow.json"),
+        "4c98f90ca27fea2f353021bd477f3c1d5efe87582198f8043307c74c7e695e4d",
+    ),
+    (
+        "secret-use-site-login-decline.json",
+        include_bytes!("../../../tests/vectors/secret-use-v1/secret-use-site-login-decline.json"),
+        "4c3b36e9e9d2773d60fc235cd944a125e3cf7c60118d201ee92e1fbfed78abcd",
+    ),
 ];
 
 fn filer(name: &str) -> Value {
@@ -255,15 +267,16 @@ async fn an_answer_from_the_app_on_this_computer_counts_without_the_vaults_detai
     session.raise(request(), &subject).await.unwrap();
     let card = desk.raised("el_1").unwrap();
 
-    let mut answered = filer_result("filer-await-allowed.json");
-    let fields = answered.as_object_mut().unwrap();
-    fields.remove("secret_use_answer").unwrap();
-    fields.remove("answered_device").unwrap();
-    fields.insert("answered_surface".into(), json!("operator_app"));
+    let recorded = |name: &str| {
+        let reply = filer(name)["requester_await"]["reply"].to_string();
+        wire::result_of(reply.as_bytes()).unwrap()
+    };
+    let ending_of = |record: Value| Ending::of_record(&Record::parse(record).unwrap(), &card);
+    let answered = recorded("secret-use-site-login-allow.json");
     let ending = |change: &dyn Fn(&mut Value)| {
         let mut record = answered.clone();
         change(&mut record);
-        Ending::of_record(&Record::parse(record).unwrap(), &card).unwrap()
+        ending_of(record).unwrap()
     };
     let granted = Ending::Granted {
         choice_id: "allow".into(),
@@ -272,8 +285,8 @@ async fn an_answer_from_the_app_on_this_computer_counts_without_the_vaults_detai
         choice_id: "decline".into(),
     };
     assert_eq!(ending(&|_| {}), granted);
-    let decline = |record: &mut Value| record["answered_choice_id"] = json!("decline");
-    assert_eq!(ending(&decline), declined);
+    let refused = recorded("secret-use-site-login-decline.json");
+    assert_eq!(ending_of(refused), Some(declined));
 
     // Everything else without the vault's details is no answer, and details
     // that can't be read are not passed over.
