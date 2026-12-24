@@ -902,9 +902,12 @@ mod platform {
         }
     }
 
-    fn milliseconds(duration: Duration) -> u32 {
-        let millis = duration.as_millis().clamp(1, u128::from(u32::MAX));
-        millis as u32
+    /// The time limit of one UI Automation call. UI Automation refuses one below
+    /// 50 ms, and then every read near the end of its time fails at once. A call
+    /// may so take a little longer than there's time; the caller waits no longer.
+    fn milliseconds(remaining: Duration) -> u32 {
+        const LEAST: u128 = 50;
+        remaining.as_millis().clamp(LEAST, u128::from(u32::MAX)) as u32
     }
 
     struct ComApartment;

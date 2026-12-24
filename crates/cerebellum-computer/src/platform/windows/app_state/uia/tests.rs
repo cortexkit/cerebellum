@@ -721,3 +721,18 @@ fn windows_element_search_ends_at_the_errors_that_end_every_read() {
     let (found, _) = search_beside(1, ReadError::Unreadable, 4, 3);
     assert_eq!(found, Err(ReadError::Bound));
 }
+
+/// Most reads of one element are about the field that has the focus. It is
+/// found without a search, but only if it is that element and in the window.
+#[test]
+fn the_field_with_the_focus_is_found_without_a_search() {
+    let field = Provider::new(None, None, VIRTUAL)
+        .element_key(&VIRTUAL)
+        .unwrap();
+    let found = |provider: Provider| focused_with_key(&provider, &field).is_some();
+    assert!(found(Provider::new(VIRTUAL, None, VIRTUAL)));
+    assert!(!found(Provider::new(None, None, VIRTUAL)));
+    assert!(!found(Provider::new(NATIVE, None, VIRTUAL)));
+    // The same field, but no longer in this window.
+    assert!(!found(Provider::new(VIRTUAL, None, OUTSIDE)));
+}

@@ -11,10 +11,11 @@ use cerebellum_computer::platform::{windows::identity::IdentityError, ProcessGra
 const PAGE_BOUND: Duration = Duration::from_secs(20);
 /// How often to read which program Edge is, when that ran out of time.
 const IDENTITY_ATTEMPTS: usize = 10;
+const LONG_PAGE_LINES: usize = 1_500;
 
 fn html(field: WebField) -> String {
     let (kind, levels) = match field {
-        WebField::Ordinary => ("text", 0),
+        WebField::Ordinary | WebField::EndOfALongPage => ("text", 0),
         WebField::Password => ("password", 0),
         WebField::NestedPassword => ("password", WEB_LEVELS),
     };
@@ -24,10 +25,18 @@ fn html(field: WebField) -> String {
         .map(|level| format!(r#"<div role="group" aria-label="level {level}">"#))
         .collect();
     let close = "</div>".repeat(levels);
+    // As many elements before the field as a real page has. The field stays at
+    // the top of the view, so nothing scrolls.
+    let before: String = match field {
+        WebField::EndOfALongPage => (0..LONG_PAGE_LINES)
+            .map(|line| format!("<p>Line {line} of the page</p>"))
+            .collect(),
+        _ => String::new(),
+    };
     // The page never tells the characters of a password field, only how many.
     format!(
         r#"<!doctype html><meta charset="utf-8"><title>{WEB_TITLE}</title>
-{open}<input id="field" type="{kind}" aria-label="CK DESK WEB FIELD" autocomplete="off" autofocus>{close}
+{before}{open}<input id="field" style="position:fixed;top:8px;left:8px" type="{kind}" aria-label="CK DESK WEB FIELD" autocomplete="off" autofocus>{close}
 <script>
 const field = document.getElementById("field");
 let changes = 0;
@@ -113,6 +122,7 @@ impl Desk<'_> {
     pub(super) async fn web(&mut self) -> Result<()> {
         for (id, field) in [
             ("I.type.web", WebField::Ordinary),
+            ("I.type.web.long", WebField::EndOfALongPage),
             ("I.type.web.password", WebField::Password),
             ("I.type.web.password.nested", WebField::NestedPassword),
         ] {

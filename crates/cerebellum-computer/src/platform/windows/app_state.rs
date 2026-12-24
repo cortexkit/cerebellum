@@ -419,7 +419,10 @@ impl WindowsAppStateSource {
                 return Err(ReadError::Gone);
             }
             let scope = UiWindow::new(uia, process, pid, generation, &window, end)?;
-            let found = scope.find(&element.key)?;
+            let found = match uia::focused_with_key(&scope, &element.key) {
+                Some(focused) => focused,
+                None => scope.find(&element.key)?,
+            };
             let result = read(&scope, &found)?;
             scope.confirm()?;
             Ok(result)

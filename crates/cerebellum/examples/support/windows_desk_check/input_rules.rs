@@ -19,13 +19,13 @@ pub(super) const PERSON_BOUND: Duration = Duration::from_secs(60);
 pub(super) const WEB_TEXT: &str = "Desk-Web-2024";
 /// How the title of the check's own pages begins.
 pub(super) const WEB_TITLE: &str = "CK Desk Web";
-/// How deep the nested password field lies. The product looks 63 levels deep for
-/// the field that has the focus.
+/// How deep the nested password field lies. An app's tree is read 63 levels
+/// deep, but the field that has the focus is found below that as well.
 pub(super) const WEB_LEVELS: usize = 70;
 
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 25] = [
+pub(super) const ROWS: [&str; 26] = [
     "I.front",
     "I.type.front",
     "I.type.behind.first",
@@ -47,6 +47,7 @@ pub(super) const ROWS: [&str; 25] = [
     "T.click",
     "T.drag",
     "I.type.web",
+    "I.type.web.long",
     "I.type.web.password",
     "I.type.web.password.nested",
     "I.keys_up",
@@ -312,6 +313,8 @@ pub(super) fn registered_shortcut_problems(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WebField {
     Ordinary,
+    /// An ordinary field behind many other elements.
+    EndOfALongPage,
     Password,
     /// A password field [`WEB_LEVELS`] deep.
     NestedPassword,
@@ -345,8 +348,7 @@ impl WebPage {
 
 /// Typing into a field without a window of its own. The ordinary field gets the
 /// text; the reply may leave it open when the caret can't be followed there. A
-/// password field gets nothing. One that is too deep to be found is refused as
-/// well, and it doesn't matter with which words.
+/// password field gets nothing, however deep it lies.
 pub(super) fn web_problems(
     field: WebField,
     seen: &Seen<'_>,
@@ -361,7 +363,7 @@ pub(super) fn web_problems(
     );
     let outcome = seen.reply["outcome"].as_str();
     match field {
-        WebField::Ordinary => {
+        WebField::Ordinary | WebField::EndOfALongPage => {
             check(
                 &mut problems,
                 matches!(outcome, Some("completed" | "delivery_unconfirmed")),
@@ -379,14 +381,12 @@ pub(super) fn web_problems(
                 seen.reply["effect_status"] == "not_dispatched",
                 "not_refused",
             );
-            if field == WebField::Password {
-                check(
-                    &mut problems,
-                    outcome == Some("secure_field_refused")
-                        && seen.reply["reason"] == "secure_field_focused",
-                    "not_refused_as_a_password_field",
-                );
-            }
+            check(
+                &mut problems,
+                outcome == Some("secure_field_refused")
+                    && seen.reply["reason"] == "secure_field_focused",
+                "not_refused_as_a_password_field",
+            );
             check(
                 &mut problems,
                 after.characters == 0 && after.changes == before.changes,
@@ -864,8 +864,11 @@ mod tests {
                 vec!["not_refused_as_a_password_field"],
             ),
             (WebField::NestedPassword, &secure, vec![]),
-            (WebField::NestedPassword, &unread, vec![]),
-            (WebField::NestedPassword, &done, vec!["not_refused"]),
+            (
+                WebField::NestedPassword,
+                &done,
+                vec!["not_refused", "not_refused_as_a_password_field"],
+            ),
         ] {
             assert_eq!(
                 web_problems(field, &seen(reply), &empty, &empty),
