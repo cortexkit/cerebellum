@@ -182,24 +182,32 @@ fn only_a_whole_computer_yes_that_ends_covers_a_terminal() {
 
 #[tokio::test]
 async fn the_signed_apps_setting_lets_no_terminal_through() {
+    let (grants, file) = saved(vec![]);
     let service = CardService::new();
-    let grants = grants();
     let mut consent = context(TestCarrier::new(&service));
     consent.approvals.signed_apps = true;
+    let cancel = CancelHandle::pending();
     let admitted = grants
-        .require(&need(EDITOR), &consent, &CancelHandle::pending())
+        .require(&need(EDITOR), &consent, &cancel)
         .await
         .unwrap();
     assert!(admitted.row.unwrap().row().setting_issued());
     assert!(service.calls().is_empty());
 
-    approve_settings_fixture_card(&service, &grants, &need(TERMINAL), &consent, ALLOW_30M).await;
-    let store = grants.agent_grants();
-    let rows = store.live_rows(None, store.now_ms()).unwrap();
-    assert!(rows
-        .iter()
-        .filter(|row| row.subject == GrantSubject::App(TERMINAL.into()))
-        .all(|row| !row.setting_issued() && row.expires_at_ms.is_some()));
+    let terminal = need(TERMINAL);
+    let decline = async {
+        let card = service.card(1, 1).await;
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":DENY}))
+        ));
+    };
+    let (declined, ()) = tokio::join!(grants.require(&terminal, &consent, &cancel), decline);
+    assert!(matches!(declined, Err(ConsentRefusal::Denied { .. })));
+    // A row for the terminal would count for nothing, but it isn't even saved.
+    let saved = file.load().unwrap().unwrap().grants;
+    let apps: Vec<_> = saved.iter().map(|row| &row.subject).collect();
+    assert_eq!(apps, [&GrantSubject::App(EDITOR.into())]);
 }
 
 /// Whatever its Fonso holds at the moment, a flow gets no terminal, neither
