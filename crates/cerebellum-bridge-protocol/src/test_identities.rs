@@ -3,6 +3,7 @@
 //! `trust_root/release_guard.rs` keeps it out of releases.
 
 use crate::peer_trailer_v2::{self, PeerRole};
+use crate::trust_root::BuiltInKey;
 pub use cortexkit_trust::KeyState;
 use cortexkit_trust::{issuer, FileStore, KeyListState, TrustRoot};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
@@ -15,6 +16,9 @@ use std::time::Duration;
 /// Names the folder that holds the key list in test builds. They have no default,
 /// so that no test can read the person's own CortexKit data folder.
 pub const DATA_DIR_ENV: &str = "CK_BRIDGE_TEST_DATA_DIR";
+/// When set, test builds accept only [`built_in_key`] and read no key list, the way a
+/// release without a root key does.
+pub const BUILT_IN_KEY_ENV: &str = "CK_BRIDGE_TEST_BUILT_IN_KEY";
 /// The signer of ordinary test programs.
 pub const TEST_SIGNER: &str = "bridge-test-peer-1";
 const ROOT_ID: &str = "bridge-test-root";
@@ -35,6 +39,14 @@ fn root_key() -> SigningKey {
 pub fn key(key_id: &str) -> SigningKey {
     let seed = Sha256::digest(format!("cerebellum bridge test key {key_id}"));
     SigningKey::from_bytes(&seed.into())
+}
+
+/// The key of [`TEST_SIGNER`] as a program without a root key carries it.
+pub fn built_in_key() -> BuiltInKey {
+    BuiltInKey {
+        key_id: TEST_SIGNER,
+        public_key: key(TEST_SIGNER).verifying_key().to_bytes(),
+    }
 }
 
 pub fn data_dir() -> io::Result<PathBuf> {

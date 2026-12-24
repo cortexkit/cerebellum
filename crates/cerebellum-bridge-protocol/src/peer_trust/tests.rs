@@ -1,6 +1,8 @@
 use super::*;
 use crate::peer_trailer_v2::Refusal;
-use crate::test_identities::{install_key_list, key, root, sign_key_list, KeyState, TEST_SIGNER};
+use crate::test_identities::{
+    built_in_key, install_key_list, key, root, sign_key_list, KeyState, TEST_SIGNER,
+};
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
@@ -180,17 +182,6 @@ fn a_missing_damaged_or_foreign_list_refuses_every_peer() {
     assert_eq!(refused(&data.trust(NEVER)), unusable, "a damaged list");
     fs::write(&keys, good).unwrap();
     assert_eq!(refused(&data.trust(NEVER)), None);
-
-    let without_root = PeerTrust::new(
-        None,
-        &[],
-        Box::new(|| panic!("without a root there is nothing to look for")),
-        #[cfg(any(target_os = "linux", windows))]
-        Box::new(|| panic!("not used here")),
-        NEVER,
-        || (),
-    );
-    assert_eq!(refused(&without_root), unusable);
 }
 
 fn data_dir_missing() -> PeerTrust {
@@ -203,13 +194,91 @@ fn data_dir_missing() -> PeerTrust {
     )
 }
 
+/// A program without a root key, with a test key in place of the real one.
+fn with_built_in_key() -> PeerTrust {
+    PeerTrust::new(
+        KeySource::BuiltIn(built_in_key()),
+        &[],
+        Box::new(|| panic!("a program without a root key looks for no key list")),
+        #[cfg(any(target_os = "linux", windows))]
+        Box::new(|| panic!("the test names no install folder")),
+        Duration::ZERO,
+        || panic!("a key that can't be withdrawn needs no recheck"),
+    )
+}
+
+#[test]
+fn without_a_root_key_only_the_built_in_key_counts() {
+    let trust = with_built_in_key();
+    let connection = Connection::open(&trust, TEST_SIGNER);
+    assert_eq!(connect(&trust, OTHER).err(), Some(Refusal::UnknownKey));
+    assert!(!connection.closed());
+    assert!(!lock(&trust.0.open).rechecking);
+
+    // The right name on another key's signature.
+    let mut forged = Cursor::new(b"image".to_vec());
+    let role = PeerRole::Host;
+    peer_trailer_v2::append(&mut forged, &key(OTHER), TEST_SIGNER, role, TARGET, "1").unwrap();
+    assert!(matches!(
+        trust.verify(&mut forged, role, TARGET),
+        Err(VerifyError::Refused(Refusal::BadSignature))
+    ));
+    // The role and the system count as they do with a key list.
+    for (role, target) in [
+        (PeerRole::Cerebellum, TARGET),
+        (PeerRole::Host, "aarch64-unknown-linux-gnu"),
+    ] {
+        assert!(trust.verify(&mut image(TEST_SIGNER), role, target).is_err());
+    }
+}
+
+/// The key signs programs and nothing else: what it signed for another purpose
+/// doesn't count here, even over the same content.
+#[test]
+fn a_signature_of_the_built_in_key_for_another_purpose_is_refused() {
+    use cortexkit_trust::issuer;
+    use ed25519_dalek::Signer;
+
+    let trust = with_built_in_key();
+    let genuine = image(TEST_SIGNER).into_inner();
+    // The file ends in the signed fields, the signature, their length and the format's name.
+    let signature = genuine.len() - 12 - 64..genuine.len() - 12;
+    let fields = &genuine[b"image".len()..signature.start];
+    for other in [fields.to_vec(), issuer::signing_input(fields).to_vec()] {
+        let mut changed = genuine.clone();
+        changed[signature.clone()].copy_from_slice(&key(TEST_SIGNER).sign(&other).to_bytes());
+        assert!(matches!(
+            trust.verify(&mut Cursor::new(changed), PeerRole::Host, TARGET),
+            Err(VerifyError::Refused(Refusal::BadSignature))
+        ));
+    }
+}
+
 #[cfg(not(feature = "bridge-test-identities"))]
 #[test]
-fn this_build_refuses_every_peer_until_a_root_key_exists() {
-    if crate::production_root().is_none() {
-        let refusal = connect(&PeerTrust::for_build(|| ()), TEST_SIGNER).err();
-        assert_eq!(refusal, Some(Refusal::LocalStateUnusable));
-    }
+fn a_release_carries_cortexkits_signing_key_and_no_test_key() {
+    use sha2::{Digest, Sha256};
+
+    let built_in = crate::BUILT_IN_PEER_KEY;
+    assert_eq!(built_in.key_id, "cerebellum-peer-1");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(built_in.public_key)),
+        "8651c569c921d918fc96f5300152304bf6e2c0746b1bcd9ce543498b900fb5fa"
+    );
+    built_in.look_up(built_in.key_id).unwrap();
+
+    let trust = PeerTrust::for_build(|| ());
+    assert_eq!(
+        connect(&trust, TEST_SIGNER).err(),
+        Some(Refusal::UnknownKey)
+    );
+    let mut forged = Cursor::new(b"image".to_vec());
+    let (role, signer) = (PeerRole::Host, key(TEST_SIGNER));
+    peer_trailer_v2::append(&mut forged, &signer, built_in.key_id, role, TARGET, "1").unwrap();
+    assert!(matches!(
+        trust.verify(&mut forged, role, TARGET),
+        Err(VerifyError::Refused(Refusal::BadSignature))
+    ));
 }
 
 #[test]

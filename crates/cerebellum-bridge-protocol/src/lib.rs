@@ -46,7 +46,9 @@ pub use attestation::{
 };
 pub use gate::bridge_enabled;
 pub use paths::{linux_socket_path, windows_pipe_name};
-pub use trust_root::{key_list_data_dir, production_root};
+#[cfg(not(feature = "bridge-test-identities"))]
+pub use trust_root::BUILT_IN_PEER_KEY;
+pub use trust_root::{key_list_data_dir, production_root, BuiltInKey};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

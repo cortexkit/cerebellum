@@ -9,9 +9,18 @@ the other on every connection:
    (`install_place`). This stops a signed copy that runs from another folder. It
    doesn't stop a library that somebody puts into the install folder itself.
 2. The file ends in a `CKPEER02` trailer that names its signing key
-   (`peer_trailer_v2`). The key must be active or retired in the newest CortexKit
-   key list on this computer, and the signature, role, target and image digest must
-   match (`peer_trust`).
+   (`peer_trailer_v2`). The key must be one that this version accepts, and the
+   signature, role, target and image digest must match (`peer_trust`).
+
+**This version has no CortexKit root key yet, so it accepts one key only:**
+`BUILT_IN_PEER_KEY` in `src/trust_root.rs`. It reads no key list. A computer goes on
+accepting that key until it gets a newer version, so replacing a stolen key takes a
+release. The change that adds the root key to `production_root` removes the built-in
+key. Both programs come in one package, so no version needs both ways.
+
+With a root key, the key must be active or retired in the newest CortexKit key list
+on this computer. Test builds work that way already, and the rest of this section
+describes it.
 
 The list is signed by CortexKit's root key and kept in the `trust` folder of the
 CortexKit data folder. Neither program fetches a list. When a list is shipped with
@@ -24,9 +33,6 @@ The age of a list isn't checked, because a computer that was offline for months 
 keep working. Such a computer goes on accepting a withdrawn key until a newer list or
 a newer release reaches it. If somebody deletes the `trust` folder while no program is
 running, the list shipped with the program counts again. See "Withdrawing a key".
-
-`production_root` returns the root key. It doesn't exist yet, so every peer is
-refused with `local_state_unusable`, and releases can't be signed.
 
 Verification blocks. The caller owns the deadline and the checks that the process
 is alive. The signed version isn't compared with the caller's.
@@ -47,8 +53,10 @@ Build it with
 | `verify --key-list FILE PATH ROLE TRIPLE` | Checks a signed file as an installed peer would. |
 | `assert-unsigned PATH` | Refuses a file that ends in the magic of a trailer, even a damaged one. |
 
-The private key is an Ed25519 key in PKCS#8 PEM form. `FILE` must be signed by the
-root key. The tool remembers it in the key list store of the computer it runs on and
+The private key is an Ed25519 key in PKCS#8 PEM form. In a tool without a root key,
+`FILE` is the word `built-in`: the tool then signs and checks with
+`BUILT_IN_PEER_KEY` and accepts no list. Otherwise `FILE` must be signed by the root
+key. The tool remembers it in the key list store of the computer it runs on and
 refuses an older one from then on. Roles are `cerebellum` and `host`.
 
 Sign after every other step that changes the file. Only Windows Authenticode signing
@@ -57,7 +65,11 @@ the file, because Windows could load the trailer as a part of the program.
 
 ## Releasing
 
-Before signing or promoting a release, `scripts/release/fetch-key-list.sh` fetches
+This version is released with `--key-list built-in`. Before anything is built, the
+workflow checks that the private key belongs to the built-in one.
+
+From the version with the root key on, `scripts/release/fetch-key-list.sh` is called
+in its place, before signing and before promoting a release. It fetches
 `/.well-known/cortexkit-keys.json` from `cortexkit.io`, `models.cortexkit.io` and
 `rdv.cortexkit.io`. The signing tool skips downloads it can't verify against the
 production root. It stops the release if none verify, if two verified files at the
@@ -69,7 +81,9 @@ is below it. A build machine remembers no earlier list, so it needs this number 
 notice an old one. The tool then checks that the signing key is active and that the
 private key matches the listed public key.
 
-When the first production list is available, check it into
+When the root key and the first production list are available, put the root key into
+`production_root`, remove `BUILT_IN_PEER_KEY`, and let the release workflows call the
+script. Check the list into
 `resources/cortexkit-keys.json` beside this README and include it in `BUNDLED_LISTS`
 in `src/peer_trust.rs`. Raise `MINIMUM_RELEASE_LIST_NUMBER` to its number in the same
 change. Until then the program has no built-in list, and the number is 0.
