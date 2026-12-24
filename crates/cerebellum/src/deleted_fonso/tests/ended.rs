@@ -373,6 +373,22 @@ async fn saved_permissions_of_a_deleted_fonso_allow_nothing_in_a_new_start() {
     assert_eq!(home.all_of(OTHER), others);
 }
 
+/// The two answers contradict each other, and a removal can't be undone.
+#[tokio::test]
+async fn nothing_is_removed_while_the_list_still_has_the_fonso_as_live() {
+    let home = stopped_before_the_removal().await;
+    let saved = home.all_of(GONE);
+    assert!(!saved.is_empty());
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    entorhinal.resolve(Answer::Reply(replies::retired(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.all_of(GONE), saved);
+    // It still gets nothing, because both answers may be right a moment later.
+    assert_eq!(allowed(&planes, GONE).await, Vec::<&str>::new());
+}
+
 #[tokio::test]
 async fn saved_permissions_count_again_when_the_fonso_lives_after_all() {
     let home = stopped_before_the_removal().await;
