@@ -1,17 +1,13 @@
 use cerebellum_linux::desktop_entry::{read_rpm_chrome_owners_until, RpmChromeOwner};
 use cerebellum_linux::identity::{IdentityReader, Refusal};
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::invalid;
 
-/// The native host and the service each allow one second for the whole check of
-/// the browser. An rpm that needs longer is stopped, because nobody waits for it.
-const TIME_LIMIT: Duration = Duration::from_secs(1);
-
-/// The version of the installed rpm package of Google Chrome.
-pub(super) fn chrome_version() -> io::Result<String> {
-    let deadline = Instant::now() + TIME_LIMIT;
+/// The version of the installed rpm package of Google Chrome. An rpm that still
+/// runs at the deadline is stopped.
+pub(super) fn chrome_version(deadline: Instant) -> io::Result<String> {
     let unreadable = |_: Refusal| invalid("the rpm database could not be read safely");
     let reader = IdentityReader::new().map_err(unreadable)?;
     owner_version(&read_rpm_chrome_owners_until(&reader, deadline).map_err(unreadable)?)
@@ -28,7 +24,10 @@ fn owner_version(owners: &[RpmChromeOwner]) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::dpkg;
     use super::*;
+    use std::fs::File;
+    use std::path::Path;
 
     fn owner(name: &str) -> RpmChromeOwner {
         RpmChromeOwner {
@@ -58,14 +57,18 @@ mod tests {
     #[test]
     #[ignore = "requires Google Chrome from its .rpm package; run by the real-browser CI job"]
     fn native_rpm_names_the_installed_google_chrome() {
+        let chrome = Path::new("/opt/google/chrome/chrome");
+        let image = File::open(chrome).unwrap();
         let started = Instant::now();
-        let version = chrome_version().unwrap();
+        let (browser, package) = dpkg::verify_image(chrome, &image).unwrap();
         println!("rpm check: {:?}", started.elapsed());
+        assert_eq!(browser, crate::LinuxBrowser::GoogleChrome);
+        assert_eq!(package.manager, crate::LinuxPackageManager::Rpm);
         let rpm = std::process::Command::new("/usr/bin/rpm")
             .args(["-q", "--qf", "%{EVR}", "google-chrome-stable"])
             .output()
             .unwrap();
         assert!(rpm.status.success());
-        assert_eq!(version.as_bytes(), rpm.stdout);
+        assert_eq!(package.version.as_bytes(), rpm.stdout);
     }
 }

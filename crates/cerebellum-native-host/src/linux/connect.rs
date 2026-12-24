@@ -47,8 +47,10 @@ impl PendingConnection {
         })
     }
 
-    /// Read the clock, then connect. The time is only good for telling whether
-    /// the server started before the connection if it's read first.
+    /// Read the clock, then connect. Read after it, the time would also accept a
+    /// process that started since. That is all the time can tell: the server that
+    /// the socket names is the process that called `listen`, at an unknown time
+    /// before.
     pub(super) fn open(
         self,
         read_clock: impl FnOnce() -> io::Result<u64>,

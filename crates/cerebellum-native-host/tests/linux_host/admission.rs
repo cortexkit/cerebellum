@@ -140,7 +140,9 @@ impl Fixture {
         let mut parent = ChildGuard(command.spawn().unwrap());
         let start_deadline = Instant::now() + Duration::from_millis(2500);
         let observed = wait_until(start_deadline, || {
-            if fs::read_to_string(&checkpoint).is_ok_and(|step| step.trim() == last_step) {
+            if fs::read_to_string(&checkpoint)
+                .is_ok_and(|step| step.lines().next() == Some(last_step))
+            {
                 return Some(Instant::now());
             }
             assert!(
@@ -163,8 +165,8 @@ impl Fixture {
             );
         }
         assert_eq!(
-            fs::read_to_string(checkpoint).unwrap(),
-            format!("{last_step}\n")
+            fs::read_to_string(checkpoint).unwrap().lines().next(),
+            Some(last_step)
         );
     }
 

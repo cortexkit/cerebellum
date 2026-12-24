@@ -101,6 +101,37 @@ fn the_clock_is_read_before_the_server_sees_a_connection() {
     assert!(listener.accept().is_ok());
 }
 
+#[test]
+fn the_server_check_gets_the_time_of_the_connection() {
+    let (socket, _server) = UnixStream::pair().unwrap();
+    let parent = cerebellum_bridge_protocol::ParentAttestation {
+        team_id: Some("EQHXZ8M8AV".into()),
+        probe_cdhash: None,
+        pid: 12,
+        start_time_micros: 34,
+    };
+    let checked = Cell::new(None);
+    let refused = establish_timed_session(
+        "origin".into(),
+        parent.into(),
+        || Ok((socket, 1234)),
+        |_, connected_at| {
+            checked.set(Some(connected_at));
+            Err(io::ErrorKind::PermissionDenied.into())
+        },
+    );
+    assert!(refused.is_err());
+    assert_eq!(checked.get(), Some(1234));
+}
+
+/// The host exits when it stops waiting for the check, and only the check stops an
+/// rpm that hangs.
+#[test]
+fn a_hung_rpm_is_stopped_before_the_host_stops_waiting() {
+    use cerebellum_bridge_protocol::linux::PACKAGE_CHECK_LIMIT;
+    assert!(PACKAGE_CHECK_LIMIT + Duration::from_millis(200) <= CHECK_TIMEOUT);
+}
+
 /// The relay is idle: only the recheck of the key list can end it.
 #[cfg(feature = "bridge-test-identities")]
 #[test]

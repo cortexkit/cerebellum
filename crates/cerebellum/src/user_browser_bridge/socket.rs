@@ -155,7 +155,8 @@ async fn accept_peers<A, F>(
                 let (stream, connected_at) = match accepted {
                     Ok(stream) => {
                         // Before anything else: a process that starts after this
-                        // reading can't pass for the peer.
+                        // reading can't pass for the peer. One that started while
+                        // the connection waited to be accepted still can.
                         let connected_at = connection_time();
                         retry = Duration::from_millis(10);
                         (stream, connected_at)
@@ -225,7 +226,7 @@ fn peer_identity(
         #[cfg(test)]
         Admission::Injected { .. } => {
             require_same_uid(stream)?;
-            Ok(PeerIdentity::Test)
+            Ok(PeerIdentity::Test { connected_at })
         }
     }
 }
@@ -343,7 +344,7 @@ mod accept_tests {
     /// The process of the peer is opened in a task of its own, which can start
     /// late. The clock has to be read before that, directly after the accept.
     #[tokio::test]
-    async fn the_connection_time_is_read_before_the_next_step_after_an_accept() {
+    async fn the_time_read_directly_after_an_accept_reaches_the_check() {
         let (server, mut client) = UnixStream::pair().unwrap();
         let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = |step: &'static str| {
@@ -351,19 +352,24 @@ mod accept_tests {
             move || steps.lock().unwrap().push(step)
         };
         let (accepting, reading_clock, verifying) = (log("accept"), log("clock"), log("verify"));
+        let checked = Arc::new(std::sync::Mutex::new(None));
+        let seen = checked.clone();
         let mut server = Some(server);
         let task = tokio::spawn(accept_peers(
             UserBrowserBridge::new(),
             Admission::injected(
-                Arc::new(move |_| {
+                Arc::new(move |identity| {
                     verifying();
+                    if let PeerIdentity::Test { connected_at } = identity {
+                        *seen.lock().unwrap() = Some(connected_at);
+                    }
                     Err(Reason::UnsignedPeer)
                 }),
                 Arc::new(check_legacy_parent),
             ),
             move || {
                 reading_clock();
-                0
+                1234
             },
             move || {
                 accepting();
@@ -385,5 +391,6 @@ mod accept_tests {
             steps.lock().unwrap()[..4],
             ["accept", "clock", "accept", "verify"]
         );
+        assert_eq!(*checked.lock().unwrap(), Some(1234));
     }
 }

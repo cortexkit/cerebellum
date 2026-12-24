@@ -2,12 +2,19 @@ use crate::{LinuxBrowser, LinuxPackage, LinuxPackageManager};
 use cerebellum_linux::bridge::{
     open_root_image, read_dpkg_file_list_contains, read_dpkg_records, read_dpkg_status,
 };
+use cerebellum_linux::desktop_entry::{read_dpkg_package_status, DpkgPackageStatus};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::{invalid, rpm};
+
+/// The time in which the browser's package has to be found. The callers of this
+/// check, the native host and the service, must wait longer. The host exits as soon
+/// as it stops waiting, and then nobody would stop an rpm that hangs.
+pub const PACKAGE_CHECK_LIMIT: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy)]
 struct Browser {
@@ -30,6 +37,7 @@ const BROWSERS: [Browser; 2] = [
 ];
 
 pub(super) fn verify_image(path: &Path, image: &File) -> io::Result<(LinuxBrowser, LinuxPackage)> {
+    let deadline = Instant::now() + PACKAGE_CHECK_LIMIT;
     let browser = browser_at_path(path)?;
     let image = image.metadata()?;
     let allowed = open_root_image(Path::new(browser.executable))?.metadata()?;
@@ -52,22 +60,39 @@ pub(super) fn verify_image(path: &Path, image: &File) -> io::Result<(LinuxBrowse
         }
     }
 
-    let package = installed_package(browser, dpkg_version(browser), rpm::chrome_version)?;
+    let package = installed_package(
+        browser,
+        dpkg_version(browser),
+        || {
+            read_dpkg_package_status(browser.package)
+                .map_err(|_| invalid("dpkg's record of the browser is damaged or incomplete"))
+        },
+        || rpm::chrome_version(deadline),
+    )?;
     Ok((browser.kind, package))
 }
 
-/// rpm is asked only when dpkg has no installed record of the browser. If dpkg's
-/// database can't be read safely, it's unknown who installed the browser, so the
-/// error is returned and rpm isn't asked.
+/// rpm is asked only when dpkg has no database, or its database says that the
+/// browser isn't installed. No version alone doesn't show that: the record may be
+/// damaged, half-installed, or without its list of files. It's unknown then who
+/// installed the browser, so it's refused.
+///
+/// `dpkg_status` is asked only when there is no version, because it needs Linux
+/// 5.6, and Chrome from a .deb package also works on older kernels.
 fn installed_package(
     browser: Browser,
     dpkg: io::Result<Option<String>>,
+    dpkg_status: impl FnOnce() -> io::Result<DpkgPackageStatus>,
     rpm: impl FnOnce() -> io::Result<String>,
 ) -> io::Result<LinuxPackage> {
     let (manager, version) = match dpkg? {
         Some(version) => (LinuxPackageManager::Dpkg, version),
-        None if browser.kind == LinuxBrowser::GoogleChrome => (LinuxPackageManager::Rpm, rpm()?),
-        None => return Err(invalid("no installed dpkg record lists the browser")),
+        None if browser.kind != LinuxBrowser::GoogleChrome
+            || dpkg_status()? == DpkgPackageStatus::Installed =>
+        {
+            return Err(invalid("no installed dpkg record lists the browser"))
+        }
+        None => (LinuxPackageManager::Rpm, rpm()?),
     };
     Ok(LinuxPackage {
         manager,
@@ -164,25 +189,41 @@ mod tests {
     }
 
     #[test]
-    fn rpm_is_asked_only_when_dpkg_has_no_record_of_google_chrome() {
+    fn rpm_is_asked_only_when_dpkg_says_that_google_chrome_is_not_installed() {
         let package = |manager, version: &str| LinuxPackage {
             manager,
             name: "google-chrome-stable".into(),
             version: version.into(),
         };
         let unasked = || panic!("rpm must not be asked");
+        let known = || panic!("dpkg has already named the package");
         assert_eq!(
-            installed_package(chrome(), Ok(Some("143.0-1".into())), unasked).unwrap(),
+            installed_package(chrome(), Ok(Some("143.0-1".into())), known, unasked).unwrap(),
             package(LinuxPackageManager::Dpkg, "143.0-1")
         );
-        assert_eq!(
-            installed_package(chrome(), Ok(None), || Ok("143.0-2".into())).unwrap(),
-            package(LinuxPackageManager::Rpm, "143.0-2")
-        );
-        assert!(installed_package(chrome(), Ok(None), || Err(invalid("rpm"))).is_err());
+        for absent in [
+            DpkgPackageStatus::NoDatabase,
+            DpkgPackageStatus::NotInstalled,
+        ] {
+            let ask = |rpm| installed_package(chrome(), Ok(None), || Ok(absent), || rpm);
+            assert_eq!(
+                ask(Ok("143.0-2".into())).unwrap(),
+                package(LinuxPackageManager::Rpm, "143.0-2")
+            );
+            assert!(ask(Err(invalid("rpm"))).is_err());
+        }
+        for unclear in [
+            // dpkg has it installed, but no list names the program file.
+            Ok(DpkgPackageStatus::Installed),
+            // What a damaged or half-installed record gives.
+            Err(invalid("dpkg")),
+        ] {
+            assert!(installed_package(chrome(), Ok(None), || unclear, unasked).is_err());
+        }
 
         let chromium = browser_at_path(Path::new("/usr/lib/chromium/chromium")).unwrap();
-        assert!(installed_package(chromium, Ok(None), unasked).is_err());
+        let absent = || Ok(DpkgPackageStatus::NotInstalled);
+        assert!(installed_package(chromium, Ok(None), absent, unasked).is_err());
     }
 
     #[test]
@@ -199,9 +240,9 @@ mod tests {
             Err(invalid("package path is not protected")),
         ] {
             assert!(failed.is_err());
-            assert!(
-                installed_package(chrome(), failed, || panic!("rpm must not be asked")).is_err()
-            );
+            let absent = || Ok(DpkgPackageStatus::NotInstalled);
+            let unasked = || panic!("rpm must not be asked");
+            assert!(installed_package(chrome(), failed, absent, unasked).is_err());
         }
     }
 
@@ -235,7 +276,10 @@ mod tests {
     }
 
     #[test]
-    fn noninstalled_missing_or_ambiguous_package_states_refuse() {
+    fn records_that_are_not_plainly_installed_give_no_version() {
+        let version =
+            |status: &str| package_version(status, "chromium", "amd64", |list| Ok(list.is_none()));
+        assert!(version(CHROMIUM_RECORD).unwrap().is_some());
         for state in [
             "deinstall ok config-files",
             "install ok unpacked",
@@ -246,7 +290,7 @@ mod tests {
             "purge ok installed",
         ] {
             let status = CHROMIUM_RECORD.replace("install ok installed", state);
-            assert!(listed_version(&status, None).is_err(), "{state}");
+            assert_eq!(version(&status).unwrap(), None, "{state}");
         }
         for malformed in [
             CHROMIUM_RECORD.replace("Package: chromium", "Package: chromium-browser"),
@@ -256,13 +300,17 @@ mod tests {
                 "Architecture: amd64",
                 "Architecture: arm64\nArchitecture: amd64",
             ),
+        ] {
+            assert_eq!(version(&malformed).unwrap(), None, "{malformed}");
+        }
+        for ambiguous in [
             format!("{CHROMIUM_RECORD}\n{CHROMIUM_RECORD}"),
             format!(
                 "{CHROMIUM_RECORD}\n{}",
                 CHROMIUM_RECORD.replace("install ok installed", "hold ok installed")
             ),
         ] {
-            assert!(listed_version(&malformed, None).is_err(), "{malformed}");
+            assert!(version(&ambiguous).is_err(), "{ambiguous}");
         }
     }
 

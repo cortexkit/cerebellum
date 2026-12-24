@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::{sleep_until, Instant};
 
+/// On Linux, longer than the check's own `PACKAGE_CHECK_LIMIT`.
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 const VERIFICATION_SLOTS: usize = 4;
 const ORDINARY_CHECKS: usize = 4;
@@ -191,6 +192,15 @@ impl VerificationWorkers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check that nobody waits for any more still occupies its slot, so a hung
+    /// rpm has to be stopped before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_rpm_is_stopped_before_the_check_is_abandoned() {
+        use cerebellum_bridge_protocol::linux::PACKAGE_CHECK_LIMIT;
+        assert!(PACKAGE_CHECK_LIMIT + Duration::from_millis(200) <= VERIFICATION_TIMEOUT);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn timed_out_checks_free_ordinary_slots_until_the_abandoned_pool_is_full() {

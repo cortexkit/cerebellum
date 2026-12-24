@@ -28,7 +28,7 @@ pub(super) enum PeerIdentity {
     #[cfg(windows)]
     Windows(windows::PeerIdentity),
     #[cfg(all(unix, test))]
-    Test,
+    Test { connected_at: u64 },
 }
 
 pub(super) enum PeerEvidence {

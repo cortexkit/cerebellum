@@ -18,6 +18,11 @@ pub const DATA_DIR_ENV: &str = "CK_BRIDGE_TEST_DATA_DIR";
 /// When set, test builds on Linux act as if the kernel had no `SO_PEERPIDFD`, like
 /// every kernel before 6.5.
 pub const NO_PEER_PIDFD_ENV: &str = "CK_BRIDGE_TEST_NO_PEER_PIDFD";
+/// What test builds on Linux write into their checkpoint file, below the step, when
+/// the kernel has handed them the connected process.
+pub const PEER_FROM_PIDFD: &str = "peer from SO_PEERPIDFD";
+/// The same, when they opened the process by the ID that the socket reports.
+pub const PEER_FROM_PROCESS_ID: &str = "peer from its process ID";
 /// The signer of ordinary test programs.
 pub const TEST_SIGNER: &str = "bridge-test-peer-1";
 const ROOT_ID: &str = "bridge-test-root";

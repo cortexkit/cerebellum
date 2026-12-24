@@ -5,8 +5,9 @@
 //!
 //! `CK_BRIDGE_TEST_CHECKPOINT` is overwritten with `step-3` when peer image
 //! verification starts (after the UID check), or `step-3-parent` when the
-//! parent re-check starts, followed by a newline. `CK_BRIDGE_TEST_PAUSE` stalls
-//! the named worker for ten seconds after its checkpoint.
+//! parent re-check starts. A second line tells how the peer's process was found.
+//! `CK_BRIDGE_TEST_PAUSE` stalls the named worker for ten seconds after its
+//! checkpoint.
 
 use super::SocketPermissions;
 use std::io;
@@ -33,9 +34,9 @@ pub(super) fn endpoint_override() -> io::Result<Option<(PathBuf, SocketPermissio
     }
 }
 
-pub(super) fn checkpoint(step: &str) -> io::Result<()> {
+pub(super) fn checkpoint(step: &str, peer_source: &str) -> io::Result<()> {
     if let Some(path) = std::env::var_os("CK_BRIDGE_TEST_CHECKPOINT") {
-        std::fs::write(path, format!("{step}\n"))?;
+        std::fs::write(path, format!("{step}\n{peer_source}\n"))?;
     }
     if std::env::var_os("CK_BRIDGE_TEST_PAUSE").is_some_and(|pause| pause == step) {
         std::thread::sleep(std::time::Duration::from_secs(10));

@@ -35,25 +35,49 @@ pub(super) struct DpkgInventory {
 impl DpkgInventory {
     pub(super) fn open(root: &File) -> Result<Option<Self>, Refusal> {
         let path = Path::new(DPKG);
-        let Some(status) = optional_owned(root, &path.join("status"))? else {
-            // An info directory without its status inventory may be a partial
-            // installation or an update. Neither establishes package absence.
-            if optional_owned(root, &path.join("info"))?.is_some() {
-                return Err(AppIdentityUnproven);
+        let status = optional_owned(root, &path.join("status"))?;
+        let info = optional_owned(root, &path.join("info"))?;
+        Self::from_files(status, info)
+    }
+
+    /// Both files have passed the checks of owner and permissions.
+    fn from_files(status: Option<File>, info: Option<File>) -> Result<Option<Self>, Refusal> {
+        let refused = |_: io::Error| AppIdentityUnproven;
+        let has_content = match &status {
+            Some(status) => {
+                let meta = status.metadata().map_err(refused)?;
+                !meta.is_file() || meta.len() != 0
             }
-            return Ok(None);
+            None => false,
         };
-        let status_stamp = image_key(&status.metadata().map_err(|_| AppIdentityUnproven)?);
-        let info = walk(root, &path.join("info"), true).map_err(|_| AppIdentityUnproven)?;
-        let meta = info.metadata().map_err(|_| AppIdentityUnproven)?;
-        if !meta.is_dir() {
-            return Err(AppIdentityUnproven);
+        let has_lists = match &info {
+            Some(info) => has_package_lists(info).map_err(refused)?,
+            None => false,
+        };
+        // dpkg has installed nothing here. Fedora has a package of the dpkg program,
+        // for example to unpack .deb files, and it leaves three such states:
+        // - It brings an empty status file and no info directory.
+        // - Installing a .deb file adds the directory. Once that package is removed,
+        //   only the file `format` is left there, and the status file is empty again.
+        // - When rpm then removes the dpkg program, it deletes the empty status file,
+        //   but not the directory, which it doesn't know.
+        // Where dpkg does have packages, their lists show it even if the status file
+        // is lost or has lost its content.
+        if !has_content && !has_lists {
+            return Ok(None);
         }
+        // Lists without a status file, or the reverse, may be a partial installation
+        // or an update. Neither establishes package absence.
+        let (Some(status), Some(info)) = (status, info) else {
+            return Err(AppIdentityUnproven);
+        };
+        let status_stamp = image_key(&status.metadata().map_err(refused)?);
+        let info_stamp = image_key(&info.metadata().map_err(refused)?);
         Ok(Some(Self {
             status,
             status_stamp,
             info,
-            info_stamp: image_key(&meta),
+            info_stamp,
         }))
     }
 
@@ -75,6 +99,16 @@ impl DpkgInventory {
         }
         Ok(())
     }
+}
+
+/// Fails if `info` isn't a directory.
+fn has_package_lists(info: &File) -> io::Result<bool> {
+    for entry in fs::read_dir(fd_path(info))? {
+        if entry?.file_name().as_encoded_bytes().ends_with(b".list") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) struct DpkgStatus<'a>(HashMap<(&'a str, &'a str), &'a str>);
@@ -235,6 +269,62 @@ mod tests {
                 "{inventory:?}"
             );
         }
+    }
+
+    /// The real folder must belong to root, which a test can't arrange. The files
+    /// here have the same content, and start after the check of the owner.
+    #[test]
+    fn a_missing_or_empty_status_file_means_no_database_only_without_package_lists() {
+        let root = PathBuf::from(format!("/tmp/ck-dpkg-empty-{}", std::process::id()));
+        let read = |status: Option<&str>, info: Option<&[&str]>| {
+            fs::create_dir(&root).unwrap();
+            if let Some(status) = status {
+                fs::write(root.join("status"), status).unwrap();
+            }
+            if let Some(names) = info {
+                fs::create_dir(root.join("info")).unwrap();
+                for name in names {
+                    fs::write(root.join("info").join(name), "1\n").unwrap();
+                }
+            }
+            let inventory = DpkgInventory::from_files(
+                status.map(|_| open_path(&root.join("status")).unwrap()),
+                info.map(|_| open_path(&root.join("info")).unwrap()),
+            );
+            let status = inventory.and_then(|inventory| match inventory {
+                None => Ok(DpkgPackageStatus::NoDatabase),
+                Some(inventory) => {
+                    let bytes = inventory.read_status()?;
+                    DpkgStatus::read(&bytes)?.package_status("google-chrome-stable")
+                }
+            });
+            fs::remove_dir_all(&root).unwrap();
+            status
+        };
+        let no_database = Ok(DpkgPackageStatus::NoDatabase);
+        let installed = "Package: tiny\nArchitecture: all\nStatus: install ok installed\n";
+
+        // Fedora's dpkg package: installed, used, and removed again.
+        assert_eq!(read(Some(""), None), no_database);
+        assert_eq!(read(Some(""), Some(&["format"])), no_database);
+        assert_eq!(read(None, Some(&["format"])), no_database);
+        assert_eq!(read(None, None), no_database);
+
+        // Debian with a status file that is lost or has lost its content.
+        let debian: &[&str] = &["format", "tiny.list", "tiny.md5sums"];
+        assert_eq!(read(None, Some(debian)), Err(AppIdentityUnproven));
+        assert_eq!(read(Some(""), Some(debian)), Err(AppIdentityUnproven));
+        // Any content counts, also when it names no package.
+        assert_eq!(read(Some("\n"), None), Err(AppIdentityUnproven));
+        assert_eq!(
+            read(Some("\n"), Some(&["format"])),
+            Err(AppIdentityUnproven)
+        );
+        assert_eq!(read(Some(installed), None), Err(AppIdentityUnproven));
+        assert_eq!(
+            read(Some(installed), Some(debian)),
+            Ok(DpkgPackageStatus::NotInstalled)
+        );
     }
 
     #[test]
