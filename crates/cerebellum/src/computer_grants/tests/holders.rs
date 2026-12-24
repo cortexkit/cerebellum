@@ -9,7 +9,7 @@ fn seed(planes: &Planes, holder: GrantHolder) -> String {
     let store = planes.management.agent_grants();
     let now = store.now_ms();
     store
-        .upsert(
+        .seed_grant(
             AgentGrant {
                 id: String::new(),
                 holder,

@@ -650,6 +650,10 @@ pub fn basename_kind(path: &Path) -> BasenameKind {
             | "zsh"
             | "ld.so"
             | "mono"
+            // `mono` is a link to this program, and `cjs` one to `cjs-console`.
+            | "mono-sgen"
+            | "cjs"
+            | "cjs-console"
             | "dotnet"
             | "qml"
             | "qmlscene"
@@ -663,7 +667,7 @@ pub fn basename_kind(path: &Path) -> BasenameKind {
             | "wine64-preloader"
     ) || prefix(&[
         "python", "perl", "ruby", "gjs", "ld-linux", "electron", "lua", "tclsh", "wish", "php",
-        "guile",
+        "guile", "pypy",
     ]) || path
         .strip_prefix("/usr/lib")
         .ok()

@@ -431,6 +431,31 @@ async fn only_everyday_cards_leave_the_device_check_to_approvals() {
     }
 }
 
+/// Approvals may ask for the check on such cards, and a card without the mark
+/// would then ask for less. So it isn't filed, and the next call reads the
+/// catalog again.
+#[tokio::test]
+async fn an_everyday_card_waits_until_the_catalog_of_approvals_was_read() {
+    let service = ScriptedCingulate::new();
+    let desk = ConsentDesk::new(Arc::new(service.clone()));
+    let (live, _) = live_call("head-features");
+    for setting in [false, true] {
+        service.report_features(None);
+        let session = desk.session(&live).await.unwrap();
+        assert_eq!(
+            session.everyday_device_check(setting),
+            Err(Ending::DeliveryFailed)
+        );
+        // An older version was read, and doesn't have the setting.
+        service.report_features(Some(CingulateFeatures {
+            card_picks: true,
+            ..Default::default()
+        }));
+        let session = desk.session(&live).await.unwrap();
+        assert_eq!(session.everyday_device_check(setting), Ok(setting));
+    }
+}
+
 /// Our setting must not refuse a card over a missing capability that is
 /// needed only when we demand the check ourselves.
 #[tokio::test]

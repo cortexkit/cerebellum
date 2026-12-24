@@ -481,10 +481,12 @@ fn resolve_entries<'a>(
         ),
         [entry] => {
             let app = entry.app;
+            // An unsigned program is never started, so the original name that
+            // only such a one is asked for doesn't matter here.
             let shared = app
                 .bundle_identity
                 .parse::<Principal>()
-                .is_ok_and(|principal| shared_runtime(&principal));
+                .is_ok_and(|principal| shared_runtime(&principal, None));
             let refused = if entry.session_writable {
                 Some("app_install_session_writable")
             } else {

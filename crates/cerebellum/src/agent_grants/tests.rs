@@ -115,7 +115,7 @@ fn row() -> AgentGrant {
         browser_target: None,
         machine_uuid: MACHINE.into(),
         granted_at_ms: NOW,
-        expires_at_ms: Some(NOW + 30 * 60 * 1000),
+        expires_at_ms: None,
         card_ref: Some("el-new".into()),
         max_level: 4,
         hazards: Vec::new(),
@@ -688,6 +688,7 @@ fn every_holder_subject_target_and_machine_has_its_own_identity() {
     site.id = "site".into();
     site.subject = GrantSubject::Origin("https://example.com".into());
     site.browser_target = Some(BrowserTarget::AgentProfile);
+    site.expires_at_ms = Some(NOW + 30 * 60 * 1000);
     let mut user = site.clone();
     user.id = "user".into();
     user.browser_target = Some(BrowserTarget::UserBrowser);
@@ -697,6 +698,7 @@ fn every_holder_subject_target_and_machine_has_its_own_identity() {
         agent_id: "head".into(),
         scope_ref: "scope".into(),
     };
+    worker.expires_at_ms = site.expires_at_ms;
     let mut other_ref = worker.clone();
     other_ref.id = "other-ref".into();
     if let GrantHolder::Worker { scope_ref, .. } = &mut other_ref.holder {
@@ -726,11 +728,11 @@ fn every_holder_subject_target_and_machine_has_its_own_identity() {
     first.card_ref = Some("replacement".into());
     assert_eq!(grants.upsert(first.clone(), NOW).unwrap(), "first");
     let saved = storage.load().unwrap().unwrap();
-    // The two timed website rows stay in memory only.
+    // The rows with an end stay in memory only.
     let durable: Vec<_> = state
         .grants
         .iter()
-        .filter(|row| row.id != "site" && row.id != "user")
+        .filter(|row| row.expires_at_ms.is_none())
         .collect();
     assert_eq!(saved.grants.len(), durable.len());
     assert_eq!(saved.grants[0], first);

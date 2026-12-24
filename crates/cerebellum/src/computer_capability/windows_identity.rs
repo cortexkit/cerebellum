@@ -15,8 +15,8 @@ use cerebellum_computer::platform::{
         identity::{
             exact_process_identity, identity_inventory, live_identity, package_requirement,
             packaged::{PackageRefusal, SIGNATURE_KIND_SYSTEM},
-            resolve_principal, shared_runtime, shell_image, IdentityError, IdentityInventory,
-            LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
+            resolve_principal, shared_runtime, shell_image, unsigned_script_host, IdentityError,
+            IdentityInventory, LiveIdentity, Principal, RunningIdentity, IDENTITY_BOUND,
         },
         launch::script_host,
     },
@@ -37,7 +37,11 @@ fn shell_target(target: &str) -> bool {
 /// programs can change its files, or many apps share it, so neither its files
 /// nor its signature say which app it will be the next time.
 fn bound_to_process(identity: &LiveIdentity) -> bool {
-    identity.session_writable || shared_runtime(&identity.principal)
+    identity.session_writable || runs_other_apps(identity)
+}
+
+fn runs_other_apps(identity: &LiveIdentity) -> bool {
+    shared_runtime(&identity.principal, identity.original_filename.as_deref())
 }
 
 pub(super) fn blocked(identity: &LiveIdentity) -> bool {
@@ -45,6 +49,7 @@ pub(super) fn blocked(identity: &LiveIdentity) -> bool {
         // A running command or script host is refused like a launch of one:
         // agents have their own shell tools.
         || script_host(&identity.image_path, &identity.principal)
+        || unsigned_script_host(&identity.principal, identity.original_filename.as_deref())
         || operator_apps::identity_blocked(&identity.image_name)
         || identity
             .image_path
@@ -406,13 +411,8 @@ fn process_approval(identity: &LiveIdentity, pid: u32) -> Option<ProcessGrant> {
 
 /// Why [`process_approval`] limits the approval. Files that can change are the
 /// graver reason and come first.
-fn approval_reason(files_can_change: bool, bundle_identity: &str) -> ProcessApprovalReason {
-    let shared = || {
-        bundle_identity
-            .parse()
-            .is_ok_and(|principal| shared_runtime(&principal))
-    };
-    if !files_can_change && shared() {
+fn approval_reason(identity: &LiveIdentity) -> ProcessApprovalReason {
+    if !identity.session_writable && runs_other_apps(identity) {
         ProcessApprovalReason::SharedRuntime
     } else {
         ProcessApprovalReason::FilesCanChange
@@ -430,6 +430,10 @@ impl AppCode for InventoriedCode {
 
     fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
         meets(&self.0, requirement)
+    }
+
+    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+        Ok(self.0.original_filename.clone())
     }
 }
 
@@ -456,8 +460,13 @@ impl AppCode for RunningCode {
     }
 
     fn process_approval_reason(&self) -> ProcessApprovalReason {
-        let files_can_change = read(&self.0).is_ok_and(|live| live.session_writable);
-        approval_reason(files_can_change, &self.0.bundle_identity)
+        read(&self.0)
+            .map(|live| approval_reason(&live))
+            .unwrap_or_default()
+    }
+
+    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+        Ok(read(&self.0)?.original_filename)
     }
 
     fn approved_process_alive(&self, expected: &ProcessGrant) -> bool {
@@ -802,6 +811,34 @@ mod tests {
     }
 
     #[test]
+    fn windows_a_changed_copy_of_a_script_host_is_never_a_target() {
+        let mut copy = fixture(33, 1, "Cmd.Exe", "Some Tool").identity;
+        copy.principal = Principal::Unsigned {
+            sha256: [1; 32],
+            image_name: "renamed.exe".into(),
+        };
+        assert!(blocked(&copy));
+        copy.original_filename = None;
+        assert!(!blocked(&copy));
+    }
+
+    #[test]
+    fn windows_an_unsigned_terminal_is_known_by_the_original_name_it_states() {
+        use crate::computer_grants::terminal_apps::is_terminal;
+        let mut app = fixture(34, 1, "mintty.exe", "Editor").identity;
+        app.principal = Principal::Unsigned {
+            sha256: [1; 32],
+            image_name: "editor.exe".into(),
+        };
+        let terminal = |app: &LiveIdentity| {
+            is_terminal(&app.principal.to_string(), &InventoriedCode(app.clone()))
+        };
+        assert!(terminal(&app));
+        app.original_filename = None;
+        assert!(!terminal(&app));
+    }
+
+    #[test]
     fn windows_approval_of_a_shared_runtime_ends_with_its_process() {
         let ordinary = fixture(5, 1, "editor.exe", "Editor").identity;
         let requirement = app_identity(&ordinary).unwrap().designated_requirement;
@@ -814,24 +851,30 @@ mod tests {
             family: "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0".into(),
             application: "Python".into(),
         };
-        for runtime in [java, python] {
+        // An unsigned perl under another name still states its own.
+        let mut perl = fixture(6, 1, "perl.exe", "Editor").identity;
+        perl.principal = Principal::Unsigned {
+            sha256: [1; 32],
+            image_name: "editor.exe".into(),
+        };
+        for mut runtime in [java, python, perl] {
             assert!(!runtime.session_writable);
             assert_eq!(process_approval(&runtime, 6), Some(runtime.grant(6)));
             let identity = app_identity(&runtime).unwrap();
             assert!(!meets(&runtime, &identity.designated_requirement).unwrap());
             assert!(!identity.names_a_lasting_signer());
-            let bundle = runtime.principal.to_string();
             assert_eq!(
-                approval_reason(false, &bundle),
+                approval_reason(&runtime),
                 ProcessApprovalReason::SharedRuntime
             );
+            runtime.session_writable = true;
             assert_eq!(
-                approval_reason(true, &bundle),
+                approval_reason(&runtime),
                 ProcessApprovalReason::FilesCanChange
             );
         }
         assert_eq!(
-            approval_reason(false, &ordinary.principal.to_string()),
+            approval_reason(&ordinary),
             ProcessApprovalReason::FilesCanChange
         );
     }

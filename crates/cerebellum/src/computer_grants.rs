@@ -599,8 +599,9 @@ pub trait AppCode: Send + Sync {
         AppProvenance::default()
     }
 
-    /// The file name of the verified program, on Linux. The identity of a
-    /// program without a package is a digest, which doesn't say which app it is.
+    /// A name of the verified program, for an identity that doesn't say by
+    /// itself which app it is: on Linux and macOS the name of its file, on
+    /// Windows the original file name that it states. `None` if it has none.
     fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
         Ok(None)
     }
@@ -723,8 +724,10 @@ impl GrantNeed {
     fn is_shared_runtime(&self) -> bool {
         match self {
             Self::App {
-                bundle_identity, ..
-            } => shared_runtimes::names_shared_runtime(bundle_identity),
+                bundle_identity,
+                code,
+                ..
+            } => shared_runtimes::is_shared_runtime(bundle_identity, code.as_ref()),
             Self::Takeover => false,
         }
     }
@@ -3372,7 +3375,7 @@ pub use cards::AppProvenance;
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]
 pub use process_approval::ProcessApprovalReason;
-mod shared_runtimes;
+pub(crate) mod shared_runtimes;
 pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;
