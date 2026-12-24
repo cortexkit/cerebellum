@@ -57,6 +57,14 @@ async fn an_automations_checks_match_the_recorded_samples() {
     let reset = rig.sampled("reset", from(&rest)).await;
     assert_eq!(reset["reset"], true);
     assert_eq!(found(&reset), (Some(0), Some(false)));
+    let since = clock.fetch_add(FIVE_MINUTES_MS, Ordering::Relaxed);
+    let second = (since / 1_000) as i64 + 60;
+    let mut mails = [71, 72].map(|number| Message::new("account-a", number, second, NEW_ADDRESS));
+    mails[0].passed_over = true;
+    rig.mail.replace(mails.into());
+    let skipped = rig.sampled("skipped", from(&reset)).await;
+    assert_eq!(found(&skipped), (Some(1), Some(false)));
+    assert_eq!(skipped["skipped"], 1);
     rig.mail.set_state(State::NotRunning);
     let closed = rig.sampled("mail-unavailable", from(&reset)).await;
     assert_eq!(closed["outcome"], "mail_unavailable");

@@ -235,6 +235,34 @@ async fn evicted_and_restarted_records_reply_from_their_state_not_the_adapter() 
     assert_eq!(invocations.load(Ordering::SeqCst), cases.len());
 }
 
+/// Nobody waits for an automation, so its draft or email never makes macOS ask the
+/// person whether this program may control Mail.
+#[tokio::test]
+async fn only_a_call_that_a_fonso_makes_itself_may_raise_macos_question_about_mail() {
+    let mut f = rig();
+    let flow = CHANNEL + 1;
+    let capability = ABILITY_USE_CAPABILITY;
+    f.bind(flow, "commands-flow", true, Some(AGENT), true, capability);
+    seed(&f);
+    let asks = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asks);
+    let adapter = move |context: crate::ability_use::host_command::Context, _| {
+        seen.lock().unwrap().push(context.macos_may_ask());
+        Box::pin(async { Outcome::Refused("automation_permission_required") }) as _
+    };
+    with_adapter(&mut f, Arc::new(adapter));
+    for action in ["create_draft", "send"] {
+        for (channel, may_ask) in [(CHANNEL, true), (flow, false)] {
+            let key = format!("{action}-{channel}");
+            let frame = raw(channel, 7, command(action, INPUT, "", Some(&key)));
+            let (_, reply) = exchange(&f, frame).await;
+            assert_eq!(reply["outcome"], "automation_permission_required");
+            let asked = asks.lock().unwrap().pop();
+            assert_eq!(asked, Some(may_ask), "{action} on {channel}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn keyless_drafts_remain_separate_invocations_with_their_own_request_identity() {
     let mut f = rig();

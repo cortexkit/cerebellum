@@ -19,7 +19,9 @@ the result object. A direct `ability_use` call shows only “Done.”
   an opaque `next_cursor` when the list isn't finished. A page may be short or
   empty; keep going while `next_cursor` is present. Each item includes an opaque
   `id`, `date_ms`, `from`, `to`, `cc`, `subject`, `read`, `attachments` (a count)
-  and `truncated` (members shortened to fit).
+  and `truncated` (members shortened to fit). `skipped`, if there is one, is how
+  many messages are missing here because Mail didn't answer about them in time.
+  They may be for you or for somebody else, and Mail is asked again after a day.
 - `tools.mail_address.messages_get` (action `messages.get`) takes `id` from
   the list. It returns `item`, with the same members plus `body` (text or null),
   `body_state` and `attachment_names`. The attachment contents are not available.

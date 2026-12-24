@@ -27,6 +27,7 @@
         "required": ["items"],
         "properties": {
           "next_cursor": {"type": "string"},
+          "skipped": {"type": "integer", "minimum": 1},
           "items": {
             "type": "array",
             "maxItems": 50,

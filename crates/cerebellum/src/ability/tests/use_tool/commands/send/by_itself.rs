@@ -507,8 +507,12 @@ async fn an_automation_gets_its_answer_in_time_and_mail_comes_back_after_it() {
 
 #[tokio::test]
 async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
-    let office =
-        Office::allowed(Fake::default(), |seen| seen.on_quit = OnQuit::Refuses(None)).await;
+    let office = Office::allowed(Fake::default(), |seen| {
+        seen.on_quit = OnQuit::Refuses(None);
+        // Somebody comes back, so that the wait for Mail's end is over within the hour.
+        seen.input_at = Some(Duration::from_secs(1));
+    })
+    .await;
     assert_eq!(send(&office.f, SEND).await, restart_needed());
     assert_eq!(office.until_over().await[0]["outcome"], "not_quit");
     // The next email doesn't try it again.

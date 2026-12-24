@@ -14,17 +14,22 @@ use super::{Account, Adapter, MailError, ReadBack, Set, Threads, Window};
 #[derive(Default)]
 pub(super) struct Native {
     process: Option<MailProcess>,
+    /// If the person hasn't let this program control Mail, macOS then refuses the
+    /// events instead of asking the person.
     never_asks: bool,
 }
 
 impl Native {
-    /// For events that no command needs. If the person hasn't let this program
-    /// control Mail, macOS refuses them without a question.
+    /// For events that no command needs.
     #[cfg(all(mail_reviewed, not(test)))]
     pub(super) fn never_asking() -> Self {
+        Self::which_may_ask(false)
+    }
+
+    pub(super) fn which_may_ask(may_ask: bool) -> Self {
         Self {
             process: None,
-            never_asks: true,
+            never_asks: !may_ask,
         }
     }
 
@@ -331,6 +336,16 @@ mod tests {
         assert!(matches!(adapter.make(&mut window), Err(MailError::Failed)));
         assert_eq!(window.spent, Duration::ZERO);
         assert_eq!(adapter.worker_threads(deadline), None);
+    }
+
+    #[test]
+    fn an_adapter_that_may_not_ask_never_does() {
+        assert!(Native::which_may_ask(false).never_asks);
+        assert!(!Native::which_may_ask(true).never_asks);
+        let mut quiet = Native::which_may_ask(false);
+        // It looks for Mail again after a restart of Mail.
+        quiet.rebind();
+        assert!(quiet.never_asks);
     }
 
     #[test]

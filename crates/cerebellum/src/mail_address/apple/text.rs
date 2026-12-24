@@ -8,6 +8,7 @@ use super::{
     super::SourceError,
     asking::Asking,
     raw::{Fact, Inbox, RawMail},
+    slow::Part,
 };
 
 /// Mail took 2 seconds for the source of a mail with 20 MB, all the time that
@@ -36,12 +37,17 @@ impl Text {
 
 /// Reads the text with the same parser as the Mail ability, so that both mean
 /// the same by a body and its state. A mail that is large or that the parser
-/// refuses comes with the text Mail shows instead.
+/// refuses comes with the text Mail shows instead. If Mail didn't answer in time
+/// for the text before, it isn't asked again: the caller gets the rest of the mail.
 pub(super) fn read<R: RawMail>(
     asking: &Asking<'_, R>,
     inbox: &Inbox,
     number: u64,
 ) -> Result<Text, SourceError> {
+    let silent = [Part::Text, Part::Headers];
+    if silent.map(|part| asking.passes_over(inbox, number, part)) != [false; 2] {
+        return Ok(undecodable());
+    }
     let size = asking
         .facts_of(inbox, number, &[Fact::Size])?
         .and_then(|mut facts| facts.number(Fact::Size));
@@ -113,8 +119,5 @@ fn parsed(source: &str, until: Instant) -> Option<Text> {
 /// Whether the mail as a whole is HTML. For a mail of several parts Mail
 /// doesn't say which one it shows.
 fn is_html(headers: &str, until: Instant) -> bool {
-    let mut mail = headers.trim_end().to_owned();
-    mail.push_str("\n\n");
-    mime::parse_uncut(mail.as_bytes(), Some(until))
-        .is_ok_and(|message| message.parts[0].mime_type == "text/html")
+    mime::media_type(headers, Some(until)).is_ok_and(|kind| kind == "text/html")
 }

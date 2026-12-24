@@ -9,7 +9,7 @@ use std::{
 use super::{
     super::SourceError,
     raw::{EventError, Fact, Inbox, RawMail, Value},
-    slow,
+    slow::{self, Part},
 };
 use crate::mail_threads::note;
 
@@ -34,10 +34,12 @@ pub(super) struct Asking<'a, R: RawMail> {
     pub deadline: Instant,
     /// How much time an event had that got no answer.
     pub unanswered: Cell<Option<Duration>>,
-    /// The mail that this event was about, if it was about one, and that time.
-    pub slow_mail: RefCell<Option<(slow::Mail, Duration)>>,
+    /// What this event asked of a mail, if it was about one, and that time.
+    pub slow_mail: RefCell<Option<(slow::Slow, Duration)>>,
     /// These count as unreadable without asking.
-    pub passed_over: HashSet<slow::Mail>,
+    pub passed_over: HashSet<slow::Slow>,
+    /// The error that the caller only sees as a missing mail.
+    pub hidden_error: Cell<Option<SourceError>>,
 }
 
 /// The facts to read of one mail.
@@ -143,6 +145,13 @@ impl<R: RawMail> Asking<'_, R> {
         }
     }
 
+    /// Whether Mail isn't asked for this part of the mail, because it didn't
+    /// answer in time for it before.
+    pub(super) fn passes_over(&self, inbox: &Inbox, number: u64, part: Part) -> bool {
+        let mail = (inbox.account.clone(), number);
+        self.passed_over.contains(&(mail, part))
+    }
+
     /// Reads the facts of several mails, in their order. A mail is None if it
     /// is gone or one of its facts can't be read. The answer ends in front of
     /// the first mail there was no time for or that Mail was silent about. It is
@@ -154,8 +163,9 @@ impl<R: RawMail> Asking<'_, R> {
     pub(super) fn facts(&self, wanted: &[Wanted<'_>]) -> Result<Vec<Option<Facts>>, SourceError> {
         let mut read = Vec::with_capacity(wanted.len());
         'mails: for mail in wanted {
-            let name = (mail.inbox.account.clone(), mail.number);
-            if self.passed_over.contains(&name) {
+            let passed_over = |part| self.passes_over(mail.inbox, mail.number, part);
+            let mut parts = mail.facts.iter().copied().map(Part::of);
+            if passed_over(Part::Whole) || parts.any(passed_over) {
                 read.push(None);
                 continue;
             }
@@ -175,7 +185,9 @@ impl<R: RawMail> Asking<'_, R> {
                     }
                     Err(error) => {
                         if error == EventError::TimedOut {
-                            self.slow_mail.replace(Some((name, limit)));
+                            let name = (mail.inbox.account.clone(), mail.number);
+                            let slow = (name, Part::of(*fact));
+                            self.slow_mail.replace(Some((slow, limit)));
                         }
                         match self.whole(error, limit) {
                             SourceError::Deadline => return Ok(read),

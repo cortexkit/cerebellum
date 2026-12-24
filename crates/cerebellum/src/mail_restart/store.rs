@@ -16,6 +16,17 @@ pub(crate) const FILE: &str = "mail-restart.json";
 pub(super) struct Duty {
     pub(super) process: Process,
     pub(super) asked_at_ms: u64,
+    /// Written right after Mail got the event. If it is missing, the module stopped
+    /// around that moment, and Mail may never have been asked.
+    #[serde(default)]
+    pub(super) event_sent: bool,
+}
+
+impl Duty {
+    /// Whether both come from the same event.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        (&self.process, self.asked_at_ms) == (&other.process, other.asked_at_ms)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +50,18 @@ impl Default for Document {
 impl Document {
     /// For a Mail that is asked to quit now.
     pub(super) fn owing(duty: Duty) -> Self {
+        let asked_at_ms = duty.asked_at_ms;
         Self {
-            asked_at_ms: Some(duty.asked_at_ms),
             open_again: Some(duty),
             ..Self::default()
+        }
+        .asked_at(asked_at_ms)
+    }
+
+    pub(super) fn asked_at(self, asked_at_ms: u64) -> Self {
+        Self {
+            asked_at_ms: Some(asked_at_ms),
+            ..self
         }
     }
 }

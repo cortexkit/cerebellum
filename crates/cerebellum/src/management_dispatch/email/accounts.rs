@@ -46,6 +46,12 @@ pub(super) fn check_reviewed(
     }
 }
 
+// Reading the accounts can make macOS ask the person whether this program may
+// control Mail. Only the person's own settings pages get here, never a Fonso, an
+// automation or another program (`ability_access::admits_settings_write`). They can
+// be on a paired phone or another computer, though, and then the question is on this
+// computer, where maybe nobody sits.
+//
 // Holding the verified process generation across confirmation prevents a
 // restarted Mail process from being chosen for the second account reading.
 #[derive(Default)]

@@ -28,10 +28,19 @@ pub(super) struct NewMail {
     /// There is more to look at, so another check should follow at once. This
     /// can come with a count of 0.
     pub more: bool,
+    /// The mails this check passed over because Mail didn't answer about them, so
+    /// nobody knows whether they are new or for this address. Each check that comes
+    /// by the same mail counts it again: `count` never includes it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub skipped: usize,
     /// The given cursor was of no use, so what was counted with it no longer
     /// counts either.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 /// Looks for mail to the reader's address that no earlier check has counted.
@@ -74,6 +83,7 @@ pub(super) async fn check(
     let start = pass.position;
     let mut count = 0;
     let mut looked_at = 0;
+    let mut skipped = 0;
     let more = loop {
         // After a clock correction, the position may already be past the
         // shortened range. Seen entries beyond the bound still remember mail.
@@ -128,6 +138,7 @@ pub(super) async fn check(
             pass.newest_second = pass.newest_second.max(met);
             processed += 1;
         }
+        skipped += page.passed_over(processed);
         let progress = page.progress(processed)?;
         pass.position = progress.position;
         // Also passes unreadable mail that has no position of its own.
@@ -154,6 +165,7 @@ pub(super) async fn check(
         cursor: memory.encode(&reader.grant),
         count,
         more,
+        skipped,
         reset,
     })
 }

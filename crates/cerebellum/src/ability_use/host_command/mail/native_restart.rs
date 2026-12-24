@@ -7,7 +7,7 @@ use std::{
 };
 
 use cerebellum_macos::{
-    apple_mail::{self, EventWindow, MailError, MailProcess},
+    apple_mail::{self, EventWindow, MailContents, MailError, MailProcess},
     EventSourceStateTable,
 };
 
@@ -41,6 +41,36 @@ impl Default for NativeMail {
             began: Instant::now(),
             checked: Mutex::default(),
         }
+    }
+}
+
+impl From<MailContents> for Contents {
+    /// Each fact as Mail told it: the number of windows is asked apart from the
+    /// lists so that it can show what they leave out.
+    fn from(contents: MailContents) -> Self {
+        Self {
+            windows: contents.windows,
+            viewer_windows: contents.viewer_windows,
+            window_count: contents.window_count,
+            outbox: contents.outbox,
+        }
+    }
+}
+
+fn what_became_of_quit(answer: Result<(), MailError>) -> Quit {
+    match answer {
+        Err(MailError::Reply(CANCELLED)) => Quit::Declined,
+        // -1743 and -1744: macOS didn't let the event through.
+        Err(
+            MailError::Transport(-1743 | -1744)
+            | MailError::NotRunning
+            | MailError::IdentityChanged
+            | MailError::Expired
+            | MailError::BuildFailed
+            | MailError::EventsClosed,
+        ) => Quit::NotSent,
+        // Any other error can be that of a Mail that ended before it answered.
+        Ok(()) | Err(_) => Quit::Asked,
     }
 }
 
@@ -94,33 +124,14 @@ impl Mail for NativeMail {
         let limit = apple_mail::CONTENTS_TIMEOUT;
         let mut window = EventWindow::new(Instant::now() + limit, limit);
         let contents = self.checked(mail)?.contents(&mut window).ok()?;
-        Some(Contents {
-            windows: contents.windows,
-            viewer_windows: contents.viewer_windows,
-            window_count: contents.window_count,
-            outbox: contents.outbox,
-        })
+        Some(contents.into())
     }
 
     fn quit(&self, mail: &Process) -> Quit {
         let Some(mail) = self.checked(mail) else {
             return Quit::NotSent;
         };
-        match mail.quit(QUIT_EVENT_LIMIT) {
-            Err(MailError::Reply(CANCELLED)) => Quit::Declined,
-            // -1743 and -1744: macOS didn't let the event through.
-            Err(
-                MailError::Transport(-1743 | -1744)
-                | MailError::NotRunning
-                | MailError::IdentityChanged
-                | MailError::Expired
-                | MailError::BuildFailed
-                | MailError::EventsClosed,
-            ) => Quit::NotSent,
-            // Any other error can be that of a Mail that ended before it
-            // answered.
-            Ok(()) | Err(_) => Quit::Asked,
-        }
+        what_became_of_quit(mail.quit(QUIT_EVENT_LIMIT))
     }
 
     fn runs(&self, mail: &Process) -> bool {
@@ -151,5 +162,59 @@ impl Mail for NativeMail {
 
     fn wall_ms(&self) -> u64 {
         crate::wall_clock_ms()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mail can answer that it can't find its windows and still count some. Without
+    /// that count an open message wouldn't keep Mail open.
+    #[test]
+    fn what_mail_says_about_its_windows_arrives_unchanged() {
+        for (windows, viewer_windows) in [
+            (None, None),
+            (None, Some(vec![4])),
+            (Some(vec![4]), None),
+            (Some(vec![4, 7]), Some(vec![4, 5])),
+        ] {
+            let read = MailContents {
+                windows: windows.clone(),
+                viewer_windows: viewer_windows.clone(),
+                window_count: 3,
+                outbox: 2,
+            };
+            let expected = Contents {
+                windows,
+                viewer_windows,
+                window_count: 3,
+                outbox: 2,
+            };
+            assert_eq!(Contents::from(read), expected);
+        }
+    }
+
+    #[test]
+    fn only_an_event_that_cannot_have_arrived_counts_as_not_sent() {
+        for (answer, expected) in [
+            (Ok(()), Quit::Asked),
+            (Err(MailError::Reply(-128)), Quit::Declined),
+            // Mail may have ended before it answered, or answers late.
+            (Err(MailError::Transport(-609)), Quit::Asked),
+            (Err(MailError::Transport(-1712)), Quit::Asked),
+            (Err(MailError::Transport(-128)), Quit::Asked),
+            (Err(MailError::Reply(-10_000)), Quit::Asked),
+            (Err(MailError::BadReply), Quit::Asked),
+            (Err(MailError::Transport(-1743)), Quit::NotSent),
+            (Err(MailError::Transport(-1744)), Quit::NotSent),
+            (Err(MailError::NotRunning), Quit::NotSent),
+            (Err(MailError::IdentityChanged), Quit::NotSent),
+            (Err(MailError::Expired), Quit::NotSent),
+            (Err(MailError::BuildFailed), Quit::NotSent),
+            (Err(MailError::EventsClosed), Quit::NotSent),
+        ] {
+            assert_eq!(what_became_of_quit(answer), expected, "{answer:?}");
+        }
     }
 }

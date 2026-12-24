@@ -31,7 +31,7 @@ use self::{
     inbox::Kept,
     pause::Pause,
     raw::{EventError, Fact, Inbox, RawMail},
-    slow::SlowMails,
+    slow::{Part, SlowMails},
 };
 use super::{
     page::{Direction, Entry, Page, PageQuery},
@@ -281,6 +281,7 @@ impl<R: RawMail> AppleMail<R> {
             passed_over: self.slow.passed_over(self.now()),
             unanswered: Cell::new(None),
             slow_mail: RefCell::default(),
+            hidden_error: Cell::new(None),
         };
         let answer = ask(self, &asking);
         let unanswered = asking.unanswered.get();
@@ -291,22 +292,27 @@ impl<R: RawMail> AppleMail<R> {
         // Even with an answer to the whole question, one of its events can have got
         // none.
         let silent = unanswered.is_some_and(|limit| limit >= ENOUGH);
-        match &answer {
-            Ok(_) if !silent => self.pause.answered(),
-            Err(SourceError::Deadline | SourceError::OsStatus(-1743 | -1744)) if !silent => {}
+        let slow_mail = asking.slow_mail.take();
+        let error = answer.as_ref().err().copied();
+        match error.or(asking.hidden_error.get()) {
+            None if !silent => self.pause.answered(),
+            Some(SourceError::Deadline | SourceError::OsStatus(-1743 | -1744)) if !silent => {}
             // A Mail that quits doesn't answer either, and then there is no
             // reason to leave the next one alone.
             _ if gone(&*raw, mail, deadline) => {
                 return answer.map_err(|_| SourceError::Restarted);
             }
-            _ if silent => self.pause.begin(self.now()),
+            _ if silent => {
+                let about = slow_mail.as_ref().map(|((mail, _), _)| mail.clone());
+                self.pause.begin(self.now(), about);
+            }
             _ => {}
         }
         // Not reached if Mail quit or answers nobody any more: such a silence says
         // nothing about the mail.
-        if let Some((mail, limit)) = asking.slow_mail.take() {
+        if let Some((slow, limit)) = slow_mail {
             let now = self.now();
-            self.slow.unanswered(mail, limit, now);
+            self.slow.unanswered(slow, limit, now);
         }
         answer
     }
@@ -430,7 +436,11 @@ impl<R: RawMail> AppleMail<R> {
             let read = answer
                 .and_then(|mut facts| Some((facts.flag(Fact::Junk)?, Fixed::take(&mut facts)?)));
             let Some((junk, facts)) = read else {
-                entries.push(Entry::Unreadable(Some(position)));
+                entries.push(if asking.passes_over(inbox, mail.number, Part::Whole) {
+                    Entry::PassedOver(position)
+                } else {
+                    Entry::Unreadable(Some(position))
+                });
                 continue;
             };
             entries.push(Entry::Readable(InboxMail {
@@ -649,8 +659,8 @@ fn visible<R: RawMail>(
     Ok(mail.filter(|mail| is_visible(mail, address)))
 }
 
-/// The same for a mail that the Fonso named itself. A silence of Mail about that
-/// mail must not tell the Fonso that the mail exists.
+/// The same for a mail that the Fonso named itself. Mail is only asked about a mail
+/// that is there, so every error of this question would tell the Fonso that it is.
 fn visible_or_silent<R: RawMail>(
     asking: &Asking<'_, R>,
     inbox: &Inbox,
@@ -658,11 +668,8 @@ fn visible_or_silent<R: RawMail>(
     address: &str,
 ) -> Result<Option<InboxMail>, ReadError> {
     visible(asking, inbox, key, address, None).map_err(|error| {
-        if asking.unanswered.get().is_some() {
-            ReadError::NotFound
-        } else {
-            error.into()
-        }
+        asking.hidden_error.set(Some(error));
+        ReadError::NotFound
     })
 }
 

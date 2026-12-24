@@ -24,7 +24,11 @@ pub(crate) enum OnQuit {
 pub(crate) struct Seen {
     pub(crate) process: Option<Process>,
     pub(crate) blocked: Option<u32>,
+    /// How long nobody had used the computer when the clock began. Less than
+    /// [`NOBODY_THERE`] means that somebody goes on using it.
     pub(crate) idle: Option<Duration>,
+    /// When somebody uses the computer once.
+    pub(crate) input_at: Option<Duration>,
     pub(crate) in_front: Option<u32>,
     pub(crate) contents: Option<Contents>,
     pub(crate) on_quit: OnQuit,
@@ -46,6 +50,7 @@ impl Default for Seen {
             }),
             blocked: Some(48),
             idle: Some(NOBODY_THERE),
+            input_at: None,
             in_front: Some(OTHER_APP),
             contents: windows(&[4], &[4], 0),
             on_quit: OnQuit::EndsAfter(Duration::from_secs(13)),
@@ -78,8 +83,9 @@ pub(crate) struct Desk {
     acts: Mutex<Vec<Act>>,
     opened: Mutex<Vec<PathBuf>>,
     on_act: Option<OnAct>,
-    /// How far the person has set the computer's clock back.
+    /// How far the person has set the computer's clock back, and how far ahead.
     set_back: Mutex<Duration>,
+    set_ahead: Mutex<Duration>,
     /// Sleeping takes no time.
     stands_still: Mutex<bool>,
     /// Gets the time after each sleep.
@@ -168,7 +174,19 @@ impl Mail for Desk {
     }
 
     fn idle(&self) -> Option<Duration> {
-        self.seen().idle
+        let seen = self.seen();
+        let clock = self.clock();
+        if let Some(input) = seen.input_at.filter(|input| *input <= clock) {
+            return Some(clock - input);
+        }
+        let away = |idle| {
+            if idle < NOBODY_THERE {
+                idle
+            } else {
+                idle + clock
+            }
+        };
+        seen.idle.map(away)
     }
 
     fn in_front(&self) -> Option<u32> {
@@ -242,8 +260,9 @@ impl Mail for Desk {
     }
 
     fn wall_ms(&self) -> u64 {
-        let set_back = *self.set_back.lock().unwrap();
-        1_800_000_000_000 + self.clock().as_millis() as u64 - set_back.as_millis() as u64
+        let [back, ahead] = [&self.set_back, &self.set_ahead].map(|it| *it.lock().unwrap());
+        let clock = self.clock() + ahead;
+        1_800_000_000_000 + clock.as_millis() as u64 - back.as_millis() as u64
     }
 }
 
@@ -295,6 +314,12 @@ impl Disk {
 
     fn file(&self) -> PathBuf {
         self.0.join(FILE)
+    }
+
+    /// The module stops when Mail has got the event and the file says so.
+    async fn stopped_after_the_event(&self) {
+        let ends_at_once = |seen: &mut Seen| seen.on_quit = OnQuit::EndsAfter(Duration::ZERO);
+        self.stopped_at(Act::Ended, 1, ends_at_once).await;
     }
 
     fn owed(&self) -> bool {
@@ -462,6 +487,13 @@ fn only_windows_that_are_known_to_be_main_ones_let_mail_close() {
         // A window opened or closed between the questions.
         contents(Some(&[4]), Some(&[4]), 2),
         contents(Some(&[4]), Some(&[4]), 0),
+        // Ids that tell no window apart from another: a message among the main ones.
+        contents(Some(&[4, 4]), Some(&[4]), 2),
+        contents(Some(&[4, 4]), Some(&[4, 4]), 2),
+        contents(Some(&[4]), Some(&[4, 4]), 1),
+        contents(Some(&[-1]), Some(&[-1]), 1),
+        contents(Some(&[0]), Some(&[0]), 1),
+        contents(Some(&[4]), Some(&[4, 0]), 1),
     ] {
         assert!(!stays.only_main_windows(), "{stays:?}");
     }
@@ -607,7 +639,10 @@ async fn mail_is_asked_to_quit_at_most_once_an_hour_whatever_came_of_it() {
         (OnQuit::NotSent, Ended::NotQuit),
     ] {
         let disk = Disk::new();
-        let desk = Desk::new(|seen| seen.on_quit = on_quit);
+        let desk = Desk::new(|seen| {
+            seen.on_quit = on_quit;
+            seen.input_at = Some(SECOND);
+        });
         let (desk, restarts) = connected(desk, disk.open());
         assert_eq!(restart(&restarts).await, ended);
         over(&restarts).await;
@@ -633,29 +668,73 @@ async fn mail_is_asked_to_quit_at_most_once_an_hour_whatever_came_of_it() {
 
 #[tokio::test]
 async fn a_clock_that_was_set_back_far_does_not_forbid_restarts() {
-    let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::NotSent);
+    let disk = Disk::new();
+    let desk = Desk::new(|seen| seen.on_quit = OnQuit::NotSent);
+    let (desk, restarts) = connected(desk, disk.open());
     assert_eq!(restart(&restarts).await, Ended::NotQuit);
     over(&restarts).await;
+    let next = Arc::new(disk.open());
+    desk.connect(&next);
     *desk.set_back.lock().unwrap() = BETWEEN_RESTARTS / 2;
-    assert_eq!(restarts.possible(), Err(Unmet::AskedLately));
+    assert_eq!(next.possible(), Err(Unmet::AskedLately));
     *desk.set_back.lock().unwrap() = BETWEEN_RESTARTS * 24 * 365;
+    assert_eq!(next.possible(), Ok(()));
+
+    // The run of the module that asked Mail knows it better.
+    assert_eq!(restarts.possible(), Err(Unmet::AskedLately));
+    desk.pass(BETWEEN_RESTARTS);
     assert_eq!(restarts.possible(), Ok(()));
 }
 
 #[tokio::test]
+async fn setting_the_clock_does_not_shorten_the_hour_while_the_module_runs() {
+    let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::NotSent);
+    assert_eq!(restart(&restarts).await, Ended::NotQuit);
+    over(&restarts).await;
+    desk.pass(BETWEEN_RESTARTS - SECOND);
+    for clock in [&desk.set_ahead, &desk.set_back] {
+        *clock.lock().unwrap() = BETWEEN_RESTARTS * 5;
+        assert_eq!(restarts.possible(), Err(Unmet::AskedLately));
+        assert_eq!(restart(&restarts).await, Ended::NotAllowed);
+        *clock.lock().unwrap() = Duration::ZERO;
+    }
+    assert_eq!(desk.asked_to_quit(), 1);
+    desk.pass(SECOND);
+    assert_eq!(restarts.possible(), Ok(()));
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// The person can only answer Mail's question once they are back, so the ten
+/// minutes begin then.
+#[tokio::test]
 async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
-    let after = |seconds| OnQuit::EndsAfter(Duration::from_secs(seconds));
-    let refuses = |seconds| OnQuit::Refuses(Some(Duration::from_secs(seconds)));
-    for (on_quit, ended, outcome) in [
-        (after(29), Ended::Restarted, "restarted"),
-        (after(31), Ended::NotQuit, "quit_late"),
-        (after(151), Ended::NotQuit, "quit_late"),
-        (after(625), Ended::NotQuit, "quit_late"),
+    let after = OnQuit::EndsAfter;
+    let refuses = |time| OnQuit::Refuses(Some(time));
+    for (on_quit, input_at, ended, outcome) in [
+        (after(29 * SECOND), None, Ended::Restarted, "restarted"),
+        (after(31 * SECOND), None, Ended::NotQuit, "quit_late"),
+        (after(5 * HOUR), None, Ended::NotQuit, "quit_late"),
+        (after(23 * HOUR), None, Ended::NotQuit, "quit_late"),
         // The person comes back and answers Mail's question.
-        (refuses(1), Ended::NotQuit, "quit_late"),
-        (refuses(595), Ended::NotQuit, "quit_late"),
+        (refuses(SECOND), None, Ended::NotQuit, "quit_late"),
+        (
+            refuses(595 * SECOND),
+            Some(SECOND),
+            Ended::NotQuit,
+            "quit_late",
+        ),
+        (
+            refuses(3 * HOUR + 598 * SECOND),
+            Some(3 * HOUR),
+            Ended::NotQuit,
+            "quit_late",
+        ),
     ] {
-        let (desk, restarts) = rig(|seen| seen.on_quit = on_quit);
+        let (desk, restarts) = rig(|seen| {
+            seen.on_quit = on_quit;
+            seen.input_at = input_at;
+        });
         let mut wait = restarts.restart(0);
         let question = wait.questions.as_mut().unwrap().recv().await;
         question.unwrap().send(true).unwrap();
@@ -667,30 +746,131 @@ async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
         assert_eq!(desk.acts().last(), Some(&Act::Opened));
         assert_eq!(restarts.ended_runs(), 1);
     }
-    for on_quit in [
-        after(640),
-        refuses(610),
-        OnQuit::Refuses(None),
-        OnQuit::Stays,
-        OnQuit::NotSent,
+    for (on_quit, input_at, until) in [
+        (after(610 * SECOND), Some(SECOND), 605 * SECOND),
+        (
+            refuses(3 * HOUR + 605 * SECOND),
+            Some(3 * HOUR),
+            3 * HOUR + 602 * SECOND,
+        ),
+        (
+            OnQuit::Refuses(None),
+            Some(3 * HOUR),
+            3 * HOUR + 602 * SECOND,
+        ),
+        // Nobody comes back, or it can't be read whether somebody did.
+        (OnQuit::Refuses(None), None, OWED_FOR + 2 * SECOND),
+        (OnQuit::Stays, None, OWED_FOR + 2 * SECOND),
+        (OnQuit::NotSent, None, Duration::ZERO),
     ] {
-        let (desk, restarts) = rig(|seen| seen.on_quit = on_quit);
+        let (desk, restarts) = rig(|seen| {
+            seen.on_quit = on_quit;
+            seen.input_at = input_at;
+        });
         assert_eq!(restart(&restarts).await, Ended::NotQuit);
         over(&restarts).await;
+        assert!(desk.clock() <= until, "{on_quit:?}: {:?}", desk.clock());
         assert_eq!(desk.row()["outcome"], "not_quit", "{on_quit:?}");
         assert_eq!(desk.asked_to_quit(), 1);
         assert_eq!(*desk.opened.lock().unwrap(), Vec::<PathBuf>::new());
     }
 }
 
-/// A Mail that never got the event isn't watched: if the person closes it, they
-/// want it closed.
+/// The time asleep isn't in the clock that the watch goes by.
 #[tokio::test]
-async fn a_mail_that_was_never_asked_may_be_closed_by_the_person() {
-    let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::NotSent);
+async fn the_watch_ends_after_a_day_even_if_the_computer_slept() {
+    let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::Refuses(None));
+    let slept = Arc::downgrade(&desk);
+    *desk.on_sleep.lock().unwrap() = Some(Box::new(move |clock| {
+        if clock > HOUR {
+            *slept.upgrade().unwrap().set_ahead.lock().unwrap() = OWED_FOR;
+        }
+    }));
     assert_eq!(restart(&restarts).await, Ended::NotQuit);
     over(&restarts).await;
-    assert_eq!(desk.clock(), Duration::ZERO);
+    assert!(desk.clock() < HOUR + 5 * SECOND);
+    assert_eq!(desk.row()["outcome"], "not_quit");
+}
+
+/// A Mail that never got the event isn't watched: if the person closes it, they
+/// want it closed. That includes one that they closed right before the event.
+#[tokio::test]
+async fn a_mail_that_was_never_asked_may_be_closed_by_the_person() {
+    for closed_before in [false, true] {
+        let disk = Disk::new();
+        let desk = Desk::new(|seen| seen.on_quit = OnQuit::NotSent);
+        let desk = desk.with(Arc::default(), move |act, seen| {
+            if closed_before && act == Act::AskedToQuit {
+                seen.process = None;
+            }
+        });
+        let (desk, restarts) = connected(desk, disk.open());
+        assert_eq!(restart(&restarts).await, Ended::NotQuit);
+        over(&restarts).await;
+        assert_eq!(desk.clock(), Duration::ZERO);
+        assert_eq!(*desk.opened.lock().unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(desk.row()["outcome"], "not_quit");
+        assert!(!disk.owed());
+    }
+}
+
+/// Mail said no, and more than an hour later, while its question is still open, it
+/// is asked again. The time stands still from then on.
+async fn asked_again(disk: &Disk, first: OnQuit, second: OnQuit) -> (Arc<Desk>, Arc<MailRestarts>) {
+    let desk = Desk::new(|seen| {
+        seen.on_quit = first;
+        seen.silent_for = Duration::ZERO;
+    });
+    let (desk, restarts) = connected(desk, disk.open());
+    let later = Arc::downgrade(&desk);
+    *desk.on_sleep.lock().unwrap() = Some(Box::new(move |clock| {
+        if clock > HOUR + 60 * SECOND {
+            *later.upgrade().unwrap().stands_still.lock().unwrap() = true;
+        }
+    }));
+    assert_eq!(restart(&restarts).await, Ended::NotQuit);
+    let guard = crate::test_support::HANG_GUARD;
+    let reached = async {
+        while !*desk.stands_still.lock().unwrap() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(guard, reached).await.unwrap();
+    *desk.on_sleep.lock().unwrap() = None;
+    desk.change(|seen| seen.on_quit = second);
+    (desk, restarts)
+}
+
+#[tokio::test]
+async fn of_two_restarts_that_wait_for_the_same_mail_only_the_last_one_opens_it() {
+    let disk = Disk::new();
+    let at_once = OnQuit::EndsAfter(Duration::ZERO);
+    let (desk, restarts) = asked_again(&disk, OnQuit::Refuses(None), at_once).await;
+    assert_eq!(restart(&restarts).await, Ended::Restarted);
+    over(&restarts).await;
+    assert_eq!(desk.asked_to_quit(), 2);
+    assert_eq!(desk.opened.lock().unwrap().len(), 1);
+    assert_eq!(restarts.ended_runs(), 1);
+    let rows = desk.rows.lock().unwrap();
+    let mut outcomes: Vec<_> = rows.iter().map(|row| row["outcome"].clone()).collect();
+    outcomes.sort_by_key(Value::to_string);
+    assert_eq!(outcomes, ["not_quit", "restarted"]);
+    assert!(!disk.owed());
+}
+
+/// The second event never reached Mail, so the first one can still end it.
+#[tokio::test]
+async fn an_event_that_was_not_sent_leaves_what_an_earlier_one_owes() {
+    let disk = Disk::new();
+    let first = OnQuit::Refuses(Some(2 * HOUR));
+    let (desk, restarts) = asked_again(&disk, first, OnQuit::NotSent).await;
+    assert_eq!(restart(&restarts).await, Ended::NotQuit);
+    assert_eq!(desk.asked_to_quit(), 2);
+    assert!(disk.owed());
+    *desk.stands_still.lock().unwrap() = false;
+    over(&restarts).await;
+    assert_eq!(desk.acts().last(), Some(&Act::Opened));
+    assert!(!disk.owed());
 }
 
 #[tokio::test]
@@ -714,6 +894,39 @@ async fn a_mail_that_does_not_open_is_tried_again_and_stays_owed() {
     assert_eq!(desk.acts(), [Act::Opened]);
     assert_eq!(desk.row()["outcome"], "module_stopped");
     assert!(!disk.owed());
+}
+
+/// After the five tries nothing more happens until somebody is there. Then there is
+/// exactly one more try, however long they stay.
+#[tokio::test]
+async fn a_mail_that_did_not_open_is_tried_once_more_when_somebody_is_back() {
+    for (opens_fail, somebody_back, outcomes, tries) in [
+        (5, true, vec!["not_reopened", "reopened_late"], 6),
+        (6, true, vec!["not_reopened"], 6),
+        (5, false, vec!["not_reopened"], 5),
+    ] {
+        let disk = Disk::new();
+        let desk = Arc::new(Desk::new(|seen| seen.opens_fail = opens_fail));
+        let person = Arc::downgrade(&desk);
+        *desk.on_sleep.lock().unwrap() = Some(Box::new(move |clock| {
+            if somebody_back && clock >= 3 * HOUR {
+                let desk = person.upgrade().unwrap();
+                desk.change(|seen| seen.idle = Some(Duration::ZERO));
+            }
+        }));
+        let restarts = Arc::new(disk.open());
+        desk.connect(&restarts);
+        assert_eq!(restart(&restarts).await, Ended::NotReopened);
+        over(&restarts).await;
+        let rows = desk.rows.lock().unwrap();
+        let found: Vec<_> = rows.iter().map(|row| row["outcome"].clone()).collect();
+        assert_eq!(found, outcomes);
+        assert_eq!(desk.opened.lock().unwrap().len(), tries);
+        if outcomes.len() == 2 {
+            assert!(desk.clock() <= 3 * HOUR + 2 * BETWEEN_LOOKS_FOR_ANOTHER);
+        }
+        assert!(!disk.owed());
+    }
 }
 
 /// The person opens Mail and closes it again. It stays closed, also at the next
@@ -752,13 +965,13 @@ async fn nobody_waits_for_a_closed_mail_after_a_day() {
     assert!(!disk.owed());
     assert!(desk.clock() < OWED_FOR + 2 * BETWEEN_LOOKS_FOR_ANOTHER);
 
-    // And at its next start, whether Mail was closed or never asked.
+    // And at its next start, whether Mail was closed or goes on running.
     for (process, outcome) in [
         (None, "not_reopened"),
         (Seen::default().process, "not_quit"),
     ] {
         let disk = Disk::new();
-        disk.stopped_at(Act::AskedToQuit, 1, |_| {}).await;
+        disk.stopped_after_the_event().await;
         assert!(disk.owed());
         let (desk, _) = disk
             .starts_again(OWED_FOR, |seen| seen.process = process)
@@ -811,22 +1024,24 @@ async fn a_mail_that_is_open_but_silent_is_not_called_closed() {
     assert_eq!(desk.row()["away_ms"], 13_000);
 }
 
-/// The module stops right after the event: only the file knows what is owed. The
-/// next start looks for what is left of the time.
+/// The module stops during the event: only the file knows what may be owed, and not
+/// whether Mail got the event. The next start looks for what is left of the time.
 #[tokio::test]
 async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
     // When Mail ends, and when the module starts again, both counted from the
     // event.
-    for (ends, starts, opens) in [
-        (0, 5, true),
-        (20, 5, true),
-        (40, 5, true),
-        (300, 200, true),
-        (620, 200, true),
-        (640, 200, false),
-        // The time is over at the start. A Mail that has ended is still opened.
-        (900, 700, false),
-        (690, 700, true),
+    for (ends, starts, outcome) in [
+        (0, 5, "module_stopped"),
+        (20, 5, "module_stopped"),
+        (40, 5, "module_stopped"),
+        (300, 200, "module_stopped"),
+        (620, 200, "module_stopped"),
+        (640, 200, "not_quit"),
+        // The time is over at the start. Nobody knows when Mail ended, and the
+        // person may have closed it.
+        (900, 700, "not_quit"),
+        (690, 700, "not_reopened"),
+        (0, 700, "not_reopened"),
     ] {
         let disk = Disk::new();
         disk.stopped_at(Act::AskedToQuit, 1, |_| {}).await;
@@ -835,19 +1050,16 @@ async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
         let (desk, next) = disk
             .starts_again(Duration::from_secs(starts), |seen| {
                 seen.ends_at = Some(ends);
+                // The person was there all the time.
+                seen.idle = Some(Duration::ZERO);
             })
             .await;
         assert!(!disk.owed());
         assert_eq!(desk.asked_to_quit(), 0);
-        let opened = desk.opened.lock().unwrap().clone();
-        if opens {
-            assert_eq!(opened, [Path::new(APP)], "{ends:?} {starts}");
-            assert_eq!(desk.row()["outcome"], "module_stopped");
-        } else {
-            // It was never asked, or it said no.
-            assert_eq!(opened, Vec::<PathBuf>::new(), "{ends:?} {starts}");
-            assert_eq!(desk.row()["outcome"], "not_quit");
-        }
+        let opened = desk.opened.lock().unwrap().len();
+        let opens = outcome == "module_stopped";
+        assert_eq!(opened, usize::from(opens), "{ends:?} {starts}");
+        assert_eq!(desk.row()["outcome"], outcome, "{ends:?} {starts}");
 
         // The hour goes on, too.
         desk.change(|seen| *seen = Seen::default());
@@ -855,6 +1067,46 @@ async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
         assert_eq!(next.possible(), Err(Unmet::AskedLately));
         desk.pass(SECOND);
         assert_eq!(next.possible(), Ok(()));
+    }
+}
+
+/// The module stops after the event: Mail got it, so it is opened again whenever it
+/// ended, and watched as if the module had gone on.
+#[tokio::test]
+async fn the_next_start_knows_that_mail_was_asked_and_waits_for_the_person() {
+    for (ends, starts, input_at, outcome) in [
+        (640 * SECOND, 200 * SECOND, None, "module_stopped"),
+        (5 * HOUR, 200 * SECOND, None, "module_stopped"),
+        (3 * HOUR, 5 * HOUR, None, "module_stopped"),
+        (
+            HOUR + 598 * SECOND,
+            200 * SECOND,
+            Some(HOUR),
+            "module_stopped",
+        ),
+        (HOUR + 605 * SECOND, 200 * SECOND, Some(HOUR), "not_quit"),
+        // The person was there before the module started.
+        (
+            HOUR + 598 * SECOND,
+            HOUR + 300 * SECOND,
+            Some(HOUR),
+            "module_stopped",
+        ),
+        (3 * HOUR, 2 * HOUR, Some(HOUR), "not_quit"),
+    ] {
+        let disk = Disk::new();
+        disk.stopped_after_the_event().await;
+        assert!(disk.owed());
+        let (desk, _) = disk
+            .starts_again(starts, |seen| {
+                seen.ends_at = Some(ends);
+                seen.input_at = input_at;
+            })
+            .await;
+        assert_eq!(desk.row()["outcome"], outcome, "{ends:?} {starts:?}");
+        let opened = desk.opened.lock().unwrap().len();
+        assert_eq!(opened, usize::from(outcome == "module_stopped"));
+        assert!(!disk.owed());
     }
 }
 

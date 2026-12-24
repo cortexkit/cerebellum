@@ -28,6 +28,7 @@ use cerebellum_ability::{
 use subc_protocol::call_mode::CallMode;
 
 mod guide;
+mod list_samples;
 mod notice;
 #[cfg(mail_address_reviewed)]
 mod reply;
