@@ -113,6 +113,18 @@ const ALLOWED_ROUTES: &[(&str, &str, usize, &str)] = &[
         1,
         "asks System Events to bring the browser it launched to the front",
     ),
+    (
+        "crates/cerebellum/src/computer_grants/shared_runtimes.rs",
+        "osascript",
+        1,
+        "names it as a program that no lasting permission may cover, and never starts it",
+    ),
+    (
+        "crates/cerebellum/src/computer_grants/tests/terminal_apps.rs",
+        "osascript",
+        1,
+        "the test of that rule",
+    ),
 ];
 
 fn workspace() -> &'static Path {

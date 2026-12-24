@@ -22,6 +22,23 @@ fn readings(state: PermissionLiveness) -> PermissionLivenessReport {
     )
 }
 
+#[test]
+fn a_refusal_names_the_program_as_macos_lists_it() {
+    let home = "/Users/ada/.local/share/cortexkit";
+    for (program, name) in [
+        (
+            "apps/cerebellum/Browser and Computer Use.app/Contents/MacOS/ck-cerebellum",
+            "Browser and Computer Use",
+        ),
+        ("bin/ck-cerebellum", "ck-cerebellum"),
+        ("Contents/MacOS/ck-cerebellum", "ck-cerebellum"),
+        ("Tools.app/ck-cerebellum", "ck-cerebellum"),
+    ] {
+        let program = std::path::PathBuf::from(format!("{home}/{program}"));
+        assert_eq!(super::permissions::listed_name(&program), name);
+    }
+}
+
 fn context(state: PermissionLiveness) -> CapabilityAdvertisementContext {
     let pin = Some("fixture-review-v1".to_string());
     let digest = Some(COMPUTER_ACTION_VOCABULARY_SHA256.to_string());
@@ -438,26 +455,6 @@ mod wire {
             if action == "type" || action == "keys" {
                 assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
             }
-        }
-    }
-
-    #[test]
-    fn a_refusal_names_the_program_as_macos_lists_it() {
-        let home = "/Users/ada/.local/share/cortexkit";
-        for (program, name) in [
-            (
-                "apps/cerebellum/Browser and Computer Use.app/Contents/MacOS/ck-cerebellum",
-                "Browser and Computer Use",
-            ),
-            ("bin/ck-cerebellum", "ck-cerebellum"),
-            ("Contents/MacOS/ck-cerebellum", "ck-cerebellum"),
-            ("Tools.app/ck-cerebellum", "ck-cerebellum"),
-        ] {
-            let program = std::path::PathBuf::from(format!("{home}/{program}"));
-            assert_eq!(
-                crate::computer_capability::permissions::listed_name(&program),
-                name
-            );
         }
     }
 
