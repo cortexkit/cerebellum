@@ -600,10 +600,17 @@ pub trait AppCode: Send + Sync {
     }
 
     /// A name of the verified program, for an identity that doesn't say by
-    /// itself which app it is: on Linux and macOS the name of its file, on
-    /// Windows the original file name that it states. `None` if it has none.
+    /// itself which app it is: on Linux the name of its file, on Windows the
+    /// original file name that it states. `None` if it has none.
     fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
         Ok(None)
+    }
+
+    /// Whether the running program has a console window. What is typed there goes
+    /// to whatever runs in it, which can be a shell. Only Windows counts such a
+    /// window as one of the program's own.
+    fn has_console_window(&self) -> bool {
+        false
     }
 
     /// The exact running process an approval can cover when it cannot outlive
@@ -724,10 +731,8 @@ impl GrantNeed {
     fn is_shared_runtime(&self) -> bool {
         match self {
             Self::App {
-                bundle_identity,
-                code,
-                ..
-            } => shared_runtimes::is_shared_runtime(bundle_identity, code.as_ref()),
+                bundle_identity, ..
+            } => shared_runtimes::names_shared_runtime(bundle_identity),
             Self::Takeover => false,
         }
     }

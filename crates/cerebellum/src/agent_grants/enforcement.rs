@@ -11,7 +11,7 @@ use crate::browser_standing_grants::{
     domain_covers, origin_is_public, WallClock, MAX_ALL_SITES_LEVEL,
 };
 use crate::computer_grants::{
-    shared_runtimes::is_shared_runtime, terminal_apps::is_terminal, AppCode, GrantNeed,
+    shared_runtimes::names_shared_runtime, terminal_apps::is_terminal, AppCode, GrantNeed,
 };
 
 #[cfg(any(windows, test))]
@@ -112,7 +112,7 @@ impl GrantDemand {
                         // runs in a runtime, so it covers one.
                         is_terminal(bundle, code.as_ref())
                             || (row.subject != GrantSubject::WholeComputer
-                                && is_shared_runtime(bundle, code.as_ref()))
+                                && names_shared_runtime(bundle))
                     })
             }
             Self::Takeover => {

@@ -532,6 +532,9 @@ fn verified_basename_blocks_proxy_interpreter_and_operator_images() {
         "/usr/bin/cjs-console",
         "/usr/bin/pypy3",
         "/usr/bin/pypy3.12",
+        "/usr/bin/zenity",
+        "/usr/bin/kdialog",
+        "/usr/bin/yad",
     ] {
         assert_eq!(check_basename(Path::new(path)), Err(InterpreterHostedImage));
     }

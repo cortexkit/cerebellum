@@ -126,6 +126,9 @@ fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
         "com.codeweavers.CrossOver.wineloader",
         "org.xquartz.X11",
         "com.apple.osascript",
+        "com.tcltk.wish",
+        // Each maker of Java chooses how its launcher's identifier starts.
+        "com.azul.zulu.java",
     ] {
         let need = need(runtime);
         let offered = offered(&grants, &caller, &need);
@@ -257,44 +260,25 @@ async fn an_old_lasting_yes_for_a_shared_runtime_ends_and_the_next_use_asks() {
     assert!(grants.holds(&consent.caller, &need(PYTHON)));
 }
 
-/// Each maker of a Java runtime sets how its launcher's identifier starts.
+/// A copy of the launcher under another name keeps its identifier, so the name of
+/// the file isn't asked. An identifier that only looks alike is an ordinary app's.
 #[test]
-fn a_java_launcher_is_known_by_the_end_of_its_identifier_and_its_file_name() {
-    struct Launcher(Option<&'static str>);
-    impl AppCode for Launcher {
-        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
-            SignedByFixtureTeam.identity()
-        }
-        fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
-            SignedByFixtureTeam.satisfies(requirement)
-        }
-        fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
-            let name = self.0.ok_or_else(|| AppIdentityUnreadable::Failed {
-                detail: "the program exited".into(),
-            })?;
-            Ok(Some(name.into()))
-        }
-    }
-    for (identity, file, shared) in [
-        ("com.azul.zulu.java", Some("java"), true),
-        ("com.azul.zulu.java", None, true),
-        ("com.example.java", Some("Java Editor"), false),
-        ("com.example.javascript", Some("java"), false),
+fn a_java_launcher_is_known_by_the_end_of_its_identifier() {
+    let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
+    for (identity, shared) in [
+        ("com.azul.zulu.java", true),
+        ("com.jetbrains.jbr.JAVA", true),
+        ("com.example.javascript", false),
+        ("com.example.java.editor", false),
     ] {
-        let case = format!("{identity} {file:?}");
-        let need = GrantNeed::App {
-            bundle_identity: identity.into(),
-            display_name: "java".into(),
-            code: Arc::new(Launcher(file)),
-        };
-        let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
+        let need = need(identity);
         let choices = offered(&grants(), &caller, &need);
-        assert_eq!(!choices.contains(&ALLOW_ALWAYS), shared, "{case}");
+        assert_eq!(!choices.contains(&ALLOW_ALWAYS), shared, "{identity}");
         let (old, _) = saved(vec![row("old", GrantSubject::App(identity.into()), false)]);
-        assert_eq!(!old.holds(&caller, &need), shared, "{case}");
+        assert_eq!(!old.holds(&caller, &need), shared, "{identity}");
         // Its card is an ordinary one, without a word about the signature.
         let asked = matches!(old.standing(&caller, &need, false), Standing::Unasked);
-        assert_eq!(asked, shared, "{case}");
+        assert_eq!(asked, shared, "{identity}");
     }
 }
 

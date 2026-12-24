@@ -88,6 +88,20 @@ pub fn window_routing_facts(number: u32) -> io::Result<WindowRoutingFacts> {
     read_window_facts(number, |_| ()).map(|(routing, ())| routing)
 }
 
+/// The classes of the windows that Windows opens for a console program. Each one
+/// counts as a window of the program that runs in it. The second one is never
+/// seen: it stands in for the first while Windows Terminal shows the program.
+const CONSOLE_CLASSES: [&str; 2] = ["ConsoleWindowClass", "PseudoConsoleWindow"];
+
+/// Whether one of the process's windows is a console window.
+pub fn has_console_window(pid: u32) -> io::Result<bool> {
+    // A window that closes during the search is passed over.
+    Ok(desktop_window_numbers()?.into_iter().any(|window| {
+        window_routing_facts(window)
+            .is_ok_and(|facts| facts.pid == pid && CONSOLE_CLASSES.contains(&facts.class.as_str()))
+    }))
+}
+
 fn read_window_facts<T>(
     number: u32,
     read_extra: impl FnOnce(HWND) -> T,

@@ -665,6 +665,10 @@ pub fn basename_kind(path: &Path) -> BasenameKind {
             | "wine64"
             | "wine-preloader"
             | "wine64-preloader"
+            // They show the questions of any script that starts them.
+            | "zenity"
+            | "kdialog"
+            | "yad"
     ) || prefix(&[
         "python", "perl", "ruby", "gjs", "ld-linux", "electron", "lua", "tclsh", "wish", "php",
         "guile", "pypy",
