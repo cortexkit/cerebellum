@@ -355,6 +355,7 @@ fn check_reviewed_readers_commit(
     let commit = reviewed_ancestor(sha)?;
     let paths = reviewed_pathspecs();
     let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    check_index(&paths, "reader")?;
     check_reviewed_paths(&commit, &paths, "reader")?;
     check_reviewed_release_script(
         &commit,

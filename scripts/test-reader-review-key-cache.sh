@@ -356,11 +356,18 @@ ln -s "$scratch/paired-script" "$release_script"
 expect_refused 'release script replaced with a symlink to the same bytes' 'its mode or type changed' paired_build
 git restore -- "$release_script"
 
+# Git's status and diff say nothing about a changed file with one of these flags.
+# Only the picture review covers the second file.
 for flag in assume-unchanged skip-worktree; do
-  git update-index --"$flag" "$release_script"
-  expect_refused "release script marked $flag" \
-    'picture-text index has entries Git cannot treat as ordinary tracked files' paired_build
-  git update-index --"no-$flag" "$release_script"
+  for marked in "reader $identity" 'picture-text scripts/fast-gate.sh'; do
+    file=${marked#* }
+    git update-index --"$flag" "$file"
+    printf '\n// hidden edit\n' >> "$file"
+    expect_refused "$file marked $flag" \
+      "${marked%% *} index has entries Git cannot treat as ordinary tracked files" paired_build
+    git update-index --"no-$flag" "$file"
+    git restore -- "$file"
+  done
 done
 paired_build
 
@@ -445,7 +452,6 @@ git restore -- "$release_script"
 address_build
 
 mail_source=crates/cerebellum-macos/src/apple_mail/native.rs
-# Git's status and diff say nothing about a changed file with one of these flags.
 for flag in assume-unchanged skip-worktree; do
   git update-index --"$flag" "$mail_source"
   printf '\n// hidden edit\n' >> "$mail_source"
