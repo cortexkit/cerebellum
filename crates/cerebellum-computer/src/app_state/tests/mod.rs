@@ -493,6 +493,45 @@ fn a_text_filter_cannot_confirm_a_withheld_value() {
     assert!(withheld.contains("Password"));
 }
 
+/// The application didn't say whether a text field is a password field. The line
+/// says that there is a value, and nothing shows it: not the changes between two
+/// reads and not a filter either.
+#[test]
+fn a_field_that_may_be_a_password_field_withholds_its_value() {
+    let sessions = AppStateSessions::new();
+    let mut field = RawElement::fixture(7, "AXTextField").titled("Name");
+    field.value_description = Some("SECRET_SENTINEL".into());
+    field.value = ElementValue::Withheld;
+    let withheld = read(&sessions, &state(vec![field.clone()]));
+    let tree = tree_of(&withheld);
+    assert!(
+        tree.ends_with(" text field Name, Value: [value withheld]\n"),
+        "{tree}"
+    );
+    assert!(!tree.contains("secure"), "{tree}");
+    let probe = StateRequest {
+        text: Some("secret_sentinel"),
+        ..Default::default()
+    };
+    assert_eq!(rendered(&withheld, &probe), "");
+
+    // The next read gets its answer: an ordinary field.
+    let mut answered = field.clone();
+    answered.value_description = None;
+    answered.value = ElementValue::Text("draft".into());
+    let shown = read(&sessions, &state(vec![answered]));
+    let changes = super::render::render_diff(&shown.roots, &shown.diff, None).text;
+    assert!(changes.contains("Value: draft"), "{changes}");
+
+    let again = read(&sessions, &state(vec![field]));
+    let changes = super::render::render_diff(&again.roots, &again.diff, None).text;
+    assert!(changes.contains("Value: [value withheld]"), "{changes}");
+    assert!(
+        !changes.contains("draft") && !changes.contains("SECRET_SENTINEL"),
+        "{changes}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Session-ending menu items
 // ---------------------------------------------------------------------------
