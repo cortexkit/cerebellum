@@ -6,23 +6,23 @@ use std::sync::Arc;
 
 use crate::agent_grants::{AgentGrants, GrantHolder};
 
-#[derive(Clone)]
-pub(crate) struct OnceUse {
+struct Answer {
     holder: GrantHolder,
     /// Knows which agents no longer exist.
     agents: Arc<AgentGrants>,
 }
 
+#[derive(Clone)]
+pub(crate) struct OnceUse(Arc<Answer>);
+
 impl OnceUse {
     pub(super) fn new(holder: GrantHolder, agents: &Arc<AgentGrants>) -> Self {
-        Self {
-            holder,
-            agents: Arc::clone(agents),
-        }
+        let agents = Arc::clone(agents);
+        Self(Arc::new(Answer { holder, agents }))
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        !self.agents.has_ended(self.holder.agent_id())
+        !self.0.agents.has_ended(self.0.holder.agent_id())
     }
 }
 
@@ -30,14 +30,14 @@ impl std::fmt::Debug for OnceUse {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("OnceUse")
-            .field("holder", &self.holder)
+            .field("holder", &self.0.holder)
             .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for OnceUse {
     fn eq(&self, other: &Self) -> bool {
-        self.holder == other.holder && Arc::ptr_eq(&self.agents, &other.agents)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
