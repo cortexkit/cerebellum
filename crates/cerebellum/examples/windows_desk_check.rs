@@ -14,6 +14,10 @@
 //! way. Keys that a program inside the machine sends don't count. Windows must
 //! still put Edge in front by itself for the Edge row.
 //!
+//! The last typing rows open three pages of their own in Edge, one after the
+//! other, from files and with a new profile each. The fixture hands the front to
+//! Edge, so a run with `--front-by-keys` can ask for the keys again before each.
+//!
 //! In the guest (e.g. through `prlctl exec`), run
 //! `powershell -NoProfile -File windows-desk-run.ps1 -Binary C:\staging\windows_desk_check.exe -Approved`.
 //! The runner starts the probe unelevated as the console user and returns the

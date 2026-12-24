@@ -478,6 +478,21 @@ const COMMAND_SHIFT: SyntheticKeyModifiers = modifiers(true, false, false, true)
 const CONTROL_OPTION: SyntheticKeyModifiers = modifiers(false, true, true, false);
 const COMMAND_CONTROL_SHIFT: SyntheticKeyModifiers = modifiers(true, true, false, true);
 
+const fn windows(
+    chord: &'static [&'static str],
+    modifiers: SyntheticKeyModifiers,
+    key: SyntheticKey,
+    action: &'static str,
+) -> SystemWideChord {
+    SystemWideChord {
+        platform: BlockedChordPlatform::Windows,
+        chord,
+        modifiers,
+        key,
+        action,
+    }
+}
+
 const fn macos(
     chord: &'static [&'static str],
     modifiers: SyntheticKeyModifiers,
@@ -514,7 +529,12 @@ const fn macos(
 /// module cannot name (the media, brightness, Mission Control, Launchpad and
 /// Fn keys) cannot be requested, so they are not listed.
 ///
-/// Windows has no list here yet.
+/// On Windows only the shortcuts of the system itself are listed: the window
+/// menu, and the two that switch the input method. The system also takes those
+/// with Win, Alt+Tab, Alt+Esc and Ctrl+Esc, which [`windows_app_chord_supported`]
+/// refuses. Any other shortcut can belong to a program that registered it, and
+/// which programs do differs between computers, so that is asked; see
+/// [`windows_chord_leaves_app`].
 pub const SYSTEM_WIDE_CHORDS: &[SystemWideChord] = &[
     // Keyboard Shortcuts > Spotlight.
     macos(
@@ -688,6 +708,24 @@ pub const SYSTEM_WIDE_CHORDS: &[SystemWideChord] = &[
         SyntheticKey::F5,
         "Show Accessibility controls",
     ),
+    windows(
+        &["option", "space"],
+        modifiers(false, false, true, false),
+        SyntheticKey::Space,
+        "Open the window menu",
+    ),
+    windows(
+        &["control", "space"],
+        CONTROL,
+        SyntheticKey::Space,
+        "Turn the input method on or off",
+    ),
+    windows(
+        &["shift", "space"],
+        modifiers(false, false, false, true),
+        SyntheticKey::Space,
+        "Switch the width of the input method",
+    ),
 ];
 
 /// The system-wide chord that exactly matches this platform and input:
@@ -700,6 +738,25 @@ pub fn system_wide_chord(
     SYSTEM_WIDE_CHORDS.iter().find(|chord| {
         chord.platform == platform && chord.modifiers == modifiers && chord.key == key
     })
+}
+
+/// Whether a chord acts outside the app that is in front on Windows.
+///
+/// Windows gives a shortcut that a program registered to that program, whatever
+/// window is in front: a launcher opens, or a recording starts. `is_free` asks
+/// Windows whether nobody has registered these keys; an answer that can't be
+/// read counts as taken. A program that watches the keyboard itself, without
+/// registering anything, can't be found this way.
+///
+/// A key without a modifier is the app's own input, like a letter or an arrow,
+/// and isn't asked about.
+pub fn windows_chord_leaves_app(
+    modifiers: SyntheticKeyModifiers,
+    key: SyntheticKey,
+    is_free: impl FnOnce() -> bool,
+) -> bool {
+    system_wide_chord(modifiers, key, BlockedChordPlatform::Windows).is_some()
+        || (modifiers != SyntheticKeyModifiers::NONE && !is_free())
 }
 
 #[cfg(test)]
@@ -992,6 +1049,25 @@ mod tests {
                 "{} is refused by the floor already; list it in one place only",
                 chord.action
             );
+        }
+    }
+
+    #[test]
+    fn windows_system_shortcuts_and_registered_ones_leave_the_app() {
+        use SyntheticKey::{LeftArrow, Space, A, F9, T};
+        let alt = modifiers(false, false, true, false);
+        let shift = modifiers(false, false, false, true);
+        let unasked = || -> bool { panic!("this chord needs no question") };
+        for modifiers in [alt, CONTROL, shift] {
+            assert!(system_wide_chord(modifiers, Space, BlockedChordPlatform::Windows).is_some());
+            assert!(windows_chord_leaves_app(modifiers, Space, unasked));
+        }
+        for key in [A, LeftArrow, Space, F9] {
+            assert!(!windows_chord_leaves_app(NO_MODIFIER, key, unasked));
+        }
+        for (modifiers, key) in [(alt, F9), (CONTROL_OPTION, T), (CONTROL_OPTION, Space)] {
+            assert!(windows_chord_leaves_app(modifiers, key, || false));
+            assert!(!windows_chord_leaves_app(modifiers, key, || true));
         }
     }
 

@@ -4,7 +4,7 @@ use super::{desktop_safe, foreground_safe, now_ms, Binding, NativeObserver};
 use crate::app_state::source::ElementHandle;
 use crate::dispatch::{CutoffGate, UnitPosted};
 use crate::platform::blocked_chord::{
-    blocked_chord, windows_app_chord_supported, BlockedChordPlatform,
+    blocked_chord, windows_app_chord_supported, windows_chord_leaves_app, BlockedChordPlatform,
 };
 use crate::platform::process_event::{
     HeldStateDisposition, ProcessEventRefusal, SequencePostFailure,
@@ -20,7 +20,8 @@ use crate::platform::windows::person_input::{
 };
 use crate::platform::{BookedRelease, DriverError, IdleReading};
 use cerebellum_windows::{
-    async_key_down, post_input, raw_input_key_down, raw_input_unlock_without_press, RawInputPost,
+    async_key_down, post_input, raw_input_key_down, raw_input_unlock_without_press, HotKey,
+    RawInputPost,
 };
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
@@ -29,6 +30,9 @@ use unicode_segmentation::UnicodeSegmentation;
 // An unreviewed build must not advertise these rows.
 pub(super) const WINDOWS_PIECE_MAX_UTF16: usize = 32;
 pub(super) const WINDOWS_CARET_READ_MAX_UTF16: u32 = 4096;
+/// Why a shortcut isn't sent that a program has registered since it was allowed
+/// as one that stays inside the app.
+pub const SHORTCUT_LEAVES_APP: &str = "modifier_chord_needs_foreground";
 /// How long Windows may take to count our own keys as up.
 const RELEASE_WAIT: Duration = Duration::from_millis(50);
 /// The virtual key that Windows reports for typed Unicode text.
@@ -78,11 +82,26 @@ fn vk(key: u16, up: bool, extended: bool) -> RawInputPost {
     RawInputPost::VirtualKey { key, up, extended }
 }
 
+/// `\r\n` is one line break, and so is either character alone. Windows sends
+/// each of them as the Return key.
+const LINE_BREAK: [char; 2] = ['\n', '\r'];
+
+/// Whether `text` holds nothing but characters that can be typed as text.
+///
+/// An app can act on a control character instead of entering it: a plain
+/// Windows field takes 0x16 as a paste. A Tab and a line break are the two that
+/// a person types into a field as well.
+pub fn text_typable(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && c != '\t' && !LINE_BREAK.contains(&c))
+}
+
 fn text_piece(text: &str) -> Piece {
-    let newline = text.ends_with('\n');
+    let newline = text.ends_with(LINE_BREAK);
     let body = text
         .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
+        .or_else(|| text.strip_suffix(LINE_BREAK))
         .unwrap_or(text);
     let mut events: Vec<_> = body
         .encode_utf16()
@@ -107,6 +126,9 @@ fn text_piece(text: &str) -> Piece {
 }
 
 fn split_text(text: &str) -> Result<Vec<Piece>, &'static str> {
+    if !text_typable(text) {
+        return Err("character_not_typable");
+    }
     let mut pieces = Vec::new();
     let mut start = 0;
     let mut units = 0;
@@ -122,9 +144,10 @@ fn split_text(text: &str) -> Result<Vec<Piece>, &'static str> {
         }
         units += length;
         // An app can take a Tab as a move to its next field, which may be a
-        // password field. The focus is read before each piece, so nothing that
-        // follows the Tab is sent before the field was looked at again.
-        if grapheme.ends_with(['\n', '\t']) {
+        // password field, and Return can do the same or open a dialog. The
+        // focus is read before each piece, so nothing that follows them is sent
+        // before the field was looked at again.
+        if grapheme.ends_with(['\n', '\r', '\t']) {
             let end = index + grapheme.len();
             pieces.push(text_piece(&text[start..end]));
             start = end;
@@ -243,6 +266,44 @@ pub fn chord_supported(key: SyntheticKey, modifiers: SyntheticKeyModifiers) -> b
     blocked_chord(modifiers, key, BlockedChordPlatform::Windows).is_none()
         && windows_app_chord_supported(modifiers, key, false)
         && key_code(key).is_some()
+}
+
+/// Whether this chord acts outside the app that is in front, so that the app's
+/// own permission doesn't cover it. Asks Windows again on every call.
+pub fn chord_leaves_app(key: SyntheticKey, modifiers: SyntheticKeyModifiers) -> bool {
+    windows_chord_leaves_app(modifiers, key, || {
+        let Some(hot_key) = chord_events(key, modifiers).as_deref().and_then(hot_key) else {
+            return false;
+        };
+        let reading = cerebellum_windows::try_hot_key(hot_key);
+        cerebellum_windows::desk_note!("input_chord.registered", "{hot_key:?} free={reading:?}");
+        // 1409 says that a program has it. With any other error it isn't known,
+        // which is no reason to send it.
+        reading.is_ok()
+    })
+}
+
+/// The shortcut that Windows would see in these events.
+fn hot_key(events: &[RawInputPost]) -> Option<HotKey> {
+    let mut hot_key = HotKey {
+        key: 0,
+        control: false,
+        alt: false,
+        shift: false,
+    };
+    for event in events {
+        match *event {
+            RawInputPost::VirtualKey { key, up: false, .. } => match key {
+                0xA2 => hot_key.control = true,
+                0xA4 => hot_key.alt = true,
+                0xA0 => hot_key.shift = true,
+                _ => hot_key.key = key,
+            },
+            RawInputPost::VirtualKey { up: true, .. } => {}
+            _ => return None,
+        }
+    }
+    (hot_key.key != 0).then_some(hot_key)
 }
 
 fn chord_piece(
@@ -569,7 +630,14 @@ impl Input {
         self.sequence
             .as_mut()
             .ok_or_else(|| failure("focus_unreadable"))?
-            .deliver(index, target, observer, bound)
+            .deliver(
+                index,
+                &NativeDesk {
+                    target,
+                    observer,
+                    bound,
+                },
+            )
     }
 }
 
@@ -680,11 +748,10 @@ impl FrontedApp for InFront<'_> {
 impl Sequence {
     fn read_same_focus(
         &self,
-        target: &Binding,
+        desk: &impl PieceDesk,
         text: bool,
-        end: Instant,
     ) -> Result<InputFocus, &'static str> {
-        let focus = read_focus(target, text, end)?;
+        let focus = desk.read_focus(text)?;
         if !self.focus.element.same_element(focus.element.as_ref()) {
             return Err("focus_changed");
         }
@@ -738,32 +805,146 @@ fn recipient(target: &Binding, deadline: Instant) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// What sending a piece asks of the desk, and what it sends there.
+trait PieceDesk {
+    /// The app is in front, on a desktop that takes input, and has no more
+    /// rights than we have.
+    fn recipient(&self) -> Result<(), &'static str>;
+    /// The focused element, with its caret when `text` is to follow.
+    fn read_focus(&self, text: bool) -> Result<InputFocus, &'static str>;
+    fn person(&self) -> bool;
+    fn touched(&self) -> bool;
+    fn held(&self) -> bool;
+    fn lost(&self) -> bool;
+    fn cancelled(&self) -> bool;
+    /// The time for posting is over.
+    fn late(&self) -> bool;
+    /// Commit the front to a press. False once the front has to end.
+    fn begin_post(&self) -> bool;
+    /// Notice every change of the window in front or of the app's focus from
+    /// here on.
+    fn track_route(&self);
+    fn route_changed(&self) -> bool;
+    fn stop_tracking_route(&self);
+    fn counts(&self) -> (usize, usize);
+    fn post(&self, events: &[RawInputPost]) -> usize;
+    /// Wait until our hooks have seen `posted` events since `before`.
+    fn fence(&self, before: (usize, usize), posted: usize) -> bool;
+    /// Whether our hooks let this key down and not up again.
+    fn holds(&self, key: u8) -> bool;
+    fn holds_any(&self) -> bool;
+    /// Whether Windows counts all of these as up.
+    fn counted_up(&self, keys: &[u8]) -> bool;
+}
+
+struct NativeDesk<'a> {
+    target: &'a Binding,
+    observer: &'a NativeObserver,
+    bound: PostBound<'a>,
+}
+
+impl PieceDesk for NativeDesk<'_> {
+    fn recipient(&self) -> Result<(), &'static str> {
+        recipient(self.target, self.bound.deadline)
+    }
+    fn read_focus(&self, text: bool) -> Result<InputFocus, &'static str> {
+        read_focus(self.target, text, self.bound.end)
+    }
+    fn person(&self) -> bool {
+        self.observer.person()
+    }
+    fn touched(&self) -> bool {
+        self.observer.touched()
+    }
+    fn held(&self) -> bool {
+        self.observer.held()
+    }
+    fn lost(&self) -> bool {
+        self.observer.lost()
+    }
+    fn cancelled(&self) -> bool {
+        (self.bound.cancelled)()
+    }
+    fn late(&self) -> bool {
+        Instant::now() >= self.bound.end
+    }
+    fn begin_post(&self) -> bool {
+        self.bound.cutoff.is_none_or(|gate| gate.begin_post(true))
+    }
+    fn track_route(&self) {
+        self.observer.track_route(self.target.number);
+    }
+    fn route_changed(&self) -> bool {
+        self.observer.route_changed()
+    }
+    fn stop_tracking_route(&self) {
+        self.observer.stop_tracking_route();
+    }
+    fn counts(&self) -> (usize, usize) {
+        self.observer.counts()
+    }
+    fn post(&self, events: &[RawInputPost]) -> usize {
+        self.observer.post(events)
+    }
+    fn fence(&self, before: (usize, usize), posted: usize) -> bool {
+        self.observer.fence(before, posted, self.bound.deadline_ms)
+    }
+    fn holds(&self, key: u8) -> bool {
+        self.observer.automation_held().holds(key)
+    }
+    fn holds_any(&self) -> bool {
+        self.observer.automation_held().any()
+    }
+    fn counted_up(&self, keys: &[u8]) -> bool {
+        let session = SessionKeyboard {
+            end: (Instant::now() + RELEASE_WAIT).min(self.bound.deadline),
+        };
+        release_until_up(&session, keys, |_| false).is_some()
+    }
+}
+
 impl Sequence {
     fn deliver(
         &mut self,
         index: usize,
-        target: &Binding,
-        observer: &NativeObserver,
-        bound: PostBound<'_>,
+        desk: &impl PieceDesk,
     ) -> Result<UnitPosted, SequencePostFailure> {
-        use super::observer::MARKER;
-        let piece = &self.pieces[index];
-        recipient(target, bound.deadline).map_err(failure)?;
-        self.read_same_focus(target, false, bound.end)
-            .map_err(failure)?;
-        if observer.person() {
+        let start = self.last_look(index, desk).inspect_err(|_| {
+            desk.stop_tracking_route();
+        })?;
+        self.send(index, start, desk)
+    }
+
+    /// Everything that has to hold for this piece, ending right before it is
+    /// sent. Returns where the caret is, for text.
+    ///
+    /// The app can move its own focus at any moment, for example from a name to
+    /// a password. So its focus events are followed from before the last look at
+    /// the field, and the last thing asked is whether one came. What can't be
+    /// prevented is a move after that: the piece goes to Windows in one call,
+    /// and letters that are queued by then reach the field that has the focus
+    /// when the app takes them. The hook drops the presses that come after the
+    /// event, and nothing more is sent, so it is at most this one piece.
+    fn last_look(
+        &self,
+        index: usize,
+        desk: &impl PieceDesk,
+    ) -> Result<Option<usize>, SequencePostFailure> {
+        let text = self.pieces[index].text.is_some();
+        desk.recipient().map_err(failure)?;
+        self.read_same_focus(desk, false).map_err(failure)?;
+        if desk.person() {
             return Err(failure("person_active"));
         }
-        if observer.held() {
+        if desk.held() {
             return Err(failure("held_input_unconfirmed"));
         }
-        if observer.lost() {
+        if desk.lost() {
             return Err(failure("observer_lost"));
         }
-        let start = if piece.text.is_some() {
-            let focus = self
-                .read_same_focus(target, true, bound.end)
-                .map_err(failure)?;
+        desk.track_route();
+        let focus = self.read_same_focus(desk, text).map_err(failure)?;
+        let start = if text {
             if index > 0 && focus.caret != self.confirmed_caret.map(|start| (start, 0)) {
                 return Err(failure("caret_changed"));
             }
@@ -774,38 +955,48 @@ impl Sequence {
         } else {
             None
         };
-        let mut events = piece.events.clone();
-        // Inserting the sentinel at the tail of the same SendInput call also
-        // fences a focus/foreground change during routing of that batch.
-        events.push(MARKER);
-        let counts = observer.counts();
-        recipient(target, bound.deadline).map_err(failure)?;
-        if observer.person() || observer.touched() {
+        desk.recipient().map_err(failure)?;
+        if desk.person() || desk.touched() {
             return Err(failure("person_active"));
         }
-        if (bound.cancelled)()
-            || Instant::now() >= bound.end
-            || bound.cutoff.is_some_and(|gate| !gate.begin_post(true))
-        {
+        if desk.cancelled() || desk.late() || !desk.begin_post() {
             return Err(SequencePostFailure {
                 refusal: ProcessEventRefusal::Cancelled,
                 ..failure("cancelled")
             });
         }
-        observer.track_route(target.number);
+        if desk.route_changed() {
+            return Err(failure("focus_changed"));
+        }
+        Ok(start)
+    }
+
+    fn send(
+        &mut self,
+        index: usize,
+        start: Option<usize>,
+        desk: &impl PieceDesk,
+    ) -> Result<UnitPosted, SequencePostFailure> {
+        use super::observer::MARKER;
+        let piece = &self.pieces[index];
+        let mut events = piece.events.clone();
+        // Inserting the sentinel at the tail of the same SendInput call also
+        // fences a focus/foreground change during routing of that batch.
+        events.push(MARKER);
+        let counts = desk.counts();
         let _sending = Instant::now();
-        let sent = observer.post(&events);
+        let sent = desk.post(&events);
         cerebellum_windows::desk_note!(
             "input_piece.sent",
-            "piece={index} events={} accepted={sent} took={:?} echoes_at_return={:?} person={} left={:?}",
+            "piece={index} events={} accepted={sent} took={:?} echoes_at_return={:?} person={} late={}",
             events.len(),
             _sending.elapsed(),
             {
-                let now = observer.counts();
+                let now = desk.counts();
                 (now.0 - counts.0, now.1 - counts.1)
             },
-            observer.person(),
-            bound.end.saturating_duration_since(Instant::now())
+            desk.person(),
+            desk.late()
         );
         let payload = sent.min(piece.events.len());
         let mut fenced_posts = payload;
@@ -816,7 +1007,7 @@ impl Sequence {
         let mut post_releases = |mut ups: Vec<RawInputPost>| {
             let count = ups.len();
             ups.push(MARKER);
-            let posted = observer.post(&ups);
+            let posted = desk.post(&ups);
             releases_sent += posted.min(count);
             (posted.min(count), posted == ups.len())
         };
@@ -825,33 +1016,24 @@ impl Sequence {
             fenced_posts += posted;
             marker_posted = complete;
         }
-        let mut fenced = observer.fence(counts, fenced_posts, bound.deadline_ms) && marker_posted;
+        let mut fenced = desk.fence(counts, fenced_posts) && marker_posted;
         let keys = key_releases(&piece.events);
         let still_held: Vec<_> = keys
             .iter()
-            .filter(|(key, _)| observer.automation_held().holds(*key))
+            .filter(|(key, _)| desk.holds(*key))
             .map(|(_, up)| *up)
             .collect();
         if !still_held.is_empty() {
-            let counts = observer.counts();
+            let counts = desk.counts();
             let (posted, complete) = post_releases(still_held);
-            fenced &= observer.fence(counts, posted, bound.deadline_ms) && complete;
+            fenced &= desk.fence(counts, posted) && complete;
         }
-        let held_state = held_after_batch(
-            payload,
-            fenced,
-            observer.automation_held().any(),
-            releases_sent,
-            || {
-                // Our hook passed every release, but another program's hook
-                // comes after it and could still have kept one back.
-                let keys: Vec<u8> = keys.iter().map(|(key, _)| *key).collect();
-                let session = SessionKeyboard {
-                    end: (Instant::now() + RELEASE_WAIT).min(bound.deadline),
-                };
-                release_until_up(&session, &keys, |_| false).is_some()
-            },
-        );
+        let held_state = held_after_batch(payload, fenced, desk.holds_any(), releases_sent, || {
+            // Our hook passed every release, but another program's hook
+            // comes after it and could still have kept one back.
+            let keys: Vec<u8> = keys.iter().map(|(key, _)| *key).collect();
+            desk.counted_up(&keys)
+        });
         let uncertain = |reason| SequencePostFailure {
             posts_returned: payload as u64,
             held_state,
@@ -861,36 +1043,36 @@ impl Sequence {
             "input_piece.fenced",
             "piece={index} fenced={fenced} all_since_sending={:?} held={held_state:?} route_changed={} person={} lost={}",
             _sending.elapsed(),
-            observer.route_changed(),
-            observer.person(),
-            observer.lost()
+            desk.route_changed(),
+            desk.person(),
+            desk.lost()
         );
         // The person comes first: their input also keeps our echoes from
         // coming, and it is the reason that the reply has to name.
-        let result = if observer.person() {
+        let result = if desk.person() {
             Err(uncertain("person_active"))
         } else if !fenced {
             Err(uncertain("observer_lost"))
         } else if sent != events.len()
             || held_state == HeldStateDisposition::Unknown
-            || observer.route_changed()
-            || recipient(target, bound.deadline).is_err()
+            || desk.route_changed()
+            || desk.recipient().is_err()
         {
             Err(uncertain("piece_uncertain"))
         } else {
-            self.confirm_piece(target, observer, &bound, start, piece.text)
-                .map_err(uncertain)
+            let text = piece.text;
+            self.confirm_piece(desk, start, text).map_err(uncertain)
         };
         cerebellum_windows::desk_note!(
             "input_piece.end",
-            "piece={index} all_since_sending={:?} left={:?} route_changed={} confirmed={} refused={:?}",
+            "piece={index} all_since_sending={:?} late={} route_changed={} confirmed={} refused={:?}",
             _sending.elapsed(),
-            bound.end.saturating_duration_since(Instant::now()),
-            observer.route_changed(),
+            desk.late(),
+            desk.route_changed(),
             self.confirmed,
             result.as_ref().err().map(|failure| &failure.refusal)
         );
-        observer.stop_tracking_route();
+        desk.stop_tracking_route();
         if result.is_err() && payload != 0 {
             self.uncertain = Some(index + 1);
         }
@@ -902,30 +1084,25 @@ impl Sequence {
 
     fn confirm_piece(
         &mut self,
-        target: &Binding,
-        observer: &NativeObserver,
-        bound: &PostBound<'_>,
+        desk: &impl PieceDesk,
         start: Option<usize>,
         text: Option<TextLength>,
     ) -> Result<(), &'static str> {
         loop {
-            if observer.person() {
+            if desk.person() {
                 return Err("person_active");
             }
-            if observer.route_changed() || (bound.cancelled)() || Instant::now() >= bound.end {
+            if desk.route_changed() || desk.cancelled() || desk.late() {
                 return Err("piece_uncertain");
             }
             let track = start.zip(text);
             let focused = self
-                .read_same_focus(target, track.is_some(), bound.end)
+                .read_same_focus(desk, track.is_some())
                 .map_err(|_| "piece_uncertain")?;
-            if observer.route_changed()
-                || recipient(target, bound.deadline).is_err()
-                || Instant::now() >= bound.end
-            {
+            if desk.route_changed() || desk.recipient().is_err() || desk.late() {
                 return Err("piece_uncertain");
             }
-            if observer.person() {
+            if desk.person() {
                 return Err("person_active");
             }
             let Some((start, text)) = track else {
@@ -987,203 +1164,4 @@ fn releases(prefix: &[RawInputPost]) -> Vec<RawInputPost> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grapheme_boundaries_keep_emoji_flags_and_combining_text_whole() {
-        for (cluster, units) in [("👩‍💻", 5), ("🇳🇱", 4), ("e\u{301}", 2)] {
-            let pieces = split_text(&format!("{}{cluster}z", "a".repeat(31))).unwrap();
-            assert_eq!(pieces.len(), 2);
-            assert_eq!(pieces[0].text.unwrap().body, 31);
-            assert_eq!(pieces[1].text.unwrap().body, units + 1);
-            assert_eq!(pieces[1].events.len(), (units + 1) * 2);
-        }
-    }
-
-    #[test]
-    fn overlong_grapheme_refuses_the_entire_text() {
-        let text = format!("already a piece\nx{}", "\u{301}".repeat(32));
-        assert_eq!(split_text(&text).err(), Some("grapheme_too_long"));
-    }
-
-    #[test]
-    fn line_breaks_end_pieces_and_learn_cr_or_crlf() {
-        let pieces = split_text("12\n34\r\n56").unwrap();
-        assert_eq!(pieces.len(), 3);
-        assert!(pieces[0].text.unwrap().newline && pieces[1].text.unwrap().newline);
-        assert!(!pieces[2].text.unwrap().newline);
-        for width in [1, 2] {
-            let text = pieces[1].text.unwrap();
-            assert_eq!(matches_advance(12 + width, 10, text, None), Some(width));
-            assert_eq!(
-                matches_advance(12 + width, 10, text, Some(width)),
-                Some(width)
-            );
-            assert_eq!(matches_advance(15 - width, 10, text, Some(width)), None);
-            assert_eq!(matches_advance(12, 10, text, None), None);
-        }
-    }
-
-    /// An app that shows its focus only on the third look after it came forward.
-    struct SlowApp {
-        start: Instant,
-        at: std::cell::Cell<u64>,
-        shows_focus: bool,
-        reads: std::cell::Cell<usize>,
-    }
-
-    impl SlowApp {
-        fn come_forward(shows_focus: bool) -> Self {
-            Self {
-                start: Instant::now(),
-                at: Default::default(),
-                shows_focus,
-                reads: Default::default(),
-            }
-        }
-
-        /// How a piece finds the focus, and how long it waited for that.
-        fn asked_by(&self, input: &mut Input) -> (Result<(), ProcessEventRefusal>, u64) {
-            let found = input.find_focus(self, self.start + Duration::from_millis(400));
-            (found.map_err(|failure| failure.refusal), self.at.get())
-        }
-    }
-
-    impl FrontedApp for SlowApp {
-        type Reading = InputFocus;
-
-        fn now(&self) -> Instant {
-            self.start + Duration::from_millis(self.at.get())
-        }
-        fn pause(&self) {
-            self.at.set(self.at.get() + 1);
-        }
-        fn undisturbed(&self) -> Result<(), front_focus::Refusal> {
-            Ok(())
-        }
-        fn focus_window(&self) -> Option<u32> {
-            (self.shows_focus && self.at.get() >= 2).then_some(9)
-        }
-        fn read(&self) -> Result<(ElementHandle, InputFocus), &'static str> {
-            self.reads.set(self.reads.get() + 1);
-            let element = crate::app_state::source::RawElement::fixture(1, "AXTextField").handle;
-            let caret = Some((0, 0));
-            Ok((element.clone(), InputFocus { element, caret }))
-        }
-    }
-
-    #[test]
-    fn windows_later_piece_waits_for_the_focus_of_an_app_that_comes_forward_again() {
-        let plan = |text: &str| Plan {
-            pieces: split_text(text).unwrap(),
-            text: true,
-        };
-        let text = "a".repeat(40);
-        let mut input = Input::behind(plan(&text), None);
-        let app = SlowApp::come_forward(true);
-        assert_eq!(app.asked_by(&mut input), (Ok(()), 4));
-        assert_eq!((app.reads.get(), input.sent().is_some()), (1, true));
-
-        // The second piece: the app went back and comes forward once more.
-        let app = SlowApp::come_forward(true);
-        assert_eq!(app.asked_by(&mut input), (Ok(()), 4));
-        assert_eq!(app.reads.get(), 0, "the field is chosen only once");
-        let (found, _) = SlowApp::come_forward(false).asked_by(&mut input);
-        assert_eq!(found, Err(failure("focus_unreadable").refusal));
-
-        // An app that was in front stays there, so nothing cleared its focus.
-        input.comes_forward = false;
-        assert_eq!(
-            SlowApp::come_forward(false).asked_by(&mut input),
-            (Ok(()), 0)
-        );
-    }
-
-    #[test]
-    fn windows_tab_ends_its_piece_so_that_the_field_is_read_again() {
-        let pieces = split_text("user\tsecret\t\tx").unwrap();
-        let bodies: Vec<_> = pieces
-            .iter()
-            .map(|piece| piece.text.unwrap().body)
-            .collect();
-        assert_eq!(bodies, [5, 7, 1, 1]);
-        assert!(pieces.iter().all(|piece| !piece.text.unwrap().newline));
-        assert_eq!(
-            pieces[0].events[8],
-            RawInputPost::Unicode { unit: 9, up: false }
-        );
-    }
-
-    #[test]
-    fn each_key_of_an_action_has_one_release_with_the_code_windows_reports() {
-        let chord = chord_events(
-            SyntheticKey::KeypadEnter,
-            SyntheticKeyModifiers {
-                control: true,
-                ..SyntheticKeyModifiers::NONE
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            key_releases(&chord),
-            [(0x0D, vk(0x0D, true, true)), (0xA2, vk(0xA2, true, false))]
-        );
-        assert_eq!(
-            key_releases(&split_text("ab\n").unwrap()[0].events),
-            [
-                (
-                    VK_PACKET,
-                    RawInputPost::Unicode {
-                        unit: u16::from(b'b'),
-                        up: true
-                    }
-                ),
-                (0x0D, vk(0x0D, true, false)),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_release_is_refused_for_an_action_without_keys() {
-        assert_eq!(
-            release_held(&SyntheticAction::ClickPointer {
-                point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
-            }),
-            Err(DriverError::Unsupported("paired release of held input"))
-        );
-        assert_eq!(
-            release_booked(&SyntheticAction::ClickPointer {
-                point: crate::platform::SyntheticPoint { x: 1.0, y: 1.0 },
-            }),
-            BookedRelease::Unconfirmed
-        );
-    }
-
-    #[test]
-    fn a_short_chord_post_releases_only_its_still_down_prefix() {
-        let chord = chord_piece(
-            SyntheticKey::A,
-            SyntheticKeyModifiers {
-                control: true,
-                shift: true,
-                ..SyntheticKeyModifiers::NONE
-            },
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            releases(&chord.events[..3]),
-            [
-                vk(0x41, true, false),
-                vk(0xA0, true, false),
-                vk(0xA2, true, false),
-            ]
-        );
-        assert_eq!(
-            releases(&chord.events[..4]),
-            [vk(0xA0, true, false), vk(0xA2, true, false)]
-        );
-        assert!(releases(&chord.events).is_empty());
-    }
-}
+mod tests;

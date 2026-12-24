@@ -23,7 +23,7 @@
 use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use cerebellum_computer::app_state::person::SeenMarks;
+use cerebellum_computer::app_state::person::{ActsOn, SeenMarks};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::app_state::source::AppStateSource;
 use cerebellum_computer::audit::{
@@ -1015,6 +1015,9 @@ struct HooksState {
     known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
     #[cfg(windows)]
     input_field: Option<cerebellum_computer::app_state::source::ElementHandle>,
+    /// The call holds the permission for a shortcut that acts outside the app.
+    #[cfg(windows)]
+    system_wide: bool,
 }
 
 /// The hooks a fronted dispatch or read runs its obligation through, shared
@@ -1090,10 +1093,12 @@ impl CellHooks {
         parts: ObligationParts,
         lock: FrontingLock,
         known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
+        system_wide: bool,
     ) -> Self {
         let hooks = Self::new(parts);
         {
             let mut state = hooks.state();
+            state.system_wide = system_wide;
             state.piece_lock = Some(lock);
             state.known_fields = known_fields;
         }
@@ -1301,6 +1306,11 @@ impl FrontedDispatchHooks for CellHooks {
         &self,
     ) -> Option<Vec<cerebellum_computer::app_state::source::ElementHandle>> {
         self.state().known_fields.clone()
+    }
+
+    #[cfg(windows)]
+    fn shortcut_must_stay_in_app(&self) -> bool {
+        !self.state().system_wide
     }
 
     #[cfg(windows)]
@@ -1774,6 +1784,7 @@ where
                         &sessions,
                         &conversation_key,
                         &grant,
+                        ActsOn::NamedElement,
                         input_follows,
                     )?;
                     let mut session = make_driver()
@@ -1901,6 +1912,7 @@ pub(crate) fn target_unchanged_since_seen(
     sessions: &AppStateSessions,
     conversation_key: &str,
     grant: &ProcessGrant,
+    acts_on: ActsOn,
     require_seen: bool,
 ) -> Result<(), PrepareStop> {
     if require_seen && sessions.last_seen(conversation_key, grant).is_none() {
@@ -1911,6 +1923,7 @@ pub(crate) fn target_unchanged_since_seen(
         sessions,
         conversation_key,
         grant,
+        acts_on,
     ) {
         Ok(None) => Ok(()),
         Ok(Some(change)) => Err(PrepareStop {
@@ -2038,6 +2051,15 @@ where
         // not. Both routes still compare any baseline the conversation has.
         let require_seen =
             matches!(&authority, TemporaryFrontAuthority::AppUse) && call.input_follows;
+        // Only Windows reads the focus differently for the two. There typed text
+        // and keys always come with an authority of their own, so what fronts
+        // under plain app use is a press or a picture.
+        let acts_on = match &authority {
+            TemporaryFrontAuthority::AppUse | TemporaryFrontAuthority::AppRead(..) => {
+                ActsOn::NamedElement
+            }
+            _ => ActsOn::Focus,
+        };
         let restore_fallback = !matches!(&authority, TemporaryFrontAuthority::Takeover(_));
         match authority {
             TemporaryFrontAuthority::AppUse => {
@@ -2117,6 +2139,7 @@ where
                 &sessions,
                 &conversation_key,
                 &grant,
+                acts_on,
                 require_seen,
             )
         })
