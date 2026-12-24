@@ -69,15 +69,34 @@ pub struct SeenMarks {
     pub at: Instant,
 }
 
+/// What the action that is checked sends its input to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActsOn {
+    /// An element the action names, as a press or a write does.
+    NamedElement,
+    /// Whatever has the focus, as typed text and keys do.
+    Focus,
+}
+
 impl SeenMarks {
-    /// Read the application's focused element and focused window now.
+    /// Read the application's focused element and focused window now, to show
+    /// them or to compare them before an action that names its element.
     pub fn read(source: &dyn AppStateSource, target: &ProcessGrant) -> Self {
+        Self::read_for(source, target, ActsOn::NamedElement)
+    }
+
+    /// The same for an action on `acts_on`. Input to the focus is compared by
+    /// the strict reading of it, which has no window standing in for a field.
+    pub fn read_for(source: &dyn AppStateSource, target: &ProcessGrant, acts_on: ActsOn) -> Self {
         // Start hardware observation before establishing the read baseline.
         // Its coverage timestamp is checked again before a frontmost action.
         let _ = source.hardware_input(target);
         let at = Instant::now();
         Self {
-            focused: Reading::from_result(source.focused_element(target)),
+            focused: Reading::from_result(match acts_on {
+                ActsOn::NamedElement => source.focused_element_or_window(target),
+                ActsOn::Focus => source.focused_element(target),
+            }),
             window: Reading::from_result(source.focused_window(target)),
             windows: source.visible_window_numbers(target).map_or(
                 Reading::Unreadable,
@@ -304,6 +323,49 @@ pub fn last_input_instant(source: &dyn AppStateSource) -> Option<Instant> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app whose focused field can't be proven, only the window around it.
+    struct UnprovenField;
+
+    impl AppStateSource for UnprovenField {
+        fn read_app_state(
+            &self,
+            _: &ProcessGrant,
+            _: super::super::source::ReadBounds,
+        ) -> Result<super::super::source::RawAppState, super::super::source::AppStateReadError>
+        {
+            unreachable!("marks need no tree")
+        }
+        fn focused_element(
+            &self,
+            _: &ProcessGrant,
+        ) -> Result<Option<ElementHandle>, super::super::source::ElementActionError> {
+            Err(super::super::source::ElementActionError::Failed)
+        }
+        fn focused_element_or_window(
+            &self,
+            _: &ProcessGrant,
+        ) -> Result<Option<ElementHandle>, super::super::source::ElementActionError> {
+            Ok(Some(
+                super::super::source::RawElement::fixture(1, "AXWindow").handle,
+            ))
+        }
+    }
+
+    #[test]
+    fn input_to_the_focus_is_never_compared_by_the_window_around_it() {
+        let target = ProcessGrant {
+            pid: 4,
+            bundle_identity: "app".into(),
+            process_generation_evidence: "1".into(),
+        };
+        let named = SeenMarks::read_for(&UnprovenField, &target, ActsOn::NamedElement);
+        assert!(matches!(named.focused, Reading::Read(Some(_))));
+        let shown = SeenMarks::read(&UnprovenField, &target);
+        assert!(matches!(shown.focused, Reading::Read(Some(_))));
+        let input = SeenMarks::read_for(&UnprovenField, &target, ActsOn::Focus);
+        assert!(matches!(input.focused, Reading::Unreadable));
+    }
 
     #[test]
     fn marks_with_any_reading_missing_are_not_fully_read() {

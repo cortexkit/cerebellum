@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::menu::{is_blocked_menu_item, menu_bar_place};
-use cerebellum_computer::app_state::person::{person_change, PersonChange, Reading, SeenMarks};
+use cerebellum_computer::app_state::person::{
+    person_change, ActsOn, PersonChange, Reading, SeenMarks,
+};
 use cerebellum_computer::app_state::session::{Adoption, AppStateSessions, SessionRead};
 
 // One reply field name for both planes, so a host lifts browser and computer
@@ -297,11 +299,12 @@ pub(crate) fn person_change_since_seen(
     sessions: &AppStateSessions,
     conversation_key: &str,
     grant: &ProcessGrant,
+    acts_on: ActsOn,
 ) -> Result<Option<PersonChange>, ()> {
     let Some(seen) = sessions.last_seen(conversation_key, grant) else {
         return Ok(None);
     };
-    let now = SeenMarks::read(source, grant);
+    let now = SeenMarks::read_for(source, grant, acts_on);
     if quiet_reply_window_change(source, grant, &seen, &now) {
         return Ok(None);
     }
@@ -352,11 +355,12 @@ pub(crate) fn person_check_before_action(
     sessions: &AppStateSessions,
     conversation_key: &str,
     grant: &ProcessGrant,
+    acts_on: ActsOn,
 ) -> Result<PersonCheck, ()> {
     let Some(seen) = sessions.last_seen(conversation_key, grant) else {
         return Ok(PersonCheck::Unchanged);
     };
-    let now = SeenMarks::read(source, grant);
+    let now = SeenMarks::read_for(source, grant, acts_on);
     if quiet_reply_window_change(source, grant, &seen, &now) {
         return Ok(PersonCheck::Unchanged);
     }
@@ -2724,7 +2728,12 @@ where
         }
         if !self.uses_linux_semantics() {
             if let Some(mut refusal) = self
-                .refuse_if_person_changed(management, &conversation_key, &grant)
+                .refuse_if_person_changed(
+                    management,
+                    &conversation_key,
+                    &grant,
+                    ActsOn::NamedElement,
+                )
                 .await
             {
                 admission.decorate(&mut refusal);
@@ -2823,7 +2832,7 @@ where
             return locked;
         }
         if let Some(mut refusal) = self
-            .refuse_if_person_changed(management, &conversation_key, &grant)
+            .refuse_if_person_changed(management, &conversation_key, &grant, ActsOn::NamedElement)
             .await
         {
             admission.decorate(&mut refusal);
@@ -2927,7 +2936,12 @@ where
         }
         if !self.uses_linux_semantics() {
             if let Some(mut refusal) = self
-                .refuse_if_person_changed(management, &conversation_key, &grant)
+                .refuse_if_person_changed(
+                    management,
+                    &conversation_key,
+                    &grant,
+                    ActsOn::NamedElement,
+                )
                 .await
             {
                 admission.decorate(&mut refusal);
@@ -3042,7 +3056,14 @@ where
         );
         let watch = arrival.watch();
         if let Err(held) = self
-            .hold_for_badge(arrival, &cancel, management, &conversation_key, &grant)
+            .hold_for_badge(
+                arrival,
+                &cancel,
+                management,
+                &conversation_key,
+                &grant,
+                ActsOn::NamedElement,
+            )
             .await
         {
             let mut refusal = held.reply();
@@ -3145,6 +3166,7 @@ where
         management: &ManagementPlane,
         conversation_key: &str,
         grant: &ProcessGrant,
+        acts_on: ActsOn,
     ) -> Result<(), Held> {
         let screen_window = arrival.screen_window();
         let badge = arrival.watch();
@@ -3177,7 +3199,7 @@ where
             }
         }
         match self
-            .refuse_if_person_changed(management, conversation_key, grant)
+            .refuse_if_person_changed(management, conversation_key, grant, acts_on)
             .await
         {
             Some(refusal) => Err(Held::Refused(refusal)),
@@ -3198,6 +3220,7 @@ where
         management: &ManagementPlane,
         conversation_key: &str,
         grant: &ProcessGrant,
+        acts_on: ActsOn,
     ) -> Option<Value> {
         let source = self.app_state_source.clone();
         let sessions = management.app_state_sessions().clone();
@@ -3205,7 +3228,13 @@ where
         let checked = grant.clone();
         let check = move || {
             let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(checked.pid, None);
-            person_check_before_action(source.as_ref(), &sessions, &conversation_key, &checked)
+            person_check_before_action(
+                source.as_ref(),
+                &sessions,
+                &conversation_key,
+                &checked,
+                acts_on,
+            )
         };
         #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
         let check = cerebellum_windows::desk_trace::carry(check);
@@ -3577,7 +3606,14 @@ where
         );
         let watch = arrival.watch();
         if let Err(held) = self
-            .hold_for_badge(arrival, cancel, management, &conversation_key, &grant)
+            .hold_for_badge(
+                arrival,
+                cancel,
+                management,
+                &conversation_key,
+                &grant,
+                ActsOn::NamedElement,
+            )
             .await
         {
             let reply = held.reply();

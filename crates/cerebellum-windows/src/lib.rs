@@ -79,6 +79,8 @@ mod file_identity;
 #[cfg(windows)]
 mod foreground_events;
 #[cfg(windows)]
+mod hot_key;
+#[cfg(windows)]
 pub mod identity;
 #[cfg(windows)]
 mod image_file_facts;
@@ -226,6 +228,8 @@ pub use file_identity::{
 };
 #[cfg(windows)]
 pub use foreground_events::{ForegroundEvent, ForegroundEvents};
+#[cfg(windows)]
+pub use hot_key::{try_hot_key, HotKey, RegisteredHotKey};
 #[cfg(all(windows, debug_assertions))]
 pub use image_file_facts::set_sparse_file;
 #[cfg(windows)]

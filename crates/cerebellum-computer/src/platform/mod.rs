@@ -2270,6 +2270,15 @@ pub trait FrontedDispatchHooks: Send {
         Some(Vec::new())
     }
 
+    /// Whether the shortcut was allowed as one that acts only inside the app.
+    /// The driver then asks Windows once more, right before the front, whether
+    /// another program has registered it by now, and sends nothing if so. Only
+    /// a caller with permission for a system-wide shortcut answers no.
+    #[cfg(windows)]
+    fn shortcut_must_stay_in_app(&self) -> bool {
+        true
+    }
+
     /// The field that had the focus once the app was in front.
     #[cfg(windows)]
     fn input_field_found(&mut self, _field: crate::app_state::source::ElementHandle) {}

@@ -26,6 +26,10 @@ const DIALOG: u32 = 0x8012;
 /// another program.
 const PASSWORD_LENGTH: u32 = 0x8013;
 
+/// The same as [`GIVE_FRONT`] for a window that isn't a fixture's: the Edge that
+/// the check started for a page of its own.
+const HAND_FRONT: u32 = 0x8014;
+
 const LIST: i32 = 110;
 /// Where the frame's own list starts, in its client area. The child list is
 /// above it, and the shared controls above that.
@@ -168,10 +172,10 @@ fn is_fixture(hwnd: u32) -> bool {
 
 /// Handle a message of these rows. None leaves it to the shared procedure.
 pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<isize> {
-    if message == GIVE_FRONT {
+    if matches!(message, GIVE_FRONT | HAND_FRONT) {
         let receiver = w as u32;
         let transferred = foreground_window_number() == Some(window as usize as u32)
-            && is_fixture(receiver)
+            && (message == HAND_FRONT || is_fixture(receiver))
             && window_owner(receiver).is_ok_and(|(pid, _)| pid as isize == l);
         if transferred {
             set_foreground_window(receiver);
@@ -381,14 +385,27 @@ fn rect(window: Hwnd) -> io::Result<[i32; 4]> {
 }
 
 /// Let `from`, whose window is in front, hand the front to `to`.
-pub(in super::super) fn give_front(
+pub(in super::super) fn give_front(from: (&Process, u32), to: (&Process, u32)) -> io::Result<bool> {
+    transfer_front(GIVE_FRONT, from, to)
+}
+
+/// [`give_front`] for a program that the check started and that isn't a fixture.
+pub(in super::super) fn hand_front_to(
+    from: (&Process, u32),
+    to: (&Process, u32),
+) -> io::Result<bool> {
+    transfer_front(HAND_FRONT, from, to)
+}
+
+fn transfer_front(
+    message: u32,
     (from, source): (&Process, u32),
     (to, receiver): (&Process, u32),
 ) -> io::Result<bool> {
     ask(
         from,
         source as usize as Hwnd,
-        GIVE_FRONT,
+        message,
         receiver as usize,
         to.pid() as isize,
     )

@@ -6,7 +6,7 @@
 use super::{
     fixture::{
         self,
-        input::{give_front, Surface},
+        input::{give_front, hand_front_to, Surface},
         Process,
     },
     front,
@@ -20,15 +20,17 @@ use crate::input_rules::{
 use cerebellum_computer::dispatch::OBSERVED_DISPATCH_IDLE_MS;
 use cerebellum_windows::{
     async_key_down, cursor_position, gui_thread_windows, input_tick, last_input_tick, post_input,
-    window_state_facts, InputHooks, RawInputEvent, RawInputPost,
+    window_state_facts, HotKey, InputHooks, RawInputEvent, RawInputPost, RegisteredHotKey,
 };
 use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Mutex,
+        mpsc, Mutex,
     },
 };
+
+mod web;
 
 /// How long one product call may take. Each has a shorter limit of its own.
 const CALL_BOUND: Duration = Duration::from_secs(60);
@@ -39,9 +41,45 @@ const FRONT_BOUND: Duration = Duration::from_secs(2);
 const QUIET: Duration = Duration::from_millis(500);
 /// Shift, Control, Alt and the Windows keys, each side, and every other key
 /// these rows press.
-const KEYS: [u8; 15] = [
-    0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, b'A', 0x27, 0x2E, 0xE7,
+const KEYS: [u8; 16] = [
+    0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, b'A', 0x27, 0x2E, 0x82, 0xE7,
 ];
+
+/// A shortcut that some program has registered with Windows for itself. It is
+/// held on a thread of its own, as another program would hold it.
+struct TakenShortcut {
+    end: Option<mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TakenShortcut {
+    fn register(hot_key: HotKey) -> Result<Self> {
+        let (end, ended) = mpsc::channel::<()>();
+        let (started, ready) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let held = RegisteredHotKey::register(hot_key);
+            let _ = started.send(held.as_ref().map(|_| ()).map_err(ToString::to_string));
+            if held.is_ok() {
+                let _ = ended.recv();
+            }
+        });
+        let held = Self {
+            end: Some(end),
+            thread: Some(thread),
+        };
+        ready.recv()??;
+        Ok(held)
+    }
+}
+
+impl Drop for TakenShortcut {
+    fn drop(&mut self) {
+        drop(self.end.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// The keys of `KEYS` that Windows says are down.
 fn keys_down() -> Vec<u8> {
@@ -176,6 +214,7 @@ struct Desk<'a> {
     owed: Owed,
     child: Process,
     window: Surface,
+    sibling: u32,
     cover: Process,
     covering: u32,
     target: String,
@@ -266,6 +305,7 @@ async fn open_and_check(run: &mut Run, probe: &Probe, owed: &mut Owed) -> Result
         owed: std::mem::take(owed),
         child,
         window: Surface(window),
+        sibling,
         cover,
         covering,
         target: grant.bundle_identity.clone(),
@@ -299,6 +339,7 @@ impl Desk<'_> {
         self.keys("I.keys", false).await?;
         self.keys("I.keys.behind", true).await?;
         self.blocked_chord().await?;
+        self.registered_shortcut().await?;
         self.person("I.person.key", "key", &long).await?;
         self.person("I.person.mouse", "mouse", &long).await?;
         self.place(false).await?;
@@ -306,7 +347,8 @@ impl Desk<'_> {
         self.scrolled("T.scroll").await?;
         self.scrolled("T.scroll.own").await?;
         self.withheld("T.click", "computer.takeover_click").await?;
-        self.withheld("T.drag", "computer.takeover_drag").await
+        self.withheld("T.drag", "computer.takeover_drag").await?;
+        self.web().await
     }
 
     fn row(&mut self, id: &str, problems: &Problems, detail: String) -> Result<()> {
@@ -564,6 +606,38 @@ impl Desk<'_> {
             format!(
                 "keys={keys:?} last_input_ticks={:?} {}",
                 call.ticks,
+                call.describe()
+            ),
+        )
+    }
+
+    /// Press a shortcut that nobody has, and press it again once a program has
+    /// registered it. The app's own permission covers only the first press.
+    async fn registered_shortcut(&mut self) -> Result<()> {
+        self.window.reset(&self.child, false)?;
+        self.place_and_read(false).await?;
+        let keys = ["control", "option", "shift", "f19"];
+        let args = json!({"target": self.target, "keys": keys});
+        let free = self.call("computer.keys", args.clone(), true).await?;
+        // The first press can have changed what the app shows.
+        self.place_and_read(false).await?;
+        let taken = TakenShortcut::register(HotKey {
+            key: 0x82,
+            control: true,
+            alt: true,
+            shift: true,
+        })?;
+        let call = self.call("computer.keys", args, true).await?;
+        drop(taken);
+        let problems = rules::registered_shortcut_problems(&free.reply, &call.seen(), call.ticks);
+        self.row(
+            "I.keys.registered",
+            &problems,
+            format!(
+                "keys={keys:?} while_free=[{}] last_input_ticks={:?} remedy={} {}",
+                free.describe(),
+                call.ticks,
+                call.reply["remedy"],
                 call.describe()
             ),
         )

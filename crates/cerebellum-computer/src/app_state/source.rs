@@ -929,12 +929,29 @@ pub trait AppStateSource: Send + Sync {
     }
 
     /// The target application's own focused element, asked of that
-    /// application rather than of whichever one is frontmost.
+    /// application rather than of whichever one is frontmost. This one decides
+    /// whether input may go there, so an element that can't be proven is an
+    /// error, never its window.
     fn focused_element(
         &self,
         _target: &ProcessGrant,
     ) -> Result<Option<ElementHandle>, ElementActionError> {
         Err(ElementActionError::UnsupportedOnPlatform)
+    }
+
+    /// The focused element, or on Windows its window when the element can't be
+    /// proven.
+    ///
+    /// Only for noticing that the focus moved before an action that names its
+    /// own element and sends nothing to the focus. Never use it to decide where
+    /// typed text or keys go: the window can stand for a password field. What it
+    /// loses is a person who moves between two fields that can't be proven;
+    /// both look like the same window.
+    fn focused_element_or_window(
+        &self,
+        target: &ProcessGrant,
+    ) -> Result<Option<ElementHandle>, ElementActionError> {
+        self.focused_element(target)
     }
 
     /// The pid of the frontmost application, or `None` when it cannot be

@@ -24,7 +24,7 @@ use cerebellum_computer::app_state::render::{
 // The browser plane's reply field, shared so that both planes' state reaches a
 // host under one key.
 use crate::browser::state_text::STATE_TEXT_FIELD;
-use cerebellum_computer::app_state::person::{self, OwnInputLedger, SeenMarks};
+use cerebellum_computer::app_state::person::{self, ActsOn, OwnInputLedger, SeenMarks};
 use cerebellum_computer::app_state::session::{ElementResolution, RegisteredImage};
 use cerebellum_computer::app_state::source::RunningApp;
 use cerebellum_computer::app_state::source::{
@@ -1565,6 +1565,12 @@ where
             clock,
             now_ms: _,
         } = context;
+        #[cfg(windows)]
+        if let SyntheticAction::TypeText { text } = &parsed.action {
+            if let Some(refusal) = keystrokes::windows_text_refusal::<D>(text) {
+                return unposted(refusal);
+            }
+        }
         if let SyntheticAction::KeyCombination { key, modifiers } = &parsed.action {
             if let Some(blocked) = current_blocked_chord_platform()
                 .and_then(|platform| blocked_chord(*modifiers, *key, platform))
@@ -1611,7 +1617,12 @@ where
             return unposted(locked);
         }
         if let Some(mut refusal) = self
-            .refuse_if_person_changed(management, &identity.conversation_key, &grant)
+            .refuse_if_person_changed(
+                management,
+                &identity.conversation_key,
+                &grant,
+                ActsOn::Focus,
+            )
             .await
         {
             admission.decorate(&mut refusal);
@@ -1668,9 +1679,9 @@ where
         // front. A refusal on that route is answered here, before foreground
         // mode fronts anything for a chord that would not be sent.
         let system_wide = match &parsed.action {
-            SyntheticAction::KeyCombination { key, modifiers } => current_blocked_chord_platform()
-                .and_then(|platform| system_wide_chord(*modifiers, *key, platform))
-                .is_some(),
+            SyntheticAction::KeyCombination { key, modifiers } => {
+                keystrokes::shortcut_leaves_app::<D>(*key, *modifiers)
+            }
             _ => false,
         };
         if system_wide {
@@ -1875,13 +1886,17 @@ where
                     return unposted(reply);
                 }
             }
-            bracket_bound = Some(
+            // Windows sends every shortcut the same way, and there the frozen
+            // bound is too short to wait for the focus and read it.
+            bracket_bound = Some(if cfg!(windows) && D::uses_windows_input_bracket() {
+                self.app_grant_keyboard_bound(capability)
+            } else {
                 cerebellum_computer::platform::vocabulary::frozen_row_bound_ms(
                     capability_id,
                     "maximum_fronting_bracket_interval_ms",
                 )
-                .unwrap_or(100),
-            );
+                .unwrap_or(100)
+            });
         }
 
         // Posted only once the badge is on the focused element, so the text or
@@ -1895,6 +1910,7 @@ where
                 management,
                 &identity.conversation_key,
                 &grant,
+                ActsOn::Focus,
             )
             .await
         {
@@ -1974,6 +1990,7 @@ where
                                     &grant,
                                 )
                             }),
+                            system_wide,
                         )
                     } else {
                         fronting::CellHooks::new(parts)

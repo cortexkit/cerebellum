@@ -400,6 +400,103 @@ async fn a_background_app_whose_marks_cannot_be_read_is_refused_until_the_next_r
     }
 }
 
+/// The app's own permission covers a shortcut only while no program has it.
+#[tokio::test]
+async fn windows_shortcut_that_a_program_registered_needs_more_than_the_app_permission() {
+    let grant = ProcessGrant {
+        pid: 4242,
+        bundle_identity: "Action fixture".into(),
+        process_generation_evidence: "42".into(),
+    };
+    let mut context = inputs();
+    all_fronting_inputs(&mut context);
+    let keys = |key: &str| json!({"target": grant.bundle_identity, "keys": ["control", "option", "shift", key]});
+    let mut planes = {
+        let fixture = Arc::new(ActionFixture {
+            pid: grant.pid,
+            frontmost: true,
+            mutations: AtomicUsize::new(0),
+            value: Mutex::new("before".into()),
+            unreadable: Mutex::new(None),
+        });
+        rig(&context, Arc::new(Resolver(grant.clone())), Some(fixture))
+    };
+    Arc::make_mut(&mut planes.computer_admitted).insert("computer.keys".into());
+
+    let (registered, wait) = std::sync::mpsc::channel();
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        // F18 with all three modifiers, on a thread of its own as in another
+        // program.
+        let held = cerebellum_windows::RegisteredHotKey::register(cerebellum_windows::HotKey {
+            key: 0x81,
+            control: true,
+            alt: true,
+            shift: true,
+        });
+        registered.send(held.is_ok()).unwrap();
+        let _ = ended.recv();
+    });
+    assert!(
+        wait.recv().unwrap(),
+        "another program has the test's shortcut"
+    );
+    let taken = wire(&planes, "keys", keys("f18")).await;
+    assert_eq!(
+        taken["outcome"], "modifier_chord_needs_foreground",
+        "{taken}"
+    );
+    assert_eq!(taken["effect_status"], "not_dispatched", "{taken}");
+    assert!(
+        taken["remedy"].as_str().unwrap().contains("takeover"),
+        "{taken}"
+    );
+    // One of the system's own shortcuts, which nobody has to register.
+    let system = wire(
+        &planes,
+        "keys",
+        json!({"target": grant.bundle_identity, "keys": ["option", "space"]}),
+    )
+    .await;
+    assert_eq!(
+        system["outcome"], "modifier_chord_needs_foreground",
+        "{system}"
+    );
+    drop(end);
+    holder.join().unwrap();
+    // Nothing answers for this app, so the free shortcut fails later, for
+    // another reason.
+    let free = wire(&planes, "keys", keys("f18")).await;
+    assert_ne!(free["outcome"], "modifier_chord_needs_foreground", "{free}");
+}
+
+/// A control character is refused before the person is asked anything.
+#[tokio::test]
+async fn windows_text_with_a_control_character_is_refused_before_any_question() {
+    let grant = ProcessGrant {
+        pid: 4242,
+        bundle_identity: "Action fixture".into(),
+        process_generation_evidence: "42".into(),
+    };
+    let fixture = Arc::new(ActionFixture {
+        pid: grant.pid,
+        frontmost: true,
+        mutations: AtomicUsize::new(0),
+        value: Mutex::new("before".into()),
+        unreadable: Mutex::new(None),
+    });
+    let mut context = inputs();
+    all_fronting_inputs(&mut context);
+    let mut planes = rig(&context, Arc::new(Resolver(grant.clone())), Some(fixture));
+    Arc::make_mut(&mut planes.computer_admitted).insert("computer.type".into());
+    let args = json!({"target": grant.bundle_identity, "text": "name\u{16}"});
+    let (reply, questions) = wire_with_questions(&planes, "type", args).await;
+    assert_eq!(reply["outcome"], "invalid_request", "{reply}");
+    assert_eq!(reply["reason"], "character_not_typable", "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(questions, 0);
+}
+
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("missing fixture input {name}"))
 }
