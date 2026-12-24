@@ -244,9 +244,9 @@ async fn restart(restarts: &Arc<MailRestarts>) -> Ended {
 }
 
 /// The thread of the restart has done everything, also what no call waits for.
-async fn over(restarts: Arc<MailRestarts>) {
+async fn over(restarts: &Arc<MailRestarts>) {
     tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        while Arc::strong_count(&restarts) > 1 {
+        while Arc::strong_count(restarts) > 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -284,7 +284,7 @@ async fn nobody_there_and_nothing_open_restarts_mail_once_and_says_so_in_one_row
     let (desk, restarts) = rig(|_| {});
     assert_eq!(restarts.possible(), Ok(()));
     assert_eq!(restart(&restarts).await, Ended::Restarted);
-    over(Arc::clone(&restarts)).await;
+    over(&restarts).await;
     assert_eq!(
         desk.acts().split_off(1),
         [
@@ -345,7 +345,7 @@ async fn each_condition_alone_keeps_mail_open() {
         let (desk, restarts) = rig(change);
         assert_eq!(restarts.possible(), Err(unmet));
         assert_eq!(restart(&restarts).await, Ended::NotAllowed, "{unmet:?}");
-        over(restarts).await;
+        over(&restarts).await;
         assert_eq!(desk.asked_to_quit(), 0, "{unmet:?}");
         assert!(desk.rows.lock().unwrap().is_empty());
         if unmet == Unmet::PersonThere || unmet == Unmet::MailInFront {
@@ -393,12 +393,20 @@ async fn a_command_under_way_is_waited_for_and_then_keeps_mail_open() {
     assert!(desk.clock() >= OTHERS_LIMIT);
     drop(under_way);
 
+    // The same for a command that has the lock, on its own thread.
     let lock = Arc::clone(&desk.lock);
-    let held = lock.lock().unwrap();
+    let (has_it, wait_for_it) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let command = std::thread::spawn(move || {
+        let _held = lock.lock().unwrap();
+        has_it.send(()).unwrap();
+        let _ = released.recv();
+    });
+    wait_for_it.recv().unwrap();
     assert_eq!(restarts.possible(), Err(Unmet::OthersUnderWay));
-    let wait = restarts.restart(0);
-    assert_eq!(wait.ended().await, Ended::NotAllowed);
-    drop(held);
+    assert_eq!(restart(&restarts).await, Ended::NotAllowed);
+    drop(release);
+    command.join().unwrap();
     assert_eq!(desk.acts(), []);
     assert_eq!(restart(&restarts).await, Ended::Restarted);
 }
@@ -425,7 +433,7 @@ async fn a_mail_that_refuses_stays_open_and_is_left_alone_for_an_hour() {
         disk.open(),
     );
     assert_eq!(restart(&restarts).await, Ended::NotQuit);
-    over(Arc::clone(&restarts)).await;
+    over(&restarts).await;
     assert_eq!(desk.row()["outcome"], "not_quit");
     assert_eq!(desk.row()["away_ms"], Value::Null);
     assert!(!disk.owed());
@@ -453,14 +461,14 @@ async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
         let time = Duration::from_secs(seconds);
         let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::EndsAfter(time));
         assert_eq!(restart(&restarts).await, ended, "{seconds}");
-        over(Arc::clone(&restarts)).await;
+        over(&restarts).await;
         assert_eq!(desk.row()["outcome"], outcome);
         assert_eq!(desk.acts().last(), Some(&Act::Opened));
         assert_eq!(restarts.ended_runs(), 1);
     }
     let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::Stays);
     assert_eq!(restart(&restarts).await, Ended::NotQuit);
-    over(restarts).await;
+    over(&restarts).await;
     assert_eq!(desk.row()["outcome"], "not_quit");
     assert_eq!(desk.asked_to_quit(), 1);
 }
@@ -470,20 +478,20 @@ async fn a_mail_that_does_not_open_is_tried_again_and_stays_owed() {
     let disk = Disk::new();
     let (desk, restarts) = connected(Desk::new(|seen| seen.opens_fail = 2), disk.open());
     assert_eq!(restart(&restarts).await, Ended::NotReopened);
-    over(restarts).await;
+    over(&restarts).await;
     assert_eq!(desk.row()["outcome"], "reopened_late");
     assert!(!disk.owed());
 
     let disk = Disk::new();
     let (desk, restarts) = connected(Desk::new(|seen| seen.opens_fail = 5), disk.open());
     assert_eq!(restart(&restarts).await, Ended::NotReopened);
-    over(restarts).await;
+    over(&restarts).await;
     assert_eq!(desk.row()["outcome"], "not_reopened");
     assert!(disk.owed());
     let next = Arc::new(disk.open());
     desk.connect(&next);
     next.resume();
-    over(next).await;
+    over(&next).await;
     assert_eq!(desk.acts().last(), Some(&Act::Opened));
     assert!(!disk.owed());
 }
@@ -492,7 +500,7 @@ async fn a_mail_that_does_not_open_is_tried_again_and_stays_owed() {
 async fn a_mail_that_is_open_but_silent_is_not_called_closed() {
     let (desk, restarts) = rig(|seen| seen.silent_for = ANSWER_LIMIT * 2);
     assert_eq!(restart(&restarts).await, Ended::Slow);
-    over(restarts).await;
+    over(&restarts).await;
     assert_eq!(desk.row()["outcome"], "no_answer");
     assert_eq!(desk.row()["away_ms"], 13_000);
 }
@@ -512,7 +520,7 @@ async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
         });
         let (_desk, restarts) = connected(desk, disk.open());
         restart(&restarts).await;
-        over(restarts).await;
+        over(&restarts).await;
         std::fs::copy(&copy, &file).unwrap();
         assert!(disk.owed());
 
@@ -522,7 +530,7 @@ async fn the_next_start_of_the_module_opens_the_mail_that_it_closed() {
         });
         let (desk, next) = connected(desk, disk.open());
         next.resume();
-        over(next).await;
+        over(&next).await;
         assert!(!disk.owed());
         assert_eq!(desk.asked_to_quit(), 0);
         let opened = desk.opened.lock().unwrap().clone();
@@ -542,7 +550,7 @@ async fn a_mail_that_the_person_opened_meanwhile_is_not_opened_twice() {
     let disk = Disk::new();
     let (desk, restarts) = connected(Desk::new(|seen| seen.opens_fail = 5), disk.open());
     restart(&restarts).await;
-    over(restarts).await;
+    over(&restarts).await;
     let tries = desk.opened.lock().unwrap().len();
     desk.change(|seen| {
         seen.process = Some(Process {
@@ -554,7 +562,7 @@ async fn a_mail_that_the_person_opened_meanwhile_is_not_opened_twice() {
     let next = Arc::new(disk.open());
     desk.connect(&next);
     next.resume();
-    over(next).await;
+    over(&next).await;
     assert_eq!(desk.opened.lock().unwrap().len(), tries);
     assert!(!disk.owed());
 }

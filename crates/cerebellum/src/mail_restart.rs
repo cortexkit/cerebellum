@@ -463,10 +463,17 @@ impl Running {
         }
     }
 
-    /// Tell the calls. What this thread still does nobody waits for.
+    /// Tell the calls. Only the first end counts: what this thread still does
+    /// comes too late for them, also for one that hasn't looked yet.
     fn end(&self, ended: Ended) {
         self.over();
-        self.tell.send_replace(Some(ended));
+        self.tell.send_if_modified(|told| {
+            let first = told.is_none();
+            if first {
+                *told = Some(ended);
+            }
+            first
+        });
     }
 
     fn save(&self, open_again: Option<Duty>, failed_at_ms: Option<u64>) -> std::io::Result<()> {

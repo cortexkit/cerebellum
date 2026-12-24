@@ -270,12 +270,6 @@ impl Fake {
         Arc::clone(&self.text_lock)
     }
 
-    /// What the next reading of Mail's worker threads would say.
-    #[cfg(test)]
-    pub(crate) fn threads(&self) -> Option<Threads> {
-        self.threads.lock().unwrap().front().copied()
-    }
-
     pub(crate) fn driver(&self) -> TestAdapter {
         self.driver_with(|_| {})
     }

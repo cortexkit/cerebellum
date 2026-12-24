@@ -242,8 +242,8 @@ async fn a_permission_taken_back_during_the_restart_makes_nothing() {
                 f.store().revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
             }
             "rule" => {
-                let refused = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &rule);
-                assert_eq!(refused.await, None);
+                let removed = crate::grant_revokes::mail_test_feed::deliver(&f.planes, &rule);
+                assert_eq!(removed.await.unwrap()["outcome"], "revoked");
             }
             _ => {
                 add(f, Effect::Block).await;
