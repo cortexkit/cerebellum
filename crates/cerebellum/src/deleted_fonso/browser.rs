@@ -45,16 +45,16 @@ fn has_other_agent(planes: &Planes, agent: &str, conversation: &str) -> bool {
 }
 
 /// Withdraw its cards, give back its tabs in the person's Chrome and close its
-/// browsers, each as at the end of a session.
+/// browsers, each as at the end of a session. Whether the cards are durably
+/// withdrawn.
 pub(super) async fn end_live_work(
     planes: &Planes,
     agent: &str,
     launched: BTreeSet<String>,
     counts: &mut Counts,
-) {
-    if let Ok(cards) = planes.consent.forget_agent(agent) {
-        counts.add("open_cards", cards);
-    }
+) -> bool {
+    let cards = planes.consent.forget_agent(agent);
+    counts.add("open_cards", *cards.as_ref().unwrap_or(&0));
     let mut conversations = launched;
     for ((channel, epoch), facts) in routes_of(planes, agent) {
         if let Some(stamp) = &facts.scope {
@@ -75,6 +75,7 @@ pub(super) async fn end_live_work(
         planes.image_handles.end_conversation(conversation);
     }
     crate::revoke_scope(planes, &conversations).await;
+    cards.is_ok()
 }
 
 pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {

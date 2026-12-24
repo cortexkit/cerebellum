@@ -371,6 +371,7 @@ async fn saved_permissions_count_again_when_the_fonso_lives_after_all() {
     entorhinal.resolve(Answer::Reply(replies::live(GONE)));
     sweep(&planes, &entorhinal).await;
     assert_eq!(allowed(&planes, GONE).await, ALL);
+    assert!(!planes.deleted_fonsos.has_something_left());
 }
 
 /// A permission that an action has already chosen is asked about once more

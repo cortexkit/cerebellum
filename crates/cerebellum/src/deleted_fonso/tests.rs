@@ -4,6 +4,7 @@
 mod ended;
 mod formats;
 mod replies;
+mod retries;
 
 use std::{
     collections::BTreeMap,

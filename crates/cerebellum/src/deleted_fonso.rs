@@ -5,9 +5,13 @@
 //! moved Fonso can come back, so it loses nothing here, and neither does one
 //! that Agents and Projects doesn't know or answers about in a new way.
 //!
+//! From the moment it is known that a Fonso is gone, none of its saved
+//! permissions counts any more, whether or not they could be removed. Every
+//! store asks [`EndedAgents`] for that when it looks up a row.
+//!
 //! The work runs at the start, when Agents and Projects says that its registry
-//! changed, and when the bus was away. There is no timer: what fails is tried
-//! again the next time.
+//! changed, and when the bus was away. Only while something is left to remove,
+//! a timer starts it again too; see [`RETRIES`].
 
 mod browser;
 mod ended;
@@ -20,6 +24,7 @@ mod tests;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use serde_json::json;
@@ -37,6 +42,15 @@ use identity::Fate;
 
 pub(crate) use ended::{EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
 pub(crate) use identity::RESOLVE;
+
+/// How long to wait before each new attempt while something is left to remove.
+/// The last one repeats. An attempt that leaves nothing starts over.
+const RETRIES: [Duration; 4] = [
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+];
 
 /// How many rows of each kind were durably removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -65,6 +79,9 @@ struct State {
     launches: BTreeMap<String, BTreeSet<String>>,
     /// Removals whose journal row couldn't be written yet.
     unjournaled: BTreeMap<String, Counts>,
+    /// Gone Fonsos of which something is still to be removed. One whose file
+    /// can't be read is found only here.
+    unfinished: BTreeSet<String>,
     /// Gone Fonsos whose browser the last attempt left as it was.
     browsers_left: BTreeSet<String>,
     /// Whether a folder of a removed browser is still partly on the disk.
@@ -93,7 +110,8 @@ impl Ended {
         }
     }
 
-    /// The set for the stores that save something for a Fonso.
+    /// The set for the stores that save something for a Fonso. They let nothing
+    /// that is still saved for one of these allow anything.
     pub(crate) fn agents(&self) -> EndedAgents {
         self.agents.clone()
     }
@@ -112,7 +130,7 @@ impl Ended {
     }
 
     /// Agents and Projects said about exactly this Fonso that it's gone. From
-    /// here on nothing is saved for it. If the file can't be written, the
+    /// here on nothing is saved for it, and nothing saved for it counts. If the file can't be written, the
     /// removal goes on all the same, and the next pass writes the file.
     fn remember(&self, agent: &str) {
         self.agents.insert(agent);
@@ -124,7 +142,11 @@ impl Ended {
     /// Agents and Projects said about exactly this Fonso that it lives.
     fn forget(&self, agent: &str) {
         self.agents.remove(agent);
-        self.state().browsers_left.remove(agent);
+        {
+            let mut state = self.state();
+            state.browsers_left.remove(agent);
+            state.unfinished.remove(agent);
+        }
         let _ = self.file().save(|agents| {
             agents.remove(agent);
         });
@@ -134,6 +156,14 @@ impl Ended {
     pub(crate) fn has_browser_left(&self) -> bool {
         let state = self.state();
         state.folders_left || !state.browsers_left.is_empty()
+    }
+
+    /// Whether another attempt has something to do.
+    fn has_something_left(&self) -> bool {
+        self.has_browser_left() || {
+            let state = self.state();
+            !state.unfinished.is_empty() || !state.unjournaled.is_empty()
+        }
     }
 
     /// Whether this Fonso may start a browser. Its conversation must already
@@ -185,30 +215,53 @@ pub(crate) fn start(planes: Planes) -> Option<Task> {
     })))
 }
 
-/// Changes that arrive during one pass lead to one more pass after it.
+/// Changes that arrive during one pass lead to one more pass after it. A pass
+/// that leaves something is followed by another one after a while.
 async fn run(
     planes: &Planes,
     opener: &dyn CatalogOpener,
     mut changes: tokio::sync::watch::Receiver<()>,
 ) {
+    let mut retries = 0;
     loop {
         changes.borrow_and_update();
         sweep(planes, opener).await;
-        if changes.changed().await.is_err() {
-            return;
+        let retry = if planes.deleted_fonsos.has_something_left() {
+            Some(RETRIES[retries.min(RETRIES.len() - 1)])
+        } else {
+            retries = 0;
+            None
+        };
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() {
+                return;
+            },
+            () = after(retry) => retries += 1,
         }
+    }
+}
+
+/// Never, and without a timer, when there is no wait.
+async fn after(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
     }
 }
 
 async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     write_missing_journal_rows(planes).await;
     browser::finish_deletions(planes).await;
-    let known = known_agents(planes).await;
-    planes
-        .deleted_fonsos
-        .state()
-        .browsers_left
-        .retain(|agent| known.contains(agent));
+    let mut known = known_agents(planes).await;
+    {
+        let ended = &planes.deleted_fonsos;
+        let mut state = ended.state();
+        state.browsers_left.retain(|agent| known.contains(agent));
+        // Also those that an earlier start of the module couldn't finish.
+        let unfinished = known.iter().filter(|agent| ended.has_ended(agent));
+        state.unfinished.extend(unfinished.cloned());
+        known.extend(state.unfinished.iter().cloned());
+    }
     let listed = identity::list(opener).await;
     for agent in known.intersection(&listed.gone) {
         if *planes.drain_signal.borrow() {
@@ -256,7 +309,8 @@ async fn end_if_gone(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -
     let fate = identity::fate(opener, agent).await;
     if fate == Fate::Gone {
         // Saved before the first row goes. If the computer stops in between,
-        // the next start still saves nothing new for the Fonso.
+        // the next start still saves nothing new for the Fonso and lets it use
+        // nothing that is left.
         crate::journal::off_worker(|| planes.deleted_fonsos.remember(agent));
         #[cfg(test)]
         if let Some(hook) = planes.deleted_fonsos.state().before_removal.take() {
@@ -292,25 +346,30 @@ async fn remove(planes: &Planes, agent: &str) {
     // one can't be removed, the browser stays until the next attempt too.
     let launched = planes.deleted_fonsos.end(agent);
     let permissions = permissions::remove(planes, agent, &mut counts).await;
-    browser::end_live_work(planes, agent, launched, &mut counts).await;
+    let cards = browser::end_live_work(planes, agent, launched, &mut counts).await;
     let has_browser = if permissions {
         !browser::delete_profile(planes, agent, &mut counts).await
     } else {
         browser::known_agents(planes).await.contains(agent)
     };
-    {
-        let mut state = planes.deleted_fonsos.state();
-        if has_browser {
-            state.browsers_left.insert(agent.to_owned());
-        } else {
-            state.browsers_left.remove(agent);
-        }
-    }
+    let mut finished = permissions && cards && !has_browser;
     if permissions && !has_browser {
         match crate::journal::off_worker(|| planes.signed_in.remove_agent(agent)) {
             Ok(removed) => counts.add("signed_in_profiles", removed),
-            Err(_) => { /* The row stays and is found again. */ }
+            Err(_) => finished = false,
         }
+    }
+    {
+        let mut state = planes.deleted_fonsos.state();
+        let mut mark = |left: bool, set: fn(&mut State) -> &mut BTreeSet<String>| {
+            if left {
+                set(&mut state).insert(agent.to_owned());
+            } else {
+                set(&mut state).remove(agent);
+            }
+        };
+        mark(has_browser, |state| &mut state.browsers_left);
+        mark(!finished, |state| &mut state.unfinished);
     }
     if counts != Counts::default() {
         {
