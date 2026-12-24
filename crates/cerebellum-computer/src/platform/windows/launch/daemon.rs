@@ -9,7 +9,7 @@ use crate::app_state::daemon_launch::{
 use crate::app_state::source::{OpenAppError, WindowsLaunchGate, WindowsResumeFailure};
 use crate::app_state::suspended_launch::ExitCleanup;
 use crate::platform::windows::identity::Principal;
-use cerebellum_windows::writability::{DesktopAclToken, DesktopTokenFacts};
+use crate::platform::windows::sign_in::same_sign_in_with_ordinary_rights;
 use cerebellum_windows::{
     clone_daemon_process, daemon_app_handle_facts, file_identity, resume_daemon_thread,
     terminate_daemon_process, wait_for_daemon_process_exit, AppLaunchOutcome, ImageMappingReading,
@@ -133,7 +133,7 @@ fn check_policy(
     // launch policy inventory refresh just checked. Never reopen the child by PID.
     if !matches!(fresh.principal, Principal::Signed { .. })
         || !may_target(process)
-        || !same_sign_in(process).unwrap_or(false)
+        || !same_sign_in_with_ordinary_rights(process).unwrap_or(false)
         || !may_start()
     {
         return Err(OpenAppError::Failed);
@@ -142,20 +142,6 @@ fn check_policy(
         return Err(OpenAppError::TimedOut);
     }
     Ok(())
-}
-
-fn same_sign_in(process: &RetainedProcessHandle) -> io::Result<bool> {
-    let caller = DesktopAclToken::current()?.facts()?;
-    let child = process.primary_desktop_token_facts()?;
-    Ok(matches_sign_in(&caller, &child))
-}
-
-fn matches_sign_in(caller: &DesktopTokenFacts, child: &DesktopTokenFacts) -> bool {
-    !child.elevated
-        && !child.restricted
-        && caller.authentication_id == child.authentication_id
-        && caller.session == child.session
-        && caller.user_sid == child.user_sid
 }
 
 #[cfg(test)]

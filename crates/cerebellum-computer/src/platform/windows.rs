@@ -52,6 +52,8 @@ mod person_input_reading;
 pub use person_input::attended as attended_person_input;
 #[cfg(windows)]
 pub mod picture;
+#[cfg(windows)]
+mod sign_in;
 use crate::capture::{
     BackendError, BackendTeardownProgress, BroadDisplayCaptureRequest, CaptureArtifact,
     CaptureBackend, EnumeratedWindow, WindowCaptureFrame, WindowCaptureRequest, WindowChange,
