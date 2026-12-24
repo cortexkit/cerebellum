@@ -35,7 +35,7 @@ cerebellum-macos = { path = "../cerebellum-macos", default-features = false, fea
 
 [target.'cfg(windows)'.dependencies]
 cerebellum-windows = { path = "../cerebellum-windows" }
-cortexkit-lease = "=0.1.11"
+cortexkit-lease = "=0.1.14"
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-lease = { version = "=0.1.11", features = ["test-support"] }
+cortexkit-lease = { version = "=0.1.14", features = ["test-support"] }
