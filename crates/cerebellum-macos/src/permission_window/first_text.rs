@@ -12,6 +12,8 @@ pub(super) trait Elements {
     /// The text of a static text.
     fn text(&self, element: &Self::Element) -> Option<String>;
     fn children(&self, element: &Self::Element) -> Vec<Self::Element>;
+    /// Whether the time for the whole reading is over.
+    fn out_of_time(&self) -> bool;
 }
 
 /// The text of the first static text below `window`, from top to bottom.
@@ -35,6 +37,9 @@ fn find<T: Elements>(
     }
     for child in tree.children(parent) {
         *left = left.checked_sub(1)?;
+        if tree.out_of_time() {
+            return None;
+        }
         if tree.role(&child).as_deref() == Some("AXStaticText") {
             return Some(child);
         }
@@ -69,6 +74,8 @@ mod tests {
     struct Tree {
         read: RefCell<Vec<&'static str>>,
         visited: RefCell<usize>,
+        /// After how many elements the time is over.
+        time: Option<usize>,
     }
 
     impl Elements for Tree {
@@ -83,6 +90,9 @@ mod tests {
         }
         fn children(&self, element: &Node) -> Vec<Node> {
             element.children.clone()
+        }
+        fn out_of_time(&self) -> bool {
+            self.time.is_some_and(|time| *self.visited.borrow() >= time)
         }
     }
 
@@ -122,5 +132,20 @@ mod tests {
         let tree = Tree::default();
         assert_eq!(first_static_text(&tree, &deep), None);
         assert!(tree.read.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_window_that_answers_slowly_is_given_up_when_the_time_is_over() {
+        let mut children = vec![node("AXGroup", "", &[]); 5];
+        children.push(node("AXStaticText", "sentence", &[]));
+        let window = node("AXWindow", "", &children);
+        for (time, read) in [(3, None), (6, Some("sentence".to_owned()))] {
+            let tree = Tree {
+                time: Some(time),
+                ..Tree::default()
+            };
+            assert_eq!(first_static_text(&tree, &window), read);
+            assert!(*tree.visited.borrow() <= time);
+        }
     }
 }

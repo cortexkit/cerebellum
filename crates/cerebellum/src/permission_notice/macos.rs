@@ -82,7 +82,9 @@ impl Desktop for Mac {
 
     fn idle(&self) -> Duration {
         // The table of the hardware, so that an agent's own keystrokes to one
-        // app don't count as a person. An unreadable time counts as "just now".
+        // app don't count as a person. Its input during a takeover does, because
+        // it goes the way of the hardware, so a notice waits until that is over.
+        // An unreadable time counts as "just now".
         let seconds = cerebellum_macos::seconds_since_last_input(EventSourceStateTable::HidSystem);
         Duration::try_from_secs_f64(seconds).unwrap_or_default()
     }
