@@ -151,8 +151,29 @@ pub(crate) struct MailKey {
     pub message_id: Option<String>,
 }
 
+/// What became of one mail that a page had listed.
+#[derive(Clone)]
+pub(crate) enum Found<T> {
+    Mail(T),
+    /// It left the inbox, or the Fonso may not see it any more.
+    Gone,
+    /// The inbox still lists it, but Mail can't tell something that is needed, or
+    /// didn't answer in time about it before.
+    Unreadable,
+}
+
+#[cfg(test)]
+impl<T> Found<T> {
+    pub(crate) fn mail(self) -> Option<T> {
+        match self {
+            Self::Mail(mail) => Some(mail),
+            Self::Gone | Self::Unreadable => None,
+        }
+    }
+}
+
 /// Facts from the account's inbox, with the complete parsed recipient lists.
-/// If any required fact can't be read, the source must omit the item instead.
+/// If any required fact can't be read, the source must not make one up.
 #[derive(Clone)]
 pub(crate) struct InboxMail {
     pub key: MailKey,
@@ -223,21 +244,28 @@ pub(crate) enum Lookup {
 ///
 /// `address` is the one the Fonso may read mail for. A single mail is first asked
 /// only for what [`visible::is_visible`] needs. A hidden mail counts as missing and
-/// nothing else of it is read. It still costs a little more time than one that
-/// doesn't exist, because Mail has to be asked who it is for: who measures that can
-/// tell that there is a mail with this number. This is a known limit.
+/// nothing else of it is read. It still costs more time than one that doesn't
+/// exist, because Mail has to be asked who it is for, about 48 milliseconds for each.
+/// Ids aren't signed, so a Fonso can make one up, and the second in which a mail was
+/// received is enough for that: a made-up Message-ID is looked for among all mails of
+/// that second, up to ten. Who measures the time can so tell how many mails, whoever
+/// they are for, an inbox of the same account got in any second. This is a known
+/// limit.
 pub(crate) trait MailSource: Send + 'static {
+    /// Forgets everything it knows about Mail. Called after a question panicked,
+    /// because that can have left anything half done.
+    fn start_anew(&mut self);
     /// Observe only; never send an event or cause a macOS permission prompt.
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError>;
     fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError>;
-    /// One slot per requested key, in request order; None for a gone or
-    /// unreadable item. The caller checks the returned key and eligibility.
+    /// One slot per requested key, in request order. The caller checks the
+    /// returned key and eligibility.
     fn details(
         &mut self,
         keys: &[MailKey],
         address: &str,
         deadline: Instant,
-    ) -> Result<Vec<Option<Details>>, SourceError>;
+    ) -> Result<Vec<Found<Details>>, SourceError>;
     /// Search only the named account's inbox. A Message-ID lookup must find
     /// exactly one visible mail with both the requested Message-ID and received
     /// second.

@@ -410,7 +410,7 @@ mod in_mail {
         /// see.
         pub fn remove_left_signatures(&self) {
             let leftovers = &self.planes.management.email_rules.leftovers;
-            let _ = removal::remove_leftovers(&mut Native::default(), leftovers, None);
+            let _ = removal::remove_leftovers(&mut Native::which_may_ask(true), leftovers, None);
         }
     }
 }

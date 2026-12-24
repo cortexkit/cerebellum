@@ -9,9 +9,11 @@ use cerebellum_macos::apple_mail::{
 
 use tokio::time::Instant;
 
+#[cfg(mail_address_reviewed)]
+use super::DraftHead;
 use super::{Account, Adapter, MailError, ReadBack, Set, Threads, Window};
 
-#[derive(Default)]
+/// It can't be made without saying whether macOS may ask the person about Mail.
 pub(super) struct Native {
     process: Option<MailProcess>,
     /// If the person hasn't let this program control Mail, macOS then refuses the
@@ -120,6 +122,14 @@ impl Adapter for Native {
         self.process = None;
     }
 
+    #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
+    fn run(&self) -> Option<crate::mail_leftovers::Run> {
+        self.process.map(|mail| crate::mail_leftovers::Run {
+            pid: mail.pid(),
+            started: mail.started(),
+        })
+    }
+
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         let process = self.process(time)?;
         Ok(time
@@ -150,6 +160,13 @@ impl Adapter for Native {
     fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
         let process = self.process(time)?;
         time.native(|window| process.draft_numbers(window))
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError> {
+        let process = self.process(time)?;
+        let (subject, to) = time.native(|window| process.draft_head(window, number))?;
+        Ok(DraftHead { subject, to })
     }
 
     #[cfg(mail_address_reviewed)]
@@ -340,7 +357,7 @@ mod tests {
             #[cfg(feature = "desk-probe")]
             detail: None,
         };
-        let mut adapter = Native::default();
+        let mut adapter = Native::which_may_ask(true);
         assert!(matches!(
             adapter.accounts(&mut window),
             Err(MailError::Failed)

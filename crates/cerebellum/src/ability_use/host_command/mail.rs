@@ -419,6 +419,13 @@ fn read_back_address(sender: &str) -> &str {
     address
 }
 
+/// What tells whose draft a message in Mail's drafts is.
+#[cfg(mail_address_reviewed)]
+struct DraftHead {
+    subject: String,
+    to: Vec<String>,
+}
+
 enum Set<'a> {
     Sender(&'a str),
     Subject(&'a str),
@@ -447,6 +454,10 @@ trait Adapter: Send + 'static {
     /// that runs now. Only for a Mail that was restarted before anything was
     /// made in it: every other change of the process has to stop the call.
     fn rebind(&mut self);
+    /// The run of Mail that the events of this adapter go to. `None` before the
+    /// first one.
+    #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
+    fn run(&self) -> Option<crate::mail_leftovers::Run>;
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError>;
     fn make(&mut self, time: &mut Window) -> Result<Self::Message, MailError>;
     /// Make the reply to the received mail that Mail gave this number. Mail sets
@@ -456,6 +467,8 @@ trait Adapter: Send + 'static {
     /// Mail's number of every message in the drafts of all accounts.
     #[cfg(mail_address_reviewed)]
     fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError>;
+    #[cfg(mail_address_reviewed)]
+    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError>;
     /// The text that the draft with this number shows, with the original email
     /// that Mail quotes in a reply.
     #[cfg(mail_address_reviewed)]

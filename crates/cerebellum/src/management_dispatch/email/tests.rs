@@ -21,6 +21,8 @@ struct Setup {
     planes: Planes,
     accounts: Arc<Mutex<Result<Vec<MailAccount>, &'static str>>>,
     reads: Arc<AtomicUsize>,
+    /// For each reading, whether macOS was allowed to ask the person.
+    may_ask: Arc<Mutex<Vec<bool>>>,
 }
 
 impl Setup {
@@ -32,6 +34,7 @@ impl Setup {
             &["unselected@example.org", REVIEWED, "not an address"],
         )])));
         let reads = Arc::new(AtomicUsize::new(0));
+        let may_ask = Arc::<Mutex<Vec<bool>>>::default();
         Arc::get_mut(&mut planes.management).unwrap().email_fixture = Fixture {
             reviewed,
             self_now: Default::default(),
@@ -40,8 +43,10 @@ impl Setup {
             }),
             read: Some(Arc::new({
                 let (accounts, reads) = (accounts.clone(), reads.clone());
-                move || {
+                let asked = may_ask.clone();
+                move |may_ask| {
                     reads.fetch_add(1, Ordering::SeqCst);
+                    asked.lock().unwrap().push(may_ask);
                     let result = accounts.lock().unwrap().clone();
                     Box::pin(async move { result })
                 }
@@ -52,6 +57,7 @@ impl Setup {
             planes,
             accounts,
             reads,
+            may_ask,
         }
     }
 
@@ -269,6 +275,31 @@ async fn only_desktops_and_production_phones_can_list_or_add() {
     }
     // Two Mail reads per admitted caller: the list and the seeded add.
     assert_eq!(f.reads.load(Ordering::SeqCst), 6);
+}
+
+/// The page reads the senders by itself when it opens. On a phone nobody may sit at the
+/// computer that macOS would ask on.
+#[tokio::test]
+async fn only_the_desktop_app_here_lets_the_list_of_senders_make_macos_ask() {
+    use cerebellum_core::identity::PairedDevice;
+
+    let f = Setup::new(Some(true), true);
+    for (caller, may_ask) in [
+        (desktop(), true),
+        (paired(PairedDevice::ProductionPhone), false),
+        (paired(PairedDevice::App), false),
+    ] {
+        f.planes.routes.insert(CHANNEL, EPOCH, caller);
+        f.call(SENDERS_LIST, json!({"agent_id":AGENT})).await;
+        assert_eq!(*f.may_ask.lock().unwrap(), [may_ask]);
+        f.may_ask.lock().unwrap().clear();
+    }
+    // What macOS answers when it may not ask.
+    *f.accounts.lock().unwrap() = Err("automation_permission_required");
+    assert_eq!(
+        f.call(SENDERS_LIST, json!({"agent_id":AGENT})).await,
+        refusal("automation_permission_required")
+    );
 }
 
 #[tokio::test]

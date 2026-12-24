@@ -25,6 +25,8 @@ mod review_copy_driver;
 #[path = "../windows-program-linking.rs"]
 mod windows_program_linking;
 
+use std::collections::HashSet;
+
 use readers_review_binding::Binding;
 
 const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
@@ -452,27 +454,101 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
     ];
     status.extend_from_slice(paths);
     status.push(&release_script);
+    let unreadable = || format!("Git could not inspect the reviewed {subject} paths");
+    let differ = |names: &[&str]| {
+        // Usually leftovers of a script or test, so name them: without the
+        // names this reads like a source change that needs a new review.
+        let names = names.iter().take(5).copied().collect::<Vec<_>>();
+        format!(
+            "the reviewed {subject} paths hold files that differ from the commit, and the key is stale while they do: {}",
+            names.join(", ")
+        )
+    };
     let uncommitted = git_capture(&status)
         .ok()
         .filter(|out| out.status.success())
-        .ok_or_else(|| format!("Git could not inspect the reviewed {subject} paths"))?
+        .ok_or_else(unreadable)?
         .stdout;
     if !uncommitted.is_empty() {
-        // Usually leftovers of a script or test, so name them: without the
-        // names this reads like a source change that needs a new review.
         let listing = String::from_utf8_lossy(&uncommitted);
-        let names: Vec<_> = listing.lines().take(5).collect();
-        return Err(format!(
-            "the reviewed {subject} paths hold files that differ from the commit, and the key is stale while they do: {}",
-            names.join(", ")
-        ));
+        return Err(differ(&listing.lines().collect::<Vec<_>>()));
     }
     if !git_succeeds(&diff) {
         return Err(format!(
             "the reviewed {subject} paths changed after {commit}; the key is stale until they are reviewed again"
         ));
     }
+    // Status can still be told by a local filter that a changed file is the
+    // committed one, or look at another folder than Cargo. So compare the bytes too.
+    let mut listed = vec!["ls-files", "-z", "--"];
+    listed.extend_from_slice(paths);
+    listed.push(&release_script);
+    let listed = git_paths(&listed).ok_or_else(unreadable)?;
+    let changed = FILES_UNLIKE_HEAD
+        .get_or_init(files_unlike_head)
+        .as_ref()
+        .ok_or_else(unreadable)?;
+    let changed: Vec<_> = listed
+        .iter()
+        .filter(|path| changed.contains(*path))
+        .map(String::as_str)
+        .collect();
+    if !changed.is_empty() {
+        return Err(differ(&changed));
+    }
     Ok(())
+}
+
+/// Read once for all keys: this takes about half a second.
+static FILES_UNLIKE_HEAD: std::sync::OnceLock<Option<HashSet<String>>> = std::sync::OnceLock::new();
+
+/// Every file of HEAD whose bytes in the folder that Cargo compiles are others, or
+/// that isn't a regular file there. `None` if that can't be read.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Cargo runs this Git check at build time, outside the browser process and its spawn lock"
+)]
+fn files_unlike_head() -> Option<HashSet<String>> {
+    let root = workspace_root();
+    let tree = git_paths(&["ls-tree", "-r", "-z", "--full-tree", "HEAD"])?;
+    let mut unlike = HashSet::new();
+    let (mut committed, mut names) = (Vec::new(), String::new());
+    for entry in &tree {
+        // "<mode> <type> <object>\t<path>"
+        let (object, path) = entry.split_once('\t')?;
+        let object = object.rsplit(' ').next()?;
+        let file = root.join(path);
+        let regular = std::fs::symlink_metadata(&file).is_ok_and(|found| found.is_file());
+        // A line for each file is what Git reads below.
+        match file.to_str().filter(|name| regular && !name.contains('\n')) {
+            Some(name) => {
+                names.push_str(name);
+                names.push('\n');
+                committed.push((object, path));
+            }
+            None => {
+                unlike.insert(path.to_owned());
+            }
+        }
+    }
+    let list = std::path::Path::new(&std::env::var_os("OUT_DIR")?).join("files-of-head");
+    std::fs::write(&list, names).ok()?;
+    let hashed = git_command(&["hash-object", "--no-filters", "--stdin-paths"])
+        .stdin(std::fs::File::open(&list).ok()?)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let hashed = String::from_utf8(hashed.stdout).ok()?;
+    let hashed: Vec<_> = hashed.lines().collect();
+    if hashed.len() != committed.len() {
+        return None;
+    }
+    for ((object, path), hashed) in committed.into_iter().zip(hashed) {
+        if object != hashed {
+            unlike.insert(path.to_owned());
+        }
+    }
+    Some(unlike)
 }
 
 /// Every copy of the release script (HEAD, index and working tree) must keep
@@ -526,10 +602,7 @@ fn check_reviewed_release_script(
         git_blob(&format!("HEAD:{script}")).ok_or_else(|| stale("it cannot be read at HEAD"))?;
     let index = git_blob(&format!(":0:{script}"))
         .ok_or_else(|| stale("it cannot be read from the index"))?;
-    let root = std::env::var_os("CARGO_MANIFEST_DIR")
-        .map(|manifest| std::path::Path::new(&manifest).join("../.."))
-        .unwrap_or_else(|| std::path::PathBuf::from("../.."));
-    let path = root.join(script);
+    let path = workspace_root().join(script);
     let working = std::fs::symlink_metadata(&path)
         .ok()
         .filter(std::fs::Metadata::is_file)
@@ -542,6 +615,23 @@ fn check_reviewed_release_script(
         matches_review(&reviewed, &current).map_err(stale)?;
     }
     Ok(())
+}
+
+fn workspace_root() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(|manifest| std::path::Path::new(&manifest).join("../.."))
+        .unwrap_or_else(|| std::path::PathBuf::from("../.."))
+}
+
+/// The entries of a Git answer that ends each one with a zero byte.
+fn git_paths(args: &[&str]) -> Option<Vec<String>> {
+    let output = git_capture(args).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let entries = String::from_utf8(output.stdout).ok()?;
+    let entries = entries.split('\0').filter(|entry| !entry.is_empty());
+    Some(entries.map(str::to_owned).collect())
 }
 
 /// The exact bytes of a Git object, without the trimming `git_output` does.
@@ -560,7 +650,13 @@ fn git_command(args: &[&str]) -> std::process::Command {
     if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
         command.current_dir(std::path::Path::new(&manifest).join("../.."));
     }
-    command.args(["--no-optional-locks"]).args(args);
+    // These checks must not believe what the local repository is set to: a replaced
+    // commit shows another tree, and a program named as fsmonitor says which files
+    // changed.
+    command
+        .args(["--no-optional-locks", "--no-replace-objects"])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args);
     command
 }
 

@@ -45,14 +45,14 @@ pub(super) trait Kind: Send + Sync + 'static {
         adapter.make(time)
     }
 
-    /// Look at what Mail saved of the finished message with this `text`, before
+    /// Look at what Mail saved of the finished message with this content, before
     /// the commit. `left` is the time that the command has for it.
     fn check_saved<A: Adapter>(
         &self,
         _mail: &mut A,
         _budget: &mut Budget,
         _left: Duration,
-        _text: &str,
+        _draft: &MailDraft,
         _check: &impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         Ok(())

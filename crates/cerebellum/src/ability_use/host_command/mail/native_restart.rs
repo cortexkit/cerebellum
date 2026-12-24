@@ -89,7 +89,7 @@ impl NativeMail {
 
 impl Mail for NativeMail {
     fn lock(&self) -> Arc<Mutex<()>> {
-        Native::default().text_lock()
+        Native::which_may_ask(false).text_lock()
     }
 
     fn running(&self) -> Option<Process> {

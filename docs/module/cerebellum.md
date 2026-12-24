@@ -92,7 +92,7 @@ With **Ask by level**, the card asks for the level the action needs. If a later 
 - **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
 - **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443.
 - **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
-- **Don't allow** refuses the request. An unanswered card also expires without granting access.
+- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it covers every spelling that may reach the same mailbox: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, and the other domains of Gmail, iCloud and Proton.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 

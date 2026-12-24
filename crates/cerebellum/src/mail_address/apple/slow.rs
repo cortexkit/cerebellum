@@ -19,9 +19,12 @@ pub(super) type Mail = (String, u64);
 /// What can be passed over of a mail.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Part {
-    /// The list, the check and every read need one of these facts, so nothing can
-    /// be told of the mail without them.
+    /// The list, the check and every read need these facts to know whether the
+    /// mail is visible, so nothing can be told of the mail without them.
     Whole,
+    /// What the list and every read show of a visible mail. The check for new mail
+    /// doesn't need it and goes on counting the mail.
+    Details,
     Text,
     Headers,
     WasRepliedTo,
@@ -33,16 +36,13 @@ impl Part {
             Fact::Size | Fact::Source | Fact::Content => Self::Text,
             Fact::Headers => Self::Headers,
             Fact::WasRepliedTo => Self::WasRepliedTo,
-            Fact::MessageId
-            | Fact::Junk
-            | Fact::ToAddresses
-            | Fact::ToNames
-            | Fact::CcAddresses
-            | Fact::CcNames
-            | Fact::Sender
+            Fact::Sender
             | Fact::Subject
             | Fact::Read
-            | Fact::AttachmentNames => Self::Whole,
+            | Fact::ToNames
+            | Fact::CcNames
+            | Fact::AttachmentNames => Self::Details,
+            Fact::MessageId | Fact::Junk | Fact::ToAddresses | Fact::CcAddresses => Self::Whole,
         }
     }
 }
@@ -53,7 +53,7 @@ pub(super) type Slow = (Mail, Part);
 /// about a single mail, and the longest one measured took 0.27 seconds.
 const LEAST: Duration = Duration::from_secs(1);
 /// One busy stretch of Mail counts only once, also when several Fonsos ask for the
-/// same mail during it. The pause after a silence is at least as long.
+/// same mail during it.
 const APART: Duration = Duration::from_secs(60);
 const PASSED_OVER: Duration = Duration::from_secs(24 * 60 * 60);
 /// More are only possible if hundreds of mails are slow within one day.
@@ -72,8 +72,8 @@ struct Silence {
 }
 
 impl SlowMails {
-    /// An event about this part of a mail got no answer within `limit`. Every question first
-    /// gets the lists of the inboxes from Mail, so before a second silence Mail has
+    /// An event about this part of a mail got no answer within `limit`. Every question
+    /// first gets the lists of the inboxes from Mail, so before a second silence Mail has
     /// answered again.
     pub(super) fn unanswered(&mut self, slow: Slow, limit: Duration, now: Instant) {
         if limit < LEAST {

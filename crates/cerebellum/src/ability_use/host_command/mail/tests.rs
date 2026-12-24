@@ -30,6 +30,9 @@ pub(crate) enum Step {
     DraftsAfter,
     #[cfg(mail_address_reviewed)]
     ReadDraft,
+    /// Read whose a draft is.
+    #[cfg(mail_address_reviewed)]
+    ReadDraftHead,
     SetSender,
     SetSubject,
     AddTo,
@@ -73,7 +76,10 @@ impl Step {
     /// Whether the event names the outgoing message.
     pub(crate) fn names_the_message(self) -> bool {
         #[cfg(mail_address_reviewed)]
-        if matches!(self, MakeReply | DraftsBefore | DraftsAfter | ReadDraft) {
+        if matches!(
+            self,
+            MakeReply | DraftsBefore | DraftsAfter | ReadDraft | ReadDraftHead
+        ) {
             return false;
         }
         !matches!(
@@ -186,9 +192,9 @@ pub(crate) struct Fake {
     /// The number of each received mail that a reply was made to.
     #[cfg(mail_address_reviewed)]
     replied_to: Arc<Mutex<Vec<u64>>>,
-    /// Mail's drafts, each with its number and what it shows.
+    /// Mail's drafts, each with its number.
     #[cfg(mail_address_reviewed)]
-    drafts: Arc<Mutex<Vec<(i32, String)>>>,
+    drafts: Arc<Mutex<Vec<(i32, Draft)>>>,
     #[cfg(mail_address_reviewed)]
     drafts_made: Arc<AtomicUsize>,
     /// The person turned off "Place signature above quoted text", so Mail puts
@@ -210,6 +216,16 @@ pub(crate) struct Fake {
     pub(crate) before_event: Option<Hook>,
     #[cfg(test)]
     pub(crate) after_issue: Option<Hook>,
+}
+
+/// A message in Mail's drafts.
+#[cfg(mail_address_reviewed)]
+#[derive(Clone)]
+pub(crate) struct Draft {
+    pub(crate) subject: String,
+    pub(crate) to: Vec<String>,
+    /// What it shows.
+    pub(crate) content: String,
 }
 
 #[cfg(test)]
@@ -239,10 +255,10 @@ impl Fake {
 
     /// A draft of the person's, of another device or of ours.
     #[cfg(mail_address_reviewed)]
-    pub(crate) fn add_draft(&self, content: impl Into<String>) {
+    pub(crate) fn add_draft(&self, draft: Draft) {
         let number = self.drafts_made.fetch_add(1, Ordering::SeqCst) + 1;
-        let draft = (i32::try_from(number).unwrap(), content.into());
-        self.drafts.lock().unwrap().push(draft);
+        let number = i32::try_from(number).unwrap();
+        self.drafts.lock().unwrap().push((number, draft));
     }
 
     #[cfg(all(test, mail_address_reviewed))]
@@ -250,7 +266,7 @@ impl Fake {
         self.drafts
             .lock()
             .unwrap()
-            .retain(|(_, other)| other != content);
+            .retain(|(_, other)| other.content != content);
     }
 
     #[cfg(test)]
@@ -621,6 +637,15 @@ impl Driver {
 }
 
 impl Driver {
+    #[cfg(mail_address_reviewed)]
+    fn draft(&self, number: i32) -> Result<Draft, MailError> {
+        let drafts = self.fake.drafts.lock().unwrap();
+        let found = drafts.iter().find(|(other, _)| *other == number);
+        found
+            .map(|(_, draft)| draft.clone())
+            .ok_or(MailError::ObjectGone)
+    }
+
     fn chosen_signature(&self) -> Option<String> {
         if !self.fake.chooses_signatures {
             return None;
@@ -689,6 +714,15 @@ impl Adapter for Driver {
 
     fn rebind(&mut self) {
         self.run = Default::default();
+    }
+
+    #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
+    fn run(&self) -> Option<crate::mail_leftovers::Run> {
+        self.run.get().map(|run| crate::mail_leftovers::Run {
+            // Another run can have the same process id.
+            pid: 1,
+            started: *run as u64,
+        })
     }
 
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
@@ -792,11 +826,14 @@ impl Adapter for Driver {
     #[cfg(mail_address_reviewed)]
     fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
         failure(self.event(ReadDraft, time, None)?)?;
-        let drafts = self.fake.drafts.lock().unwrap();
-        let found = drafts.iter().find(|(other, _)| *other == number);
-        found
-            .map(|(_, content)| content.clone())
-            .ok_or(MailError::ObjectGone)
+        Ok(self.draft(number)?.content)
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError> {
+        failure(self.event(ReadDraftHead, time, None)?)?;
+        let Draft { subject, to, .. } = self.draft(number)?;
+        Ok(DraftHead { subject, to })
     }
 
     fn set(
@@ -937,12 +974,16 @@ impl Adapter for Driver {
             // Mail shows the spaces and blank lines of a signature in its own way.
             let text = target.text.replace(' ', "\u{a0}").replace('\n', "\r\n");
             let reply = target.data.content.is_none();
-            self.fake
-                .add_draft(match (reply, self.fake.signature_below) {
-                    (false, _) => text,
-                    (true, false) => format!("{text}\n{QUOTE}"),
-                    (true, true) => format!("{QUOTE}\n{text}"),
-                });
+            let content = match (reply, self.fake.signature_below) {
+                (false, _) => text,
+                (true, false) => format!("{text}\n{QUOTE}"),
+                (true, true) => format!("{QUOTE}\n{text}"),
+            };
+            self.fake.add_draft(Draft {
+                subject: target.data.subject.clone(),
+                to: target.data.to.clone(),
+                content,
+            });
         }
         failure(change)
     }

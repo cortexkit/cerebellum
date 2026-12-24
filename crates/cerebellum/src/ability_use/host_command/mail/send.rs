@@ -718,7 +718,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             &mut self.adapter,
             &mut self.budget,
             left,
-            self.draft.body(),
+            &self.draft,
             &|| context.check_before_write(),
         )
     }

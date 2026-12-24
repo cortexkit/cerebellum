@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use super::*;
 use crate::{
-    ability_use::host_command::mail::tests::QUOTE,
+    ability_use::host_command::mail::tests::{Draft, QUOTE},
     mail_replies::{Answered, MailReplies},
 };
 
@@ -22,6 +22,15 @@ fn right() -> String {
 
 fn wrong() -> String {
     format!("{QUOTE}\n{BODY}")
+}
+
+/// A draft with the subject and the recipient of the reply.
+fn ours(content: impl Into<String>) -> Draft {
+    Draft {
+        subject: "Re: Private question".into(),
+        to: vec![WRITER.into()],
+        content: content.into(),
+    }
 }
 
 /// Calls `hook` with the pretend Mail, the step, and how often that step came
@@ -70,7 +79,7 @@ async fn a_reply_that_mail_puts_below_the_original_is_refused_at_once() {
     fake.signature_below = true;
     // The same reply, refused earlier for another reason. It says nothing about
     // the one that is made now.
-    fake.add_draft(right());
+    fake.add_draft(ours(right()));
     let rig = Replies::with(fake);
     assert_eq!(rig.approved().await, refused("reply_below_original", BELOW));
     let mut steps = vec![Accounts];
@@ -102,7 +111,7 @@ async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() 
     let late = mail(|mail, step, before| match step {
         SaveBeforeSend => Some(Change::NoDraft),
         DraftsAfter if before == 2 => {
-            mail.add_draft(right());
+            mail.add_draft(ours(right()));
             None
         }
         _ => None,
@@ -110,12 +119,12 @@ async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() 
     // It has no text at first. Mail gives a saved message a new number.
     let empty = mail(|mail, step, before| match step {
         SaveBeforeSend => {
-            mail.add_draft("\u{a0}\n");
+            mail.add_draft(ours("\u{a0}\n"));
             Some(Change::NoDraft)
         }
         DraftsAfter if before == 1 => {
             mail.remove_draft("\u{a0}\n");
-            mail.add_draft(right());
+            mail.add_draft(ours(right()));
             None
         }
         _ => None,
@@ -128,8 +137,10 @@ async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() 
         empty,
         unanswered(DraftsAfter, Change::LostReply),
         unanswered(ReadDraft, Change::LostReply),
+        unanswered(ReadDraftHead, Change::LostReply),
         // The draft is gone between the two questions.
         unanswered(ReadDraft, Change::ObjectGone),
+        unanswered(ReadDraftHead, Change::ObjectGone),
     ]
     .into_iter()
     .enumerate()
@@ -142,7 +153,7 @@ async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() 
 
 #[tokio::test]
 async fn an_answer_that_stays_unreadable_lets_no_reply_out() {
-    for lost in [DraftsAfter, ReadDraft] {
+    for lost in [DraftsAfter, ReadDraftHead, ReadDraft] {
         let rig = Replies::with(hooked(move |at| (at == lost).then_some(Change::LostReply)));
         let expected = refused("reply_not_checked", NOT_CHECKED);
         assert_eq!(rig.approved().await, expected, "{lost:?}");
@@ -165,31 +176,82 @@ async fn an_answer_that_stays_unreadable_lets_no_reply_out() {
     rig.assert_not_sent_and_not_noted();
 }
 
-/// Mail lists the other draft first, and it doesn't stop a right reply.
+/// Mail lists the other draft first. It has another subject or recipient, so whatever
+/// it says decides nothing.
 #[tokio::test]
 async fn another_new_draft_never_stops_a_right_reply_nor_lets_a_wrong_one_out() {
-    for other in ["Dear Ada,".to_owned(), String::new(), wrong()] {
+    let to_ada = |content: String| Draft {
+        to: vec!["ada@example.com".into()],
+        ..ours(content)
+    };
+    let another_subject = |content: String| Draft {
+        subject: "Re: Another question".into(),
+        ..ours(content)
+    };
+    for other in [
+        ours("Dear Ada,"),
+        to_ada(String::new()),
+        to_ada(wrong()),
+        to_ada(right()),
+        another_subject(wrong()),
+        another_subject(right()),
+    ] {
+        let case = other.content.clone();
         for (below, unread) in [(false, false), (false, true), (true, false)] {
-            let content = other.clone();
+            let other = other.clone();
             let mut fake = mail(move |mail, step, before| match step {
                 SaveBeforeSend => {
-                    mail.add_draft(content.clone());
+                    mail.add_draft(other.clone());
                     None
                 }
-                // The second question is the one for our own draft.
-                ReadDraft if unread && before == 1 => Some(Change::LostReply),
+                // The second question is about our own draft.
+                ReadDraftHead if unread && before == 1 => Some(Change::LostReply),
                 _ => None,
             });
             fake.signature_below = below;
             let rig = Replies::with(fake);
             let reply = rig.approved().await;
             if below {
-                assert_eq!(reply, refused("reply_below_original", BELOW), "{other:?}");
+                assert_eq!(reply, refused("reply_below_original", BELOW), "{case:?}");
                 rig.assert_not_sent_and_not_noted();
             } else {
-                assert_eq!(reply["result"]["status"], "sent", "{other:?}: {reply}");
+                assert_eq!(reply["result"]["status"], "sent", "{case:?}: {reply}");
             }
         }
+    }
+}
+
+/// A draft of an earlier try can get a new number while the reply is made. It has the
+/// same subject, recipient and text, but the person's setting may have been another.
+#[tokio::test]
+async fn of_two_drafts_of_the_reply_the_one_with_the_text_below_decides() {
+    for (earlier, below) in [(right(), true), (wrong(), false)] {
+        let mut fake = mail(move |mail, step, _| {
+            if step == SaveBeforeSend {
+                mail.add_draft(ours(earlier.clone()));
+            }
+            None
+        });
+        fake.signature_below = below;
+        let rig = Replies::with(fake);
+        let expected = refused("reply_below_original", BELOW);
+        assert_eq!(rig.approved().await, expected, "{below}");
+        rig.assert_not_sent_and_not_noted();
+    }
+
+    // One that can't be read doesn't let the other one pass.
+    for unreadable in [Some(Change::LostReply), None] {
+        let rig = Replies::with(mail(move |mail, step, before| match step {
+            SaveBeforeSend => {
+                mail.add_draft(ours(""));
+                None
+            }
+            ReadDraft if before % 2 == 0 => unreadable,
+            _ => None,
+        }));
+        let expected = refused("reply_not_checked", NOT_CHECKED);
+        assert_eq!(rig.approved().await, expected);
+        rig.assert_not_sent_and_not_noted();
     }
 }
 

@@ -5,7 +5,7 @@
 use super::{races::withdraw_mail_ability, *};
 use crate::{
     email_rules::{Store, FILE as RULES},
-    mail_leftovers::{Leftovers, FILE},
+    mail_leftovers::{Attempt, Leftovers, Remains, FILE},
 };
 use cortexkit_test_support::ScratchDir;
 use std::{path::PathBuf, sync::atomic::AtomicBool};
@@ -288,7 +288,11 @@ async fn a_signature_that_mail_makes_after_the_call_has_asked_is_removed() {
         let module = Module::new(&fake).await;
         let reply = module.call(action).await;
         assert_eq!(reply["outcome"], "mail_failed", "{reply}");
-        assert_eq!(fake.signatures().len(), 2, "{action}: Mail made it late");
+        let [_, late] = &fake.signatures()[..] else {
+            panic!("{action}: Mail made it late");
+        };
+        let said = reply["message"].as_str().unwrap();
+        assert!(said.ends_with(&tail(late)), "{said}");
         assert_eq!(module.note().as_deref(), Some(NOTE), "{action}");
         // The first try comes after 5 s, and the second question 5 s later.
         tokio::time::sleep(Duration::from_millis(10_500)).await;
@@ -308,32 +312,93 @@ async fn a_signature_that_mail_makes_after_the_call_has_asked_is_removed() {
     }
 }
 
+const LATE: &str = "Alfonso temporary text 1f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
+
+/// A call whose signature Mail hasn't made yet when it names none.
+fn late_call(leftovers: &Arc<Leftovers>, name: &str) {
+    let running = leftovers.expect().unwrap();
+    leftovers.making(name);
+    leftovers.may_come_late(name);
+    drop(running);
+    leftovers.named_in_call(&[]);
+}
+
+/// The question waits for its turn while a call has Mail make another signature.
+#[test]
+fn a_none_from_before_a_call_that_the_question_waited_for_is_not_the_first_of_two() {
+    let fake = Fake::default();
+    let leftovers = Arc::new(Leftovers::default());
+    let ask = fake.remover();
+    late_call(&leftovers, OLD);
+    let Attempt::NamedNone(first) = ask(&leftovers, None) else {
+        panic!("Mail names none for the first time");
+    };
+    let (other, users) = (fake.other_call(), fake.lock_users());
+    let asked = std::thread::scope(|scope| {
+        let asking = scope.spawn(|| ask(&leftovers, Some(first)));
+        let started = std::time::Instant::now();
+        // It has its copy of Mail and of the lock.
+        while fake.lock_users() < users + 2 {
+            assert!(started.elapsed() < HANG_GUARD, "the question must wait");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        late_call(&leftovers, LATE);
+        drop(other);
+        asking.join().unwrap()
+    });
+    assert!(matches!(asked, Attempt::NamedNone(_)), "{asked:?}");
+    assert!(leftovers.may_exist(), "nobody would look for the text");
+}
+
+/// Mail makes the late signature after its first answer, and is opened again before
+/// the second question. It then names none because it hasn't loaded its list.
+#[tokio::test(start_paused = true)]
+async fn a_none_from_another_run_of_mail_is_not_the_second_one() {
+    let mut fake = Fake::default();
+    let lists = AtomicUsize::new(0);
+    fake.hook = Some(Arc::new(move |step| {
+        let second = step == ListSignatures && lists.fetch_add(1, Ordering::SeqCst) == 1;
+        second.then_some(Change::NotLoaded)
+    }));
+    let leftovers = Arc::new(Leftovers::default());
+    let (mail, ask, asked) = (fake.clone(), fake.remover(), AtomicUsize::new(0));
+    leftovers.connect(Arc::new(move |leftovers, named_none| {
+        if asked.fetch_add(1, Ordering::SeqCst) == 1 {
+            mail.add_signature(OLD);
+            mail.close();
+            mail.open_again();
+        }
+        ask(leftovers, named_none)
+    }));
+    late_call(&leftovers, OLD);
+    leftovers.call_ended(Some(OLD));
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert_eq!(count(&fake, ListSignatures), 2);
+    assert!(leftovers.may_exist(), "nobody would look for the text");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!leftovers.may_exist());
+}
+
 /// The watch has asked Mail once. Its second question waits for another call,
 /// whose signature Mail makes late as well. The first "none" says nothing about
 /// that signature.
 #[tokio::test(start_paused = true)]
 async fn a_late_signature_between_the_two_questions_of_the_watch_is_removed() {
-    const LATE: &str = "Alfonso temporary text 1f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
     let fake = Fake::default();
     let leftovers = Arc::new(Leftovers::default());
-    let call = |leftovers: &Arc<Leftovers>, name: &str| {
-        let running = leftovers.expect().unwrap();
-        leftovers.making(name);
-        leftovers.may_come_late();
-        drop(running);
-        leftovers.named_in_call(&[]);
-    };
     let (this, ask) = (Arc::downgrade(&leftovers), fake.remover());
     let asked = Arc::new(AtomicUsize::new(0));
     let questions = Arc::clone(&asked);
     leftovers.connect(Arc::new(move |leftovers, named_none| {
         if questions.fetch_add(1, Ordering::SeqCst) == 1 {
-            call(&this.upgrade().unwrap(), LATE);
+            late_call(&this.upgrade().unwrap(), LATE);
         }
         ask(leftovers, named_none)
     }));
-    call(&leftovers, OLD);
-    assert_eq!(leftovers.call_ended(Some(OLD)), None);
+    late_call(&leftovers, OLD);
+    assert_eq!(leftovers.call_ended(Some(OLD)), Some(Remains::Own));
     assert!(leftovers.may_exist() && leftovers.watches());
 
     tokio::time::sleep(Duration::from_millis(10_500)).await;

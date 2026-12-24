@@ -6,7 +6,8 @@ use cerebellum_ability::mail_address::same_mail_address;
 use serde_json::{json, Value};
 
 use super::{
-    id::MailId, Details, FullMail, InboxMail, Lookup, MailKey, MailWorker, Original, SourceError,
+    id::MailId, Details, Found, FullMail, InboxMail, Lookup, MailKey, MailWorker, Original,
+    SourceError,
 };
 
 /// The source only answers with mail from an account's inbox, and leaves out
@@ -53,14 +54,14 @@ impl ReadError {
 }
 
 /// Reads the details of mails found on a page. Each slot belongs to the key at
-/// the same place. It is None when that mail is gone or no longer visible, or
-/// when its number now belongs to another mail.
+/// the same place. The mail counts as gone when it is no longer visible, or when
+/// its number now belongs to another mail.
 pub(crate) async fn details(
     worker: &MailWorker,
     address: &str,
     keys: &[MailKey],
     deadline: Instant,
-) -> Result<Vec<Option<Visible<Details>>>, SourceError> {
+) -> Result<Vec<Found<Visible<Details>>>, SourceError> {
     let found = worker
         .details(keys.to_vec(), address.to_owned(), deadline)
         .await?;
@@ -68,12 +69,16 @@ pub(crate) async fn details(
         .iter()
         .zip(found)
         .map(|(key, found)| {
-            let details =
-                found.filter(|found| found.mail.key == *key && is_visible(&found.mail, address))?;
-            Some(Visible {
-                id: MailId::mint(key)?,
-                mail: details,
-            })
+            let mail = match found {
+                Found::Mail(mail) => mail,
+                Found::Gone => return Found::Gone,
+                Found::Unreadable => return Found::Unreadable,
+            };
+            if mail.mail.key != *key || !is_visible(&mail.mail, address) {
+                return Found::Gone;
+            }
+            // Without an id the Fonso can't be told of it either.
+            MailId::mint(key).map_or(Found::Unreadable, |id| Found::Mail(Visible { id, mail }))
         })
         .collect())
 }

@@ -34,7 +34,6 @@ pub(super) struct Seen {
 
 /// The commands' adapter, with a line for each event: its name, what came of it
 /// and how long it took. It holds no text and no address.
-#[derive(Default)]
 pub(super) struct Logged {
     native: Native,
     seen: Arc<Mutex<Seen>>,
@@ -44,12 +43,21 @@ pub(super) struct Logged {
 }
 
 impl Logged {
+    fn new(seen: Arc<Mutex<Seen>>) -> Self {
+        Self {
+            // A person has started the program and can answer macOS.
+            native: Native::which_may_ask(true),
+            seen,
+            before_send: None,
+            signature: None,
+        }
+    }
+
     #[cfg(mail_address_reviewed)]
     pub(super) fn watched(seen: Arc<Mutex<Seen>>, before_send: BeforeSend) -> Self {
         Self {
-            seen,
             before_send: Some(before_send),
-            ..Self::default()
+            ..Self::new(seen)
         }
     }
 
@@ -100,6 +108,11 @@ impl Adapter for Logged {
         self.native.rebind();
     }
 
+    #[cfg(all(mail_reviewed, any(test, target_os = "macos")))]
+    fn run(&self) -> Option<crate::mail_leftovers::Run> {
+        self.native.run()
+    }
+
     fn accounts(&mut self, time: &mut Window) -> Result<Vec<Account>, MailError> {
         self.log("read the accounts", time, |mail, time| mail.accounts(time))
     }
@@ -116,6 +129,13 @@ impl Adapter for Logged {
     #[cfg(mail_address_reviewed)]
     fn drafts(&mut self, time: &mut Window) -> Result<Vec<i32>, MailError> {
         self.log("list the drafts", time, |mail, time| mail.drafts(time))
+    }
+
+    #[cfg(mail_address_reviewed)]
+    fn draft_head(&mut self, time: &mut Window, number: i32) -> Result<DraftHead, MailError> {
+        self.log("read whose a new draft is", time, |mail, time| {
+            mail.draft_head(time, number)
+        })
     }
 
     #[cfg(mail_address_reviewed)]
@@ -307,7 +327,7 @@ pub fn made_by_programs(mail: &MailProcess) -> Result<Made, Duration> {
 
 /// How many temporary signatures Mail has now.
 pub fn temporary_signatures() -> Result<usize, String> {
-    let mut mail = Native::default();
+    let mut mail = Native::which_may_ask(true);
     let mut budget = Budget {
         deadline: Instant::now() + Native::EVENT_TIMEOUT * 5,
         remaining: Native::EVENT_TIMEOUT,
@@ -351,7 +371,13 @@ impl CommandMessage {
         // No note on disk: the program looks itself what is left.
         let temporary = Arc::new(Temporary::new(Arc::default()));
         Ok(Self {
-            work: Work::new(Logged::default(), draft, command, deadline, temporary),
+            work: Work::new(
+                Logged::new(Arc::default()),
+                draft,
+                command,
+                deadline,
+                temporary,
+            ),
             sender: None,
             refused: None,
         })

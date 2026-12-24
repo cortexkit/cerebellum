@@ -254,6 +254,7 @@ fn built() -> Vec<Step> {
         ReReadAccounts,
         SaveBeforeSend,
         DraftsAfter,
+        ReadDraftHead,
         ReadDraft,
     ]);
     steps

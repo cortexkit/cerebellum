@@ -28,7 +28,7 @@ pub(super) struct NewMail {
     /// There is more to look at, so another check should follow at once. This
     /// can come with a count of 0.
     pub more: bool,
-    /// The mails this check passed over because Mail didn't answer about them, so
+    /// The mails this check passed over because Mail didn't tell about them, so
     /// nobody knows whether they are new or for this address. Each check that comes
     /// by the same mail counts it again: `count` never includes it.
     #[serde(skip_serializing_if = "is_zero")]
@@ -138,7 +138,7 @@ pub(super) async fn check(
             pass.newest_second = pass.newest_second.max(met);
             processed += 1;
         }
-        skipped += page.passed_over(processed);
+        skipped += page.unreadable(processed);
         let progress = page.progress(processed)?;
         pass.position = progress.position;
         // Also passes unreadable mail that has no position of its own.

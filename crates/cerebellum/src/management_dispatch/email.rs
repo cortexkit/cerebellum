@@ -102,11 +102,15 @@ impl Call<'_> {
     }
 
     async fn run(&self, params: Params<'_>) -> Result<Value, Failure> {
-        let mut reader = Reader::default();
         let Params::Add(params) = params else {
+            // This comes by itself when the page opens, wherever that is. Only at this
+            // computer the person sees the question that macOS then asks.
+            let here = ability_access::desktop_operator(self.facts);
+            let mut reader = Reader::which_may_ask(here);
             let accounts = self.read(&mut reader).await?;
             return Ok(json!({"result": {"accounts": accounts}}));
         };
+        let mut reader = Reader::which_may_ask(true);
         if !params.valid_account_structure() {
             return Err(Failure::code("accounts_invalid"));
         }

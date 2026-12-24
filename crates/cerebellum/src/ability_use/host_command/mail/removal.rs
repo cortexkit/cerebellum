@@ -18,8 +18,8 @@ const TRY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a try waits for calls that are putting their text in.
 const TRY_WAIT: Duration = Duration::from_secs(20);
 
-/// Remove every temporary signature of a running Mail now. `named_none` is the
-/// number of makings when Mail named none a few seconds ago.
+/// Remove every temporary signature of a running Mail now. `named_none` is what held
+/// when Mail named none a few seconds ago.
 pub(super) fn remove_leftovers<A: Adapter>(
     adapter: &mut A,
     leftovers: &Leftovers,
@@ -33,9 +33,6 @@ pub(super) fn remove_leftovers<A: Adapter>(
     if !leftovers.may_exist() {
         return Attempt::Removed;
     }
-    // Calls make their signatures under the lock, so this number holds until the
-    // end of the try.
-    let makings = leftovers.makings();
     let mut budget = Budget {
         deadline: Instant::now() + TRY_TIMEOUT,
         remaining: TRY_TIMEOUT,
@@ -45,6 +42,12 @@ pub(super) fn remove_leftovers<A: Adapter>(
         // process.
         let found = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
         leftovers.asked(true);
+        let Some(mail) = adapter.run() else {
+            return Ok(Attempt::Failed);
+        };
+        // All events of this try go to that run of Mail. Calls make their signatures
+        // under the lock, so their number holds until the end of the try as well.
+        let makings = leftovers.makings(mail);
         if found.is_empty() {
             return Ok(if named_none != Some(makings) {
                 Attempt::NamedNone(makings)

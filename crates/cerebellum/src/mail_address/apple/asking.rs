@@ -13,10 +13,16 @@ use super::{
 };
 use crate::mail_threads::note;
 
-/// The most time for one event. With 30,000 mails Mail took up to 0.84 seconds
-/// for one about the whole inbox, and about 16 milliseconds for any other. But
-/// right after it had loaded an inbox, it once took 1.8 seconds for a small one.
+/// The most time for one event about everything in Mail or in one inbox. With 30,000
+/// mails Mail took up to 0.84 seconds for one about the whole inbox, and about 16
+/// milliseconds for any other. But right after it had loaded an inbox, it once took
+/// 1.8 seconds for a small one.
 const LIMIT: Duration = Duration::from_secs(5);
+/// The same for one about a single mail. This is enough to mark the mail as slow,
+/// but less than [`ENOUGH`]: a mail that Mail can't handle is passed over soon and is
+/// no reason to stop reading all others.
+const MAIL_LIMIT: Duration = Duration::from_secs(2);
+const _: () = assert!(MAIL_LIMIT.as_nanos() < ENOUGH.as_nanos());
 /// An event is only sent with at least this much time.
 const INBOX_LEAST: Duration = Duration::from_secs(2);
 const MAIL_LEAST: Duration = Duration::from_millis(500);
@@ -98,6 +104,11 @@ impl<R: RawMail> Asking<'_, R> {
         Ok(left.min(LIMIT))
     }
 
+    /// The time for an event about a single mail.
+    fn time_for_a_mail(&self) -> Result<Duration, SourceError> {
+        Ok(self.time(MAIL_LEAST)?.min(MAIL_LIMIT))
+    }
+
     /// What the error of an event that had this much time means for the whole
     /// question.
     fn whole(&self, error: EventError, limit: Duration) -> SourceError {
@@ -152,6 +163,16 @@ impl<R: RawMail> Asking<'_, R> {
         self.passed_over.contains(&(mail, part))
     }
 
+    /// For a mail that is known to be visible. Without its details it can't be told,
+    /// but it is there, so it must not count as missing.
+    pub(super) fn check_details(&self, inbox: &Inbox, number: u64) -> Result<(), SourceError> {
+        if self.passes_over(inbox, number, Part::Details) {
+            Err(SourceError::Deadline)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Reads the facts of several mails, in their order. A mail is None if it
     /// is gone or one of its facts can't be read. The answer ends in front of
     /// the first mail there was no time for or that Mail was silent about. It is
@@ -171,7 +192,7 @@ impl<R: RawMail> Asking<'_, R> {
             }
             let mut facts = BTreeMap::new();
             for fact in mail.facts {
-                let Ok(limit) = self.time(MAIL_LEAST) else {
+                let Ok(limit) = self.time_for_a_mail() else {
                     return Ok(read);
                 };
                 let answer = self

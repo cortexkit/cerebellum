@@ -192,6 +192,25 @@ impl Row<'_> {
     }
 }
 
+/// `text` with a plain space for each no-break space between two letters or digits,
+/// where nobody can tell them apart, and with a line feed for the other two line
+/// breaks. Beside a sign a no-break space stays: French writes it before "?" and "€".
+/// Nothing that [`hides_something`] allows is refused afterwards.
+pub(super) fn with_usual_blanks(text: &str) -> String {
+    let text: Vec<char> = text.chars().collect();
+    // A mark belongs to the letter in front of it.
+    let of_word = |at: Option<usize>| {
+        let c = at.and_then(|at| text.get(at));
+        c.is_some_and(|c| c.is_alphanumeric() || is_mark(*c))
+    };
+    let usual = |(at, &c): (usize, &char)| match c {
+        '\u{a0}' | '\u{202f}' if of_word(at.checked_sub(1)) && of_word(Some(at + 1)) => ' ',
+        '\u{2028}' | '\u{2029}' => '\n',
+        c => c,
+    };
+    text.iter().enumerate().map(usual).collect()
+}
+
 /// One line with plain spaces in place of the blanks that it may not have.
 pub(super) fn with_plain_blanks(line: &[char]) -> String {
     let mut plain = String::new();

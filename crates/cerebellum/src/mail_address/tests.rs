@@ -265,8 +265,9 @@ async fn details_and_one_return_the_fresh_facts_with_their_own_content() {
         .details(keys, ADDRESS.into(), deadline())
         .await
         .unwrap();
-    assert!(details[0].as_ref().unwrap().mail.key == *missing_id.key());
-    let current = details[1].as_ref().unwrap();
+    let details: Vec<_> = details.into_iter().map(|it| it.mail().unwrap()).collect();
+    assert!(details[0].mail.key == *missing_id.key());
+    let current = &details[1];
     assert!(current.mail.key == *replacement.key());
     assert_eq!(current.mail.to[0].address, other_spelling);
     assert_eq!(current.subject.as_deref(), Some("Replacement"));
@@ -321,4 +322,19 @@ async fn a_running_timeout_does_not_release_the_worker_or_deliver_its_late_answe
     held.release.send(()).unwrap();
     assert_eq!(worker.state(deadline()).await.unwrap(), State::Ready);
     assert_eq!(fake.questions(), [Question::Page, Question::State]);
+}
+
+#[tokio::test]
+async fn a_question_that_panics_ends_only_its_own_call() {
+    let fake = FakeMail::new(vec![Message::new("account-a", 1, 10, ADDRESS)]);
+    let worker = MailWorker::start(fake.clone()).unwrap();
+    for round in 1..=2 {
+        fake.panic_at_next(Question::Page);
+        let error = worker.page(query(1), deadline()).await.err().unwrap();
+        // Nothing of what the code worked on.
+        assert_eq!(error.reply(), json!({"outcome": "internal_error"}));
+        let page = worker.page(query(1), deadline()).await.unwrap();
+        assert_eq!(page.looked_at(), 1);
+        assert_eq!(fake.started_anew(), round);
+    }
 }

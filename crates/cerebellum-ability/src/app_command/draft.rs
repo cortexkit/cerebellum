@@ -16,7 +16,10 @@ pub(crate) const MAX_SUBJECT_SCALARS: usize = 200;
 const MAX_BODY_BYTES: usize = 65_536;
 const REQUIRED_MEMBERS: [&str; 3] = ["to", "subject", "body"];
 
-/// Checked draft content, preserved as decoded from the request.
+/// Checked draft content. What the person sees, what Mail gets and what is compared
+/// afterwards all come from here. It is as decoded from the request, but for blanks
+/// and line breaks that look like the usual ones and could carry data: they are the
+/// usual ones here.
 pub struct MailDraft {
     from: Option<String>,
     to: Vec<String>,
@@ -52,8 +55,8 @@ impl MailDraft {
         Ok(Self {
             from: from.map(str::to_owned),
             to: to.iter().map(|address| (*address).to_owned()).collect(),
-            subject: subject.to_owned(),
-            body: body.to_owned(),
+            subject: hidden::with_usual_blanks(subject),
+            body: hidden::with_usual_blanks(body),
         })
     }
 
