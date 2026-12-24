@@ -58,11 +58,6 @@ fn subjects(replies: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn decoded(reply: &Value) -> Value {
-    let cursor = reply["next_cursor"].as_str().unwrap();
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(cursor).unwrap()).unwrap()
-}
-
 async fn started<T>(question: tokio::sync::oneshot::Receiver<T>) {
     let started = tokio::time::timeout(crate::test_support::HANG_GUARD, question).await;
     assert!(matches!(started, Ok(Ok(_))), "the question must be asked");
@@ -348,47 +343,34 @@ async fn a_failure_on_a_later_page_keeps_what_the_call_found_before() {
 }
 
 #[tokio::test]
-async fn a_cursor_behind_other_peoples_mail_holds_only_its_place() {
-    let messages = inbox_of([OTHER; 11]);
-    let last = messages[1].position();
-    let inbox = Inbox::new(messages, 100, 10);
-    let reply = inbox.list(20, None).await;
-    assert_eq!(reply["items"], json!([]));
-    assert_eq!(
-        decoded(&reply),
-        json!({
-            "grant": grant(),
-            "after": {"received_second": 2, "tie_breaker": last.tie_breaker},
-        })
-    );
+async fn a_cursor_tells_nothing_about_the_mail_behind_it() {
+    let inbox = Inbox::new(inbox_of([OTHER; 11]), 100, 10);
+    let replies = [inbox.list(20, None).await, inbox.list(20, None).await];
+    let [first, second] = replies.map(|reply| {
+        assert_eq!(reply["items"], json!([]));
+        reply["next_cursor"].as_str().unwrap().to_owned()
+    });
+    // The same place, but another text of only 16 random bytes each time.
+    assert_ne!(first, second);
+    assert_eq!(URL_SAFE_NO_PAD.decode(first).unwrap().len(), 16);
 }
 
 #[tokio::test]
-async fn a_cursor_that_is_malformed_or_from_another_permission_is_refused() {
+async fn a_cursor_that_is_unknown_or_from_another_permission_is_refused() {
     let mut inbox = Inbox::new(inbox_of([ADDRESS; 3]), 100, 1_000);
-    let reply = inbox.list(1, None).await;
-    let good = reply["next_cursor"].clone();
-    let changed = |member: &str, value: Value| {
-        let mut cursor = decoded(&reply);
-        cursor[member] = value;
-        json!(URL_SAFE_NO_PAD.encode(cursor.to_string()))
-    };
+    let good = inbox.list(1, None).await["next_cursor"].take();
     let asked = inbox.mail.questions();
     let refused = json!({
         "outcome": "ability_args_invalid", "message": "the ability arguments are invalid",
     });
-    for malformed in [
+    for unknown in [
         json!(""),
         json!("made up"),
         json!(format!("{}=", good.as_str().unwrap())),
-        json!(URL_SAFE_NO_PAD.encode("{}")),
+        json!(URL_SAFE_NO_PAD.encode([0; 16])),
         json!("a".repeat(1_000_000)),
-        changed("grant", json!("another")),
-        changed("after", json!(null)),
-        changed("extra", json!(true)),
-        changed("after", json!({"received_second": 1, "tie_breaker": [1]})),
     ] {
-        let error = inbox.try_list(1, &malformed).await.unwrap_err();
+        let error = inbox.try_list(1, &unknown).await.unwrap_err();
         assert_eq!(error.reply(), refused);
     }
     for other in [
@@ -402,11 +384,11 @@ async fn a_cursor_that_is_malformed_or_from_another_permission_is_refused() {
     }
     assert_eq!(inbox.mail.questions(), asked, "Mail isn't asked");
 
-    // Nothing but the permission binds it: a restart or another limit doesn't.
+    // Another limit doesn't matter, but a restart of the service ends the list.
     inbox.grant = grant();
+    let rest = inbox.try_list(50, &good).await.unwrap();
+    assert_eq!(dates(&rest), [2, 1]);
     let restarted = Inbox::new(inbox_of([ADDRESS; 3]), 100, 1_000);
-    for inbox in [inbox, restarted] {
-        let rest = inbox.try_list(50, &good).await.unwrap();
-        assert_eq!(dates(&rest), [2, 1]);
-    }
+    let error = restarted.try_list(50, &good).await.unwrap_err();
+    assert_eq!(error.reply(), refused);
 }

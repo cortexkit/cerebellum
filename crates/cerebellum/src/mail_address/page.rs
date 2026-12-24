@@ -1,11 +1,9 @@
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{InboxMail, MailKey, SourceError};
 
 /// A point in the order, not a reference to a mail that must still exist.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Position {
     pub received_second: i64,
     pub tie_breaker: [u8; 32],

@@ -13,6 +13,7 @@ use tokio::{
 };
 
 use super::{
+    cursor::ListCursors,
     permission::{MailPermission, Question},
     visible::ReadError,
     Details, FullMail, Lookup, MailKey, MailSource, Original, Page, PageQuery, SourceError, State,
@@ -28,6 +29,8 @@ pub(crate) struct MailWorker {
     /// None in tests that don't ask macOS for the permission.
     permission: Option<Question>,
     pauses: Arc<AtomicU64>,
+    /// Shared by all calls, like the thread.
+    pub(super) list_cursors: ListCursors,
     /// How many questions have queued so far, answered ones included.
     #[cfg(test)]
     pub(super) queued: std::sync::atomic::AtomicUsize,
@@ -49,6 +52,7 @@ impl MailWorker {
             slot: Arc::new(Semaphore::new(1)),
             permission: None,
             pauses: Arc::default(),
+            list_cursors: ListCursors::default(),
             #[cfg(test)]
             queued: Default::default(),
         })

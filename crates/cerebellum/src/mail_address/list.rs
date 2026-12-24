@@ -1,12 +1,11 @@
 //! `messages.list`: a walk through all inboxes, newest first, over many calls.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Instant};
 
 use cerebellum_ability::{mail_address::MailItem, page::MAX_PAGE_BYTES};
 use serde_json::{json, Value};
 
 use super::{
-    cursor,
     page::{Direction, Entry, Page, PageQuery},
     reads::{mail, Reader},
     visible::{details, is_visible, ReadError},
@@ -28,8 +27,12 @@ pub(super) async fn list(
     cursor: Option<&str>,
     limit: usize,
 ) -> Result<Value, ReadError> {
+    let cursors = &reader.worker.list_cursors;
     let start = cursor
-        .map(|cursor| cursor::decode(&reader.grant, cursor).ok_or(ReadError::InvalidCursor))
+        .map(|cursor| {
+            let found = cursors.find(&reader.grant, cursor, Instant::now());
+            found.ok_or(ReadError::InvalidCursor)
+        })
         .transpose()?;
     let mut after = start;
     reader.check_state_or_ask().await?;
@@ -66,7 +69,7 @@ pub(super) async fn list(
             let after = after.ok_or(SourceError::Internal)?;
             return Ok(json!({
                 "items": items.taken,
-                "next_cursor": cursor::encode(&reader.grant, after),
+                "next_cursor": cursors.make(&reader.grant, after, Instant::now()),
             }));
         }
     }
