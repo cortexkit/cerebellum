@@ -14,7 +14,10 @@
 //! for every login, also where that display belongs to another account or
 //! doesn't exist. Only a screen that this account can open counts, and only if
 //! its server runs as this account or as root: whoever runs the server sees the
-//! browser's signed-in pages and can send it keys and clicks.
+//! browser's signed-in pages and can send it keys and clicks. A display with a
+//! host name never counts, because nothing tells who runs its server. A server
+//! that runs as root may show another account's desktop, so logind is asked whose
+//! it is.
 //!
 //! The browser connects again by itself, so another account could still take the
 //! socket's place in between, but only if the real server ends at that moment.
@@ -24,12 +27,15 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cerebellum_linux::bridge::PeerCredentials;
 use cerebellum_linux::session::{
-    connect_peer, own_or_root_peer, user_manager_environment, Environment,
+    connect_peer, user_manager_environment, DisplayOwner, Environment,
 };
 use serde_json::{json, Value};
 use tokio::time::timeout_at;
+
+use rule::Rule;
+
+mod rule;
 
 /// The limit for reading the manager's environment and opening its screen, and
 /// again for opening the screen of this process's own environment. These are
@@ -61,9 +67,6 @@ pub(super) fn no_desktop_refusal() -> Value {
     })
 }
 
-/// Sees who runs a display server, before anything is sent to it.
-type AdmitPeer<'a> = &'a (dyn Fn(&PeerCredentials) -> bool + Sync);
-
 type Variables = Vec<(OsString, OsString)>;
 
 /// The display server this account could open and the browser must use, with the
@@ -83,7 +86,7 @@ impl BrowserScreen {
             call_deadline,
             user_manager_environment(),
             std::env::vars_os(),
-            &own_or_root_peer,
+            &Rule::real(),
         )
     }
 
@@ -100,7 +103,7 @@ impl BrowserScreen {
         call_deadline: Option<Instant>,
         manager: impl Future<Output = Option<Environment>> + Send,
         own: impl IntoIterator<Item = (OsString, OsString)>,
-        admit: AdmitPeer<'_>,
+        rule: &Rule<'_>,
     ) -> Option<Self> {
         let own = screen_variables(own);
         within_limit(call_deadline, |deadline| async move {
@@ -108,32 +111,26 @@ impl BrowserScreen {
             let manager = manager
                 .into_iter()
                 .map(|(name, value)| (name.into(), value.into()));
-            // The manager keeps `DISPLAY=localhost:10.0` after the SSH login
-            // behind it has ended. Any account can then listen on that port,
-            // and a port doesn't tell who does. So `tcp` is false here.
-            Self::open(deadline, screen_variables(manager), false, admit).await
+            Self::open(deadline, screen_variables(manager), rule).await
         })
-        .or_else(|| {
-            within_limit(call_deadline, |deadline| {
-                Self::open(deadline, own, true, admit)
-            })
-        })
+        .or_else(|| within_limit(call_deadline, |deadline| Self::open(deadline, own, rule)))
     }
 
     /// The X11 server of this environment if it lets this account in, or else
     /// its Wayland server. Only the variables of the chosen one are kept: the
-    /// other may be stale or lead to another account's server. `tcp` allows an
-    /// X11 display with a host name.
+    /// other may be stale or lead to another account's server.
     async fn open(
         deadline: tokio::time::Instant,
         mut variables: Variables,
-        tcp: bool,
-        admit: AdmitPeer<'_>,
+        rule: &Rule<'_>,
     ) -> Option<Self> {
         // First, because it takes no time, while an X11 server may use it all.
-        let wayland = wayland_opens(&variables, admit).await;
-        let x11 = timeout_at(deadline, x11_opens(&variables, tcp, admit));
-        let (argument, others): (_, &[&str]) = if x11.await.unwrap_or(false) {
+        let wayland = wayland_opens(&variables, rule).await;
+        let x11 = match timeout_at(deadline, x11_opens(&variables, rule)).await {
+            Ok(Some((number, owner))) => rule.allows_display(number, owner, deadline).await,
+            Ok(None) | Err(_) => false,
+        };
+        let (argument, others): (_, &[&str]) = if x11 {
             ("--ozone-platform=x11", &["WAYLAND_DISPLAY"])
         } else if wayland {
             ("--ozone-platform=wayland", &["DISPLAY", "XAUTHORITY"])
@@ -172,7 +169,7 @@ fn variable<'a>(variables: &'a Variables, name: &str) -> Option<&'a OsStr> {
         .find_map(|(known, value)| (known == name).then_some(value.as_os_str()))
 }
 
-async fn wayland_opens(variables: &Variables, admit: AdmitPeer<'_>) -> bool {
+async fn wayland_opens(variables: &Variables, rule: &Rule<'_>) -> bool {
     let (Some(directory), Some(display)) = (
         variable(variables, "XDG_RUNTIME_DIR"),
         variable(variables, "WAYLAND_DISPLAY").filter(|display| !display.is_empty()),
@@ -181,24 +178,24 @@ async fn wayland_opens(variables: &Variables, admit: AdmitPeer<'_>) -> bool {
     };
     // An absolute display name replaces the directory, as it does in the
     // Wayland library.
-    connect_peer(&Path::new(directory).join(display), admit)
+    connect_peer(&Path::new(directory).join(display), rule.admit())
         .await
         .is_ok()
 }
 
-async fn x11_opens(variables: &Variables, tcp: bool, admit: AdmitPeer<'_>) -> bool {
-    let Some(display) = variable(variables, "DISPLAY").and_then(OsStr::to_str) else {
-        return false;
-    };
+/// The number of the X11 display that let this account in, and who runs its
+/// server.
+async fn x11_opens(variables: &Variables, rule: &Rule<'_>) -> Option<(u16, DisplayOwner)> {
+    let display = variable(variables, "DISPLAY")?.to_str()?;
     let authority = variable(variables, "XAUTHORITY")
         .map(PathBuf::from)
         .or_else(|| {
             // The browser gets this process's HOME, so it looks there too.
             std::env::var_os("HOME").map(|home| Path::new(&home).join(".Xauthority"))
         });
-    cerebellum_linux::x11::open_display(display, authority.as_deref(), tcp, admit)
+    cerebellum_linux::x11::open_display(display, authority.as_deref(), rule.admit())
         .await
-        .is_ok()
+        .ok()
 }
 
 /// Run `reading`, which must end by the deadline it is given: `STEP_LIMIT` from
@@ -219,8 +216,8 @@ fn within_limit<F: Future<Output = Option<BrowserScreen>>>(
                     .build()
                     .ok()?;
                 let screen = runtime.block_on(reading(deadline.into()));
-                // Looking up a host name and reading the authority file can't
-                // be cancelled, so don't wait for them.
+                // Reading the authority file can't be cancelled, so don't wait
+                // for it.
                 runtime.shutdown_background();
                 screen
             })
