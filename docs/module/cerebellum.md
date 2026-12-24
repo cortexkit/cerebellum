@@ -6,13 +6,13 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 
 - **Gives each Fonso a browser of its own.** It starts your installed Chrome with a separate profile for each Fonso, so a sign-in you set up there stays there and never mixes with your own browsing. The Fonso can open pages, read them, take screenshots, scroll, click and type.
 - **Works in your own Chrome when you ask it to.** With the Alfonso extension installed in Chrome, you hand a tab to a Fonso and take it back. The Fonso sees only the tabs you hand over and the tabs it opens itself.
-- **Uses desktop apps.** It reads an app's window through the system's accessibility interface and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
+- **Uses desktop apps.** It reads an app's window through the interface that the system offers to screen readers, and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Reads your calendar, reminders, contacts, messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
 
-In both the Fonso's own browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
+In both the Fonso's own browser and the Chrome tabs you hand over, a click, typing or a key press reports what changed in the page outline, which is the list of texts and controls that the Fonso reads: `+` new, `~` changed and `-` gone. A new document gets a new outline. The report is limited to 4 KB and withholds credential and payment field values. If the page is still settling, the reply says so. A text snapshot shows an open modal dialog first, with its text and controls expanded.
 
 Screenshots fit within 1568 pixels on their longest side and 1.15 megapixels. A pixel click uses the coordinates and dimensions of the image the tool delivered. To see more detail, the Fonso can capture a smaller region of a prior screenshot and click using that region image's own coordinates.
 
@@ -54,11 +54,22 @@ If you click or type in a shared tab, your Fonso must read the page again before
 
 ### Install the Alfonso extension
 
-The Alfonso extension works with Google Chrome only, on the platforms where "Your Chrome" is available (see the platform table below). It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: `cerebellum-extension` in CortexKit's data folder, which is `~/.local/share/cortexkit` on macOS.
+The Alfonso extension works with Google Chrome Stable:
+
+- **On macOS,** without any condition.
+- **On Windows,** when Chrome is installed for everyone on the computer, in `Program Files`. It doesn't work with a Chrome that was installed for your account only.
+- **On Linux,** when Chrome was installed from Google's `.deb` package, as on Ubuntu and Debian. Debian's own Chromium package works, too. It needs Linux 6.5 or newer (`uname -r` prints yours); Ubuntu 24.04 and Debian 13 have that, Debian 12 doesn't. It doesn't work yet with Chrome from an `.rpm` package (Fedora, openSUSE), Snap or Flatpak.
+
+It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: the folder `cerebellum-extension` in CortexKit's data folder:
+
+- macOS and Linux: `~/.local/share/cortexkit/cerebellum-extension`
+- Windows: `%LOCALAPPDATA%\cortexkit\cerebellum-extension`
 
 1. Open `chrome://extensions` in Chrome.
-2. Turn on **Developer mode**, click **Load unpacked**, and choose the folder `~/.local/share/cortexkit/cerebellum-extension`. In the macOS file dialog, press Command-Shift-G to type the path, because the folder is hidden. Chrome lists the extension as **Alfonso**.
-3. If you installed Chrome after CortexKit, register the connection between the two once: run `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register` in a terminal.
+2. Turn on **Developer mode**, click **Load unpacked**, and choose that folder. It's hidden on macOS and Linux: in the file dialog, press Command-Shift-G on macOS or Ctrl+L on Linux to type its path. On Windows, paste the path into the dialog's address line. Chrome lists the extension as **Alfonso**.
+3. If you installed Chrome after CortexKit, register the connection between the two once: run this in a terminal.
+   - macOS and Linux: `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register`
+   - Windows, in the Command Prompt: `%LOCALAPPDATA%\cortexkit\bin\ck-cerebellum-native-host.exe --register`
 
 After an update of Browser and Computer Use, click the extension's reload button on the same page.
 
@@ -136,17 +147,19 @@ Platform availability:
 | | Fonso's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Available in builds that record a completed review for the Fonso browser | Available in builds that record a completed review for personal Chrome tabs | Available in builds that record a completed review for Windows desktop apps |
-| Linux (X11) | Yes | Built; enabled when its security review key is bound | Partly; see below |
-| Linux (Wayland) | Yes | Built; enabled when its security review key is bound | Partly; see below |
+| Windows | Yes | Yes | Not yet |
+| Linux (X11) | Yes | Yes | Partly; see below |
+| Linux (Wayland) | Yes | Yes | Partly; see below |
 
 Where the platforms differ:
 
-- **Fonso's own browser.** On supported builds, Automatic finds and verifies Google Chrome Stable when the Fonso needs it.
-- **Saving a sign-in in the Credential Vault** works on macOS, and on Windows when the Windows Fonso browser is enabled. It isn't available on Linux.
-- **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so only Chrome can read them.
+- **Fonso's own browser** needs Google Chrome (the Stable version). Other browsers from the Chrome family don't work for it. On Linux, Chrome must come from Google's `.deb` or `.rpm` package, not from Snap or Flatpak, and it needs a desktop: on a server without one, a Fonso has no browser of its own.
+- **Saving a sign-in in the Credential Vault** works on macOS and Windows. It isn't available on Linux.
+- **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so that only Chrome can read them.
+- **Desktop apps on Windows** aren't available yet.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
 - **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only; Calendar and Reminders need macOS 14 or later. Two small helper programs do the reading, `ck-cerebellum-pim` for the first three and `ck-cerebellum-fda` for Messages and Mail. They must sit beside `ck-cerebellum`, where the installer puts them. Give **Full Disk Access** (System Settings > Privacy & Security) only to `ck-cerebellum-fda`, not to `ck-cerebellum` or `ck-cerebellum-pim`. If you build from source, the readers stay off: only a release that passed their security review contains them.
+- **X11 and Wayland** are the two ways a Linux desktop puts windows on the screen. `echo $XDG_SESSION_TYPE` in a terminal prints which one yours uses.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
 - **The Fonso's cursor and preview**, which show where a Fonso is working, are shown on macOS only.
@@ -160,15 +173,7 @@ Where the platforms differ:
 - **Only the Chrome tabs you hand over**, plus tabs a Fonso opens in the **Fonso** group. Other tabs are invisible to it. The extension connects to CortexKit through a channel only your account can open. Text reads mask some field values as a help, not a promise: a picture can still show them.
 - **Site and app permissions** for each Fonso, separate from ordinary public browsing in its own browser. Captured sign-ins go straight to the Credential Vault. Saved logins can be filled only in the Fonso's own browser.
 
-On Linux X11, desktop connections use only the filesystem socket `/tmp/.X11-unix/X<N>`, including the X RECORD connection used to check mouse delivery. Each new connection checks that the socket and server are the ones bound to the active logind session. An X server restart requires a fresh session check. A root-owned X server is refused, including when a setuid `Xorg.wrap` starts Xorg as root.
-
-If logind leaves `Display` empty, the user manager may supply a display only if the socket peer is the distribution's package-owned Xorg (`/usr/lib/xorg/Xorg` or `/usr/libexec/Xorg`). This rules out nested servers such as Xephyr and Xvfb, but doesn't distinguish a second real Xorg with a dummy driver if the same user runs it in the same logind session. On kernels before Linux 6.5 that lack `SO_PEERPIDFD`, the peer's process start time is checked instead; a PID could still be reused between the initial socket credential read and opening its process directory.
-
-When X11 typing brings an app forward, no new key down is committed after +950 ms from the front request. A committed down's write uses the 1 s I/O bound and can complete after the commit cutoff. These deadlines do not guarantee delivery or a maximum time holding the X server grab. If a later down is refused, earlier taps or modifiers may already have posted. Cleanup attempts matching releases and a checked ungrab; release or restore can remain unconfirmed, and the previous window may not be restored.
-
-Cleanup releases are the one exception to the focus checks. When typing stops partway, cerebellum still tries to release every key the action may have pressed, even if another window now has the keyboard focus, because a key left held would be worse. A release doesn't type a character but can still reach that window, and it isn't always confirmed. A key whose press is known never to have been written is not released.
-
-The switch back to the previous window is reported as restored only when one consistent reading of the X server, taken while it is briefly frozen, shows the previous window active and holding the keyboard focus. Otherwise cerebellum keeps watching for a short time and switches back later only on the same proof; the reply then says the switch back may still finish after it. The window manager can refuse, and the watch can end without switching. A program running as you that moves the keyboard focus directly, without the window manager, can be missed by these checks.
+On Linux with X11, desktop actions reach only the screen of your own signed-in session. How that is checked, and what happens to the keyboard focus, is described for technical readers in [Desktop apps on Linux (X11)](https://github.com/cortexkit/cerebellum/blob/main/docs/linux-x11.md).
 
 ### What it stores, and where
 
@@ -228,35 +233,18 @@ Programs running under your own account are a different matter:
 
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
-**App launches on Windows** check that the new process belongs to a Windows job (an operating-system group of processes), not that it belongs to Browser and Computer Use's own job. Under CortexKit's supervisor, the module's job forbids child processes from breaking away, so a newly launched app inherits that job.
-
-**Packaged apps on Windows.** Desktop control is not enabled in release builds yet. In builds that enable it, a Fonso can read, press and fill in Settings, Calculator, Notepad, Terminal and Photos after the person opens them. `open_app` cannot launch packaged apps.
-
-Browser and Computer Use checks the current user's Windows registration. It requires a Store or System signature, a healthy package and a non-development registration. It rejects declared external locations and mutable installation folders. The program must also have been started from inside the registered install folder. That is decided on the names the Windows kernel records, because a program running as the person can redirect a drive letter such as `C:`. A program started by a short (8.3) name or in another letter case is refused, and the same check runs again just before an action. These checks do not determine how the person obtained the package or where it stores personal files.
-
-Refusals include `package_not_store_signed`, `package_status_bad`, `package_external_location` (also for a program outside the registered install folder) and `package_files_writable` (a declared mutable folder, as in some Store games). Before each action, the package, application and publisher must still match the approval. A Store update that preserves that identity does not require a new approval.
-
-Protected targets include the Start menu, taskbar, lock screen, sign-in and account prompts (LockApp, the work or school account broker, CloudExperienceHost, the credential dialog and AccountsControl), Windows Hello enrollment, SmartScreen's app-reputation prompt, family safety controls, the assigned-access lock screen, Take a Test, Windows Security on Windows 10 and 11, Search and the touch keyboard host. Approval does not override these exclusions.
-
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If the app takes longer, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
 **A power cut on Windows.** Windows doesn't confirm that a new folder has reached the disk. If the power fails within seconds of your very first approval, that approval can be gone afterwards, and you're asked again.
 
-**Keyboard and mouse input on Windows.** If another program intercepts a key press or mouse action first, Browser and Computer Use may not see it. That input cannot be relied on to stop a Fonso’s action.
+**Mouse takeover on Linux (X11).** If another program has taken hold of the mouse, a click can reach that program instead of the app, and in rare cases a mouse button can stay pressed. The Fonso is then usually told that the result is unknown and reads the screen again before it tries anything else. If a button seems stuck, click it once yourself.
 
-**Mouse takeover on Linux (X11)** has two limits that come from X11 itself:
+**Your window on Linux (X11).** After a Fonso used an app in front, it asks for your window to come back. The window manager decides whether that happens. If it doesn't, click your window.
 
-- If another program has grabbed the mouse, a click can reach that program instead of the app. This is usually reported as an unknown result, but not every case can be detected.
-- Cerebellum tries to place a small window under the pointer so a button release can't land in the wrong window. If it can't, it still tries the release, without that window and without holding the display, so another program can redirect it. If it sees that the mouse it pressed with has changed, it doesn't send the release. In these cases a button can stay held, and the result is reported as unknown.
+**Reading on macOS** has two limits:
 
-After an unknown result, the Fonso is told to read the screen again before it retries.
-
-**Late focus restoration on Linux (X11):** A new call on either app can stop and wait for an earlier focus-restoration watch. A successful wait means the watch won't send any more requests. It doesn't mean the window manager has acted on a request already sent: X11's `SendEvent` acknowledgment comes from the X server, not the window manager.
-
-**macOS readers** have two limits:
-
-- `events.get` searches only within a capped time window around the date in the occurrence ID. If you move one instance of a repeating event outside that window, the lookup for that detached occurrence returns `ability_item_not_found`.
-- Mailboxes with the same name in different Mail accounts are distinguished on the approval card only by an opaque account ID, not by the account name.
+- If you moved one date of a repeating event far away from its usual place, a Fonso may not be able to open that single date.
+- If mailboxes in two Mail accounts have the same name, the approval card tells them apart only by a long internal number, not by the account's name.
 
 ## Settings
 
@@ -284,10 +272,9 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/takeover_approval`
 
-**Takeover approval.** Available only when the build includes support for timed approvals; other builds use `each_action`. With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+**Takeover approval.** With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
 
-Withdrawing an approval stops every action that hasn't started posting input; an action already posting can finish.
-An action starts posting when the dispatch worker begins its input sequence, after any wait for the fronting or input lock. That sequence may prepare the app before sending its first event.
+Withdrawing an approval stops every action that hasn't started yet. An action that has started can finish. It counts as started from the moment it prepares the app, shortly before its first key or click.
 
 ### `/computer_use/permission_notices`
 
@@ -307,7 +294,7 @@ An action starts posting when the dispatch worker begins its input sequence, aft
 
 ### `/approvals/website_access`
 
-**Website access per approval.** **Ask by level** (`by_level`, the default) offers Browse, Edit or Full site access as needed. **Full site access** (`full_site`) offers one approval for all three levels on named sites. Changing this setting doesn't grant access or change open cards or existing approvals. See [settings](../settings.md#approvalswebsite_access) for preset behavior.
+**Website access per approval.** **Ask by level** (`by_level`, the default) offers Browse, Edit or Full site access as needed. **Full site access** (`full_site`) offers one approval for all three levels on named sites. Changing this setting doesn't grant access or change open cards or existing approvals. The safety level you choose in Settings can change this value, too.
 
 ### `/approvals/device_check`
 
@@ -323,7 +310,7 @@ Hidden compatibility key. It is still validated in existing settings files but d
 
 ### `/browser/expected_identity/windows_publisher`
 
-Hidden compatibility key in Windows builds that record a completed security review for the Fonso browser. It is retained for settings validation only.
+Hidden compatibility key on Windows. It is still validated in existing settings files and has no effect.
 
 ### `/browser/launch_handshake_deadline_ms`
 
@@ -355,14 +342,14 @@ Browser and Computer Use adds no `ck` subcommand. Its programs have a few option
 
 - `ck-cerebellum --version` prints the program's name, its version, and the source revision it was built from.
 - `ck-cerebellum --manifest` prints what the module announces to CortexKit, without starting it.
-- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Alfonso extension needs. It ships only on platforms where "Your Chrome" is available. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
+- `ck-cerebellum-native-host --register` registers the connection between Chrome and CortexKit, which the Alfonso extension needs. It prints nothing when it succeeds. On macOS and Linux it writes Chrome's native messaging file for `com.cortexkit.cerebellum` (on Linux, for both Google Chrome and Chromium); on Windows it writes that file under `%LOCALAPPDATA%\CortexKit\cerebellum` and registers it for Chrome under your user account.
 - `ck-cerebellum-native-host --version` prints the native host's version.
 
 ## Troubleshooting
 
 ### `ck doctor`
 
-On Windows builds that record a completed security review for the Fonso browser, `ck doctor` checks for leftover Fonso browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
+On Windows, `ck doctor` checks for leftover Fonso browser sessions regardless of mode. It checks installation permissions only when the user settings file says Automatic, even if an edit is still waiting for a restart. It doesn't start Chrome, report a missing installation, or edit settings. Possible findings:
 
 - "Chrome is installed in a folder that programs running as you can change. The Chrome program file is checked, but other files it loads from that folder are not."
 - "Couldn't check whether programs running as you can change your Chrome install."
@@ -376,9 +363,9 @@ On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven da
 
 ### `ck health cerebellum`
 
-`ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has gone without progress longer than `/health/dispatch_heartbeat_stale_ms`, when an action has waited in line or run longer than `/health/queue_age_stale_ms`, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
+`ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has made no progress for more than 2 seconds, when an action has waited in line or run for more than 30 seconds, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
 
-When Cerebellum refuses to stage a catalog ability, the module's health report shows which rule the package failed and its byte position when known, rather than putting those details in the reply.
+When an ability from the Catalog can't be installed because its package breaks a rule, this report names the rule and, when known, the place in the package.
 
 ### Common refusals
 
@@ -389,7 +376,7 @@ When Cerebellum refuses to stage a catalog ability, the module's health report s
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the Fonso can still read, press and write into fields.
 - **Windows isn't signed in.** On Windows, the Fonso's browser can't start unless CortexKit runs in a signed-in Windows session. Sign in to Windows on this computer, then start CortexKit from that session.
 - **The Fonso's browser is off.** Choose **Automatic** under **Fonso browser** and restart Browser and Computer Use. Until the restart, browser status and Fonso actions use the earlier mode.
-- **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means the build doesn't support the Fonso browser, not that Chrome is missing. Checking browser status does not start Chrome.
+- **Chrome not found or not verified.** Only Google Chrome Stable is supported. If only Beta or Unstable is installed, browser status is `not_installed` only when every Stable source was checked and confirmed absent. An unreadable Stable source gives `unverified` even if Beta or Unstable is present. `unsupported` means that this version has no Fonso browser for your system, not that Chrome is missing. Checking browser status does not start Chrome.
 - **The extension isn't connected.** Load the Alfonso extension in Chrome, run `ck-cerebellum-native-host --register`, and make sure Chrome is running.
 - **The extension is out of date, or newer than the module.** Install the extension copy that came with your installed version, then click its reload button in `chrome://extensions`. If the extension is newer, you can update CortexKit instead.
 - **A shortcut was refused for an app in the background.** Apps in the background don't reliably receive shortcut keys. The Fonso can use the equivalent button or menu item, or ask for a mouse-and-keyboard takeover.

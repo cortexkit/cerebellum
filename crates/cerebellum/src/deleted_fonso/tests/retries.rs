@@ -2,15 +2,20 @@
 //! nothing is timed when nothing is left. The clock of these tests goes on only
 //! while everything waits, so no test waits for real.
 
+use std::sync::atomic::AtomicBool;
+
 use tokio::{
     sync::watch,
     time::{sleep, Instant},
 };
 
 use super::*;
-use crate::ability_catalog::reconcile::{
-    tests::{set_committing, Home as Abilities},
-    Reconciler,
+use crate::{
+    ability_catalog::reconcile::{
+        tests::{set_committing, Home as Abilities},
+        Reconciler,
+    },
+    ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard},
 };
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -61,6 +66,32 @@ async fn permission_that_an_update_kept_is_removed_later_without_a_change() {
         // Nothing is left, so no further pass comes by itself.
         sleep(24 * HOUR).await;
         assert_eq!(entorhinal.listed_after(start), [0, 60]);
+    })
+    .await;
+}
+
+/// The update keeps the row, so nothing else tells the call.
+#[tokio::test(start_paused = true)]
+async fn running_ability_call_ends_at_once_although_an_update_keeps_the_permission() {
+    let (home, abilities) = (Home::new().await, Abilities::new());
+    let (planes, install) = start_with_abilities(&home, &abilities);
+    let store = planes.management.ability_grants.as_ref().unwrap();
+    let saved = store.snapshot(GONE, ABILITY).unwrap();
+    let row = saved.row.unwrap();
+    let version = AbilityVersion {
+        ability: ABILITY.into(),
+        reach_digest: row.reach_digest.clone(),
+        reach: row.reach.clone(),
+        acts: row.acts_allowed,
+    };
+    let call = InvocationGuard::bind(store, &row, saved.stamp, version, None, None).unwrap();
+    let (_changed, changes) = watch::channel(());
+    set_committing(&install, true);
+    while_running(&planes, &Entorhinal::with_gone(false), changes, async {
+        let refusal = tokio::time::timeout(Duration::from_secs(30), call.wait_for_refusal()).await;
+        assert_eq!(refusal.unwrap(), GuardRefusal::GrantChanged);
+        let left = home.files_naming(GONE);
+        assert!(left.contains(&"ability-grants.json".to_owned()), "{left:?}");
     })
     .await;
 }
@@ -123,6 +154,69 @@ async fn browser_that_was_left_is_removed_later_without_a_change() {
         locks.release_exact(&claim).unwrap();
         sleep(24 * HOUR).await;
         assert!(!health_says_browser_left(&planes));
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        assert_eq!(entorhinal.listed_after(start), [0, 60]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn card_whose_withdrawal_could_not_be_saved_is_withdrawn_later_without_a_change() {
+    /// Can't be written until `writable` is set.
+    struct Registry(FileRegistryStore, AtomicBool);
+    impl RegistryStore for Registry {
+        fn load(&self) -> Result<Vec<RaisedCard>, String> {
+            self.0.load()
+        }
+        fn save(&self, cards: &[RaisedCard]) -> Result<(), String> {
+            if self.1.load(Ordering::SeqCst) {
+                self.0.save(cards)
+            } else {
+                Err("not writable".into())
+            }
+        }
+    }
+    let home = Home::new().await;
+    let file = FileRegistryStore::new(home.0.join("journal/raised.json"));
+    file.save(&[card(GONE), card(OTHER)]).unwrap();
+    let registry = Arc::new(Registry(file, AtomicBool::new(false)));
+    let planes = home
+        .start()
+        .with_cingulate(Arc::new(ScriptedCingulate::new()), registry.clone());
+    let entorhinal = Entorhinal::with_gone(false);
+    let (_changed, changes) = watch::channel(());
+    let start = Instant::now();
+    while_running(&planes, &entorhinal, changes, async {
+        sleep(Duration::from_secs(30)).await;
+        // Only the card is left.
+        assert_eq!(home.files_naming(GONE), ["raised.json"]);
+        registry.1.store(true, Ordering::SeqCst);
+        sleep(24 * HOUR).await;
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        assert_eq!(registry.load().unwrap().len(), 1);
+        assert_eq!(entorhinal.listed_after(start), [0, 60]);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sign_in_record_that_could_not_be_removed_is_removed_later_without_a_change() {
+    let home = Home::new().await;
+    let planes = home.start();
+    // A folder in its place keeps the file from being written.
+    let file = home.0.join("browser/signed-in-domains.json");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let (_changed, changes) = watch::channel(());
+    let start = Instant::now();
+    while_running(&planes, &entorhinal, changes, async {
+        sleep(Duration::from_secs(30)).await;
+        assert!(planes.signed_in.agents().contains(GONE));
+        assert!(!health_says_browser_left(&planes));
+        fs::remove_dir(&file).unwrap();
+        sleep(24 * HOUR).await;
+        assert_eq!(planes.signed_in.agents(), [OTHER.to_owned()].into());
         assert_eq!(home.files_naming(GONE), Vec::<String>::new());
         assert_eq!(entorhinal.listed_after(start), [0, 60]);
     })

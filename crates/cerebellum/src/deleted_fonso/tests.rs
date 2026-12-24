@@ -815,10 +815,8 @@ async fn always_allow_that_is_being_saved_does_not_survive() {
     add_rule(&planes, OTHER, Effect::Allow).await.unwrap();
 }
 
-#[tokio::test]
-async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
-    let home = Home::new().await;
-    let card = |agent: &str| RaisedCard {
+fn card(agent: &str) -> RaisedCard {
+    RaisedCard {
         elicitation_id: format!("el of {agent}"),
         session: SessionKey {
             owner: "{}".into(),
@@ -835,7 +833,12 @@ async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
             agent_id: Some(agent.into()),
             ..Default::default()
         },
-    };
+    }
+}
+
+#[tokio::test]
+async fn open_cards_are_withdrawn_and_no_browser_starts_any_more() {
+    let home = Home::new().await;
     let registry = Arc::new(FileRegistryStore::new(home.0.join("journal/raised.json")));
     registry.save(&[card(GONE), card(OTHER)]).unwrap();
     let planes = home
