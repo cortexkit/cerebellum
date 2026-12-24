@@ -246,6 +246,11 @@ impl MailError {
             Self::Failed | Self::NotAnswered | Self::ObjectGone | Self::AutomationDenied
         )
     }
+
+    /// Whether Mail may have got it. An event that macOS refused never reached Mail.
+    fn may_have_arrived(self) -> bool {
+        self.may_have_issued() && self != Self::AutomationDenied
+    }
 }
 
 struct Account {

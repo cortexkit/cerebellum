@@ -47,12 +47,17 @@ pub(crate) const NOT_REOPENED: &str = "mail_not_reopened";
 const NOBODY_THERE: Duration = Duration::from_secs(5 * 60);
 /// How long a restart waits for Mail commands that are under way.
 const OTHERS_LIMIT: Duration = Duration::from_secs(10);
+/// After Mail has taken an email, its outbox is still empty for about a second
+/// before the email is in it, and the email left after about 10 s. A Mail that ends
+/// in between may keep it back, so it isn't asked to quit for this long.
+const AFTER_AN_EMAIL: Duration = Duration::from_secs(15);
 /// Mail took 1 to 20 s to end.
 const QUIT_LIMIT: Duration = Duration::from_secs(30);
 /// Mail answered 1.2 to 1.5 s after it was opened.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 /// The longest that a call can have to wait for a restart.
 pub(crate) const LONGEST: Duration = OTHERS_LIMIT
+    .saturating_add(AFTER_AN_EMAIL)
     .saturating_add(QUIT_LIMIT)
     .saturating_add(ANSWER_LIMIT);
 /// Mail can still end after [`QUIT_LIMIT`], because nothing takes the quit event
@@ -337,6 +342,9 @@ pub(crate) struct MailRestarts {
     events: AtomicU64,
     /// When Mail was last asked to quit, by [`Mail::clock`], which nobody can set.
     asked_at: Mutex<Option<Duration>>,
+    /// When Mail last took an email of ours, by the same clock. Nobody knows what an
+    /// earlier run of the module sent, so the start of this one counts as well.
+    last_email: Mutex<Option<Duration>>,
     /// Calls that make, save or send a message now.
     under_way: AtomicUsize,
     #[cfg(feature = "desk-probe")]
@@ -370,6 +378,7 @@ impl MailRestarts {
             ended_runs: AtomicU64::new(0),
             events: AtomicU64::new(0),
             asked_at: Mutex::default(),
+            last_email: Mutex::default(),
             under_way: AtomicUsize::new(0),
             #[cfg(feature = "desk-probe")]
             nobody_there_ms: AtomicU64::new(NOBODY_THERE.as_millis() as u64),
@@ -399,9 +408,36 @@ impl MailRestarts {
         asked_at.unwrap_or_else(|error| error.into_inner())
     }
 
+    fn last_email(&self) -> MutexGuard<'_, Option<Duration>> {
+        let last_email = self.last_email.lock();
+        last_email.unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Without this, Mail is never restarted.
     pub(crate) fn connect(&self, mail: Arc<dyn Mail>, journal: Journal) {
         let _ = self.connected.set(Connected { mail, journal });
+        self.mail_took_an_email();
+    }
+
+    /// Mail has got a Send, or may have. Call this once its answer is there or the
+    /// time for it is over, and before [`UnderWay`] is given back.
+    pub(crate) fn mail_took_an_email(&self) {
+        if let Some(connected) = self.connected.get() {
+            *self.last_email() = Some(connected.mail.clock());
+        }
+    }
+
+    /// How long Mail has to be left open yet for the last email that it took.
+    pub(crate) fn left_for_the_last_email(&self) -> Duration {
+        let connected = self.connected.get();
+        let left = connected.map(|connected| self.left_for_an_email(&*connected.mail));
+        left.unwrap_or_default()
+    }
+
+    fn left_for_an_email(&self, mail: &dyn Mail) -> Duration {
+        let since = |last| mail.clock().saturating_sub(last);
+        let left = |last| AFTER_AN_EMAIL.saturating_sub(since(last));
+        self.last_email().map(left).unwrap_or_default()
     }
 
     /// Let an attended program count less time as "nobody is there". The time
@@ -437,8 +473,9 @@ impl MailRestarts {
         state.running.as_mut().map(|running| running.wait(false))
     }
 
-    /// Whether Mail could be restarted at this moment. It asks Mail, so it
-    /// blocks. A restart checks everything again itself.
+    /// Whether Mail could be restarted at this moment, or as soon as the last email
+    /// that it took has left. It asks Mail, so it blocks. A restart checks everything
+    /// again itself.
     pub(crate) fn possible(&self) -> Result<(), Unmet> {
         let Connected { mail, .. } = self.connected.get().ok_or(Unmet::NoMail)?;
         let lock = mail.lock();
@@ -448,7 +485,11 @@ impl MailRestarts {
         }
         self.not_lately(&**mail)?;
         let process = mail.running().ok_or(Unmet::NoMail)?;
-        self.met(&**mail, &process)
+        match self.met(&**mail, &process) {
+            // This can be the email that a restart waits for anyway.
+            Err(Unmet::MailInOutbox) if !self.left_for_an_email(&**mail).is_zero() => Ok(()),
+            met => met,
+        }
     }
 
     /// What is saved, unless Mail was asked to quit less than an hour ago. The person
@@ -725,7 +766,7 @@ impl Running {
         let restarts = &self.restarts;
         let before = restarts.not_lately(mail)?;
         let held = self
-            .wait_for_others(mail, lock)
+            .wait_for_others(mail, lock, || restarts.left_for_an_email(mail).is_zero())
             .ok_or(Unmet::OthersUnderWay)?;
         let process = mail.running().ok_or(Unmet::NoMail)?;
         restarts.met(mail, &process)?;
@@ -776,18 +817,24 @@ impl Running {
         self.restarts.nobody_uses_mail(mail, process)
     }
 
-    /// The lock, once no command works in Mail. With the lock held none can
-    /// begin.
+    /// The lock, once no command works in Mail and `ready` says yes. With the lock
+    /// held none can begin.
     fn wait_for_others<'a>(
         &self,
         mail: &dyn Mail,
         lock: &'a Mutex<()>,
+        ready: impl Fn() -> bool,
     ) -> Option<MutexGuard<'a, ()>> {
-        let end = mail.clock() + OTHERS_LIMIT;
+        let others_end = mail.clock() + OTHERS_LIMIT;
         loop {
+            let mut end = others_end;
             if let Some(held) = free(lock) {
                 if self.restarts.under_way.load(Ordering::Acquire) == 0 {
-                    return Some(held);
+                    if ready() {
+                        return Some(held);
+                    }
+                    // The command that was waited for may have sent an email.
+                    end += AFTER_AN_EMAIL;
                 }
             }
             if mail.clock() >= end {
@@ -886,7 +933,7 @@ impl Running {
             number: self.restarts.events.load(Ordering::Acquire),
         };
         let lock = mail.lock();
-        let held = self.wait_for_others(mail, &lock);
+        let held = self.wait_for_others(mail, &lock, || true);
         self.after_quit(connected, held, &asked, first, ["module_stopped"; 2]);
     }
 

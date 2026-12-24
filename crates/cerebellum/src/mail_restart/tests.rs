@@ -149,6 +149,7 @@ impl Desk {
         let rows = Arc::clone(&self.rows);
         let journal = Arc::new(move |row| rows.lock().unwrap().push(row));
         restarts.connect(Arc::<Self>::clone(self), journal);
+        started_long_ago(restarts);
     }
 
     fn row(&self) -> Value {
@@ -264,6 +265,11 @@ impl Mail for Desk {
         let clock = self.clock() + ahead;
         1_800_000_000_000 + clock.as_millis() as u64 - back.as_millis() as u64
     }
+}
+
+/// The time after the start of the module, in which Mail stays open, is over.
+pub(crate) fn started_long_ago(restarts: &MailRestarts) {
+    *restarts.last_email() = None;
 }
 
 fn rig(change: impl FnOnce(&mut Seen)) -> (Arc<Desk>, Arc<MailRestarts>) {
@@ -565,6 +571,65 @@ async fn no_command_can_begin_while_mail_restarts() {
     assert_eq!(restart(&restarts).await, Ended::Restarted);
     let seen = seen.lock().unwrap();
     assert!(seen.iter().all(|(_, free)| !free), "{seen:?}");
+}
+
+/// The time since Mail took an email is counted by a clock that nobody can set.
+#[tokio::test]
+async fn an_email_that_mail_has_just_taken_keeps_it_open_for_a_moment() {
+    let until_asked = |desk: &Desk| {
+        let asked = desk.row()["asked_at_ms"].as_u64().unwrap() - 1_800_000_000_000;
+        Duration::from_millis(asked)
+    };
+    // The email is in the outbox at first.
+    let (desk, restarts) = rig(|seen| seen.contents = windows(&[4], &[4], 1));
+    desk.pass(HOUR);
+    assert_eq!(restarts.possible(), Err(Unmet::MailInOutbox));
+    restarts.mail_took_an_email();
+    assert_eq!(restarts.left_for_the_last_email(), AFTER_AN_EMAIL);
+    assert_eq!(restarts.possible(), Ok(()));
+    let leaves = Arc::downgrade(&desk);
+    *desk.on_sleep.lock().unwrap() = Some(Box::new(move |clock| {
+        if clock >= HOUR + 10 * SECOND {
+            let desk = leaves.upgrade().unwrap();
+            desk.change(|seen| seen.contents = windows(&[4], &[4], 0));
+        }
+    }));
+    assert_eq!(restart(&restarts).await, Ended::Restarted);
+    over(&restarts).await;
+    assert_eq!(until_asked(&desk), HOUR + AFTER_AN_EMAIL);
+
+    // An email that doesn't leave keeps Mail open.
+    let (desk, restarts) = rig(|seen| seen.contents = windows(&[4], &[4], 1));
+    restarts.mail_took_an_email();
+    *desk.set_ahead.lock().unwrap() = HOUR;
+    assert_eq!(restart(&restarts).await, Ended::NotAllowed);
+    assert_eq!(desk.clock(), AFTER_AN_EMAIL);
+    assert_eq!(restarts.possible(), Err(Unmet::MailInOutbox));
+
+    // Nobody knows what was sent before the module started.
+    let desk = Arc::new(Desk::default());
+    let restarts = Arc::<MailRestarts>::default();
+    desk.pass(HOUR);
+    let rows = Arc::clone(&desk.rows);
+    let journal = Arc::new(move |row| rows.lock().unwrap().push(row));
+    restarts.connect(Arc::<Desk>::clone(&desk), journal);
+    assert_eq!(restart(&restarts).await, Ended::Restarted);
+    over(&restarts).await;
+    assert_eq!(until_asked(&desk), HOUR + AFTER_AN_EMAIL);
+}
+
+/// Mail is closed already, so nothing of an email can be lost.
+#[tokio::test]
+async fn a_closed_mail_is_opened_at_the_start_without_waiting_for_an_earlier_email() {
+    let disk = Disk::new();
+    disk.stopped_after_the_event().await;
+    let desk = Arc::new(Desk::new(|seen| seen.process = None));
+    let next = Arc::new(disk.open());
+    next.connect(Arc::<Desk>::clone(&desk), Arc::new(|_| {}));
+    next.resume();
+    over(&next).await;
+    assert_eq!(desk.acts(), [Act::Opened]);
+    assert!(desk.clock() < 2 * SECOND);
 }
 
 /// The call can have been cancelled or its permission taken back while other
