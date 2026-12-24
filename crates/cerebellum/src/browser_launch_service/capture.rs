@@ -48,6 +48,10 @@ impl CaptureLauncher for ChosenLaunchService {
     }
 }
 
+/// The reason of a launch refused because no desktop can be used, the same word
+/// that `computer_use` replies with.
+pub(super) const NO_SUPPORTED_SESSION: &str = "no_supported_session";
+
 // A cleanup failure leaves a browser possibly running, regardless of which
 // browser was chosen.
 const UNPROVEN_CAPTURE_SCRATCH: CaptureScratch = CaptureScratch::Retain;
@@ -66,7 +70,17 @@ fn capture_launch_refusal(refusal: &Value) -> (CaptureLaunchRefusal, CaptureScra
         .and_then(Value::as_str)
         .unwrap_or("launch")
         .to_owned();
-    (CaptureLaunchRefusal { stage }, scratch)
+    let remedy = if refusal["cause"] == "child_exit" {
+        let ended = crate::tool_result::BROWSER_ENDED;
+        Some(format!(
+            "{ended} Try once more. If that fails too, tell the person."
+        ))
+    } else if refusal["reason_code"] == NO_SUPPORTED_SESSION {
+        refusal["remedy"].as_str().map(str::to_owned)
+    } else {
+        None
+    };
+    (CaptureLaunchRefusal { stage, remedy }, scratch)
 }
 
 /// What the capture directory's checked cleanup reads from this service:
@@ -180,11 +194,8 @@ impl ProductionLaunchService {
         if !crate::custody::arguments_are_quarantinable(&argument_text) {
             return Err(json!({"outcome": "internal_failure", "stage": "argument_quarantine"}));
         }
-        let (environment, crash_reports) = control_launch::prepare_launch_environment(
-            &profile_directory,
-            #[cfg(target_os = "macos")]
-            executable.attempt(),
-        )?;
+        let (environment, crash_reports) =
+            control_launch::prepare_launch_environment(&profile_directory, executable.attempt())?;
 
         let (path, expected_identity, pre_spawn_identity_verification) = executable.evidence();
         let request = AttestedLaunchRequest {

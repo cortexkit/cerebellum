@@ -81,6 +81,8 @@ pub(crate) struct Hooks {
     backup_query: Option<std::sync::Arc<ScriptedQuery>>,
     #[cfg(target_os = "macos")]
     before_backup_query: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(target_os = "linux")]
+    screen: Option<Option<super::BrowserScreen>>,
     pub(crate) journal: Option<cerebellum_core::journal::InMemoryJournalStorage>,
 }
 
@@ -164,6 +166,15 @@ impl<'a> Attempt<'a> {
         // launch outcome as at the other pre-spawn checks, even on an error.
         self.check()?;
         directory.map_err(CrashReportRefusal::launch_refusal)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn screen(&self) -> Option<super::BrowserScreen> {
+        #[cfg(test)]
+        if let Some(screen) = self.hooks.and_then(|hooks| hooks.screen.clone()) {
+            return screen;
+        }
+        super::BrowserScreen::read(Some(self.policy.deadline()))
     }
 
     pub(super) fn resolve(

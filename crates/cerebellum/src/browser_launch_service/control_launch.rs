@@ -148,14 +148,11 @@ impl ProductionLaunchService {
             agent_project_id: accepted.identity.agent_project_id.clone(),
             session_kind: accepted.identity.session_kind,
         };
-        let (environment, crash_reports) = match prepare_launch_environment(
-            &profile_directory,
-            #[cfg(target_os = "macos")]
-            executable.attempt(),
-        ) {
-            Ok(prepared) => prepared,
-            Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
-        };
+        let (environment, crash_reports) =
+            match prepare_launch_environment(&profile_directory, executable.attempt()) {
+                Ok(prepared) => prepared,
+                Err(refusal) => return Err(cleanup_before_spawn(rollback.clone(), refusal)),
+            };
         let (path, verified_executable_identity, pre_spawn_identity_verification) =
             executable.evidence();
         let request = AttestedLaunchRequest {
@@ -300,13 +297,17 @@ pub(super) fn prepare_launch_environment(
     ))
 }
 
-/// Linux needs no crash-report directory of its own; see its
-/// [`browser_launch_environment`].
+/// Refuse the launch if this account can open no screen. Linux needs no
+/// crash-report directory of its own; see its [`browser_launch_environment`].
 #[cfg(target_os = "linux")]
 pub(super) fn prepare_launch_environment(
     profile_directory: &Path,
+    automatic: Option<&automatic::Attempt<'_>>,
 ) -> Result<PreparedLaunchEnvironment, Value> {
-    Ok((browser_launch_environment(profile_directory), None))
+    let screen = automatic
+        .map_or_else(|| BrowserScreen::read(None), automatic::Attempt::screen)
+        .ok_or_else(screen::no_desktop_refusal)?;
+    Ok((browser_launch_environment(profile_directory, &screen), None))
 }
 
 pub(super) enum Executable<'a> {
@@ -322,7 +323,6 @@ pub(super) enum Executable<'a> {
 }
 
 impl Executable<'_> {
-    #[cfg(target_os = "macos")]
     pub(super) fn attempt(&self) -> Option<&automatic::Attempt<'_>> {
         match self {
             Self::Explicit { .. } => None,

@@ -364,6 +364,7 @@ fn capture_launch_refusal(refusal: Value) -> CaptureLaunchRefusal {
             .and_then(Value::as_str)
             .unwrap_or("launch")
             .to_owned(),
+        remedy: None,
     }
 }
 

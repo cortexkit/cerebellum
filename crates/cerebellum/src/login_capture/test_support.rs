@@ -724,7 +724,10 @@ impl CaptureLauncher for FakeLauncher {
         self.placements.lock().unwrap().push(placement.clone());
         let script = self.script.lock().unwrap().clone();
         if let Some(stage) = script.launch_refusal {
-            return Err(CaptureLaunchRefusal { stage });
+            return Err(CaptureLaunchRefusal {
+                stage,
+                remedy: None,
+            });
         }
         self.events.push("browser_launched");
         Ok(Box::new(FakeBrowser {

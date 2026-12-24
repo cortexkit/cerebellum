@@ -3,9 +3,13 @@
 mod automatic;
 mod capture;
 mod control_launch;
+#[cfg(target_os = "linux")]
+mod screen;
 #[cfg(test)]
 pub(crate) use automatic::Hooks as AutomaticHooks;
 pub(crate) use control_launch::ChosenLaunchService;
+#[cfg(target_os = "linux")]
+pub use screen::{browser_launch_environment, BrowserScreen};
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
@@ -636,27 +640,6 @@ fn launch_recovery_refusal(_failure: BrowserLaunchRecoveryFailure) -> Value {
 ///
 /// Not part of the module's supported surface; it exists for the probe.
 ///
-/// Unlike macOS, this sets no crash-report location: `XDG_CONFIG_HOME` below
-/// already points into the agent's own profile directory, and Chromium on
-/// Linux derives its crash database from it, so crash reports stay inside the
-/// profile the agent owns rather than reaching the person's own Chrome folder.
-#[doc(hidden)]
-#[cfg(target_os = "linux")]
-pub fn browser_launch_environment(profile_directory: &Path) -> Vec<(OsString, OsString)> {
-    linux_browser_launch_environment_from(profile_directory, std::env::vars_os())
-}
-
-/// Exposed so the live probe can call it rather than mirroring it.
-///
-/// Two hand-written mirrors of launch inputs have drifted from production: the
-/// argument shape, and this environment. The second drift made the probe's
-/// discovery walk run a browser with no display -- so it measured a process the
-/// real launch never runs, and reported a clean failure about the wrong thing.
-/// A probe that diverges from production in a way that makes it PASS is worse
-/// than one that fails, because it certifies something nobody built.
-///
-/// Not part of the module's supported surface; it exists for the probe.
-///
 /// The one variable moves Chrome's crash database into `crash_reports`. Without
 /// it, macOS Chrome writes crash reports into the person's own Chrome folder
 /// whatever `--user-data-dir` says; see [`crate::browser_crash_reports`].
@@ -670,39 +653,6 @@ pub fn browser_launch_environment(
         OsString::from(crate::browser_crash_reports::BREAKPAD_DUMP_LOCATION),
         crash_reports.path().as_os_str().to_os_string(),
     )]
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn linux_browser_launch_environment_from(
-    profile_directory: &Path,
-    parent_environment: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Vec<(OsString, OsString)> {
-    const ALLOWED_PARENT_VARIABLES: [&str; 5] = [
-        "DISPLAY",
-        "XAUTHORITY",
-        "XDG_RUNTIME_DIR",
-        "WAYLAND_DISPLAY",
-        "HOME",
-    ];
-
-    let mut parent_environment = parent_environment
-        .into_iter()
-        .collect::<std::collections::HashMap<_, _>>();
-    let mut environment = vec![(
-        OsString::from("XDG_CONFIG_HOME"),
-        profile_directory.join("config").into_os_string(),
-    )];
-
-    // This must remain an allowlist. Inheriting the launcher's environment, or
-    // trying to deny known injection variables, could pass LD_PRELOAD (or a new
-    // equivalent) and make the attested executable's behaviour externally
-    // controlled without falsifying its recorded image identity.
-    environment.extend(ALLOWED_PARENT_VARIABLES.into_iter().filter_map(|name| {
-        parent_environment
-            .remove(std::ffi::OsStr::new(name))
-            .map(|value| (OsString::from(name), value))
-    }));
-    environment
 }
 
 pub use crate::browser_launch_shared::{browser_launch_arguments, launch_journal_config};
@@ -2150,84 +2100,6 @@ mod generation_liveness_tests {
 mod executable_identity_launch_tests {
     use super::*;
     use cerebellum_core::identity::{RouteIdentity, SessionKind};
-
-    #[test]
-    fn linux_browser_launch_environment_allows_only_display_prerequisites() {
-        let profile = Path::new("/tmp/browser-profile");
-        let parent_environment = [
-            (OsString::from("DISPLAY"), OsString::from(":7")),
-            (
-                OsString::from("XAUTHORITY"),
-                OsString::from("/run/user/1000/xauthority"),
-            ),
-            (
-                OsString::from("XDG_RUNTIME_DIR"),
-                OsString::from("/run/user/1000"),
-            ),
-            (
-                OsString::from("WAYLAND_DISPLAY"),
-                OsString::from("wayland-1"),
-            ),
-            (OsString::from("HOME"), OsString::from("/home/operator")),
-            (
-                OsString::from("SUBC_REGISTRATION_FD"),
-                OsString::from("4:12345"),
-            ),
-            (
-                OsString::from("SUBC_REGISTRATION_PIPE"),
-                OsString::from("unused-pipe"),
-            ),
-            (OsString::from("SUBC_DAEMON_PID"), OsString::from("12345")),
-            (
-                OsString::from("XDG_CONFIG_HOME"),
-                OsString::from("/home/operator/.config"),
-            ),
-            (
-                OsString::from("LD_PRELOAD"),
-                OsString::from("/tmp/inject.so"),
-            ),
-            // The daemon starts this module with its launch nonce in the
-            // environment; the browser must not receive it.
-            (
-                OsString::from("SUBC_LAUNCH_NONCE"),
-                OsString::from("0123456789abcdef"),
-            ),
-            (
-                OsString::from("SUBC_LAUNCH_NONCE_FD"),
-                OsString::from("3:12345"),
-            ),
-        ];
-
-        assert_eq!(
-            linux_browser_launch_environment_from(profile, parent_environment),
-            vec![
-                (
-                    OsString::from("XDG_CONFIG_HOME"),
-                    OsString::from("/tmp/browser-profile/config"),
-                ),
-                (OsString::from("DISPLAY"), OsString::from(":7")),
-                (
-                    OsString::from("XAUTHORITY"),
-                    OsString::from("/run/user/1000/xauthority"),
-                ),
-                (
-                    OsString::from("XDG_RUNTIME_DIR"),
-                    OsString::from("/run/user/1000"),
-                ),
-                (
-                    OsString::from("WAYLAND_DISPLAY"),
-                    OsString::from("wayland-1"),
-                ),
-                (OsString::from("HOME"), OsString::from("/home/operator")),
-            ]
-        );
-
-        let without_display = linux_browser_launch_environment_from(
-            profile,
-            [(OsString::from("HOME"), OsString::from("/home/operator"))],
-        );
-        assert!(!without_display.iter().any(|(name, _)| name == "DISPLAY"));
-    }
 
     /// Without the variable, macOS Chrome writes its crash reports into the
     /// person's own `~/Library/Application Support/Google/Chrome/Crashpad`,

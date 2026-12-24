@@ -126,6 +126,9 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
                 None => format!("The ability's browser did not start: {}.", words(code)),
             }
         }
+        "profile_startup_indeterminate" if text(object, "cause") == Some("child_exit") => {
+            super::BROWSER_ENDED.into()
+        }
         "identity_unverifiable" if text(object, "reason_code") == Some("deadline_expired") => {
             "The browser did not start in time.".into()
         }

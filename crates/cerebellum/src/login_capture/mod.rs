@@ -909,10 +909,12 @@ pub trait CaptureBrowser: Send {
     fn close(&mut self) -> Result<(), CaptureDriveError>;
 }
 
-/// A launch refusal, reduced to the stage that refused.
+/// A launch refusal, reduced to the stage that refused and, where the launch
+/// knows more than its stage, what the agent is told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureLaunchRefusal {
     pub stage: String,
+    pub remedy: Option<String>,
 }
 
 /// Internal disposal decision; the refusal's stage is only for reporting.
@@ -2013,13 +2015,18 @@ impl CaptureModule {
             let preflight = Ok(());
             let launched = preflight.and_then(|()| {
                 launcher
-                    .launch_capture_cancellable(
-                        &accepted,
-                        &attempt,
-                        &launch_placement,
-                        &|| invocation.as_ref().is_some_and(|guard| guard.check().is_err()),
-                    )
-                    .map_err(|(refusal, scratch)| (json!({"stage": refusal.stage, "remedy": "fix the browser launch named by stage, then retry"}), scratch))
+                    .launch_capture_cancellable(&accepted, &attempt, &launch_placement, &|| {
+                        invocation
+                            .as_ref()
+                            .is_some_and(|guard| guard.check().is_err())
+                    })
+                    .map_err(|(refusal, scratch)| {
+                        let remedy = refusal
+                            .remedy
+                            .as_deref()
+                            .unwrap_or("fix the browser launch named by stage, then retry");
+                        (json!({"stage": refusal.stage, "remedy": remedy}), scratch)
+                    })
             });
             // Returned behind the result, so a result nobody awaits any more
             // (a started browser among it) is dropped before the slot is.
