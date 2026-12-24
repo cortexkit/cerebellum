@@ -272,10 +272,14 @@ pub(super) fn blocked_chord_problems(seen: &Seen<'_>, input_ticks: [Option<u32>;
 
 /// A shortcut that a program has registered acts outside the app, so the app's
 /// permission doesn't cover it. While nobody has it, the same press is the app's.
+///
+/// The time of Windows' last input says nothing here: the watch for the person's
+/// input sends an event without effect before each action. `pressed` is what the
+/// program that has the shortcut saw.
 pub(super) fn registered_shortcut_problems(
     while_free: &Value,
     seen: &Seen<'_>,
-    input_ticks: [Option<u32>; 2],
+    pressed: bool,
 ) -> Problems {
     let mut problems = Problems::new();
     check(
@@ -299,11 +303,7 @@ pub(super) fn registered_shortcut_problems(
             .is_some_and(|remedy| remedy.contains("takeover")),
         "reply_does_not_name_the_permission",
     );
-    check(
-        &mut problems,
-        input_ticks[0].is_some() && input_ticks[0] == input_ticks[1],
-        "input_was_sent",
-    );
+    check(&mut problems, !pressed, "the_shortcut_was_pressed");
     common(&mut problems, seen);
     problems
 }
@@ -796,18 +796,17 @@ mod tests {
             "effect_status": "not_dispatched",
             "remedy": "It needs the takeover permission.",
         });
-        let still = [Some(5), Some(5)];
-        assert!(registered_shortcut_problems(&sent, &seen(&refused), still).is_empty());
+        assert!(registered_shortcut_problems(&sent, &seen(&refused), false).is_empty());
         assert_eq!(
-            registered_shortcut_problems(&refused, &seen(&refused), still),
+            registered_shortcut_problems(&refused, &seen(&refused), false),
             ["refused_while_nobody_had_it"]
         );
         assert_eq!(
-            registered_shortcut_problems(&sent, &seen(&refused), [Some(5), Some(6)]),
-            ["input_was_sent"]
+            registered_shortcut_problems(&sent, &seen(&refused), true),
+            ["the_shortcut_was_pressed"]
         );
         assert_eq!(
-            registered_shortcut_problems(&sent, &seen(&sent), still),
+            registered_shortcut_problems(&sent, &seen(&sent), false),
             [
                 "not_refused_as_a_system_shortcut",
                 "reply_does_not_name_the_permission"

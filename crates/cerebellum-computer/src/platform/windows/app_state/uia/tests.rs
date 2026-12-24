@@ -134,7 +134,7 @@ struct Provider {
     descendant: FakeElement,
     binding_reads: Cell<usize>,
     binding_lost_at: Option<usize>,
-    /// The element whose lookup below the window fails, and how.
+    /// The element whose place in the window can't be proven, and why.
     lookup: Option<(i32, ReadError)>,
 }
 
@@ -194,16 +194,18 @@ impl FocusScope for Provider {
         })
     }
 
-    fn find(&self, key: &ElementKey) -> ReadResult<Self::Ref> {
+    fn under_root(&self, element: &Self::Ref) -> ReadResult<()> {
         if let Some((_, error)) = self
             .lookup
-            .filter(|(runtime_id, _)| key.runtime_id == [*runtime_id])
+            .filter(|(runtime_id, _)| element.runtime_id == *runtime_id)
         {
             return Err(error);
         }
+        let key = self.element_key(element)?;
         [NATIVE, self.descendant]
-            .into_iter()
-            .find(|element| self.node(element).as_ref().is_ok_and(|found| found == key))
+            .iter()
+            .any(|inside| self.element_key(inside).is_ok_and(|inside| inside == key))
+            .then_some(())
             .ok_or(ReadError::Gone)
     }
 
@@ -231,19 +233,48 @@ fn virtual_focus_accepts_a_current_scoped_descendant() {
     let provider = Provider::new(VIRTUAL, VIRTUAL, VIRTUAL);
     assert_eq!(focus_or_window(&provider, HWND), provider.node(&VIRTUAL));
     let provider = Provider::new(VIRTUAL, VIRTUAL, VIRTUAL);
-    assert_eq!(focus_for_input(&provider, HWND), provider.node(&VIRTUAL));
+    assert_eq!(input_node(&provider, HWND), provider.node(&VIRTUAL));
     let provider = Provider::new(NATIVE, NATIVE, VIRTUAL);
-    assert_eq!(focus_for_input(&provider, HWND), provider.node(&NATIVE));
+    assert_eq!(input_node(&provider, HWND), provider.node(&NATIVE));
+}
+
+fn input_node(provider: &Provider, hwnd: u32) -> ReadResult<ElementKey> {
+    let (element, node) = focus_for_input(provider, hwnd)?;
+    assert_eq!(provider.node(&element).as_ref(), Ok(&node));
+    Ok(node)
+}
+
+/// Elements are numbers here, and the parent of each is the next smaller one.
+#[test]
+fn an_element_is_in_the_window_when_its_parents_lead_to_the_root() {
+    let climb = |from: usize, foreign: Option<usize>, top: usize| {
+        reaches_root(
+            &from,
+            |element| Ok(*element == 1),
+            |element| {
+                (foreign != Some(*element))
+                    .then_some(())
+                    .ok_or(ReadError::NotInspectable)
+            },
+            |element| Ok((*element > top).then(|| element - 1)),
+        )
+    };
+    for from in [1, 2, 12, 1 + MAX_ANCESTORS] {
+        assert_eq!(climb(from, None, 1), Ok(()), "{from}");
+    }
+    // The element itself, one above it, and the root can belong to another app.
+    for foreign in [12, 5, 1] {
+        assert_eq!(climb(12, Some(foreign), 1), Err(ReadError::NotInspectable));
+    }
+    assert_eq!(climb(12, None, 3), Err(ReadError::Unreadable));
+    assert_eq!(climb(2 + MAX_ANCESTORS, None, 1), Err(ReadError::Bound));
 }
 
 /// A focus that can't be proven: the window stands in for it when the app is
 /// shown, and input gets nothing at all.
 fn assert_only_shown_as_the_window(provider: impl Fn() -> Provider) {
     assert_eq!(focus_or_window(&provider(), HWND), provider().node(&NATIVE));
-    assert_eq!(
-        focus_for_input(&provider(), HWND),
-        Err(ReadError::Unreadable)
-    );
+    assert_eq!(input_node(&provider(), HWND), Err(ReadError::Unreadable));
 }
 
 #[test]
@@ -282,23 +313,23 @@ fn windows_input_to_a_field_nested_too_deeply_is_unreadable_not_a_long_text() {
         lookup: Some((VIRTUAL.runtime_id, ReadError::Bound)),
         ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
     });
-    // The same limit can stop the lookup of a field with its own window.
+    // The same limit holds for a field with its own window.
     let native = Provider {
         lookup: Some((NATIVE.runtime_id, ReadError::Bound)),
         ..Provider::new(NATIVE, NATIVE, VIRTUAL)
     };
-    assert_eq!(focus_for_input(&native, HWND), Err(ReadError::Unreadable));
+    assert_eq!(input_node(&native, HWND), Err(ReadError::Unreadable));
     // An error that ends every read is still reported as itself.
     let late = Provider {
         lookup: Some((VIRTUAL.runtime_id, ReadError::Deadline)),
         ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
     };
-    assert_eq!(focus_for_input(&late, HWND), Err(ReadError::Deadline));
+    assert_eq!(input_node(&late, HWND), Err(ReadError::Deadline));
 }
 
 #[test]
 fn virtual_focus_reports_no_element_when_the_native_binding_is_lost() {
-    for read in [focus_or_window::<Provider>, focus_for_input::<Provider>] {
+    for read in [focus_or_window::<Provider>, input_node] {
         let provider = Provider {
             binding_lost_at: Some(1),
             ..Provider::new(VIRTUAL, VIRTUAL, VIRTUAL)
@@ -345,10 +376,8 @@ fn virtual_focus_trace_records_acceptance_and_each_scope_check() {
             ),
             ("candidate", "virtual_candidate=true"),
             ("virtual.runtime_id", "runtime_id=[2]"),
-            ("virtual.content_root_lookup", "ok"),
+            ("virtual.under_root", "ok"),
             ("virtual.not_root", "ok"),
-            ("virtual.no_native_hwnd", "ok"),
-            ("virtual.same_resolved_element", "ok"),
             ("virtual.node", "ok"),
             ("virtual.current_focus", "ok"),
             ("virtual.same_node_key", "ok"),
@@ -375,7 +404,7 @@ fn virtual_focus_trace_names_lookup_and_scope_refusals_before_fallback() {
         (
             Provider::new(OUTSIDE, OUTSIDE, VIRTUAL),
             "runtime_id=[3]",
-            "virtual.content_root_lookup",
+            "virtual.under_root",
             "Gone",
         ),
         (
@@ -407,7 +436,7 @@ fn virtual_focus_trace_names_lookup_and_scope_refusals_before_fallback() {
                     "route",
                     &format!("fallback=true reason=virtual_refused error={error}"),
                 ),
-                ("native.content_root_lookup", "ok"),
+                ("native.under_root", "ok"),
                 (
                     "binding",
                     "phase=native_recheck hwndFocus=10 in_scope=true result=Ok(())",

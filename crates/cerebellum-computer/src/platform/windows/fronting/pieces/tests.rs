@@ -305,6 +305,7 @@ type AtStep = fn(&FakeDesk, &'static str, usize);
 /// sequence asks or sends.
 struct FakeDesk {
     field: Cell<u64>,
+    unreadable: Cell<bool>,
     caret: Cell<Option<(usize, usize)>>,
     person: Cell<bool>,
     touched: Cell<bool>,
@@ -323,6 +324,7 @@ impl FakeDesk {
     fn new(at_step: AtStep) -> Self {
         Self {
             field: Cell::new(NAME),
+            unreadable: Default::default(),
             caret: Cell::new(Some((0, 0))),
             person: Default::default(),
             touched: Default::default(),
@@ -398,6 +400,9 @@ impl PieceDesk for FakeDesk {
     }
     fn read_focus(&self, _: bool) -> Result<InputFocus, &'static str> {
         self.step("read");
+        if self.unreadable.get() {
+            return Err("focus_unreadable");
+        }
         Ok(self.focus())
     }
     fn person(&self) -> bool {
@@ -485,6 +490,31 @@ fn windows_text_goes_out_piece_by_piece_into_the_field_that_was_read() {
     assert_eq!(desk.typed(), text);
     assert_eq!((sequence.confirmed, sequence.uncertain), (2, None));
     assert!(!desk.tracking.get());
+}
+
+/// Two reads come before a piece. One that fails after it is repeated, and one
+/// that fails before it sends nothing.
+#[test]
+fn windows_sent_piece_is_confirmed_although_a_read_after_it_fails() {
+    let desk = FakeDesk::new(|desk, step, nth| {
+        if step == "read" {
+            desk.unreadable.set((3..=5).contains(&nth));
+        }
+    });
+    let mut sequence = desk.aim("word");
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert_eq!((sequence.confirmed, sequence.uncertain), (1, None));
+    assert_eq!(desk.typed(), "word");
+
+    let desk = FakeDesk::new(|desk, step, nth| {
+        desk.unreadable.set((step, nth) == ("read", 2));
+    });
+    let mut sequence = desk.aim("word");
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("focus_unreadable".to_owned())
+    );
+    assert!(desk.sent.borrow().is_empty());
 }
 
 #[test]
