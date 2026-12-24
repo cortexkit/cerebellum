@@ -62,7 +62,7 @@ impl TerminalArbiter {
     /// keeps the ordinary remedy: without a report nobody knows the count, and
     /// a call of another kind can hold several actions, so one count could
     /// not describe it.
-    pub(super) fn stopped_typing_remedy(&self, held: HeldState) -> Option<String> {
+    pub(crate) fn stopped_typing_remedy(&self, held: HeldState) -> Option<String> {
         let posts = self.state.lock().unwrap().stopped_typing?;
         let request = serde_json::from_slice::<Value>(&self.request.body).ok()?;
         let (input, again) = match computer_stop_capability(&request)?.capability() {

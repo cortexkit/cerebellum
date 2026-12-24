@@ -53,7 +53,7 @@ impl InputTrail {
 
     /// The time since the last input that isn't our marker, or `None` if there
     /// may have been some since the idle reading.
-    fn others_idle_ms(&self, last_input: Option<u32>, now: u32) -> Option<u32> {
+    pub(crate) fn others_idle_ms(&self, last_input: Option<u32>, now: u32) -> Option<u32> {
         let (start, sent) = (self.start?, self.marker_sent?);
         let echo = self.marker_seen?.wrapping_sub(sent);
         let marker_only = echo <= TICK_STEP_MS && last_input?.wrapping_sub(sent) <= echo;

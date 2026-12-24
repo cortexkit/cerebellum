@@ -57,6 +57,16 @@ pub(crate) const FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
 pub(crate) const X11_TYPING_FRONTING_BRACKET_MS: u64 = 1_000;
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 pub(crate) const X11_TYPING_FRONTING_BRACKET_SOURCE: (&str, u32) = (file!(), line!() - 2);
+/// Windows app-grant typing and shortcuts, for each piece of up to 32 UTF-16
+/// units, from the front request to the deadline for requesting the restore.
+/// It is a ceiling: the app goes back as soon as its piece is confirmed, and
+/// the person's own key or mouse still stops it at once. An app may need
+/// 100 ms to say which field has the focus, the four accessibility reads of a
+/// piece about 25 ms each and the sending 30 ms, and up to 100 ms before the
+/// deadline are kept for the way back. `FRONTING_BRACKET_MS` was used up by
+/// that on a busy machine, with nothing or half of it typed.
+#[cfg(windows)]
+pub(crate) const WINDOWS_INPUT_FRONTING_BRACKET_MS: u64 = 500;
 /// How far before `FRONTING_BRACKET_MS` an app-use front's restore reserve
 /// starts, so that the restore request itself, not merely the start of the
 /// work leading to it, is made by the deadline. The work between the start
@@ -1258,6 +1268,8 @@ mod tests {
         assert_eq!(FRONTING_BRACKET_MS, 200);
         #[cfg(target_os = "linux")]
         assert_eq!(X11_TYPING_FRONTING_BRACKET_MS, 1_000);
+        #[cfg(windows)]
+        assert_eq!(WINDOWS_INPUT_FRONTING_BRACKET_MS, 500);
     }
 
     #[test]

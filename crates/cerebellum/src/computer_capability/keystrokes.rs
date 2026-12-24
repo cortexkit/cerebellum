@@ -559,22 +559,60 @@ pub(crate) enum FocusRefusal {
 }
 
 impl FocusRefusal {
+    /// The reason, as the reply and the action's journal row name it.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Secure => "secure_field_focused",
+            Self::Unreadable => "focus_unreadable",
+        }
+    }
+
     pub(crate) fn reply(self) -> Value {
         match self {
             Self::Secure => json!({
                 "outcome": "secure_field_refused",
-                "reason": "secure_field_focused",
+                "reason": self.reason(),
                 "remedy": "the application's focused element is a secure text field; nothing was \
                            posted. Ask the person to type it themselves",
             }),
             Self::Unreadable => json!({
                 "outcome": "secure_field_refused",
-                "reason": "focus_unreadable",
+                "reason": self.reason(),
                 "remedy": "the application's focused element could not be read, so a secure \
                            field could not be ruled out; nothing was posted. Read the state and \
                            use write_text on a settable element instead",
             }),
         }
+    }
+}
+
+/// Where a text stopped, in characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TypedPart {
+    pub(crate) typed: usize,
+    pub(crate) total: usize,
+}
+
+impl FocusRefusal {
+    /// [`Self::reply`] for an action of which `part` had been posted before the
+    /// focus refused the rest.
+    pub(crate) fn reply_after(self, part: TypedPart) -> Value {
+        let mut reply = self.reply();
+        let TypedPart { typed, total } = part;
+        if typed > 0 {
+            reply["remedy"] = json!(match self {
+                Self::Secure => format!(
+                    "the focus moved to a secure text field after {typed} of {total} characters, \
+                     and the rest was not typed. Ask the person to type it themselves"
+                ),
+                Self::Unreadable => format!(
+                    "the application's focused element could not be read after {typed} of {total} \
+                     characters, so a secure field could not be ruled out, and the rest was not \
+                     typed. Read the state before going on"
+                ),
+            });
+        }
+        reply
     }
 }
 
@@ -626,12 +664,46 @@ pub(crate) fn read_target_focus(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
 ) -> Result<Option<TargetFocus>, FocusRefusal> {
+    let Some(handle) = ordinary_focus(source, grant, ReadBounds::default())? else {
+        return Ok(None);
+    };
+    let before = source.text_value(&handle).ok().flatten();
+    Ok(Some(TargetFocus { handle, before }))
+}
+
+/// [`read_target_focus`] for a target that a temporary front holds in front:
+/// it only answers whether input may go to the focus now, and it is done
+/// within `left`. On macOS each accessibility message waits for an answer no
+/// longer than that. An application that hasn't answered by then has a focus
+/// that can't be read.
+pub(crate) fn check_focus_within(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    left: std::time::Duration,
+) -> Result<(), FocusRefusal> {
+    #[cfg(target_os = "macos")]
+    let _messages =
+        cerebellum_macos::ax_budget::bound_messages_until(std::time::Instant::now() + left);
+    let bounds = ReadBounds {
+        timeout: left,
+        ..ReadBounds::default()
+    };
+    ordinary_focus(source, grant, bounds).map(|_| ())
+}
+
+/// The target's focused element, when it is not a secure field. `bounds` hold
+/// the read of the whole application, which only some applications need.
+pub(super) fn ordinary_focus(
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    bounds: ReadBounds,
+) -> Result<Option<ElementHandle>, FocusRefusal> {
     let handle = match source
         .focused_element(grant)
         .map_err(|_| FocusRefusal::Unreadable)?
     {
         Some(handle) => handle,
-        None => match flagged_focus(source, grant)? {
+        None => match flagged_focus(source, grant, bounds)? {
             Some(handle) => handle,
             None => return Ok(None),
         },
@@ -642,8 +714,7 @@ pub(crate) fn read_target_focus(
     if facts.is_secure() {
         return Err(FocusRefusal::Secure);
     }
-    let before = source.text_value(&handle).ok().flatten();
-    Ok(Some(TargetFocus { handle, before }))
+    Ok(Some(handle))
 }
 
 /// The one element below the windows that carries its own focused flag, when
@@ -653,6 +724,7 @@ pub(crate) fn read_target_focus(
 fn flagged_focus(
     source: &dyn AppStateSource,
     grant: &ProcessGrant,
+    bounds: ReadBounds,
 ) -> Result<Option<ElementHandle>, FocusRefusal> {
     fn collect(nodes: &[RawElement], out: &mut Vec<ElementHandle>) {
         for node in nodes {
@@ -667,7 +739,7 @@ fn flagged_focus(
         }
     }
     let read = source
-        .read_app_state(grant, ReadBounds::default())
+        .read_app_state(grant, bounds)
         .map_err(|_| FocusRefusal::Unreadable)?;
     let mut flagged = Vec::new();
     collect(&read.roots, &mut flagged);
@@ -679,7 +751,9 @@ fn flagged_focus(
             return Err(FocusRefusal::Secure);
         }
     }
-    if flagged.is_empty() && !read.is_complete() {
+    // An element that hides behind an unanswered question can be a password
+    // field that has the focus.
+    if flagged.is_empty() && (!read.is_complete() || read.limits_hit.focus) {
         return Err(FocusRefusal::Unreadable);
     }
     Ok(match flagged.len() {

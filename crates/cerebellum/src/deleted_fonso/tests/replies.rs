@@ -39,6 +39,8 @@ struct Script {
     /// Pages in order. The last one is given again and again.
     list: VecDeque<Answer>,
     resolve: Option<Answer>,
+    /// Whom `agent.resolve` may be asked about, when that isn't [`GONE`].
+    asked_about: Option<&'static str>,
     calls: Vec<(&'static str, Value)>,
     opened: usize,
     closed: usize,
@@ -78,6 +80,15 @@ impl Entorhinal {
 
     pub(super) fn resolve(&self, answer: Answer) {
         self.script.lock().unwrap().resolve = Some(answer);
+    }
+
+    /// `agent` was deleted, and nobody else may be asked about.
+    pub(super) fn with_deleted(agent: &'static str) -> Self {
+        let entorhinal = Self::default();
+        entorhinal.list(vec![page(&[OTHER], &[agent], None)]);
+        entorhinal.resolve(Answer::Reply(retired(agent)));
+        entorhinal.script.lock().unwrap().asked_about = Some(agent);
+        entorhinal
     }
 
     pub(super) fn methods(&self) -> Vec<&'static str> {
@@ -130,7 +141,8 @@ impl CatalogReadRoute for Route {
                 }
             }
             "agent.resolve" => {
-                assert_eq!(params, json!({"agent_id": GONE}));
+                let agent = script.asked_about.unwrap_or(GONE);
+                assert_eq!(params, json!({ "agent_id": agent }));
                 script.resolve.clone().unwrap()
             }
             other => panic!("unexpected call: {other}"),

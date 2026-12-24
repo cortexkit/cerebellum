@@ -141,6 +141,27 @@ pub(super) fn expiry_reported_for_late_cleanup(reply: &Value, bound_ms: u64) -> 
         })
 }
 
+/// The person's key during the bracket stopped it, and the report says truly
+/// which window is in front now. Their key doesn't keep the way back from being
+/// tried, and Windows may refuse it, so any of the three endings can be right.
+pub(super) fn person_stopped_the_bracket(
+    report: &Value,
+    (previous, target): (u32, u32),
+    after: Option<u32>,
+) -> bool {
+    let restore = report["restore"].as_str().unwrap_or_default();
+    report["input_coverage_unavailable"] == false
+        && report["person_input_during_fronting"] == true
+        && report["stop"]
+            .as_str()
+            .is_some_and(|stop| stop.contains("UserSeizedControl"))
+        && match restore.split([' ', '{']).next() {
+            Some("Restored") => after == Some(previous),
+            Some("SkippedPerson" | "Failed") => after == Some(target),
+            _ => false,
+        }
+}
+
 pub(super) fn late_restore_settled(record: &Value) -> bool {
     record["cleanup"] == "restore"
         && matches!(
@@ -382,6 +403,43 @@ mod tests {
         let mut unfronted = reply;
         unfronted["fronting"]["fronted"] = false.into();
         assert!(!expiry_reported_for_late_cleanup(&unfronted, 500));
+    }
+
+    #[test]
+    fn windows_desk_person_row_needs_the_stop_and_the_true_window_in_front() {
+        let report = |restore: &str, stop: &str| {
+            serde_json::json!({
+                "input_coverage_unavailable": false,
+                "person_input_during_fronting": true,
+                "restore": restore,
+                "stop": stop,
+            })
+        };
+        let stop = "Some(Aborted(AbortDecision { reason: UserSeizedControl }))";
+        let windows = (10, 20);
+        let failed = report("Failed { left_in_front: Some(7) }", stop);
+        let skipped = report("SkippedPerson { now_front: Some(7) }", stop);
+        let restored = report("Restored", stop);
+        assert!(person_stopped_the_bracket(&failed, windows, Some(20)));
+        assert!(person_stopped_the_bracket(&skipped, windows, Some(20)));
+        assert!(person_stopped_the_bracket(&restored, windows, Some(10)));
+        for (wrong, after) in [
+            (&failed, Some(10)),
+            (&restored, Some(20)),
+            (&skipped, None),
+            (&report("Restored", "None"), Some(10)),
+            (&report("NotNeeded", stop), Some(20)),
+        ] {
+            assert!(
+                !person_stopped_the_bracket(wrong, windows, after),
+                "{wrong}"
+            );
+        }
+        for field in ["input_coverage_unavailable", "person_input_during_fronting"] {
+            let mut wrong = failed.clone();
+            wrong[field] = serde_json::json!(field == "input_coverage_unavailable");
+            assert!(!person_stopped_the_bracket(&wrong, windows, Some(20)));
+        }
     }
 
     #[test]

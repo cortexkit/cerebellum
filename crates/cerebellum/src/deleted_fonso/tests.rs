@@ -534,6 +534,49 @@ fn health_says_browser_left(planes: &Planes) -> bool {
     said
 }
 
+/// The browser is gone, but some of its folder is still on the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn health_says_a_left_folder_until_a_later_pass_removes_it() {
+    let home = Home::new().await;
+    let cookies = home
+        .files()
+        .into_iter()
+        .find(|(path, bytes)| path.ends_with("Default/Cookies") && bytes == GONE.as_bytes())
+        .unwrap()
+        .0;
+    // A removal doesn't go down this far.
+    let profile = cookies.ancestors().nth(2).unwrap();
+    fs::create_dir_all(profile.join("n/".repeat(80))).unwrap();
+    let entorhinal = Entorhinal::with_gone(false);
+    let only_a_folder_is_left = |planes: &Planes| {
+        assert_eq!(home.files_naming(GONE), Vec::<String>::new());
+        assert!(planes.deleted_fonsos.state().browsers_left.is_empty());
+        health_says_browser_left(planes)
+    };
+
+    let planes = home.start();
+    assert!(!health_says_browser_left(&planes));
+    for _ in 0..2 {
+        sweep(&planes, &entorhinal).await;
+        assert!(only_a_folder_is_left(&planes));
+    }
+    let planes = home.start();
+    sweep(&planes, &entorhinal).await;
+    assert!(only_a_folder_is_left(&planes));
+
+    let left: Vec<PathBuf> = fs::read_dir(home.0.join("browser"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.to_string_lossy().contains("/.deleted-"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    fs::rename(left[0].join("n/".repeat(40)), left[0].join("other half")).unwrap();
+    sweep(&planes, &entorhinal).await;
+    assert!(!left[0].exists());
+    assert!(!only_a_folder_is_left(&planes));
+}
+
 /// The module was killed while it held the profile, for a launch that started
 /// nothing or for the deletion itself.
 #[tokio::test]
@@ -740,4 +783,58 @@ async fn each_registry_change_is_looked_at_once_more() {
         }
     });
     guarded.await.expect("every pass ended");
+}
+
+/// Windows allows an app until it closes in memory only. The session goes on
+/// running after its Fonso was deleted, and no file names the Fonso.
+#[tokio::test]
+async fn a_running_session_loses_its_app_although_nothing_is_saved() {
+    use crate::computer_grants::{
+        tests::cards::{approve_writable_app, writable_app_planes, writable_code, PROCESS_BUNDLE},
+        GrantNeed,
+    };
+    const AGENT: &str = "test-project";
+    let code = writable_code();
+    let planes = writable_app_planes(&code);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    approve_writable_app(&planes, &tx, &mut rx).await;
+    let facts = planes.routes.get(1, 1).unwrap();
+    let consent = crate::consent_context(&planes, &facts, &tx, 1, 1);
+    let need = GrantNeed::App {
+        bundle_identity: PROCESS_BUNDLE.into(),
+        display_name: "Editor".into(),
+        code,
+    };
+    let grants = planes.management.computer_grants();
+    assert!(grants.holds(&consent.caller, &need));
+    // The card of the approval is saved for a while. Without it only the
+    // approval itself still names the Fonso.
+    planes.consent.forget_agent(AGENT).unwrap();
+    assert!(planes.consent.agents_with_cards().is_empty());
+    assert_eq!(known_agents(&planes).await, [AGENT.to_owned()].into());
+
+    let terminal = Arc::new(crate::TerminalArbiter::new(
+        crate::computer_grants::tests::app_request(99),
+    ));
+    let cancel = crate::CancelHandle::pending();
+    let action = async {
+        let admitted = grants.require(&need, &consent, &cancel).await.unwrap();
+        assert!(admitted.commit());
+        assert!(terminal.gate.begin_mutation());
+
+        sweep(&planes, &Entorhinal::with_deleted(AGENT)).await;
+
+        assert!(!admitted.commit());
+        assert!(
+            !terminal.gate.begin_mutation(),
+            "the action that is under way does nothing more"
+        );
+        assert!(!grants.holds(&consent.caller, &need));
+    };
+    crate::CALL_TERMINAL
+        .scope(
+            terminal.clone(),
+            crate::grant_enforcement::scope(cancel.clone(), action),
+        )
+        .await;
 }

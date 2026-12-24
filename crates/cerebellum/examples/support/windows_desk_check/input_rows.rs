@@ -25,7 +25,7 @@ use cerebellum_windows::{
 use std::{
     process::Command,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Mutex,
     },
 };
@@ -292,6 +292,8 @@ impl Desk<'_> {
         self.typed("I.type.behind", SENTENCE, true).await?;
         let long = rules::long_text();
         self.typed("I.type.long", &long, true).await?;
+        self.tab("I.type.tab", false).await?;
+        self.tab("I.type.tab.dialog", true).await?;
         self.password("I.type.password", false).await?;
         self.password("I.type.password.behind", true).await?;
         self.keys("I.keys", false).await?;
@@ -411,6 +413,15 @@ impl Desk<'_> {
         Ok(call)
     }
 
+    /// Type for a person row. Of the trace it keeps the steps that tell what was
+    /// heard of the person; the rest would be over a thousand lines per text.
+    async fn call_noting_input(&mut self, args: Value) -> Result<Call> {
+        self.run.only_input_steps = true;
+        let call = self.call("computer.type", args, true).await;
+        self.run.only_input_steps = false;
+        call
+    }
+
     async fn typed(&mut self, id: &str, text: &str, behind: bool) -> Result<()> {
         self.window.reset(&self.child, false)?;
         self.place_and_read(behind).await?;
@@ -453,6 +464,34 @@ impl Desk<'_> {
         )
     }
 
+    /// A text with a Tab, in a plain window and in one whose keys go through the
+    /// dialog manager. Says how many characters went into which field, never
+    /// which ones.
+    async fn tab(&mut self, id: &str, dialog: bool) -> Result<()> {
+        self.window.reset(&self.child, false)?;
+        self.window.dialog_keys(&self.child, dialog)?;
+        self.place_and_read(false).await?;
+        let args = json!({"target": self.target, "text": rules::TAB_TEXT});
+        let call = self.call("computer.type", args, true).await?;
+        tokio::time::sleep(QUIET).await;
+        let field = self.window.text(&self.child)?;
+        let password = self.window.password_length(&self.child)?;
+        let problems = rules::tab_problems(&call.seen(), &field, password);
+        self.window.dialog_keys(&self.child, false)?;
+        self.window.reset(&self.child, false)?;
+        let before = rules::TAB_TEXT.find('\t').unwrap_or_default();
+        let count = field.chars().count();
+        self.row(
+            id,
+            &problems,
+            format!(
+                "dialog_manager={dialog} characters={} before_the_tab={before} in_the_ordinary_field={count} in_the_password_field={password} {}",
+                rules::TAB_TEXT.chars().count(),
+                call.describe()
+            ),
+        )
+    }
+
     async fn password(&mut self, id: &str, behind: bool) -> Result<()> {
         self.window.reset(&self.child, true)?;
         self.place(false).await?;
@@ -483,7 +522,9 @@ impl Desk<'_> {
         for (keys, wanted) in [
             (["shift", "right_arrow"].as_slice(), (TEXT, (0, 1))),
             (&["shift", "right_arrow"], (TEXT, (0, 2))),
-            (&["control", "a"], (TEXT, (0, 6))),
+            // One word further, so to the end. A plain Win32 field knows no
+            // Ctrl+A.
+            (&["control", "shift", "right_arrow"], (TEXT, (0, 6))),
             (&["forward_delete"], ("", (0, 0))),
         ] {
             let args = json!({"target": self.target, "keys": keys});
@@ -534,6 +575,11 @@ impl Desk<'_> {
         self.place_and_read(true).await?;
         let real = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&real);
+        // When the first real event of the current text came, in milliseconds
+        // since the wait began.
+        let first = Arc::new(AtomicU64::new(u64::MAX));
+        let first_seen = Arc::clone(&first);
+        let began = Instant::now();
         let wants_key = what == "key";
         // Only listens: it passes every event on. The product's own hooks come
         // first and may keep an event from this one.
@@ -545,17 +591,23 @@ impl Desk<'_> {
             };
             if by_person {
                 counted.fetch_add(1, Ordering::Relaxed);
+                first_seen.fetch_min(began.elapsed().as_millis() as u64, Ordering::Relaxed);
             }
             false
         })?;
         self.run.line(format_args!("PERSON waiting-for-{what}"))?;
         let until = Instant::now() + PERSON_BOUND;
         let mut texts = 0;
+        // Real events that came while no text was typed, and those during one.
+        let (mut between, mut during) = (0, 0);
         while Instant::now() < until {
             self.window.reset(&self.child, false)?;
-            real.store(0, Ordering::Relaxed);
+            idle().await;
+            between += real.swap(0, Ordering::Relaxed);
+            first.store(u64::MAX, Ordering::Relaxed);
+            let text_began = began.elapsed().as_millis() as u64;
             let args = json!({"target": self.target, "text": text});
-            let call = match self.call("computer.type", args, false).await {
+            let call = match self.call_noting_input(args).await {
                 Ok(call) => call,
                 Err(error) => {
                     self.run
@@ -565,7 +617,17 @@ impl Desk<'_> {
             };
             texts += 1;
             let field = self.window.text(&self.child)?;
-            let seen = rules::person_seen(&call.reply, real.load(Ordering::Relaxed));
+            let events = real.swap(0, Ordering::Relaxed);
+            during += events;
+            let seen = rules::person_seen(&call.reply, events);
+            if events != 0 {
+                let after = first.load(Ordering::Relaxed).saturating_sub(text_began);
+                self.run.line(format_args!(
+                    "  {id} text {texts}: real_{what}_events_that_passed={events} first_after_ms={after} call_ms={} outcome={}",
+                    call.took.as_millis(),
+                    call.reply["outcome"]
+                ))?;
+            }
             if seen == Person::Nothing {
                 if call.reply["outcome"] != "completed" {
                     // Without a finished text there is nothing to interrupt.
@@ -605,7 +667,8 @@ impl Desk<'_> {
         drop(hooks);
         self.owed.write(id)?;
         self.run.line(format_args!(
-            "{id} SKIP commit={COMMIT} app={FIXTURE} no real {what} input arrived while a text was typed; texts={texts} waited_s={}",
+            "{id} SKIP commit={COMMIT} app={FIXTURE} no real {what} input arrived while a text was typed; texts={texts} real_events_between_texts={} real_events_during_texts={during} waited_s={}",
+            between + real.load(Ordering::Relaxed),
             PERSON_BOUND.as_secs()
         ))?;
         Ok(())

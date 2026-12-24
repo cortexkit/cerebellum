@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 /// How long an app that has just come forward may take to say which control
 /// has the focus. It is a quarter of the time the app may stay in front.
-pub(super) const FOCUS_WAIT: Duration = Duration::from_millis(50);
+pub(super) const FOCUS_WAIT: Duration = Duration::from_millis(125);
 /// An app can first focus its window and then, a moment later, the control in
 /// it. The focus counts once this many looks in a row found the same one.
 const STEADY_LOOKS: usize = 3;
@@ -44,14 +44,10 @@ pub(super) trait FrontedApp {
     fn read(&self) -> Result<(ElementHandle, Self::Reading), &'static str>;
 }
 
-/// Wait for the focus and read the field that has it. `known` holds the fields
-/// the conversation has been told about; None means that this key can't enter
-/// or change text, so any field may get it.
-pub(super) fn known_field<A: FrontedApp>(
-    app: &A,
-    known: Option<&[ElementHandle]>,
-    end: Instant,
-) -> Result<(ElementHandle, A::Reading), Refusal> {
+/// Wait until an app that has just come forward says steadily which window has
+/// the focus. Windows clears it whenever the app goes back, so every piece that
+/// brings the app forward again needs this, not only the first.
+pub(super) fn wait_for_focus<A: FrontedApp>(app: &A, end: Instant) -> Result<(), Refusal> {
     let wait_end = end.min(app.now() + FOCUS_WAIT);
     let mut last = None;
     let mut looks = 0;
@@ -65,13 +61,24 @@ pub(super) fn known_field<A: FrontedApp>(
         };
         last = focus;
         if looks == STEADY_LOOKS {
-            break;
+            return Ok(());
         }
         if app.now() >= wait_end {
             return Err(Refusal::Failed("focus_unreadable"));
         }
         app.pause();
     }
+}
+
+/// Wait for the focus and read the field that has it. `known` holds the fields
+/// the conversation has been told about; None means that this key can't enter
+/// or change text, so any field may get it.
+pub(super) fn known_field<A: FrontedApp>(
+    app: &A,
+    known: Option<&[ElementHandle]>,
+    end: Instant,
+) -> Result<(ElementHandle, A::Reading), Refusal> {
+    wait_for_focus(app, end)?;
     let (element, reading) = app.read().map_err(Refusal::Failed)?;
     app.undisturbed()?;
     if app.now() >= end {
@@ -124,7 +131,7 @@ mod tests {
         }
 
         fn decide(&self, known: Option<&[ElementHandle]>) -> Result<ElementHandle, Refusal> {
-            known_field(self, known, self.start + Duration::from_millis(150))
+            known_field(self, known, self.start + Duration::from_millis(400))
                 .map(|(element, ())| element)
         }
 
@@ -199,11 +206,31 @@ mod tests {
         assert_eq!(app.reads(), 1);
         assert!(app.at.get() >= 40);
 
+        // A busy machine lets the app run only a while after it came forward.
+        let mut late = vec![None; 100];
+        late.push(Some(9));
+        assert!(App::new(late, Ok(1)).decide(Some(&[field(1)])).is_ok());
+
         // The window has the focus first, then its field.
         let app = App::new(vec![Some(5), Some(5), Some(9)], Ok(1));
         assert!(app.decide(Some(&[field(1)])).is_ok());
         assert_eq!(app.reads(), 1);
         assert_eq!(app.at.get(), 4);
+    }
+
+    #[test]
+    fn windows_front_focus_is_waited_for_again_without_another_choice_of_field() {
+        let app = App::new(vec![None, None, Some(5), Some(9)], Ok(1));
+        let end = app.start + Duration::from_millis(400);
+        assert!(wait_for_focus(&app, end).is_ok());
+        assert_eq!((app.at.get(), app.reads()), (5, 0));
+
+        let mut app = App::new(vec![None], Ok(1));
+        app.disturbed_at = Some((3, || Refusal::Failed("person_active")));
+        assert!(matches!(
+            wait_for_focus(&app, end),
+            Err(Refusal::Failed("person_active"))
+        ));
     }
 
     #[test]
@@ -247,7 +274,7 @@ mod tests {
     fn windows_front_focus_tells_running_out_of_time_from_a_cancel() {
         // The read ends when the app has to go back.
         let mut app = App::new(vec![Some(9)], Ok(1));
-        app.read_takes = 150;
+        app.read_takes = 400;
         assert!(matches!(
             app.decide(Some(&[field(1)])),
             Err(Refusal::Failed("focus_unreadable"))
