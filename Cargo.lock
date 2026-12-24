@@ -609,7 +609,8 @@ dependencies = [
 [[package]]
 name = "cingulate-grant"
 version = "0.6.0"
-source = "git+https://github.com/cortexkit/cingulate?rev=e60aa6ef1d2a6114cd94e95ac9c42531411d9de1#e60aa6ef1d2a6114cd94e95ac9c42531411d9de1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a86b567e4c83743a1dbb16fb47b5a5963d1137701e75f7698a65ec964318ca8d"
 dependencies = [
  "aft-secret-rules",
  "cortexkit-fleet-records",

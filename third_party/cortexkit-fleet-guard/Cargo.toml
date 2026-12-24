@@ -59,8 +59,7 @@ path = "tests/vectors.rs"
 version = "0.22"
 
 [dependencies.cingulate-grant]
-git = "https://github.com/cortexkit/cingulate"
-rev = "e60aa6ef1d2a6114cd94e95ac9c42531411d9de1"
+version = "0.6.0"
 
 [dependencies.cortexkit-fleet-records]
 version = "0.2.3"
