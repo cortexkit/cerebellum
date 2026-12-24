@@ -37,7 +37,7 @@ Hidden compatibility key. It is still validated in existing settings files but d
 
 ## `/browser/expected_identity/windows_publisher`
 
-Hidden compatibility key in Windows builds that record a completed security review for the Fonso browser. It is retained for settings validation only.
+Hidden compatibility key on Windows. It is still validated in existing settings files and has no effect.
 
 ## `/browser/termination_grace_period_ms`
 
