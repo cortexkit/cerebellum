@@ -1253,20 +1253,51 @@ fn a_restart_asks_only_the_checked_process_and_never_says_how_to_save() {
     // kAEDoNotPromptForUserConsent. Without kAECanSwitchLayer (0x40).
     assert_eq!(native::SendMode::QUIT.0, 0x2_10a3);
 
-    for class in [b"cwin", b"mvwr"] {
-        let ids = restart::every_id(PID, code(class)).unwrap();
-        assert_event(&ids, b"core", b"getd");
-        let every = assert_property(&direct_object(&ids), b"ID  ");
-        assert_eq!(assert_all(&every, class).kind(), code(b"null"));
+    // `id of every window` and `id of window of every message viewer`
+    let windows = restart::window_ids(PID).unwrap();
+    let main = restart::viewer_window_ids(PID).unwrap();
+    for ids in [&windows, &main] {
+        assert_event(ids, b"core", b"getd");
     }
-    let count = restart::outbox_count(PID).unwrap();
-    assert_event(&count, b"core", b"cnte");
-    let outbox = assert_property(&direct_object(&count), b"oumb");
+    let every = assert_property(&direct_object(&windows), b"ID  ");
+    assert_eq!(assert_all(&every, b"cwin").kind(), code(b"null"));
+    let of_viewers = assert_property(&direct_object(&main), b"ID  ");
+    let viewers = assert_property(&of_viewers, b"cwin");
+    assert_eq!(assert_all(&viewers, b"mvwr").kind(), code(b"null"));
+
+    let windows = restart::window_count(PID).unwrap();
+    assert_eq!(direct_object(&windows).kind(), code(b"null"));
+    let mails = restart::outbox_count(PID).unwrap();
+    let outbox = assert_property(&direct_object(&mails), b"oumb");
     assert_eq!(outbox.kind(), code(b"null"));
-    assert_eq!(
-        count.get(code(b"kocl")).unwrap().as_code(code(b"type")),
-        Some(code(b"mssg"))
-    );
+    for (count, class) in [(windows, b"cwin"), (mails, b"mssg")] {
+        assert_event(&count, b"core", b"cnte");
+        assert_eq!(
+            count.get(code(b"kocl")).unwrap().as_code(code(b"type")),
+            Some(code(class))
+        );
+    }
+}
+
+/// An error of Mail stays apart from an empty list, and one item that is no
+/// number spoils the whole answer.
+#[test]
+fn the_ids_of_windows_are_all_numbers_or_not_read() {
+    let number = |id: i32| Desc::data(native::INTEGER, &id.to_ne_bytes()).unwrap();
+    let missing = || Desc::tagged(code(b"type"), code(b"msng")).unwrap();
+    let ids = |items: &[Desc]| {
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        reply
+            .put(code(b"----"), &Desc::list(items).unwrap())
+            .unwrap();
+        restart::ids(Ok(reply))
+    };
+    assert_eq!(ids(&[number(4), number(7)]), Ok(Some(vec![4, 7])));
+    assert_eq!(ids(&[]), Ok(Some(Vec::new())));
+    assert_eq!(restart::ids(Err(MailError::ObjectGone)), Ok(None));
+    assert_eq!(ids(&[number(4), missing()]), Err(MailError::BadReply));
+    let other = Err(MailError::Reply(-1700));
+    assert_eq!(restart::ids(other), Err(MailError::Reply(-1700)));
 }
 
 #[test]

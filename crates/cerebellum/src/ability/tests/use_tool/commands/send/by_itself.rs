@@ -8,7 +8,7 @@ use super::{
 };
 use crate::mail_restart::{
     self,
-    tests::{Act, Desk, OnQuit, Seen},
+    tests::{wanted, Act, Desk, OnQuit, Seen},
     Ended, MailRestarts, Unmet,
 };
 
@@ -121,7 +121,7 @@ async fn an_email_with_a_rule_restarts_mail_and_goes_out_once() {
     writes(&office.fake, 1);
     no_card_or_read(&office.f);
     assert_audit(&office.f, "sent", None).await;
-    let rows = office.rows().await;
+    let rows = office.until_over().await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["outcome"], "restarted");
     assert_eq!(rows[0]["away_ms"], 13_000);
@@ -261,23 +261,31 @@ async fn a_permission_taken_back_during_the_restart_makes_nothing() {
 
 #[tokio::test]
 async fn a_permission_taken_back_before_the_restart_leaves_mail_open() {
-    // The last look at the limit comes with the lock of the Mail commands.
-    let mut fake = Fake::default();
-    let f = rig_for(&fake, true);
-    let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
-    let reads = AtomicUsize::new(0);
-    fake.checks.read_grant = Some(Arc::new(move || {
-        if reads.fetch_add(1, Ordering::SeqCst) == 0 {
-            store.revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
+    // The call is asked before it wants a restart, and again when nothing is left
+    // to do but to ask Mail to quit. Then the permission is gone in the second
+    // case, after Mail was asked for its windows twice.
+    for (taken_back_at, looks) in [(0, 0), (1, 2)] {
+        let mut fake = Fake::default();
+        let mut f = rig_for(&fake, true);
+        let store = Arc::clone(f.planes.management.ability_grants.as_ref().unwrap());
+        let reads = AtomicUsize::new(0);
+        fake.checks.read_grant = Some(Arc::new(move || {
+            if reads.fetch_add(1, Ordering::SeqCst) == taken_back_at {
+                store.revoke(AGENT, MAIL_DRAFTS).unwrap().unwrap();
+            }
+        }));
+        with_adapter(&mut f, fake.driver());
+        let office = Office::in_fixture(f, fake, |_| {}, |_| {});
+        add(&office.f, Effect::Allow).await;
+        let reply = send(&office.f, SEND).await;
+        assert_eq!(reply["outcome"], "withdrawn", "{reply}");
+        while restarts(&office.f).running().is_some() {
+            tokio::task::yield_now().await;
         }
-    }));
-    let mut f = f;
-    with_adapter(&mut f, fake.driver());
-    let office = Office::in_fixture(f, fake, |_| {}, |_| {});
-    add(&office.f, Effect::Allow).await;
-    let reply = send(&office.f, SEND).await;
-    assert_eq!(reply["outcome"], "withdrawn", "{reply}");
-    assert_eq!(office.desk.asked_to_quit(), 0);
+        // One look came before the call was told that Mail can be restarted.
+        assert_eq!(office.desk.acts(), vec![Act::AskedContents; 1 + looks]);
+        assert!(!office.made());
+    }
 }
 
 /// Another device may have taken the rule back, and that isn't known yet.
@@ -358,7 +366,8 @@ async fn a_mail_that_a_restart_closed_is_said_to_be_restarting() {
         let mut fake = Fake::default();
         fake.hook = Some(Arc::new(move |step| {
             assert_eq!(step, Accounts);
-            restarted.get().unwrap().restart(0);
+            let wait = restarted.get().unwrap().restart(0);
+            tokio::spawn(wanted(wait));
             asked.lock().unwrap().blocking_recv().unwrap();
             Some(Change::NotRunning)
         }));
@@ -454,13 +463,15 @@ async fn two_emails_and_a_draft_share_one_restart() {
     assert_eq!(office.desk.asked_to_quit(), 1);
     let sends = office.fake.steps();
     assert_eq!(sends.iter().filter(|step| **step == Send).count(), 2);
-    assert_eq!(office.rows().await.len(), 1);
+    assert_eq!(office.until_over().await.len(), 1);
 }
 
 /// An automation waits about 25 s. The clock only moves while everything waits.
 #[tokio::test(start_paused = true)]
 async fn an_automation_gets_its_answer_in_time_and_mail_comes_back_after_it() {
-    let (hold, _asked, go) = held_at_quit();
+    let (hold, mut asked, go) = held_at_quit();
+    // The clock stands still while a thread of the runtime works.
+    tokio::task::spawn_blocking(move || asked.blocking_recv());
     let office = Office::watched(Fake::default(), |_| {}, hold);
     add(&office.f, Effect::Allow).await;
     office.f.bind(
@@ -496,7 +507,8 @@ async fn an_automation_gets_its_answer_in_time_and_mail_comes_back_after_it() {
 
 #[tokio::test]
 async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
-    let office = Office::allowed(Fake::default(), |seen| seen.on_quit = OnQuit::Refuses).await;
+    let office =
+        Office::allowed(Fake::default(), |seen| seen.on_quit = OnQuit::Refuses(None)).await;
     assert_eq!(send(&office.f, SEND).await, restart_needed());
     assert_eq!(office.until_over().await[0]["outcome"], "not_quit");
     // The next email doesn't try it again.

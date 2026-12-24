@@ -19,6 +19,7 @@ mod store;
 pub(crate) mod tests;
 
 use std::{
+    future::Future,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -30,7 +31,7 @@ use std::{
 use cerebellum_core::format_floor::FormatFloor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::mail_threads::Threads;
 use store::{Document, Duty, Storage};
@@ -54,12 +55,17 @@ pub(crate) const LONGEST: Duration = OTHERS_LIMIT
     .saturating_add(QUIT_LIMIT)
     .saturating_add(ANSWER_LIMIT);
 /// Mail can still end after [`QUIT_LIMIT`], because nothing takes the quit event
-/// back. For this long it is then opened again.
-const LATE_QUIT: Duration = Duration::from_secs(2 * 60);
-/// No second try after a failed one for this long.
-const AFTER_A_FAILURE: Duration = Duration::from_secs(60 * 60);
+/// back, and a person can answer a question of Mail much later. For this long it
+/// is then opened again.
+const LATE_QUIT: Duration = Duration::from_secs(10 * 60);
+/// Mail is asked to quit at most once in this time, also after a restart that
+/// worked: a Fonso can make messages faster than a person wants Mail to close.
+const BETWEEN_RESTARTS: Duration = Duration::from_secs(60 * 60);
+/// After this time nobody waits any more for the Mail that was closed.
+const OWED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// The pauses between the tries to open a Mail that didn't open at once. After
-/// the last one the next start of the module tries again.
+/// the last one the next start of the module tries again, unless Mail ran in
+/// between.
 const TRY_AGAIN: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -67,6 +73,9 @@ const TRY_AGAIN: [Duration; 4] = [
     Duration::from_secs(5 * 60),
 ];
 const BETWEEN_LOOKS: Duration = Duration::from_millis(100);
+const BETWEEN_LATE_LOOKS: Duration = Duration::from_secs(1);
+/// Between two looks whether somebody else has opened the Mail that didn't open.
+const BETWEEN_LOOKS_FOR_ANOTHER: Duration = Duration::from_secs(60);
 
 /// One run of Mail, and the app that it was started from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,20 +86,41 @@ pub(crate) struct Process {
     pub(crate) app: PathBuf,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What Mail says about its windows, as it was read. A list is `None` when Mail
+/// answered that it can't find the objects. It says that when there is none, but
+/// the same error can mean something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Contents {
-    pub(crate) windows: usize,
-    /// Mail's main windows.
-    pub(crate) viewers: usize,
+    /// The ids of all windows.
+    pub(crate) windows: Option<Vec<i32>>,
+    /// The ids of the windows that belong to a main window, the one with the list
+    /// of mails.
+    pub(crate) viewer_windows: Option<Vec<i32>>,
+    /// How many windows there are, asked apart from the lists.
+    pub(crate) window_count: usize,
     pub(crate) outbox: usize,
+}
+
+impl Contents {
+    /// Whether each window is a main one, because a person can write in any
+    /// other. Equal numbers wouldn't say that: Mail can count a main window that
+    /// was closed, and a message beside it makes up for it.
+    fn only_main_windows(&self) -> bool {
+        let windows = self.windows.as_deref().unwrap_or_default();
+        let main = self.viewer_windows.as_deref().unwrap_or_default();
+        windows.len() == self.window_count && windows.iter().all(|window| main.contains(window))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Quit {
     /// Mail may have got the event. Whether it ends shows only its process.
     Asked,
-    /// Mail said no, or never got the event.
-    Refused,
+    /// Mail said no. Its question to the person can still be open, and the answer
+    /// can end Mail.
+    Declined,
+    /// Mail never got the event.
+    NotSent,
 }
 
 /// The real Mail and the computer around it, or those of a test. Everything
@@ -155,7 +185,8 @@ pub(crate) enum Unmet {
     NoMail,
     /// The file couldn't be read or written.
     NoRecord,
-    FailedLately,
+    /// Mail was asked to quit less than an hour ago.
+    AskedLately,
     OthersUnderWay,
     NotAtTheLimit,
     PersonThere,
@@ -164,6 +195,8 @@ pub(crate) enum Unmet {
     /// A window that isn't a main one, such as a message that the person writes.
     OtherWindow,
     MailInOutbox,
+    /// No call wants to send its email any more.
+    NotWanted,
 }
 
 /// How a restart ended, for the calls that waited for it.
@@ -179,15 +212,61 @@ pub(crate) enum Ended {
     NotReopened,
 }
 
+/// Asks a call whether it still wants its email sent.
+type Question = oneshot::Sender<bool>;
+
 /// The end of a restart that is under way.
-pub(crate) struct Wait(watch::Receiver<Option<Ended>>);
+pub(crate) struct Wait {
+    ended: watch::Receiver<Option<Ended>>,
+    /// Only a call that wants Mail restarted is asked.
+    questions: Option<mpsc::Receiver<Question>>,
+}
 
 impl Wait {
+    /// For a call that didn't ask for the restart.
     pub(crate) async fn ended(mut self) -> Ended {
-        match self.0.wait_for(Option::is_some).await {
-            Ok(ended) => ended.unwrap_or(Ended::Slow),
-            // The thread is gone and didn't say how far it came.
-            Err(_) => Ended::Slow,
+        self.questions = None;
+        match self
+            .unless(|| async { Ok::<_, std::convert::Infallible>(()) })
+            .await
+        {
+            Ok(ended) => ended,
+            Err(never) => match never {},
+        }
+    }
+
+    /// `still_wanted` is asked right before Mail is asked to quit. Its error ends
+    /// this wait. Dropping this wait also means that the email isn't wanted.
+    pub(crate) async fn unless<E, Asked>(self, still_wanted: impl Fn() -> Asked) -> Result<Ended, E>
+    where
+        Asked: Future<Output = Result<(), E>>,
+    {
+        let Self {
+            mut ended,
+            mut questions,
+        } = self;
+        loop {
+            let ended = async {
+                let ended = ended.wait_for(Option::is_some).await;
+                // Without a word the thread is gone, and nobody knows how far it
+                // came.
+                ended.ok().and_then(|ended| *ended).unwrap_or(Ended::Slow)
+            };
+            let question = async {
+                match &mut questions {
+                    Some(questions) => questions.recv().await,
+                    None => None,
+                }
+            };
+            tokio::select! {
+                biased;
+                ended = ended => return Ok(ended),
+                Some(question) = question => {
+                    let wanted = still_wanted().await;
+                    let _ = question.send(wanted.is_ok());
+                    wanted?;
+                }
+            }
         }
     }
 }
@@ -199,7 +278,36 @@ struct Connected {
 
 struct State {
     storage: Storage,
-    running: Option<watch::Receiver<Option<Ended>>>,
+    running: Option<UnderWayNow>,
+}
+
+/// A restart that hasn't told the calls yet how it ended.
+struct UnderWayNow {
+    ended: watch::Receiver<Option<Ended>>,
+    /// The calls that want Mail restarted for their email.
+    wanted_by: Vec<mpsc::Sender<Question>>,
+}
+
+impl UnderWayNow {
+    fn wait(&mut self, wanted: bool) -> Wait {
+        let questions = wanted.then(|| {
+            let (ask, questions) = mpsc::channel(1);
+            self.wanted_by.push(ask);
+            questions
+        });
+        Wait {
+            ended: self.ended.clone(),
+            questions,
+        }
+    }
+}
+
+/// The wait for something that is over already.
+fn over(ended: Ended) -> Wait {
+    Wait {
+        ended: watch::channel(Some(ended)).1,
+        questions: None,
+    }
 }
 
 pub(crate) struct MailRestarts {
@@ -297,7 +405,8 @@ impl MailRestarts {
 
     /// The restart that is under way, if there is one.
     pub(crate) fn running(&self) -> Option<Wait> {
-        self.state().running.clone().map(Wait)
+        let mut state = self.state();
+        state.running.as_mut().map(|running| running.wait(false))
     }
 
     /// Whether Mail could be restarted at this moment. It asks Mail, so it
@@ -309,22 +418,21 @@ impl MailRestarts {
         if self.under_way.load(Ordering::Acquire) > 0 {
             return Err(Unmet::OthersUnderWay);
         }
-        self.no_failure_lately(&**mail)?;
+        self.not_lately(&**mail)?;
         let process = mail.running().ok_or(Unmet::NoMail)?;
         self.met(&**mail, &process)
     }
 
-    fn no_failure_lately(&self, mail: &dyn Mail) -> Result<(), Unmet> {
+    /// What is saved, unless Mail was asked to quit less than an hour ago.
+    fn not_lately(&self, mail: &dyn Mail) -> Result<Document, Unmet> {
         let document = self.state().storage.load().map_err(|_| Unmet::NoRecord)?;
-        // Counted in both directions, so that a clock that was set back can't
-        // forbid restarts for years.
-        let lately = document.failed_at_ms.is_some_and(|failed| {
-            mail.wall_ms().abs_diff(failed) < AFTER_A_FAILURE.as_millis() as u64
-        });
+        let lately = document
+            .asked_at_ms
+            .is_some_and(|asked| since(mail, asked) < BETWEEN_RESTARTS);
         if lately {
-            Err(Unmet::FailedLately)
+            Err(Unmet::AskedLately)
         } else {
-            Ok(())
+            Ok(document)
         }
     }
 
@@ -337,7 +445,7 @@ impl MailRestarts {
         }
         self.nobody_uses_mail(mail, process)?;
         let contents = mail.contents(process).ok_or(Unmet::NoAnswer)?;
-        if contents.windows != contents.viewers {
+        if !contents.only_main_windows() {
             return Err(Unmet::OtherWindow);
         }
         if contents.outbox != 0 {
@@ -357,7 +465,8 @@ impl MailRestarts {
     }
 
     /// Restart Mail for a call that found its Mail when [`Self::ended_runs`] was
-    /// `seen`, or join the restart that is under way.
+    /// `seen`, or join the restart that is under way. Mail is asked to quit only
+    /// if a call that waits with [`Wait::unless`] still wants its email sent.
     pub(crate) fn restart(self: &Arc<Self>, seen: u64) -> Wait {
         self.start(Some(seen), |this, connected| {
             this.restart_now(connected);
@@ -378,20 +487,24 @@ impl MailRestarts {
         seen: Option<u64>,
         work: impl FnOnce(&Running, &Connected) + Send + 'static,
     ) -> Wait {
+        // Only the module's start restarts Mail for nobody.
+        let wanted = seen.is_some();
         let mut state = self.state();
-        if let Some(running) = &state.running {
-            return Wait(running.clone());
+        if let Some(running) = &mut state.running {
+            return running.wait(wanted);
         }
-        let (tell, ended) = watch::channel(None);
         if seen.is_some_and(|seen| seen != self.ended_runs()) {
-            let _ = tell.send(Some(Ended::Restarted));
-            return Wait(ended);
+            return over(Ended::Restarted);
         }
         if self.connected.get().is_none() {
-            let _ = tell.send(Some(Ended::NotAllowed));
-            return Wait(ended);
+            return over(Ended::NotAllowed);
         }
-        state.running = Some(ended.clone());
+        let (tell, ended) = watch::channel(None);
+        let running = state.running.insert(UnderWayNow {
+            ended,
+            wanted_by: Vec::new(),
+        });
+        let wait = running.wait(wanted);
         drop(state);
         let running = Running {
             restarts: Arc::clone(self),
@@ -411,11 +524,9 @@ impl MailRestarts {
         if spawned.is_err() {
             // The thread's work was dropped and with it `Running`, which has
             // told the calls that nothing is under way any more.
-            let (tell, ended) = watch::channel(Some(Ended::NotAllowed));
-            drop(tell);
-            return Wait(ended);
+            return over(Ended::NotAllowed);
         }
-        Wait(ended)
+        wait
     }
 }
 
@@ -429,7 +540,18 @@ fn free(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
     }
 }
 
-fn wait_until(mail: &dyn Mail, limit: Duration, done: impl Fn() -> bool) -> bool {
+/// Counted in both directions, so that a clock that was set back can't make a
+/// moment stay near for years.
+fn since(mail: &dyn Mail, moment_ms: u64) -> Duration {
+    Duration::from_millis(mail.wall_ms().abs_diff(moment_ms))
+}
+
+fn wait_until(
+    mail: &dyn Mail,
+    limit: Duration,
+    between_looks: Duration,
+    done: impl Fn() -> bool,
+) -> bool {
     let end = mail.clock() + limit;
     loop {
         if done() {
@@ -438,8 +560,16 @@ fn wait_until(mail: &dyn Mail, limit: Duration, done: impl Fn() -> bool) -> bool
         if mail.clock() >= end {
             return false;
         }
-        mail.sleep(BETWEEN_LOOKS);
+        mail.sleep(between_looks);
     }
+}
+
+/// How long to look whether Mail has ended.
+struct Watch {
+    /// While the calls wait.
+    first: Duration,
+    /// After they were told that Mail is still open.
+    late: Duration,
 }
 
 /// The restart that is under way. Dropping it lets the next one begin.
@@ -457,7 +587,7 @@ impl Drop for Running {
 impl Running {
     fn over(&self) {
         let mut state = self.restarts.state();
-        let own = |running: &watch::Receiver<_>| self.tell.subscribe().same_channel(running);
+        let own = |running: &UnderWayNow| self.tell.subscribe().same_channel(&running.ended);
         if state.running.as_ref().is_some_and(own) {
             state.running = None;
         }
@@ -476,9 +606,34 @@ impl Running {
         });
     }
 
-    fn save(&self, open_again: Option<Duty>, failed_at_ms: Option<u64>) -> std::io::Result<()> {
-        let document = Document::new(open_again, failed_at_ms);
+    fn save(&self, document: Document) -> std::io::Result<()> {
         self.restarts.state().storage.save(document)
+    }
+
+    /// Mail is open, or nobody waits for it any more. The time of the restart
+    /// stays. A later restart may owe Mail again, and that isn't forgotten here.
+    fn no_longer_owed(&self, duty: &Duty) {
+        let mut state = self.restarts.state();
+        let Ok(mut document) = state.storage.load() else {
+            return;
+        };
+        if document.open_again.as_ref() == Some(duty) {
+            document.open_again = None;
+            let _ = state.storage.save(document);
+        }
+    }
+
+    /// Ask the calls that wait for this restart. One that has ended, or that
+    /// stopped waiting, doesn't want it.
+    fn wanted(&self) -> bool {
+        let calls = match &mut self.restarts.state().running {
+            Some(running) => std::mem::take(&mut running.wanted_by),
+            None => Vec::new(),
+        };
+        calls.into_iter().any(|call| {
+            let (question, answer) = oneshot::channel();
+            call.blocking_send(question).is_ok() && answer.blocking_recv() == Ok(true)
+        })
     }
 
     fn restart_now(&self, connected: &Connected) {
@@ -486,7 +641,24 @@ impl Running {
         let lock = mail.lock();
         let asked = self.ask_to_quit(mail, &lock);
         match asked {
-            Ok((held, duty, quit)) => self.after_quit(connected, held, duty, quit),
+            Ok((held, duty, quit)) => {
+                let watch = match quit {
+                    Quit::Asked => Watch {
+                        first: QUIT_LIMIT,
+                        late: LATE_QUIT,
+                    },
+                    Quit::Declined => Watch {
+                        first: Duration::ZERO,
+                        late: LATE_QUIT,
+                    },
+                    Quit::NotSent => Watch {
+                        first: Duration::ZERO,
+                        late: Duration::ZERO,
+                    },
+                };
+                let outcomes = ["restarted", "quit_late"];
+                self.after_quit(connected, Some(held), &duty, watch, outcomes);
+            }
             Err(_) => self.end(Ended::NotAllowed),
         }
     }
@@ -497,7 +669,7 @@ impl Running {
         lock: &'a Mutex<()>,
     ) -> Result<(MutexGuard<'a, ()>, Duty, Quit), Unmet> {
         let restarts = &self.restarts;
-        restarts.no_failure_lately(mail)?;
+        let before = restarts.not_lately(mail)?;
         let held = self
             .wait_for_others(mail, lock)
             .ok_or(Unmet::OthersUnderWay)?;
@@ -508,16 +680,27 @@ impl Running {
             asked_at_ms: mail.wall_ms(),
         };
         // From here on the next start of the module would open Mail again.
-        self.save(Some(duty.clone()), None)
+        self.save(Document::owing(duty.clone()))
             .map_err(|_| Unmet::NoRecord)?;
-        // Once more, because the disk may have been slow. Nothing comes between
-        // this and the event.
-        if let Err(unmet) = restarts.met(mail, &duty.process) {
-            let _ = self.save(None, None);
+        if let Err(unmet) = self.last_look(mail, &duty.process) {
+            let _ = self.save(before);
             return Err(unmet);
         }
         let quit = mail.quit(&duty.process);
         Ok((held, duty, quit))
+    }
+
+    /// Once more, because the disk may have been slow. Nothing comes between this
+    /// and the event.
+    fn last_look(&self, mail: &dyn Mail, process: &Process) -> Result<(), Unmet> {
+        self.restarts.met(mail, process)?;
+        // The person can have taken the email back while other commands were
+        // waited for. Then Mail isn't closed for it.
+        if !self.wanted() {
+            return Err(Unmet::NotWanted);
+        }
+        // The answer can take a moment, in which somebody comes back.
+        self.restarts.nobody_uses_mail(mail, process)
     }
 
     /// The lock, once no command works in Mail. With the lock held none can
@@ -541,47 +724,57 @@ impl Running {
         }
     }
 
-    fn after_quit(&self, connected: &Connected, held: MutexGuard<'_, ()>, duty: Duty, quit: Quit) {
+    /// `outcomes` are what the journal says if Mail ends in time, and if it ends
+    /// late.
+    fn after_quit(
+        &self,
+        connected: &Connected,
+        held: Option<MutexGuard<'_, ()>>,
+        duty: &Duty,
+        watch: Watch,
+        [in_time, late]: [&str; 2],
+    ) {
         let mail = &*connected.mail;
         let gone = || !mail.runs(&duty.process);
-        let limit = match quit {
-            Quit::Asked => QUIT_LIMIT,
-            Quit::Refused => Duration::ZERO,
-        };
-        if wait_until(mail, limit, gone) {
-            self.open_again(connected, Some(held), &duty, "restarted");
+        if wait_until(mail, watch.first, BETWEEN_LOOKS, gone) {
+            self.open_again(connected, held, duty, in_time);
             return;
         }
-        let failed_at = Some(mail.wall_ms());
-        let still_owed = (quit == Quit::Asked).then(|| duty.clone());
-        let _ = self.save(still_owed, failed_at);
         drop(held);
         self.end(Ended::NotQuit);
-        if quit == Quit::Asked && wait_until(mail, LATE_QUIT, gone) {
-            self.open_again(connected, None, &duty, "quit_late");
+        if !watch.late.is_zero() && wait_until(mail, watch.late, BETWEEN_LATE_LOOKS, gone) {
+            self.open_again(connected, None, duty, late);
             return;
         }
-        self.row(connected, &duty, "not_quit", None);
-        let _ = self.save(None, failed_at);
+        self.no_longer_owed(duty);
+        self.row(connected, duty, "not_quit", None);
     }
 
     /// What an earlier run of the module left. It may have stopped right before
     /// Mail got the event, so Mail can still be open.
     fn go_on(&self, connected: &Connected, duty: Duty) {
         let mail = &*connected.mail;
-        let lock = mail.lock();
-        let held = self.wait_for_others(mail, &lock);
-        if wait_until(mail, QUIT_LIMIT, || !mail.runs(&duty.process)) {
-            self.open_again(connected, held, &duty, "module_stopped");
+        let passed = since(mail, duty.asked_at_ms);
+        if passed >= OWED_FOR {
+            self.no_longer_owed(&duty);
+            self.end(Ended::NotAllowed);
+            let open = mail.runs(&duty.process);
+            let outcome = if open { "not_quit" } else { "not_reopened" };
+            self.row(connected, &duty, outcome, None);
             return;
         }
-        self.row(connected, &duty, "not_quit", None);
-        let _ = self.save(None, None);
-        drop(held);
-        self.end(Ended::NotQuit);
+        let watch = Watch {
+            first: QUIT_LIMIT.saturating_sub(passed),
+            late: LATE_QUIT.saturating_sub(passed.saturating_sub(QUIT_LIMIT)),
+        };
+        let lock = mail.lock();
+        let held = self.wait_for_others(mail, &lock);
+        self.after_quit(connected, held, &duty, watch, ["module_stopped"; 2]);
     }
 
-    /// Mail is closed. `outcome` is what the journal says if it opens again.
+    /// Mail is closed. `outcome` is what the journal says if it opens again. The
+    /// row comes last: the journal may be busy, and neither the calls nor the
+    /// other Mail commands wait for it.
     fn open_again(
         &self,
         connected: &Connected,
@@ -596,31 +789,35 @@ impl Running {
         let away = || Some(mail.wall_ms().saturating_sub(duty.asked_at_ms));
         if open() {
             let away = away();
-            if wait_until(mail, ANSWER_LIMIT, || mail.answers()) {
-                self.row(connected, duty, outcome, away);
-                let _ = self.save(None, None);
-                drop(held);
+            self.no_longer_owed(duty);
+            let answers = wait_until(mail, ANSWER_LIMIT, BETWEEN_LOOKS, || mail.answers());
+            drop(held);
+            if answers {
                 self.end(Ended::Restarted);
+                self.row(connected, duty, outcome, away);
             } else {
-                self.row(connected, duty, "no_answer", away);
-                let _ = self.save(None, Some(mail.wall_ms()));
-                drop(held);
                 self.end(Ended::Slow);
+                self.row(connected, duty, "no_answer", away);
             }
             return;
         }
-        let _ = self.save(Some(duty.clone()), Some(mail.wall_ms()));
         drop(held);
         self.end(Ended::NotReopened);
         for pause in TRY_AGAIN {
             mail.sleep(pause);
             if open() {
+                self.no_longer_owed(duty);
                 self.row(connected, duty, "reopened_late", away());
-                let _ = self.save(None, Some(mail.wall_ms()));
                 return;
             }
         }
         self.row(connected, duty, "not_reopened", None);
+        // Once somebody else has opened Mail, it isn't ours to open any more,
+        // also when they close it again.
+        while since(mail, duty.asked_at_ms) < OWED_FOR && mail.running().is_none() {
+            mail.sleep(BETWEEN_LOOKS_FOR_ANOTHER);
+        }
+        self.no_longer_owed(duty);
     }
 
     /// The one row of a restart. It names nobody and nothing of an email.

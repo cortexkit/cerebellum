@@ -547,6 +547,10 @@ async fn make<A: Adapter, K: Kind>(
     }
 }
 
+/// How long the last check of an email may take before Mail is asked to quit for
+/// it.
+const ASKED_BEFORE_QUIT: Duration = Duration::from_secs(2);
+
 /// The email is allowed. If Mail has to be restarted first, that happens here,
 /// once for each call.
 async fn construct_and_send<A: Adapter, K: Kind>(
@@ -575,7 +579,11 @@ async fn construct_and_send<A: Adapter, K: Kind>(
             // call waited for its turn. Then Mail isn't closed for it.
             let cutoff = work.commit_cutoff();
             services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await?;
-            work.restart_mail(context).await?;
+            work.restart_mail(context, |draft| {
+                // Mail and all its commands wait for this answer.
+                let cutoff = cutoff.min(Instant::now() + ASKED_BEFORE_QUIT);
+                services.still_allowed(context, draft, &sender, evaluation, cutoff)
+            }).await?;
             let cutoff = work.commit_cutoff();
             services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await
         } => restarted,
