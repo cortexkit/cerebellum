@@ -66,27 +66,37 @@ const MODULE_LOCK_SPAWN: &str = r#"
     let mut child = command.spawn().unwrap();
 "#;
 const MACOS_PEER_TEST: &str = "cerebellum-macos/src/peer_attestation.rs";
-const MACOS_BARRED_SHELL_TEST: &str =
+const MACOS_BARRED_STAND_IN_TEST: &str =
     "cerebellum/src/browser_launch_service/automatic/tests/boundaries.rs";
-const BARRED_SHELL_COPY: &str = r#"
+const BARRED_STAND_IN_SOURCE: &str = r#"
     fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
-    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
+    use std::process::Stdio;
     let bundle = path.join("Fixture.app/Contents");
     fs::create_dir_all(bundle.join("MacOS")).unwrap();
     fs::write(bundle.join("Info.plist"), "disposable command-line fixture").unwrap();
     let selected = bundle.join("MacOS/Google Chrome");
     let staging = path.join("replacement");
-    for (source, fixture_copy) in [("/bin/zsh", &selected), ("/bin/bash", &staging)] {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(fixture_copy).unwrap();
-        std::io::copy(&mut fs::File::open(source).unwrap(), &mut file).unwrap();
-        drop(file);
+    let source = path.join("fixture.c");
+    fs::write(&source, STAND_IN).unwrap();
+    for (number, fixture) in [(1, &selected), (2, &staging)] {
+        let built = std::process::
+"#;
+const BARRED_STAND_IN_BUILD: &str = r#"
+    Command::new("/usr/bin/cc")
+        .arg(format!("-DNUMBER={number}"))
+        .arg("-o")
+        .arg(fixture)
+        .arg(&source)
+        .stdin(Stdio::null())
+        .status().unwrap();
+        assert!(built.success(), "the fixture didn't compile: {built}");
         let mut signer = std::process::
 "#;
-const BARRED_SHELL_SIGN: &str = r#"
+const BARRED_STAND_IN_SIGN: &str = r#"
     Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-", "--identifier", "ckdev.barred-shell",])
-        .arg(fixture_copy)
+        .arg(fixture)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -509,13 +519,23 @@ fn macos_peer_fixture_spawn(words: &[Token], command: usize) -> bool {
             .eq([command]))
 }
 
-fn macos_barred_shell_sign(words: &[Token], command: usize) -> bool {
-    // Approve only the signing command immediately after an exclusive copy
-    // of one of the two test shells inside the private temporary directory.
-    token_positions(words, BARRED_SHELL_SIGN).eq([command])
-        && token_positions(words, BARRED_SHELL_COPY)
-            .map(|index| index + tokens(BARRED_SHELL_COPY).len())
-            .eq([command])
+fn macos_barred_stand_in_spawn(words: &[Token], command: usize) -> bool {
+    // Approve only the two commands that compile the test's own small program
+    // into its private temporary directory and sign it there.
+    let start = token_positions(words, BARRED_STAND_IN_SOURCE).collect::<Vec<_>>();
+    let [start] = start[..] else { return false };
+    let build = start + tokens(BARRED_STAND_IN_SOURCE).len();
+    let sign = build + tokens(BARRED_STAND_IN_BUILD).len();
+    (command == build || command == sign)
+        && token_positions(words, BARRED_STAND_IN_BUILD).eq([build])
+        && token_positions(words, BARRED_STAND_IN_SIGN).eq([sign])
+        && words.iter().any(|word| {
+            word.kind == TokenKind::Literal
+                && word.text.contains("int main(int count, char **arguments)")
+                && !["exec", "spawn", "system", "fork", "popen"]
+                    .iter()
+                    .any(|start| word.text.contains(start))
+        })
         && token_positions(words, "prepare_macos_install").count() == 2
         && token_positions(words, "prepare_macos_install(&path)").count() == 1
         && token_positions(words, "let path =").count() == 1
@@ -733,8 +753,8 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && token_positions(&tokens, X11_DECODER_SPAWN).eq([index]);
         let macos_peer_fixture =
             path == MACOS_PEER_TEST && macos_peer_fixture_spawn(&tokens, index);
-        let macos_barred_shell =
-            path == MACOS_BARRED_SHELL_TEST && macos_barred_shell_sign(&tokens, index);
+        let macos_barred_stand_in =
+            path == MACOS_BARRED_STAND_IN_TEST && macos_barred_stand_in_spawn(&tokens, index);
         // The inventory reads Cargo's resolved graph. Allow metadata only,
         // not Cargo commands that could build or start a browser fixture.
         let reader_metadata = path == READERS_INVENTORY_TEST
@@ -752,7 +772,7 @@ fn violations(path: &str, source: &str) -> Vec<String> {
             && !desktop_fixture
             && !x11_decoder
             && !macos_peer_fixture
-            && !macos_barred_shell
+            && !macos_barred_stand_in
             && !reader_metadata
             && !reader_dep_info
         {
@@ -798,26 +818,25 @@ fn module_lock_holder_approval_requires_the_private_copy_and_exact_selector() {
 }
 
 #[test]
-fn macos_barred_shell_signing_is_tied_to_its_new_private_fixture() {
+fn macos_barred_stand_in_approval_is_tied_to_its_own_compiled_fixture() {
     let source = include_str!("../../src/browser_launch_service/automatic/tests/boundaries.rs");
-    assert!(violations(MACOS_BARRED_SHELL_TEST, source).is_empty());
+    assert!(violations(MACOS_BARRED_STAND_IN_TEST, source).is_empty());
     for (own, other) in [
-        (
-            ".arg(fixture_copy)",
-            ".arg(\"/Applications/Google Chrome.app\")",
-        ),
+        (".arg(fixture)", ".arg(\"/Applications/Google Chrome.app\")"),
         (
             "prepare_macos_install(&path)",
             "prepare_macos_install(configured_executable())",
         ),
+        ("(1, &selected)", "(1, &configured_executable())"),
+        ("/usr/bin/cc", "/usr/bin/open"),
         (
-            "(\"/bin/zsh\", &selected)",
-            "(configured_executable(), &selected)",
+            "    close(ran);",
+            "    execv(\"/usr/bin/open\", arguments);",
         ),
     ] {
         assert!(source.contains(own), "fixture changed: {own}");
         assert!(
-            !violations(MACOS_BARRED_SHELL_TEST, &source.replace(own, other)).is_empty(),
+            !violations(MACOS_BARRED_STAND_IN_TEST, &source.replace(own, other)).is_empty(),
             "unexpected operand was allowed: {other}"
         );
     }
