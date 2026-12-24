@@ -12,11 +12,8 @@ fn main() -> ExitCode {
     use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
 
     if asks_for_version(std::env::args_os().skip(1)) {
-        println!(concat!(
-            env!("CARGO_BIN_NAME"),
-            " ",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let version = version();
+        println!("{version}");
         return ExitCode::SUCCESS;
     }
     std::panic::set_hook(Box::new(|_| {}));
@@ -104,6 +101,17 @@ fn requirement(limit: std::time::Duration) -> Result<String, cerebellum_macos::C
     }
     requirement.push('"');
     Ok(requirement)
+}
+
+/// Program, version and commit, as `ck-cerebellum --version` prints them.
+#[cfg(target_os = "macos")]
+fn version() -> String {
+    format!(
+        "{} {} ({})",
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        build_commit(env!("CEREBELLUM_BUILD_TREE"), env!("CEREBELLUM_BUILD_REV"))
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
