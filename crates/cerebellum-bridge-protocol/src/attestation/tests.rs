@@ -67,10 +67,17 @@ fn assert_round_trip(parent: &str, expected: PlatformParentAttestation) {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn native_platform_attestations_round_trip() {
-    for (wire, browser, name) in [
+    for (wire, browser, manager, name) in [
         (
             LINUX.into(),
             LinuxBrowser::GoogleChrome,
+            LinuxPackageManager::Dpkg,
+            "google-chrome-stable",
+        ),
+        (
+            LINUX.replace("\"dpkg\"", "\"rpm\""),
+            LinuxBrowser::GoogleChrome,
+            LinuxPackageManager::Rpm,
             "google-chrome-stable",
         ),
         (
@@ -78,6 +85,7 @@ fn native_platform_attestations_round_trip() {
                 .replace("google-chrome-stable", "chromium")
                 .replace("google-chrome", "chromium"),
             LinuxBrowser::Chromium,
+            LinuxPackageManager::Dpkg,
             "chromium",
         ),
     ] {
@@ -89,7 +97,7 @@ fn native_platform_attestations_round_trip() {
                 pid: u32::MAX,
                 start_ticks: u64::MAX,
                 package: LinuxPackage {
-                    manager: LinuxPackageManager::Dpkg,
+                    manager,
                     name: name.into(),
                     version: "1:142.0.0.0-1".into(),
                 },
@@ -122,7 +130,7 @@ fn native_platform_attestations_deny_invalid_shapes_and_values() {
         LINUX.replace("\"v\":1", "\"v\":1,\"v\":1"),
         LINUX.replace("\"linux\"", "\"unknown\""),
         LINUX.replace("\"v\":1", "\"v\":1,\"extra\":false"),
-        LINUX.replace("\"dpkg\"", "\"rpm\""),
+        LINUX.replace("\"dpkg\"", "\"pacman\""),
         LINUX.replace("\"google-chrome\"", "\"firefox\""),
         LINUX.replace("\"dpkg\"", "\"dpkg\",\"extra\":false"),
         LINUX.replace("4294967295", "4294967296"),

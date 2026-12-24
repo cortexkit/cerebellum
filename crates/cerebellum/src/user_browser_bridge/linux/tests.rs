@@ -79,14 +79,14 @@ fn unsupported_kernel_leaves_no_endpoint_and_preserves_the_floor_message() {
         || {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "needs Linux 6.5+",
+                "needs Linux 5.3 or newer",
             ))
         },
         || Ok((scratch.socket(), SocketPermissions::Private)),
     );
     assert!(
         matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported
-        && error.to_string() == "needs Linux 6.5+")
+        && error.to_string() == "needs Linux 5.3 or newer")
     );
     assert!(!scratch.socket().exists());
 }

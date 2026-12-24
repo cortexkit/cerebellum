@@ -36,6 +36,9 @@ fn fixture_process() {
         return;
     }
 
+    // Like the native host. Without this, the listener would often refuse the
+    // fixture when these tests simulate a kernel before Linux 6.5.
+    linux::wait_out_start_tick();
     let peer = UnixStream::connect(variable("CK_FIXTURE_BRIDGE")).unwrap();
     let mut observer = UnixStream::connect(variable("CK_FIXTURE_OBSERVER")).unwrap();
     let pid = read_parent_pid();
@@ -108,6 +111,7 @@ async fn linux_listener_signed_peers_enforce_image_and_hello_order() {
     };
     for (reason, parent) in [
         ("parent_attestation_invalid", linux("chromium", "dpkg")),
+        ("parent_attestation_invalid", linux("google-chrome", "rpm")),
         (
             "parent_attestation_invalid",
             json!({"team_id":"EQHXZ8M8AV", "probe_cdhash":null, "pid":123, "start_time_micros":456}),
@@ -117,7 +121,7 @@ async fn linux_listener_signed_peers_enforce_image_and_hello_order() {
             json!({"platform":"windows", "v":1, "chrome":{"pid":123, "creation_100ns":456},
             "launcher":{"pid":124, "creation_100ns":789}}),
         ),
-        ("protocol_error", linux("chromium", "rpm")),
+        ("protocol_error", linux("chromium", "pacman")),
         ("protocol_error", linux("another-browser", "dpkg")),
         (
             "protocol_error",

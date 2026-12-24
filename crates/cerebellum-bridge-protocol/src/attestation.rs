@@ -108,6 +108,7 @@ pub enum LinuxBrowser {
 #[serde(rename_all = "lowercase")]
 pub enum LinuxPackageManager {
     Dpkg,
+    Rpm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

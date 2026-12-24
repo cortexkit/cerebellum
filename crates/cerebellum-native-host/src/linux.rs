@@ -1,7 +1,10 @@
 use crate::relay::{establish_session, relay};
-use cerebellum_bridge_protocol::linux::{attest_parent, observe_peer};
+use cerebellum_bridge_protocol::linux::{
+    attest_parent, observe_peer, read_boot_ticks, wait_out_start_tick,
+};
 use cerebellum_bridge_protocol::linux_socket_path;
 use cerebellum_bridge_protocol::peer_trust::PeerTrust;
+use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -39,24 +42,29 @@ pub(super) fn run() -> io::Result<()> {
     let attestation = parent.attestation().clone();
     // The server counts as connected until the relay has ended.
     let mut server = None;
+    let connection_time = Cell::new(0);
     let session = establish_session(
         origin,
         || Ok(attestation),
         || {
+            wait_out_start_tick();
             // Only the caller connects. A late procfs check cannot open the
             // socket, and the checked parent stays pinned across connect.
             let _parent = check_on_worker(move || {
                 parent.check_before_connect()?;
                 Ok(parent)
             })?;
-            connection.open()
+            let (socket, connected_at) = connection.open(read_boot_ticks)?;
+            connection_time.set(connected_at);
+            Ok(socket)
         },
         |socket| {
             let peer_socket = socket.try_clone()?;
+            let connected_at = connection_time.get();
             let open = check_on_worker(move || {
                 #[cfg(feature = "bridge-test-identities")]
                 test_hooks::checkpoint("step-2")?;
-                let peer = observe_peer(&peer_socket).map_err(io::Error::other)?;
+                let peer = observe_peer(&peer_socket, connected_at).map_err(io::Error::other)?;
                 drop(peer_socket);
                 peer.verify_cerebellum(&trust)
             })?;

@@ -8,8 +8,21 @@ fi
 
 . /etc/os-release
 case "$ID" in
-  ubuntu) skip=linux::refusals::debian_ ;;
-  debian) skip=linux::refusals::ubuntu_; export CK_IMAGE_TEST_DPKG_DISPOSABLE=1 ;;
+  ubuntu) skip=(--skip linux::refusals::debian_) ;;
+  debian) skip=(--skip linux::refusals::ubuntu_); export CK_IMAGE_TEST_DPKG_DISPOSABLE=1 ;;
+  fedora)
+    skip=(--skip linux::refusals::debian_ --skip linux::refusals::ubuntu_)
+    # The tests below only show refusals before the package check. This one asks rpm
+    # as a normal user, like the native host, and prints how long that took.
+    rpm_test=$(cargo test --locked --release -p cerebellum-bridge-protocol --lib --no-run --message-format=json |
+      python3 "$(dirname "$0")/cargo-executable.py" cerebellum_bridge_protocol)
+    install -m 755 -- "$rpm_test" /opt/ck-rpm-test
+    rpm_case=linux::rpm::tests::native_rpm_names_the_installed_google_chrome
+    for _ in 1 2 3 4 5; do
+      runuser -u ck-browser-ci -- /opt/ck-rpm-test "$rpm_case" --exact --ignored --nocapture | tee /tmp/ck-rpm-test.log
+      grep -Fq '1 passed' /tmp/ck-rpm-test.log
+    done
+    ;;
   *) echo "Unexpected browser fixture distribution: $ID" >&2; exit 2 ;;
 esac
 export CK_IMAGE_TEST_DISTRO="$ID"
@@ -57,7 +70,7 @@ if [[ $ID == ubuntu && ${CK_SNAP_CHROMIUM_UNAVAILABLE:-} == 1 ]]; then
   snap_skip=(--skip linux::refusals::ubuntu_snap_chromium_is_refused)
 fi
 
-"${test_command[@]}" linux:: -- --ignored --skip linux::fixture_entry --skip "$skip" \
+"${test_command[@]}" linux:: -- --ignored --skip linux::fixture_entry "${skip[@]}" \
   --skip "$unprotected_test" "${snap_skip[@]}" --nocapture --test-threads=1
 
 if [[ $ID == ubuntu ]]; then
