@@ -152,32 +152,40 @@ impl State {
     }
 }
 
-fn matching_allows(
-    rows: &[Rule],
-    scope: SendScope<'_>,
-    computer: &ComputerId,
-) -> Result<Vec<String>, Refusal> {
-    let mut allows = Vec::new();
-    for row in rows.iter().filter(|row| {
-        row.agent_id == scope.agent_id
-            && row.computer == *computer
-            && row.account.mail_account_id == scope.mail_account_id
-            && row.from.iter().any(|from| address_eq(from, scope.sender))
-    }) {
-        match row.effect {
-            Effect::Block if scope.recipients.iter().any(|to| row.recipients.covers(to)) => {
-                return Err(Refusal::Blocked);
+impl State {
+    /// The Allow rules that let this email go. Every permission check of a Send,
+    /// the one right before it is handed over included, reads the rules here. An
+    /// Allow of an agent that no longer exists counts as absent; its Block rules
+    /// still refuse.
+    fn matching_allows(
+        &self,
+        rows: &[Rule],
+        scope: SendScope<'_>,
+        computer: &ComputerId,
+    ) -> Result<Vec<String>, Refusal> {
+        let mut allows = Vec::new();
+        for row in rows.iter().filter(|row| {
+            row.agent_id == scope.agent_id
+                && row.computer == *computer
+                && row.account.mail_account_id == scope.mail_account_id
+                && row.from.iter().any(|from| address_eq(from, scope.sender))
+        }) {
+            match row.effect {
+                Effect::Block if scope.recipients.iter().any(|to| row.recipients.covers(to)) => {
+                    return Err(Refusal::Blocked);
+                }
+                Effect::Allow
+                    if !self.ended.contains(&row.agent_id)
+                        && !scope.recipients.is_empty()
+                        && scope.recipients.iter().all(|to| row.recipients.covers(to)) =>
+                {
+                    allows.push(row.rule_id.clone());
+                }
+                _ => {}
             }
-            Effect::Allow
-                if !scope.recipients.is_empty()
-                    && scope.recipients.iter().all(|to| row.recipients.covers(to)) =>
-            {
-                allows.push(row.rule_id.clone());
-            }
-            _ => {}
         }
+        Ok(allows)
     }
-    Ok(allows)
 }
 
 impl Store {
@@ -216,7 +224,7 @@ impl Store {
                 if Instant::now() >= cutoff {
                     return Err(Refusal::Expired);
                 }
-                let allows = match matching_allows(&rows, scope, &computer) {
+                let allows = match state.matching_allows(&rows, scope, &computer) {
                     Ok(allows) => allows,
                     Err(Refusal::Blocked) => {
                         return Ok(Evaluation {
@@ -450,7 +458,8 @@ impl CommitRules<'_> {
         if computer != expected {
             return Err(Refusal::Withdrawn);
         }
-        matching_allows(self.rows.as_ref().map_err(|error| *error)?, scope, computer)
+        let rows = self.rows.as_ref().map_err(|error| *error)?;
+        self.state.matching_allows(rows, scope, computer)
     }
 
     fn pending_review(

@@ -154,3 +154,35 @@ async fn a_card_raised_after_the_removal_allows_nothing() {
         "an answered question names nobody"
     );
 }
+
+/// The approval is still there, because the removal hasn't come to it yet.
+#[tokio::test]
+async fn an_approval_that_is_still_there_allows_a_deleted_fonso_nothing() {
+    let grants = grants();
+    let (service, consent) = session(GONE);
+    let asked = ask(&grants, &consent);
+    allow(&service).await;
+    let admitted = asked.await.unwrap().unwrap();
+    assert!(admitted.commit());
+
+    grants.agent_grants().end_for_test(GONE);
+
+    assert!(!admitted.commit(), "a call under way sends no more");
+    assert!(!grants.holds(&consent.caller, &app()));
+    assert!(!grants.has_live_process_approvals(consent.caller.scope.as_ref().unwrap()));
+}
+
+/// The removal must find it all the same.
+#[tokio::test]
+async fn an_approval_of_a_deleted_fonso_is_still_found_for_its_removal() {
+    let grants = grants();
+    let (service, consent) = session(GONE);
+    let asked = ask(&grants, &consent);
+    allow(&service).await;
+    let _admitted = asked.await.unwrap().unwrap();
+    grants.agent_grants().end_for_test(GONE);
+    assert_eq!(
+        grants.agents_with_process_approvals(),
+        [GONE.to_owned()].into()
+    );
+}
