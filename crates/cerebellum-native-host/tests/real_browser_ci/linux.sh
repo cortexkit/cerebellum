@@ -18,10 +18,29 @@ case "$ID" in
       python3 "$(dirname "$0")/cargo-executable.py" cerebellum_bridge_protocol)
     install -m 755 -- "$rpm_test" /opt/ck-rpm-test
     rpm_case=linux::rpm::tests::native_rpm_names_the_installed_google_chrome
-    for _ in 1 2 3 4 5; do
+    find_rpm_package() {
+      echo "Chrome's package with $1:"
       runuser -u ck-browser-ci -- /opt/ck-rpm-test "$rpm_case" --exact --ignored --nocapture | tee /tmp/ck-rpm-test.log
       grep -Fq '1 passed' /tmp/ck-rpm-test.log
-    done
+    }
+    for _ in 1 2 3 4 5; do find_rpm_package 'no dpkg'; done
+    # Some people install the dpkg program on Fedora. Its database is then empty in
+    # different ways, and Chrome still comes from its .rpm package.
+    dnf install -y diffutils dpkg
+    find_rpm_package 'an unused dpkg'
+    mkdir -p /tmp/ck-tiny/DEBIAN
+    printf '%s\n' 'Package: ck-tiny' 'Version: 1' 'Architecture: all' \
+      'Maintainer: CI <ci@example.invalid>' 'Description: test package' > /tmp/ck-tiny/DEBIAN/control
+    dpkg-deb --build /tmp/ck-tiny /tmp/ck-tiny.deb
+    dpkg -i /tmp/ck-tiny.deb
+    find_rpm_package 'a package installed by dpkg'
+    dpkg -P ck-tiny
+    find_rpm_package 'a used dpkg without packages'
+    dnf remove -y dpkg
+    ls -lR /var/lib/dpkg || true
+    find_rpm_package 'dpkg removed after use'
+    # The tests after this one see an ordinary Fedora again.
+    rm -rf /var/lib/dpkg
     ;;
   *) echo "Unexpected browser fixture distribution: $ID" >&2; exit 2 ;;
 esac
@@ -70,7 +89,17 @@ if [[ $ID == ubuntu && ${CK_SNAP_CHROMIUM_UNAVAILABLE:-} == 1 ]]; then
   snap_skip=(--skip linux::refusals::ubuntu_snap_chromium_is_refused)
 fi
 
-"${test_command[@]}" linux:: -- --ignored --skip linux::fixture_entry "${skip[@]}" \
+run_tests=("${test_command[@]}" linux:: --)
+if [[ $ID == fedora ]]; then
+  # rpm changes its database's files when root asks it something, and the check
+  # refuses a database that changes meanwhile. A person's Chrome never runs as root.
+  image_test=$("${test_command[@]}" --no-run --message-format=json |
+    python3 "$(dirname "$0")/cargo-executable.py" real_browser_ci)
+  # One test needs to be allowed to write to its own program file.
+  install -m 755 -o ck-browser-ci -- "$image_test" /opt/ck-image-test
+  run_tests=(runuser -u ck-browser-ci -- /opt/ck-image-test linux::)
+fi
+"${run_tests[@]}" --ignored --skip linux::fixture_entry "${skip[@]}" \
   --skip "$unprotected_test" "${snap_skip[@]}" --nocapture --test-threads=1
 
 if [[ $ID == ubuntu ]]; then

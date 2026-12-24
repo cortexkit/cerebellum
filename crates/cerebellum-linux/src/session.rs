@@ -305,6 +305,12 @@ async fn accounts_of_display_on(system: &Connection, number: u16) -> Option<Vec<
     let sessions: Vec<ListedSession> = logind(system, &owner, "ListSessions", &()).await.ok()?;
     let mut accounts = Vec::new();
     for (_, account, _, _, path) in sessions {
+        // Logind keeps a session that its person has left while one of its programs
+        // still runs. The display may already be another person's.
+        let state = session_property::<String>(system, &owner, &path, "State").await;
+        if state.is_ok_and(|state| state == "closing") {
+            continue;
+        }
         // A session that can't be read has probably ended since it was listed.
         let display = session_property::<String>(system, &owner, &path, "Display").await;
         // Logind may write `:0` where a program writes `:0.0`. A display with a
@@ -1121,6 +1127,21 @@ mod tests {
             );
         }
         assert_eq!(accounts_of_display_on(&connection, 0).await, Some(vec![]));
+
+        // After a user switch, the account that left still has a closing session
+        // with the same display. A session in the background isn't closing.
+        for (session, accounts) in [("closing", vec![OTHERS]), ("online", vec![OTHERS, OURS])] {
+            {
+                let second = &mut state.lock().unwrap().second;
+                second.display = ":7";
+                second.state = session;
+            }
+            assert_eq!(
+                accounts_of_display_on(&connection, 7).await,
+                Some(accounts),
+                "{session}"
+            );
+        }
 
         // A session that ended after it was listed doesn't hide the others.
         state.lock().unwrap().second.display = ":7";

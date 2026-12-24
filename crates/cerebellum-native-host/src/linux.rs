@@ -4,10 +4,12 @@ use cerebellum_bridge_protocol::linux::{
 };
 use cerebellum_bridge_protocol::linux_socket_path;
 use cerebellum_bridge_protocol::peer_trust::PeerTrust;
+use cerebellum_bridge_protocol::HostParentAttestation;
 use std::cell::Cell;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
@@ -19,6 +21,7 @@ mod test_hooks;
 #[cfg(test)]
 mod tests;
 
+/// Must be longer than the check's own `PACKAGE_CHECK_LIMIT`.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) fn run() -> io::Result<()> {
@@ -42,10 +45,9 @@ pub(super) fn run() -> io::Result<()> {
     let attestation = parent.attestation().clone();
     // The server counts as connected until the relay has ended.
     let mut server = None;
-    let connection_time = Cell::new(0);
-    let session = establish_session(
+    let session = establish_timed_session(
         origin,
-        || Ok(attestation),
+        attestation,
         || {
             wait_out_start_tick();
             // Only the caller connects. A late procfs check cannot open the
@@ -54,17 +56,16 @@ pub(super) fn run() -> io::Result<()> {
                 parent.check_before_connect()?;
                 Ok(parent)
             })?;
-            let (socket, connected_at) = connection.open(read_boot_ticks)?;
-            connection_time.set(connected_at);
-            Ok(socket)
+            connection.open(read_boot_ticks)
         },
-        |socket| {
+        |socket, connected_at| {
             let peer_socket = socket.try_clone()?;
-            let connected_at = connection_time.get();
             let open = check_on_worker(move || {
                 #[cfg(feature = "bridge-test-identities")]
                 test_hooks::checkpoint("step-2")?;
                 let peer = observe_peer(&peer_socket, connected_at).map_err(io::Error::other)?;
+                #[cfg(feature = "bridge-test-identities")]
+                test_hooks::record_peer("step-2", peer.test_source())?;
                 drop(peer_socket);
                 peer.verify_cerebellum(&trust)
             })?;
@@ -79,6 +80,27 @@ pub(super) fn run() -> io::Result<()> {
     let end = relay(socket, epoch, io::stdin(), &mut io::stdout().lock());
     drop(server);
     end.into_result()
+}
+
+/// [`establish_session`] with a connection that reports when it was made, which the
+/// check of the server needs.
+fn establish_timed_session(
+    origin: String,
+    attestation: HostParentAttestation,
+    connect: impl FnOnce() -> io::Result<(UnixStream, u64)>,
+    check_server: impl FnOnce(&UnixStream, u64) -> io::Result<()>,
+) -> io::Result<(UnixStream, u64)> {
+    let connection_time = Cell::new(0);
+    establish_session(
+        origin,
+        || Ok(attestation),
+        || {
+            let (socket, connected_at) = connect()?;
+            connection_time.set(connected_at);
+            Ok(socket)
+        },
+        |socket| check_server(socket, connection_time.get()),
+    )
 }
 
 fn socket_path() -> io::Result<PathBuf> {

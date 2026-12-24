@@ -1165,6 +1165,11 @@ fixture.bridge.refuse = (entry, error) => {
     browser_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "host-step"))
     browser_env[DIAGNOSTICS] = str(root)
     listener_env = dict(env, CK_BRIDGE_TEST_CHECKPOINT=str(root / "server-step"))
+    if not WINDOWS:
+        # Read from this process, not from what is passed on, so that the listener
+        # notices if the setting gets lost on its way to either side.
+        without_pidfd = "CK_BRIDGE_TEST_NO_PEER_PIDFD" in os.environ
+        listener_env["CK_BRIDGE_CI_PEER_SOURCE"] = "process-id" if without_pidfd else "pidfd"
     manifest = manifest_dir / f"{HOST_NAME}.json"
     with contextlib.ExitStack() as stack:
         stack.enter_context(registration(host, env, manifest))

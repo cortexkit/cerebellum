@@ -65,7 +65,7 @@ pub(super) fn verify_host(
     trust: &PeerTrust,
 ) -> Result<(VerifiedHost, OpenPeer), Reason> {
     #[cfg(feature = "bridge-test-identities")]
-    test_hooks::checkpoint("step-3").map_err(|_| Reason::UnsignedPeer)?;
+    test_hooks::checkpoint("step-3", identity.test_source()).map_err(|_| Reason::UnsignedPeer)?;
     identity
         .verify_host(trust)
         .map_err(|_| Reason::UnsignedPeer)
@@ -77,7 +77,8 @@ pub(super) fn check_parent(
     trust: &PeerTrust,
 ) -> Result<(), Reason> {
     #[cfg(feature = "bridge-test-identities")]
-    test_hooks::checkpoint("step-3-parent").map_err(|_| Reason::ParentAttestationInvalid)?;
+    test_hooks::checkpoint("step-3-parent", host.test_source())
+        .map_err(|_| Reason::ParentAttestationInvalid)?;
     host.recheck_parent(parent, trust)
         .map_err(|_| Reason::ParentAttestationInvalid)
 }

@@ -100,6 +100,12 @@ fn coord() -> PathBuf {
         .into()
 }
 
+/// On Linux, a second line tells how the peer's process was found.
+fn checkpoint_step(path: &Path) -> String {
+    let checkpoint = fs::read_to_string(path).unwrap();
+    checkpoint.lines().next().unwrap_or_default().to_owned()
+}
+
 impl Session {
     fn new(image: Image, sign_parent: bool) -> Self {
         let scratch = Scratch::new();
@@ -180,18 +186,12 @@ impl Session {
         );
         let (actual, elapsed): (bool, Duration) =
             serde_json::from_slice(&fs::read(self.scratch.join("result")).unwrap()).unwrap();
-        let step = fs::read_to_string(self.scratch.join("host-step")).unwrap();
+        let step = checkpoint_step(&self.scratch.join("host-step"));
         assert_eq!(
-            actual,
-            accepted,
-            "unexpected host result in {label} at {}",
-            step.trim()
+            actual, accepted,
+            "unexpected host result in {label} at {step}"
         );
-        assert_eq!(
-            step.trim(),
-            last_host_step,
-            "unexpected host step in {label}"
-        );
+        assert_eq!(step, last_host_step, "unexpected host step in {label}");
         println!(
             "{label}: {} after {elapsed:?}",
             if accepted { "accepted" } else { "refused" }
@@ -279,11 +279,7 @@ fn signed_release_processes_hold_authentication_boundaries() {
         let session = Session::new(image, parent_signed);
         let elapsed = session.outcome(session.start(&endpoint), label, accepted, host_step);
         if let Some(step) = server_step {
-            assert_eq!(
-                fs::read_to_string(&checkpoint).unwrap().trim(),
-                step,
-                "{label}"
-            );
+            assert_eq!(checkpoint_step(&checkpoint), step, "{label}");
         } else {
             assert!(
                 !checkpoint.exists(),

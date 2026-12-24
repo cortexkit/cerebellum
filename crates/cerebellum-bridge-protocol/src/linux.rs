@@ -26,6 +26,8 @@ mod rpm;
 #[cfg(test)]
 mod tests;
 
+pub use dpkg::PACKAGE_CHECK_LIMIT;
+
 const TARGET: &str = env!("CEREBELLUM_LINUX_TARGET");
 
 /// Check for `pidfd_open` before binding a bridge listener. Only this probe
@@ -90,7 +92,7 @@ pub struct PeerIdentity {
     pid: u32,
     pidfd: PidFd,
     /// Set when the pidfd was opened by process ID instead of coming from the
-    /// socket: the peer must have started before this time.
+    /// socket: a process that started at this time or later isn't the peer.
     must_predate: Option<u64>,
 }
 
@@ -131,12 +133,17 @@ fn identify_peer(
         PidFd::read_optional_peer(open_peer()).map_err(PeerObservationError::Observation)?;
     let (pidfd, must_predate) = match pidfd {
         Some(pidfd) => (pidfd, None),
-        // Without SO_PEERPIDFD, the peer may have exited and another process may
-        // have its ID now. A process that started after the connection can't be
-        // the peer. One that got the ID between `connect` and the clock reading
-        // isn't noticed. Only a program of the same user can make use of that,
-        // because the user ID comes from the socket, and Linux doesn't protect a
-        // user's programs from each other anyway.
+        // Without SO_PEERPIDFD, the process that the socket names may have exited,
+        // and another process may have its ID now. The start time only tells that
+        // the ID was taken again after `connected_at`. Taken again before that, it
+        // isn't noticed:
+        // - The listener's socket names who called `connect`, and the clock is read
+        //   after `accept`. The connection may have waited in between.
+        // - The host's socket names who called `listen`. When that was can't be
+        //   read, so any time before the host connected goes unnoticed.
+        // Only a program of the same user can make use of that, because the user ID
+        // comes from the socket, and Linux doesn't protect a user's programs from
+        // each other anyway.
         None => (
             PidFd::open_process(pid).map_err(PeerObservationError::Observation)?,
             Some(connected_at),
@@ -150,6 +157,15 @@ fn identify_peer(
 }
 
 impl PeerIdentity {
+    /// How this process was found, for the checkpoint files of test builds.
+    #[cfg(feature = "bridge-test-identities")]
+    pub fn test_source(&self) -> &'static str {
+        match self.must_predate {
+            None => crate::test_identities::PEER_FROM_PIDFD,
+            Some(_) => crate::test_identities::PEER_FROM_PROCESS_ID,
+        }
+    }
+
     /// Verify a daemon peer before the host writes its hello.
     pub fn verify_cerebellum(self, trust: &PeerTrust) -> io::Result<OpenPeer> {
         let (_, open) = self.verify_image(trust, PeerRole::Cerebellum)?;
@@ -257,6 +273,12 @@ pub struct VerifiedHost {
 }
 
 impl VerifiedHost {
+    /// See [`PeerIdentity::test_source`].
+    #[cfg(feature = "bridge-test-identities")]
+    pub fn test_source(&self) -> &'static str {
+        self.peer.test_source()
+    }
+
     /// After the hello, re-derive the host's parent evidence and match it
     /// exactly. Call only after the listener checks the hello protocol and origin.
     pub fn recheck_parent(

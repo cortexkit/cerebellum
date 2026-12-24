@@ -65,8 +65,8 @@ screen text.
 
 The Fonso's own browser needs Google Chrome (the Stable version), and on Linux a
 desktop to open its window on. "Your Chrome" needs a Chrome that is installed
-for everyone on Windows, and on Linux one from Google's `.deb` or `.rpm` package
-and Linux 5.3 or newer. The
+for everyone on Windows, and on Linux one from Google's `.deb` package (with
+Linux 5.3 or newer) or `.rpm` package (with Linux 5.6 or newer). The
 [module page](docs/module/cerebellum.md#install-the-alfonso-extension) says how
 to connect your own Chrome.
 
