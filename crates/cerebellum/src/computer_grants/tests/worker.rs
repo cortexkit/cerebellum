@@ -111,7 +111,7 @@ async fn worker_app_card_grants_only_the_calling_holder_across_conversations() {
     let mut row = store.live_rows(None, store.now_ms()).unwrap().remove(0);
     store.revoke(&row.id, store.now_ms()).unwrap();
     row.holder = head.holder.clone().unwrap();
-    store.upsert(row, store.now_ms()).unwrap();
+    store.seed_grant(row, store.now_ms()).unwrap();
     assert!(grants.holds(&head, &need()), "the head has a usable grant");
     assert!(
         !grants.holds(&worker, &need()),

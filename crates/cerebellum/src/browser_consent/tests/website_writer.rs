@@ -123,7 +123,9 @@ async fn full_site_card_only_freezes_and_accepts_the_choices_the_peer_can_show()
         let fixture = Fixture::new(false);
         fixture.writer_settings(FullSite, true);
         if !groups {
-            fixture.service.report_features(None);
+            fixture.service.report_features(Some(
+                crate::cingulate_client::features::CingulateFeatures::default(),
+            ));
         }
         fixture.raised("mixed");
         let reply = fixture.request_sites(&[FIRST], 2, &[]).await;
@@ -259,7 +261,9 @@ impl Fixture {
             self.planes.approval_settings(),
         )?;
         if peer_changes {
-            self.service.report_features(None);
+            self.service.report_features(Some(
+                crate::cingulate_client::features::CingulateFeatures::default(),
+            ));
         }
         raise(
             &self.planes.management,
@@ -306,7 +310,9 @@ async fn reordered_origins_join_ahead_only_with_the_same_delivered_choices_and_c
         ["consent.request", "consent.detach"]
     );
 
-    fixture.service.report_features(None);
+    fixture.service.report_features(Some(
+        crate::cingulate_client::features::CingulateFeatures::default(),
+    ));
     fixture.service.then(
         "consent.request",
         Reply::Result(json!({"elicitation_id":"old-peer"})),
@@ -588,7 +594,9 @@ async fn website_escalation_headline_uses_live_browse_grants() {
     ] {
         let fixture = Fixture::new(false);
         fixture.writer_settings(ByLevel, false);
-        fixture.service.report_features(None);
+        fixture.service.report_features(Some(
+            crate::cingulate_client::features::CingulateFeatures::default(),
+        ));
         fixture.clock.set_ms_for_test(start);
         let store = fixture.planes.management.agent_grants();
         let id = store

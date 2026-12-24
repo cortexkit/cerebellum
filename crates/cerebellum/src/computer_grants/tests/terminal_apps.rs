@@ -54,8 +54,12 @@ fn row(id: &str, subject: GrantSubject, minutes_30: bool) -> AgentGrant {
     }
 }
 
-/// The grants over a file that already has these rows.
+/// The grants over a file that already has the lasting rows. The others were
+/// given since the start.
 fn saved(rows: Vec<AgentGrant>) -> (Arc<ComputerGrants>, Arc<InMemoryAgentGrantStorage>) {
+    let (temporary, rows): (Vec<_>, _) = rows
+        .into_iter()
+        .partition(|row| row.expires_at_ms.is_some());
     let file = Arc::new(InMemoryAgentGrantStorage::default());
     file.save(&AgentGrantStoreState {
         version: crate::agent_grants::AGENT_GRANT_STORE_FORMAT.version,
@@ -69,6 +73,9 @@ fn saved(rows: Vec<AgentGrant>) -> (Arc<ComputerGrants>, Arc<InMemoryAgentGrantS
         )),
         Some("machine".into()),
     );
+    for row in temporary {
+        store.seed_grant(row, store.now_ms()).unwrap();
+    }
     (
         Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store))),
         file,
@@ -116,6 +123,9 @@ fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
         "com.apple.python3",
         "org.python.python",
         "net.java.openjdk.java",
+        "com.codeweavers.CrossOver.wineloader",
+        "org.xquartz.X11",
+        "com.apple.osascript",
     ] {
         let need = need(runtime);
         let offered = offered(&grants, &caller, &need);
@@ -199,6 +209,90 @@ async fn an_old_lasting_yes_for_a_terminal_ends_and_the_next_use_asks() {
     assert!(shown.iter().any(|row| {
         row.subject == GrantSubject::App(TERMINAL.into()) && row.expires_at_ms.is_some()
     }));
+    let written = file.load().unwrap().unwrap().grants;
+    assert_eq!(ids(written), ["editor"], "the next write leaves it out");
+}
+
+/// A row saved before the rule would let every program in the runtime through.
+#[tokio::test]
+async fn an_old_lasting_yes_for_a_shared_runtime_ends_and_the_next_use_asks() {
+    const PYTHON: &str = "org.python.python";
+    let mut by_setting = row(
+        "setting",
+        GrantSubject::App("com.apple.python3".into()),
+        false,
+    );
+    by_setting.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());
+    let mut elsewhere = row("elsewhere", GrantSubject::App(PYTHON.into()), false);
+    elsewhere.machine_uuid = "another".into();
+    let (grants, file) = saved(vec![
+        row("python", GrantSubject::App(PYTHON.into()), false),
+        by_setting,
+        row(
+            "store",
+            GrantSubject::App(
+                "win-package:PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0!Python".into(),
+            ),
+            false,
+        ),
+        elsewhere,
+        row("editor", GrantSubject::App(EDITOR.into()), false),
+    ]);
+    let before = file.load().unwrap();
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    assert!(!grants.holds(&consent.caller, &need(PYTHON)));
+    assert!(!grants.holds(&consent.caller, &need("com.apple.python3")));
+    assert!(!grants.has_standing_app_grant(FONSO, PYTHON));
+    assert!(grants.holds(&consent.caller, &need(EDITOR)));
+    assert_eq!(file.load().unwrap(), before, "nothing was written for it");
+
+    approve_settings_fixture_card(&service, &grants, &need(PYTHON), &consent, ALLOW_30M).await;
+    assert!(grants.holds(&consent.caller, &need(PYTHON)));
+    let written = file.load().unwrap().unwrap().grants;
+    let ids: Vec<_> = written.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["elsewhere", "editor"]);
+
+    let (grants, _) = saved(vec![row("whole", GrantSubject::WholeComputer, false)]);
+    assert!(grants.holds(&consent.caller, &need(PYTHON)));
+}
+
+/// Each maker of a Java runtime sets how its launcher's identifier starts.
+#[test]
+fn a_java_launcher_is_known_by_the_end_of_its_identifier_and_its_file_name() {
+    struct Launcher(Option<&'static str>);
+    impl AppCode for Launcher {
+        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+            SignedByFixtureTeam.identity()
+        }
+        fn satisfies(&self, requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+            SignedByFixtureTeam.satisfies(requirement)
+        }
+        fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
+            let name = self.0.ok_or_else(|| AppIdentityUnreadable::Failed {
+                detail: "the program exited".into(),
+            })?;
+            Ok(Some(name.into()))
+        }
+    }
+    for (identity, file, shared) in [
+        ("com.azul.zulu.java", Some("java"), true),
+        ("com.azul.zulu.java", None, true),
+        ("com.example.java", Some("Java Editor"), false),
+        ("com.example.javascript", Some("java"), false),
+    ] {
+        let case = format!("{identity} {file:?}");
+        let need = GrantNeed::App {
+            bundle_identity: identity.into(),
+            display_name: "java".into(),
+            code: Arc::new(Launcher(file)),
+        };
+        let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
+        let choices = offered(&grants(), &caller, &need);
+        assert_eq!(!choices.contains(&ALLOW_ALWAYS), shared, "{case}");
+        let (old, _) = saved(vec![row("old", GrantSubject::App(identity.into()), false)]);
+        assert_eq!(!old.holds(&caller, &need), shared, "{case}");
+    }
 }
 
 #[test]
@@ -541,6 +635,227 @@ async fn a_late_answer_for_a_terminal_counts_from_when_it_was_given() {
         session.uptime.advance_ms(left * MINUTE);
         assert!(!session.allowed(), "{minutes_ago} minutes ago");
     }
+}
+
+/// Grants whose 30-minute rows are saved ones, with clocks that a test sets.
+struct Clocks {
+    grants: Arc<ComputerGrants>,
+    consent: ConsentContext,
+    service: Arc<CardService>,
+    uptime: Arc<TestWebsiteClock>,
+    wall: Arc<ManualWallClock>,
+    file: Arc<InMemoryAgentGrantStorage>,
+}
+
+const START: u64 = 100_000 * MINUTE;
+
+impl Clocks {
+    fn new() -> Self {
+        Self::over(Arc::default())
+    }
+
+    /// The grants as a newly started module reads them from this file.
+    fn over(file: Arc<InMemoryAgentGrantStorage>) -> Self {
+        let uptime = TestWebsiteClock::new();
+        uptime.set_ms(1000 * MINUTE);
+        let wall = Arc::new(ManualWallClock::at(START));
+        let store = AgentGrants::open(
+            file.clone(),
+            &crate::agent_grants::LegacyGrantStores::beside(std::path::Path::new(
+                "/nonexistent/agent-grants.json",
+            )),
+            Some("machine".into()),
+        )
+        .with_clock(wall.clone())
+        .with_lease_clock(uptime.clone());
+        let service = CardService::new();
+        Self {
+            grants: Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store))),
+            consent: context(TestCarrier::new(&service)),
+            service,
+            uptime,
+            wall,
+            file,
+        }
+    }
+
+    /// Answer the terminal's card with `choice`, and return the card.
+    async fn approve(&self, choice: &str) -> Value {
+        approve_settings_fixture_card(
+            &self.service,
+            &self.grants,
+            &need(TERMINAL),
+            &self.consent,
+            choice,
+        )
+        .await
+    }
+
+    /// Whether the terminal may be used now, and listed as allowed.
+    fn allowed(&self) -> bool {
+        let store = self.grants.agent_grants();
+        let held = self.grants.holds(&self.consent.caller, &need(TERMINAL));
+        let shown = store.shown_rows(None, store.now_ms()).unwrap();
+        assert_eq!(!shown.is_empty(), held);
+        held
+    }
+}
+
+#[tokio::test]
+async fn thirty_minutes_end_on_the_elapsed_clock_or_the_wall_clock_whichever_is_first() {
+    for choice in [ALLOW_30M, COMPUTER_30M] {
+        let takeover = |clocks: &Clocks| {
+            let caller = &clocks.consent.caller;
+            clocks.grants.holds(caller, &GrantNeed::Takeover)
+        };
+        // The wall clock was set back while the approval ran.
+        let clocks = Clocks::new();
+        clocks.approve(choice).await;
+        let used = clocks
+            .grants
+            .require(&need(TERMINAL), &clocks.consent, &CancelHandle::pending())
+            .await
+            .unwrap();
+        clocks.uptime.advance_ms(30 * MINUTE - 1);
+        clocks.wall.set_ms_for_test(START + MINUTE);
+        assert!(used.commit() && clocks.allowed(), "{choice}");
+        assert_eq!(takeover(&clocks), choice == COMPUTER_30M);
+        let store = clocks.grants.agent_grants();
+        let shown = store.shown_rows(None, store.now_ms()).unwrap();
+        assert_eq!(shown[0].expires_at_ms, Some(START + MINUTE + 1));
+        clocks.uptime.advance_ms(1);
+        assert!(!used.commit() && !clocks.allowed(), "{choice}");
+        assert!(!takeover(&clocks));
+
+        let clocks = Clocks::new();
+        clocks.approve(choice).await;
+        clocks.wall.advance_ms(30 * MINUTE);
+        assert!(!clocks.allowed(), "{choice}: the wall clock went on");
+    }
+}
+
+#[tokio::test]
+async fn a_yes_that_begins_later_than_now_or_is_longer_than_30_minutes_does_not_count() {
+    let clocks = Clocks::new();
+    clocks.approve(ALLOW_30M).await;
+    clocks.wall.set_ms_for_test(START - 1);
+    assert!(!clocks.allowed());
+    clocks.wall.set_ms_for_test(START);
+    assert!(clocks.allowed());
+    // It can be withdrawn in the meantime.
+    clocks.wall.set_ms_for_test(START - 1);
+    let store = clocks.grants.agent_grants();
+    let ids = store.revoke_matching(START - 1, |_| true).unwrap();
+    assert_eq!(ids.len(), 1);
+
+    for (minutes, counts) in [(30, true), (31, false)] {
+        let clocks = Clocks::new();
+        let mut long = row("long", GrantSubject::App(TERMINAL.into()), false);
+        long.granted_at_ms = START;
+        long.expires_at_ms = Some(START + minutes * MINUTE);
+        let store = clocks.grants.agent_grants();
+        store.seed_grant(long, START).unwrap();
+        assert_eq!(clocks.allowed(), counts, "{minutes} minutes");
+    }
+}
+
+/// The elapsed clock can't be compared across a restart, so the yes ends with
+/// the module, as one for a website does.
+#[tokio::test]
+async fn a_restart_ends_a_yes_for_30_minutes() {
+    let clocks = Clocks::new();
+    let card = clocks.approve(ALLOW_30M).await;
+    assert!(clocks.allowed());
+    assert_eq!(clocks.file.load().unwrap().unwrap().grants, []);
+    let restarted = Clocks::over(clocks.file.clone());
+    assert!(!restarted.allowed());
+    // The next use asks the ordinary question.
+    assert_eq!(restarted.approve(ALLOW_30M).await, card);
+    assert!(restarted.allowed());
+
+    // Earlier versions saved such a row.
+    let mut old = row("old", GrantSubject::App(TERMINAL.into()), false);
+    old.granted_at_ms = START;
+    old.expires_at_ms = Some(START + 30 * MINUTE);
+    clocks
+        .file
+        .save(&AgentGrantStoreState {
+            version: 1,
+            grants: vec![old],
+        })
+        .unwrap();
+    let restarted = Clocks::over(clocks.file.clone());
+    assert!(!restarted.allowed());
+    assert_eq!(restarted.approve(ALLOW_30M).await, card);
+}
+
+/// `ComputerGrants::open` gives its store a clock of its own, which must never
+/// measure a yes in the running module.
+#[test]
+fn the_stores_of_the_module_run_on_the_modules_own_clock() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(crate::HealthState::default()),
+        None,
+        crate::JournalPersistence::Isolated,
+    );
+    let own = Arc::as_ptr(planes.lease_clock()).cast::<()>();
+    for store in [
+        planes.management.agent_grants(),
+        planes.management.computer_grants().agent_grants(),
+        planes.management.unified_agent_grants().unwrap(),
+    ] {
+        let clock = store.website_clock().unwrap();
+        assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
+    }
+}
+
+/// An answer that is applied after its call stopped waiting.
+#[tokio::test]
+async fn a_late_answer_that_is_saved_counts_from_when_it_was_given() {
+    use crate::cingulate_client::answer_time::{applying, AnswerTime};
+
+    for (minutes_ago, left) in [(20, 10), (30, 0)] {
+        let mut clocks = Clocks::new();
+        clocks.consent.park_limit = Duration::ZERO;
+        let asked = clocks
+            .grants
+            .require(&need(TERMINAL), &clocks.consent, &CancelHandle::pending())
+            .await;
+        let Err(ConsentRefusal::Pending { ask_id }) = asked else {
+            panic!("the call waited for an answer: {asked:?}");
+        };
+        let answered = clocks.uptime.now_ms() - minutes_ago * MINUTE;
+        // The wall clock was set back since the answer.
+        let time = AnswerTime::Answered(START + 60 * MINUTE);
+        let yes = CardEnding::Granted {
+            choice_id: ALLOW_30M.into(),
+        };
+        applying(time, Some(answered), || {
+            clocks.grants.settle(&ask_id, &yes, None)
+        })
+        .unwrap()
+        .unwrap()
+        .send_replace(true);
+        assert_eq!(clocks.allowed(), left > 0, "{minutes_ago} minutes ago");
+        clocks.uptime.advance_ms(left * MINUTE);
+        assert!(!clocks.allowed(), "{minutes_ago} minutes ago");
+    }
+}
+
+/// The setting for signed apps gives a lasting yes once the 30 minutes are over,
+/// also when the wall clock says that they still run.
+#[tokio::test]
+async fn an_ended_yes_does_not_keep_the_signed_apps_setting_from_working() {
+    let clocks = Clocks::new();
+    let mut ended = row("ended", GrantSubject::App(EDITOR.into()), false);
+    ended.granted_at_ms = START;
+    ended.expires_at_ms = Some(START + 30 * MINUTE);
+    let store = clocks.grants.agent_grants();
+    store.seed_grant(ended, START).unwrap();
+    let caller = &clocks.consent.caller;
+    clocks.uptime.advance_ms(30 * MINUTE);
+    let used = clocks.grants.grant_signed_app(caller, &need(EDITOR));
+    assert!(used.unwrap().row().setting_issued());
 }
 
 #[cfg(target_os = "linux")]

@@ -1,4 +1,7 @@
-//! Non-durable time evidence for temporary website permissions.
+//! Non-durable time evidence for temporary permissions.
+//!
+//! The leases kept here belong to websites, and to an app or the whole computer
+//! as well. Those also end at their row's wall expiry, whichever comes first.
 //!
 //! A temporary website permission lasts 30 minutes from the moment this
 //! computer accepted the person's answer, measured only on the suspend-
@@ -8,7 +11,7 @@
 
 use super::publication::HeldPublications;
 use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
-use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use crate::cingulate_client::answer_time::{thirty_minutes_left, THIRTY_MINUTES_MS};
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
 use std::{
@@ -96,6 +99,22 @@ impl WebsiteTime {
             wall_ms: settled.wall_ms.checked_add(left_ms)?,
             uptime_ns,
             epoch: Arc::clone(settled.epoch.as_ref()?),
+        })
+    }
+
+    /// The deadline of a 30-minute yes for an app or the whole computer, which
+    /// is being applied at this reading and becomes `row`. It counts from the
+    /// person's answer, also when that is applied late. `None` when the time has
+    /// passed or the elapsed clock can't be read.
+    pub(super) fn answer_deadline(&self, row: &AgentGrant) -> Option<WebsiteDeadline> {
+        let uptime_ms = self.uptime_ns / NANOS_PER_MS;
+        let left_ms = thirty_minutes_left(uptime_ms, self.wall_ms)?;
+        Some(WebsiteDeadline {
+            granted_at_ms: row.granted_at_ms,
+            answer_stamp_ms: row.granted_at_ms,
+            wall_ms: row.expires_at_ms?,
+            uptime_ns: uptime_ms.checked_add(left_ms)?.checked_mul(NANOS_PER_MS)?,
+            epoch: self.epoch.clone()?,
         })
     }
 
@@ -252,7 +271,7 @@ impl WebsiteLeases {
             .retain(|id, (issued, _)| !written.contains(id) && rows.contains(issued));
         if let Some(deadline) = deadline {
             for row in rows.iter().filter(|row| {
-                row.temporary_website()
+                row.expires_at_ms.is_some()
                     && written.contains(&row.id)
                     && machine == Some(row.machine_uuid.as_str())
             }) {
@@ -291,6 +310,13 @@ impl AgentGrants {
         row.temporary_website() && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
     }
 
+    /// One of this computer's temporary rows of any kind, which count only with
+    /// an issuance in memory.
+    pub(super) fn leased_here(&self, row: &AgentGrant) -> bool {
+        row.expires_at_ms.is_some()
+            && self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
+    }
+
     /// Whether `row` is current at wall time `now_ms` and its agent still
     /// exists, apart from any issuance the caller must check as well. This
     /// computer's temporary website rows ignore the wall expiry; every other
@@ -317,10 +343,19 @@ impl AgentGrants {
             .div_ceil(NANOS_PER_MS)
     }
 
+    /// Whether `deadline` still lies ahead. Takes no store lock, so a launch can
+    /// ask at its last step. A clock that can't be read proves nothing.
+    #[cfg(any(windows, test))]
+    pub(super) fn lies_ahead(&self, deadline: &WebsiteDeadline) -> bool {
+        self.elapsed_now()
+            .is_some_and(|now| now.as_nanos() < deadline.uptime_ns)
+    }
+
     /// The live rows as the person sees them. A temporary website row shows
     /// its expiry as the current wall time plus the elapsed time it has left,
     /// rounded down, so the label follows the wall clock without ever
-    /// promising more time than the permission has. The stored rows, and the
+    /// promising more time than the permission has. Any other temporary row
+    /// shows whichever of its two ends comes first. The stored rows, and the
     /// rows every check compares, are unchanged.
     pub(crate) fn shown_rows(
         &self,
@@ -339,7 +374,11 @@ impl AgentGrants {
             .map(|(mut row, issuance)| {
                 if let (Some(deadline), Some(uptime_ns)) = (issuance, uptime_ns) {
                     let left_ms = deadline.uptime_ns.saturating_sub(uptime_ns) / NANOS_PER_MS;
-                    row.expires_at_ms = Some(now_ms.saturating_add(left_ms));
+                    let end = now_ms.saturating_add(left_ms);
+                    row.expires_at_ms = match row.expires_at_ms {
+                        Some(expires) if !row.temporary_website() => Some(end.min(expires)),
+                        _ => Some(end),
+                    };
                 }
                 row
             })

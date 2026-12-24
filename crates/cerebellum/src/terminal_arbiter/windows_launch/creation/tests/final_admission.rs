@@ -89,7 +89,7 @@ fn app_grant() -> AppGrant {
     );
     let bundle = "com.example.Editor";
     let mut row = app_row(bundle);
-    row.id = store.upsert(row.clone(), GRANTED_AT_MS).unwrap();
+    row.id = store.seed_grant(row.clone(), GRANTED_AT_MS).unwrap();
     let grant = store
         .authorize(
             &row.holder,
@@ -122,7 +122,7 @@ impl AppGrant {
         let (store, row) = (self.store.clone(), self.row.clone());
         Box::new(move || {
             store
-                .upsert(
+                .seed_grant(
                     AgentGrant {
                         expires_at_ms: Some(EXPIRES_AT_MS + 100),
                         ..row.clone()
@@ -138,7 +138,7 @@ impl AppGrant {
         let store = self.store.clone();
         Box::new(move || {
             store
-                .upsert(app_row("com.example.Other"), GRANTED_AT_MS)
+                .seed_grant(app_row("com.example.Other"), GRANTED_AT_MS)
                 .unwrap();
         })
     }

@@ -41,8 +41,8 @@ const MACOS: &[&[&str]] = &[
     &["com.mitchellh.ghostty", "com.mitchellh.ghostty.debug"],
     // kitty
     &["net.kovidgoyal.kitty", "net.kovidgoyal.kitty-quick-access"],
-    // Alacritty
-    &["org.alacritty"],
+    // Alacritty; the second one is that of versions before 0.11
+    &["org.alacritty", "io.alacritty"],
     // WezTerm
     &["com.github.wez.wezterm"],
     // Warp
@@ -76,6 +76,8 @@ const MACOS: &[&[&str]] = &[
     ],
     // Prompt
     &["com.panic.prompt.3"],
+    // SecureCRT
+    &["com.vandyke.SecureCRT"],
 ];
 
 struct WindowsTerminal {
@@ -220,10 +222,10 @@ const LINUX: &[LinuxTerminal] = &[
         snap: &["yakuake"],
         programs: &["yakuake"],
     },
-    // xterm and uxterm
+    // xterm and uxterm; openSUSE keeps the program in a package of its own
     LinuxTerminal {
         dpkg: &["xterm"],
-        rpm: &["xterm"],
+        rpm: &["xterm", "xterm-bin"],
         snap: &[],
         programs: &["xterm", "uxterm"],
     },
@@ -346,6 +348,13 @@ const LINUX: &[LinuxTerminal] = &[
         snap: &[],
         programs: &["st"],
     },
+    // elementary's Terminal
+    LinuxTerminal {
+        dpkg: &["io.elementary.terminal"],
+        rpm: &[],
+        snap: &[],
+        programs: &["io.elementary.terminal"],
+    },
     // Terminology
     LinuxTerminal {
         dpkg: &["terminology"],
@@ -410,9 +419,25 @@ fn listed(names: &[&str], name: &str) -> bool {
     names.iter().any(|listed| name.eq_ignore_ascii_case(listed))
 }
 
+/// Whether a Windows program with this file name, or original file name, is a
+/// terminal. Alacritty's portable edition is downloaded as
+/// `Alacritty-v0.15.1-portable.exe` and states no original name.
+fn windows_program(name: &str) -> bool {
+    let name = match name.rsplit_once('.') {
+        Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
+        _ => name,
+    };
+    let lower = name.to_ascii_lowercase();
+    WINDOWS.iter().any(|app| listed(app.programs, name))
+        || lower
+            .strip_prefix("alacritty-v")
+            .and_then(|rest| rest.strip_suffix("-portable"))
+            .is_some_and(|version| !version.is_empty())
+}
+
 /// Whether the app is a terminal. `identity` is what its approval is kept
-/// under. `program` is the file name of its verified program, which only the
-/// digest of a Linux program without a package needs: a digest names no app.
+/// under. `program` is what [`AppCode::program_name`] says about a program whose
+/// identity doesn't name the app by itself.
 fn recognised(system: System, identity: &str, program: Option<&str>) -> bool {
     match system {
         System::MacOs => MACOS.iter().any(|app| listed(app, identity)),
@@ -423,13 +448,11 @@ fn recognised(system: System, identity: &str, program: Option<&str>) -> bool {
                     .map_or(family.as_str(), |(name, _publisher)| name);
                 WINDOWS.iter().any(|app| listed(app.packages, name))
             }
-            Ok(principal) => principal.executable().is_some_and(|program| {
-                let name = match program.rsplit_once('.') {
-                    Some((stem, extension)) if extension.eq_ignore_ascii_case("exe") => stem,
-                    _ => program,
-                };
-                WINDOWS.iter().any(|app| listed(app.programs, name))
-            }),
+            Ok(principal) => principal
+                .executable()
+                .into_iter()
+                .chain(program)
+                .any(windows_program),
             Err(_) => false,
         },
         System::Linux => {
@@ -448,7 +471,8 @@ fn recognised(system: System, identity: &str, program: Option<&str>) -> bool {
 }
 
 /// Whether an identity by itself names a terminal on this computer. That of a
-/// Linux program without a package can't: only [`is_terminal`] recognises it.
+/// Linux program without a package can't, and that of an unsigned Windows
+/// program has only its file name: [`is_terminal`] recognises those.
 pub(crate) fn names_terminal(identity: &str) -> bool {
     recognised(System::CURRENT, identity, None)
 }
@@ -456,7 +480,12 @@ pub(crate) fn names_terminal(identity: &str) -> bool {
 /// Whether the app that a call needs is a terminal. One whose program can't be
 /// read counts as one, so that no lasting yes lets it through unrecognised.
 pub(crate) fn is_terminal(identity: &str, code: &dyn AppCode) -> bool {
-    if System::CURRENT != System::Linux || !identity.starts_with("sha256:") {
+    let named_by_program = match System::CURRENT {
+        System::MacOs => false,
+        System::Windows => identity.starts_with("win-unsigned:"),
+        System::Linux => identity.starts_with("sha256:"),
+    };
+    if !named_by_program || names_terminal(identity) {
         return names_terminal(identity);
     }
     code.program_name().map_or(true, |name| {

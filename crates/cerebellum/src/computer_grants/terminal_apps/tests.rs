@@ -38,6 +38,7 @@ fn macos_recognises_terminals_by_bundle_identifier_only() {
         "com.mitchellh.ghostty",
         "net.kovidgoyal.kitty",
         "org.alacritty",
+        "io.alacritty",
         "com.github.wez.wezterm",
         "dev.warp.Warp-Stable",
         "dev.warp.warp-preview",
@@ -50,6 +51,7 @@ fn macos_recognises_terminals_by_bundle_identifier_only() {
         "com.termius.mac",
         "com.termius-dmg.mac",
         "com.panic.prompt.3",
+        "com.vandyke.SecureCRT",
     ] {
         assert!(terminal(identity), "{identity}");
     }
@@ -59,6 +61,8 @@ fn macos_recognises_terminals_by_bundle_identifier_only() {
         "com.example.com.apple.Terminal",
         "Terminal",
         "com.microsoft.VSCode",
+        "com.apple.ScriptEditor2",
+        "com.apple.shortcuts",
         "com.apple.TextEdit",
         "dpkg:kitty",
         "",
@@ -103,6 +107,8 @@ fn windows_recognises_terminals_by_package_or_original_file_name() {
     // These record none, so their approval names the file itself.
     for image in [
         "alacritty.exe",
+        "Alacritty-v0.15.1-portable.exe",
+        "alacritty-v1.0.0-rc1-portable.exe",
         "wezterm-gui.exe",
         "warp.exe",
         "Hyper.exe",
@@ -123,11 +129,26 @@ fn windows_recognises_terminals_by_package_or_original_file_name() {
         signed("WindowsTerminalHelper.exe"),
         signed("wt.exe.txt"),
         signed("Code.exe"),
+        unsigned("Alacritty-v-portable.exe"),
+        unsigned("Alacritty-v0.15.1-installer.exe"),
         "WindowsTerminal.exe".into(),
         "com.apple.Terminal".into(),
     ] {
         assert!(!terminal(&identity), "{identity}");
     }
+}
+
+#[test]
+fn a_windows_program_is_a_terminal_by_its_file_name_or_the_name_it_states() {
+    let terminal = |image: &str, original| recognised(System::Windows, &unsigned(image), original);
+    for original in ["mintty.exe", "PuTTY", "ConEmu64.exe"] {
+        assert!(terminal("notes.exe", Some(original)), "{original}");
+    }
+    // The stated name only adds: it can be missing, or be wrong.
+    assert!(terminal("mintty.exe", Some("notes.exe")));
+    assert!(terminal("mintty.exe", None));
+    assert!(!terminal("notes.exe", Some("notes.exe")));
+    assert!(!terminal("notes.exe", None));
 }
 
 #[test]
@@ -153,6 +174,7 @@ fn linux_recognises_terminals_by_the_package_of_each_manager() {
         "snap:konsole",
         "rpm:yakuake",
         "dpkg:xterm",
+        "rpm:xterm-bin",
         "dpkg:kitty",
         "rpm:Kitty",
         "snap:foot-terminal",
@@ -173,6 +195,7 @@ fn linux_recognises_terminals_by_the_package_of_each_manager() {
         "dpkg:stterm",
         "rpm:st",
         "dpkg:terminology",
+        "dpkg:io.elementary.terminal",
         "dpkg:rioterm",
         "dpkg:warp-terminal",
         "dpkg:hyper",
@@ -223,6 +246,7 @@ fn a_linux_program_without_a_package_is_recognised_by_its_file_name() {
         "hyper",
         "tabby",
         "blackbox",
+        "io.elementary.terminal",
     ] {
         assert!(terminal(Some(program)), "{program}");
     }
