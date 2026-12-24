@@ -35,8 +35,9 @@ pub(crate) const DECLINE: &str = "decline";
 /// The approval card for one vault request.
 ///
 /// The dedicated kind permits only the vault's bytes. Cingulate derives its
-/// display and expiry from the statement, and the phone grants at the vault
-/// before answering this card. No generic Allow can release a login.
+/// display and expiry from the statement, and the phone or the Alfonso app
+/// grants at the vault before it answers this card. The answer itself releases
+/// no login: the vault is asked again.
 pub(crate) fn secret_use_card(approval: &Approval) -> Value {
     json!({"params": {"kind": "secret_use", "secret_use": {"items": [{
         "request_id": approval.request_id, "statement_b64url": approval.statement_b64url,

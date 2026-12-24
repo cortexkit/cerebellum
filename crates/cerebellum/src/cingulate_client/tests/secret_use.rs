@@ -242,6 +242,53 @@ async fn dedicated_answers_require_matching_items_and_valid_allow_metadata() {
     assert_eq!(Ending::of_record(&generic, &card), Some(Ending::NoAnswer));
 }
 
+/// The Alfonso app on the same computer asks the vault first and then answers
+/// the card, without the vault's details that a phone's answer carries.
+#[tokio::test]
+async fn an_answer_from_the_app_on_this_computer_counts_without_the_vaults_details() {
+    let peer = ScriptedCingulate::new();
+    peer.then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(peer));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    let subject = subject::secret_use("conversation", "01HF7YAT000000000000000001");
+    session.raise(request(), &subject).await.unwrap();
+    let card = desk.raised("el_1").unwrap();
+
+    let mut answered = filer_result("filer-await-allowed.json");
+    let fields = answered.as_object_mut().unwrap();
+    fields.remove("secret_use_answer").unwrap();
+    fields.remove("answered_device").unwrap();
+    fields.insert("answered_surface".into(), json!("operator_app"));
+    let ending = |change: &dyn Fn(&mut Value)| {
+        let mut record = answered.clone();
+        change(&mut record);
+        Ending::of_record(&Record::parse(record).unwrap(), &card).unwrap()
+    };
+    let granted = Ending::Granted {
+        choice_id: "allow".into(),
+    };
+    let declined = Ending::Declined {
+        choice_id: "decline".into(),
+    };
+    assert_eq!(ending(&|_| {}), granted);
+    let decline = |record: &mut Value| record["answered_choice_id"] = json!("decline");
+    assert_eq!(ending(&decline), declined);
+
+    // Everything else without the vault's details is no answer, and details
+    // that can't be read are not passed over.
+    let changes: [(&str, Value); 4] = [
+        ("answered_choice_id", json!("allow_30m")),
+        ("answered_surface", json!("phone")),
+        ("answered_device", json!("1".repeat(32))),
+        ("secret_use_answer", Value::Null),
+    ];
+    for (member, value) in changes {
+        let changed = |record: &mut Value| record[member] = value.clone();
+        assert_eq!(ending(&changed), Ending::NoAnswer, "{member}");
+    }
+}
+
 #[tokio::test]
 async fn refiling_identical_items_accepts_the_same_card_id() {
     let peer = ScriptedCingulate::new();
