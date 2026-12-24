@@ -335,14 +335,17 @@ rm -r cached target
 git add -u
 git commit -qm 'Remove Cargo scan fixtures'
 
+# A Mac without System Integrity Protection, as at GitHub, hands DYLD_* to the
+# system's own programs too. So the inserted library has to be one that exists.
+dyld_library=/usr/lib/libSystem.B.dylib
 for name in DYLD_FALLBACK_LIBRARY_PATH DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH; do
   checks=$((checks + 1))
   status=0
   # Source in the running shell so macOS cannot strip DYLD_* while starting Bash.
   output=$(env -i PATH="$release_path" HOME="$scratch/machine-home" /bin/bash --noprofile --norc -c '
-    export "$1=/unused"
+    export "$1=$2"
     source scripts/release-build.sh --readers-bound
-  ' bash "$name" 2>&1) || status=$?
+  ' bash "$name" "$dyld_library" 2>&1) || status=$?
   if [[ $status != 1 || $output != *"unexpected release environment variable: $name"* ]]; then
     printf 'Expected the release entry point to refuse inherited %s, got status %s:\n%s\n' \
       "$name" "$status" "$output" >&2
@@ -390,7 +393,7 @@ EOF
 
   status=0
   output=$(PATH="$mac_sysroot/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$scratch/machine-home" \
-    DYLD_FALLBACK_LIBRARY_PATH=/unused DYLD_INSERT_LIBRARIES=/unused \
+    DYLD_FALLBACK_LIBRARY_PATH=/unused DYLD_INSERT_LIBRARIES="$dyld_library" \
     release_build --output-dir "$scratch/release-output" 2>&1) || status=$?
   if [[ $status != 0 ]]; then
     printf 'Expected the clean macOS release build to succeed, got status %s:\n%s\n' "$status" "$output" >&2

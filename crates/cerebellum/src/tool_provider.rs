@@ -890,7 +890,7 @@ mod tests {
         (
             "computer.use/v1",
             [
-                "c8e03289d574ed5cc96599e8c9cd9bc3d4c89da2d6ea3f7c6c8d4fb063a23d40",
+                "ce32aaab949e7b8726f20a72d3074ef617d8db8c33aff81ccc2a64696ff8f9d7",
                 "7a1d0521b4e11d320162b23022f7ef422b29ef04b31caf5f763b5f9dd1d2aabc",
                 "0ededd64bf00f229ea8f5814df87d10fbc0a62f7c291aae0d9e80e1c859bff68",
             ],
