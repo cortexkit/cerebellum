@@ -1432,11 +1432,17 @@ impl ComputerGrants {
                 crate::browser_standing_grants::InMemoryStandingGrantStorage::new(),
             ),
         };
-        let agent_grants = Arc::new(crate::agent_grants::AgentGrants::open(
-            Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
-            &legacy,
-            Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
-        ));
+        // Without a clock a yes for 30 minutes grants nothing. The running
+        // module replaces this store by one on its own clock.
+        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
+        let agent_grants = Arc::new(
+            crate::agent_grants::AgentGrants::open(
+                Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
+                &legacy,
+                Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
+            )
+            .with_lease_clock(lease_clock),
+        );
         Self {
             agent_grants,
             machine_uuid,

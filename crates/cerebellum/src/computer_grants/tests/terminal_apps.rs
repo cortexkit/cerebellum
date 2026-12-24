@@ -679,7 +679,8 @@ impl Clocks {
         }
     }
 
-    async fn approve(&self, choice: &str) {
+    /// Answer the terminal's card with `choice`, and return the card.
+    async fn approve(&self, choice: &str) -> Value {
         approve_settings_fixture_card(
             &self.service,
             &self.grants,
@@ -687,7 +688,7 @@ impl Clocks {
             &self.consent,
             choice,
         )
-        .await;
+        .await
     }
 
     /// Whether the terminal may be used now, and listed as allowed.
@@ -763,10 +764,14 @@ async fn a_yes_that_begins_later_than_now_or_is_longer_than_30_minutes_does_not_
 #[tokio::test]
 async fn a_restart_ends_a_yes_for_30_minutes() {
     let clocks = Clocks::new();
-    clocks.approve(ALLOW_30M).await;
+    let card = clocks.approve(ALLOW_30M).await;
     assert!(clocks.allowed());
     assert_eq!(clocks.file.load().unwrap().unwrap().grants, []);
-    assert!(!Clocks::over(clocks.file.clone()).allowed());
+    let restarted = Clocks::over(clocks.file.clone());
+    assert!(!restarted.allowed());
+    // The next use asks the ordinary question.
+    assert_eq!(restarted.approve(ALLOW_30M).await, card);
+    assert!(restarted.allowed());
 
     // Earlier versions saved such a row.
     let mut old = row("old", GrantSubject::App(TERMINAL.into()), false);
@@ -779,7 +784,29 @@ async fn a_restart_ends_a_yes_for_30_minutes() {
             grants: vec![old],
         })
         .unwrap();
-    assert!(!Clocks::over(clocks.file.clone()).allowed());
+    let restarted = Clocks::over(clocks.file.clone());
+    assert!(!restarted.allowed());
+    assert_eq!(restarted.approve(ALLOW_30M).await, card);
+}
+
+/// `ComputerGrants::open` gives its store a clock of its own, which must never
+/// measure a yes in the running module.
+#[test]
+fn the_stores_of_the_module_run_on_the_modules_own_clock() {
+    let planes = Planes::with_browser_config_journaling(
+        Arc::new(crate::HealthState::default()),
+        None,
+        crate::JournalPersistence::Isolated,
+    );
+    let own = Arc::as_ptr(planes.lease_clock()).cast::<()>();
+    for store in [
+        planes.management.agent_grants(),
+        planes.management.computer_grants().agent_grants(),
+        planes.management.unified_agent_grants().unwrap(),
+    ] {
+        let clock = store.website_clock().unwrap();
+        assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
+    }
 }
 
 /// An answer that is applied after its call stopped waiting.
