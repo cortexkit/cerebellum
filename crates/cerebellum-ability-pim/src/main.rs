@@ -12,11 +12,8 @@ fn main() -> ExitCode {
     use cerebellum_macos::{apply_helper_sandbox, HelperSandbox};
 
     if asks_for_version(std::env::args_os().skip(1)) {
-        println!(concat!(
-            env!("CARGO_BIN_NAME"),
-            " ",
-            env!("CARGO_PKG_VERSION")
-        ));
+        let version = version();
+        println!("{version}");
         return ExitCode::SUCCESS;
     }
     std::panic::set_hook(Box::new(|_| {}));
@@ -106,6 +103,17 @@ fn requirement(limit: std::time::Duration) -> Result<String, cerebellum_macos::C
     Ok(requirement)
 }
 
+/// Program, version and commit, as `ck-cerebellum --version` prints them.
+#[cfg(target_os = "macos")]
+fn version() -> String {
+    format!(
+        "{} {} ({})",
+        env!("CARGO_BIN_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        build_commit(env!("CEREBELLUM_BUILD_TREE"), env!("CEREBELLUM_BUILD_REV"))
+    )
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
     if tree == "clean" && revision != "unknown" {
@@ -117,7 +125,16 @@ fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_helper_sandbox, build_commit, ExitCode};
+    use super::{after_helper_sandbox, asks_for_version, build_commit, ExitCode};
+
+    #[test]
+    fn only_a_lone_version_option_asks_for_the_version() {
+        let asks = |arguments: &[&str]| asks_for_version(arguments.iter().map(Into::into));
+        assert!(asks(&["--version"]));
+        for other in [&[][..], &["--version", "x"], &["x", "--version"], &["-V"]] {
+            assert!(!asks(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn sandbox_failure_exits_before_hello_or_request() {

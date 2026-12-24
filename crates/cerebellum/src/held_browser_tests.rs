@@ -1672,7 +1672,9 @@ async fn safety_level_agent_browser_prioritizes_all_sites_and_sends_device_check
     let mut request = navigate_request();
     request.as_object_mut().unwrap().remove("call_key");
 
-    consent.script.report_features(None);
+    consent
+        .script
+        .report_features(Some(CingulateFeatures::default()));
     let refused = decode(exchange(&planes, 8, 2, request.clone()).await);
     assert_eq!(refused["outcome"], "consent_unavailable", "{refused}");
     assert!(refused["remedy"]

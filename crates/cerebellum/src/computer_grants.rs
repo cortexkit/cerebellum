@@ -599,8 +599,9 @@ pub trait AppCode: Send + Sync {
         AppProvenance::default()
     }
 
-    /// The file name of the verified program, on Linux. The identity of a
-    /// program without a package is a digest, which doesn't say which app it is.
+    /// A name of the verified program, for an identity that doesn't say by
+    /// itself which app it is: on Linux and macOS the name of its file, on
+    /// Windows the original file name that it states. `None` if it has none.
     fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
         Ok(None)
     }
@@ -723,8 +724,10 @@ impl GrantNeed {
     fn is_shared_runtime(&self) -> bool {
         match self {
             Self::App {
-                bundle_identity, ..
-            } => shared_runtimes::names_shared_runtime(bundle_identity),
+                bundle_identity,
+                code,
+                ..
+            } => shared_runtimes::is_shared_runtime(bundle_identity, code.as_ref()),
             Self::Takeover => false,
         }
     }
@@ -1429,11 +1432,17 @@ impl ComputerGrants {
                 crate::browser_standing_grants::InMemoryStandingGrantStorage::new(),
             ),
         };
-        let agent_grants = Arc::new(crate::agent_grants::AgentGrants::open(
-            Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
-            &legacy,
-            Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
-        ));
+        // Without a clock a yes for 30 minutes grants nothing. The running
+        // module replaces this store by one on its own clock.
+        let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());
+        let agent_grants = Arc::new(
+            crate::agent_grants::AgentGrants::open(
+                Arc::new(crate::agent_grants::InMemoryAgentGrantStorage::default()),
+                &legacy,
+                Some(machine_uuid.clone().unwrap_or_else(|| "isolated".into())),
+            )
+            .with_lease_clock(lease_clock),
+        );
         Self {
             agent_grants,
             machine_uuid,
@@ -1623,8 +1632,12 @@ impl ComputerGrants {
                     .agent_grants
                     .live_rows(Some(&caller.agent_project_id), self.agent_grants.now_ms())
                     .unwrap_or_default();
+                // An old lasting yes for such an app counts for nothing. It
+                // doesn't mean that the app's signature has changed.
+                let never_lasting = need.is_terminal() || need.is_shared_runtime();
                 for row in rows.iter().filter(|row| {
                     caller.holder.as_ref() == Some(&row.holder)
+                        && (row.expires_at_ms.is_some() || !never_lasting)
                         && self.agent_grants.reusable(row)
                         && row.subject
                             == crate::agent_grants::GrantSubject::App(bundle_identity.clone())
@@ -3372,7 +3385,7 @@ pub use cards::AppProvenance;
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]
 pub use process_approval::ProcessApprovalReason;
-mod shared_runtimes;
+pub(crate) mod shared_runtimes;
 pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;

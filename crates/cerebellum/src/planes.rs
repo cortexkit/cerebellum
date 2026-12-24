@@ -224,35 +224,25 @@ impl Planes {
             JournalPersistence::Durable => deleted_fonso::Ended::production(),
             JournalPersistence::Isolated => deleted_fonso::Ended::default(),
         });
-        let (computer_grants, agent_grants) = match journal {
+        let agent_grants = match journal {
             JournalPersistence::Durable => {
-                let machine_uuid = computer_grants::this_machine_uuid();
-                let grants = Arc::new(
-                    agent_grants::AgentGrants::open_durable(machine_uuid.clone())
-                        .unwrap_or_else(agent_grants::AgentGrants::unavailable)
-                        .with_ended_agents(deleted_fonsos.agents())
-                        .with_lease_clock(lease_clock.clone())
-                        // Last, because the records are looked at right here.
-                        .with_fleet(crate::fleet_permissions::Fleet::production()),
-                );
-                grants.note_durable_store_health();
-                (
-                    Arc::new(
-                        computer_grants::ComputerGrants::in_memory()
-                            .with_agent_grants(Arc::clone(&grants)),
-                    ),
-                    Some(grants),
-                )
+                agent_grants::AgentGrants::open_durable(computer_grants::this_machine_uuid())
+                    .unwrap_or_else(agent_grants::AgentGrants::unavailable)
             }
-            JournalPersistence::Isolated => (
-                Arc::new(computer_grants::ComputerGrants::in_memory()),
-                Some(Arc::new(
-                    agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
-                        .with_ended_agents(deleted_fonsos.agents())
-                        .with_lease_clock(lease_clock.clone()),
-                )),
-            ),
+            JournalPersistence::Isolated => {
+                agent_grants::AgentGrants::in_memory(Some("isolated-plane".into()))
+            }
         };
+        let mut agent_grants = agent_grants
+            .with_ended_agents(deleted_fonsos.agents())
+            .with_lease_clock(lease_clock.clone());
+        if journal.is_durable() {
+            // Last, because the records are looked at right here, and only for the
+            // person's own files. A test keeps none.
+            agent_grants = agent_grants.with_fleet(crate::fleet_permissions::Fleet::production());
+            agent_grants.note_durable_store_health();
+        }
+        let agent_grants = Arc::new(agent_grants);
         let user_grants = Arc::new(browser_standing_grants::StandingBrowserGrants::in_memory());
         let standing = standing.unwrap_or_else(|| {
             Arc::new(browser_standing_grants::StandingBrowserGrants::in_memory())
@@ -266,7 +256,7 @@ impl Planes {
         });
         let mut management = ManagementPlane::with_computer_grants(
             Arc::new(management::PlatformResolver::new()),
-            computer_grants,
+            Arc::new(computer_grants::ComputerGrants::in_memory()),
         )
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
@@ -278,10 +268,7 @@ impl Planes {
                 .ok()
                 .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));
         }
-        let management = Arc::new(match agent_grants {
-            Some(grants) => management.with_agent_grants(grants),
-            None => management,
-        });
+        let management = Arc::new(management.with_agent_grants(agent_grants));
         let browser_timing = browser.timing;
         let construction = browser.build(SessionInputs {
             journal,

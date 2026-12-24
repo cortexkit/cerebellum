@@ -46,7 +46,7 @@ impl AgentGrants {
             store_version::version_to_save(current, next, answered, |row| self.is_durable(row));
         let (narrows, widens) = self.durable_changes(current, next);
         if !widens {
-            if let Err(failure) = self.save_without_temporary_websites(state, next, Narrowing) {
+            if let Err(failure) = self.save_without_temporary(state, next, Narrowing) {
                 let narrowed = self.narrowed_projection(current, next);
                 return Err(self.failed_transition(state, failure, Some(narrowed)));
             }
@@ -56,18 +56,16 @@ impl AgentGrants {
             // Hold the state lock through both saves. If the second fails,
             // publish only the withdrawal, never the unconfirmed authority.
             let mut narrowed = self.narrowed_projection(current, next);
-            if let Err(failure) =
-                self.save_without_temporary_websites(state, &mut narrowed, Narrowing)
-            {
+            if let Err(failure) = self.save_without_temporary(state, &mut narrowed, Narrowing) {
                 return Err(self.failed_transition(state, failure, Some(narrowed)));
             }
-            if let Err(failure) = self.save_without_temporary_websites(state, next, Widening) {
+            if let Err(failure) = self.save_without_temporary(state, next, Widening) {
                 self.publish_withdrawal(state, narrowed);
                 return Err(self.failed_transition(state, failure, None));
             }
             return Ok(());
         }
-        self.save_without_temporary_websites(state, next, Widening)
+        self.save_without_temporary(state, next, Widening)
             .map_err(|failure| self.failed_transition(state, failure, None))
     }
 
@@ -204,7 +202,7 @@ impl AgentGrants {
     }
 
     pub(super) fn is_durable(&self, row: &AgentGrant) -> bool {
-        !row.temporary_website()
+        row.expires_at_ms.is_none()
             || self
                 .machine_uuid
                 .as_deref()

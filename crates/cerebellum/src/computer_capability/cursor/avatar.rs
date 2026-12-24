@@ -408,7 +408,12 @@ mod tests {
     fn stored_avatar_versions_newer_than_the_write_version_draw_badges() {
         let genome = REAL_GENOME.trim();
         let mut cache = Cache::default();
-        for (avatar_type, version) in [(avatar::WILD, 4), (avatar::SPROUTS, 2)] {
+        for (avatar_type, version) in [
+            (avatar::WILD, 4),
+            (avatar::WILD, 6),
+            (avatar::SPROUTS, 2),
+            (avatar::SPROUTS, 4),
+        ] {
             let reply = serde_json::to_vec(&serde_json::json!({
                 "result": {
                     "avatars": [{"agentId": "agent-a", "genome": genome, "type": avatar_type, "version": version}],

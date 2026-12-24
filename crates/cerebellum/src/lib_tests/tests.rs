@@ -1174,7 +1174,8 @@ async fn asked_ahead_device_check_without_support_sends_no_card_or_grant() {
     use cingulate_client::{Reply, ScriptedCingulate};
 
     let service = ScriptedCingulate::new();
-    service.report_features(None);
+    // An older Approvals: its catalog was read, and it can't ask for the check.
+    service.report_features(Some(Default::default()));
     service.then(CONSENT_REQUEST, Reply::Refused("not_put_to_anyone"));
     let planes = asked_ahead_device_check_planes(&service);
 

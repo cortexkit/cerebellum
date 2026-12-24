@@ -196,11 +196,23 @@ fn in_memory_management() -> Arc<ManagementPlane> {
 }
 
 fn agent_grants_over(storage: Arc<dyn AgentGrantStorage>) -> ComputerGrants {
-    ComputerGrants::in_memory().with_agent_grants(support::permissions::store(
+    let planes = cerebellum::Planes::with_browser_config_journaling(
+        Arc::default(),
+        None,
+        cerebellum::JournalPersistence::Isolated,
+    );
+    let store = support::permissions::open_store(
         storage,
         MACHINE,
         Arc::new(cerebellum::browser_standing_grants::SystemWallClock),
-    ))
+    );
+    ComputerGrants::in_memory().with_agent_grants(Arc::new(store.with_plane_clock(&planes)))
+}
+
+/// The rows in force. Those with an end are never saved.
+fn rows_in_force(management: &ManagementPlane) -> Vec<cerebellum::agent_grants::AgentGrant> {
+    let store = management.agent_grants();
+    store.live_rows(None, store.now_ms()).unwrap()
 }
 
 async fn serve(
@@ -1129,18 +1141,17 @@ async fn the_signature_a_grant_was_made_for_is_admitted_without_asking_again() {
         admit(&management, &carrier, caller("conversation-2", true))
             .await
             .expect("the same signature is admitted again");
-        let stored = storage.load().unwrap().unwrap();
-        assert_eq!(stored.grants.len(), 1);
+        let rows = rows_in_force(&management);
+        assert_eq!(rows.len(), 1);
         let expected = team_identity(FIXTURE_TEAM);
-        assert_eq!(stored.grants[0].team_id, expected.team_id);
+        assert_eq!(rows[0].team_id, expected.team_id);
         assert_eq!(
-            stored.grants[0].designated_requirement,
+            rows[0].designated_requirement,
             Some(expected.designated_requirement)
         );
-        assert_eq!(
-            stored.grants[0].expires_at_ms.is_none(),
-            decision == "allow_always"
-        );
+        assert_eq!(rows[0].expires_at_ms.is_none(), decision == "allow_always");
+        let saved = storage.load().unwrap().unwrap().grants;
+        assert_eq!(saved.len(), usize::from(decision == "allow_always"));
         assert_eq!(
             carrier.questions().len(),
             1,
@@ -1184,7 +1195,7 @@ async fn a_conversation_denial_wins_when_the_original_app_signature_returns() {
             .await
             .expect("the denial must not revoke another conversation's standing grant");
         assert_eq!(carrier.questions().len(), 2);
-        assert_eq!(storage.load().unwrap().unwrap().grants.len(), 1);
+        assert_eq!(rows_in_force(&management).len(), 1);
     }
 }
 
@@ -1265,7 +1276,7 @@ async fn a_different_signature_under_the_same_bundle_identity_is_asked_again() {
         }
         assert!(!grants.holds(&owner, &need_for(&code)));
         assert_eq!(
-            storage.load().unwrap().unwrap().grants.len(),
+            rows_in_force(&management).len(),
             1,
             "the original record was lost"
         );

@@ -10,7 +10,9 @@ use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{
     domain_covers, origin_is_public, WallClock, MAX_ALL_SITES_LEVEL,
 };
-use crate::computer_grants::{terminal_apps::is_terminal, AppCode, GrantNeed};
+use crate::computer_grants::{
+    shared_runtimes::is_shared_runtime, terminal_apps::is_terminal, AppCode, GrantNeed,
+};
 
 #[cfg(any(windows, test))]
 use super::publication::HeldPublications;
@@ -105,7 +107,13 @@ impl GrantDemand {
                         }
                         _ => false,
                     }
-                    && row.may_cover(|| is_terminal(bundle, code.as_ref()))
+                    && row.may_cover(|| {
+                        // A yes for the whole computer is about every app that
+                        // runs in a runtime, so it covers one.
+                        is_terminal(bundle, code.as_ref())
+                            || (row.subject != GrantSubject::WholeComputer
+                                && is_shared_runtime(bundle, code.as_ref()))
+                    })
             }
             Self::Takeover => {
                 row.browser_target.is_none() && row.subject == GrantSubject::WholeComputer
@@ -186,10 +194,23 @@ impl GrantUseState {
         }
     }
 
+    /// Read the elapsed clock if the row that stands for this use now has an end.
+    fn refresh_lease(&self, state: &mut GrantState) {
+        let ends = state.stored().as_ref().is_ok_and(|stored| {
+            stored
+                .grants
+                .iter()
+                .any(|row| row.id == self.row.id && row.expires_at_ms.is_some())
+        });
+        if ends {
+            state.websites.refresh(&self.store);
+        }
+    }
+
     fn usable(&self, state: &GrantState, row: &AgentGrant, now: u64) -> bool {
         let issuance = state.websites.issuance(row);
-        (!row.temporary_website() || issuance.is_some())
-            && self.same_issuance(issuance)
+        (row.expires_at_ms.is_none() || issuance.is_some())
+            && (row.browser_target.is_none() || self.same_issuance(issuance))
             && self.store.usable_row(row, now)
     }
 }
@@ -208,7 +229,7 @@ impl GrantUse {
     }
 
     pub fn is_live(&self) -> bool {
-        self.confirmed_row(|_, _| ()).is_ok()
+        self.confirmed_row(|_, _, _| ()).is_ok()
     }
 
     /// The full check for a launch: the current row that still covers the
@@ -223,23 +244,30 @@ impl GrantUse {
         if self.inner.row.temporary_website() {
             return Err(GrantLapse::Ended);
         }
-        self.confirmed_row(|store, state| store.state.publication(state))
-            .map(|(row, publication)| LaunchRowProof { row, publication })
+        self.confirmed_row(|store, state, row| {
+            (
+                store.state.publication(state),
+                state.websites.issuance(row).cloned(),
+            )
+        })
+        .map(|(row, (publication, lease))| LaunchRowProof {
+            row,
+            publication,
+            lease,
+        })
     }
 
     /// `under_state` runs while the confirmed row is still the stored one.
     fn confirmed_row<T>(
         &self,
-        under_state: impl Fn(&AgentGrants, &MutexGuard<'_, GrantState>) -> T,
+        under_state: impl Fn(&AgentGrants, &MutexGuard<'_, GrantState>, &AgentGrant) -> T,
     ) -> Result<(AgentGrant, T), GrantLapse> {
         let store = &self.inner.store;
         loop {
             let current = {
                 let mut state = store.state.lock();
                 let now = store.now_ms();
-                if self.inner.issuance.is_some() {
-                    state.websites.refresh(store);
-                }
+                self.inner.refresh_lease(&mut state);
                 state.counting().and_then(|mut rows| {
                     rows.find(|row| {
                         row.id == self.inner.row.id
@@ -260,9 +288,7 @@ impl GrantUse {
             }
             let mut state = store.state.lock();
             let now = store.now_ms();
-            if self.inner.issuance.is_some() {
-                state.websites.refresh(store);
-            }
+            self.inner.refresh_lease(&mut state);
             let unchanged = state
                 .counting()
                 .ok_or(GrantLapse::Ended)?
@@ -271,7 +297,10 @@ impl GrantUse {
                 return self
                     .inner
                     .usable(&state, &current, now)
-                    .then(|| (current, under_state(store, &state)))
+                    .then(|| {
+                        let seen = under_state(store, &state, &current);
+                        (current, seen)
+                    })
                     .ok_or(GrantLapse::Ended);
             }
         }
@@ -287,27 +316,24 @@ impl GrantUse {
             // Keep the existing recheck while an action is active. A temporary
             // website use wakes when its elapsed lease ends, so a wall clock
             // set forward can neither end it early nor make this loop spin.
-            // Other uses wake at their row's wall expiry.
+            // Other uses wake at the first end of their current row, on the wall
+            // clock or the elapsed one.
+            let store = &self.inner.store;
             let remaining = match &self.inner.issuance {
-                Some(deadline) => self.inner.store.website_remaining_ms(deadline),
-                None => self
-                    .inner
-                    .store
-                    .state
-                    .lock()
-                    .stored()
-                    .as_ref()
-                    .ok()
-                    .and_then(|state| {
-                        state
-                            .grants
-                            .iter()
-                            .find(|row| {
-                                row.id == self.inner.row.id && row.holder == self.inner.row.holder
-                            })
-                            .and_then(|row| row.expires_at_ms)
-                    })
-                    .map_or(1000, |end| end.saturating_sub(self.inner.store.now_ms())),
+                Some(deadline) => store.website_remaining_ms(deadline),
+                None => {
+                    let state = store.state.lock();
+                    let row = state.stored().as_ref().ok().and_then(|stored| {
+                        stored.grants.iter().find(|row| {
+                            row.id == self.inner.row.id && row.holder == self.inner.row.holder
+                        })
+                    });
+                    let wall = row
+                        .and_then(|row| row.expires_at_ms)
+                        .map_or(1000, |end| end.saturating_sub(store.now_ms()));
+                    row.and_then(|row| state.websites.issuance(row))
+                        .map_or(wall, |lease| wall.min(store.website_remaining_ms(lease)))
+                }
             };
             tokio::select! {
                 _ = changed.changed() => {},
@@ -334,6 +360,8 @@ impl GrantUse {
 pub(crate) struct LaunchRowProof {
     row: AgentGrant,
     publication: u64,
+    /// The elapsed end of a row that has one.
+    lease: Option<Arc<super::WebsiteDeadline>>,
 }
 
 #[cfg(any(windows, test))]
@@ -372,7 +400,7 @@ impl GrantUse {
             .then_some(Some(publications))
     }
 
-    /// Whether every proved row is still unexpired by its store's clock and its
+    /// Whether every proved row is still unexpired by its store's clocks and its
     /// agent still exists. The last grant check before a launch's irreversible
     /// step.
     pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
@@ -380,6 +408,10 @@ impl GrantUse {
             && uses.iter().zip(proven).all(|(grant, proof)| {
                 let store = &grant.inner.store;
                 store.usable_row(&proof.row, store.now_ms())
+                    && proof
+                        .lease
+                        .as_ref()
+                        .is_none_or(|lease| store.lies_ahead(lease))
             })
     }
 }
@@ -609,7 +641,12 @@ impl AgentGrants {
                 eligible(row) && self.usable_row(row, self.now_ms()) && demand.covers(row)
             })
             .max_by(|(left, _), (right, _)| compare_specificity(left, right))
-            .map(|(row, issuance)| (row, issuance, None))
+            .map(|(row, issuance)| {
+                // Only a website use stays tied to its issuance. One of an app
+                // follows its row, so a new yes during the call carries it on.
+                let issuance = issuance.filter(|_| row.browser_target.is_some());
+                (row, issuance, None)
+            })
     }
 }
 

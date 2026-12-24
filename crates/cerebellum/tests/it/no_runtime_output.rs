@@ -44,6 +44,16 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "an unknown top-level flag points at `--help` on the next stderr line",
     ),
     (
+        "crates/cerebellum-ability-pim/src/main.rs",
+        "println!(\"{version}\");",
+        "`--version` answers before the reader serves, for the release checking the finished program",
+    ),
+    (
+        "crates/cerebellum-ability-fda/src/main.rs",
+        "println!(\"{version}\");",
+        "`--version` answers before the reader serves, for the release checking the finished program",
+    ),
+    (
         "crates/cerebellum-native-host/src/main.rs",
         "println!(\"{version}{suffix}\");",
         "exact `--version` answers before the relay starts, for setup checking the installed binary",

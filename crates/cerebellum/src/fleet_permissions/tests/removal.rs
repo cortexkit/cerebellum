@@ -174,6 +174,31 @@ async fn a_running_action_ends_when_a_removal_arrives() {
     assert!(!used.is_live());
 }
 
+/// A shared permission has no end and is only for websites, so nothing that ends
+/// a permission by a clock touches it. A removal does, up to the last check
+/// before a browser starts.
+#[tokio::test]
+async fn a_start_under_a_shared_permission_ends_with_its_removal_and_not_with_a_clock() {
+    use crate::agent_grants::GrantUse;
+    let desk = desk_with(&[1]).await;
+    let used = desk
+        .grants
+        .authorize(&cedar(), browse(SITE, COMPOSE))
+        .unwrap();
+    let uses = [used];
+    for wall in [NOW, 0, NOW + 400 * DAY] {
+        desk.clock.set_ms_for_test(wall);
+        assert!(desk.allows(SITE, COMPOSE), "{wall}");
+        let proven = [uses[0].prove_for_launch().unwrap()];
+        assert!(GrantUse::admit_proven(&uses, &proven).is_some(), "{wall}");
+        assert!(GrantUse::proven_rows_unexpired(&uses, &proven), "{wall}");
+    }
+    let proven = [uses[0].prove_for_launch().unwrap()];
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(GrantUse::admit_proven(&uses, &proven).is_none());
+    assert!(uses[0].prove_for_launch().is_err());
+}
+
 #[tokio::test]
 async fn a_fonso_that_gives_up_its_access_loses_the_shared_one_here_only() {
     use crate::browser_standing_grants::RevokeTarget;
