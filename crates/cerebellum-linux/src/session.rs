@@ -558,6 +558,17 @@ async fn resolve_bound_on(
     ))
 }
 
+/// The present environment of this user's systemd manager, or `None` when it
+/// can't be reached or doesn't answer as expected. The caller bounds the wait.
+pub async fn user_manager_environment() -> Option<Environment> {
+    // SAFETY: geteuid has no arguments and returns the caller's effective uid.
+    let uid = unsafe { libc::geteuid() };
+    let user = connect(&format!("unix:path=/run/user/{uid}/bus"))
+        .await
+        .ok()?;
+    manager_environment(Some(&user)).await.ok().flatten()
+}
+
 async fn manager_environment(
     user: Option<&Connection>,
 ) -> Result<Option<Environment>, SessionRefusal> {
@@ -746,6 +757,28 @@ mod tests {
                     "GetAddress from {sender:?}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_manager_environment_with_a_malformed_or_repeated_entry_is_refused() {
+        for entries in [
+            vec!["DISPLAY=:42", "broken"],
+            vec!["DISPLAY=:1", "DISPLAY=:2"],
+        ] {
+            let (connection, mut fixture) = ReplyFixture::new().await;
+            let discovery = manager_environment(Some(&connection));
+            let answer = async {
+                reply_owner(&mut fixture, SYSTEMD, DAEMON, SERVICE).await;
+                let request = fixture.request(SERVICE, "Get").await;
+                fixture.reply(
+                    Message::method_return(&request.header())
+                        .sender(SERVICE)
+                        .build(&zbus::Variant::from(entries))
+                        .unwrap(),
+                );
+            };
+            assert_eq!(tokio::join!(discovery, answer).0, Err(NoSupportedSession));
         }
     }
 

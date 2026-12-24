@@ -763,8 +763,10 @@ fn browser_identity(path: &Path) -> Result<String, String> {
         // The production function itself, not a copy of it. Two mirrors of launch
         // inputs have drifted before, and the second made this very walk measure a
         // browser with no display -- a process the real launch never runs.
+        let screen = cerebellum::browser_launch_service::BrowserScreen::read(None)
+            .ok_or("no desktop that this account can open")?;
         let environment =
-            cerebellum::browser_launch_service::browser_launch_environment(&probe_profile);
+            cerebellum::browser_launch_service::browser_launch_environment(&probe_profile, &screen);
         let result = (|| {
             let final_image = configured_terminal_image(path, &arguments, &environment)?;
             let digest = sha256_file(&final_image).map_err(|error| {

@@ -238,6 +238,7 @@ const TEXTS: &[(&str, &str)] = &[
     ("profile_storage_unavailable", PROFILE_UNAVAILABLE),
     ("custody_locks_unavailable", PROFILE_UNAVAILABLE),
     ("profile_startup_indeterminate", "The browser didn't get ready, and it isn't known why. Its profile may be open in another Chrome window. Call status. If no browser is running, call launch once more. If that fails too, tell the person."),
+    ("child_exit", "Its profile may be open in another Chrome window. Call status. If no browser is running, call launch once more. If that fails too, tell the person."),
     ("durable_state_at_risk", "The browser session ended, but it couldn't be confirmed that its logins and settings were saved. Tell the person. A new session may ask them to sign in again."),
     ("profile_grant_required", "This session may not use the Fonso browser's saved profile, so the browser wasn't started. Repeating the call won't help. Pass this step back to the agent that started you, or tell the person."),
     ("profile_registry_untrusted_root", PROFILE_UNAVAILABLE),
@@ -371,9 +372,13 @@ pub(crate) fn text(object: &Map<String, Value>) -> Option<String> {
     {
         return Some(NOT_SENT_IN_TIME.into());
     }
+    // A browser that didn't get ready names how its start ended in `cause`.
+    let startup_cause = outcome
+        .filter(|outcome| *outcome == "profile_startup_indeterminate")
+        .and_then(|_| of(object, "cause"));
     reasons
         .into_iter()
-        .chain([outcome])
+        .chain([startup_cause, outcome])
         .flatten()
         .find_map(for_code)
         .map(str::to_owned)

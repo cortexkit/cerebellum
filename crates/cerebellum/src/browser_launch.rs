@@ -1642,6 +1642,19 @@ fn map_linux_process_control_error(
 #[cfg(target_os = "linux")]
 impl HandshakeProcess for cerebellum_linux::ReleasedChild {
     fn observe_exit(&mut self) -> Option<ChildExitStatus> {
+        // Only the wait status shows that a browser ended by itself: until
+        // this process reaps it, `/proc` still lists it with its start time.
+        match self.ended() {
+            Ok(None) => return None,
+            Ok(Some(cerebellum_linux::DesktopExit::Code(code))) => {
+                return Some(ChildExitStatus::Code(code))
+            }
+            Ok(Some(cerebellum_linux::DesktopExit::Signal(_))) => {
+                return Some(ChildExitStatus::Signaled)
+            }
+            // The child can't be waited for, so compare its generation.
+            Err(_) => {}
+        }
         // Anything but an exact match reads as exited, as it did before the
         // generation carried a boot ID: this handle only reports, it never
         // signals on that answer.
