@@ -234,6 +234,14 @@ This includes a Fonso's own shell commands, which run as you. On Windows and Lin
 
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If the app takes longer, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
+**Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
+
+- **Proxy:** on macOS and Windows it uses the system's setting. On Linux it uses the variables `https_proxy`, `http_proxy`, `all_proxy` and `no_proxy` of your user session. It can't read the proxy setting of GNOME or KDE.
+- **Certificates:** it accepts the ones that Chrome accepts on this computer. On macOS and Windows those are in the system's list, on Linux in your account's own list (`~/.pki/nssdb`).
+- **Approvals:** if the proxy runs on this computer or has an address in your private network, Chrome names only that address, never the website's. So nobody can tell that a site is on the public internet, and an approval for all public sites doesn't count there: each site needs its own.
+
+Whoever opens encrypted connections on your network can read what the Fonso's browser sends and gets, sign-ins included, as with your own browser.
+
 **A power cut on Windows.** Windows doesn't confirm that a new folder has reached the disk. If the power fails within seconds of your very first approval, that approval can be gone afterwards, and you're asked again.
 
 **Mouse takeover on Linux (X11).** If another program has taken hold of the mouse, a click can reach that program instead of the app, and in rare cases a mouse button can stay pressed. The Fonso is then usually told that the result is unknown and reads the screen again before it tries anything else. If a button seems stuck, click it once yourself.

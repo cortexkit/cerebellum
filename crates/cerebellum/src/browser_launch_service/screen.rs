@@ -46,7 +46,7 @@ const STEP_LIMIT: Duration = Duration::from_secs(1);
 /// The variables that name a screen and how to reach it. They belong together:
 /// an `XAUTHORITY` of one session doesn't open the `DISPLAY` of another.
 ///
-/// This must remain an allowlist. Inheriting either environment, or trying to
+/// This and `PROXY_VARIABLES` must remain allowlists. Inheriting either environment, or trying to
 /// deny known injection variables, could pass `LD_PRELOAD` (or a new equivalent)
 /// and make the attested executable's behaviour externally controlled without
 /// falsifying its recorded image identity.
@@ -55,6 +55,21 @@ const SCREEN_VARIABLES: [&str; 4] = [
     "XAUTHORITY",
     "XDG_RUNTIME_DIR",
     "WAYLAND_DISPLAY",
+];
+
+/// The variables that name the computer's proxy. The browser would also look into
+/// a desktop's own proxy setting, but only if it knows which desktop it runs on,
+/// and it reads that setting from the folder that `XDG_CONFIG_HOME` moves away.
+/// So on a company network these variables are its only way to the internet.
+const PROXY_VARIABLES: [&str; 8] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
 ];
 
 /// The refusal for a computer without a screen that a browser could use.
@@ -70,12 +85,13 @@ pub(super) fn no_desktop_refusal() -> Value {
 type Variables = Vec<(OsString, OsString)>;
 
 /// The display server this account could open and the browser must use, with the
-/// variables that lead to it, all from one environment.
+/// variables that lead to it, all from one environment, and the computer's proxy.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserScreen {
     argument: &'static str,
     variables: Variables,
+    proxy: Variables,
 }
 
 impl BrowserScreen {
@@ -105,15 +121,26 @@ impl BrowserScreen {
         own: impl IntoIterator<Item = (OsString, OsString)>,
         rule: &Rule<'_>,
     ) -> Option<Self> {
-        let own = screen_variables(own);
-        within_limit(call_deadline, |deadline| async move {
+        let own: Variables = own.into_iter().collect();
+        let screen = named(&SCREEN_VARIABLES, own.clone());
+        // This process's own proxy comes first, because every other CortexKit
+        // program uses that one, too. Variables of two environments are never
+        // mixed: a `no_proxy` belongs to the proxy beside it.
+        let mut proxy = named(&PROXY_VARIABLES, own);
+        let managers_proxy = &mut proxy;
+        let found = within_limit(call_deadline, |deadline| async move {
             let manager = timeout_at(deadline, manager).await.ok()??;
-            let manager = manager
+            let manager: Variables = manager
                 .into_iter()
-                .map(|(name, value)| (name.into(), value.into()));
-            Self::open(deadline, screen_variables(manager), rule).await
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect();
+            if managers_proxy.is_empty() {
+                *managers_proxy = named(&PROXY_VARIABLES, manager.clone());
+            }
+            Self::open(deadline, named(&SCREEN_VARIABLES, manager), rule).await
         })
-        .or_else(|| within_limit(call_deadline, |deadline| Self::open(deadline, own, rule)))
+        .or_else(|| within_limit(call_deadline, |deadline| Self::open(deadline, screen, rule)))?;
+        Some(Self { proxy, ..found })
     }
 
     /// The X11 server of this environment if it lets this account in, or else
@@ -141,6 +168,7 @@ impl BrowserScreen {
         Some(Self {
             argument,
             variables,
+            proxy: vec![],
         })
     }
 
@@ -149,16 +177,18 @@ impl BrowserScreen {
         Self {
             argument: "--ozone-platform=x11",
             variables: vec![("DISPLAY".into(), ":77".into())],
+            proxy: vec![],
         }
     }
 }
 
-fn screen_variables(environment: impl IntoIterator<Item = (OsString, OsString)>) -> Variables {
+/// Those of `names` that `environment` has.
+fn named(names: &[&str], environment: Variables) -> Variables {
     let mut environment = environment
         .into_iter()
         .collect::<std::collections::HashMap<_, _>>();
-    SCREEN_VARIABLES
-        .into_iter()
+    names
+        .iter()
         .filter_map(|name| environment.remove_entry(OsStr::new(name)))
         .collect()
 }
@@ -255,6 +285,7 @@ pub fn browser_launch_environment(
         profile_directory.join("config").into_os_string(),
     )];
     environment.extend(screen.variables.iter().cloned());
+    environment.extend(screen.proxy.iter().cloned());
     environment.extend(std::env::var_os("HOME").map(|home| (OsString::from("HOME"), home)));
     environment
 }
