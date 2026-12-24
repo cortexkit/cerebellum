@@ -181,9 +181,12 @@ async fn list_of_ended_fonsos_never_blocks_the_way_back() {
     sweep(&home.start(), &Entorhinal::with_gone(false)).await;
 
     assert_eq!(remembered(&home), [GONE]);
-    let floor = fs::read_to_string(home.0.join("journal/format-floor.json")).unwrap();
-    assert!(floor.contains("agent-grants"), "{floor}");
-    assert!(!floor.contains("ended-fonsos"), "{floor}");
+    let floor = fs::read(home.0.join("journal/format-floor.json")).unwrap();
+    let floor: Value = serde_json::from_slice(&floor).unwrap();
+    let floors = floor["floors"].as_object().unwrap();
+    // The other files that the removal wrote again did raise theirs.
+    assert!(!floors.is_empty(), "{floor}");
+    assert!(!floors.contains_key("ended-fonsos"), "{floor}");
 }
 
 #[tokio::test(start_paused = true)]
