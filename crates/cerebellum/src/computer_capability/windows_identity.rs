@@ -3,6 +3,7 @@ use super::{
     target_resolution::names_in_part,
     windows_identity_card::{
         package_card_name, package_provenance, program_card_name, program_provenance,
+        publisher_by_machine_root,
     },
 };
 use crate::computer_grants::{
@@ -374,11 +375,19 @@ pub(crate) fn provenance(identity: &LiveIdentity) -> AppProvenance {
             package.signature_kind == SIGNATURE_KIND_SYSTEM,
         );
     }
-    program_provenance(
+    let shown = program_provenance(
         &identity.principal,
         Some(&identity.image_path.to_string_lossy()),
         identity.session_writable,
-    )
+    );
+    known_publisher(shown, &identity.principal)
+}
+
+/// [`publisher_by_machine_root`] with this computer's root certificates. When
+/// they can't be read, the publisher is unknown.
+pub(super) fn known_publisher(shown: AppProvenance, principal: &Principal) -> AppProvenance {
+    let roots = cerebellum_windows::machine_root_certificates().unwrap_or_default();
+    publisher_by_machine_root(shown, principal, &roots)
 }
 
 /// Whether a program with this identity satisfies a stored requirement. One whose
@@ -505,6 +514,7 @@ pub(crate) fn app_identity(identity: &LiveIdentity) -> Result<AppIdentity, AppId
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
 
     fn fixture(pid: u32, root: u8, original: &str, display: &str) -> RunningIdentity {
         RunningIdentity {
@@ -701,6 +711,24 @@ mod tests {
         assert!(blocked(&shell));
         assert!(!runs_operator_program(&shell));
         assert!(!is_operator_app(std::process::id()));
+    }
+
+    #[test]
+    fn windows_the_publisher_of_a_program_that_windows_signed_is_known() {
+        let roots = cerebellum_windows::machine_root_certificates().unwrap();
+        assert!(!roots.is_empty());
+        let mut windows = fixture(10, 1, "app.exe", "App").identity;
+        let Principal::Signed { root, .. } = &mut windows.principal else {
+            unreachable!()
+        };
+        *root = Sha256::digest(&roots[0]).into();
+        assert_eq!(
+            provenance(&windows).publisher.as_deref(),
+            Some("Publisher, CortexKit")
+        );
+        // The fixture's own root is in no store.
+        let forged = fixture(11, 1, "app.exe", "App").identity;
+        assert_eq!(provenance(&forged).publisher, None);
     }
 
     #[test]

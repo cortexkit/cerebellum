@@ -2,6 +2,7 @@ use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value
 use crate::computer_capability::{
     fronting::Fronting,
     target_resolution::names_in_part,
+    windows_identity::known_publisher,
     windows_identity_card::{program_card_name, program_provenance},
 };
 use crate::computer_grants::AppProvenance;
@@ -375,7 +376,8 @@ pub(super) fn provenance(app: &InstalledApp) -> Option<AppProvenance> {
         .windows_entry
         .as_ref()
         .is_some_and(|entry| entry.session_writable());
-    Some(program_provenance(&principal, None, files_can_change))
+    let shown = program_provenance(&principal, None, files_can_change);
+    Some(known_publisher(shown, &principal))
 }
 
 /// `app.name` is the title of a shortcut, which any program of the person's
@@ -553,7 +555,10 @@ mod tests {
         shortcut.bundle_identity = signed.to_string();
         assert_eq!(
             provenance(&shortcut),
-            Some(program_provenance(&signed, Some(r"C:\editor.exe"), false))
+            Some(known_publisher(
+                program_provenance(&signed, Some(r"C:\editor.exe"), false),
+                &signed
+            ))
         );
         shortcut.bundle_identity = "no Windows identity".into();
         assert_eq!(provenance(&shortcut), None);

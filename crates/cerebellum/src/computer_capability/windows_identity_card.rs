@@ -18,6 +18,7 @@ use cerebellum_ability::label::{
     MAX_APP_NAME_BYTES,
 };
 use cerebellum_computer::platform::windows_principal::{shared_runtime, Principal};
+use sha2::{Digest, Sha256};
 
 /// A signer's name on the card, which leaves room for the longest words behind
 /// it within [`MAX_APP_NAME_BYTES`].
@@ -148,6 +149,25 @@ pub(crate) fn program_provenance(
             .and_then(|name| fact(&name, MAX_SIGNER_BYTES)),
         identifier,
     }
+}
+
+/// `shown` without its publisher, unless one of `machine_roots` stands behind the
+/// signature. Windows also trusts root certificates that the account itself
+/// added, so any program of the person can sign itself with a well-known name.
+pub(crate) fn publisher_by_machine_root(
+    mut shown: AppProvenance,
+    principal: &Principal,
+    machine_roots: &[Vec<u8>],
+) -> AppProvenance {
+    if let Principal::Signed { root, .. } = principal {
+        if !machine_roots
+            .iter()
+            .any(|der| Sha256::digest(der)[..] == root[..])
+        {
+            shown.publisher = None;
+        }
+    }
+    shown
 }
 
 #[cfg(test)]
@@ -321,6 +341,28 @@ mod tests {
             program_shown(&signed("Oracle", "", "javaw.exe"), path, false),
             ["Oracle", path]
         );
+    }
+
+    #[test]
+    fn a_publisher_is_shown_only_when_the_computer_trusts_the_root() {
+        let known_root = b"a root certificate".to_vec();
+        let program = Principal::Signed {
+            root: Sha256::digest(&known_root).into(),
+            cn: "Microsoft Windows".into(),
+            organization: "Microsoft Corporation".into(),
+            program: "notepad.exe".into(),
+        };
+        let facts = |roots: &[Vec<u8>]| {
+            let shown = program_provenance(&program, None, false);
+            publisher_by_machine_root(shown, &program, roots).shown("win-fixture")
+        };
+        let app = "any program this publisher signs as notepad.exe";
+        assert_eq!(
+            facts(&[b"another".to_vec(), known_root]),
+            ["Microsoft Windows, Microsoft Corporation", app]
+        );
+        assert_eq!(facts(&[b"another".to_vec()]), ["unknown", app]);
+        assert_eq!(facts(&[]), ["unknown", app]);
     }
 
     #[test]
