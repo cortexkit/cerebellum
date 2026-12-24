@@ -139,7 +139,7 @@ fn plain_address(sender: &str) -> &str {
 
 /// A plain address at example.com or a domain below it.
 fn made_up(address: &str) -> bool {
-    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b".-_+".contains(&byte);
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b".-_+'".contains(&byte);
     let Some((local, domain)) = address.split_once('@') else {
         return false;
     };
@@ -320,7 +320,7 @@ mod tests {
                 assert!(text.ends_with("outside example.com"), "{address}: {text}");
             }
         }
-        assert!(may_send(&good(), &to(&["a@example.com", "b@Sub.Example.com"])).is_ok());
+        assert!(may_send(&good(), &to(&["a@example.com", "o'b@Sub.Example.com"])).is_ok());
     }
 
     #[test]
