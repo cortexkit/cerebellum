@@ -62,8 +62,19 @@ case "$ID" in
     ;;
   debian)
     # Chromium still accepts --load-extension. Launch its sandbox as a normal user.
-    runuser -u ck-browser-ci -- xvfb-run -a python3 "$fixture" load-extension /usr/bin/chromium \
-      "$CK_IMAGE_TEST_TRAILER" "$host" "$daemon" "$PWD/extension"
+    session=(python3 "$fixture" load-extension /usr/bin/chromium
+      "$CK_IMAGE_TEST_TRAILER" "$host" "$daemon" "$PWD/extension")
+    runuser -u ck-browser-ci -- xvfb-run -a "${session[@]}"
+    # The runner's kernel is newer than Debian 12's. Repeat the sessions the way
+    # they run on Debian 12's own kernel, which has no SO_PEERPIDFD.
+    runuser -u ck-browser-ci -- xvfb-run -a env CK_BRIDGE_TEST_NO_PEER_PIDFD=1 "${session[@]}"
+    ;;
+  fedora)
+    session=(python3 "$fixture" cdp /usr/bin/google-chrome-stable
+      "$CK_IMAGE_TEST_TRAILER" "$host" "$daemon" "$PWD/extension")
+    runuser -u ck-browser-ci -- xvfb-run -a "${session[@]}"
+    # RHEL 9 has both an rpm database and a kernel without SO_PEERPIDFD.
+    runuser -u ck-browser-ci -- xvfb-run -a env CK_BRIDGE_TEST_NO_PEER_PIDFD=1 "${session[@]}"
     ;;
   *) echo "Unexpected browser fixture distribution: $ID" >&2; exit 2 ;;
 esac

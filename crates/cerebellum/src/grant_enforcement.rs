@@ -9,6 +9,7 @@ use crate::ability_grants::InvocationGuard;
 #[cfg(any(windows, test))]
 use crate::agent_grants::GrantLapse;
 use crate::agent_grants::{ClassificationUse, GrantUse};
+use crate::computer_grants::once::OnceUse;
 #[cfg(any(windows, test))]
 use crate::computer_grants::process_approval::ProcessApprovalUse;
 use crate::CancelHandle;
@@ -24,6 +25,7 @@ pub(crate) struct CallGrants {
     parent_launch_invocation: Option<Arc<InvocationGuard>>,
     #[cfg(any(windows, test))]
     processes: Mutex<Vec<ProcessApprovalUse>>,
+    once: Mutex<Vec<OnceUse>>,
     changed: tokio::sync::Notify,
 }
 
@@ -81,6 +83,9 @@ impl CallGrants {
             if !processes.iter().all(ProcessApprovalUse::is_live) {
                 return false;
             }
+        }
+        if !self.once.lock().unwrap().iter().all(OnceUse::is_live) {
+            return false;
         }
         let rows = self.rows.lock().unwrap().clone();
         rows.iter().all(TrackedGrant::is_live)
@@ -161,6 +166,17 @@ pub(crate) fn track_process(process: &ProcessApprovalUse) {
     let _ = CALL_GRANTS.try_with(|grants| {
         grants.processes.lock().unwrap().push(process.clone());
         grants.changed.notify_waiters();
+        if let Some(terminal) = crate::TerminalArbiter::current() {
+            terminal.gate.bind_grants(Arc::clone(grants));
+        }
+    });
+}
+
+/// Keep an answer that allows this call only. The dispatch gate asks about it
+/// again before each step.
+pub(crate) fn track_once(once: &OnceUse) {
+    let _ = CALL_GRANTS.try_with(|grants| {
+        grants.once.lock().unwrap().push(once.clone());
         if let Some(terminal) = crate::TerminalArbiter::current() {
             terminal.gate.bind_grants(Arc::clone(grants));
         }

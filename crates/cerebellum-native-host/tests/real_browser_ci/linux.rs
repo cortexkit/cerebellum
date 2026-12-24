@@ -118,7 +118,7 @@ os.execv(sys.argv[3], sys.argv[3:])
 
 fn browser_under_test() -> (&'static Path, LinuxBrowser, &'static str) {
     match std::env::var("CK_IMAGE_TEST_DISTRO").as_deref() {
-        Ok("ubuntu") => (
+        Ok("ubuntu" | "fedora") => (
             Path::new("/opt/google/chrome/chrome"),
             LinuxBrowser::GoogleChrome,
             "google-chrome-stable",
@@ -128,7 +128,7 @@ fn browser_under_test() -> (&'static Path, LinuxBrowser, &'static str) {
             LinuxBrowser::Chromium,
             "chromium",
         ),
-        other => panic!("expected a provisioned Ubuntu or Debian runner, got {other:?}"),
+        other => panic!("expected a provisioned Ubuntu, Debian or Fedora runner, got {other:?}"),
     }
 }
 

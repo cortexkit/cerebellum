@@ -206,6 +206,73 @@ mod macos {
         assert_eq!(fs::read(path).unwrap(), b"keep these bytes");
         assert_eq!(fs::read(other).unwrap(), b"keep these bytes");
     }
+
+    #[test]
+    fn unregister_then_register_restores_the_original_manifest() {
+        let scratch = Scratch::new("unregister");
+        assert_success(&register(scratch.home()));
+        let path = manifest_path(scratch.home());
+        let original = fs::read(&path).unwrap();
+
+        assert_success(&run(scratch.home(), &["--unregister"]));
+        assert!(!path.exists());
+        assert!(path.parent().unwrap().is_dir());
+        assert_success(&run(scratch.home(), &["--unregister"]));
+        assert_success(&register(scratch.home()));
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unregister_removes_both_linux_manifests_without_requiring_the_build_gate() {
+    use std::fs;
+
+    use cerebellum_bridge_protocol::NATIVE_HOST_NAME;
+
+    let scratch = cortexkit_test_support::ScratchDir::new("cknh-unregister");
+    let binary =
+        cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-cerebellum-native-host"));
+    let base = scratch.path().join("chrome-config");
+    let chrome = base.join("google-chrome/NativeMessagingHosts");
+    let chromium = base.join("chromium/NativeMessagingHosts");
+    let name = format!("{NATIVE_HOST_NAME}.json");
+    let contents =
+        serde_json::json!({"name": NATIVE_HOST_NAME, "path": fs::canonicalize(&binary).unwrap()});
+    for directory in [&chrome, &chromium] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join(&name), contents.to_string()).unwrap();
+    }
+
+    let run = || {
+        std::process::Command::new(&binary)
+            .arg("--unregister")
+            .env("HOME", scratch.path().join("home"))
+            .env("XDG_CONFIG_HOME", scratch.path().join("xdg"))
+            .env("CHROME_CONFIG_HOME", &base)
+            .output()
+            .unwrap()
+    };
+    let output = run();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    for directory in [&chrome, &chromium] {
+        assert!(!directory.join(&name).exists());
+        assert!(directory.is_dir());
+    }
+
+    let blocked = chrome.join(&name);
+    fs::create_dir(&blocked).unwrap();
+    fs::write(chromium.join(&name), contents.to_string()).unwrap();
+    let output = run();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(stderr.contains(&format!("{blocked:?}")), "{stderr:?}");
+    assert!(blocked.is_dir());
+    assert!(!chromium.join(&name).exists());
 }
 
 #[cfg(not(target_os = "macos"))]

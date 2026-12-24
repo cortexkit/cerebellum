@@ -753,6 +753,33 @@ async fn late_import_approval_copies_the_selected_browser_and_reports_execution(
     crate::browser::validate_browser_result(crate::management::IMPORT_LOGIN, &reply).unwrap();
 }
 
+/// The person says yes on a card of a Fonso that was deleted while it was open.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_for_a_deleted_fonso_copies_no_sign_in() {
+    for deleted in [false, true] {
+        let planes = app_planes();
+        let service = planes.consent_test.as_ref().unwrap();
+        let call = invoke_plan(&planes, two_browser_plan(&service.root), 13);
+        let answer = async {
+            let card = service.card(1, 1).await;
+            if deleted {
+                planes.deleted_fonsos.agents().insert("test-project");
+            }
+            assert!(service.answer(
+                card.header.corr,
+                ScriptedAnswer::Answered(json!({"decision":"transfer:second"}))
+            ));
+        };
+        let (reply, ()) = tokio::join!(call, answer);
+        let outcome = if deleted { "cancelled" } else { "transferred" };
+        assert_eq!(reply["outcome"], outcome, "{reply}");
+        let cookies = service.root.join("managed/profile/Default/Cookies");
+        assert_eq!(cookies.exists(), !deleted);
+        crate::browser::validate_browser_result(crate::management::IMPORT_LOGIN, &reply).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn new_import_endings_pass_result_schema_enforcement() {

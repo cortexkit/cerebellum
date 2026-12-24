@@ -70,8 +70,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",
+        "eprintln!(\"ck-cerebellum-native-host --unregister: {reason}\");",
+        "exact `--unregister` reports each failed removal before the relay starts",
+    ),
+    (
+        "crates/cerebellum-native-host/src/main.rs",
         "eprintln!(\"native messaging registration is unavailable on this platform\");",
-        "exact `--register` on a platform without registration says so instead of starting the relay",
+        "registration commands on an unsupported platform say so instead of starting the relay",
     ),
     (
         "crates/cerebellum-native-host/src/main.rs",

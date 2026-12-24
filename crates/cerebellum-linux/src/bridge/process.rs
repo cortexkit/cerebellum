@@ -52,6 +52,16 @@ impl PidFd {
         Ok(pidfd)
     }
 
+    /// `None` only when the kernel has no `SO_PEERPIDFD`, which came with Linux
+    /// 6.5. Every other failure stays an error, so that it can't lead a caller
+    /// to its weaker check for older kernels.
+    pub fn read_optional_peer(reading: io::Result<Self>) -> io::Result<Option<Self>> {
+        match reading {
+            Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
+            reading => reading.map(Some),
+        }
+    }
+
     /// The `Pid:` field as reported by fdinfo, including `-1` or `0`.
     pub fn read_pid(&self) -> io::Result<Option<i32>> {
         self.read_pid_with(|fd| fs::read_to_string(format!("/proc/self/fdinfo/{fd}")))
@@ -191,6 +201,32 @@ fn parse_stat(raw: &[u8]) -> Option<ProcessStat> {
     })
 }
 
+/// The time since boot in clock ticks, rounded down: the clock and the unit in
+/// which `/proc/<pid>/stat` reports when a process started.
+pub fn read_boot_ticks() -> io::Result<u64> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: now is writable for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sysconf reads a process-global kernel configuration value.
+    let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    boot_ticks(&now, ticks_per_second).ok_or_else(|| invalid("invalid boot-time clock reading"))
+}
+
+fn boot_ticks(now: &libc::timespec, ticks_per_second: libc::c_long) -> Option<u64> {
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanoseconds = u64::try_from(now.tv_nsec).ok()?;
+    let ticks_per_second = u64::try_from(ticks_per_second).ok()?;
+    let tick = 1_000_000_000u64.checked_div(ticks_per_second)?;
+    seconds
+        .checked_mul(ticks_per_second)?
+        .checked_add(nanoseconds.checked_div(tick)?)
+}
+
 fn exe_path(pid: u32) -> PathBuf {
     format!("/proc/{pid}/exe").into()
 }
@@ -296,6 +332,30 @@ mod tests {
         assert_eq!(
             ProcessStat::read(pid).unwrap().parent_pid,
             read_parent_pid()
+        );
+    }
+
+    #[test]
+    fn boot_ticks_use_the_unit_and_the_clock_of_process_start_times() {
+        let time = |tv_sec, tv_nsec| libc::timespec { tv_sec, tv_nsec };
+        assert_eq!(boot_ticks(&time(12, 349_999_999), 100), Some(1234));
+        assert_eq!(boot_ticks(&time(12, 350_000_000), 100), Some(1235));
+        assert_eq!(boot_ticks(&time(12, 0), 0), None);
+        assert_eq!(boot_ticks(&time(12, 0), -1), None);
+
+        let before = read_boot_ticks().unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let started = ProcessStat::read(child.id());
+        let after = read_boot_ticks().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let started = started.unwrap().start_ticks;
+        assert!(
+            (before..=after).contains(&started),
+            "{before} {started} {after}"
         );
     }
 

@@ -11,6 +11,7 @@ fn print_usage() {
         "Usage: ck-cerebellum-native-host [option]\n",
         "  (no option)  Run the native-messaging relay; Chrome starts this program, not people.\n",
         "  --register   Register this program with Chrome for the current user and exit.\n",
+        "  --unregister Remove this program's entry from Chrome for the current user and exit.\n",
         "  --version    Print the version and exit.\n",
         "  --help, -h   Print this usage and exit."
     );
@@ -56,7 +57,7 @@ fn main() -> ExitCode {
             print_usage();
             return ExitCode::SUCCESS;
         }
-        Some(first) if first == "--version" || first == "--register" => {
+        Some(first) if first == "--version" || first == "--register" || first == "--unregister" => {
             if wants_help(&args[1..]) {
                 print_usage();
                 return ExitCode::SUCCESS;
@@ -66,14 +67,26 @@ fn main() -> ExitCode {
                     print_version();
                     return ExitCode::SUCCESS;
                 }
-                if let Err(reason) = cerebellum_native_host::check_build_gate() {
-                    eprintln!("{reason}");
-                    return ExitCode::from(2);
+                if first == "--register" {
+                    if let Err(reason) = cerebellum_native_host::check_build_gate() {
+                        eprintln!("{reason}");
+                        return ExitCode::from(2);
+                    }
                 }
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 {
-                    return match cerebellum_native_host::registration::register_running_executable()
-                    {
+                    use cerebellum_native_host::registration;
+
+                    if first == "--unregister" {
+                        let Err(reasons) = registration::unregister_running_executable() else {
+                            return ExitCode::SUCCESS;
+                        };
+                        for reason in reasons {
+                            eprintln!("ck-cerebellum-native-host --unregister: {reason}");
+                        }
+                        return ExitCode::FAILURE;
+                    }
+                    return match registration::register_running_executable() {
                         Ok(_) => ExitCode::SUCCESS,
                         Err(reason) => {
                             eprintln!("ck-cerebellum-native-host --register: {reason}");

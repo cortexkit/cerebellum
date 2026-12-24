@@ -1,7 +1,8 @@
 //! Which bridge peers this program accepts, and for how long.
 //!
-//! Every new peer's program is checked against the newest key list on this
-//! computer. While a peer is connected, the list is read again about once a
+//! A program without a root key accepts the one key that it carries, and none of
+//! the following applies to it. With a root key, every new peer's program is
+//! checked against the newest key list on this computer. While a peer is connected, the list is read again about once a
 //! minute, and all open peers are checked again whenever a newer list turns up,
 //! whichever peer or recheck found it. Nothing here fetches a list.
 //!
@@ -16,7 +17,7 @@
 //! itself exchanges nothing at regular intervals that they could use instead.
 
 use crate::peer_trailer_v2::{self, KeyId, LookupRefusal, PeerRole, VerifyError};
-use crate::trust_root;
+use crate::trust_root::{self, KeySource};
 use cortexkit_trust::{
     FileStore, KeyListState, RefusalKind, Reloaded, TrustError, TrustRoot, VerifiedKeyList,
 };
@@ -70,7 +71,7 @@ pub struct PeerTrust(Arc<Shared>);
 type Folder = Box<dyn Fn() -> io::Result<PathBuf> + Send + Sync>;
 
 struct Shared {
-    root: Option<TrustRoot>,
+    source: KeySource,
     bundled: &'static [&'static [u8]],
     data_dir: Folder,
     #[cfg(any(target_os = "linux", windows))]
@@ -120,11 +121,12 @@ enum Reading {
 }
 
 impl PeerTrust {
-    /// The trust of this build: its root key, the key list in the CortexKit data
-    /// folder, and peers that run from the install folder. `enter_thread` runs first on every thread started here.
+    /// The trust of this build: its built-in key, or its root key and the key list
+    /// in the CortexKit data folder, and peers that run from the install folder.
+    /// `enter_thread` runs first on every thread started here.
     pub fn for_build(enter_thread: fn()) -> Self {
         Self::new(
-            trust_root::bridge_root(),
+            trust_root::key_source(),
             #[cfg(not(feature = "bridge-test-identities"))]
             BUNDLED_LISTS,
             #[cfg(feature = "bridge-test-identities")]
@@ -138,7 +140,7 @@ impl PeerTrust {
     }
 
     fn new(
-        root: Option<TrustRoot>,
+        source: KeySource,
         bundled: &'static [&'static [u8]],
         data_dir: Folder,
         #[cfg(any(target_os = "linux", windows))] install_folder: Folder,
@@ -146,7 +148,7 @@ impl PeerTrust {
         enter_thread: fn(),
     ) -> Self {
         Self(Arc::new(Shared {
-            root,
+            source,
             bundled,
             data_dir,
             #[cfg(any(target_os = "linux", windows))]
@@ -168,7 +170,7 @@ impl PeerTrust {
         interval: Duration,
     ) -> Self {
         Self::new(
-            Some(crate::test_identities::root()),
+            KeySource::List(crate::test_identities::root()),
             &[],
             Box::new(move || Ok(data_dir.clone())),
             #[cfg(any(target_os = "linux", windows))]
@@ -222,11 +224,15 @@ impl PeerTrust {
         // arrived since then and closed the peers that were open at that moment,
         // so look again. Holding `keys` keeps a newer list out until this peer is
         // on the list of peers to close.
+        // A built-in key can't be withdrawn while the program runs.
+        let withdrawable = matches!(self.0.source, KeySource::List(_));
         let keys = lock(&self.0.keys);
-        keys.look_up(&signer)
-            .map_err(peer_trailer_v2::Refusal::from)?;
+        if withdrawable {
+            keys.look_up(&signer)
+                .map_err(peer_trailer_v2::Refusal::from)?;
+        }
         let mut open = lock(&self.0.open);
-        if !open.rechecking {
+        if withdrawable && !open.rechecking {
             let shared = self.0.clone();
             std::thread::Builder::new()
                 .name("bridge-peer-recheck".into())
@@ -261,8 +267,11 @@ impl std::fmt::Debug for PeerTrust {
 }
 
 impl Shared {
-    /// The key list lookup for a new peer.
+    /// The key lookup for a new peer.
     fn look_up(&self, key_id: &KeyId) -> Result<VerifyingKey, LookupRefusal> {
+        if let KeySource::BuiltIn(key) = &self.source {
+            return key.look_up(key_id.as_str());
+        }
         let mut keys = lock(&self.keys);
         let reading = keys.reload(self);
         if !matches!(reading, Reading::Busy) {
@@ -341,7 +350,7 @@ impl Keys {
     /// Read the newest stored list. A list that was already read and is still the
     /// newest costs one small file.
     fn reload(&mut self, shared: &Shared) -> Reading {
-        let Some(root) = &shared.root else {
+        let KeySource::List(root) = &shared.source else {
             return Reading::Unusable;
         };
         let read = match &mut self.state {

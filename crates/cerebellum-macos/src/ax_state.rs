@@ -13,7 +13,7 @@ use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFEqual, CFHash, CFNumber, CFRetained, CFString, CFType,
+    CFArray, CFBoolean, CFEqual, CFHash, CFNull, CFNumber, CFRetained, CFString, CFType,
 };
 
 use crate::ax_focus::leaves_focus_unknown;
@@ -186,6 +186,15 @@ pub struct AxStateLimitsHit {
     pub password_focus: bool,
 }
 
+impl AxStateLimitsHit {
+    /// Keep what one element's reply left open about the focus.
+    fn note_unread_focus(&mut self, values: &CFArray<CFType>) {
+        let (focus, password_focus) = unread_focus(values);
+        self.focus |= focus;
+        self.password_focus |= password_focus;
+    }
+}
+
 /// Why an application could not be read at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxAppStateError {
@@ -329,9 +338,19 @@ fn may_be_password_field(values: &CFArray<CFType>) -> bool {
 
 /// Whether the application gave no answer about whether this element has the
 /// focus, and whether the element is a password field or may be one.
+///
+/// Only yes and no are answers. The system can also put a null in the reply for
+/// an attribute that the element doesn't have, which means the same as the error
+/// for that. Any other value, such as the number 1, doesn't say whether the
+/// element has the focus.
 fn unread_focus(values: &CFArray<CFType>) -> (bool, bool) {
     let unread = values.get(8).is_some_and(|focused| {
-        is_error_marker(&focused) && marked_error(&focused).is_none_or(leaves_focus_unknown)
+        if is_error_marker(&focused) {
+            marked_error(&focused).is_none_or(leaves_focus_unknown)
+        } else {
+            focused.downcast_ref::<CFBoolean>().is_none()
+                && focused.downcast_ref::<CFNull>().is_none()
+        }
     });
     let says_password = |index| string_at(values, index).as_deref() == Some("AXSecureTextField");
     let password = says_password(0) || says_password(1) || may_be_password_field(values);
@@ -483,9 +502,7 @@ impl Reader {
                 .map(CFBoolean::as_bool)
         };
 
-        let (focus, password_focus) = unread_focus(values);
-        self.limits_hit.focus |= focus;
-        self.limits_hit.password_focus |= password_focus;
+        self.limits_hit.note_unread_focus(values);
 
         let (value, value_description) = value_and_description(values);
         // Asked only where there is a value to set, so an element without one
@@ -1074,6 +1091,63 @@ mod tests {
         ] {
             assert_eq!(unread(password, Err(answer)), (false, false), "{answer}");
         }
+    }
+
+    /// The same reply with `focused` for `AXFocused`.
+    fn with_focused(
+        reply: &CFArray<CFType>,
+        focused: CFRetained<CFType>,
+    ) -> CFRetained<CFArray<CFType>> {
+        let mut values: Vec<_> = (0..ATTRIBUTES.len())
+            .map(|index| reply.get(index).unwrap())
+            .collect();
+        values[8] = focused;
+        CFArray::from_retained_objects(&values)
+    }
+
+    #[test]
+    fn only_yes_and_no_answer_whether_a_password_field_has_the_focus() {
+        use objc2_core_foundation::Type;
+
+        let password = reply_with(&[
+            ("AXRole", Ok("AXTextField")),
+            ("AXSubrole", Ok("AXSecureTextField")),
+        ]);
+        let unread = |focused| unread_focus(&with_focused(&password, focused));
+        for number in [0, 1] {
+            assert_eq!(unread(CFNumber::new_i32(number).into()), (true, true));
+        }
+        let text = CFString::from_static_str("true");
+        assert_eq!(unread(text.into()), (true, true));
+        for answer in [true, false] {
+            let answer: &CFType = CFBoolean::new(answer);
+            assert_eq!(unread(answer.retain()), (false, false));
+        }
+        // SAFETY: a constant that Core Foundation sets before any code runs.
+        let null: &CFType = unsafe { objc2_core_foundation::kCFNull }.unwrap();
+        assert_eq!(unread(null.retain()), (false, false));
+    }
+
+    /// One reply after the other, as the read of an application's tree goes.
+    #[test]
+    fn an_unread_focus_of_one_element_stays_noted_after_the_next_ones() {
+        let field = |subrole, focused| {
+            reply_with(&[
+                ("AXRole", Ok("AXTextField")),
+                ("AXSubrole", subrole),
+                ("AXFocused", focused),
+            ])
+        };
+        let (ordinary, password) = (Err(AX_ERROR_NO_VALUE), Ok("AXSecureTextField"));
+        let answered = field(ordinary, Err(AX_ERROR_NO_VALUE));
+        let mut hit = AxStateLimitsHit::default();
+        hit.note_unread_focus(&answered);
+        assert!(!hit.focus && !hit.password_focus);
+        hit.note_unread_focus(&field(ordinary, Err(FAILURE)));
+        assert!(hit.focus && !hit.password_focus);
+        hit.note_unread_focus(&field(password, Err(FAILURE)));
+        hit.note_unread_focus(&answered);
+        assert!(hit.focus && hit.password_focus);
     }
 
     #[test]

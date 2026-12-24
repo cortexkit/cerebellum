@@ -139,9 +139,10 @@ pub enum RegistrationError {
 /// its argument vector from `--remote-debugging-pipe`, `--user-data-dir`,
 /// `--crash-dumps-dir`, `--no-first-run`, `--no-default-browser-check` and
 /// `--no-startup-window`. It passes no
-/// `--proxy-server`, so a launched browser reaches the network directly, and
-/// refusing the arguments that would DISABLE a proxy forbids turning off
-/// something nobody turned on.
+/// `--proxy-server`, so a launched browser reaches the network directly or
+/// through the computer's own proxy, as the person's browser does. Refusing the
+/// arguments that would DISABLE a proxy keeps a launch from going around that
+/// one; it says nothing about a proxy of this module, which doesn't exist.
 ///
 /// WHAT DOES CONSTRAIN BROWSER EGRESS TODAY, so the true model arrives with the
 /// correction: a navigation must use http or https, and its origin must be

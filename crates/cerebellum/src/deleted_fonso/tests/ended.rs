@@ -42,6 +42,17 @@ async fn assert_gets_nothing_new(planes: &Planes, agent: &str) {
     let stamp = abilities.snapshot(agent, &row.ability).unwrap().stamp;
     assert!(abilities.compare_and_write(row, stamp).unwrap().is_none());
     assert!(add_rule(planes, agent, Effect::Allow).await.is_err());
+    // A login that was being filled in when the Fonso was deleted is recorded
+    // only now.
+    let signed_in = &planes.signed_in;
+    let named = signed_in.agents();
+    assert!(signed_in
+        .record(agent, "default", "https://example.org")
+        .is_err());
+    assert!(signed_in
+        .initialize_profile(agent, "default", "new-profile", true)
+        .is_err());
+    assert_eq!(signed_in.agents(), named);
 }
 
 #[tokio::test]
@@ -360,6 +371,22 @@ async fn saved_permissions_of_a_deleted_fonso_allow_nothing_in_a_new_start() {
     sweep(&planes, &Entorhinal::with_gone(false)).await;
     assert_eq!(home.all_of(GONE), Vec::<String>::new());
     assert_eq!(home.all_of(OTHER), others);
+}
+
+/// The two answers contradict each other, and a removal can't be undone.
+#[tokio::test]
+async fn nothing_is_removed_while_the_list_still_has_the_fonso_as_live() {
+    let home = stopped_before_the_removal().await;
+    let saved = home.all_of(GONE);
+    assert!(!saved.is_empty());
+    let planes = home.start();
+    let entorhinal = Entorhinal::with_gone(false);
+    entorhinal.list(vec![replies::page(&[GONE, OTHER], &[], None)]);
+    entorhinal.resolve(Answer::Reply(replies::retired(GONE)));
+    sweep(&planes, &entorhinal).await;
+    assert_eq!(home.all_of(GONE), saved);
+    // It still gets nothing, because both answers may be right a moment later.
+    assert_eq!(allowed(&planes, GONE).await, Vec::<&str>::new());
 }
 
 #[tokio::test]

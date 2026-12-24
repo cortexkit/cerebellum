@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use super::vault::{ClaustrumVault, CookieVault, VaultReachError};
 use crate::browser::fill::{
-    Approval, LoginMaterial, LoginMaterialSource, SecretUseAnswer, SecretUseRequest, SourceFuture,
-    SourceUnavailable,
+    Approval, LoginMaterial, LoginMaterialSource, SecretUseAnswer, SecretUseRefusalReason,
+    SecretUseRequest, SourceFuture, SourceUnavailable,
 };
 
 /// Includes connection, authentication, route opening, and the single reply.
@@ -53,18 +53,18 @@ impl LoginMaterialSource for VaultLoginSource {
         let body = encode_request(request);
         Box::pin(async move {
             if !self.enabled() {
-                return Ok(SecretUseAnswer::Refused);
+                return Ok(SecretUseAnswer::Refused { reason: None });
             }
             tokio::time::timeout(self.deadline, async {
                 let mut route = match self.vault.open().await {
                     Ok(route) => route,
                     Err(error) if unavailable(&error) => return Err(SourceUnavailable),
-                    Err(_) => return Ok(SecretUseAnswer::Refused),
+                    Err(_) => return Ok(SecretUseAnswer::Refused { reason: None }),
                 };
                 match route.call(&body).await {
                     Ok(reply) => Ok(SecretUseAnswer::from_wire(Zeroizing::new(reply))),
                     Err(error) if unavailable(&error) => Err(SourceUnavailable),
-                    Err(_) => Ok(SecretUseAnswer::Refused),
+                    Err(_) => Ok(SecretUseAnswer::Refused { reason: None }),
                 }
                 // Dropping the route closes its connection, also on cancellation.
             })
@@ -136,13 +136,13 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> SecretUseAnswer {
     reader
         .reply()
         .filter(|_| reader.end())
-        .unwrap_or(SecretUseAnswer::Refused)
+        .unwrap_or(SecretUseAnswer::Refused { reason: None })
 }
 
 enum Atom {
     Text(Zeroizing<String>),
     Number(u64),
-    Error,
+    Error(Option<SecretUseRefusalReason>),
 }
 
 struct Reader<'a> {
@@ -302,15 +302,33 @@ impl Reader<'_> {
             "expires_at_ms" => reader.number().map(Atom::Number),
             "error" => {
                 let error = reader.object(|reader, key| match key {
-                    "code" | "class" => reader.text(),
+                    "code" | "class" | "reason" => reader.text(),
                     _ => None,
                 })?;
-                (error.len() == 2).then_some(Atom::Error)
+                if !(2..=3).contains(&error.len()) {
+                    return None;
+                }
+                let find = |name: &str| {
+                    error
+                        .iter()
+                        .find(|(key, _)| key.as_str() == name)
+                        .map(|(_, value)| value.as_str())
+                };
+                if find("code").is_none() || find("class").is_none() {
+                    return None;
+                }
+                // An unknown reason word still refuses, but carries no
+                // explanation this build can vouch for.
+                let reason = find("reason").and_then(SecretUseRefusalReason::from_word);
+                Some(Atom::Error(reason))
             }
             _ => None,
         })?;
         if fields.len() == 1 && fields[0].0.as_str() == "error" {
-            return Some(SecretUseAnswer::Refused);
+            let Atom::Error(reason) = fields.remove(0).1 else {
+                return None;
+            };
+            return Some(SecretUseAnswer::Refused { reason });
         }
         let take = |fields: &mut Vec<(Zeroizing<String>, Atom)>, name: &str| {
             let i = fields.iter().position(|(key, _)| key.as_str() == name)?;
@@ -440,7 +458,10 @@ mod tests {
         assert_eq!(approval.expires_at_ms, 1700000600000);
         let parsed: serde_json::Value = serde_json::from_slice(APPROVAL).unwrap();
         assert_eq!(approval.statement_b64url, parsed["statement_b64url"]);
-        assert!(matches!(reply(ERROR), SecretUseAnswer::Refused));
+        assert!(matches!(
+            reply(ERROR),
+            SecretUseAnswer::Refused { reason: None }
+        ));
         for (code, class) in [
             ("not_found", "permanent"),
             ("limit_exceeded", "context_overflow"),
@@ -456,7 +477,10 @@ mod tests {
             ("future_code", "future_class"),
         ] {
             let result = format!(r#"{{"error":{{"code":"{code}","class":"{class}"}}}}"#);
-            assert!(matches!(reply(result.as_bytes()), SecretUseAnswer::Refused));
+            assert!(matches!(
+                reply(result.as_bytes()),
+                SecretUseAnswer::Refused { reason: None }
+            ));
         }
     }
 
@@ -475,15 +499,130 @@ mod tests {
             br#"{"status":"released","kind":"site_login","username":"u","password":"\q"}"#,
             br#"{"status":"released","kind":"site_login","username":"u","password":"p",}"#,
         ] {
-            assert!(matches!(reply(invalid), SecretUseAnswer::Refused));
+            assert!(matches!(
+                reply(invalid),
+                SecretUseAnswer::Refused { reason: None }
+            ));
         }
         for invalid in [
             br#"{"result":{}} trailing"#.as_slice(),
             br#"{"result":{},"result":{}}"#,
             br#"{"result":{},"extra":"p"}"#,
+            br#"{"result":{"error":{"code":"not_found","class":"permanent","reason":"unknown_name"}},"reason":"unknown_name"}"#,
         ] {
-            assert!(matches!(decode_reply(invalid), SecretUseAnswer::Refused));
+            assert!(matches!(
+                decode_reply(invalid),
+                SecretUseAnswer::Refused { reason: None }
+            ));
         }
+    }
+
+    fn assert_refused_reason(answer: SecretUseAnswer, expected: Option<SecretUseRefusalReason>) {
+        match answer {
+            SecretUseAnswer::Refused { reason } => assert_eq!(reason, expected),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Pre-tag samples: sample vault refusals captured before the vault tagged
+    /// this reply format. Each one is a real refusal for a named reason (or, for
+    /// `another_caller`, for a caller the vault gives no reason to), so the test
+    /// checks our reader against what the vault actually sent, not what we guessed.
+    #[test]
+    fn pretag_reason_samples_decode_with_their_reason_and_another_caller_without_one() {
+        const SAMPLES: &[u8] =
+            include_bytes!("../../tests/vectors/secret-use-v1/reason/samples.json");
+        const SUMS: &str = include_str!("../../tests/vectors/secret-use-v1/reason/SHA256SUMS");
+
+        let listed = SUMS
+            .lines()
+            .find_map(|line| line.strip_suffix("  samples.json"))
+            .expect("SHA256SUMS lists samples.json");
+        assert_eq!(
+            listed,
+            "20cf994b026a171d0527548da00d0ea823bcb573558be508ad3c817a6bb4f45f"
+        );
+        assert_eq!(format!("{:x}", Sha256::digest(SAMPLES)), listed);
+
+        let samples: serde_json::Value = serde_json::from_slice(SAMPLES).unwrap();
+        let samples = samples.as_array().unwrap();
+        assert_eq!(samples.len(), 7);
+        let mut seen = Vec::new();
+        for sample in samples {
+            let caller = sample["caller"].as_str().unwrap();
+            let case = sample["case"].as_str().unwrap();
+            let expected = match (caller, case) {
+                ("reserved:aft" | "reserved:cerebellum", "unknown_name") => {
+                    Some(SecretUseRefusalReason::UnknownName)
+                }
+                ("reserved:aft" | "reserved:cerebellum", "other_destination") => {
+                    Some(SecretUseRefusalReason::OtherDestination)
+                }
+                ("reserved:aft" | "reserved:cerebellum", "no_fonso") => {
+                    Some(SecretUseRefusalReason::NoFonso)
+                }
+                ("reserved:cingulate", "another_caller") => None,
+                other => panic!("unaccounted pre-tag sample: {other:?}"),
+            };
+            let frame = serde_json::to_vec(&sample["response"]).unwrap();
+            assert_refused_reason(SecretUseAnswer::from_wire(Zeroizing::new(frame)), expected);
+            seen.push((caller.to_owned(), case.to_owned()));
+        }
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 7, "all seven pre-tag cases are exercised once");
+    }
+
+    #[test]
+    fn refusal_reason_is_an_optional_third_member_and_unknown_words_mean_no_reason() {
+        for (word, expected) in [
+            ("unknown_name", Some(SecretUseRefusalReason::UnknownName)),
+            (
+                "other_destination",
+                Some(SecretUseRefusalReason::OtherDestination),
+            ),
+            ("no_fonso", Some(SecretUseRefusalReason::NoFonso)),
+        ] {
+            let body = format!(
+                r#"{{"error":{{"code":"not_found","class":"permanent","reason":"{word}"}}}}"#
+            );
+            assert_refused_reason(reply(body.as_bytes()), expected);
+        }
+
+        for without_reason in [
+            // Missing reason: older vaults and callers the vault does not tell.
+            br#"{"error":{"code":"not_found","class":"permanent"}}"#.as_slice(),
+            // A newer vault's unknown word still refuses, never another outcome
+            // and never a guessed reason. Old builds also answer Refused here.
+            br#"{"error":{"code":"not_found","class":"permanent","reason":"future_reason"}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","reason":""}}"#,
+            // Duplicate keys are refused whole, never keeping the first value.
+            br#"{"error":{"code":"not_found","class":"permanent","reason":"unknown_name","reason":"unknown_name"}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","reason":"unknown_name","reason":"other_destination"}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","code":"not_found","reason":"unknown_name"}}"#,
+            // A fourth member in `error`, a different third member, or a
+            // missing `code` or `class` fails the closed shape.
+            br#"{"error":{"code":"not_found","class":"permanent","reason":"unknown_name","extra":"x"}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","extra":"x"}}"#,
+            br#"{"error":{"code":"not_found","reason":"unknown_name"}}"#,
+            br#"{"error":{"class":"permanent","reason":"unknown_name"}}"#,
+            // `reason` must be a text string inside `error` alone.
+            br#"{"error":{"code":"not_found","class":"permanent","reason":null}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","reason":1}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent","reason":["unknown_name"]}}"#,
+            br#"{"error":{"code":"not_found","class":"permanent"},"reason":"unknown_name"}"#,
+            br#"{"status":"released","kind":"site_login","username":"u","password":"p","reason":"unknown_name"}"#,
+            br#"{"status":"approval_required","request_id":"r","statement_b64url":"s","expires_at_ms":1,"reason":"unknown_name"}"#,
+        ] {
+            assert_refused_reason(reply(without_reason), None);
+        }
+
+        assert_refused_reason(
+            reply(
+                br#"{"error":{"reason":"unknown\u005fname","class":"permanent","code":"not_found"}}"#,
+            ),
+            Some(SecretUseRefusalReason::UnknownName),
+        );
     }
 
     #[test]
@@ -580,7 +719,7 @@ mod tests {
             let answer = source.secret_use(&request).await;
             assert_eq!(answer.is_err(), unavailable);
             if let Ok(answer) = answer {
-                assert!(matches!(answer, SecretUseAnswer::Refused));
+                assert!(matches!(answer, SecretUseAnswer::Refused { reason: None }));
             }
             assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
         }

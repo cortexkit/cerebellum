@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cerebellum_bridge_protocol::{EXTENSION_ORIGIN, NATIVE_HOST_NAME};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::browsers::HOST_MANIFEST_LOCATIONS;
 
 #[cfg(windows)]
 mod windows;
+
+#[cfg(test)]
+mod tests;
 
 static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -22,24 +25,14 @@ static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// On Linux, returns the Google Chrome manifest path after writing both manifests.
 pub fn register_running_executable() -> Result<PathBuf, String> {
     #[cfg(target_os = "linux")]
-    let base = linux_config_base()?;
+    let [chrome, chromium] = linux_manifest_directories()?;
     #[cfg(not(any(target_os = "linux", windows)))]
     let home = std::env::var_os("HOME").ok_or_else(|| "HOME is unset".to_owned())?;
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("could not locate the running executable: {error}"))?;
-    let executable = fs::canonicalize(&executable).map_err(|error| {
-        format!("could not canonicalize running executable {executable:?}: {error}")
-    })?;
-    if !executable.is_absolute() {
-        return Err("the canonical running executable path is not absolute".into());
-    }
+    let executable = running_executable()?;
     #[cfg(target_os = "linux")]
     {
-        let chrome = write_manifest_at(
-            &base.join("google-chrome/NativeMessagingHosts"),
-            &executable,
-        )?;
-        write_manifest_at(&base.join("chromium/NativeMessagingHosts"), &executable)?;
+        let chrome = write_manifest_at(&chrome, &executable)?;
+        write_manifest_at(&chromium, &executable)?;
         Ok(chrome)
     }
     #[cfg(windows)]
@@ -48,18 +41,63 @@ pub fn register_running_executable() -> Result<PathBuf, String> {
     write_manifest(Path::new(&home), &executable)
 }
 
+/// Remove this running executable's registrations, reporting each location that failed.
+pub fn unregister_running_executable() -> Result<(), Vec<String>> {
+    let executable = running_executable().map_err(|error| vec![error])?;
+    let executable_text = manifest_executable_text(&executable).map_err(|error| vec![error])?;
+    #[cfg(windows)]
+    return windows::unregister(&executable_text);
+
+    #[cfg(not(windows))]
+    {
+        #[cfg(target_os = "linux")]
+        let directories = linux_manifest_directories().map_err(|error| vec![error])?;
+        #[cfg(not(target_os = "linux"))]
+        let directories = {
+            let home = std::env::var_os("HOME").ok_or_else(|| vec!["HOME is unset".to_owned()])?;
+            [home_manifest_directory(Path::new(&home)).map_err(|error| vec![error])?]
+        };
+        let errors: Vec<_> = directories
+            .iter()
+            .filter_map(|directory| {
+                manifest_path_at(directory)
+                    .and_then(|path| remove_owned_manifest(&path, &executable_text))
+                    .err()
+            })
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+fn running_executable() -> Result<PathBuf, String> {
+    std::env::current_exe()
+        .map_err(|error| format!("could not locate the running executable: {error}"))
+}
+
 #[cfg(target_os = "linux")]
-fn linux_config_base() -> Result<PathBuf, String> {
+fn linux_manifest_directories() -> Result<[PathBuf; 2], String> {
     let nonempty = |name| std::env::var_os(name).filter(|value| !value.is_empty());
-    nonempty("CHROME_CONFIG_HOME")
+    let base = nonempty("CHROME_CONFIG_HOME")
         .or_else(|| nonempty("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
         .or_else(|| nonempty("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .ok_or_else(|| "HOME is unset".to_owned())
+        .ok_or_else(|| "HOME is unset".to_owned())?;
+    Ok([
+        base.join("google-chrome/NativeMessagingHosts"),
+        base.join("chromium/NativeMessagingHosts"),
+    ])
 }
 
 /// Write Chrome's manifest below an explicit home directory.
 pub fn write_manifest(home: &Path, executable: &Path) -> Result<PathBuf, String> {
+    write_manifest_at(&home_manifest_directory(home)?, executable)
+}
+
+fn home_manifest_directory(home: &Path) -> Result<PathBuf, String> {
     if !home.is_absolute() {
         return Err("HOME must be an absolute path".into());
     }
@@ -72,15 +110,10 @@ pub fn write_manifest(home: &Path, executable: &Path) -> Result<PathBuf, String>
     if enabled.next().is_some() {
         return Err("more than one browser manifest destination is enabled".into());
     }
-    write_manifest_at(&home.join(chrome.home_relative_directory), executable)
+    Ok(home.join(chrome.home_relative_directory))
 }
 
-/// Write a manifest in an explicit directory. The development probe uses this
-/// for its isolated Chrome for Testing profile as well as the standard path.
-pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf, String> {
-    if !directory.is_absolute() || !executable.is_absolute() {
-        return Err("manifest directory and host executable must be absolute".into());
-    }
+fn manifest_executable_text(executable: &Path) -> Result<String, String> {
     let executable = fs::canonicalize(executable).map_err(|error| {
         format!("could not canonicalize host executable {executable:?}: {error}")
     })?;
@@ -89,9 +122,26 @@ pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf,
     }
     #[cfg(windows)]
     let executable = windows::chrome_path(&executable);
-    let executable_text = executable
+    executable
         .to_str()
-        .ok_or_else(|| "host executable path is not valid UTF-8".to_owned())?;
+        .map(str::to_owned)
+        .ok_or_else(|| "host executable path is not valid UTF-8".to_owned())
+}
+
+fn manifest_path_at(directory: &Path) -> Result<PathBuf, String> {
+    if !directory.is_absolute() {
+        return Err("manifest directory must be absolute".into());
+    }
+    Ok(directory.join(format!("{NATIVE_HOST_NAME}.json")))
+}
+
+/// Write a manifest in an explicit directory.
+pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf, String> {
+    if !directory.is_absolute() || !executable.is_absolute() {
+        return Err("manifest directory and host executable must be absolute".into());
+    }
+    let path = manifest_path_at(directory)?;
+    let executable_text = manifest_executable_text(executable)?;
     let manifest = json!({
         "name": NATIVE_HOST_NAME,
         "description": "CortexKit Chrome bridge",
@@ -103,7 +153,6 @@ pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf,
         .map_err(|error| format!("could not encode the Chrome manifest: {error}"))?;
     bytes.push(b'\n');
 
-    let path = directory.join(format!("{NATIVE_HOST_NAME}.json"));
     reject_symlinks(&path)?;
     if read_safe_existing(&path)?.as_deref() == Some(bytes.as_slice()) {
         return Ok(path);
@@ -154,6 +203,41 @@ pub fn write_manifest_at(directory: &Path, executable: &Path) -> Result<PathBuf,
     })?;
     temporary.cleanup = false;
     Ok(path)
+}
+
+#[derive(PartialEq, Eq)]
+enum ManifestOwnership {
+    Missing,
+    Owned,
+    Other,
+}
+
+fn manifest_ownership(path: &Path, executable_text: &str) -> Result<ManifestOwnership, String> {
+    reject_symlinks(path)?;
+    let Some(bytes) = read_safe_existing(path)? else {
+        return Ok(ManifestOwnership::Missing);
+    };
+    let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(ManifestOwnership::Other);
+    };
+    if manifest.get("name").and_then(Value::as_str) == Some(NATIVE_HOST_NAME)
+        && manifest.get("path").and_then(Value::as_str) == Some(executable_text)
+    {
+        Ok(ManifestOwnership::Owned)
+    } else {
+        Ok(ManifestOwnership::Other)
+    }
+}
+
+fn remove_owned_manifest(path: &Path, executable_text: &str) -> Result<(), String> {
+    if manifest_ownership(path, executable_text)? == ManifestOwnership::Owned {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("could not remove manifest {path:?}: {error}")),
+        }
+    }
+    Ok(())
 }
 
 fn reject_symlinks(path: &Path) -> Result<(), String> {

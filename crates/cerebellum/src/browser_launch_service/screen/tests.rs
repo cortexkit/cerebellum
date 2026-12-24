@@ -362,7 +362,7 @@ fn a_display_with_a_host_name_never_counts_and_is_not_connected_to() {
 }
 
 #[test]
-fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
+fn nothing_but_the_screen_and_the_proxy_reaches_the_browser_from_either_environment() {
     let desktop = Desktop::new("hostile");
     let mut named = pairs(&[
         ("DISPLAY", open_display().as_str()),
@@ -383,12 +383,21 @@ fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
         // environment; the browser must not receive it.
         ("SUBC_LAUNCH_NONCE", "0123456789abcdef"),
         ("SUBC_LAUNCH_NONCE_FD", "3:12345"),
+        // Writes the keys of every encrypted connection into a file.
+        ("SSLKEYLOGFILE", "/tmp/keys"),
+        ("https_proxy", "http://proxy.example:3128"),
+        ("NO_PROXY", "intranet.example"),
     ]));
+    let proxy = pairs(&[
+        ("https_proxy", "http://proxy.example:3128"),
+        ("NO_PROXY", "intranet.example"),
+    ]);
     // The browser gets X11, so not the name of the Wayland server.
     named.truncate(3);
     for (manager, own) in [(Some(manager(&hostile)), vec![]), (None, hostile)] {
         let mut expected = pairs(&[("XDG_CONFIG_HOME", "/tmp/browser-profile/config")]);
         expected.extend(named.clone());
+        expected.extend(proxy.clone());
         expected.extend(std::env::var_os("HOME").map(|home| ("HOME".into(), home)));
         let manager = std::future::ready(manager);
         let screen =
@@ -397,5 +406,41 @@ fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
             browser_launch_environment(Path::new("/tmp/browser-profile"), &screen),
             expected
         );
+    }
+}
+
+/// A company network is often reachable only through its proxy, and only the
+/// manager may know it: this process can have started before it was set.
+#[test]
+fn the_proxy_comes_from_one_environment_and_this_processs_own_is_first() {
+    let desktop = Desktop::new("proxy");
+    let with = |proxy: &[(&str, &str)]| {
+        let mut variables = desktop.variables();
+        variables.extend(pairs(proxy));
+        variables
+    };
+    let theirs: &[_] = &[
+        ("https_proxy", "http://manager.example:3128"),
+        ("no_proxy", "manager.example"),
+    ];
+    let ours_only: &[_] = &[("HTTPS_PROXY", "http://own.example:3128")];
+    let screenless = pairs(theirs);
+    for (manager_has, own_has, expected) in [
+        (Some(with(theirs)), with(&[]), theirs),
+        (Some(with(theirs)), with(ours_only), ours_only),
+        (None, with(ours_only), ours_only),
+        // The manager knows the proxy, but its screen doesn't open.
+        (Some(screenless), with(&[]), theirs),
+        (Some(with(&[])), with(&[]), &[]),
+    ] {
+        let screen = BrowserScreen::choose(
+            None,
+            std::future::ready(manager_has.as_deref().map(manager)),
+            own_has,
+            &Rule::pretend(ours, not_asked),
+        )
+        .unwrap();
+        assert_eq!(screen.variables, desktop.variables());
+        assert_eq!(screen.proxy, pairs(expected));
     }
 }

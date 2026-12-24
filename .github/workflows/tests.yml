@@ -88,8 +88,9 @@ jobs:
         with:
           path: cerebellum
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: '1.100.0'
           components: clippy, rustfmt
 
       - name: Extension tests (nonzero test count required)
@@ -366,7 +367,9 @@ jobs:
             desk_phase: desk-arm64
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: '1.100.0'
       - name: Release launcher under Windows Git Bash
         shell: bash
         run: |
@@ -506,6 +509,11 @@ jobs:
             # Docker's default namespace restrictions stop Chromium's zygote.
             # Let its sandbox helper create namespaces; Chromium still runs non-root.
             container_options: --cap-add=SYS_ADMIN
+          - image: Fedora Chrome Stable
+            runner: ubuntu-24.04
+            container: fedora:45
+            # Chrome's sandbox needs namespaces here for the same reason.
+            container_options: --cap-add=SYS_ADMIN
           - image: Windows Chrome Stable
             runner: windows-latest
           - image: Windows Chrome Stable Arm
@@ -517,16 +525,24 @@ jobs:
       CEREBELLUM_WINDOWS_USER_BROWSER_REVIEW_REVISION: ci-unreviewed
     steps:
       - name: Install Debian Chromium and build tools
-        if: ${{ matrix.container != '' }}
+        if: ${{ matrix.container == 'debian:bookworm' }}
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates chromium chromium-sandbox curl gcc git libc6-dev passwd pkg-config python3 util-linux xauth xdotool xvfb
           useradd --system --create-home ck-browser-ci
+      - name: Install Fedora Chrome and build tools
+        if: ${{ matrix.container == 'fedora:45' }}
+        run: |
+          curl --fail --location --retry 3 -o /tmp/google-chrome-stable.rpm https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm
+          dnf install -y /tmp/google-chrome-stable.rpm gcc git pkgconf-pkg-config python3 shadow-utils util-linux xdotool xorg-x11-server-Xvfb xorg-x11-xauth
+          useradd --system --create-home ck-browser-ci
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         if: ${{ !matrix.probe_only }}
+        with:
+          toolchain: '1.100.0'
       - name: Install Ubuntu browser packages
         if: ${{ runner.os == 'Linux' && matrix.container == '' }}
         shell: bash
@@ -637,7 +653,8 @@ jobs:
         shell: bash
         run: bash crates/cerebellum-native-host/tests/real_browser_ci/release-linux.sh
       - name: Linux Chrome input origin probe
-        if: ${{ runner.os == 'Linux' && !cancelled() }}
+        # The Fedora job is about the package check. Ubuntu has the same Chrome.
+        if: ${{ runner.os == 'Linux' && matrix.container != 'fedora:45' && !cancelled() }}
         shell: bash
         run: |
           fixture=crates/cerebellum-native-host/tests/real_browser_ci/extension-session.py

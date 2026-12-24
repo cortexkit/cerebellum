@@ -291,15 +291,62 @@ async fn an_answer_from_the_app_on_this_computer_counts_without_the_vaults_detai
 
     // Everything else without the vault's details is no answer, and details
     // that can't be read are not passed over.
-    let changes: [(&str, Value); 4] = [
+    const OTHER_REQUEST: &str = "01HF7YAT000000000000000002";
+    let items = &answered["secret_use"]["items"];
+    let changes: [(&str, Value); 9] = [
         ("answered_choice_id", json!("allow_30m")),
         ("answered_surface", json!("phone")),
         ("answered_device", json!("1".repeat(32))),
         ("secret_use_answer", Value::Null),
+        // The record must have exactly the vault request that is asked about.
+        ("secret_use", Value::Null),
+        ("secret_use", json!({"items": []})),
+        (
+            "secret_use",
+            json!({"items": [{"request_id": OTHER_REQUEST}]}),
+        ),
+        (
+            "secret_use",
+            json!({"items": [items[0].clone(), {"request_id": OTHER_REQUEST}]}),
+        ),
+        (
+            "secret_use",
+            json!({"items": [items[0].clone(), items[0].clone()]}),
+        ),
     ];
     for (member, value) in changes {
         let changed = |record: &mut Value| record[member] = value.clone();
         assert_eq!(ending(&changed), Ending::NoAnswer, "{member}");
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_names_another_card_releases_no_login() {
+    let sample = filer("secret-use-site-login-allow.json");
+    for other_card in [true, false] {
+        let mut answer = sample["requester_await"]["reply"]["result"].clone();
+        if other_card {
+            answer["elicitation_id"] = json!("el_2");
+        }
+        let peer = ScriptedCingulate::new();
+        peer.then(wire::CONSENT_REQUEST, created())
+            .then(wire::CONSENT_AWAIT, Reply::Result(answer));
+        let desk = ConsentDesk::new(Arc::new(peer));
+        let (live, _) = live_call("sc_head_alf");
+        let mut session = desk.session(&live).await.unwrap();
+        let subject = subject::secret_use("conversation", "01HF7YAT000000000000000001");
+        let id = session.raise(request(), &subject).await.unwrap();
+        let ending = session
+            .park(&id, Duration::from_secs(120), std::future::pending())
+            .await;
+        let expected = if other_card {
+            Ending::DeliveryFailed
+        } else {
+            Ending::Granted {
+                choice_id: "allow".into(),
+            }
+        };
+        assert_eq!(ending, InCall::Settled(expected));
     }
 }
 

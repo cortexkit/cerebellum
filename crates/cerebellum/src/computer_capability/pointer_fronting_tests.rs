@@ -908,6 +908,72 @@ async fn move_drag_and_location_free_scroll_share_the_temporary_front() {
     }
 }
 
+/// "Allow this takeover once" is saved nowhere, and a scroll needs no app
+/// permission either. The Fonso is deleted after the answer and before the
+/// first post.
+#[tokio::test]
+async fn a_scroll_allowed_once_posts_nothing_after_its_fonso_was_deleted() {
+    for deleted in [false, true] {
+        let (rig, _) = fixture_with_grants(false, false).await;
+        rig.desk.state().topmost_window = Some(WINDOW);
+        let carrier = support::ScriptedCarrier::answering(&["allow_once"]);
+        let terminal = under_terminal();
+        let clock = cerebellum_core::clock::FakeClock::new();
+        // The call gets its answer and then has to wait for this.
+        let front = rig.lock.take(&crate::CancelHandle::pending()).await;
+        let cancel = crate::CancelHandle::pending();
+        let arguments =
+            json!({"target":support::TARGET_BUNDLE_ID,"axis":"vertical","amount_lines":2});
+        let call = rig.plane.serve(
+            servable("computer.takeover_scroll").unwrap(),
+            &arguments,
+            ServeContext {
+                cancel: cancel.clone(),
+                grantee: support::GRANTEE,
+                identity: support::identity(),
+                management: &rig.management,
+                consent: support::relayed(&carrier),
+                clock: &clock,
+                now_ms: 10,
+            },
+            |_| InMemoryCaptureBackend::default(),
+        );
+        let call = crate::CALL_TERMINAL.scope(
+            terminal.clone(),
+            crate::grant_enforcement::scope(cancel, call),
+        );
+        let deletion = async {
+            tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+                while reserved_actions(&rig) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the call was allowed and is waiting");
+            if deleted {
+                let grants = rig.management.computer_grants().agent_grants();
+                grants.end_for_test(support::GRANTEE);
+            }
+            drop(front);
+        };
+        let (reply, ()) = tokio::join!(call, deletion);
+        let reply = reply.unwrap();
+        assert_eq!(carrier.questions().len(), 1);
+        assert_eq!(reply["outcome"] == "completed", !deleted, "{reply}");
+        let posted = rig.screen.log().iter().any(|post| post == "move");
+        assert_eq!(posted, !deleted, "{:?}", rig.screen.log());
+        assert!(!rig.lock.held());
+    }
+}
+
+fn reserved_actions(rig: &Rig) -> usize {
+    rig.plane
+        .audit
+        .request(|audit| Ok(audit.journal().active_pre_dispatch_count()))
+        .wait(None)
+        .unwrap()
+}
+
 #[tokio::test]
 async fn another_point_owner_is_refused_even_when_the_window_number_matches() {
     let (rig, image_id) = fixture().await;

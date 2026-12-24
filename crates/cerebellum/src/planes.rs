@@ -256,10 +256,11 @@ impl Planes {
             Arc::new(browser_standing_grants::StandingBrowserGrants::in_memory())
         });
         let signed_in = signed_in.unwrap_or_else(|| {
-            Arc::new(match journal {
+            let signed_in = match journal {
                 JournalPersistence::Durable => browser_signed_in::SignedInDomains::production(),
                 JournalPersistence::Isolated => browser_signed_in::SignedInDomains::default(),
-            })
+            };
+            Arc::new(signed_in.with_ended_agents(deleted_fonsos.agents()))
         });
         let mut management = ManagementPlane::with_computer_grants(
             Arc::new(management::PlatformResolver::new()),

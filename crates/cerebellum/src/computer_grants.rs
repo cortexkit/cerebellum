@@ -988,6 +988,8 @@ pub struct GrantAdmission {
     row: Option<crate::agent_grants::GrantUse>,
     #[cfg(any(windows, test))]
     process: Option<process_approval::ProcessApprovalUse>,
+    /// Set when the answer allows this call only.
+    once: Option<once::OnceUse>,
     /// Whether the call had to wait for an answer. A call that waited must
     /// re-resolve its target: the process may have changed while it waited.
     pub waited: bool,
@@ -1001,6 +1003,9 @@ impl GrantAdmission {
         #[cfg(any(windows, test))]
         if let Some(process) = &self.process {
             return process.is_live();
+        }
+        if let Some(once) = &self.once {
+            return once.is_live();
         }
         self.row
             .as_ref()
@@ -1883,7 +1888,13 @@ impl ComputerGrants {
                 if let Some(terminal) = crate::TerminalArbiter::current() {
                     terminal.track_consent(Arc::clone(&desk), &waiter.ask_id);
                 }
+                let holder = caller.holder.clone();
+                let once = holder.map(|holder| once::OnceUse::new(holder, &self.agent_grants));
+                if let Some(once) = &once {
+                    crate::grant_enforcement::track_once(once);
+                }
                 Ok(GrantAdmission {
+                    once,
                     waited: true,
                     ..GrantAdmission::default()
                 })
@@ -1942,6 +1953,7 @@ impl ComputerGrants {
                     row: Some(used),
                     #[cfg(any(windows, test))]
                     process: None,
+                    once: None,
                     waited: true,
                     persisted,
                 })
@@ -2622,6 +2634,12 @@ impl ComputerGrants {
             .iter()
             .copied()
             .find(|offered| *offered == choice_id);
+        // A session can outlive its deleted agent, and so can its open card.
+        let agent_ended = || {
+            open.holder
+                .as_ref()
+                .is_some_and(|holder| self.agent_grants.has_ended(holder.agent_id()))
+        };
         match decision {
             #[cfg(any(windows, test))]
             _ if matches!(open.subject, Subject::AppProcess { .. }) => match decision {
@@ -2629,11 +2647,7 @@ impl ComputerGrants {
                     Settlement::ProcessApproved
                 }
                 // Like an answer that would be saved for such an agent.
-                Some(process_approval::ALLOW_RUNNING_APP)
-                    if open.holder.as_ref().is_some_and(|holder| {
-                        self.agent_grants.has_ended(holder.agent_id())
-                    }) =>
-                {
+                Some(process_approval::ALLOW_RUNNING_APP) if agent_ended() => {
                     self.grant_not_recorded()
                 }
                 Some(DENY) => {
@@ -2645,6 +2659,7 @@ impl ComputerGrants {
                     remedy: "The person's answer couldn't be read, so it doesn't count as a yes. Call again to ask once more. If it happens again, tell the person.",
                 },
             },
+            Some(ALLOW_ONCE) if agent_ended() => self.grant_not_recorded(),
             Some(ALLOW_ONCE) => Settlement::Once,
             Some(ALLOW_30M) | Some(ALLOW_ALWAYS) | Some(COMPUTER_30M) | Some(COMPUTER_ALWAYS) => match self
                 .write_card_answer(open, choice_id)
@@ -3264,6 +3279,7 @@ pub(crate) mod tests;
 
 mod agent_enforcement;
 mod cards;
+pub(crate) mod once;
 pub use cards::AppProvenance;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;

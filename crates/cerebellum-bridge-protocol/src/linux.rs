@@ -7,10 +7,11 @@ use crate::install_place;
 use crate::peer_trailer_v2::PeerRole;
 use crate::peer_trust::{OpenPeer, PeerTrust};
 use crate::{AttestationV1, HostParentAttestation, PlatformParentAttestation};
+pub use cerebellum_linux::bridge::read_boot_ticks;
 use cerebellum_linux::bridge::{
     observe_kernel_pidfds, open_executable, read_effective_uid, read_executable_metadata,
     read_executable_path, read_parent_pid, read_peer_credentials, read_process_environment,
-    read_process_threads, PidFd, ProcessStat, ProcessThread,
+    read_process_threads, PeerCredentials, PidFd, ProcessStat, ProcessThread,
 };
 use std::fs::File;
 use std::io;
@@ -18,16 +19,20 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 mod dpkg;
+mod rpm;
 #[cfg(test)]
 mod tests;
 
+pub use dpkg::PACKAGE_CHECK_LIMIT;
+
 const TARGET: &str = env!("CEREBELLUM_LINUX_TARGET");
 
-/// Check for both pidfd primitives before binding a bridge listener.
-/// Only this probe reports an unsupported primitive as `needs Linux 6.5+`;
-/// observations of a particular peer or parent report the underlying read failure.
+/// Check for `pidfd_open` before binding a bridge listener. Only this probe
+/// names the kernel that is needed; observations of a particular peer or parent
+/// report the underlying read failure.
 pub fn probe_kernel() -> io::Result<()> {
     observe_kernel_pidfds()
 }
@@ -59,18 +64,64 @@ impl std::error::Error for PeerObservationError {
     }
 }
 
-/// The process ID and kernel-issued pidfd of a connected Unix socket peer.
+/// Wait until the clock tick in which this process started is over. Call it before
+/// connecting to a listener that uses [`observe_peer`].
+///
+/// Start times are counted in ticks of 10 ms, and on kernels before Linux 6.5 the
+/// listener refuses a peer that seems to have started in the tick of its
+/// connection. Chrome starts the native host for every connection, and the host is
+/// often ready to connect within 10 ms. Without this wait, the listener would
+/// refuse the genuine host most of the time.
+pub fn wait_out_start_tick() {
+    if let Ok(stat) = ProcessStat::read(std::process::id()) {
+        wait_out_tick(stat.start_ticks, read_boot_ticks);
+    }
+}
+
+/// An unreadable or stuck clock only ends the wait: the listener decides.
+fn wait_out_tick(tick: u64, mut read_ticks: impl FnMut() -> io::Result<u64>) {
+    let limit = Instant::now() + Duration::from_millis(50);
+    while read_ticks().is_ok_and(|now| now <= tick) && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The process ID and pidfd of a connected Unix socket peer.
 #[derive(Debug)]
 pub struct PeerIdentity {
     pid: u32,
     pidfd: PidFd,
+    /// Set when the pidfd was opened by process ID instead of coming from the
+    /// socket: a process that started at this time or later isn't the peer.
+    must_predate: Option<u64>,
 }
 
-/// Check the peer UID before acquiring its `SO_PEERPIDFD` descriptor.
+/// Check the peer UID before acquiring a descriptor for its process.
 /// This does not touch procfs or inspect the peer image.
-pub fn observe_peer(socket: &impl AsFd) -> Result<PeerIdentity, PeerObservationError> {
+///
+/// `connected_at` comes from [`read_boot_ticks`], read directly after `accept`
+/// or directly before `connect`. It's only used on kernels before Linux 6.5.
+pub fn observe_peer(
+    socket: &impl AsFd,
+    connected_at: u64,
+) -> Result<PeerIdentity, PeerObservationError> {
     let socket = socket.as_fd();
     let creds = read_peer_credentials(socket).map_err(PeerObservationError::Observation)?;
+    identify_peer(&creds, connected_at, || {
+        #[cfg(feature = "bridge-test-identities")]
+        if std::env::var_os(crate::test_identities::NO_PEER_PIDFD_ENV).is_some() {
+            const ENOPROTOOPT: i32 = 92;
+            return Err(io::Error::from_raw_os_error(ENOPROTOOPT));
+        }
+        PidFd::open_peer(socket)
+    })
+}
+
+fn identify_peer(
+    creds: &PeerCredentials,
+    connected_at: u64,
+    open_peer: impl FnOnce() -> io::Result<PidFd>,
+) -> Result<PeerIdentity, PeerObservationError> {
     if creds.uid != read_effective_uid() {
         return Err(PeerObservationError::WrongUser);
     }
@@ -78,11 +129,43 @@ pub fn observe_peer(socket: &impl AsFd) -> Result<PeerIdentity, PeerObservationE
         .ok()
         .filter(|&pid| pid > 0)
         .ok_or_else(|| PeerObservationError::Observation(invalid("invalid socket peer PID")))?;
-    let pidfd = PidFd::open_peer(socket).map_err(PeerObservationError::Observation)?;
-    Ok(PeerIdentity { pid, pidfd })
+    let pidfd =
+        PidFd::read_optional_peer(open_peer()).map_err(PeerObservationError::Observation)?;
+    let (pidfd, must_predate) = match pidfd {
+        Some(pidfd) => (pidfd, None),
+        // Without SO_PEERPIDFD, the process that the socket names may have exited,
+        // and another process may have its ID now. The start time only tells that
+        // the ID was taken again after `connected_at`. Taken again before that, it
+        // isn't noticed:
+        // - The listener's socket names who called `connect`, and the clock is read
+        //   after `accept`. The connection may have waited in between.
+        // - The host's socket names who called `listen`. When that was can't be
+        //   read, so any time before the host connected goes unnoticed.
+        // Only a program of the same user can make use of that, because the user ID
+        // comes from the socket, and Linux doesn't protect a user's programs from
+        // each other anyway.
+        None => (
+            PidFd::open_process(pid).map_err(PeerObservationError::Observation)?,
+            Some(connected_at),
+        ),
+    };
+    Ok(PeerIdentity {
+        pid,
+        pidfd,
+        must_predate,
+    })
 }
 
 impl PeerIdentity {
+    /// How this process was found, for the checkpoint files of test builds.
+    #[cfg(feature = "bridge-test-identities")]
+    pub fn test_source(&self) -> &'static str {
+        match self.must_predate {
+            None => crate::test_identities::PEER_FROM_PIDFD,
+            Some(_) => crate::test_identities::PEER_FROM_PROCESS_ID,
+        }
+    }
+
     /// Verify a daemon peer before the host writes its hello.
     pub fn verify_cerebellum(self, trust: &PeerTrust) -> io::Result<OpenPeer> {
         let (_, open) = self.verify_image(trust, PeerRole::Cerebellum)?;
@@ -102,8 +185,12 @@ impl PeerIdentity {
     ) -> io::Result<(VerifiedImage, OpenPeer)> {
         let mut image = open_executable(self.pid)?;
         let stat = ProcessStat::read(self.pid)?;
+        // The pidfd is still live, so the image and start time are its process's.
         require_pid(&self.pidfd, self.pid)?;
         require_live(&self.pidfd)?;
+        if let Some(connected_at) = self.must_predate {
+            require_earlier_start(stat.start_ticks, connected_at)?;
+        }
         require_peer_environment(&read_process_environment(self.pid)?)?;
         let metadata = image.metadata()?;
         require_installed(
@@ -186,6 +273,12 @@ pub struct VerifiedHost {
 }
 
 impl VerifiedHost {
+    /// See [`PeerIdentity::test_source`].
+    #[cfg(feature = "bridge-test-identities")]
+    pub fn test_source(&self) -> &'static str {
+        self.peer.test_source()
+    }
+
     /// After the hello, re-derive the host's parent evidence and match it
     /// exactly. Call only after the listener checks the hello protocol and origin.
     pub fn recheck_parent(
@@ -242,6 +335,15 @@ fn require_installed(
     let file = std::fs::symlink_metadata(installed)?;
     if (file.dev(), file.ino()) != running_image {
         return Err(install_place::wrong_place());
+    }
+    Ok(())
+}
+
+/// A clock tick is 10 ms. A process that started in the tick of the connection
+/// may have started after it, so equal counts as later.
+fn require_earlier_start(start_ticks: u64, connected_at: u64) -> io::Result<()> {
+    if start_ticks >= connected_at {
+        return Err(invalid("peer process did not start before the connection"));
     }
     Ok(())
 }

@@ -1414,7 +1414,12 @@ pub(super) async fn complete_login_import(
             }
         }
     }
-    if plan.permits_transfer(decision) {
+    // The person needed a while to answer and the browser to close. A Fonso that
+    // was deleted meanwhile gets no sign-in.
+    let fonso_ended = planes
+        .deleted_fonsos
+        .has_ended(&facts.identity.agent_project_id);
+    if !fonso_ended && plan.permits_transfer(decision) {
         if let Some(id) = execution.as_ref().and_then(|answer| answer.elicitation_id.as_deref()) {
             if planes.consent.begin_execution(id).is_err() {
                 execution_result = json!({"outcome":"consent_unavailable", "reason":"grant_store_unavailable"});
@@ -1423,9 +1428,10 @@ pub(super) async fn complete_login_import(
         }
     }
     let result = match &answer {
-        Some(answer) => plan.conclude(answer),
-        // A caller stop authorizes no transfer and is not a person's denial.
-        None => plan.cancelled(),
+        Some(answer) if !fonso_ended => plan.conclude(answer),
+        // A caller stop authorizes no transfer and is not a person's denial, and
+        // neither is the end of the Fonso.
+        _ => plan.cancelled(),
     };
     execution_result = result.to_value();
     let mut reply = journal_login_import_result(planes, &facts.identity, result).await;

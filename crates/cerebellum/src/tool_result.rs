@@ -2548,6 +2548,30 @@ mod tests {
             ),
             (
                 refusal(
+                    "authorization_denied",
+                    "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.",
+                    json!({"reason_code": "login_unavailable", "reason": "unknown_name"}),
+                ),
+                vec!["This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso."],
+            ),
+            (
+                refusal(
+                    "authorization_denied",
+                    "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                    json!({"reason_code": "login_unavailable", "reason": "other_destination"}),
+                ),
+                vec!["This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too."],
+            ),
+            (
+                refusal(
+                    "authorization_denied",
+                    "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
+                    json!({"reason_code": "login_unavailable", "reason": "no_fonso"}),
+                ),
+                vec!["This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat."],
+            ),
+            (
+                refusal(
                     "internal_error",
                     "the vault could not be reached; retry later, and report it if it persists",
                     json!({"reason_code": "vault_unavailable"}),

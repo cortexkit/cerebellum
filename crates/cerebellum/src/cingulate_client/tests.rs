@@ -993,12 +993,14 @@ async fn single_use_login_answers_stay_attached_and_timeouts_detach_before_pendi
 async fn a_card_settled_at_detach_is_answered_in_the_call() {
     let cingulate = ScriptedCingulate::new();
     // Cingulate's settled-detach vector answers `el_2`.
+    let mut waiting = pending();
+    waiting["elicitation_id"] = json!("el_2");
     cingulate
         .then(
             wire::CONSENT_REQUEST,
             Reply::Result(json!({"elicitation_id": "el_2"})),
         )
-        .then(wire::CONSENT_AWAIT, Reply::Result(pending()))
+        .then(wire::CONSENT_AWAIT, Reply::Result(waiting))
         .then(wire::CONSENT_DETACH, vector_reply(DETACH_SETTLED));
     let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
     let (live, _) = live_call("sc_head_alf");
@@ -1815,6 +1817,54 @@ async fn a_held_card_answered_in_the_wait_is_the_answer() {
         vec![wire::CONSENT_REQUEST, wire::CONSENT_AWAIT]
     );
     assert!(desk.raised("el_1").is_some_and(|card| !card.applied));
+}
+
+/// Whatever the card is about, only a reply that names it can answer it: while
+/// the call waits, and when the call lets the card go.
+#[tokio::test]
+async fn an_answer_that_names_another_card_answers_no_kind_of_card() {
+    // The generic card of these tests can't stand in for these two.
+    let has_own_shape =
+        |kind: &CardKind| matches!(kind, CardKind::SecretUse | CardKind::AbilityTurnOn);
+    for kind in CardKind::ALL
+        .into_iter()
+        .filter(|kind| !has_own_shape(kind))
+    {
+        for while_waiting in [true, false] {
+            for other_card in [true, false] {
+                let mut answer = answered();
+                if other_card {
+                    answer["elicitation_id"] = json!("el_2");
+                }
+                let cingulate = ScriptedCingulate::new();
+                cingulate.then(wire::CONSENT_REQUEST, created());
+                if while_waiting {
+                    cingulate.then(wire::CONSENT_AWAIT, Reply::Result(answer));
+                } else {
+                    let mut settled = vector_result(DETACH_SETTLED);
+                    settled["elicitation_id"] = answer["elicitation_id"].clone();
+                    cingulate
+                        .then(wire::CONSENT_AWAIT, Reply::Result(pending()))
+                        .then(wire::CONSENT_DETACH, Reply::Result(settled));
+                }
+                let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+                let (live, _) = live_call("sc_head_alf");
+                let mut session = desk.session(&live).await.unwrap();
+                let id = session
+                    .raise_fixture(vector_card(kind), "subject")
+                    .await
+                    .unwrap();
+                let ending = session
+                    .park(&id, Duration::from_secs(120), std::future::pending())
+                    .await;
+                assert_eq!(
+                    ending == InCall::Settled(Ending::DeliveryFailed),
+                    other_card,
+                    "{kind:?}, while waiting: {while_waiting}: {ending:?}"
+                );
+            }
+        }
+    }
 }
 
 /// A legacy card that expired needs no withdrawal or detach. It can no longer

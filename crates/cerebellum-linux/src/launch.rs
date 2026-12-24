@@ -1597,6 +1597,9 @@ mod tests {
         ));
     }
 
+    /// Ends a test that would wait for ever. Only a slow computer comes near it.
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
     #[tokio::test]
     async fn desktop_launch_uses_a_new_session_and_only_the_desktop_environment_and_stdio() {
         let (read, _) = pipe();
@@ -1645,7 +1648,7 @@ mod tests {
         let reaper = child.prepare_reaper().unwrap();
         let running = child.release(reaper).unwrap();
         assert_eq!(
-            running.exit_within(Duration::from_secs(2)).await.unwrap(),
+            running.exit_within(HANG_GUARD).await.unwrap(),
             Some(DesktopExit::Code(0))
         );
     }
@@ -1654,17 +1657,19 @@ mod tests {
     async fn desktop_launch_reports_signals_instead_of_a_successful_launch() {
         // Use a shell only to test raw child-wait behavior; the desktop entry
         // resolver separately refuses shell-based entries before spawning.
-        let args = ["-c".into(), "ulimit -c 0; kill -SEGV $$".into()];
+        // A signal without a core dump: the system's crash reporter can hold a
+        // crashed program back for seconds.
+        let args = ["-c".into(), "kill -TERM $$".into()];
         let child = spawn_desktop_barred(Path::new("/bin/sh"), &args, &Default::default()).unwrap();
         let reaper = child.prepare_reaper().unwrap();
         assert_eq!(
             child
                 .release(reaper)
                 .unwrap()
-                .exit_within(Duration::from_secs(2))
+                .exit_within(HANG_GUARD)
                 .await
                 .unwrap(),
-            Some(DesktopExit::Signal(libc::SIGSEGV))
+            Some(DesktopExit::Signal(libc::SIGTERM))
         );
     }
 
@@ -1691,7 +1696,7 @@ mod tests {
             if fail {
                 assert_eq!(
                     detached
-                        .exit_within(Duration::from_secs(2))
+                        .exit_within(HANG_GUARD)
                         .await
                         .unwrap_err()
                         .raw_os_error(),

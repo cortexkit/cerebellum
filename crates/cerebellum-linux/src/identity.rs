@@ -364,13 +364,9 @@ pub(crate) struct SocketPeerProcess {
 }
 
 pub(crate) fn socket_pidfd(reading: io::Result<PidFd>) -> Result<Option<PidFd>, Refusal> {
-    match reading {
-        Ok(pidfd) => Ok(Some(pidfd)),
-        // Without SO_PEERPIDFD (added in Linux 6.5), a held directory and
-        // generation checks cannot rule out reuse before the directory open.
-        Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => Ok(None),
-        Err(_) => Err(StaleReference),
-    }
+    // Without SO_PEERPIDFD, a held directory and generation checks cannot rule
+    // out reuse before the directory open.
+    PidFd::read_optional_peer(reading).map_err(|_| StaleReference)
 }
 
 impl SocketPeerProcess {

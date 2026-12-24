@@ -11,7 +11,8 @@
 //!
 //! The work runs at the start, when Agents and Projects says that its registry
 //! changed, and when the bus was away. Only while something is left to remove,
-//! a timer starts it again too; see [`RETRIES`].
+//! or Agents and Projects didn't answer everything it was asked, a timer starts
+//! it again too; see [`RETRIES`].
 
 mod browser;
 mod ended;
@@ -28,6 +29,7 @@ use std::{
 };
 
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::{
     ability_catalog::route::CatalogOpener,
@@ -43,14 +45,18 @@ use identity::Fate;
 pub(crate) use ended::{EndedAgents, FILE as ENDED_FILE, FORMAT as ENDED_FORMAT};
 pub(crate) use identity::RESOLVE;
 
-/// How long to wait before each new attempt while something is left to remove.
-/// The last one repeats. An attempt that leaves nothing starts over.
+/// How long to wait before each new attempt while something is left to do. The
+/// last one repeats. An attempt that leaves nothing starts over.
 const RETRIES: [Duration; 4] = [
     Duration::from_secs(60),
     Duration::from_secs(5 * 60),
     Duration::from_secs(30 * 60),
     Duration::from_secs(60 * 60),
 ];
+
+/// How long the answer that a Fonso is gone may be used for its removal. Later
+/// it is asked for again.
+const ANSWER_LASTS: Duration = Duration::from_secs(10);
 
 /// How many rows of each kind were durably removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +96,10 @@ struct State {
     /// a browser. `None` before the first pass. Until one could, an earlier
     /// start may have left a browser of which nothing is known here.
     browsers_read: Option<bool>,
+    /// Whether the last pass got no answer to one of its questions, although
+    /// something is saved here for some Fonso. That one can have been deleted,
+    /// and perhaps no other change of the registry says so again.
+    unanswered: bool,
     #[cfg(test)]
     before_removal: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -134,13 +144,21 @@ impl Ended {
     }
 
     /// Agents and Projects said about exactly this Fonso that it's gone. From
-    /// here on nothing is saved for it, and nothing saved for it counts. If the file can't be written, the
-    /// removal goes on all the same, and the next pass writes the file.
+    /// here on nothing is saved for it, and nothing saved for it counts. If the
+    /// file can't be written, the removal goes on all the same, and the next
+    /// pass writes the file.
     fn remember(&self, agent: &str) {
         self.agents.insert(agent);
-        let _ = self.file().save(|agents| {
-            agents.insert(agent.to_owned());
-        });
+        self.save_ended();
+    }
+
+    /// Save the ids that couldn't be saved before. What Agents and Projects said
+    /// about them still holds, so nobody is asked again.
+    fn save_ended(&self) {
+        let mut file = self.file();
+        if !file.has_all(&self.agents) {
+            let _ = file.save(|agents| agents.extend(self.agents.all()));
+        }
     }
 
     /// Agents and Projects said about exactly this Fonso that it lives.
@@ -166,10 +184,12 @@ impl Ended {
 
     /// Whether another attempt has something to do.
     fn has_something_left(&self) -> bool {
-        self.has_browser_left() || {
-            let state = self.state();
-            !state.unfinished.is_empty() || !state.unjournaled.is_empty()
-        }
+        self.has_browser_left()
+            || {
+                let state = self.state();
+                state.unanswered || !state.unfinished.is_empty() || !state.unjournaled.is_empty()
+            }
+            || !self.file().has_all(&self.agents)
     }
 
     /// Whether this Fonso may start a browser. Its conversation must already
@@ -257,13 +277,15 @@ async fn after(wait: Option<Duration>) {
 
 async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
     write_missing_journal_rows(planes).await;
-    browser::finish_deletions(planes).await;
+    let ended = &planes.deleted_fonsos;
+    crate::journal::off_worker(|| ended.save_ended());
     let Known {
         agents: mut known,
         browsers_read,
     } = known_agents(planes).await;
+    // A browser may be saved here when that can't be read.
+    let something_saved = !known.is_empty() || !browsers_read;
     {
-        let ended = &planes.deleted_fonsos;
         let mut state = ended.state();
         if browsers_read {
             state.browsers_read = Some(true);
@@ -278,58 +300,77 @@ async fn sweep(planes: &Planes, opener: &dyn CatalogOpener) {
         known.extend(state.unfinished.iter().cloned());
     }
     let listed = identity::list(opener).await;
-    for agent in known.intersection(&listed.gone) {
-        if *planes.drain_signal.borrow() {
-            return;
-        }
-        end_if_gone(planes, opener, agent).await;
-    }
+    // First those of which something is saved here, and among them also one that
+    // is known to be gone and that the list doesn't name any more.
+    let saved = known.iter().filter(|agent| {
+        listed.gone.contains(*agent) || (ended.has_ended(agent) && !listed.live.contains(*agent))
+    });
     // A Fonso without anything saved here can still have a session that runs.
-    // Each is asked about once. If the connection breaks, the next pass goes on
-    // with those that are left.
-    for agent in listed.gone.difference(&known) {
-        if *planes.drain_signal.borrow() {
-            return;
-        }
-        if planes.deleted_fonsos.file().is_settled(agent) {
-            continue;
-        }
-        if end_if_gone(planes, opener, agent).await == Fate::NoAnswer {
-            break;
-        }
-    }
+    // Each is asked about until there is an answer.
+    let not_saved = listed.gone.difference(&known);
+    let not_saved = not_saved.filter(|agent| !ended.file().is_settled(agent));
     // Agents and Projects lists a deleted Fonso as live again only when its own
     // registry was restored from an older backup.
-    for agent in &listed.live {
-        let ended = &planes.deleted_fonsos;
-        if !ended.has_ended(agent) && !ended.file().is_settled(agent) {
-            continue;
-        }
+    let live = listed.live.iter();
+    let live = live.filter(|agent| ended.has_ended(agent) || ended.file().is_settled(agent));
+    let to_ask: Vec<&String> = saved.chain(not_saved).chain(live).collect();
+
+    let mut unanswered = !listed.complete;
+    let mut gone = Vec::new();
+    // Nothing is removed yet. A removal can take a while, and the permissions of
+    // the other deleted Fonsos must not count for that long.
+    for agent in to_ask {
         if *planes.drain_signal.borrow() {
             return;
         }
-        match identity::fate(opener, agent).await {
-            Fate::Live => crate::journal::off_worker(|| ended.forget(agent)),
-            Fate::NoAnswer => break,
-            Fate::Gone | Fate::Unclear => {}
+        let fate = ask(planes, opener, agent).await;
+        unanswered |= fate == Fate::NoAnswer;
+        // One that the list has as live isn't plainly gone.
+        if fate == Fate::Gone && !listed.live.contains(agent) {
+            ended.state().unfinished.insert(agent.clone());
+            gone.push((agent, Instant::now()));
         }
     }
-}
-
-/// The list may be some time old by now, and a wrong removal can't be undone, so
-/// ask about exactly this Fonso right before it.
-async fn end_if_gone(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -> Fate {
-    let fate = identity::fate(opener, agent).await;
-    if fate == Fate::Gone {
-        // Saved before the first row goes. If the computer stops in between,
-        // the next start still saves nothing new for the Fonso and lets it use
-        // nothing that is left.
-        crate::journal::off_worker(|| planes.deleted_fonsos.remember(agent));
-        #[cfg(test)]
-        if let Some(hook) = planes.deleted_fonsos.state().before_removal.take() {
+    #[cfg(test)]
+    {
+        let hook = ended.state().before_removal.take();
+        if let Some(hook) = hook {
             hook();
         }
+    }
+    for (agent, answered_at) in gone {
+        if *planes.drain_signal.borrow() {
+            return;
+        }
+        // A wrong removal can't be undone, so the answer about exactly this Fonso
+        // must be a new one.
+        if answered_at.elapsed() > ANSWER_LASTS {
+            let fate = ask(planes, opener, agent).await;
+            unanswered |= fate == Fate::NoAnswer;
+            if fate != Fate::Gone {
+                continue;
+            }
+        }
         remove(planes, agent).await;
+    }
+    ended.state().unanswered = unanswered && something_saved;
+    // Last, because a large folder takes long and no permission depends on it.
+    browser::finish_deletions(planes).await;
+}
+
+/// Ask about exactly this Fonso, and keep in mind what the answer says. It is
+/// saved before the first row goes. If the computer stops in between, the next
+/// start still saves nothing new for the Fonso and lets it use nothing that is
+/// left.
+async fn ask(planes: &Planes, opener: &dyn CatalogOpener, agent: &str) -> Fate {
+    let fate = identity::fate(opener, agent).await;
+    let ended = &planes.deleted_fonsos;
+    match fate {
+        Fate::Gone => crate::journal::off_worker(|| ended.remember(agent)),
+        Fate::Live if ended.has_ended(agent) || ended.file().is_settled(agent) => {
+            crate::journal::off_worker(|| ended.forget(agent));
+        }
+        Fate::Live | Fate::NoAnswer | Fate::Unclear => {}
     }
     fate
 }

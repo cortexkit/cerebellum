@@ -35,12 +35,29 @@ fn the_tool_names_the_root_it_trusts() {
     assert_eq!(output.stdout, name);
 }
 
+/// The release workflow names the key by its ID. It has to be the one that the
+/// programs carry, or the workflow would stop only after the tag.
 #[cfg(not(feature = "bridge-test-identities"))]
 #[test]
-fn without_a_production_root_nothing_is_signed_or_accepted() {
-    if cerebellum_bridge_protocol::production_root().is_some() {
-        return;
+fn the_release_signs_with_the_built_in_key() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    let key_id = cerebellum_bridge_protocol::BUILT_IN_PEER_KEY.key_id;
+    let release = fs::read_to_string(root.join("release.yml")).unwrap();
+    assert!(release.contains(&format!("\n  BRIDGE_PEER_KEY_ID: \"{key_id}\"\n")));
+    let known = tool(&["check-key", "--key-list", "built-in", key_id].map(AsRef::as_ref));
+    assert!(known.status.success(), "{known:?}");
+    for other in ["bridge-test-peer-1", "cerebellum-peer-2"] {
+        assert_failure(
+            &tool(&["check-key", "--key-list", "built-in", other].map(AsRef::as_ref)),
+            "the signing key isn't the one inside this build",
+        );
     }
+}
+
+#[cfg(not(feature = "bridge-test-identities"))]
+#[test]
+fn without_a_production_root_no_key_list_is_accepted() {
+    assert!(cerebellum_bridge_protocol::production_root().is_none());
     let path = scratch();
     fs::write(&path, b"image").unwrap();
     let path_arg = path.as_os_str();
@@ -73,7 +90,7 @@ fn without_a_production_root_nothing_is_signed_or_accepted() {
     ] {
         assert_failure(
             &tool(&args),
-            "this build has no CortexKit root key, so Linux and Windows releases can't be signed or checked",
+            "this build has no CortexKit root key to check a key list with; use --key-list built-in",
         );
         assert_eq!(fs::read(&path).unwrap(), b"image");
     }

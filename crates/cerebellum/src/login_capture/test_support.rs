@@ -88,7 +88,7 @@ impl Verifications {
 }
 
 /// Claustrum's producer-pinned wire contract for `credential.deposit_cookie`,
-/// copied byte for byte from claustrum f3f968a,
+/// copied byte for byte from claustrum 1246105f,
 /// `crates/credentials-module/tests/fixtures/deposit_cookie_wire_contract.json`.
 /// See the README beside the copy.
 pub(crate) const DEPOSIT_CONTRACT: &str =
