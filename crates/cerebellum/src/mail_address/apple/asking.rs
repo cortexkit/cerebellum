@@ -21,7 +21,7 @@ const INBOX_LEAST: Duration = Duration::from_secs(2);
 const MAIL_LEAST: Duration = Duration::from_millis(500);
 /// Mail counts as not answering only if an event had this much time. With less,
 /// the question was short of time, and that is no reason to leave Mail alone.
-const ENOUGH: Duration = Duration::from_secs(3);
+pub(super) const ENOUGH: Duration = Duration::from_secs(3);
 
 /// What macOS reports for an event without an answer in time.
 pub(super) const TIMED_OUT: SourceError = SourceError::OsStatus(-1712);
@@ -31,8 +31,8 @@ pub(super) struct Asking<'a, R: RawMail> {
     pub raw: &'a R,
     pub mail: R::Process,
     pub deadline: Instant,
-    /// Whether an event got no answer, however little time it had.
-    pub unanswered: Cell<bool>,
+    /// How much time an event had that got no answer.
+    pub unanswered: Cell<Option<Duration>>,
 }
 
 /// The facts to read of one mail.
@@ -95,7 +95,7 @@ impl<R: RawMail> Asking<'_, R> {
     /// question.
     fn whole(&self, error: EventError, limit: Duration) -> SourceError {
         if error == EventError::TimedOut {
-            self.unanswered.set(true);
+            self.unanswered.set(Some(limit));
             note(|| format!("no answer to an event within {} ms", limit.as_millis()));
         }
         whole(error, limit)

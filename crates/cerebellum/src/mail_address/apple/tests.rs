@@ -24,6 +24,7 @@ use super::{
         page::{Direction, Position},
         MailWorker,
     },
+    asking::TIMED_OUT,
     raw::Value,
     *,
 };
@@ -360,11 +361,16 @@ impl Rig {
     }
 
     fn one(&mut self, number: u64) -> Option<FullMail> {
-        let lookup = Lookup::Number {
-            account: "a".into(),
-            number,
-        };
-        self.source.one(lookup, soon()).unwrap()
+        self.source.one(by_number(number), ADDRESS, soon()).unwrap()
+    }
+}
+
+/// A mail of the account "a" that was received in second 10.
+fn by_number(number: u64) -> Lookup {
+    Lookup::Number {
+        account: "a".into(),
+        number,
+        received_second: 10,
     }
 }
 
@@ -553,11 +559,10 @@ fn details_check_the_list_again_and_reuse_only_what_never_changes() {
         mail.letters[2].to = vec![("changed@example.com", Some("Bill"))];
         mail.letters[2].attachments = vec!["a.pdf", "Mail Attachment"];
     });
-    let found = rig.source.details(&keys, soon()).unwrap();
-    let [Some(third), None, Some(first)] = &found[..] else {
-        panic!("only the moved mail is absent")
+    let found = rig.source.details(&keys, ADDRESS, soon()).unwrap();
+    let [Some(third), None, None] = &found[..] else {
+        panic!("the moved mail and the junk are absent")
     };
-    assert!(first.mail.junk);
     // The number still names the same mail, so its address can't have changed.
     assert_eq!(third.mail.to[0].address, ADDRESS);
     assert_eq!(third.mail.to[0].name.as_deref(), Some("Bill"));
@@ -573,20 +578,23 @@ fn details_check_the_list_again_and_reuse_only_what_never_changes() {
     assert!(!events
         .iter()
         .any(|event| matches!(event, Event::Fact(2, _) | Event::Fact(_, Fact::ToAddresses))));
+    let of_junk = events
+        .iter()
+        .filter(|event| matches!(event, Event::Fact(1, _)));
+    assert_eq!(of_junk.collect::<Vec<_>>(), [&Event::Fact(1, Fact::Junk)]);
 
     // Any other question in between ends the reuse.
     rig.source.state(soon()).unwrap();
-    let found = rig.source.details(&keys, soon()).unwrap();
-    assert_eq!(
-        found[0].as_ref().unwrap().mail.to[0].address,
-        "changed@example.com"
-    );
+    let changed = "changed@example.com";
+    let found = rig.source.details(&keys, changed, soon()).unwrap();
+    assert_eq!(found[0].as_ref().unwrap().mail.to[0].address, changed);
     // The number now names a mail with another time.
     rig.change(|mail| {
         mail.process = 2;
         mail.letters[2].date = Some(31);
     });
-    assert!(rig.source.details(&keys, soon()).unwrap()[0].is_none());
+    let found = rig.source.details(&keys, changed, soon()).unwrap();
+    assert!(found[0].is_none());
 }
 
 #[test]
@@ -607,7 +615,7 @@ fn a_renumbered_mail_is_found_by_its_second_and_message_id() {
             message_id: message_id.into(),
             received_second: 10,
         };
-        let found = rig.source.one(lookup, soon()).unwrap();
+        let found = rig.source.one(lookup, ADDRESS, soon()).unwrap();
         found.map(|mail| mail.details.mail.key.number)
     };
     assert_eq!(lookup(&mut rig, "x"), Some(1));
@@ -712,11 +720,8 @@ fn a_text_that_is_not_parsed_in_time_cannot_be_read() {
         }
         None
     });
-    let lookup = Lookup::Number {
-        account: "a".into(),
-        number: 1,
-    };
-    let mail = rig.source.one(lookup, deadline).unwrap().unwrap();
+    let mail = rig.source.one(by_number(1), ADDRESS, deadline);
+    let mail = mail.unwrap().unwrap();
     assert_eq!(mail.details.subject.as_deref(), Some("Hello"));
     assert_eq!((mail.body, mail.body_state), (None, BodyState::Undecodable));
 }
@@ -747,7 +752,7 @@ fn one_unanswered_event_leaves_mail_alone_for_every_question() {
         received_second: 10,
         message_id: None,
     };
-    let details = rig.source.details(&[key], soon());
+    let details = rig.source.details(&[key], ADDRESS, soon());
     assert_eq!(details.err(), Some(SourceError::Deadline));
     assert_eq!(rig.events(), []);
     assert_eq!(rig.source.state(soon()), Ok(State::Ready));
@@ -1110,11 +1115,11 @@ fn an_original_comes_with_its_headers_its_server_and_what_mail_does_with_a_quote
     mail.message_id = "<1@example.com>";
     mail.headers = "From: Ada <ada@example.com>";
     let mut rig = rig(vec![mail, letter("b", 2, 20)]);
-    let by_number = |number| Lookup::Number {
-        account: "a".into(),
-        number,
+    let original_of = |rig: &mut Rig, number| {
+        let found = rig.source.original(by_number(number), ADDRESS, soon());
+        found.unwrap()
     };
-    let original = rig.source.original(by_number(1), soon()).unwrap().unwrap();
+    let original = original_of(&mut rig, 1).unwrap();
     assert_eq!(
         original.mail.key.message_id.as_deref(),
         Some("<1@example.com>")
@@ -1134,33 +1139,141 @@ fn an_original_comes_with_its_headers_its_server_and_what_mail_does_with_a_quote
     let text = [Fact::Content, Fact::Source, Fact::Size];
     let read = |fact: &Fact| events.contains(&Event::Fact(1, *fact));
     assert!(!text.iter().any(read));
-    assert!(rig.source.original(by_number(2), soon()).unwrap().is_none());
+    assert!(original_of(&mut rig, 2).is_none());
     assert_eq!(rig.lists(), [Event::Inboxes, numbered("a"), Event::Inboxes]);
 }
 
 #[test]
 fn an_original_with_facts_that_mail_does_not_tell_can_still_be_answered() {
     let mut rig = rig(vec![letter("a", 1, 10)]);
-    let lookup = || Lookup::Number {
-        account: "a".into(),
-        number: 1,
-    };
+    let original = |rig: &mut Rig| rig.source.original(by_number(1), ADDRESS, soon());
     rig.hook(|event, _| match event {
         Event::Fact(1, Fact::Headers) | Event::Quotes => Some(EventError::Unreadable),
         Event::Fact(1, Fact::WasRepliedTo) | Event::Server(_) => Some(EventError::Gone),
         _ => None,
     });
-    let original = rig.source.original(lookup(), soon()).unwrap().unwrap();
-    assert_eq!(original.headers, None);
-    assert_eq!(original.replied_to, None);
-    assert_eq!(original.server, None);
-    assert!(original.quoted, "rather told than not told");
+    let found = original(&mut rig).unwrap().unwrap();
+    assert_eq!(found.headers, None);
+    assert_eq!(found.replied_to, None);
+    assert_eq!(found.server, None);
+    assert!(found.quoted, "rather told than not told");
 
     // Without its sender the mail counts as unreadable, and a Mail that stops
     // answering fails the question.
     rig.hook(|event, _| (*event == Event::Fact(1, Fact::Sender)).then_some(EventError::Unreadable));
-    assert!(rig.source.original(lookup(), soon()).unwrap().is_none());
+    assert!(original(&mut rig).unwrap().is_none());
     rig.hook(|event, _| matches!(event, Event::Server(_)).then_some(EventError::TimedOut));
-    let error = rig.source.original(lookup(), soon()).err();
-    assert_eq!(error, Some(SourceError::OsStatus(-1712)));
+    assert_eq!(original(&mut rig).err(), Some(ReadError::Source(TIMED_OUT)));
+}
+
+/// A mail for somebody else, and a junk mail for this address.
+fn hidden() -> [Letter; 2] {
+    let mut other = letter("a", 1, 10);
+    other.to = vec![("other@example.com", None)];
+    let mut junk = letter("a", 1, 10);
+    junk.junk = true;
+    [other, junk].map(|hidden| Letter {
+        message_id: "x",
+        ..hidden
+    })
+}
+
+#[test]
+fn of_a_hidden_mail_only_its_junk_status_and_recipients_are_read() {
+    let by_message_id = || Lookup::MessageId {
+        account: "a".into(),
+        message_id: "x".into(),
+        received_second: 10,
+    };
+    let visibility = [Fact::Junk, Fact::ToAddresses, Fact::CcAddresses];
+    let seen = |rig: &Rig| -> Vec<_> {
+        let facts = rig.events().into_iter().filter_map(|event| match event {
+            Event::Fact(_, fact) => Some(fact),
+            _ => None,
+        });
+        facts.collect()
+    };
+    for hidden in hidden() {
+        let mut rig = rig(vec![hidden]);
+        for lookup in [by_number(1), by_message_id()] {
+            assert!(rig.source.one(lookup, ADDRESS, soon()).unwrap().is_none());
+            assert_eq!(seen(&rig), visibility);
+        }
+        for lookup in [by_number(1), by_message_id()] {
+            let original = rig.source.original(lookup, ADDRESS, soon());
+            assert!(original.unwrap().is_none());
+            assert_eq!(seen(&rig), visibility);
+        }
+        // An id with another second names no mail at all.
+        rig.change(|mail| {
+            mail.process = 2;
+            mail.letters[0].date = Some(11);
+        });
+        assert!(rig.one(1).is_none());
+        assert_eq!(seen(&rig), []);
+    }
+}
+
+/// The hidden mail has the same Message-ID, so it would be a second match.
+#[test]
+fn a_hidden_copy_does_not_keep_a_mail_from_being_found() {
+    for hidden in hidden() {
+        let visible = Letter {
+            message_id: "x",
+            ..letter("a", 2, 10)
+        };
+        let mut rig = rig(vec![hidden, visible]);
+        let lookup = Lookup::MessageId {
+            account: "a".into(),
+            message_id: "x".into(),
+            received_second: 10,
+        };
+        let found = rig.source.one(lookup, ADDRESS, soon()).unwrap().unwrap();
+        assert_eq!(found.details.mail.key.number, 2);
+    }
+}
+
+#[test]
+fn a_hidden_mail_that_is_answered_too_slowly_is_not_found_either() {
+    for hidden in hidden() {
+        for (slow, gone) in [
+            (Fact::Junk, false),
+            (Fact::CcAddresses, false),
+            (Fact::Junk, true),
+        ] {
+            let visible = Letter {
+                message_id: "x",
+                ..letter("a", 1, 10)
+            };
+            let rig = rig(vec![visible]);
+            let raw = Arc::clone(&rig.raw);
+            let pauses = Arc::clone(&rig.pauses);
+            let mail = MailOfAddress::new(MailWorker::start(rig.source).unwrap(), ADDRESS).unwrap();
+            let page = mail.read("messages.list", &json!({"limit": 1}));
+            let id = page.unwrap().reply["items"][0]["id"].take();
+            {
+                let mut mail = raw.mail.lock().unwrap();
+                mail.letters = if gone { vec![] } else { vec![hidden.clone()] };
+                mail.hook = Some(Box::new(move |event, _| {
+                    (*event == Event::Fact(1, slow)).then_some(EventError::TimedOut)
+                }));
+            }
+            let reply = mail.read("messages.get", &json!({"id": id})).unwrap().reply;
+            assert_eq!(reply, json!({"outcome": "mail_not_found"}));
+            // Mail is left alone as after any other silence.
+            let pauses = pauses.load(Ordering::Relaxed);
+            assert_eq!(pauses, u64::from(!gone));
+        }
+    }
+}
+
+#[test]
+fn a_visible_mail_that_is_answered_too_slowly_is_not_called_missing() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    for slow in [Fact::MessageId, Fact::AttachmentNames, Fact::Source] {
+        rig.hook(move |event, _| (*event == Event::Fact(1, slow)).then_some(EventError::TimedOut));
+        let error = rig.source.one(by_number(1), ADDRESS, soon()).err();
+        assert_eq!(error, Some(ReadError::Source(TIMED_OUT)), "{slow:?}");
+        rig.source.pause.end_now();
+    }
 }

@@ -253,36 +253,43 @@ async fn details_and_one_return_the_fresh_facts_with_their_own_content() {
         .entries()
         .iter()
         .any(|entry| matches!(entry, Entry::Readable(mail) if mail.key.message_id.is_none())));
-    let mut replacement = Message::new("account-a", 1, 11, "other@example.com");
+    let other_spelling = "Chosen@Example.com";
+    let mut replacement = Message::new("account-a", 1, 11, other_spelling);
     replacement.full.details.subject = Some("Replacement".into());
     let mut moved = original.clone();
     moved.inbox = false;
     fake.replace(vec![replacement.clone(), moved, missing_id.clone()]);
 
     let keys = vec![missing_id.key().clone(), original.key().clone()];
-    let details = worker.details(keys, deadline()).await.unwrap();
+    let details = worker
+        .details(keys, ADDRESS.into(), deadline())
+        .await
+        .unwrap();
     assert!(details[0].as_ref().unwrap().mail.key == *missing_id.key());
     let current = details[1].as_ref().unwrap();
     assert!(current.mail.key == *replacement.key());
-    assert_eq!(current.mail.to[0].address, "other@example.com");
+    assert_eq!(current.mail.to[0].address, other_spelling);
     assert_eq!(current.subject.as_deref(), Some("Replacement"));
 
     let key = original.key();
-    let lookup = || Lookup::MessageId {
-        account: key.account.clone(),
-        message_id: key.message_id.clone().unwrap(),
-        received_second: key.received_second,
+    let one = || {
+        let lookup = Lookup::MessageId {
+            account: key.account.clone(),
+            message_id: key.message_id.clone().unwrap(),
+            received_second: key.received_second,
+        };
+        worker.one(lookup, ADDRESS.into(), deadline())
     };
-    assert!(worker.one(lookup(), deadline()).await.unwrap().is_none());
+    assert!(one().await.unwrap().is_none());
     let mut renumbered = original.clone();
     renumbered.full.details.mail.key.number = 2;
     fake.replace(vec![replacement.clone(), renumbered.clone()]);
-    let current = worker.one(lookup(), deadline()).await.unwrap().unwrap();
+    let current = one().await.unwrap().unwrap();
     assert!(current.details.mail.key == *renumbered.key());
     assert_eq!(current.body.as_deref(), Some("Fictional text."));
     replacement.full.details.mail.key.received_second = 10;
     fake.replace(vec![replacement, renumbered]);
-    assert!(worker.one(lookup(), deadline()).await.unwrap().is_none());
+    assert!(one().await.unwrap().is_none());
 }
 
 #[tokio::test]

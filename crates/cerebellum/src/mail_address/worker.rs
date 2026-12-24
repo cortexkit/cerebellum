@@ -14,6 +14,7 @@ use tokio::{
 
 use super::{
     permission::{MailPermission, Question},
+    visible::ReadError,
     Details, FullMail, Lookup, MailKey, MailSource, Original, Page, PageQuery, SourceError, State,
 };
 
@@ -163,10 +164,11 @@ impl MailWorker {
     pub(crate) async fn details(
         &self,
         keys: Vec<MailKey>,
+        address: String,
         deadline: Instant,
     ) -> Result<Vec<Option<Details>>, SourceError> {
         self.run(deadline, true, move |source, deadline| {
-            let details = source.details(&keys, deadline)?;
+            let details = source.details(&keys, &address, deadline)?;
             if details.len() != keys.len() {
                 return Err(SourceError::Internal);
             }
@@ -178,23 +180,25 @@ impl MailWorker {
     pub(crate) async fn one(
         &self,
         lookup: Lookup,
+        address: String,
         deadline: Instant,
-    ) -> Result<Option<FullMail>, SourceError> {
+    ) -> Result<Option<FullMail>, ReadError> {
         self.run(deadline, true, move |source, deadline| {
-            source.one(lookup, deadline)
+            Ok(source.one(lookup, &address, deadline))
         })
-        .await
+        .await?
     }
 
     pub(crate) async fn original(
         &self,
         lookup: Lookup,
+        address: String,
         deadline: Instant,
-    ) -> Result<Option<Original>, SourceError> {
+    ) -> Result<Option<Original>, ReadError> {
         self.run(deadline, true, move |source, deadline| {
-            source.original(lookup, deadline)
+            Ok(source.original(lookup, &address, deadline))
         })
-        .await
+        .await?
     }
 
     /// Use the same absolute deadline for waiting, running, and accepting the

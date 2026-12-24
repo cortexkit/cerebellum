@@ -73,6 +73,7 @@ impl MailId {
         Lookup::Number {
             account: self.account.clone(),
             number: self.number,
+            received_second: self.received_second,
         }
     }
 

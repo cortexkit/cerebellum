@@ -61,7 +61,9 @@ pub(crate) async fn details(
     keys: &[MailKey],
     deadline: Instant,
 ) -> Result<Vec<Option<Visible<Details>>>, SourceError> {
-    let found = worker.details(keys.to_vec(), deadline).await?;
+    let found = worker
+        .details(keys.to_vec(), address.to_owned(), deadline)
+        .await?;
     Ok(keys
         .iter()
         .zip(found)
@@ -84,7 +86,7 @@ pub(crate) async fn read(
     id: &str,
     deadline: Instant,
 ) -> Result<Visible<FullMail>, ReadError> {
-    let ask = |lookup| worker.one(lookup, deadline);
+    let ask = |lookup| worker.one(lookup, address.to_owned(), deadline);
     find(address, id, ask, |mail| &mail.details.mail).await
 }
 
@@ -99,7 +101,7 @@ pub(crate) async fn original(
     id: &str,
     deadline: Instant,
 ) -> Result<Original, ReadError> {
-    let ask = |lookup| worker.original(lookup, deadline);
+    let ask = |lookup| worker.original(lookup, address.to_owned(), deadline);
     let found = find(address, id, ask, |original: &Original| &original.mail).await?;
     Ok(found.mail)
 }
@@ -111,7 +113,7 @@ async fn find<T, F>(
     facts: impl Fn(&T) -> &InboxMail,
 ) -> Result<Visible<T>, ReadError>
 where
-    F: Future<Output = Result<Option<T>, SourceError>>,
+    F: Future<Output = Result<Option<T>, ReadError>>,
 {
     let id = MailId::parse(id).ok_or(ReadError::NotFound)?;
     let is_named = |mail: &T| id.is(&facts(mail).key);

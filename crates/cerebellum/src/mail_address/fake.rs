@@ -12,6 +12,7 @@ use tokio::sync::{oneshot, watch};
 use super::{
     page::{Direction, Entry},
     permission::MailPermission,
+    visible::{is_visible, ReadError},
     *,
 };
 
@@ -176,16 +177,22 @@ impl FakeMail {
         }
     }
 
-    /// The readable mail in the inbox that the lookup names, if it is the only
-    /// one.
-    fn found(&self, lookup: &Lookup) -> Option<Message> {
+    /// The mail in the inbox that the lookup names, if it is readable, visible
+    /// and the only one.
+    fn found(&self, lookup: &Lookup, address: &str) -> Option<Message> {
         let data = self.0.lock().unwrap();
         let mut matches = data.messages.iter().filter(|message| {
             let key = message.key();
             message.inbox
                 && match lookup {
-                    Lookup::Number { account, number } => {
-                        &key.account == account && &key.number == number
+                    Lookup::Number {
+                        account,
+                        number,
+                        received_second,
+                    } => {
+                        &key.account == account
+                            && &key.number == number
+                            && &key.received_second == received_second
                     }
                     Lookup::MessageId {
                         account,
@@ -201,6 +208,7 @@ impl FakeMail {
         matches
             .next()
             .filter(|m| m.readable && matches.next().is_none())
+            .filter(|m| is_visible(&m.full.details.mail, address))
             .cloned()
     }
 
@@ -332,6 +340,7 @@ impl MailSource for FakeMail {
     fn details(
         &mut self,
         keys: &[MailKey],
+        address: &str,
         deadline: Instant,
     ) -> Result<Vec<Option<Details>>, SourceError> {
         self.asked(Question::Details, deadline);
@@ -344,6 +353,7 @@ impl MailSource for FakeMail {
                     .find(|m| {
                         m.inbox
                             && m.readable
+                            && is_visible(&m.full.details.mail, address)
                             && m.key().account == key.account
                             && m.key().number == key.number
                     })
@@ -352,25 +362,31 @@ impl MailSource for FakeMail {
             .collect())
     }
 
-    fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError> {
+    fn one(
+        &mut self,
+        lookup: Lookup,
+        address: &str,
+        deadline: Instant,
+    ) -> Result<Option<FullMail>, ReadError> {
         self.asked(Question::One, deadline);
-        Ok(self.found(&lookup).map(|message| message.full))
+        Ok(self.found(&lookup, address).map(|message| message.full))
     }
 
     fn original(
         &mut self,
         lookup: Lookup,
+        address: &str,
         deadline: Instant,
-    ) -> Result<Option<Original>, SourceError> {
+    ) -> Result<Option<Original>, ReadError> {
         self.asked(Question::Original, deadline);
         let (quoted, failure) = {
             let data = self.0.lock().unwrap();
             (data.quoted, data.fail_original)
         };
         if let Some(error) = failure {
-            return Err(error);
+            return Err(error.into());
         }
-        Ok(self.found(&lookup).map(|message| {
+        Ok(self.found(&lookup, address).map(|message| {
             let details = message.full.details;
             // As Mail shows a sender.
             let sender = details.from.map(|from| match from.name {

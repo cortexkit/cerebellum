@@ -46,6 +46,7 @@ use cerebellum_ability::{
 use serde_json::{json, Value};
 
 use page::{Page, PageQuery, Position};
+use visible::ReadError;
 pub(crate) use worker::MailWorker;
 
 use crate::mail_threads::RESTART_NEEDED;
@@ -207,6 +208,7 @@ pub(crate) enum Lookup {
     Number {
         account: String,
         number: u64,
+        received_second: i64,
     },
     MessageId {
         account: String,
@@ -218,6 +220,11 @@ pub(crate) enum Lookup {
 /// The five blocking questions the worker can ask. None may launch Mail or
 /// change read state, flags, selection, windows, or sync. Respect the deadline
 /// across the entire question, including when it spans several accounts.
+///
+/// `address` is the one the Fonso may read mail for. A single mail is first asked
+/// only for what [`visible::is_visible`] needs. A hidden mail counts as missing and
+/// nothing else of it is read, so that it costs no more than one that doesn't
+/// exist.
 pub(crate) trait MailSource: Send + 'static {
     /// Observe only; never send an event or cause a macOS permission prompt.
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError>;
@@ -227,15 +234,26 @@ pub(crate) trait MailSource: Send + 'static {
     fn details(
         &mut self,
         keys: &[MailKey],
+        address: &str,
         deadline: Instant,
     ) -> Result<Vec<Option<Details>>, SourceError>;
     /// Search only the named account's inbox. A Message-ID lookup must find
-    /// exactly one mail with both the requested Message-ID and received second.
-    fn one(&mut self, lookup: Lookup, deadline: Instant) -> Result<Option<FullMail>, SourceError>;
+    /// exactly one visible mail with both the requested Message-ID and received
+    /// second.
+    ///
+    /// If Mail doesn't say in time whether the mail is visible, the error is
+    /// [`ReadError::NotFound`]: a slow answer would tell that the mail exists.
+    fn one(
+        &mut self,
+        lookup: Lookup,
+        address: &str,
+        deadline: Instant,
+    ) -> Result<Option<FullMail>, ReadError>;
     /// The same mail as `one` finds, with what a reply needs of it.
     fn original(
         &mut self,
         lookup: Lookup,
+        address: &str,
         deadline: Instant,
-    ) -> Result<Option<Original>, SourceError>;
+    ) -> Result<Option<Original>, ReadError>;
 }
