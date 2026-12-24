@@ -12,10 +12,86 @@ pub(super) fn executable_directory(executable: &std::path::Path) -> Option<std::
         .map(std::path::Path::to_path_buf)
 }
 
+/// The folder that holds one helper's executable, found from the module's own.
+///
+/// A macOS release packs the module and each helper as an app of its own, so
+/// that macOS lists them under readable names and keeps their permissions
+/// apart. The apps lie side by side in one folder. In every other layout the
+/// helpers lie beside the module. A wrong folder can't start a wrong program:
+/// the launcher checks the helper's signature before it lets it run.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn helper_directory(
+    executable: &std::path::Path,
+    kind: UnitKind,
+) -> Option<std::path::PathBuf> {
+    let directory = executable_directory(executable)?;
+    Some(match folder_of_apps(&directory) {
+        Some(apps) => apps.join(helper_app(kind)).join("Contents/MacOS"),
+        None => directory,
+    })
+}
+
+/// The folder around `<Name>.app`, if `directory` is that app's `Contents/MacOS`.
+#[cfg(any(target_os = "macos", test))]
+fn folder_of_apps(directory: &std::path::Path) -> Option<&std::path::Path> {
+    let app = directory
+        .ends_with("Contents/MacOS")
+        .then(|| directory.ancestors().nth(2))??;
+    (app.extension()? == "app").then(|| app.parent())?
+}
+
+/// The release step names the app folders. These two have to be its names, or
+/// a packed module finds no helper.
+#[cfg(any(target_os = "macos", test))]
+fn helper_app(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::Pim => "Calendars and Contacts for Fonsos.app",
+        UnitKind::Fda => "Mail and Messages for Fonsos.app",
+        _ => unreachable!("in-process sources have no helper"),
+    }
+}
+
 pub(super) fn helper_identifier(kind: UnitKind) -> &'static str {
     match kind {
         UnitKind::Pim => "ck-cerebellum-pim",
         UnitKind::Fda => "ck-cerebellum-fda",
         _ => unreachable!("in-process sources have no helper"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn a_packed_module_finds_its_helpers_in_their_own_apps() {
+        let apps = Path::new("/home/ada/.local/share/cortexkit/apps/cerebellum");
+        let module = apps.join("Browser and Computer Use.app/Contents/MacOS/ck-cerebellum");
+        for (kind, app) in [
+            (UnitKind::Pim, "Calendars and Contacts for Fonsos.app"),
+            (UnitKind::Fda, "Mail and Messages for Fonsos.app"),
+        ] {
+            assert_eq!(
+                helper_directory(&module, kind),
+                Some(apps.join(app).join("Contents/MacOS"))
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_layout_has_the_helpers_beside_the_module() {
+        for folder in [
+            "/home/ada/.local/share/cortexkit/bin",
+            "/home/ada/Contents/MacOS",
+            "/home/ada/Tools.app/MacOS",
+            "/home/ada/Tools.app/Contents/MacOS/bin",
+        ] {
+            let folder = Path::new(folder);
+            assert_eq!(
+                helper_directory(&folder.join("ck-cerebellum"), UnitKind::Pim).as_deref(),
+                Some(folder)
+            );
+        }
     }
 }

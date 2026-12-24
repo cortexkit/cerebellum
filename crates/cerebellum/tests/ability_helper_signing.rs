@@ -13,7 +13,7 @@
 use cerebellum::ability_helper::{
     Channel, ErrorCode, HelperFuture, Launcher, PermissionStatus, Process, Request, TokenStatus,
 };
-use paths::{executable_directory, helper_identifier};
+use paths::{helper_directory, helper_identifier};
 
 /// The launcher and the shared fixture name the unit kind by its library path.
 mod ability_source {

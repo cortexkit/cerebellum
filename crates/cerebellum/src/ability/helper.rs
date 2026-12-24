@@ -63,7 +63,6 @@ impl Helpers {
 
     #[cfg(target_os = "macos")]
     pub(super) fn at_startup(verified_launcher_enabled: bool) -> Self {
-        let directory = installed_directory();
         let launcher: Arc<dyn Launcher> = if verified_launcher_enabled {
             Arc::new(AbilityHelperLauncher::default())
         } else {
@@ -74,7 +73,7 @@ impl Helpers {
                 kind,
                 env!("CEREBELLUM_BUILD_REV").into(),
                 launcher.clone(),
-                directory.clone(),
+                installed_directory(kind),
             ))
         };
         Self {

@@ -27,8 +27,14 @@ pub use cerebellum_ability::helper_server::{
 // binary, which mounts these two path functions beside it the same way.
 mod paths;
 #[cfg(any(target_os = "macos", test))]
-use paths::executable_directory;
+use paths::helper_directory;
 use paths::helper_identifier;
+
+/// Where one helper's executable belongs, given the module's own.
+#[cfg(any(all(target_os = "macos", macos_ability_readers_reviewed), test))]
+pub(crate) fn helper_executable(module: &std::path::Path, kind: UnitKind) -> Option<PathBuf> {
+    Some(helper_directory(module, kind)?.join(helper_identifier(kind)))
+}
 
 const STOP_POLL: Duration = Duration::from_millis(250);
 
@@ -117,7 +123,7 @@ impl Manager {
     pub(crate) fn new(kind: UnitKind, commit: String, launcher: Arc<dyn Launcher>) -> Self {
         let directory = std::env::current_exe()
             .ok()
-            .and_then(|path| executable_directory(&path));
+            .and_then(|path| helper_directory(&path, kind));
         Self::with_directory(kind, commit, launcher, directory)
     }
 

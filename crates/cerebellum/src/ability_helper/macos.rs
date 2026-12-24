@@ -1,4 +1,4 @@
-use super::{executable_directory, helper_identifier, Channel, HelperFuture, Launcher, Process};
+use super::{helper_directory, helper_identifier, Channel, HelperFuture, Launcher, Process};
 use crate::ability_source::UnitKind;
 use cerebellum_macos::{
     code_satisfies_requirement, current_process_leaf_sha1, process_executable_path,
@@ -21,9 +21,11 @@ const SIGNING_LIMIT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const SIGNING_LIMIT: Duration = Duration::from_secs(8);
 
-pub(crate) fn installed_directory() -> Option<PathBuf> {
+/// Where the installed helper lies. The kernel's path of this process has every
+/// link resolved, so a module started through `bin/` still finds its own app.
+pub(crate) fn installed_directory(kind: UnitKind) -> Option<PathBuf> {
     let executable = process_executable_path(std::process::id()).ok()??;
-    executable_directory(&executable)
+    helper_directory(&executable, kind)
 }
 
 fn launch_error(error: impl Debug) -> io::Error {
