@@ -382,7 +382,7 @@ pub(in crate::platform::windows) fn observe_running(
     if !live.matches_grant(grant)
         || live.principal != principal
         || app_blocked(&live)
-        || script_host(&live.image_path)
+        || script_host(&live.image_path, &live.principal)
         || !may_target(&owner)
     {
         return Err(OpenAppError::RunningChanged);

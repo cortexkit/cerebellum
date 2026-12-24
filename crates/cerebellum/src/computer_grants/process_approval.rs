@@ -1,6 +1,8 @@
 //! An EXE or its checked directories being writable by the Windows session
 //! limits approval to one running process, in memory. The access checks cover
-//! those paths, not the app's loaded dependencies.
+//! those paths, not the app's loaded dependencies. So does a runtime such as
+//! `node.exe` that many apps share, because its signature doesn't say which app
+//! runs in it.
 
 use super::{
     lock, AnsweredQuestion, AppCode, AppIdentityUnreadable, ComputerGrants, GrantCaller, GrantNeed,
@@ -17,6 +19,27 @@ use std::sync::{
 pub(super) const ALLOW_RUNNING_APP: &str = "allow_running_app";
 pub(super) const LABEL: &str = "Allow until the app closes";
 pub(super) const WARNING: &str = "Other programs can change this app's files";
+pub(super) const SHARED_RUNTIME_WARNING: &str = "Different apps can run in this program";
+
+/// Why an approval counts only for the running process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessApprovalReason {
+    /// Other programs of the person can change the program's files.
+    #[default]
+    FilesCanChange,
+    /// The program runs many different apps.
+    SharedRuntime,
+}
+
+impl ProcessApprovalReason {
+    /// The line under the choice on the card.
+    pub(super) fn warning(self) -> &'static str {
+        match self {
+            Self::FilesCanChange => WARNING,
+            Self::SharedRuntime => SHARED_RUNTIME_WARNING,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct ProcessScope {

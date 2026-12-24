@@ -119,8 +119,11 @@ pub(super) fn render_options(
             Some(match *id {
                 #[cfg(any(windows, test))]
                 super::process_approval::ALLOW_RUNNING_APP => {
+                    let GrantNeed::App { code, .. } = need else {
+                        return None;
+                    };
                     ConsentOption::grant(*id, super::process_approval::LABEL)
-                        .with_detail(super::process_approval::WARNING)
+                        .with_detail(code.process_approval_reason().warning())
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
                 ALLOW_ALWAYS => ConsentOption::grant(*id, format!("Always allow {app}")),

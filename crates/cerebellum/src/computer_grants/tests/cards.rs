@@ -915,6 +915,34 @@ async fn writable_app_approval_only_covers_the_exact_running_process() {
     assert!(!grants.holds(&consent.caller, &need));
 }
 
+/// The files of a runtime such as `node.exe` can't be changed by other programs,
+/// so its card doesn't say that they can.
+#[test]
+fn a_shared_runtime_card_says_that_different_apps_can_run_in_it() {
+    struct Runtime;
+    impl AppCode for Runtime {
+        fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+            SignedByFixtureTeam.identity()
+        }
+        fn satisfies(&self, _: &str) -> Result<bool, AppIdentityUnreadable> {
+            Ok(false)
+        }
+        fn process_approval_reason(&self) -> ProcessApprovalReason {
+            ProcessApprovalReason::SharedRuntime
+        }
+    }
+    let need = GrantNeed::App {
+        bundle_identity: "node.exe".into(),
+        display_name: "Node.js".into(),
+        code: Arc::new(Runtime),
+    };
+    let choices = [process_approval::ALLOW_RUNNING_APP, DENY];
+    let card = question_body(&need, &choices, false, None);
+    let option = &card["params"]["options"][0];
+    assert_eq!(option["label"], "Allow until the app closes");
+    assert_eq!(option["detail"], "Different apps can run in this program");
+}
+
 pub(crate) const PROCESS_BUNDLE: &str = "com.example.Editor";
 
 pub(crate) fn writable_app_planes(code: &Arc<AppProcessFixture>) -> Planes {

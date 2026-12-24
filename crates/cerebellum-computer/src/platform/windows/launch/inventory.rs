@@ -1,12 +1,12 @@
 use super::super::identity::listed_file::{look, look_again_if_moved, NotListed};
 use super::super::identity::{
-    installed_file_principal, shell_image, IdentityError, ImageHash, ImageStamp,
-    InstalledFile as ImageFacts, Principal,
+    installed_file_principal, shell_image, signed_script_host, IdentityError, ImageHash,
+    ImageStamp, InstalledFile as ImageFacts, Principal,
 };
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 use super::super::identity::{listed_file::Listed, trace_image_stamp};
 use super::super::launch_queue::{advanced_on_deadline, VerifyQueue};
-use super::script_host;
+use super::script_host_path;
 use crate::app_state::source::{InstalledApp, InstalledApps};
 use cerebellum_windows::{
     desk_note, desk_step, file_identity, lock_image_file, read_shortcut, start_menu_directories,
@@ -612,9 +612,10 @@ impl LaunchInventory {
         blocked(&entry.title)
             || file_blocked(&entry.target)
             || file_blocked(&entry.image.path)
-            || script_host(&entry.image.path)
+            || script_host_path(&entry.image.path)
             || facts.is_some_and(|facts| {
                 facts.original.as_deref().is_some_and(blocked)
+                    || signed_script_host(&facts.principal)
                     || blocked(&facts.principal.to_string())
             })
     }
@@ -1319,7 +1320,7 @@ fn inspect_with(
         );
         return Err(IdentityError::ReadingUnavailable);
     }
-    if script_host(&final_path) {
+    if script_host_path(&final_path) {
         return Err(IdentityError::Shell);
     }
     let looked = look(

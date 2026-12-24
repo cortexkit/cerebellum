@@ -17,7 +17,7 @@ use cerebellum_ability::label::{
     marked_if_changed, replace_word_signs, without_stray_marks, MAX_APP_IDENTIFIER_BYTES,
     MAX_APP_NAME_BYTES,
 };
-use cerebellum_computer::platform::windows_principal::Principal;
+use cerebellum_computer::platform::windows_principal::{shared_runtime, Principal};
 
 /// A signer's name on the card, which leaves room for the longest words behind
 /// it within [`MAX_APP_NAME_BYTES`].
@@ -134,8 +134,9 @@ pub(crate) fn program_provenance(
 ) -> AppProvenance {
     let identifier = match principal {
         // The approval holds for this program from this publisher wherever it
-        // runs, unless other programs can change its files.
-        Principal::Signed { program, .. } if !files_can_change => {
+        // runs. When other programs can change its files, or many apps share it,
+        // the approval holds only for the running process.
+        Principal::Signed { program, .. } if !files_can_change && !shared_runtime(principal) => {
             fact(program, MAX_APP_IDENTIFIER_BYTES - ANY_SIGNED_PROGRAM.len())
                 .map(|program| format!("{ANY_SIGNED_PROGRAM}{program}"))
         }
@@ -310,6 +311,16 @@ mod tests {
 
     fn program_shown(principal: &Principal, path: &str, files_can_change: bool) -> [String; 2] {
         program_provenance(principal, Some(path), files_can_change).shown(&principal.to_string())
+    }
+
+    #[test]
+    fn a_runtime_that_many_apps_share_is_shown_by_its_path() {
+        // Its approval doesn't cover every program with that name.
+        let path = r"C:\Program Files\Java\bin\javaw.exe";
+        assert_eq!(
+            program_shown(&signed("Oracle", "", "javaw.exe"), path, false),
+            ["Oracle", path]
+        );
     }
 
     #[test]

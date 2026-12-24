@@ -75,7 +75,9 @@ fn instances_for_principal(
         .filter(|app| &app.identity.principal == principal)
     {
         // Do not mistake a blocked instance for an absent one or make its sibling unique.
-        if blocked(&app.identity) || script_host(&app.identity.image_path) {
+        if blocked(&app.identity)
+            || script_host(&app.identity.image_path, &app.identity.principal)
+        {
             return Err(AppStateReadError::Unreadable);
         }
         instances.push(RunningAppInstance {
@@ -909,7 +911,8 @@ impl AppStateSource for WindowsAppStateSource {
         Ok(inventory
             .into_iter()
             .filter(|(_, identity, _)| {
-                !(self.app_blocked)(identity) && !script_host(&identity.image_path)
+                !(self.app_blocked)(identity)
+                    && !script_host(&identity.image_path, &identity.principal)
             })
             .map(|(pid, identity, frontmost)| RunningApp {
                 name: identity.display_name,

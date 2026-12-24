@@ -192,7 +192,8 @@ const OPERATOR_APPS: &[OperatorApp] = &[
         class: Class::Always,
         platform: "macos",
     },
-    // iPhone Mirroring would let an agent drive the operator's phone app.
+    // iPhone Mirroring would let an agent drive the operator's phone app. Its
+    // counterpart on Windows, Phone Link, is on the Windows protected list.
     OperatorApp {
         identity: Identity::BundleIdentity("com.apple.ScreenContinuity"),
         class: Class::Always,
