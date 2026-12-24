@@ -36,6 +36,9 @@ fn fixture_process() {
         return;
     }
 
+    // Like the native host. Without this, the listener would often refuse the
+    // fixture when these tests simulate a kernel before Linux 6.5.
+    linux::wait_out_start_tick();
     let peer = UnixStream::connect(variable("CK_FIXTURE_BRIDGE")).unwrap();
     let mut observer = UnixStream::connect(variable("CK_FIXTURE_OBSERVER")).unwrap();
     let pid = read_parent_pid();

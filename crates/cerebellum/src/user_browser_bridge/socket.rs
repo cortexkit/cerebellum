@@ -108,7 +108,7 @@ impl SocketListener {
         let metadata = std::fs::symlink_metadata(&path)?;
         let instance = bridge.clone();
         let task = tokio::spawn(async move {
-            accept_peers(instance, admission, || async {
+            accept_peers(instance, admission, connection_time, || async {
                 listener.accept().await.map(|(stream, _)| stream)
             })
             .await;
@@ -123,8 +123,26 @@ impl SocketListener {
     }
 }
 
-async fn accept_peers<A, F>(instance: UserBrowserBridge, admission: Admission, mut accept: A)
-where
+/// When the peer connected, for the comparison with the start of its process.
+#[cfg(target_os = "linux")]
+fn connection_time() -> u64 {
+    // Every process counts as started after time zero, so an unreadable clock
+    // refuses the peers that need this comparison.
+    cerebellum_bridge_protocol::linux::read_boot_ticks().unwrap_or(0)
+}
+
+/// Only the Linux check uses the time.
+#[cfg(not(target_os = "linux"))]
+fn connection_time() -> u64 {
+    0
+}
+
+async fn accept_peers<A, F>(
+    instance: UserBrowserBridge,
+    admission: Admission,
+    connection_time: impl Fn() -> u64,
+    mut accept: A,
+) where
     A: FnMut() -> F,
     F: std::future::Future<Output = io::Result<UnixStream>>,
 {
@@ -134,10 +152,13 @@ where
     loop {
         tokio::select! {
             accepted = accept() => {
-                let stream = match accepted {
+                let (stream, connected_at) = match accepted {
                     Ok(stream) => {
+                        // Before anything else: a process that starts after this
+                        // reading can't pass for the peer.
+                        let connected_at = connection_time();
                         retry = Duration::from_millis(10);
-                        stream
+                        (stream, connected_at)
                     }
                     Err(_) => {
                         // Descriptor pressure and aborted connections can clear
@@ -153,7 +174,7 @@ where
                 let admission = admission.clone();
                 peers.spawn(async move {
                     let _slot = slot;
-                    let identity = peer_identity(&stream, &admission);
+                    let identity = peer_identity(&stream, connected_at, &admission);
                     admit(bridge, stream, identity, admission).await;
                 });
             }
@@ -179,10 +200,17 @@ fn current_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn peer_identity(stream: &UnixStream, admission: &Admission) -> Result<PeerIdentity, Reason> {
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn peer_identity(
+    stream: &UnixStream,
+    connected_at: u64,
+    admission: &Admission,
+) -> Result<PeerIdentity, Reason> {
     match admission {
         #[cfg(target_os = "linux")]
-        Admission::Linux { .. } => super::linux::observe_peer(stream).map(PeerIdentity::Linux),
+        Admission::Linux { .. } => {
+            super::linux::observe_peer(stream, connected_at).map(PeerIdentity::Linux)
+        }
         #[cfg(target_os = "macos")]
         Admission::MacOs => {
             use std::os::fd::AsFd;
@@ -276,6 +304,7 @@ mod accept_tests {
                 Arc::new(|_| Err(Reason::ProtocolError)),
                 Arc::new(check_legacy_parent),
             ),
+            connection_time,
             move || {
                 let index = {
                     let mut times = times.lock().unwrap();
@@ -309,5 +338,52 @@ mod accept_tests {
             );
         }
         task.abort();
+    }
+
+    /// The process of the peer is opened in a task of its own, which can start
+    /// late. The clock has to be read before that, directly after the accept.
+    #[tokio::test]
+    async fn the_connection_time_is_read_before_the_next_step_after_an_accept() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let steps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = |step: &'static str| {
+            let steps = steps.clone();
+            move || steps.lock().unwrap().push(step)
+        };
+        let (accepting, reading_clock, verifying) = (log("accept"), log("clock"), log("verify"));
+        let mut server = Some(server);
+        let task = tokio::spawn(accept_peers(
+            UserBrowserBridge::new(),
+            Admission::injected(
+                Arc::new(move |_| {
+                    verifying();
+                    Err(Reason::UnsignedPeer)
+                }),
+                Arc::new(check_legacy_parent),
+            ),
+            move || {
+                reading_clock();
+                0
+            },
+            move || {
+                accepting();
+                let stream = server.take();
+                async move {
+                    match stream {
+                        Some(stream) => Ok(stream),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(10), read_frame(&mut client))
+            .await
+            .expect("the peer must get its refusal")
+            .unwrap();
+        task.abort();
+        assert_eq!(
+            steps.lock().unwrap()[..4],
+            ["accept", "clock", "accept", "verify"]
+        );
     }
 }

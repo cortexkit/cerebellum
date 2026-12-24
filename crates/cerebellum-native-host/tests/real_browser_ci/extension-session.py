@@ -31,7 +31,7 @@ DIAGNOSTICS = "CK_BRIDGE_CI_HOST_DIAGNOSTICS"
 def scan_release(image):
     contents = image.read_bytes()
     for marker in (DIAGNOSTICS, "windows-stdio.json", "parent-refusal.json", "handshake-failure.json",
-                   "bridge-test-root", "CK_BRIDGE_TEST_DATA_DIR"):
+                   "bridge-test-root", "CK_BRIDGE_TEST_DATA_DIR", "CK_BRIDGE_TEST_NO_PEER_PIDFD"):
         assert marker.encode() not in contents, f"release host contains {marker}"
         assert marker.encode("utf-16-le") not in contents, f"release host contains {marker}"
     print("Non-fixture release host excludes the browser diagnostics and the test root key.", flush=True)

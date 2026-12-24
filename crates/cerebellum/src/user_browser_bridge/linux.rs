@@ -53,8 +53,8 @@ fn endpoint() -> io::Result<(PathBuf, SocketPermissions)> {
     Ok((linux_socket_path()?, SocketPermissions::Private))
 }
 
-pub(super) fn observe_peer(socket: &impl AsFd) -> Result<PeerIdentity, Reason> {
-    linux::observe_peer(socket).map_err(|error| match error {
+pub(super) fn observe_peer(socket: &impl AsFd, connected_at: u64) -> Result<PeerIdentity, Reason> {
+    linux::observe_peer(socket, connected_at).map_err(|error| match error {
         PeerObservationError::WrongUser => Reason::WrongUser,
         PeerObservationError::Observation(_) => Reason::UnsignedPeer,
     })

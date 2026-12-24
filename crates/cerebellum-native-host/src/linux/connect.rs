@@ -47,7 +47,13 @@ impl PendingConnection {
         })
     }
 
-    pub(super) fn open(self) -> io::Result<UnixStream> {
+    /// Read the clock, then connect. The time is only good for telling whether
+    /// the server started before the connection if it's read first.
+    pub(super) fn open(
+        self,
+        read_clock: impl FnOnce() -> io::Result<u64>,
+    ) -> io::Result<(UnixStream, u64)> {
+        let connected_at = read_clock()?;
         // A same-user listener can fill its backlog. A blocking connect would
         // wait for that listener before any handshake deadline can take effect.
         // SAFETY: the socket is live and length covers the initialized Unix
@@ -70,6 +76,6 @@ impl PendingConnection {
             return Err(error);
         }
         self.socket.set_nonblocking(false)?;
-        Ok(self.socket)
+        Ok((self.socket, connected_at))
     }
 }

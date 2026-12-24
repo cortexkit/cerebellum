@@ -125,7 +125,7 @@ fn peer_observation_keeps_read_errors_distinct_from_wrong_user_and_kernel_floor(
         observation.to_string(),
         "could not observe socket peer: unsupported peer pidfd"
     );
-    assert!(!observation.to_string().contains("needs Linux 6.5+"));
+    assert!(!observation.to_string().contains("needs Linux"));
     assert!(observation.source().is_some());
     assert_eq!(
         PeerObservationError::WrongUser.to_string(),
@@ -138,11 +138,113 @@ fn peer_observation_keeps_read_errors_distinct_from_wrong_user_and_kernel_floor(
 fn socket_pidfd_names_the_credential_pid_not_a_substituted_pid() {
     probe_kernel().unwrap();
     let (socket, _other) = UnixStream::pair().unwrap();
-    let peer = observe_peer(&socket).unwrap();
+    // Without SO_PEERPIDFD this process would count as started too late.
+    let peer = observe_peer(&socket, 0).unwrap();
+    assert_eq!(peer.must_predate, None);
     assert_eq!(peer.pid, std::process::id());
     assert!(require_pid(&peer.pidfd, peer.pid).is_ok());
     assert!(require_pid(&peer.pidfd, peer.pid + 1).is_err());
     assert!(require_live(&peer.pidfd).is_ok());
+}
+
+const ENOPROTOOPT: i32 = 92;
+const EINVAL: i32 = 22;
+const EPERM: i32 = 1;
+
+fn credentials(pid: u32) -> PeerCredentials {
+    PeerCredentials {
+        pid: pid.try_into().unwrap(),
+        uid: read_effective_uid(),
+        gid: 0,
+    }
+}
+
+#[test]
+fn another_user_is_refused_before_its_process_is_opened() {
+    let creds = PeerCredentials {
+        uid: read_effective_uid() ^ 1,
+        ..credentials(std::process::id())
+    };
+    let refusal = identify_peer(&creds, u64::MAX, || {
+        panic!("another user's process must not be opened")
+    });
+    assert!(matches!(refusal, Err(PeerObservationError::WrongUser)));
+}
+
+#[test]
+fn the_process_id_is_used_only_where_the_kernel_has_no_peer_pidfd() {
+    let identify = |errno| {
+        identify_peer(&credentials(std::process::id()), 1234, || {
+            Err(io::Error::from_raw_os_error(errno))
+        })
+    };
+    let peer = identify(ENOPROTOOPT).unwrap();
+    assert_eq!(peer.must_predate, Some(1234));
+    assert!(require_pid(&peer.pidfd, std::process::id()).is_ok());
+    for errno in [EINVAL, EPERM] {
+        assert!(matches!(
+            identify(errno),
+            Err(PeerObservationError::Observation(error)) if error.raw_os_error() == Some(errno)
+        ));
+    }
+}
+
+#[test]
+fn a_process_that_started_after_the_connection_is_not_the_peer() {
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let connected_at = read_boot_ticks().unwrap();
+    let child = Child(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .env_clear()
+            .spawn()
+            .unwrap(),
+    );
+    let started = ProcessStat::read(child.0.id()).unwrap().start_ticks;
+    let trust = PeerTrust::for_test("/tmp".into(), "/tmp".into(), Duration::from_secs(60));
+    let verify = |connected_at| {
+        identify_peer(&credentials(child.0.id()), connected_at, || {
+            Err(io::Error::from_raw_os_error(ENOPROTOOPT))
+        })
+        .unwrap()
+        .verify_host(&trust)
+        .unwrap_err()
+        .to_string()
+    };
+    let late = "peer process did not start before the connection";
+    assert_eq!(verify(connected_at), late);
+    assert_eq!(verify(started), late, "the same tick counts as later");
+    // An earlier process gets to the next check, which this program fails.
+    assert_ne!(verify(started + 1), late);
+}
+
+#[test]
+fn the_wait_ends_with_the_start_tick_or_when_the_clock_fails() {
+    let mut readings = [99, 100, 100, 101].into_iter();
+    wait_out_tick(100, || Ok(readings.next().expect("the tick was over")));
+    assert_eq!(readings.next(), None, "the wait ended in the start tick");
+
+    let mut reads = 0;
+    wait_out_tick(100, || {
+        reads += 1;
+        Err(io::ErrorKind::Other.into())
+    });
+    assert_eq!(reads, 1);
+    // A clock that stands still: this returns at all.
+    let started = Instant::now();
+    wait_out_tick(100, || Ok(100));
+    assert!(started.elapsed() >= Duration::from_millis(50));
+
+    wait_out_start_tick();
+    let own = ProcessStat::read(std::process::id()).unwrap().start_ticks;
+    assert!(read_boot_ticks().unwrap() > own);
 }
 
 #[test]
@@ -152,7 +254,7 @@ fn deleted_exe_link_refuses_even_if_the_original_path_is_allowed() {
     let deleted = Path::new("/opt/google/chrome/chrome (deleted)");
     let error = require_named_image(deleted).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    assert!(!error.to_string().contains("needs Linux 6.5+"));
+    assert!(!error.to_string().contains("needs Linux"));
 }
 
 #[test]

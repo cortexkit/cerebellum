@@ -60,7 +60,7 @@ fn full_linux_socket_backlog_refuses_without_waiting() {
     let pending = connect::PendingConnection::new(&endpoint).unwrap();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let _ = tx.send(pending.open());
+        let _ = tx.send(pending.open(read_boot_ticks));
     });
     let error = rx
         .recv_timeout(Duration::from_millis(500))
@@ -70,14 +70,35 @@ fn full_linux_socket_backlog_refuses_without_waiting() {
     assert!(error.to_string().contains("cerebellum socket is busy"));
 
     let _accepted = listener.accept().unwrap();
-    let connected = connect::PendingConnection::new(&endpoint)
+    let (connected, _) = connect::PendingConnection::new(&endpoint)
         .unwrap()
-        .open()
+        .open(read_boot_ticks)
         .unwrap();
     // SAFETY: connected is live and F_GETFL reads its flags without an argument.
     let flags = unsafe { libc::fcntl(connected.as_raw_fd(), libc::F_GETFL) };
     assert!(flags >= 0);
     assert_eq!(flags & libc::O_NONBLOCK, 0, "handshake needs blocking I/O");
+}
+
+#[test]
+fn the_clock_is_read_before_the_server_sees_a_connection() {
+    let scratch = Scratch::new("clock");
+    let endpoint = scratch.0.join("socket");
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (_socket, connected_at) = connect::PendingConnection::new(&endpoint)
+        .unwrap()
+        .open(|| {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock,
+                "the host connected before it read the clock"
+            );
+            Ok(1234)
+        })
+        .unwrap();
+    assert_eq!(connected_at, 1234);
+    assert!(listener.accept().is_ok());
 }
 
 /// The relay is idle: only the recheck of the key list can end it.

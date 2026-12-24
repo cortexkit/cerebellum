@@ -15,6 +15,9 @@ use std::time::Duration;
 /// Names the folder that holds the key list in test builds. They have no default,
 /// so that no test can read the person's own CortexKit data folder.
 pub const DATA_DIR_ENV: &str = "CK_BRIDGE_TEST_DATA_DIR";
+/// When set, test builds on Linux act as if the kernel had no `SO_PEERPIDFD`, like
+/// every kernel before 6.5.
+pub const NO_PEER_PIDFD_ENV: &str = "CK_BRIDGE_TEST_NO_PEER_PIDFD";
 /// The signer of ordinary test programs.
 pub const TEST_SIGNER: &str = "bridge-test-peer-1";
 const ROOT_ID: &str = "bridge-test-root";
