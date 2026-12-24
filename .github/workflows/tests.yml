@@ -137,6 +137,17 @@ jobs:
           cargo test --locked -p cerebellum --lib -- ability
           cargo test --locked -p cerebellum --features test-support --lib -- ability
 
+      # Sending email and mail for one address compile only with their review keys,
+      # so the gate's unkeyed build never runs them. The `-ci` values are refused
+      # by release builds. What only a Mac can test of them needs a Mac.
+      - name: Apple Mail tests (review keys bound)
+        env:
+          CEREBELLUM_APP_COMMANDS_REVIEW_REVISION: app-commands-ci
+          CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION: mail-address-ci
+        run: |
+          cargo clippy --locked -p cerebellum --all-targets -- -D warnings
+          cargo test --locked -p cerebellum --lib -- mail email ability
+
       # Run cerebellum's build script with the review keys release-build.sh
       # exports, without packaging anything, so a key that no longer matches
       # its reviewed commit fails the train rather than the release. The macOS
