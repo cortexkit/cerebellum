@@ -29,24 +29,37 @@ use readers_review_binding::Binding;
 
 const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
 
+/// The review keys whose reviewed commit is compared with the tree.
 struct MacReviewRevisions {
     readers: Option<String>,
     picture: Option<String>,
     commands: Option<String>,
+    mail_address: Option<String>,
 }
 
 impl MacReviewRevisions {
-    /// The Mail commands key, when it names a reviewed commit.
-    fn reviewed_commands(&self) -> Option<&str> {
-        let revision = self.commands.as_deref()?;
-        app_commands_review::BINDING
-            .reviewed_commit(revision)
-            .map(|_| revision)
+    /// The lines of all these keys that this build is bound with, but those of
+    /// the keys `own`, whose check looks at its own line itself.
+    fn others(&self, own: &[&str]) -> OtherBindings<'_> {
+        let all = [
+            (readers_review_binding::READERS, &self.readers),
+            (picture_text_review::BINDING, &self.picture),
+            (app_commands_review::COMMANDS.binding, &self.commands),
+            (app_commands_review::ADDRESS.binding, &self.mail_address),
+        ];
+        all.into_iter()
+            .filter(|(binding, _)| !own.contains(&binding.key))
+            .filter_map(|(binding, revision)| {
+                let revision = revision.as_deref()?;
+                binding.reviewed_commit(revision)?;
+                Some((binding, revision))
+            })
+            .collect()
     }
 }
 
-/// The lines of the other keys bound in this build. Each key is reviewed on
-/// its own, so its line must not make another key's review stale.
+/// The lines of the other keys bound in this build, for
+/// [`readers_review_binding::without_bound_lines`].
 type OtherBindings<'a> = Vec<(Binding, &'a str)>;
 
 fn main() {
@@ -58,62 +71,45 @@ fn main() {
     bind_windows_agent_browser_review();
     bind_takeover_timed_approval_review();
     bind_ability_package_host_review();
-    bind_host_builtin_reviews();
     bind_permission_notice_review();
     bind_review_copy_driver();
     let mac_reviews = MacReviewRevisions {
         readers: review_env(READERS_REVIEW_KEY),
         picture: review_env(picture_text_review::KEY),
-        commands: review_env(app_commands_review::BINDING.key),
+        commands: review_env(app_commands_review::COMMANDS.binding.key),
+        mail_address: review_env(app_commands_review::ADDRESS.binding.key),
     };
-    bind_app_commands_review(&mac_reviews);
+    bind_mail_reviews(&mac_reviews);
     bind_macos_ability_readers_review(&mac_reviews);
     bind_macos_picture_text_review(&mac_reviews);
 
     build_provenance::bind();
 }
 
-fn bind_host_builtin_reviews() {
-    println!("cargo:rustc-check-cfg=cfg(mail_address_reviewed)");
-    println!("cargo:rustc-check-cfg=cfg(mail_reviewed)");
-    let reviewed = host_builtins::HOST_BUILTINS
-        .iter()
-        .filter_map(|builtin| {
-            let key = builtin.review_key;
-            println!("cargo:rerun-if-env-changed={key}");
-            std::env::var(key)
-                .is_ok_and(|revision| !revision.trim().is_empty())
-                .then(|| {
-                    if builtin.name == host_builtins::MAIL_ADDRESS {
-                        println!("cargo:rustc-cfg=mail_address_reviewed");
-                        bind_mail_worker();
-                    }
-                    key
-                })
-        })
-        .collect::<Vec<_>>();
-    println!(
-        "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
-        reviewed.join(",")
-    );
-}
+/// The keys of the two Mail abilities. Either brings the code that hands an email
+/// to Mail.
+fn bind_mail_reviews(revisions: &MacReviewRevisions) {
+    use app_commands_review::{ADDRESS, COMMANDS};
 
-fn bind_app_commands_review(revisions: &MacReviewRevisions) {
-    use app_commands_review::{parse, Revision, BINDING};
-
-    let key = BINDING.key;
-    println!("cargo:rustc-check-cfg=cfg(app_commands_reviewed)");
-    println!("cargo:rustc-check-cfg=cfg(app_commands_test_support)");
-    println!("cargo:rustc-check-cfg=cfg(mail_command_worker)");
-    let revision = revisions.commands.as_deref().unwrap_or_default();
+    for cfg in [
+        "mail_address_reviewed",
+        "mail_reviewed",
+        "app_commands_reviewed",
+        "app_commands_test_support",
+        "mail_command_worker",
+    ] {
+        println!("cargo:rustc-check-cfg=cfg({cfg})");
+    }
     let release = std::env::var("PROFILE").as_deref() == Ok("release");
-    let bound = parse(revision, release).unwrap_or_else(|message| panic!("{key}: {message}"));
+    let commands = mail_key_is_bound(&COMMANDS, &revisions.commands, revisions, release);
+    let address = mail_key_is_bound(&ADDRESS, &revisions.mail_address, revisions, release);
+
     let fixture = app_commands_fixture(
-        revision,
+        revisions.commands.as_deref().unwrap_or_default(),
         std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some(),
         release,
     )
-    .unwrap_or_else(|message| panic!("{key}: {message}"));
+    .unwrap_or_else(|message| panic!("{}: {message}", COMMANDS.binding.key));
     if fixture {
         println!("cargo:rustc-cfg=app_commands_test_support");
     }
@@ -121,41 +117,69 @@ fn bind_app_commands_review(revisions: &MacReviewRevisions) {
     if fixture || std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-cfg=mail_command_worker");
     }
+    if commands {
+        println!("cargo:rustc-cfg=app_commands_reviewed");
+    }
+    if address {
+        println!("cargo:rustc-cfg=mail_address_reviewed");
+    }
+    if commands || address {
+        println!("cargo:rustc-cfg=mail_reviewed");
+    }
+
+    let bound = [(COMMANDS, commands), (ADDRESS, address)];
+    let builtins = host_builtins::HOST_BUILTINS.iter().filter_map(|builtin| {
+        let key = bound
+            .iter()
+            .find(|(key, _)| key.binding.key == builtin.review_key);
+        let (key, bound) = key.expect("each ability that the host runs has one of the Mail keys");
+        bound.then_some(key.binding.key)
+    });
+    println!(
+        "cargo:rustc-env=CEREBELLUM_BOUND_HOST_BUILTINS={}",
+        builtins.collect::<Vec<_>>().join(",")
+    );
+}
+
+/// Whether the build carries this key. A key that names a reviewed commit stops
+/// the build unless the reviewed code is still the code being built.
+fn mail_key_is_bound(
+    mail: &app_commands_review::MailKey,
+    revision: &Option<String>,
+    revisions: &MacReviewRevisions,
+    release: bool,
+) -> bool {
+    use app_commands_review::Revision;
+
+    let key = mail.binding.key;
+    let revision = revision.as_deref().unwrap_or_default();
+    let bound = mail
+        .parse(revision, release)
+        .unwrap_or_else(|message| panic!("{key}: {message}"));
     if let Revision::Reviewed(sha) = bound {
         watch_reviewed_tree(release);
-        if let Err(message) = check_reviewed_commands_commit(sha, revisions) {
+        if let Err(message) = check_reviewed_mail_commit(&mail.binding, sha, revisions) {
             panic!("{key} ({revision}): {message}");
         }
     }
-    if bound != Revision::Unbound {
-        println!("cargo:rustc-cfg=app_commands_reviewed");
-        bind_mail_worker();
-    }
-}
-
-/// Either Mail ability that hands an email to Mail brings the worker for it.
-fn bind_mail_worker() {
-    println!("cargo:rustc-cfg=mail_reviewed");
+    bound != Revision::Unbound
 }
 
 /// The rules are those of the readers key: the reviewed commit must be an
 /// ancestor of the commit being built, and none of the reviewed paths may
 /// differ from it apart from the binding lines in release-build.sh.
-fn check_reviewed_commands_commit(sha: &str, revisions: &MacReviewRevisions) -> Result<(), String> {
+fn check_reviewed_mail_commit(
+    binding: &Binding,
+    sha: &str,
+    revisions: &MacReviewRevisions,
+) -> Result<(), String> {
     let commit = reviewed_ancestor(sha)?;
-    check_reviewed_tree(&commit, "app-commands")?;
-    let mut others = OtherBindings::new();
-    if let Some(readers) = &revisions.readers {
-        others.push((readers_review_binding::READERS, readers));
-    }
-    if let Some(picture) = &revisions.picture {
-        others.push((picture_text_review::BINDING, picture));
-    }
+    check_reviewed_tree(&commit, "Mail")?;
     check_reviewed_release_script(
         &commit,
-        "app-commands binding line",
-        &others,
-        |reviewed, current| app_commands_review::BINDING.script_matches_review(reviewed, current),
+        "Mail binding line",
+        &revisions.others(&[binding.key]),
+        |reviewed, current| binding.script_matches_review(reviewed, current),
     )
 }
 
@@ -341,13 +365,9 @@ fn check_reviewed_readers_commit(
 }
 
 /// The readers and picture-text checks know each other's line already
-/// ([`paired_or`]). Only the Mail commands line is another key's to them.
+/// ([`paired_or`]).
 fn beside_readers_and_picture(revisions: &MacReviewRevisions) -> OtherBindings<'_> {
-    revisions
-        .reviewed_commands()
-        .map(|revision| (app_commands_review::BINDING, revision))
-        .into_iter()
-        .collect()
+    revisions.others(&[READERS_REVIEW_KEY, picture_text_review::KEY])
 }
 
 /// A build with both the readers and the picture-text key must pass their
@@ -501,11 +521,7 @@ fn check_reviewed_release_script(
         .filter(std::fs::Metadata::is_file)
         .and_then(|_| std::fs::read_to_string(&path).ok())
         .ok_or_else(|| stale("the working tree copy is not a readable regular file"))?;
-    let alone = |text: String| {
-        others.iter().try_fold(text, |text, (binding, revision)| {
-            binding.without_bound_line(&text, revision)
-        })
-    };
+    let alone = |text| readers_review_binding::without_bound_lines(text, others);
     let reviewed = alone(reviewed).map_err(stale)?;
     for current in [head, index, working] {
         let current = alone(current).map_err(stale)?;

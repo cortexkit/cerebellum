@@ -23,8 +23,9 @@ hardened copy.
 
 ## What the module signature permits
 
-Without Apple Mail commands, the module has no entitlements. With those
-commands enabled, it has exactly one: `com.apple.security.automation.apple-events`.
+Without the two Apple Mail abilities, the Mail commands and Mail to one address,
+the module has no entitlements. With either enabled, it has exactly one:
+`com.apple.security.automation.apple-events`.
 This permits the module to ask macOS for Automation access. It does not grant
 access or restrict it to Mail. The code verifies the running Apple Mail process
 and directs the supported commands only to that process. The bare checker

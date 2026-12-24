@@ -1,5 +1,5 @@
-//! The review key of the Apple Mail commands: its forms, its line in
-//! release-build.sh and the files it covers. These call the code build.rs
+//! The review keys of the two Apple Mail abilities: their forms, their lines in
+//! release-build.sh and the files they cover. These call the code build.rs
 //! uses, without Git. scripts/test-reader-review-key-cache.sh runs the build
 //! script itself.
 
@@ -12,46 +12,77 @@ use super::readers_review_inventory::readers_review_paths;
 #[path = "../../app_commands_review.rs"]
 mod review;
 
-use readers_review_binding::READERS;
-use review::{parse, Revision, BINDING};
+use readers_review_binding::{without_bound_lines, Binding, READERS};
+use review::{MailKey, Revision, ADDRESS, COMMANDS};
 
 const RELEASE_SCRIPT: &str = include_str!("../../../../scripts/release-build.sh");
 const REVISION: &str = "macos-app-commands-review/v1@012abcd";
+const ADDRESS_REVISION: &str = "mail-address-review/v1@345abcd";
+/// Each Mail key with its line, and the value that other tests bind it with.
+const MAIL_KEYS: [(MailKey, &str, &str); 2] = [
+    (COMMANDS, REVISION, "app-commands-ci"),
+    (ADDRESS, ADDRESS_REVISION, "mail-address-ci"),
+];
 
 #[test]
 fn only_the_exact_form_binds_an_optimised_build() {
-    for release in [false, true] {
-        assert_eq!(parse("", release), Ok(Revision::Unbound));
-        assert_eq!(parse(REVISION, release), Ok(Revision::Reviewed("012abcd")));
-        let full = "0123456789abcdef0123456789abcdef01234567";
-        assert_eq!(
-            parse(&format!("macos-app-commands-review/v1@{full}"), release),
-            Ok(Revision::Reviewed(full))
-        );
-        for refused in [
-            " ",
-            "x",
-            "012abcd",
-            "app-commands-ci ",
-            "mail-recordings-test",
-            "macos-ability-readers-review/v1@012abcd",
-            "macos-app-commands-review/v2@012abcd",
-            "macos-app-commands-review/v1@",
-            "macos-app-commands-review/v1@012abc",
-            "macos-app-commands-review/v1@012Abcd",
-            "macos-app-commands-review/v1@refs/heads/main",
-            "macos-app-commands-review/v1@0123456789abcdef0123456789abcdef012345678",
-            " macos-app-commands-review/v1@012abcd",
-            "macos-app-commands-review/v1@012abcd ",
-            "macos-app-commands-review/v1@012abcd\n",
-        ] {
-            assert!(parse(refused, release).is_err(), "{refused:?}");
+    let full = "0123456789abcdef0123456789abcdef01234567";
+    for (key, revision, for_tests) in MAIL_KEYS {
+        let name = key.binding.name;
+        let short = revision.strip_prefix(name).unwrap();
+        let named = |sha: &str| format!("{name}{sha}");
+        for release in [false, true] {
+            assert_eq!(key.parse("", release), Ok(Revision::Unbound));
+            assert_eq!(key.parse(revision, release), Ok(Revision::Reviewed(short)));
+            assert_eq!(
+                key.parse(&named(full), release),
+                Ok(Revision::Reviewed(full))
+            );
+            for refused in [
+                " ".to_owned(),
+                "x".to_owned(),
+                short.to_owned(),
+                format!("{for_tests} "),
+                "mail-recordings-test".to_owned(),
+                "macos-ability-readers-review/v1@012abcd".to_owned(),
+                revision.replace("/v1@", "/v2@"),
+                named(""),
+                named("012abc"),
+                named("012Abcd"),
+                named("refs/heads/main"),
+                named(&format!("{full}8")),
+                format!(" {revision}"),
+                format!("{revision} "),
+                format!("{revision}\n"),
+            ] {
+                assert!(key.parse(&refused, release).is_err(), "{refused:?}");
+            }
+        }
+        for unreviewed in [for_tests, "desk-check-only/x"] {
+            assert_eq!(key.parse(unreviewed, false), Ok(Revision::Unreviewed));
+            assert!(key.parse(unreviewed, true).is_err(), "{unreviewed}");
+        }
+        // One key's value never binds the other.
+        for (other, revision, for_tests) in MAIL_KEYS {
+            if other.binding.key != key.binding.key {
+                assert!(key.parse(revision, false).is_err());
+                assert!(key.parse(for_tests, false).is_err());
+            }
         }
     }
-    for unreviewed in ["app-commands-ci", "desk-check-only/x"] {
-        assert_eq!(parse(unreviewed, false), Ok(Revision::Unreviewed));
-        assert!(parse(unreviewed, true).is_err(), "{unreviewed}");
-    }
+}
+
+/// Every key whose reviewed commit build.rs compares with the tree, with a value.
+fn all_keys() -> [(Binding, &'static str); 4] {
+    [
+        (READERS, "macos-ability-readers-review/v1@789abcd"),
+        (
+            picture_text_review::BINDING,
+            "macos-picture-text-review/v1@789abcd",
+        ),
+        (COMMANDS.binding, REVISION),
+        (ADDRESS.binding, ADDRESS_REVISION),
+    ]
 }
 
 /// release-build.sh without the lines of the keys that these tests bind. A
@@ -60,7 +91,7 @@ fn only_the_exact_form_binds_an_optimised_build() {
 /// So no test here judges the real key lines. build.rs compares the real script
 /// with the reviewed commit and stops the build if anything else changed.
 fn unbound_script() -> String {
-    let keys = [READERS, picture_text_review::BINDING, BINDING].map(|binding| binding.key);
+    let keys = all_keys().map(|(binding, _)| binding.key);
     let bound = |line: &&str| {
         keys.iter()
             .any(|key| line.starts_with(&format!("export {key}=")))
@@ -70,7 +101,7 @@ fn unbound_script() -> String {
 }
 
 /// `script` with a line for `binding` directly below its anchor.
-fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str) -> String {
+fn bound(script: &str, binding: &Binding, revision: &str) -> String {
     let anchor = format!("{}\n", binding.anchor);
     assert_eq!(script.matches(&anchor).count(), 1, "{}", binding.key);
     let line = format!("{anchor}export {}={revision}\n", binding.key);
@@ -80,62 +111,88 @@ fn bound(script: &str, binding: &readers_review_binding::Binding, revision: &str
 #[test]
 fn the_release_script_may_gain_only_the_line_below_the_anchor() {
     let script = unbound_script();
-    let check = |current: &str| BINDING.script_matches_review(&script, current);
-    let with_key = bound(&script, &BINDING, REVISION);
-    assert_eq!(check(&script), Ok(()));
-    assert_eq!(check(&with_key), Ok(()));
-    let line = format!("export {}={REVISION}", BINDING.key);
-    for changed in [
-        format!("{with_key}echo unreviewed\n"),
-        format!("{script}{line}\n"),
-        with_key.replace(&line, &format!("{line}; echo unreviewed")),
-        with_key.replace(&line, &format!("{line}\n{line}")),
-        with_key.replace(&line, &format!("export {}=app-commands-ci", BINDING.key)),
-        with_key.replace(&line, &format!("export {}=\"{REVISION}\"", BINDING.key)),
-        script.replace(BINDING.anchor, "# another anchor"),
-    ] {
-        assert!(check(&changed).is_err());
+    for (key, revision, for_tests) in MAIL_KEYS {
+        let binding = key.binding;
+        let check = |current: &str| binding.script_matches_review(&script, current);
+        let with_key = bound(&script, &binding, revision);
+        assert_eq!(check(&script), Ok(()));
+        assert_eq!(check(&with_key), Ok(()));
+        let line = format!("export {}={revision}", binding.key);
+        for changed in [
+            format!("{with_key}echo unreviewed\n"),
+            format!("{script}{line}\n"),
+            with_key.replace(&line, &format!("{line}; echo unreviewed")),
+            with_key.replace(&line, &format!("{line}\n{line}")),
+            with_key.replace(&line, &format!("export {}={for_tests}", binding.key)),
+            with_key.replace(&line, &format!("export {}=\"{revision}\"", binding.key)),
+            script.replace(binding.anchor, "# another anchor"),
+        ] {
+            assert!(check(&changed).is_err(), "{}", binding.key);
+        }
     }
 }
 
+/// The keys can be bound in any order, also when each review saw a script that
+/// already had the lines of some others.
 #[test]
 fn keys_bound_together_do_not_make_each_other_stale() {
-    let readers = "macos-ability-readers-review/v1@789abcd";
-    let picture = "macos-picture-text-review/v1@789abcd";
-    let all = [
-        (READERS, readers),
-        (picture_text_review::BINDING, picture),
-        (BINDING, REVISION),
-    ];
-    let unbound = unbound_script();
-    let script = all
-        .iter()
-        .fold(unbound.clone(), |script, (binding, revision)| {
+    let all = all_keys();
+    let bind = |script: String, keys: &[(Binding, &str)]| {
+        keys.iter().fold(script, |script, (binding, revision)| {
             bound(&script, binding, revision)
-        });
-    // The Mail commands were reviewed before the other two keys were bound.
-    let alone = all[..2]
-        .iter()
-        .try_fold(script.clone(), |script, (binding, revision)| {
-            binding.without_bound_line(&script, revision)
         })
-        .unwrap();
-    assert_eq!(BINDING.script_matches_review(&unbound, &alone), Ok(()));
-    // And the other two pass their common check with the Mail line set aside.
-    let pair = BINDING.without_bound_line(&script, REVISION).unwrap();
+    };
+    let unbound = unbound_script();
+    let script = bind(unbound.clone(), &all);
+    for (binding, _) in [all[2], all[3]] {
+        let others: Vec<_> = all
+            .into_iter()
+            .filter(|(other, _)| other.key != binding.key)
+            .collect();
+        let current = without_bound_lines(script.clone(), &others).unwrap();
+        for already_bound in 0..=others.len() {
+            let reviewed = bind(unbound.clone(), &others[..already_bound]);
+            let reviewed = without_bound_lines(reviewed, &others).unwrap();
+            assert_eq!(binding.script_matches_review(&reviewed, &current), Ok(()));
+        }
+    }
+    // The readers and picture-text keys pass their common check with both Mail
+    // lines set aside.
+    let pair = without_bound_lines(script, &all[2..]).unwrap();
+    let [(_, readers), (_, picture), ..] = all;
     assert_eq!(
         picture_text_review::paired_script_matches_review(&unbound, &pair, readers, picture),
         Ok(())
     );
+}
 
-    // Only the line this build is bound with is set aside, only in its place.
-    let other = "macos-app-commands-review/v1@7654321";
-    assert_eq!(BINDING.without_bound_line(&script, other).unwrap(), script);
-    let moved = format!("{unbound}export {}={REVISION}\n", BINDING.key);
-    assert_eq!(BINDING.without_bound_line(&moved, REVISION).unwrap(), moved);
-    let tampered = bound(&unbound, &BINDING, "$(echo unreviewed)");
-    let kept = BINDING.without_bound_line(&tampered, "$(echo unreviewed)");
-    assert_eq!(kept.unwrap(), tampered);
+/// The line of another key is set aside only in its place, only once, and only
+/// with the value that this build is bound with.
+#[test]
+fn any_other_line_of_another_key_makes_the_review_stale() {
+    let unbound = unbound_script();
+    for mine in [COMMANDS.binding, ADDRESS.binding] {
+        for (other, revision) in all_keys() {
+            if other.key == mine.key {
+                continue;
+            }
+            let check = |current: String| {
+                let others = [(other, revision)];
+                let current = without_bound_lines(current, &others)?;
+                mine.script_matches_review(&unbound, &current)
+            };
+            let right = bound(&unbound, &other, revision);
+            assert_eq!(check(right.clone()), Ok(()));
+            let line = format!("export {}={revision}\n", other.key);
+            let elsewhere = format!("{unbound}{line}");
+            let twice = right.replace(&line, &line.repeat(2));
+            let another_value = bound(&unbound, &other, &format!("{}7654321", other.name));
+            let command = bound(&unbound, &other, "$(echo unreviewed)");
+            for changed in [elsewhere, twice, another_value, command] {
+                assert!(check(changed).is_err(), "{} beside {}", other.key, mine.key);
+            }
+        }
+    }
 }
 
 /// What a file that takes part in the Mail commands names.
@@ -146,6 +203,7 @@ const MARKERS: &[&str] = &[
     "app_command",
     "APP_COMMANDS",
     "app-commands",
+    "mail-events",
     "MailDraft",
     "MAIL_DRAFTS",
     "mail_handoffs",

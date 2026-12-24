@@ -496,11 +496,11 @@ jobs:
           # Entitlements per binary come from one script, which the archive
           # check below and scripts/stage.sh also ask.
           source scripts/release/clean-env.sh
-          app_commands=$(release_build --app-commands-bound)
+          mail_events=$(release_build --mail-events-bound)
           checked=$(bash scripts/release/program-hashes.sh check "$RELEASE_BINARIES" "$PROGRAM_HASHES")
           [[ "$checked" == unchanged ]] || { echo '::error::The programs were not checked against the build'; exit 1; }
           for binary in "${binaries[@]}"; do
-            entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$app_commands" "$binary")
+            entitlements=$(bash scripts/release/signing-inputs.sh entitlements "$mail_events" "$binary")
             bash scripts/release/macos-sign-notarize.sh "$RELEASE_BINARIES/$binary" "assets/$binary-$PLATFORM.zip" \
               "$notices" ${entitlements:+"$entitlements"}
           done
@@ -651,10 +651,10 @@ jobs:
               if [[ "$RUNNER_OS" == macOS ]]; then
                 if [[ "$SIGN_MACOS" == true ]]; then
                   # Exactly the entitlements the signing step used for this binary, and an Info.plist only where it may have one.
-                  if [[ -z "${app_commands:-}" ]]; then
-                    app_commands=$(cd .. && source scripts/release/clean-env.sh && release_build --app-commands-bound)
+                  if [[ -z "${mail_events:-}" ]]; then
+                    mail_events=$(cd .. && source scripts/release/clean-env.sh && release_build --mail-events-bound)
                   fi
-                  checks=$(bash ../scripts/release/signing-inputs.sh check-args "$app_commands" "$binary")
+                  checks=$(bash ../scripts/release/signing-inputs.sh check-args "$mail_events" "$binary")
                   reviewed=()
                   while IFS= read -r argument; do
                     [[ -z "$argument" ]] || reviewed+=("$argument")

@@ -2,9 +2,9 @@
 # Proofs that ck-cerebellum is signed with exactly the entitlements its build
 # calls for and embeds no Info.plist, and that check-placed-hardening.sh
 # refuses anything else:
-#   - with the app-commands key bound, the Apple Events entitlement is
-#     required;
-#   - with the key unbound, no entitlement is allowed;
+#   - with the key of the Mail commands or of Mail to one address bound, the
+#     Apple Events entitlement is required;
+#   - with both unbound, no entitlement is allowed;
 #   - either way the module may not embed an Info.plist. Only the PIM and FDA
 #     helpers may, through --allow-info-plist, which allows nothing else.
 #
@@ -113,13 +113,14 @@ sys.exit(0 if ok and type(e["com.apple.security.automation.apple-events"]) is bo
 expect "stage.sh signs the module with the identifier ck-cerebellum" 0 "" \
   grep -q '^DEPLOYED_NAME="ck-cerebellum"$' "$STAGE"
 
-# release-build.sh answers the question the signers ask from the key it binds.
+# release-build.sh answers the question the signers ask from the keys it binds.
+# scripts/test-release-review-keys.sh asks it with each of them.
 source "$SCRIPT_DIR/release/clean-env.sh"
-bound_line="$(grep -c '^export CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=' "$REPO/scripts/release-build.sh" || true)"
+bound_line="$(grep -cE '^export CEREBELLUM_(APP_COMMANDS|MAIL_ADDRESS)_REVIEW_REVISION=' "$REPO/scripts/release-build.sh" || true)"
 want=no
 [ "$bound_line" = 0 ] || want=yes
-expect_lines "release-build.sh --app-commands-bound follows the key it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
-  env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc "$REPO/scripts/release-build.sh" --app-commands-bound
+expect_lines "release-build.sh --mail-events-bound follows the keys it binds" "$want"$'\n'"$RELEASE_SUCCESS_MARKER" \
+  env -i PATH="$PATH" HOME="$HOME" bash --noprofile --norc "$REPO/scripts/release-build.sh" --mail-events-bound
 
 # --- The signature proofs, on macOS. ---
 

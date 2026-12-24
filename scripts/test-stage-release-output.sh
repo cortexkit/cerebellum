@@ -19,7 +19,7 @@ cat > scripts/release-build.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 source scripts/release/clean-env.sh
-if [[ ${1:-} == --readers-bound || ${1:-} == --app-commands-bound ]]; then
+if [[ ${1:-} == --readers-bound || ${1:-} == --mail-events-bound ]]; then
   echo no; printf '%s\n' "$RELEASE_SUCCESS_MARKER"; exit
 fi
 if [[ $# == 3 && $1 == --check-format-floor ]]; then
