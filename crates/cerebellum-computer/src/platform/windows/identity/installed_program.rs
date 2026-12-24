@@ -61,14 +61,19 @@ pub struct ProgramNames {
     pub program: String,
     /// The final name of the protected folder.
     pub folder: String,
+    /// Whether the program's file is on a local disk without removable media.
+    pub fixed_volume: bool,
 }
 
 impl ProgramNames {
     /// The program's path below the folder, when all names agree byte for
     /// byte. Another spelling of the same file, an 8.3 name or a different
     /// letter case, refuses: that costs a refusal, never a wrong program.
+    ///
+    /// Nothing protects the folder on a stick or a memory card while another
+    /// computer has it, so a program there isn't in a protected folder.
     pub fn path_below_folder(&self) -> Option<&str> {
-        if self.start != self.program || !on_local_volume(&self.start) {
+        if self.start != self.program || !on_local_volume(&self.start) || !self.fixed_volume {
             return None;
         }
         self.start

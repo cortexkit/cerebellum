@@ -150,6 +150,7 @@ fn compare_program<T>(
         start: start.to_owned(),
         program: held_program.final_native_path()?,
         folder: held_folder.final_native_path()?,
+        fixed_volume: held_program.fixed_local_volume()?,
     }))
 }
 

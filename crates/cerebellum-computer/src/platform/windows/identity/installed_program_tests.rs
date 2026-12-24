@@ -8,6 +8,7 @@ fn names(start: &str, program: &str, folder: &str) -> ProgramNames {
         start: start.into(),
         program: program.into(),
         folder: folder.into(),
+        fixed_volume: true,
     }
 }
 
@@ -28,6 +29,14 @@ fn a_program_strictly_below_the_folder_is_inside_it() {
         stable(&format!(r"{FOLDER}\Sub\Helper.exe"), FOLDER).as_deref(),
         Some(r"Sub\Helper.exe")
     );
+}
+
+#[test]
+fn a_program_on_a_removable_volume_is_outside_the_folder() {
+    let program = format!(r"{FOLDER}\App.exe");
+    let mut removable = names(&program, &program, FOLDER);
+    removable.fixed_volume = false;
+    assert_eq!(removable.path_below_folder(), None);
 }
 
 #[test]

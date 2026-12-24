@@ -9,6 +9,7 @@
 //! for a Store app's files.
 
 use crate::identity::{final_path, process_native_path};
+use crate::image_namespace::on_fixed_local_volume;
 use crate::RetainedProcessHandle;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -44,6 +45,11 @@ impl HeldName {
     /// The normalized name of the open object, as `\Device\HarddiskVolumeN\...`.
     pub fn final_native_path(&self) -> io::Result<String> {
         final_path(&self.0, FILE_NAME_NORMALIZED | VOLUME_NAME_NT)
+    }
+
+    /// Whether the open object is on a local disk without removable media.
+    pub fn fixed_local_volume(&self) -> io::Result<bool> {
+        on_fixed_local_volume(&self.0)
     }
 }
 
