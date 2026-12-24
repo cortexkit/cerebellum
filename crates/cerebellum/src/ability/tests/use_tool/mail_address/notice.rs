@@ -375,8 +375,9 @@ async fn the_reply_leaves_in_the_format_the_route_declared() {
     let Some(mut rig) = automation().await else {
         return;
     };
-    // A first cursor holds the second of its check. With the computer's own
-    // clock the two answers differ whenever a second begins between them.
+    // The cursor in a first answer depends on the second in which the call began.
+    // With the computer's own clock, the two answers below would differ whenever
+    // a new second begins between the two calls.
     rig.set_mail_notice_clock(TEN_AM_MS);
     let plain = rig.ask(json!({}), None).await;
     assert!(plain.get("structuredContent").is_none());

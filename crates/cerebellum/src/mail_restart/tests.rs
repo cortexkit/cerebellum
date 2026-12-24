@@ -611,7 +611,8 @@ async fn without_a_record_of_what_is_owed_mail_stays_open() {
 #[tokio::test]
 async fn a_mail_whose_return_cannot_be_written_down_is_not_asked_to_quit() {
     let disk = Disk::new();
-    // Every write first raises the format's floor, which fails for a folder.
+    // Before the first write, the module notes in another file which version of
+    // the format it writes. With a folder in that file's place this fails.
     std::fs::create_dir(disk.0.join(FORMAT_FLOOR_FILE)).unwrap();
     let (desk, restarts) = connected(Desk::default(), disk.open());
     assert_eq!(restarts.possible(), Ok(()), "only the write fails");
