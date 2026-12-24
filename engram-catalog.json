@@ -12,9 +12,16 @@
     {
       "entry_id": "cerebellum/audit-journal",
       "class": "portable",
-      "reason": "Audit journals, call records, grant stores, launch history, signed-in-domain records and the raised-card registry. Backed up so the audit trail survives a disk loss on this Mac. Grants are machine-local by design, so restoring this tree onto another Mac is an explicit operator decision, never automatic.",
+      "reason": "Audit journals, call records, grant stores, shared permission records, launch history, signed-in-domain records and the raised-card registry. Backed up so the audit trail survives a disk loss on this Mac. Grants are machine-local by design, so restoring this tree onto another Mac is an explicit operator decision, never automatic.",
       "mechanism": "filetree",
       "path": "journal"
+    },
+    {
+      "entry_id": "cerebellum/fleet-guard-mark",
+      "class": "excluded",
+      "reason": "One number that says which removals of shared permissions this computer knows. It must never come back from a backup: together with an older journal it would hide that permissions were removed since. Without it the shared permissions pause until Connected Devices has delivered every removal again.",
+      "mechanism": "filetree",
+      "path": "fleet-guard"
     },
     {
       "entry_id": "cerebellum/private-content-marks",

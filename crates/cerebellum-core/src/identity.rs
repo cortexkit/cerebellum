@@ -393,6 +393,11 @@ pub enum PairedDevice {
     App,
 }
 
+/// The harness and session of the route on which Callosum delivers signed
+/// permission records to a module.
+pub const RECORD_CARRIER_HARNESS: &str = "callosum-fleet";
+pub const RECORD_CARRIER_SESSION: &str = "callosum-fleet-guard";
+
 /// What a route bind says about a paired device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairedBind {
@@ -400,6 +405,9 @@ pub enum PairedBind {
     NotPaired,
     /// Opened by Callosum for this kind of paired device.
     Device(PairedDevice),
+    /// Opened by Callosum for itself, to deliver signed permission records.
+    /// It stands for no device and may call only the operations for that.
+    RecordCarrier,
     /// Opened by Callosum with an identity that names no admitted device, or
     /// alongside facts a paired-device route never carries. Refuse the bind.
     Refused,
@@ -417,6 +425,10 @@ impl PairedBind {
     /// absent, as the protocol specifies. An app carrying any build stamp, a
     /// route carrying an operator app or a session scope, or a harness of any
     /// other shape is refused rather than read as some weaker device.
+    ///
+    /// The one other identity that Callosum uses names no device: its own route
+    /// for signed permission records, with exactly [`RECORD_CARRIER_HARNESS`]
+    /// and [`RECORD_CARRIER_SESSION`] and without a build stamp.
     ///
     /// `peer` is the result of [`Self::peer_stamps`]; `None` means the stamps
     /// could not be read strictly, which refuses a Callosum bind rather than
@@ -453,6 +465,11 @@ impl PairedBind {
         } else if harness.strip_prefix("fed-app:").is_some_and(fingerprint) && peer_build.is_none()
         {
             Self::Device(PairedDevice::App)
+        } else if harness == RECORD_CARRIER_HARNESS
+            && identity.session == RECORD_CARRIER_SESSION
+            && peer_build.is_none()
+        {
+            Self::RecordCarrier
         } else {
             Self::Refused
         }
@@ -484,7 +501,7 @@ impl PairedBind {
     pub fn device(self) -> Option<PairedDevice> {
         match self {
             Self::Device(device) => Some(device),
-            Self::NotPaired | Self::Refused => None,
+            Self::NotPaired | Self::RecordCarrier | Self::Refused => None,
         }
     }
 }
@@ -2330,6 +2347,45 @@ mod tests {
         let mut stamp = runner_head_stamp();
         stamp.attributes.run_id = Some("run".into());
         assert_runner_scope_refused("broca", stamp);
+    }
+
+    #[test]
+    fn the_record_carrier_is_exactly_callosums_own_route() {
+        use subc_protocol::peer::{OperatorApp, RouteBindPeer};
+        let reserved = |module_id: &str| {
+            Some(Principal::Reserved {
+                module_id: module_id.into(),
+            })
+        };
+        let callosum = reserved(PAIRED_DEVICE_CARRIER);
+        let own = BindIdentity::new(RECORD_CARRIER_HARNESS, RECORD_CARRIER_SESSION);
+        let bare = RouteBindPeer::new();
+        let classify = |principal: &Option<Principal>, identity: &BindIdentity, peer| {
+            PairedBind::classify(principal, identity, Some(peer), None)
+        };
+        let carrier = classify(&callosum, &own, &bare);
+        assert_eq!(carrier, PairedBind::RecordCarrier);
+        assert_eq!(carrier.device(), None, "it stands for no paired device");
+        for identity in [
+            BindIdentity::new(RECORD_CARRIER_HARNESS, "another-session"),
+            BindIdentity::new("callosum-self", RECORD_CARRIER_SESSION),
+            BindIdentity::new("fed-app:", RECORD_CARRIER_SESSION),
+        ] {
+            assert_eq!(
+                classify(&callosum, &identity, &bare),
+                PairedBind::Refused,
+                "{identity:?}"
+            );
+        }
+        for peer in [
+            RouteBindPeer::new().with_peer_build(Some("production".into())),
+            RouteBindPeer::new().with_operator_app(Some(OperatorApp::new("x", 1))),
+        ] {
+            assert_eq!(classify(&callosum, &own, &peer), PairedBind::Refused);
+        }
+        for other in [reserved("callosum-x"), Some(Principal::Direct), None] {
+            assert_eq!(classify(&other, &own, &bare), PairedBind::NotPaired);
+        }
     }
 
     #[test]
