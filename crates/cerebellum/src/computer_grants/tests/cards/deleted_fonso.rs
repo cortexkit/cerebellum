@@ -101,6 +101,12 @@ async fn an_answer_that_arrives_after_the_removal_allows_nothing() {
 
         remove(&grants, GONE);
 
+        if !on_its_way {
+            assert!(
+                grants.agents_with_process_approvals().is_empty(),
+                "the open question ends with the removal, not with its answer"
+            );
+        }
         assert!(service.answer(
             card,
             ScriptedAnswer::Answered(json!({"decision":"allow_running_app"})),
