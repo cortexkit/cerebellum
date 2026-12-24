@@ -1,7 +1,7 @@
 use crate::app_state::handover::Handover;
 use crate::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementFacts, ElementReadError,
-    RunningApp, TextAttribute, WindowMark,
+    RunningApp, RunningApps, TextAttribute, WindowMark,
 };
 
 use super::*;
@@ -628,11 +628,16 @@ impl AppStateSource for Source {
     }
 
     fn running_apps(&self) -> Result<Vec<RunningApp>, AppStateReadError> {
+        self.listed_running_apps().map(|listed| listed.apps)
+    }
+
+    fn listed_running_apps(&self) -> Result<RunningApps, AppStateReadError> {
         let apps = self
             .inventory()
             .map_err(|_| AppStateReadError::Unreadable)?;
+        let complete = apps.iter().all(|app| app.grant.is_some());
         let mut processes = HashSet::new();
-        Ok(apps
+        let apps = apps
             .into_iter()
             .filter_map(|app| {
                 let grant = app.grant?;
@@ -649,7 +654,8 @@ impl AppStateSource for Source {
                     frontmost: false,
                 })
             })
-            .collect())
+            .collect();
+        Ok(RunningApps { apps, complete })
     }
 
     fn read_app_state(

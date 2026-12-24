@@ -1,7 +1,7 @@
 //! Native Windows sources for the rows admitted by production assembly.
 
 use super::{operator_apps, windows_identity, ComputerPlane};
-use cerebellum_computer::app_state::source::{AppStateReadError, InstalledApps, RunningApp};
+use cerebellum_computer::app_state::source::{AppStateReadError, InstalledApps, RunningApps};
 use cerebellum_computer::platform::windows::app_state::WindowsAppStateSource;
 use cerebellum_computer::platform::PlatformDriver;
 use cerebellum_core::journal::{JournalStorage, Redactor, SeverityTaxonomy};
@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 pub(super) const INVENTORY_BOUND: Duration = Duration::from_secs(2);
 
 pub(super) async fn list_apps(
-    running: impl FnOnce() -> Result<Vec<RunningApp>, AppStateReadError> + Send + 'static,
+    running: impl FnOnce() -> Result<RunningApps, AppStateReadError> + Send + 'static,
     installed: impl FnOnce(Duration) -> InstalledApps + Send + 'static,
-) -> Result<(Vec<RunningApp>, InstalledApps), AppStateReadError> {
+) -> Result<(RunningApps, InstalledApps), AppStateReadError> {
     // Both readers can spend the whole window in native calls. Run them in
     // parallel so a slow running-identity read cannot starve the Start menu.
     let start = Instant::now();
@@ -115,7 +115,7 @@ mod tests {
                 wait_for_installed
                     .recv_timeout(INVENTORY_BOUND)
                     .map_err(|_| AppStateReadError::Unreadable)?;
-                Ok(Vec::new())
+                Ok(RunningApps::default())
             },
             move |timeout| {
                 assert!(

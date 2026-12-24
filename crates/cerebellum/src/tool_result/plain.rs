@@ -945,6 +945,12 @@ pub(super) fn facts(
                 .unwrap_or_else(|| format!("Evidence: {evidence}.")),
         );
     }
+    if text(object, "running_list") == Some("partial") {
+        lines.push(
+            "Not every running app could be identified, so an app that isn't listed may still be running."
+                .into(),
+        );
+    }
     if text(object, "installed_list") == Some("partial") {
         lines.push(
             "Not every installed app could be read in time, so the installed list is partial."

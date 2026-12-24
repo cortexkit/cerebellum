@@ -989,6 +989,14 @@ pub trait AppStateSource: Send + Sync {
         Err(AppStateReadError::UnsupportedOnPlatform)
     }
 
+    /// [`Self::running_apps`], and whether that list may lack an application.
+    fn listed_running_apps(&self) -> Result<RunningApps, AppStateReadError> {
+        Ok(RunningApps {
+            apps: self.running_apps()?,
+            complete: true,
+        })
+    }
+
     /// Kernel process generations and executable paths for this bundle identity.
     /// Unlike display names, these can distinguish installed copies.
     fn running_app_instances(
@@ -1227,6 +1235,15 @@ pub struct RunningApp {
     pub bundle_identity: String,
     pub pid: u32,
     pub frontmost: bool,
+}
+
+/// The running applications that were found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunningApps {
+    pub apps: Vec<RunningApp>,
+    /// False when time ran out, or when something that runs couldn't be
+    /// identified and is therefore missing from the list.
+    pub complete: bool,
 }
 
 /// A bundle discovered without reading its executable or resources.
