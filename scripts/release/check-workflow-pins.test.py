@@ -71,6 +71,7 @@ class WorkflowPins(unittest.TestCase):
             "        run: gh release upload v1 x\n",
             "        run: bash scripts/release/peer-signing.sh release x sign\n",
             "        env: {KEY: '${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}'}\n",
+            f"      - uses: cortexkit/commons/.github/actions/macos-module-app@{COMMIT} # untagged\n",
         ):
             status, output = self.scan({"release.yml": good, "other.yaml": moving + work})
             self.assertEqual(status, 1, work)
