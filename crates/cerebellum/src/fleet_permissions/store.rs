@@ -11,6 +11,7 @@
 //! out of every backup, so after a restore the two don't match, and the shared
 //! permissions pause until every removal was delivered again.
 
+use std::cell::Cell;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +123,9 @@ pub(super) struct Place {
     /// Keeps a folder out of the backups that the operating system makes.
     /// `None` where it makes none.
     exclusion: Option<Box<dyn BackupExclusion>>,
+    /// Whether the operating system said since this start that it leaves the
+    /// mark's folder out.
+    known_left_out: Cell<bool>,
 }
 
 impl Place {
@@ -130,6 +134,7 @@ impl Place {
             file: module.join("journal").join(FILE),
             mark: module.join(MARK_FOLDER).join(MARK_FILE),
             exclusion,
+            known_left_out: Cell::new(false),
         }
     }
 
@@ -167,14 +172,25 @@ impl Place {
         saved
     }
 
+    /// The proof starts a program up to three times and can take half a minute, and
+    /// the records are locked meanwhile. So it's done once for each start. That is
+    /// enough, because the exclusion is a property of the folder and survives when
+    /// the file in it is written again. A folder that has disappeared is made anew
+    /// without that property, so it needs a new proof. A proof that failed isn't
+    /// remembered, and the next mark tries again.
     fn leave_folder_out_of_backups(&self) -> io::Result<()> {
         let folder = self.mark.parent().unwrap_or(Path::new("."));
+        if self.known_left_out.get() && folder.is_dir() {
+            return Ok(());
+        }
+        self.known_left_out.set(false);
         cerebellum_core::private_fs::create_dir_all_durable(folder)?;
         let Some(exclusion) = &self.exclusion else {
             return Ok(());
         };
         let excluded = || matches!(exclusion.is_excluded(folder), Ok(true));
         if excluded() || (exclusion.add_exclusion(folder).is_ok() && excluded()) {
+            self.known_left_out.set(true);
             return Ok(());
         }
         Err(io::Error::other("the folder would be backed up"))

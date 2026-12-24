@@ -193,8 +193,10 @@ impl Fleet {
         let _ = self.carrier.set(carrier);
     }
 
+    /// Another step can hold the lock while it saves, so an async caller hands
+    /// its other tasks on while it waits.
     fn records(&self) -> MutexGuard<'_, Records> {
-        self.records.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::journal::off_worker(|| self.records.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// What `ck health` says when something is wrong. Never waits.

@@ -144,37 +144,39 @@ impl AgentGrants {
     /// `None` before anything was ever shared here, and while the file can't be
     /// read.
     fn fleet_todo(&self) -> Option<Todo> {
-        let mut records = self.fleet.records();
-        if records.unusable.is_some() {
-            return None;
-        }
-        if !records.opened {
-            // Without a file there is nothing to do, except when its mark says
-            // that there was one.
-            return (records.saved.is_some() || records.mark.is_some()).then(|| Todo {
-                read_keys: true,
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            if records.unusable.is_some() {
+                return None;
+            }
+            if !records.opened {
+                // Without a file there is nothing to do, except when its mark says
+                // that there was one.
+                return (records.saved.is_some() || records.mark.is_some()).then(|| Todo {
+                    read_keys: true,
+                    ..Todo::default()
+                });
+            }
+            let mut todo = Todo {
+                read_keys: records.keys_missing,
+                answers: records.answers.values().cloned().collect(),
                 ..Todo::default()
+            };
+            // Nothing is changed by this step, so it saves nothing.
+            let looked = self.fleet_step_locked(&mut records, Keys::Without, |work| {
+                Ok((
+                    work.guard.removals_to_sign(&work.state, &work.env),
+                    work.guard.paused(&work.state, &work.env),
+                    work.guard.next_expiry(&work.state, &work.env),
+                ))
             });
-        }
-        let mut todo = Todo {
-            read_keys: records.keys_missing,
-            answers: records.answers.values().cloned().collect(),
-            ..Todo::default()
-        };
-        // Nothing is changed by this step, so it saves nothing.
-        let looked = self.fleet_step_locked(&mut records, Keys::Without, |work| {
-            Ok((
-                work.guard.removals_to_sign(&work.state, &work.env),
-                work.guard.paused(&work.state, &work.env),
-                work.guard.next_expiry(&work.state, &work.env),
-            ))
-        });
-        if let Ok(((removals, paused, due_at_ms), _)) = looked {
-            todo.removals = removals;
-            todo.paused = paused;
-            todo.due_at_ms = due_at_ms;
-        }
-        Some(todo)
+            if let Ok(((removals, paused, due_at_ms), _)) = looked {
+                todo.removals = removals;
+                todo.paused = paused;
+                todo.due_at_ms = due_at_ms;
+            }
+            Some(todo)
+        })
     }
 
     /// With the keys as they are now, also after a start or a restore.

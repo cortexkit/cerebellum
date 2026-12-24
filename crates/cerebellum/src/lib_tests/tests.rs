@@ -4782,12 +4782,10 @@ fn hello_manifest_declares_one_role_and_no_other_map_an_older_daemon_does_not_kn
             manifest["role_declarations"],
             json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}})
         );
-        for newer in ["operation_payload"] {
-            assert!(
-                !keys.iter().any(|key| *key == newer),
-                "HELLO manifest declares `{newer}`: {keys:?}"
-            );
-        }
+        assert!(
+            !keys.iter().any(|key| *key == "operation_payload"),
+            "{keys:?}"
+        );
     }
 }
 

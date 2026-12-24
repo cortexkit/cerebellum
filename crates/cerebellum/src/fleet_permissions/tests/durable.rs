@@ -261,16 +261,46 @@ async fn a_mark_is_written_only_into_a_folder_that_no_backup_holds() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     assert!(desk.mark().exists());
-    desk.restart_with_backed_up_mark();
+    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    desk.restart();
     assert!(desk.allows(SITE, COMPOSE));
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(!desk.mark().exists(), "neither a new mark nor the old one");
     desk.deliver(&permission(2)).await.unwrap();
     assert!(desk.allows(SITE, COMPOSE));
-    desk.restart_with_backed_up_mark();
+    desk.restart();
     assert!(!desk.allows(SITE, COMPOSE), "each start waits once");
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn the_folder_of_the_mark_is_proven_once_for_each_start() {
+    let mut desk = Desk::new();
+    let asked = |desk: &Desk| desk.time_machine.asked.load(Ordering::SeqCst);
+    // The first two marks fail their proof, so each of them asks before and
+    // after it tried to leave the folder out.
+    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert_eq!(asked(&desk), 4);
+    assert!(!desk.mark().exists());
+
+    desk.time_machine.leaves_out.store(true, Ordering::SeqCst);
+    desk.deliver(&removal(21, 2)).await.unwrap();
+    let first = std::fs::read(desk.mark()).unwrap();
+    desk.deliver(&removal(22, 3)).await.unwrap();
+    assert_ne!(std::fs::read(desk.mark()).unwrap(), first, "two marks");
+    assert_eq!(asked(&desk), 5, "one question for both");
+
+    // A folder that is made anew has lost the property.
+    std::fs::remove_dir_all(desk.mark().parent().unwrap()).unwrap();
+    desk.deliver(&removal(23, 4)).await.unwrap();
+    assert!(desk.mark().exists());
+    assert_eq!(asked(&desk), 6);
+    desk.restart();
+    desk.deliver(&removal(24, 5)).await.unwrap();
+    assert_eq!(asked(&desk), 7);
 }
 
 #[tokio::test]

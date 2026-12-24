@@ -166,9 +166,13 @@ pub const VAULT_DEPOSIT_MS: u64 = 15_000;
 pub const RECORD_WRITE_MS: u64 = 2_000;
 pub const RECORD_COMPACT_MS: u64 = 2_000;
 pub const RECORD_SYNC_MS: u64 = 2_000;
+pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 /// One call to Connected Devices about the permissions that computers share.
 pub const SHARED_KEY_BOOK_MS: u64 = 5_000;
-pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
+/// Saving a change to those permissions. The first change after a start also asks
+/// macOS up to three times whether the folder of the mark file stays out of
+/// backups, and later ones do while it doesn't.
+pub const SHARED_STORE_MS: u64 = STORE_MS + 3 * EXCLUSION_COMMAND_MS;
 // Admission includes waiting for a record worker and its begin write under one deadline.
 pub const CALL_RECORD_BEGIN_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 pub const CALL_RECORD_SETTLE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
@@ -929,33 +933,47 @@ budget!(
 budget!(
     MANAGEMENT_REVOKE_ACCESS,
     management::REVOKE_ACCESS,
-    [("store", STORE_MS, 1), ("journal", STORE_MS, 1),]
+    [
+        ("store", STORE_MS, 1),
+        ("shared_store", SHARED_STORE_MS, 1),
+        ("journal", STORE_MS, 1),
+    ]
 );
 budget!(
     MANAGEMENT_PERMISSIONS_LIST,
     crate::permissions::LIST,
     [("store", STORE_MS, 1), ("labels", RESOLUTION_LIMIT_MS, 1)]
 );
+// One row is in one of the two files, and the shared one takes longer.
 budget!(
     MANAGEMENT_PERMISSIONS_REVOKE,
     crate::permissions::REVOKE,
-    [("store", STORE_MS, 1)]
+    [("store", SHARED_STORE_MS, 1)]
 );
 // The key book is read once more when the record names another group.
 budget!(
     MANAGEMENT_SHARED_RECORD_DELIVER,
     crate::fleet_permissions::operations::DELIVER,
-    [("key_book", SHARED_KEY_BOOK_MS, 2), ("store", STORE_MS, 2)]
+    [
+        ("key_book", SHARED_KEY_BOOK_MS, 2),
+        ("store", SHARED_STORE_MS, 2)
+    ]
 );
 budget!(
     MANAGEMENT_SHARED_RECORDS_HELD,
     crate::fleet_permissions::operations::HELD,
-    [("key_book", SHARED_KEY_BOOK_MS, 1), ("store", STORE_MS, 1)]
+    [
+        ("key_book", SHARED_KEY_BOOK_MS, 1),
+        ("store", SHARED_STORE_MS, 1)
+    ]
 );
 budget!(
     MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
     crate::fleet_permissions::operations::CAUGHT_UP,
-    [("key_book", SHARED_KEY_BOOK_MS, 1), ("store", STORE_MS, 1)]
+    [
+        ("key_book", SHARED_KEY_BOOK_MS, 1),
+        ("store", SHARED_STORE_MS, 1)
+    ]
 );
 // An in-memory lookup and a non-blocking pipe write; nothing is stored.
 budget!(
@@ -1618,21 +1636,21 @@ mod tests {
                 MANAGEMENT_CLEAR_LAUNCH_RECOVERY,
                 PREFLIGHT_MS + 2 * STORE_MS,
             ),
-            (MANAGEMENT_REVOKE_ACCESS, 2 * STORE_MS),
+            (MANAGEMENT_REVOKE_ACCESS, 2 * STORE_MS + SHARED_STORE_MS),
             (MANAGEMENT_DETECT_BROWSER, 10_000),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
-            (MANAGEMENT_PERMISSIONS_REVOKE, STORE_MS),
+            (MANAGEMENT_PERMISSIONS_REVOKE, SHARED_STORE_MS),
             (
                 MANAGEMENT_SHARED_RECORD_DELIVER,
-                2 * (SHARED_KEY_BOOK_MS + STORE_MS),
+                2 * (SHARED_KEY_BOOK_MS + SHARED_STORE_MS),
             ),
             (
                 MANAGEMENT_SHARED_RECORDS_HELD,
-                SHARED_KEY_BOOK_MS + STORE_MS,
+                SHARED_KEY_BOOK_MS + SHARED_STORE_MS,
             ),
             (
                 MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
-                SHARED_KEY_BOOK_MS + STORE_MS,
+                SHARED_KEY_BOOK_MS + SHARED_STORE_MS,
             ),
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
             (MANAGEMENT_DISPLAY_READ, 3_000 + GRANT_LOOKUP_MS),

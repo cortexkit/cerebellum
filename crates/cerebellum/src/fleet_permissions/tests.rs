@@ -9,7 +9,7 @@ mod records;
 mod removal;
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cingulate_grant::{
@@ -256,10 +256,15 @@ impl Carrier for Line {
     }
 }
 
-/// A folder that Time Machine leaves out, or doesn't.
-struct TimeMachine(bool);
+/// What Time Machine says about the folder of the mark.
+pub(super) struct TimeMachine {
+    pub(super) leaves_out: AtomicBool,
+    pub(super) asked: AtomicUsize,
+}
 
-impl BackupExclusion for TimeMachine {
+struct Tool(Arc<TimeMachine>);
+
+impl BackupExclusion for Tool {
     fn tool_name(&self) -> &'static str {
         "fixture"
     }
@@ -267,7 +272,8 @@ impl BackupExclusion for TimeMachine {
         Ok(())
     }
     fn is_excluded(&self, _: &Path) -> Result<bool, ToolError> {
-        Ok(self.0)
+        self.0.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(self.0.leaves_out.load(Ordering::SeqCst))
     }
 }
 
@@ -276,6 +282,7 @@ pub(super) struct Desk {
     module: PathBuf,
     pub(super) clock: Arc<ManualWallClock>,
     pub(super) devices: Arc<Devices>,
+    pub(super) time_machine: Arc<TimeMachine>,
     pub(super) ended: EndedAgents,
     pub(super) grants: Arc<AgentGrants>,
 }
@@ -295,12 +302,17 @@ impl Desk {
             calls: Mutex::default(),
         });
         let ended = EndedAgents::default();
-        let grants = start(&module, &clock, &devices, &ended, true);
+        let time_machine = Arc::new(TimeMachine {
+            leaves_out: AtomicBool::new(true),
+            asked: AtomicUsize::new(0),
+        });
+        let grants = start(&module, &clock, &devices, &ended, &time_machine);
         Self {
             _scratch: scratch,
             module,
             clock,
             devices,
+            time_machine,
             ended,
             grants,
         }
@@ -315,11 +327,13 @@ impl Desk {
 
     /// The module ends and starts again on the same files.
     pub(super) fn restart(&mut self) {
-        self.grants = start(&self.module, &self.clock, &self.devices, &self.ended, true);
-    }
-
-    pub(super) fn restart_with_backed_up_mark(&mut self) {
-        self.grants = start(&self.module, &self.clock, &self.devices, &self.ended, false);
+        self.grants = start(
+            &self.module,
+            &self.clock,
+            &self.devices,
+            &self.ended,
+            &self.time_machine,
+        );
     }
 
     pub(super) async fn deliver(&self, container: &[u8]) -> Result<Value, Problem> {
@@ -344,10 +358,6 @@ impl Desk {
         self.module.join("fleet-guard").join("fleet-guard.mark")
     }
 
-    pub(super) fn module(&self) -> &Path {
-        &self.module
-    }
-
     /// Whether Cedar may do this on the page, without being asked about.
     pub(super) fn allows(&self, origin: &str, tier: u8) -> bool {
         self.grants
@@ -370,7 +380,7 @@ fn start(
     clock: &Arc<ManualWallClock>,
     devices: &Arc<Devices>,
     ended: &EndedAgents,
-    folder_stays_out_of_backups: bool,
+    time_machine: &Arc<TimeMachine>,
 ) -> Arc<AgentGrants> {
     let storage =
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
@@ -380,7 +390,7 @@ fn start(
         .with_ended_agents(ended.clone())
         .with_fleet(Fleet::open(
             module,
-            Some(Box::new(TimeMachine(folder_stays_out_of_backups))),
+            Some(Box::new(Tool(time_machine.clone()))),
         ));
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));
     Arc::new(grants)
