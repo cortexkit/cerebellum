@@ -38,7 +38,7 @@ serde_derive v1.0.229 (proc-macro)
 serde_json v1.0.151
 sha2 v0.10.9
 siphasher v1.0.4
-smallvec v1.15.2
+smallvec v1.16.7
 syn v3.0.3
 typenum v1.20.1
 unicode-ident v1.0.24
