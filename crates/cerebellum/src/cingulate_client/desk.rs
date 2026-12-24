@@ -1559,10 +1559,16 @@ impl DeskSession<'_> {
 
     /// Whether an everyday card filed in this session demands the check
     /// itself, given our own older setting. Refuses if it must and Approvals
-    /// can't ask. The result belongs in the subject the card is filed under,
-    /// so that a call joins only a card with the same demand.
+    /// can't ask. Refuses, too, if what Approvals offers couldn't be read:
+    /// Approvals may decide by a setting of its own on these cards, and a card
+    /// filed without knowing that would ask for less than the person chose
+    /// there. The next call reads it again.
+    ///
+    /// The result belongs in the subject the card is filed under, so that a call
+    /// joins only a card with the same demand.
     pub(crate) fn everyday_device_check(&self, setting: bool) -> Result<bool, Ending> {
-        let required = super::features::negotiated(self.route.features()).own_device_check(setting);
+        let features = self.route.features().ok_or(Ending::DeliveryFailed)?;
+        let required = features.own_device_check(setting);
         self.check_device_presence(required)?;
         Ok(required)
     }

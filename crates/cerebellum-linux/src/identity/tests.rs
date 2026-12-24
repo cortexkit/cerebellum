@@ -527,6 +527,11 @@ fn verified_basename_blocks_proxy_interpreter_and_operator_images() {
         "/usr/lib/electron1/helper",
         "/usr/lib/wine/wine64-preloader",
         "/usr/local/bin/bun",
+        "/usr/bin/mono-sgen",
+        "/usr/bin/cjs",
+        "/usr/bin/cjs-console",
+        "/usr/bin/pypy3",
+        "/usr/bin/pypy3.12",
     ] {
         assert_eq!(check_basename(Path::new(path)), Err(InterpreterHostedImage));
     }

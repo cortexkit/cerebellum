@@ -89,6 +89,11 @@ fn retained_app_operations_use_only_local_permanent_head_app_rows() {
         &Empty,
         Some("machine".into()),
     ));
+    for row in backend.load().unwrap().unwrap().grants {
+        if row.expires_at_ms.is_some() {
+            store.seed_grant(row, now).unwrap();
+        }
+    }
     let grants = ComputerGrants::in_memory().with_agent_grants(store.clone());
     let describe = |agent| json!({"grantee":agent,"bundle_identity":"editor","created_at_ms":now});
     assert_eq!(
@@ -141,7 +146,7 @@ async fn takeover_permission_is_retained_only_when_fronting_will_use_it() {
         ] {
             let is_whole = subject == GrantSubject::WholeComputer;
             let id = store
-                .upsert(
+                .seed_grant(
                     AgentGrant {
                         id: String::new(),
                         holder: GrantHolder::Head {

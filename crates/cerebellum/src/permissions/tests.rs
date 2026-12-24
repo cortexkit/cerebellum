@@ -196,10 +196,11 @@ fn fixture_with_uptime(
             .with_lease_clock(uptime.clone()),
     );
     // The listing and revoke tests exercise permissions issued by the running
-    // service. Issue the temporary website fixtures here with their fixed IDs.
-    for row in rows.into_iter().filter(|row| {
-        row.browser_target.is_some() && row.expires_at_ms.is_some() && row.machine_uuid == MACHINE
-    }) {
+    // service. Issue the temporary fixtures here with their fixed IDs.
+    for row in rows
+        .into_iter()
+        .filter(|row| row.expires_at_ms.is_some() && row.machine_uuid == MACHINE)
+    {
         let id = row.id.clone();
         assert_eq!(store.seed_grant(row, NOW).unwrap(), id);
     }
@@ -734,8 +735,11 @@ async fn provider_reports_unreadable_and_write_failed_stores_as_errors() {
     let (ty, reply) = call(&planes, aggregator(), REVOKE, json!({"id":"grt_01"})).await;
     assert_eq!(ty, FrameType::Error);
     assert_eq!(reply["code"], "permissions_unavailable");
-    let mut unchanged = corpus_rows();
-    let timed = unchanged.remove(3);
+    // The rows with an end ended with the module that saved them.
+    let (mut ended, unchanged): (Vec<_>, _) = corpus_rows()
+        .into_iter()
+        .partition(|row| row.expires_at_ms.is_some());
+    let timed = ended.remove(1);
     assert_eq!(timed.id, "grt_04");
     assert_eq!(store.live_rows(None, NOW).unwrap(), unchanged);
     assert_eq!(

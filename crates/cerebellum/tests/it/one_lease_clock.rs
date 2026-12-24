@@ -15,8 +15,9 @@
 //!
 //! A behavioural fence cannot reach this: reproducing it needs a module whose
 //! uptime already exceeds a lease, and a freshly built `Planes` is always zero
-//! seconds old. So the fence is structural -- exactly one construction site on
-//! the production paths, the one that builds the module's own clock.
+//! seconds old. So the fence is structural -- on the production paths, one
+//! construction site builds the module's own clock, and any other needs an entry
+//! here that says why it can't bring this fault back.
 
 use std::path::{Path, PathBuf};
 
@@ -26,11 +27,20 @@ use crate::support::source_scan::{self, copy_tree, scratch_directory};
 /// trimmed line, and the reason it exists. The line is matched exactly so that
 /// the real-tree scan can insist on finding it: a site that is renamed or moved
 /// fails the scan instead of leaving it to pass over nothing.
-const ALLOWED: &[(&str, &str, &str)] = &[(
-    "src/planes.rs",
-    "let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());",
-    "the module's own lease clock, built once in Planes::new and shared by Arc",
-)];
+const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "src/planes.rs",
+        "let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());",
+        "the module's own lease clock, built once in Planes::new and shared by Arc",
+    ),
+    (
+        "src/computer_grants.rs",
+        "let lease_clock = Arc::new(cerebellum_core::clock::SystemClock::new());",
+        "ComputerGrants::open, whose store in memory serves tests and isolated planes: \
+         a grant store reads only the computer's uptime, which is the same for every \
+         instance, and Planes::new replaces this store by one on the module's clock",
+    ),
+];
 
 /// The fewest `.rs` files the real-tree walk may read and still pass. The crate
 /// had 66 under `src` when this was set; the floor sits well below that so

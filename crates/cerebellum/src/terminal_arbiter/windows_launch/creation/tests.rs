@@ -320,7 +320,7 @@ fn tracked_app_grant() -> (Arc<ManualWallClock>, crate::agent_grants::GrantUse) 
     };
     let bundle = "com.example.Editor".to_owned();
     store
-        .upsert(
+        .seed_grant(
             AgentGrant {
                 id: String::new(),
                 holder: holder.clone(),

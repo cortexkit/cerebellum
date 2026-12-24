@@ -1,7 +1,7 @@
 use super::super::identity::listed_file::{look, look_again_if_moved, NotListed};
 use super::super::identity::{
-    installed_file_principal, shell_image, signed_script_host, IdentityError, ImageHash,
-    ImageStamp, InstalledFile as ImageFacts, Principal,
+    installed_file_principal, shell_image, signed_script_host, unsigned_script_host, IdentityError,
+    ImageHash, ImageStamp, InstalledFile as ImageFacts, Principal,
 };
 #[cfg(all(feature = "desk-probe", debug_assertions))]
 use super::super::identity::{listed_file::Listed, trace_image_stamp};
@@ -616,6 +616,7 @@ impl LaunchInventory {
             || facts.is_some_and(|facts| {
                 facts.original.as_deref().is_some_and(blocked)
                     || signed_script_host(&facts.principal)
+                    || unsigned_script_host(&facts.principal, facts.original.as_deref())
                     || blocked(&facts.principal.to_string())
             })
     }

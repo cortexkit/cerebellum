@@ -101,7 +101,7 @@ An app card asks to **Allow access to** the app, for reading and acting inside i
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
 
-A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again.
+A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.
 
 ### Approve a mouse takeover
 

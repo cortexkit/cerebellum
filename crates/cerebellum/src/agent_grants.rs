@@ -3,7 +3,8 @@
 //! Listing never writes. Opening first reconciles any interrupted write and
 //! otherwise leaves disk untouched. The grant file, even when empty, records
 //! that the legacy projection has migrated. No save includes this computer's
-//! temporary website permissions: they live only in memory.
+//! temporary permissions, whether for a website, an app or the whole computer:
+//! they live only in memory.
 
 pub(crate) mod browser_answer;
 mod deleted;
@@ -42,7 +43,7 @@ pub use store_version::AGENT_GRANT_STORE_FORMAT;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-// The suspend-inclusive clock temporary website permissions run on. Outside
+// The suspend-inclusive clock temporary permissions run on. Outside
 // tests only the service's own clock type is accepted.
 #[cfg(not(test))]
 pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
@@ -54,7 +55,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::authorization::HazardClass;
 use crate::browser_standing_grants::{StandingBrowserGrant, StandingSubject};
-use crate::computer_grants::terminal_apps::names_terminal;
+use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
+use crate::computer_grants::{
+    shared_runtimes::names_shared_runtime, terminal_apps::names_terminal,
+};
 
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
@@ -154,16 +158,32 @@ impl AgentGrant {
                     .is_some_and(|requirement| !requirement.trim().is_empty()))
     }
 
-    /// Whether the row can count for an app that is a terminal, or isn't. A
-    /// terminal runs any command as the person, so only a yes that ends by
-    /// itself covers it. A lasting row from before this rule stays in the file
-    /// and counts for nothing.
-    fn may_cover(&self, terminal: impl FnOnce() -> bool) -> bool {
-        self.expires_at_ms.is_some() || !terminal()
+    /// Whether the row can count for an app that must never have a lasting yes,
+    /// or for another one. A terminal runs any command as the person, and the
+    /// signature of a runtime is the same for every app in it, so only a yes
+    /// that ends by itself covers them.
+    fn may_cover(&self, never_lasting: impl FnOnce() -> bool) -> bool {
+        self.expires_at_ms.is_some() || !never_lasting()
     }
 
+    /// Whether the row counts now by its own dates. A yes for an app or the
+    /// whole computer that ends lasts 30 minutes at most. One that would last
+    /// longer, or begins later than now because the clock was set back, doesn't
+    /// count.
     fn unexpired(&self, now_ms: u64) -> bool {
-        self.expires_at_ms.is_none_or(|expires| now_ms < expires)
+        self.expires_at_ms.is_none_or(|expires| {
+            now_ms < expires
+                && (self.browser_target.is_some()
+                    || (self.granted_at_ms <= now_ms
+                        && expires - self.granted_at_ms <= THIRTY_MINUTES_MS))
+        })
+    }
+
+    /// A lasting yes from an earlier version for an app that must have none any
+    /// more, as far as its identity says so.
+    fn outdated(&self) -> bool {
+        matches!(&self.subject, GrantSubject::App(app)
+            if !self.may_cover(|| never_lasting(app)))
     }
 
     fn temporary_website(&self) -> bool {
@@ -221,6 +241,10 @@ impl AgentGrant {
         }
         Ok(())
     }
+}
+
+fn never_lasting(app: &str) -> bool {
+    names_terminal(app) || names_shared_runtime(app)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,7 +307,7 @@ impl std::fmt::Display for AgentGrantStoreError {
 impl std::error::Error for AgentGrantStoreError {}
 
 /// A grant store can share the service's clock, but a caller cannot supply a
-/// clock of its own to keep temporary website access alive.
+/// clock of its own to keep temporary access alive.
 ///
 /// ```compile_fail
 /// use cerebellum::agent_grants::AgentGrants;
@@ -326,8 +350,14 @@ impl AgentGrants {
                 Some(state) => Ok(state),
                 None => legacy.load(),
             })
-            .and_then(|state| {
+            .and_then(|mut state| {
                 state.check()?;
+                // They count for nothing, but an older version would use them
+                // again. They leave the file at the next write, whatever it is
+                // for. Those of another computer are left to that computer.
+                state.grants.retain(|row| {
+                    machine_uuid.as_deref() != Some(row.machine_uuid.as_str()) || !row.outdated()
+                });
                 Ok(state)
             });
         Self {
@@ -335,6 +365,11 @@ impl AgentGrants {
             state: GrantCell::new(storage, state),
             app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
+            // Every service attaches its own clock. A test that doesn't care
+            // gets one that stands still.
+            #[cfg(test)]
+            lease_clock: Some(TestWebsiteClock::new()),
+            #[cfg(not(test))]
             lease_clock: None,
             reports_durable_health: false,
             changed: tokio::sync::watch::channel(0).0,
@@ -407,13 +442,18 @@ impl AgentGrants {
     }
 
     #[cfg(test)]
+    pub(crate) fn without_lease_clock(mut self) -> Self {
+        self.lease_clock = None;
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_test_website_clock(self) -> Self {
         self.with_lease_clock(TestWebsiteClock::new())
     }
 
     /// The rows that allow something now, for enforcement and for the lists a
-    /// person sees. A row whose agent no longer exists isn't among them, and
-    /// neither is a lasting one for a terminal.
+    /// person sees. A row whose agent no longer exists isn't among them.
     pub fn live_rows(
         &self,
         agent_id: Option<&str>,
@@ -445,15 +485,16 @@ impl AgentGrants {
                 self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
                     && !self.has_ended(row.holder.agent_id())
                     && relevant(row)
-                    && match &row.subject {
-                        GrantSubject::App(app) => row.may_cover(|| names_terminal(app)),
-                        _ => true,
-                    }
+                    && !row.outdated()
             })
             .filter_map(|row| {
                 // A temporary website row lives exactly as long as its
-                // issuance on the elapsed clock; its wall expiry is a label.
-                if row.temporary_website() {
+                // issuance on the elapsed clock; its wall expiry is a label. One
+                // for an app or the whole computer also ends at its wall expiry.
+                if row.expires_at_ms.is_some() {
+                    if !row.temporary_website() && !row.unexpired(now_ms) {
+                        return None;
+                    }
                     websites.issuance(row)?;
                     if !refreshed {
                         websites.refresh(self);
@@ -461,19 +502,22 @@ impl AgentGrants {
                     }
                     return Some((row.clone(), Some(websites.issuance(row)?.clone())));
                 }
-                row.unexpired(now_ms).then(|| (row.clone(), None))
+                Some((row.clone(), None))
             })
             .collect())
     }
 
     /// Called only after a granting answer has been validated by the dispatcher.
     /// Replacement keeps the id even if the previous lifetime already expired.
-    /// Temporary website authority is issued only by the browser answer path.
+    /// Temporary authority is issued only by the paths that apply an answer.
     pub fn upsert(&self, row: AgentGrant, now_ms: u64) -> Result<String, AgentGrantStoreError> {
         let mut ids = self.upsert_all(vec![row], now_ms)?;
         Ok(ids.remove(0))
     }
 
+    /// Save the person's answer about an app or the whole computer. One for 30
+    /// minutes that have passed on the elapsed clock grants nothing, and neither
+    /// does one without a clock to measure them.
     pub(crate) fn upsert_app_answer(
         &self,
         row: AgentGrant,
@@ -489,9 +533,17 @@ impl AgentGrants {
         let agent_id = row.holder.agent_id().to_owned();
         let mut state = self.state.write();
         self.recover_for_write(&mut state)?;
+        let deadline = if row.expires_at_ms.is_some() {
+            let Some(deadline) = state.websites.sample(self).answer_deadline(&row) else {
+                return Ok(());
+            };
+            Some(deadline)
+        } else {
+            None
+        };
         let mut next = state.stored().as_ref().map_err(Clone::clone)?.clone();
-        upsert_row(&mut next, row)?;
-        self.publish(&mut state, next, now_ms, &[], None)?;
+        let id = upsert_row(&mut next, row)?;
+        self.publish(&mut state, next, now_ms, &[id], deadline.as_ref())?;
         if let Some(app) = app {
             lock(&self.app_approval_exceptions).clear(&agent_id, &app);
         }
@@ -512,12 +564,15 @@ impl AgentGrants {
         }
         let mut state = self.state.write();
         self.recover_for_write(&mut state)?;
+        state.websites.refresh(self);
         let current = state.stored().as_ref().map_err(Clone::clone)?;
         if !lock(&self.app_approval_exceptions).may_grant(row.holder.agent_id(), app)
-            || current
-                .grants
-                .iter()
-                .any(|existing| existing.same_identity(&row) && existing.unexpired(now_ms))
+            || current.grants.iter().any(|existing| {
+                existing.same_identity(&row)
+                    && existing.unexpired(now_ms)
+                    && (existing.expires_at_ms.is_none()
+                        || state.websites.issuance(existing).is_some())
+            })
         {
             return Ok(false);
         }
@@ -545,7 +600,6 @@ impl AgentGrants {
     ) -> Result<String, AgentGrantStoreError> {
         let deadline = row
             .expires_at_ms
-            .filter(|_| row.temporary_website())
             .and_then(|expiry| self.observe_website_time().fixture_deadline(expiry));
         let mut ids = self.upsert_rows(vec![row], now_ms, deadline.as_ref())?;
         Ok(ids.remove(0))
@@ -610,6 +664,11 @@ impl AgentGrants {
                 // Publication checks the exact row under this same lock, so
                 // a pending answer cannot reuse the revoked identity.
                 exact_withdrawal || current.websites.issuance(&row).is_some()
+            } else if self.leased_here(&row) {
+                // Also while the clock is set back to before the answer: the
+                // row doesn't count then, but would again later.
+                row.expires_at_ms.is_some_and(|expires| now_ms < expires)
+                    && current.websites.issuance(&row).is_some()
             } else {
                 row.is_live(now_ms, self.machine_uuid.as_deref())
             };
@@ -706,9 +765,9 @@ impl AgentGrants {
         Ok(())
     }
 
-    /// Save every row except this computer's temporary website permissions.
+    /// Save every row except this computer's temporary permissions.
     ///
-    /// Temporary website access lasts only as long as this process: its
+    /// Temporary access lasts only as long as this process: its
     /// deadline also depends on the suspend-inclusive clock, which a file
     /// cannot carry. An older build reading the file checks only the wall
     /// clock, so a saved temporary row would let it grant that access again
@@ -716,10 +775,10 @@ impl AgentGrants {
     /// check the exact row they are replacing. Rows of other
     /// computers are kept: they are inert here and belong to the computer
     /// that wrote them. If this computer's identity is unknown, no temporary
-    /// website row can be shown to belong elsewhere. Write the file even when
+    /// row can be shown to belong elsewhere. Write the file even when
     /// nothing remains, so a temporary answer that replaced an Always grant
     /// durably removes it, and the legacy stores are never read again.
-    fn save_without_temporary_websites(
+    fn save_without_temporary(
         &self,
         writer: &GrantWriter<'_>,
         state: &mut AgentGrantStoreState,
