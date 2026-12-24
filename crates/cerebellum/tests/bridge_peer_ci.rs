@@ -36,6 +36,8 @@ async fn signed_listener_round_trips_with_real_extension() {
     })
     .await
     .expect("the real Chrome native host did not reach admission");
+    #[cfg(target_os = "linux")]
+    assert_peer_sources(&coord);
     let outcome = bridge
         .invoke(
             Route {
@@ -89,6 +91,27 @@ async fn signed_listener_round_trips_with_real_extension() {
     }
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_NAVIGATION_URL") {
         navigation_guard::blocks_unapproved_document_requests(&bridge, &url, &coord).await;
+    }
+}
+
+/// The session tells which way both sides have to find each other's process. By the
+/// first admission, both have written it into their checkpoint files.
+#[cfg(target_os = "linux")]
+fn assert_peer_sources(coord: &Path) {
+    use cerebellum_bridge_protocol::test_identities::{PEER_FROM_PIDFD, PEER_FROM_PROCESS_ID};
+    let expected = match std::env::var("CK_BRIDGE_CI_PEER_SOURCE").as_deref() {
+        Ok("pidfd") => PEER_FROM_PIDFD,
+        Ok("process-id") => PEER_FROM_PROCESS_ID,
+        other => panic!("the session must name the expected way, got {other:?}"),
+    };
+    for side in ["host-step", "server-step"] {
+        let checkpoint = fs::read_to_string(coord.join(side)).unwrap();
+        assert_eq!(
+            checkpoint.lines().nth(1),
+            Some(expected),
+            "{side}: {checkpoint:?}"
+        );
+        println!("{side}: {expected}");
     }
 }
 
