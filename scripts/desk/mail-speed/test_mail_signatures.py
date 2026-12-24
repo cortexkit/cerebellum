@@ -75,7 +75,7 @@ class Mail(test_mail_answers.Mail):
         self.keep(name, {"signature": given, "why": None})
 
     def reply_to(self, name, text):
-        wanted = "answer-%s@example.com" % name
+        wanted = mail_answers.sender(name)
         (found,) = [m for m in self.inbox() if m["From"].addresses[0].addr_spec == wanted]
         return test_mail_answers.reply_to(found, text)
 

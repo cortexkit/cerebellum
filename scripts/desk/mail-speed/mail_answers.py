@@ -135,8 +135,11 @@ class NotMeasured(Exception):
 
 
 def sender(name):
-    """Each case has a sender of its own, so that an answer can't be mistaken."""
-    return "answer-%s@example.com" % name
+    """Each case has a sender of its own, so that an answer can't be mistaken.
+
+    One of them has an apostrophe, as in names such as O'Brien.
+    """
+    return ("o'answer-%s@example.com" if name == "picture" else "answer-%s@example.com") % name
 
 
 def answer(name):

@@ -104,7 +104,7 @@ class Mail:
         return [email.message_from_bytes(raw, policy=email.policy.default) for raw in raws]
 
     def original(self, name):
-        wanted = "answer-%s@example.com" % name
+        wanted = mail_answers.sender(name)
         (found,) = [m for m in self.inbox() if m["From"].addresses[0].addr_spec == wanted]
         return found
 
@@ -525,7 +525,7 @@ class JudgeTest(unittest.TestCase):
         client = self.mail.client()
         client.select()
         for name, change, state in (("no-id", "+FLAGS", "read"), ("plain", "-FLAGS", "unread")):
-            sender = "answer-%s@example.com" % name
+            sender = mail_answers.sender(name)
             uid = client.uid("SEARCH", "FROM", sender)[1][0].decode()
             self.assertRegex(uid, r"\A\d+\Z")
             self.assertEqual(client.uid("STORE", uid, change, "(\\Seen)")[0], "OK")
@@ -547,7 +547,7 @@ class JudgeTest(unittest.TestCase):
     def test_the_originals_are_what_their_cases_need(self):
         mails = {m["From"].addresses[0].addr_spec: m for m in self.mail.inbox()}
         self.assertEqual(len(mails), len(mail_answers.CASES))
-        originals = {name: mails["answer-%s@example.com" % name] for name in mail_answers.CASES}
+        originals = {name: mails[mail_answers.sender(name)] for name in mail_answers.CASES}
         for name, mail in originals.items():
             self.assertEqual(mail["To"].addresses[0].addr_spec, "billing@example.com")
             self.assertEqual(mail["Message-ID"] is None, name == "no-id")

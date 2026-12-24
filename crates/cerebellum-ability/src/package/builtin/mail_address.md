@@ -79,3 +79,7 @@ what to do; it also says when a draft may be left in Mail.
 - `reply_sender_unavailable`: Mail can't send from your address.
 - `original_changed`: the email changed, moved or was answered meanwhile.
   `message` says what to do.
+- `reply_below_original`: a setting in Mail would put the reply below the
+  original email. `message` names the setting; the person has to change it.
+- `reply_not_checked`: where Mail put the reply couldn't be checked. Try again
+  later.

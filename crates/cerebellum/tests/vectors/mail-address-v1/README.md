@@ -99,6 +99,11 @@ A reply can also get the refusals of `send` in Mail Drafts (`declined`,
 `messages.get` (`mail_not_found`, `mail_unavailable`), in the same form as those
 operations give them.
 
+Two refusals are only for replies, and no file here shows them.
+`reply_below_original` says that a setting of Mail puts the reply below the
+original email, and `reply_not_checked` that Alfonso couldn't see where it stands.
+Both have a `message` that says what to do.
+
 While nobody is at the computer, an approved reply restarts a Mail that can make no
 more messages for programs. Then `reply.sent` and `reply.uncertain` have a `message`
 that says so, or it follows the one they have. `mail_restarting` says that the call's
