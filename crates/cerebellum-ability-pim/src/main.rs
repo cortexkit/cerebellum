@@ -125,7 +125,16 @@ fn build_commit<'a>(tree: &str, revision: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_helper_sandbox, build_commit, ExitCode};
+    use super::{after_helper_sandbox, asks_for_version, build_commit, ExitCode};
+
+    #[test]
+    fn only_a_lone_version_option_asks_for_the_version() {
+        let asks = |arguments: &[&str]| asks_for_version(arguments.iter().map(Into::into));
+        assert!(asks(&["--version"]));
+        for other in [&[][..], &["--version", "x"], &["x", "--version"], &["-V"]] {
+            assert!(!asks(other), "{other:?}");
+        }
+    }
 
     #[test]
     fn sandbox_failure_exits_before_hello_or_request() {
