@@ -87,8 +87,8 @@ pub(super) fn application_route<D: PlatformDriver>(
 }
 
 /// Whether a shortcut acts outside the application it is meant for, so that it
-/// needs the takeover permission. A driver that sends through the Windows
-/// session asks Windows who has registered it; a list names the others.
+/// needs the takeover permission. On Windows, Windows itself is asked whether
+/// any program has registered the shortcut. Elsewhere a fixed list decides.
 pub(super) fn shortcut_leaves_app(
     key: cerebellum_computer::platform::synthetic::SyntheticKey,
     modifiers: cerebellum_computer::platform::synthetic::SyntheticKeyModifiers,
