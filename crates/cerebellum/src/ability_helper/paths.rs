@@ -59,7 +59,8 @@ pub(super) fn helper_identifier(kind: UnitKind) -> &'static str {
     }
 }
 
-#[cfg(test)]
+// Only a macOS release packs apps, and the sample paths are absolute on Unix only.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::path::Path;
