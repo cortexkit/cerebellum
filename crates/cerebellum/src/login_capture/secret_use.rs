@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 
 use super::vault::{ClaustrumVault, CookieVault, VaultReachError};
 use crate::browser::fill::{
-    Approval, LoginMaterial, LoginMaterialSource, SecretUseAnswer, SecretUseRefusalReason,
-    SecretUseRequest, SourceFuture, SourceUnavailable, VaultCard,
+    Approval, LoginMaterial, LoginMaterialSource, PendingLimitReason, SecretUseAnswer,
+    SecretUseRefusalReason, SecretUseRequest, SourceFuture, SourceUnavailable, VaultCard,
 };
 
 /// Includes connection, authentication, route opening, and the single reply.
@@ -318,7 +318,10 @@ impl Reader<'_> {
                 find("class")?;
                 if code == "pending_limit" {
                     return Some(Atom::Error(SecretUseAnswer::PendingLimit {
-                        declined: find("reason") == Some("declined"),
+                        reason: find("reason").map(|word| match word {
+                            "declined" => PendingLimitReason::Declined,
+                            _ => PendingLimitReason::Other,
+                        }),
                     }));
                 }
                 // An unknown reason word still refuses, but carries no
@@ -578,25 +581,25 @@ mod tests {
     }
 
     #[test]
-    fn pending_limit_says_whether_the_person_declined() {
+    fn pending_limit_keeps_no_reason_apart_from_an_unknown_one() {
         for (body, expected) in [
             (
                 r#"{"error":{"code":"pending_limit","class":"transient"}}"#,
-                false,
+                None,
             ),
             (
                 r#"{"error":{"code":"pending_limit","class":"transient","reason":"declined"}}"#,
-                true,
+                Some(PendingLimitReason::Declined),
             ),
             (
                 r#"{"error":{"code":"pending_limit","class":"transient","reason":"future"}}"#,
-                false,
+                Some(PendingLimitReason::Other),
             ),
         ] {
-            let SecretUseAnswer::PendingLimit { declined } = reply(body.as_bytes()) else {
+            let SecretUseAnswer::PendingLimit { reason } = reply(body.as_bytes()) else {
                 panic!("{body}");
             };
-            assert_eq!(declined, expected, "{body}");
+            assert_eq!(reason, expected, "{body}");
         }
         for refused in [
             r#"{"error":{"code":"pending_limit"}}"#,

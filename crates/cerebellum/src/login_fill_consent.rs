@@ -21,8 +21,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::browser::fill::{
-    Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, SecretUseAnswer,
-    SecretUseRequest, SourceUnavailable, VaultCard,
+    Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, PendingLimitReason,
+    SecretUseAnswer, SecretUseRequest, SourceUnavailable, VaultCard,
 };
 use crate::browser::BrowserError;
 use crate::cingulate_client::card::{CardKind, CardRequest};
@@ -233,16 +233,9 @@ async fn serve_inner(
             ))
             .await;
         }
-        Ok(SecretUseAnswer::PendingLimit { declined }) => {
-            Err(BrowserError::FillRefused(FillRefusal::ApprovalNotGiven {
-                decision: if declined {
-                    "declined"
-                } else {
-                    "too_many_open"
-                },
-                asked: declined,
-            }))
-        }
+        Ok(SecretUseAnswer::PendingLimit { reason }) => Err(BrowserError::FillRefused(
+            pending_limit(reason == Some(PendingLimitReason::Declined)),
+        )),
         Ok(SecretUseAnswer::Refused { reason }) => {
             Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
                 reason,
@@ -306,6 +299,18 @@ async fn not_approved(
         },
     )
     .await
+}
+
+/// The refusal for a vault that can't ask the person now.
+fn pending_limit(declined: bool) -> FillRefusal {
+    FillRefusal::ApprovalNotGiven {
+        decision: if declined {
+            "declined"
+        } else {
+            "too_many_open"
+        },
+        asked: declined,
+    }
 }
 
 /// The vault's own card as this call knows it, with the time it must no longer
@@ -417,8 +422,13 @@ async fn wait_for_vault(
                 (None, Some(card)) => known = Some(KnownCard::new(card)),
                 _ => {}
             },
-            // While a question is open, the vault can only mean the person's no.
-            Ok(Ok(SecretUseAnswer::PendingLimit { .. })) => return VaultWait::ended("declined"),
+            // This question was open a moment ago, so a vault that gives no
+            // reason means the person's no.
+            Ok(Ok(SecretUseAnswer::PendingLimit { reason })) => {
+                return VaultWait::Refused(BrowserError::FillRefused(pending_limit(
+                    reason != Some(PendingLimitReason::Other),
+                )));
+            }
             // The vault went back to leaving the question to this module, so
             // the card it had filed is over. The agent's next call files one.
             Ok(Ok(SecretUseAnswer::ApprovalRequired(_))) => return VaultWait::ended("expired"),
@@ -445,15 +455,24 @@ async fn wait_for_vault_then_fill(
 ) -> Result<Value, CapabilityResultValidationError> {
     let browser = &planes.browser;
     let identity = &facts.identity;
+    // Nobody follows such a call who could use a later answer. The vault has
+    // filed its card all the same, so the refusal says that the person was asked.
+    let without_waiting = FillRefusal::ApprovalNotGiven {
+        decision: "asked_without_waiting",
+        asked: true,
+    };
     if crate::codemode::legacy_run(facts) || facts.flow_id.is_some() {
-        // Nobody follows this call who could use a later answer.
-        return not_approved(planes, facts, &Ending::NoCard(NoCard::NoAgentSession)).await;
+        return refuse(planes, facts, without_waiting).await;
     }
     let Some(cancel) = planes.cancellations.get(request) else {
         return not_approved(planes, facts, &Ending::NoCard(NoCard::CallEnded)).await;
     };
-    if let Err(ending) = crate::browser_consent::live(facts, planes, request.0, request.1) {
-        return not_approved(planes, facts, &ending).await;
+    match crate::browser_consent::live(facts, planes, request.0, request.1) {
+        Ok(_) => {}
+        Err(Ending::NoCard(NoCard::NoAgentSession)) => {
+            return refuse(planes, facts, without_waiting).await;
+        }
+        Err(ending) => return not_approved(planes, facts, &ending).await,
     }
     let limit = if crate::codemode::active() {
         park_limit.min(VAULT_PROGRAM_WAIT)
