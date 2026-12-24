@@ -1,0 +1,43 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-final-1"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-final-1
+  cancel-in-progress: true
+jobs:
+  check:
+    name: final-1
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "66ee31e9ed8ba0da84cd5e5fd53c09e10ae438a6"
+          export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          CEREBELLUM_DESK_TEST_SKIP_OK=1 cargo test --locked --workspace --no-fail-fast
+          unset CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION CEREBELLUM_APP_COMMANDS_REVIEW_REVISION
+          bash scripts/test-release-review-keys.sh
+          bash scripts/test-reader-review-key-cache.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
