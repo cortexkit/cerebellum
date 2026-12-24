@@ -175,15 +175,12 @@ jobs:
           toolchain: '1.100.0'
       - name: Build the signing tool
         run: cargo build --locked --release -p cerebellum-bridge-protocol --bin peer-trailer
-      - name: Fetch CortexKit's signed key list
-        if: needs.preflight.outputs.signing_required == 'true'
-        shell: bash
-        run: |
-          key_list="$RUNNER_TEMP/key-list.json"
-          bash scripts/release/fetch-key-list.sh target/release/peer-trailer "$key_list"
-          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
-      - name: Require an active listed signing key before any target builds
+      # This version has no root key, so its Linux and Windows programs accept one
+      # built-in signing key instead of a signed key list. The version that gets the
+      # root key fetches the list here, with scripts/release/fetch-key-list.sh.
+      - name: Require the built-in signing key before any target builds
         env:
+          PEER_KEY_LIST: built-in
           CEREBELLUM_RELEASE_SIGNING_KEY_PEM: ${{ secrets.CEREBELLUM_RELEASE_SIGNING_KEY_PEM }}
         shell: bash
         run: |
@@ -195,7 +192,7 @@ jobs:
           while IFS= read -r line; do [[ -z "$line" ]] || printf '::add-mask::%s\n' "$line"; done <<< "$pem"
           printf '%s\n' "$pem" | "${signing[@]}" check-private-key --key-list "$PEER_KEY_LIST" "$BRIDGE_PEER_KEY_ID"
           unset pem
-          printf 'The signing key is active in the key list: %s\n' "$BRIDGE_PEER_KEY_ID"
+          printf 'The private key matches the signing key inside this version: %s\n' "$BRIDGE_PEER_KEY_ID"
 
   build:
     name: Build ${{ matrix.platform }}
@@ -325,13 +322,10 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
           printf '%s\n' "PEER_TRAILER=$RELEASE_TOOLS_TARGET/release/peer-trailer$suffix" "PEER_MODE=$mode" >> "$GITHUB_ENV"
 
-      - name: Fetch CortexKit's signed key list
+      - name: Sign and check with the built-in key
         if: github.event_name == 'push' && env.BRIDGE_REVIEW != ''
         shell: bash
-        run: |
-          key_list="$RUNNER_TEMP/key-list.json"
-          bash scripts/release/fetch-key-list.sh "$PEER_TRAILER" "$key_list"
-          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
+        run: printf 'PEER_KEY_LIST=built-in\n' >> "$GITHUB_ENV"
 
       - name: Make a throwaway root, signing key and key list for the rehearsal
         if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''

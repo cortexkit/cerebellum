@@ -2,8 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use cerebellum_bridge_protocol::peer_trailer_v2::{self, PeerRole};
-use cerebellum_bridge_protocol::{key_list_data_dir, peer_trust};
+use cerebellum_bridge_protocol::peer_trailer_v2::{self, KeyId, LookupRefusal, PeerRole};
+use cerebellum_bridge_protocol::{key_list_data_dir, peer_trust, BuiltInKey};
 use cortexkit_trust::{
     check_successor, verify, FileStore, KeyListState, Purpose, TrustError, TrustRoot,
     VerifiedKeyList, MAX_ENVELOPE_BYTES,
@@ -30,6 +30,8 @@ mod tests;
 
 const MAX_PEM_LEN: usize = 4096;
 const USAGE: &str = "usage: peer-trailer trust-root | check-bundled-list | newest-key-list OUT FILE... | check-key --key-list FILE KEY_ID | check-private-key --key-list FILE KEY_ID | sign --key-list FILE KEY_ID PATH ROLE TRIPLE VERSION | verify --key-list FILE PATH ROLE TRIPLE | assert-unsigned PATH";
+/// Stands in place of a key list's file for the key inside a tool without a root key.
+const BUILT_IN: &str = "built-in";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
@@ -61,6 +63,8 @@ struct Root<'a> {
     /// The release scripts compare this word, so that a tool that trusts another
     /// root can't sign or check a release.
     name: &'static str,
+    /// Without a root key, a release is signed and checked with this key alone.
+    built_in: Option<BuiltInKey>,
     key: io::Result<TrustRoot>,
     bundled: &'a [&'a [u8]],
     /// The lowest list number a release may use.
@@ -74,6 +78,17 @@ impl Root<'_> {
             .map_err(|error| io::Error::other(error.to_string()))
     }
 
+    /// The keys behind `--key-list`.
+    fn keys(&self, list: &OsStr) -> io::Result<Keys> {
+        match self.built_in {
+            Some(key) if list == BUILT_IN => Ok(Keys::BuiltIn(key)),
+            Some(_) => Err(input_error(
+                "this build has no CortexKit root key to check a key list with; use --key-list built-in",
+            )),
+            None => Ok(Keys::Listed(Box::new(read_list(self, list)?))),
+        }
+    }
+
     fn require_minimum(&self, list: &str, number: u64) -> io::Result<()> {
         if number < self.minimum_list {
             return Err(io::Error::other(format!(
@@ -85,14 +100,45 @@ impl Root<'_> {
     }
 }
 
+enum Keys {
+    BuiltIn(BuiltInKey),
+    Listed(Box<VerifiedKeyList>),
+}
+
+impl Keys {
+    /// The key that may sign something new. A retired one only vouches for programs
+    /// that are already installed.
+    fn active(&self, key_id: &str) -> io::Result<VerifyingKey> {
+        match self {
+            Self::BuiltIn(key) => key
+                .look_up(key_id)
+                .map_err(|_| input_error("the signing key isn't the one inside this build")),
+            Self::Listed(list) => list.for_new(&Purpose::PeerCheck, key_id).map_err(|error| {
+                io::Error::other(format!(
+                    "the signing key isn't active in the key list: {error}"
+                ))
+            }),
+        }
+    }
+
+    fn installed_peer(&self, key_id: &KeyId) -> Result<VerifyingKey, LookupRefusal> {
+        match self {
+            Self::BuiltIn(key) => key.look_up(key_id.as_str()),
+            Self::Listed(list) => peer_trust::installed_peer_key(list, key_id),
+        }
+    }
+}
+
 #[cfg(not(feature = "bridge-test-identities"))]
 fn root() -> Root<'static> {
+    let key = cerebellum_bridge_protocol::production_root();
     Root {
         name: "production",
-        key: cerebellum_bridge_protocol::production_root().ok_or_else(|| {
-            io::Error::other(
-                "this build has no CortexKit root key, so Linux and Windows releases can't be signed or checked",
-            )
+        built_in: key
+            .is_none()
+            .then_some(cerebellum_bridge_protocol::BUILT_IN_PEER_KEY),
+        key: key.ok_or_else(|| {
+            io::Error::other("this build has no CortexKit root key, so it can't check a key list")
         }),
         bundled: peer_trust::BUNDLED_LISTS,
         minimum_list: peer_trust::MINIMUM_RELEASE_LIST_NUMBER,
@@ -103,6 +149,7 @@ fn root() -> Root<'static> {
 fn root() -> Root<'static> {
     Root {
         name: "throwaway",
+        built_in: None,
         key: rehearsal::root(),
         bundled: &[],
         minimum_list: 0,
@@ -126,7 +173,7 @@ fn run(
             newest_key_list(root, Path::new(out), files, stderr)
         }
         (Some("check-key"), [flag, list, key_id]) if flag == "--key-list" => {
-            active_key(&read_list(root, list)?, field(key_id)?).map(drop)
+            root.keys(list)?.active(field(key_id)?).map(drop)
         }
         (Some("check-private-key"), [flag, list, key_id]) if flag == "--key-list" => {
             signing_key(root, list, field(key_id)?, stdin).map(drop)
@@ -150,9 +197,9 @@ fn run(
         }
         (Some("verify"), [flag, list, path, role, target]) if flag == "--key-list" => {
             let role = parse_release_role(role)?;
-            let list = read_list(root, list)?;
+            let keys = root.keys(list)?;
             peer_trailer_v2::verify(&mut File::open(path)?, role, field(target)?, |key_id| {
-                peer_trust::installed_peer_key(&list, key_id)
+                keys.installed_peer(key_id)
             })?;
             Ok(())
         }
@@ -259,28 +306,16 @@ fn read_list(root: &Root<'_>, file: &OsStr) -> io::Result<VerifiedKeyList> {
         .ok_or_else(|| input_error("the signed key list is refused"))
 }
 
-/// Only an active key signs something new. A retired one still vouches for
-/// programs that are already installed.
-fn active_key(list: &VerifiedKeyList, key_id: &str) -> io::Result<VerifyingKey> {
-    list.for_new(&Purpose::PeerCheck, key_id).map_err(|error| {
-        io::Error::other(format!(
-            "the signing key isn't active in the key list: {error}"
-        ))
-    })
-}
-
 fn signing_key(
     root: &Root<'_>,
     list: &OsStr,
     key_id: &str,
     stdin: impl Read,
 ) -> io::Result<SigningKey> {
-    let listed = active_key(&read_list(root, list)?, key_id)?;
+    let active = root.keys(list)?.active(key_id)?;
     let key = read_private_key(stdin)?;
-    if key.verifying_key() != listed {
-        return Err(input_error(
-            "the private key doesn't belong to this ID in the key list",
-        ));
+    if key.verifying_key() != active {
+        return Err(input_error("the private key doesn't belong to this ID"));
     }
     Ok(key)
 }

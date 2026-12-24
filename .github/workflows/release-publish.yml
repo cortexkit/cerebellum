@@ -118,12 +118,11 @@ jobs:
               -p cerebellum-bridge-protocol --bin peer-trailer
           printf 'PEER_TRAILER=%s/release/peer-trailer\n' "$verifier_target" >> "$GITHUB_ENV"
 
-      - name: Fetch CortexKit's signed key list
+      # This version signs its Linux and Windows programs with one built-in key. The
+      # version that gets the root key fetches the signed key list here instead.
+      - name: Check with the built-in key
         shell: bash
-        run: |
-          key_list="$RUNNER_TEMP/key-list.json"
-          bash trusted/scripts/release/fetch-key-list.sh "$PEER_TRAILER" "$key_list"
-          printf 'PEER_KEY_LIST=%s\n' "$key_list" >> "$GITHUB_ENV"
+        run: printf 'PEER_KEY_LIST=built-in\n' >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

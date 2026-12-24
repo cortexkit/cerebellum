@@ -31,7 +31,8 @@ DIAGNOSTICS = "CK_BRIDGE_CI_HOST_DIAGNOSTICS"
 def scan_release(image):
     contents = image.read_bytes()
     for marker in (DIAGNOSTICS, "windows-stdio.json", "parent-refusal.json", "handshake-failure.json",
-                   "bridge-test-root", "CK_BRIDGE_TEST_DATA_DIR", "CK_BRIDGE_TEST_NO_PEER_PIDFD"):
+                   "bridge-test-root", "CK_BRIDGE_TEST_DATA_DIR", "CK_BRIDGE_TEST_NO_PEER_PIDFD",
+                   "CK_BRIDGE_TEST_BUILT_IN_KEY"):
         assert marker.encode() not in contents, f"release host contains {marker}"
         assert marker.encode("utf-16-le") not in contents, f"release host contains {marker}"
     print("Non-fixture release host excludes the browser diagnostics and the test root key.", flush=True)
@@ -1156,7 +1157,12 @@ fixture.bridge.refuse = (entry, error) => {
     install = private_folder(root / "install")
     host = install / f"ckdev-cerebellum-native-host{suffix}"
     listener = install / f"ckdev-cerebellum{suffix}"
-    subprocess.run([signer, "test-key-list", env["CK_BRIDGE_TEST_DATA_DIR"]], env=env, check=True, timeout=30)
+    if session == "return":
+        # Both programs run the way a release without a root key does: they accept
+        # the key they carry, and there is no key list on this computer.
+        env["CK_BRIDGE_TEST_BUILT_IN_KEY"] = "1"
+    else:
+        subprocess.run([signer, "test-key-list", env["CK_BRIDGE_TEST_DATA_DIR"]], env=env, check=True, timeout=30)
     for source, destination, role in ((host_image, host, "host"),
                                       (listener_image, listener, "cerebellum")):
         shutil.copy2(source, destination)

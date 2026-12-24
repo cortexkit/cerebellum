@@ -1,6 +1,6 @@
 use super::*;
 use cerebellum_bridge_protocol::test_identities::{
-    data_dir, key, sign_key_list, KeyState, DATA_DIR_ENV,
+    built_in_key, data_dir, key, sign_key_list, KeyState, DATA_DIR_ENV, TEST_SIGNER,
 };
 use ed25519_dalek::pkcs8::EncodePrivateKey;
 use std::path::PathBuf;
@@ -31,6 +31,7 @@ impl Release {
         Self {
             root: Root {
                 name: "production",
+                built_in: None,
                 key: Ok(TrustRoot {
                     key_id: root_id.into(),
                     public_key: key(root_id).verifying_key(),
@@ -71,6 +72,7 @@ impl Release {
         let out: OsString = self.folder.join("selected.json").into();
         let root = Root {
             name: self.root.name,
+            built_in: None,
             key: Ok(self.root.key.as_ref().unwrap().clone()),
             bundled,
             minimum_list,
@@ -225,6 +227,7 @@ fn the_built_in_list_must_reach_the_number_in_the_source() {
     let check = |minimum_list, bundled: &[&[u8]]| {
         let root = Root {
             name: "production",
+            built_in: None,
             key: Ok(release.root.key.as_ref().unwrap().clone()),
             bundled,
             minimum_list,
@@ -386,16 +389,94 @@ fn a_file_signed_under_another_root_is_refused() {
     );
 }
 
+/// The tool of a release without a root key, with a test key in place of the real one.
+#[test]
+fn without_a_root_key_only_the_built_in_key_signs_and_counts() {
+    let mut release = Release::new("built-in");
+    let list = release.list("built-in", 1, &[(TEST_SIGNER, KeyState::Active)]);
+    release.root.built_in = Some(built_in_key());
+    release.root.key = Err(io::Error::other("no root key"));
+    let built_in = OsStr::new(BUILT_IN);
+    let check = |command: &str, list: &OsStr, key_id: &str, stdin: &[u8]| {
+        let args = [
+            command.as_ref(),
+            "--key-list".as_ref(),
+            list,
+            key_id.as_ref(),
+        ];
+        release.run(stdin, &args)
+    };
+    let other_id = "the signing key isn't the one inside this build";
+    let other_key = "the private key doesn't belong to this ID";
+    let no_list =
+        "this build has no CortexKit root key to check a key list with; use --key-list built-in";
+
+    check("check-key", built_in, TEST_SIGNER, b"").unwrap();
+    check(
+        "check-private-key",
+        built_in,
+        TEST_SIGNER,
+        &pem(TEST_SIGNER),
+    )
+    .unwrap();
+    let (signed, result) = release.sign(built_in, TEST_SIGNER, &pem(TEST_SIGNER));
+    result.unwrap();
+    release.verify(built_in, &signed, TARGET).unwrap();
+
+    for (list, key_id, pem, message) in [
+        (built_in, "peer-2", pem("peer-2"), other_id),
+        (built_in, "peer-2", pem(TEST_SIGNER), other_id),
+        (built_in, TEST_SIGNER, pem("peer-2"), other_key),
+        (&list, TEST_SIGNER, pem(TEST_SIGNER), no_list),
+    ] {
+        assert_eq!(
+            check("check-private-key", list, key_id, &pem),
+            Err(message.into())
+        );
+        let (image, result) = release.sign(list, key_id, &pem);
+        assert_eq!(result, Err(message.into()));
+        assert_eq!(fs::read(image).unwrap(), IMAGE);
+    }
+    assert_eq!(release.verify(&list, &signed, TARGET), Err(no_list.into()));
+
+    // A program signed by another key is refused, whichever ID it names.
+    for (key_id, refusal) in [("peer-2", "unknown_key"), (TEST_SIGNER, "bad_signature")] {
+        let image = release.file(&format!("by-other-{key_id}"), IMAGE);
+        let mut file = File::options().read(true).write(true).open(&image).unwrap();
+        peer_trailer_v2::append(
+            &mut file,
+            &key("peer-2"),
+            key_id,
+            PeerRole::Host,
+            TARGET,
+            "1",
+        )
+        .unwrap();
+        assert_eq!(
+            release.verify(built_in, &image, TARGET),
+            Err(refusal.into())
+        );
+    }
+}
+
+/// With a root key, `built-in` means nothing and the list decides.
+#[test]
+fn with_a_root_key_no_built_in_key_counts() {
+    let release = Release::new("no-built-in");
+    let args = ["check-key", "--key-list", BUILT_IN, TEST_SIGNER].map(OsStr::new);
+    assert_eq!(
+        release.run(b"", &args),
+        Err("could not read the file with the signed key list".into())
+    );
+}
+
 #[test]
 fn unusable_private_keys_and_test_roles_leave_the_image_unsigned() {
     let release = Release::new("tool-input");
     let list = release.list("tool-input", 1, &[("peer-1", KeyState::Active)]);
     let not_a_key = "expected a PKCS#8 Ed25519 private key in PEM on stdin";
     for (stdin, message) in [
-        (
-            pem("peer-2"),
-            "the private key doesn't belong to this ID in the key list",
-        ),
+        (pem("peer-2"), "the private key doesn't belong to this ID"),
         (Vec::new(), not_a_key),
         (b"not PEM".to_vec(), not_a_key),
         (vec![b'x'; MAX_PEM_LEN + 1], not_a_key),
