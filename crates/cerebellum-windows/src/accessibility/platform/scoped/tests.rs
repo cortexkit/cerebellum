@@ -24,3 +24,27 @@ fn scoped_uia_deadline_returns_while_the_worker_is_still_blocked() {
     release.send(()).unwrap();
     assert_eq!(exit.recv_timeout(Duration::from_secs(4)), Ok(Ok(())));
 }
+
+/// A read near the end of its time has to stay possible: UI Automation itself
+/// says which time limit it takes.
+#[test]
+fn ui_automation_takes_the_least_time_limit_we_set_and_none_below_it() {
+    let pid = std::process::id();
+    let ProcessStartTime::Started(generation) = process_start_time(pid) else {
+        panic!("the test process must have a creation time");
+    };
+    let end = Instant::now() + Duration::from_secs(4);
+    let taken = with_scoped_uia(pid, generation, end, move |uia| {
+        let least = super::super::milliseconds(Duration::from_millis(1));
+        let set = |limit| {
+            UiaSource::put_uia_timeout(
+                &uia.source.automation,
+                super::super::UIA2_PUT_TRANSACTION_TIMEOUT,
+                limit,
+            )
+            .is_ok()
+        };
+        Ok::<_, Failure>((set(least), set(least - 1)))
+    });
+    assert_eq!(taken, Ok((true, false)));
+}

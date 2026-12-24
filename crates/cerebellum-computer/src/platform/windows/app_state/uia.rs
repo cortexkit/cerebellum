@@ -702,7 +702,7 @@ fn before_set_value<T>(
     }
 }
 
-trait FocusScope {
+pub(super) trait FocusScope {
     type Ref;
     type Node;
 
@@ -795,6 +795,19 @@ fn reaches_root<T>(
         above = parent(&current)?;
     }
     Err(ReadError::Bound)
+}
+
+/// The focused element, if it is the one with this key and in the bound window.
+///
+/// Most reads of one element ask about the field that has the focus. A search
+/// reads everything before it, and misses a field that is nested deeply.
+pub(super) fn focused_with_key<S: FocusScope>(scope: &S, key: &ElementKey) -> Option<S::Ref> {
+    let focused = scope.focused_element().ok()??;
+    let proven = scope
+        .element_key(&focused)
+        .is_ok_and(|focused| focused == *key)
+        && scope.under_root(&focused).is_ok();
+    proven.then_some(focused)
 }
 
 /// What UI Automation says about the focus while `hwnd` has it.
