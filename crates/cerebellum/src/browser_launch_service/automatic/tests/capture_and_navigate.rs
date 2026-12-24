@@ -18,7 +18,7 @@ fn capture_env(fixture: &test_support::Fixture) -> CaptureEnv {
     }
 }
 
-fn capture_plane(hooks: Hooks, fixture: &test_support::Fixture) -> Planes {
+pub(super) fn capture_plane(hooks: Hooks, fixture: &test_support::Fixture) -> Planes {
     capture_plane_with_timing(hooks, fixture, BrowserTiming::default())
 }
 

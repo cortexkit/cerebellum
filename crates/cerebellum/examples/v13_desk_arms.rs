@@ -593,6 +593,7 @@ mod desk {
                     AxStateValue::Text(s) => json!(s), AxStateValue::Boolean(b) => json!(b),
                     AxStateValue::Number(n) => json!(n), AxStateValue::Absent => Value::Null,
                     AxStateValue::Other => json!("<unreadable value>"),
+                    AxStateValue::Withheld => json!("<withheld value>"),
                 };
                 json!({"role":n.role,"title":n.title,"description":n.description,"value":value,"selected":n.selected,"focused":n.focused,"children":children})
             }).collect::<Vec<_>>())

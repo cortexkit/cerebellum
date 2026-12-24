@@ -43,12 +43,14 @@ const OPERATION_LIMIT: Duration = Duration::from_secs(1);
 const MIT_COOKIE: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 mod button;
+mod display;
 mod keyboard;
 mod record;
 pub(crate) mod server;
 #[cfg(feature = "desk-probe")]
 mod write_trace;
 pub use button::{PointerRelease, PreparedPointerPress, ReleaseWindow, ServerGrab};
+pub use display::open_display;
 pub use keyboard::{KeyboardGrab, KeyboardGrabMods};
 pub use record::{
     AllowKind, AllowRequest, ButtonCapture, ButtonDelivery, ButtonRecorder, Recorded,

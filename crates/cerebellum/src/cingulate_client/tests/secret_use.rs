@@ -44,6 +44,18 @@ const FILER_VECTORS: &[(&str, &[u8], &str)] = &[
         include_bytes!("../../../tests/vectors/secret-use-v1/filer-refusals.json"),
         "66740bda26d96c0abd25e22244965209fcdee04e120bcd4d7214644e0580fa65",
     ),
+    // The same record as `consent.await`, `consent.get` and `consent.answers`
+    // give it when the person answers in the Alfonso app on this computer.
+    (
+        "secret-use-site-login-allow.json",
+        include_bytes!("../../../tests/vectors/secret-use-v1/secret-use-site-login-allow.json"),
+        "4c98f90ca27fea2f353021bd477f3c1d5efe87582198f8043307c74c7e695e4d",
+    ),
+    (
+        "secret-use-site-login-decline.json",
+        include_bytes!("../../../tests/vectors/secret-use-v1/secret-use-site-login-decline.json"),
+        "4c3b36e9e9d2773d60fc235cd944a125e3cf7c60118d201ee92e1fbfed78abcd",
+    ),
 ];
 
 fn filer(name: &str) -> Value {
@@ -241,6 +253,54 @@ async fn dedicated_answers_require_matching_items_and_valid_allow_metadata() {
     )
     .unwrap();
     assert_eq!(Ending::of_record(&generic, &card), Some(Ending::NoAnswer));
+}
+
+/// The Alfonso app on the same computer asks the vault first and then answers
+/// the card, without the vault's details that a phone's answer carries.
+#[tokio::test]
+async fn an_answer_from_the_app_on_this_computer_counts_without_the_vaults_details() {
+    let peer = ScriptedCingulate::new();
+    peer.then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(peer));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    let subject = subject::secret_use("conversation", "01HF7YAT000000000000000001");
+    session.raise(request(), &subject).await.unwrap();
+    let card = desk.raised("el_1").unwrap();
+
+    let recorded = |name: &str| {
+        let reply = filer(name)["requester_await"]["reply"].to_string();
+        wire::result_of(reply.as_bytes()).unwrap()
+    };
+    let ending_of = |record: Value| Ending::of_record(&Record::parse(record).unwrap(), &card);
+    let answered = recorded("secret-use-site-login-allow.json");
+    let ending = |change: &dyn Fn(&mut Value)| {
+        let mut record = answered.clone();
+        change(&mut record);
+        ending_of(record).unwrap()
+    };
+    let granted = Ending::Granted {
+        choice_id: "allow".into(),
+    };
+    let declined = Ending::Declined {
+        choice_id: "decline".into(),
+    };
+    assert_eq!(ending(&|_| {}), granted);
+    let refused = recorded("secret-use-site-login-decline.json");
+    assert_eq!(ending_of(refused), Some(declined));
+
+    // Everything else without the vault's details is no answer, and details
+    // that can't be read are not passed over.
+    let changes: [(&str, Value); 4] = [
+        ("answered_choice_id", json!("allow_30m")),
+        ("answered_surface", json!("phone")),
+        ("answered_device", json!("1".repeat(32))),
+        ("secret_use_answer", Value::Null),
+    ];
+    for (member, value) in changes {
+        let changed = |record: &mut Value| record[member] = value.clone();
+        assert_eq!(ending(&changed), Ending::NoAnswer, "{member}");
+    }
 }
 
 #[tokio::test]

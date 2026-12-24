@@ -56,6 +56,9 @@ pub enum ElementValue {
     /// A value of a type the renderer does not show, such as a URL or a
     /// geometry structure.
     Other,
+    /// There is a value, but the application gave no answer about whether this
+    /// is a password field. So the value is treated like that of one.
+    Withheld,
 }
 
 impl ElementValue {

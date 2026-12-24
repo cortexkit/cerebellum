@@ -58,7 +58,7 @@ async fn a_refused_launch_keeps_its_reason_and_says_what_to_do() {
             }),
             "handshake_child_exit",
             Some("child_exit"),
-            "The browser ended before it was ready.",
+            "The browser ended by itself before it was ready.",
             "Capture once more. If that fails too, stop and tell the person.",
         ),
         (
@@ -141,6 +141,7 @@ fn every_reason_of_the_launch_has_its_own_words() {
     );
     refusals.extend([
         json!({"outcome": "launch_refused", "reason_code": "exec_chain_unresolved"}),
+        json!({"outcome": "launch_refused", "reason_code": "no_supported_session"}),
         json!({"outcome": "launch_cancelled"}),
         json!({"outcome": "profile_startup_indeterminate", "cause": "pipe_closed"}),
         json!({"outcome": "cleanup_failure", "stage": "reap", "reason_code": "child_exit"}),

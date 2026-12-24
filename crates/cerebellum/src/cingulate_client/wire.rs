@@ -231,9 +231,28 @@ pub struct Record {
 }
 
 impl Record {
+    /// The choice a person made in the Alfonso app on this computer.
+    ///
+    /// That app asks the vault first and answers the card afterwards, so its
+    /// answer names no vault request and no envelope. Taking its Allow releases
+    /// nothing: the vault is asked again and decides from its own record.
+    fn local_app_decision(&self) -> Option<&'static str> {
+        if self.raw["answered_surface"] != "operator_app"
+            || self.raw.get("answered_device").is_some()
+        {
+            return None;
+        }
+        match self.answered_choice_id.as_deref() {
+            Some("allow") => Some("allow"),
+            Some("decline") => Some("decline"),
+            _ => None,
+        }
+    }
+
     /// Select the effective answer for one vault request, including a declined
     /// item omitted from a batch's allow envelope.
-    /// A generic Allow, a missing item, or a mismatched request_id never grants
+    /// An Allow without the vault's details counts only from the Alfonso app on
+    /// this computer. A missing item or a mismatched request_id never grants
     /// it. Allows also require a recognized duration and envelope-hash shape.
     pub fn secret_use_decision(&self, request_id: &str) -> Option<&'static str> {
         #[derive(serde::Deserialize)]
@@ -250,8 +269,10 @@ impl Record {
             request_id: String,
             decision: String,
         }
-        let answer: Answer =
-            serde_json::from_value(self.raw.get("secret_use_answer")?.clone()).ok()?;
+        let Some(answer) = self.raw.get("secret_use_answer") else {
+            return self.local_app_decision();
+        };
+        let answer: Answer = serde_json::from_value(answer.clone()).ok()?;
         if answer.items.is_empty()
             || answer.items.len() > 16
             || answer.items.iter().enumerate().any(|(index, item)| {

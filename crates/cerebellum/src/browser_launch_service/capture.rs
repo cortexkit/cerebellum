@@ -174,11 +174,8 @@ impl ProductionLaunchService {
         if !crate::custody::arguments_are_quarantinable(&argument_text) {
             return Err(json!({"outcome": "internal_failure", "stage": "argument_quarantine"}));
         }
-        let (environment, crash_reports) = control_launch::prepare_launch_environment(
-            &profile_directory,
-            #[cfg(target_os = "macos")]
-            executable.attempt(),
-        )?;
+        let (environment, crash_reports) =
+            control_launch::prepare_launch_environment(&profile_directory, executable.attempt())?;
 
         let (path, expected_identity, pre_spawn_identity_verification) = executable.evidence();
         let request = AttestedLaunchRequest {

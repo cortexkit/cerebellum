@@ -22,6 +22,8 @@ const AX_ERROR_SUCCESS: i32 = 0;
 const AX_ERROR_API_DISABLED: i32 = -25_211;
 const AX_ERROR_INVALID_ELEMENT: i32 = -25_202;
 const AX_ERROR_CANNOT_COMPLETE: i32 = -25_204;
+const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25_205;
+const AX_ERROR_NO_VALUE: i32 = -25_212;
 /// The `AXValue` type that stands in for an attribute that could not be read,
 /// inside the array a multiple-attribute copy returns.
 const AX_VALUE_ERROR_TYPE: u32 = 5;
@@ -122,6 +124,9 @@ pub enum AxStateValue {
     Boolean(bool),
     Number(f64),
     Other,
+    /// There is a value, but the application gave no answer about whether this
+    /// is a password field, so the value isn't passed on.
+    Withheld,
 }
 
 /// One element and what the state tree needs of it.
@@ -286,6 +291,64 @@ fn marked_error(value: &CFType) -> Option<i32> {
     .then_some(code)
 }
 
+/// One attribute of a multiple-attribute reply, unless its read failed.
+fn value_at(values: &CFArray<CFType>, index: usize) -> Option<CFRetained<CFType>> {
+    values.get(index).filter(|value| !is_error_marker(value))
+}
+
+fn string_at(values: &CFArray<CFType>, index: usize) -> Option<String> {
+    value_at(values, index)?
+        .downcast_ref::<CFString>()
+        .map(ToString::to_string)
+}
+
+/// Whether this can be a password field without the reply saying so.
+///
+/// Such a field has the role of any other text field, and only its subrole
+/// tells. Most text fields have no subrole, and an application that says that
+/// has given its answer. Any other error leaves the question open.
+fn may_be_password_field(values: &CFArray<CFType>) -> bool {
+    let subrole_unread = values.get(1).is_some_and(|subrole| {
+        is_error_marker(&subrole)
+            && !matches!(
+                marked_error(&subrole),
+                Some(AX_ERROR_NO_VALUE | AX_ERROR_ATTRIBUTE_UNSUPPORTED)
+            )
+    });
+    subrole_unread
+        && matches!(
+            string_at(values, 0).as_deref(),
+            None | Some("AXTextField" | "AXTextArea" | "AXComboBox")
+        )
+}
+
+/// The element's value and the description of its value. An application can
+/// repeat a typed password in the description, so both are withheld together.
+fn value_and_description(values: &CFArray<CFType>) -> (AxStateValue, Option<String>) {
+    let description = string_at(values, 4);
+    let value = match value_at(values, 5) {
+        None => AxStateValue::Absent,
+        Some(value) => {
+            if let Some(text) = value.downcast_ref::<CFString>() {
+                AxStateValue::Text(text.to_string())
+            } else if let Some(flag) = value.downcast_ref::<CFBoolean>() {
+                AxStateValue::Boolean(flag.as_bool())
+            } else if let Some(number) = value.downcast_ref::<CFNumber>() {
+                number
+                    .as_f64()
+                    .map_or(AxStateValue::Other, AxStateValue::Number)
+            } else {
+                AxStateValue::Other
+            }
+        }
+    };
+    let has_value = value != AxStateValue::Absent || description.is_some();
+    if has_value && may_be_password_field(values) {
+        return (AxStateValue::Withheld, None);
+    }
+    (value, description)
+}
+
 struct Reader {
     expand_menus: bool,
     /// Every element already read, by hash. An element reachable twice -- an
@@ -397,16 +460,9 @@ impl Reader {
         };
         // SAFETY: the reply is an array of Core Foundation values.
         let values: &CFArray<CFType> = unsafe { values.cast_unchecked() };
-        let value_at = |index: usize| -> Option<CFRetained<CFType>> {
-            values.get(index).filter(|value| !is_error_marker(value))
-        };
-        let string_at = |index: usize| -> Option<String> {
-            value_at(index)?
-                .downcast_ref::<CFString>()
-                .map(ToString::to_string)
-        };
+        let string_at = |index: usize| string_at(values, index);
         let bool_at = |index: usize| -> Option<bool> {
-            value_at(index)?
+            value_at(values, index)?
                 .downcast_ref::<CFBoolean>()
                 .map(CFBoolean::as_bool)
         };
@@ -414,25 +470,10 @@ impl Reader {
         self.limits_hit.focus |=
             values.get(8).as_deref().and_then(marked_error) == Some(AX_ERROR_CANNOT_COMPLETE);
 
-        let value = match value_at(5) {
-            None => AxStateValue::Absent,
-            Some(value) => {
-                if let Some(text) = value.downcast_ref::<CFString>() {
-                    AxStateValue::Text(text.to_string())
-                } else if let Some(flag) = value.downcast_ref::<CFBoolean>() {
-                    AxStateValue::Boolean(flag.as_bool())
-                } else if let Some(number) = value.downcast_ref::<CFNumber>() {
-                    number
-                        .as_f64()
-                        .map_or(AxStateValue::Other, AxStateValue::Number)
-                } else {
-                    AxStateValue::Other
-                }
-            }
-        };
+        let (value, value_description) = value_and_description(values);
         // Asked only where there is a value to set, so an element without one
-        // costs no extra message.
-        let value_settable = value != AxStateValue::Absent && {
+        // costs no extra message. A withheld value isn't offered for writing.
+        let value_settable = !matches!(value, AxStateValue::Absent | AxStateValue::Withheld) && {
             let mut settable = 0u8;
             // SAFETY: element and attribute name are retained for the call;
             // `settable` is writable storage for one Boolean.
@@ -452,7 +493,7 @@ impl Reader {
             subrole: string_at(1),
             title: string_at(2),
             description: string_at(3),
-            value_description: string_at(4),
+            value_description,
             value,
             value_settable,
             selected: bool_at(6).unwrap_or(false),
@@ -464,7 +505,7 @@ impl Reader {
             expanded: bool_at(9),
             menu_visible,
             closed_menu_children: 0,
-            url: value_at(10).and_then(|value| url_string(&value)),
+            url: value_at(values, 10).and_then(|value| url_string(&value)),
             children: Vec::new(),
             unreadable_children: 0,
             element,
@@ -929,25 +970,114 @@ mod tests {
         assert_eq!(element_visibility(None, true), (false, true));
     }
 
-    /// A focus that got no answer must not read like an element that has none.
-    #[test]
-    fn a_failed_read_inside_a_reply_keeps_its_error() {
+    /// What stands in a reply for an attribute whose read failed with `code`.
+    fn failed(code: i32) -> CFRetained<CFType> {
         extern "C" {
             fn AXValueCreate(value_type: u32, value: *const c_void) -> CfTypeRef;
         }
-        for code in [AX_ERROR_CANNOT_COMPLETE, -25_212] {
-            // SAFETY: the value type says that the pointer names an AXError, and
-            // Create returns one owned reference.
-            let marker = unsafe {
-                owned(AXValueCreate(
-                    AX_VALUE_ERROR_TYPE,
-                    std::ptr::from_ref(&code).cast(),
-                ))
-            }
-            .unwrap();
-            assert_eq!(marked_error(&marker), Some(code));
+        // SAFETY: the value type says that the pointer names an AXError, and
+        // Create returns one owned reference.
+        unsafe {
+            owned(AXValueCreate(
+                AX_VALUE_ERROR_TYPE,
+                std::ptr::from_ref(&code).cast(),
+            ))
+        }
+        .unwrap()
+    }
+
+    /// A focus that got no answer must not read like an element that has none.
+    #[test]
+    fn a_failed_read_inside_a_reply_keeps_its_error() {
+        for code in [AX_ERROR_CANNOT_COMPLETE, AX_ERROR_NO_VALUE] {
+            assert_eq!(marked_error(&failed(code)), Some(code));
         }
         assert_eq!(marked_error(CFBoolean::new(false)), None);
+    }
+
+    type Attribute = Result<&'static str, i32>;
+
+    /// What is taken from a reply with these attributes and nothing else.
+    fn value_of(
+        role: Attribute,
+        subrole: Attribute,
+        description: Attribute,
+        value: Attribute,
+    ) -> (AxStateValue, Option<String>) {
+        let mut reply = vec![Err(AX_ERROR_NO_VALUE); ATTRIBUTES.len()];
+        for (name, attribute) in [
+            ("AXRole", role),
+            ("AXSubrole", subrole),
+            ("AXValueDescription", description),
+            ("AXValue", value),
+        ] {
+            let index = ATTRIBUTES.iter().position(|known| *known == name).unwrap();
+            reply[index] = attribute;
+        }
+        let reply: Vec<CFRetained<CFType>> = reply
+            .into_iter()
+            .map(|attribute| match attribute {
+                Ok(text) => CFString::from_static_str(text).into(),
+                Err(code) => failed(code),
+            })
+            .collect();
+        value_and_description(&CFArray::from_retained_objects(&reply))
+    }
+
+    const SECRET: &str = "hunter2";
+    /// kAXErrorFailure, one of the errors that say nothing about the subrole.
+    const FAILURE: i32 = -25_200;
+
+    #[test]
+    fn a_text_field_that_may_be_a_password_field_keeps_its_value_back() {
+        let none = Err(AX_ERROR_NO_VALUE);
+        for unread in [AX_ERROR_CANNOT_COMPLETE, FAILURE] {
+            for role in [
+                Ok("AXTextField"),
+                Ok("AXTextArea"),
+                Ok("AXComboBox"),
+                Err(unread),
+            ] {
+                for (description, value) in [
+                    (none, Ok(SECRET)),
+                    (Ok(SECRET), none),
+                    (Ok(SECRET), Ok(SECRET)),
+                ] {
+                    assert_eq!(
+                        value_of(role, Err(unread), description, value),
+                        (AxStateValue::Withheld, None),
+                        "{role:?}, {unread}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            value_of(Ok("AXTextField"), Err(FAILURE), none, none),
+            (AxStateValue::Absent, None),
+            "there is nothing to withhold"
+        );
+    }
+
+    /// Most applications have no subrole on their text fields.
+    #[test]
+    fn a_field_whose_application_answered_shows_its_value() {
+        let shown = (
+            AxStateValue::Text("draft".into()),
+            Some("a draft".to_owned()),
+        );
+        for (role, subrole) in [
+            ("AXTextField", Err(AX_ERROR_NO_VALUE)),
+            ("AXTextField", Err(AX_ERROR_ATTRIBUTE_UNSUPPORTED)),
+            ("AXTextField", Ok("AXSearchField")),
+            // No password field, whatever its subrole is.
+            ("AXStaticText", Err(AX_ERROR_CANNOT_COMPLETE)),
+        ] {
+            assert_eq!(
+                value_of(Ok(role), subrole, Ok("a draft"), Ok("draft")),
+                shown,
+                "{role}, {subrole:?}"
+            );
+        }
     }
 
     #[test]
