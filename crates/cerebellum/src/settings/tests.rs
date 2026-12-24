@@ -187,6 +187,23 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
     );
 }
 
+/// The card for changed settings warns of a change only if the setting says
+/// which of its values protects more. The strictest one comes last.
+#[test]
+fn settings_that_let_a_fonso_do_more_say_which_value_protects() {
+    let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
+    let schema = Schema::new(declaration.schema).unwrap();
+    for (group, name, order) in [
+        ("computer_use", "app_use", ["foreground", "background"]),
+        ("browser", "mode", ["automatic", "off"]),
+    ] {
+        let leaf = &schema.normalized()["properties"][group]["properties"][name];
+        assert_eq!(leaf["x-ck-bound"], "raise_only", "{group}.{name}");
+        assert_eq!(leaf["x-ck-ordering"], json!(order), "{group}.{name}");
+        assert_eq!(leaf["default"], order[1], "{group}.{name}");
+    }
+}
+
 #[test]
 fn website_access_picker_explains_both_levels_without_changing_their_order() {
     let declaration = config_declaration(Path::new("/fixtures/cerebellum.jsonc")).unwrap();
@@ -594,6 +611,8 @@ fn agent_browser_selector_is_visible_and_restart_only() {
             "oneOf": [{"const":"automatic", "title":"Automatic"}, {"const":"off", "title":"Off"}],
             "x-ck-apply": ApplyKind::ModuleRestart,
             "x-ck-layers": ["user"],
+            "x-ck-bound": "raise_only",
+            "x-ck-ordering": ["automatic", "off"],
         })
     );
 }

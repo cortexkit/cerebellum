@@ -89,6 +89,12 @@ fn schema_declaration() -> Value {
             presets.map(|(value, line)| json!({"value": value, "line": line}));
         json!({"open": open, "balanced": balanced, "careful": careful, "locked": locked})
     }
+    // The values from the least to the most protection. A card for changed
+    // settings then says when a change loosens a protection.
+    fn directed(value: &mut Value, order: Value) {
+        value["x-ck-bound"] = json!("raise_only");
+        value["x-ck-ordering"] = order;
+    }
     fn bounded_approval(
         title: &str,
         description: &str,
@@ -102,8 +108,7 @@ fn schema_declaration() -> Value {
             field(kind, title, description, default, ApplyKind::Live),
             "simple",
         );
-        value["x-ck-bound"] = json!("raise_only");
-        value["x-ck-ordering"] = order.clone();
+        directed(&mut value, order.clone());
         value["x-ck-safety"] = safety;
         if !boolean {
             value["enum"] = order;
@@ -136,6 +141,7 @@ fn schema_declaration() -> Value {
         Live,
     );
     app_use["enum"] = json!(AppUse::ALLOWED);
+    directed(&mut app_use, json!(["foreground", "background"]));
     let each_app = ("each_app", "Each new app asks you");
     let computer_use = json!({
         // The agent cursor overlay is drawn only on macOS.
@@ -239,6 +245,7 @@ fn schema_declaration() -> Value {
         {"const": "automatic", "title": "Automatic"},
         {"const": "off", "title": "Off"}
     ]);
+    directed(&mut browser_mode, json!(["automatic", "off"]));
     let each_site = ("each_site", "Each new website asks you");
     let each_chrome_site = ("each_site", "Each new website in your Chrome asks you");
     let tap = (false, "Approve with a tap");
