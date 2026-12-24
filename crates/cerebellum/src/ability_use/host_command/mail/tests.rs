@@ -124,6 +124,9 @@ pub(crate) enum Change {
     LostReply,
     /// The native call gave up waiting for Mail.
     TimedOut,
+    /// The same, and Mail makes the signature only after it has answered the next
+    /// question for the names of all signatures.
+    MadeLate,
     Unconfirmed,
     ObjectGone,
     Identity,
@@ -147,6 +150,8 @@ pub(crate) struct Fake {
     looks: Arc<AtomicUsize>,
     /// The person's signatures in Mail, each with its name and text.
     signatures: Arc<Mutex<Vec<(String, String)>>>,
+    /// One that Mail was asked to make and hasn't made yet.
+    late: Arc<Mutex<Option<(String, String)>>>,
     /// What each message got as its text.
     texts: Arc<Mutex<Vec<String>>>,
     /// Mail gives every new message a signature by itself, here the last one in
@@ -577,7 +582,7 @@ impl Driver {
 fn failure(change: Option<Change>) -> Result<(), MailError> {
     match change {
         Some(Change::LostReply) => Err(MailError::Failed),
-        Some(Change::TimedOut) => Err(MailError::NotAnswered),
+        Some(Change::TimedOut | Change::MadeLate) => Err(MailError::NotAnswered),
         Some(Change::ObjectGone) => Err(MailError::ObjectGone),
         Some(Change::Identity) => Err(MailError::IdentityChanged),
         Some(Change::Permission) => Err(MailError::AutomationDenied),
@@ -752,8 +757,10 @@ impl Adapter for Driver {
         if matches!(change, Some(Change::NotLoaded)) {
             return Ok(Vec::new());
         }
-        let signatures = self.fake.signatures.lock().unwrap();
-        Ok(signatures.iter().map(|(name, _)| name.clone()).collect())
+        let mut signatures = self.fake.signatures.lock().unwrap();
+        let names = signatures.iter().map(|(name, _)| name.clone()).collect();
+        signatures.extend(self.fake.late.lock().unwrap().take());
+        Ok(names)
     }
 
     fn make_signature(
@@ -763,8 +770,10 @@ impl Adapter for Driver {
         text: &str,
     ) -> Result<(), MailError> {
         let change = self.event(MakeSignature, time, None)?;
-        if done(change) {
-            let signature = (name.to_owned(), text.to_owned());
+        let signature = (name.to_owned(), text.to_owned());
+        if matches!(change, Some(Change::MadeLate)) {
+            *self.fake.late.lock().unwrap() = Some(signature);
+        } else if done(change) {
             self.fake.signatures.lock().unwrap().push(signature);
         }
         failure(change)
