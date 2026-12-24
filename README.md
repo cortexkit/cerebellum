@@ -59,7 +59,7 @@ screen text.
 
 | | Fonso's own browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
-| macOS | Yes | Yes | Yes |
+| macOS 15, 26 and 27 | Yes | Yes | Yes |
 | Linux | Yes | Yes | Partly (see below) |
 | Windows | Yes | Yes | Mostly (see below) |
 

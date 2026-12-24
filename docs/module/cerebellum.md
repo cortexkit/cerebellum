@@ -93,7 +93,7 @@ With **Ask by level**, the card asks for the level the action needs. If a later 
 - **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
 - **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443.
 - **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
-- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it covers every spelling that may reach the same mailbox: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, and the other domains of Gmail, iCloud and Proton.
+- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it also covers these other spellings of it: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, the dots and hyphens in a Yandex address, and the other domains of Gmail, iCloud, Proton and Yandex. Other providers may have more names for one mailbox.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
@@ -101,7 +101,7 @@ An app card asks to **Allow access to** the app, for reading and acting inside i
 
 Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
 
-A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.
+A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different, and so is a program in a console window of Windows, such as `ssh` or `wsl`: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.
 
 ### Approve a mouse takeover
 
@@ -175,6 +175,8 @@ Platform availability:
 | Linux (X11) | Yes | Yes | Partly; see below |
 | Linux (Wayland) | Yes | Yes | Partly; see below |
 
+On a Mac, it needs macOS 15, 26 or 27.
+
 Where the platforms differ:
 
 - **Fonso's own browser** needs Google Chrome (the Stable version). Other browsers from the Chrome family don't work for it. On Linux, Chrome must come from Google's `.deb` or `.rpm` package, not from Snap or Flatpak, and it needs a desktop: on a server without one, a Fonso has no browser of its own.
@@ -182,7 +184,7 @@ Where the platforms differ:
 - **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so that only Chrome can read them.
 - **Desktop apps on Windows** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work; the app comes to the front for a moment and your app comes back. With your approval, a Fonso can move and scroll the real mouse. It can't click or drag with it yet: it presses buttons and menu items by name instead, or by their place in a picture. Apps from the Microsoft Store, such as Calculator, work after you have opened them; a Fonso can't open them. A program that runs as administrator can't be used. [Desktop apps on Windows](https://github.com/cortexkit/cerebellum/blob/main/docs/windows-desktop.md) has the details.
 - **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for **Browser and Computer Use**, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only; Calendar and Reminders need macOS 14 or later. Two small helper apps do the reading: **Calendars and Contacts for Fonsos** for the first three, and **Mail and Messages for Fonsos** for the other two. Setup puts them beside Browser and Computer Use; leave them there. Give **Full Disk Access** (System Settings > Privacy & Security) only to **Mail and Messages for Fonsos**, not to the other two. If you build from source, the readers stay off: only a release that passed their security review contains them.
+- **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only. Two small helper apps do the reading: **Calendars and Contacts for Fonsos** for the first three, and **Mail and Messages for Fonsos** for the other two. Setup puts them beside Browser and Computer Use; leave them there. Give **Full Disk Access** (System Settings > Privacy & Security) only to **Mail and Messages for Fonsos**, not to the other two. If you build from source, the readers stay off: only a release that passed their security review contains them.
 - **X11 and Wayland** are the two ways a Linux desktop puts windows on the screen. `echo $XDG_SESSION_TYPE` in a terminal prints which one yours uses.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
@@ -245,7 +247,7 @@ No approval allows these:
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
-- **Typing into password and payment card fields** in a browser, and into password fields in an app (on macOS with one limit, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
+- **Typing into password and payment card fields** in a browser, and into password fields in an app (with limits on macOS and Windows, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
 - **The Alfonso desktop app** on every platform, iPhone Mirroring on macOS and Phone Link on Windows, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
@@ -262,9 +264,11 @@ This includes a Fonso's own shell commands, which run as you. On Windows and Lin
 
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
-**Password fields in apps on Windows.** A Fonso looks at the field before it types, after every Tab and new line, and at least every 32 characters, and stops at a password field. If an app moves to a password field by itself while ordinary letters are typed, up to 31 characters can still land there. Some programs draw their own fields and tell Windows nothing about them, as many Java programs and games do. In those a Fonso can't type at all.
+**Password fields in apps on Windows.** A Fonso looks at the field before it types, after every Tab and new line, and at least every 32 characters, and stops at a password field. If an app moves to a password field by itself while ordinary letters are typed, up to 31 characters can still land there. Some programs draw their own fields and tell Windows nothing about them, as many Java programs, Tk programs and games do. In those a Fonso can't type at all.
 
 **Shortcuts of other programs on Windows.** A shortcut that another program has reserved with Windows isn't covered by the permission for the app: it needs the one for the whole computer. Windows doesn't tell about every such shortcut, so in rare cases a key can reach the other program.
+
+**An answer that a Fonso hasn't used yet.** If you answer a card after the Fonso has stopped waiting, the answer counts from its next call in that conversation on. Until then the permission isn't on the Permissions page, so you can't remove it there. Once you remove a permission, no answer you gave earlier brings it back.
 
 **Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
 
