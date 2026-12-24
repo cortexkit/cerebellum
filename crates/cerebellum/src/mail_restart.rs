@@ -619,7 +619,7 @@ impl Asked {
 enum Late {
     Ended,
     /// If Mail ends now, it isn't because of the event.
-    TooLate,
+    Over,
     /// Another restart has asked Mail to quit and waits for it.
     AskedAgain,
 }
@@ -817,7 +817,7 @@ impl Running {
         self.end(Ended::NotQuit);
         match self.wait_for_late_end(mail, asked) {
             Late::Ended => return self.open_again(connected, None, duty, late),
-            Late::TooLate => self.no_longer_owed(duty),
+            Late::Over => self.no_longer_owed(duty),
             Late::AskedAgain => {}
         }
         self.row(connected, duty, "not_quit", None);
@@ -852,7 +852,7 @@ impl Running {
                 // doesn't.
                 let ago = ago.max(since(mail, duty.asked_at_ms));
                 if late || ago >= OWED_FOR {
-                    return Late::TooLate;
+                    return Late::Over;
                 }
             }
             mail.sleep(BETWEEN_LATE_LOOKS);
