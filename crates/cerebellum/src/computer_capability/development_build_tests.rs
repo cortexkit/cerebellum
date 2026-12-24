@@ -1160,6 +1160,8 @@ struct TwoSources {
     /// Whether this platform has a window server list of names at all.
     lists_names: bool,
     identified: bool,
+    /// What Windows says about a process it gives no identity for.
+    operator_app: bool,
     listings: std::sync::atomic::AtomicUsize,
 }
 
@@ -1178,6 +1180,7 @@ impl TwoSources {
             listed,
             lists_names: true,
             identified: false,
+            operator_app: false,
             listings: Default::default(),
         }
     }
@@ -1223,6 +1226,10 @@ impl TargetResolver for Arc<TwoSources> {
 
     fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         (self.identified && pid == HELPER_PID).then(TwoSources::grant)
+    }
+
+    fn is_operator_app(&self, pid: u32) -> bool {
+        self.operator_app && pid == HELPER_PID
     }
 
     fn app_code(&self, grant: &ProcessGrant) -> Arc<dyn AppCode> {
@@ -1311,6 +1318,27 @@ fn a_frontmost_app_without_a_readable_process_is_checked_by_both_names() {
     let rig = rig_with(&Arc::new(names), None);
     assert!(rig.lookup().frontmost_refusal().is_none());
     assert!(rig.lookup().named_refusal(HELPER, true).is_none());
+}
+
+/// Windows gives no process for an app that no agent may use, leaves it out of the
+/// list of running apps and has no second list of names.
+#[test]
+fn a_windows_operator_app_in_front_refuses_a_pointer_action() {
+    // The shell is in front whenever the person clicks the desktop.
+    assert!(operator_apps::operator_program("Alfonso.exe"));
+    assert!(!operator_apps::operator_program("explorer.exe"));
+    for operator_app in [true, false] {
+        let mut names = TwoSources::new("Helper", Ok(None));
+        names.lists_names = false;
+        names.operator_app = operator_app;
+        let rig = rig_with(&Arc::new(names), None);
+        rig.desk.state().running = Some(Vec::new());
+        let refusal = rig.lookup().frontmost_refusal();
+        assert_eq!(refusal.is_some(), operator_app, "{refusal:?}");
+        if let Some(reply) = refusal {
+            assert_refused(&reply, "frontmost");
+        }
+    }
 }
 
 /// An app can keep its windows out of the list, as the desktop app does with

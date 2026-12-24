@@ -271,6 +271,34 @@ pub(crate) fn grant_for_pid(pid: u32) -> Option<ProcessGrant> {
     (!blocked(&identity)).then(|| identity.grant(pid))
 }
 
+/// Whether the process runs an app in which the person confirms their own
+/// actions. If its identity can't be read, its file name decides: such an app may
+/// be starting, or its signature check may take too long.
+pub(crate) fn is_operator_app(pid: u32) -> bool {
+    match live_identity(pid, Instant::now() + IDENTITY_BOUND) {
+        Ok(identity) => runs_operator_program(&identity),
+        Err(_) => cerebellum_windows::retain_process_handle_for_image(pid)
+            .ok()
+            .and_then(|process| process.image_path().ok())
+            .is_some_and(|path| file_name_is_operator_program(&path)),
+    }
+}
+
+fn file_name_is_operator_program(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(operator_apps::operator_program)
+}
+
+fn runs_operator_program(identity: &LiveIdentity) -> bool {
+    file_name_is_operator_program(&identity.image_path)
+        || operator_apps::operator_program(&identity.image_name)
+        || identity
+            .original_filename
+            .as_deref()
+            .is_some_and(operator_apps::operator_program)
+}
+
 /// The application's name as shown to the person.
 pub(crate) fn consent_name(grant: &ProcessGrant) -> Option<String> {
     Some(card_name(&read(grant).ok()?))
@@ -657,6 +685,22 @@ mod tests {
             resolve_in_inventory("Other App", &inventory).unwrap_err()["detail"]["reason"],
             "app_identity_unreadable"
         );
+    }
+
+    #[test]
+    fn windows_only_the_persons_confirmation_app_counts_as_one_in_front() {
+        let mut alfonso = fixture(8, 1, "Alfonso.exe", "Alfonso").identity;
+        assert!(runs_operator_program(&alfonso));
+        alfonso.original_filename = None;
+        assert!(!runs_operator_program(&alfonso));
+        alfonso.image_path = r"C:\Program Files\Alfonso\Alfonso.exe".into();
+        assert!(runs_operator_program(&alfonso));
+        // The shell is protected too, but it's in front whenever the person
+        // clicks the desktop, which must not stop a pointer action.
+        let shell = fixture(9, 1, "explorer.exe", "Windows Explorer").identity;
+        assert!(blocked(&shell));
+        assert!(!runs_operator_program(&shell));
+        assert!(!is_operator_app(std::process::id()));
     }
 
     #[test]

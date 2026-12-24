@@ -230,6 +230,13 @@ pub trait TargetResolver: Send + Sync {
         None
     }
 
+    /// Whether the process is one of the person's own confirmation apps. Asked
+    /// only about a process that [`Self::process_for_pid`] has no answer for,
+    /// because on Windows it answers nothing for an app that no agent may use.
+    fn is_operator_app(&self, _pid: u32) -> bool {
+        false
+    }
+
     /// The code-signing identity of the resolved process, which every app
     /// grant is recorded against and checked against. Where no reader exists
     /// every reading is refused, so no app grant admits a process there.
@@ -609,6 +616,11 @@ impl TargetResolver for PlatformResolver {
         Self::HAS_APP_IDENTITY_READER
             .then(|| crate::computer_capability::windows_identity::grant_for_pid(pid))
             .flatten()
+    }
+
+    #[cfg(windows)]
+    fn is_operator_app(&self, pid: u32) -> bool {
+        crate::computer_capability::windows_identity::is_operator_app(pid)
     }
 
     #[cfg(windows)]
@@ -1361,6 +1373,11 @@ impl ManagementPlane {
     /// pid rather than a name, such as the application under a point.
     pub fn process_for_pid(&self, pid: u32) -> Option<ProcessGrant> {
         self.resolver.process_for_pid(pid)
+    }
+
+    /// See [`TargetResolver::is_operator_app`].
+    pub(crate) fn is_operator_app(&self, pid: u32) -> bool {
+        self.resolver.is_operator_app(pid)
     }
 
     pub(crate) fn target_resolver(&self) -> Arc<dyn TargetResolver> {
