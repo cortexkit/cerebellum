@@ -12,10 +12,11 @@ use x11rb::rust_connection::DefaultStream;
 use super::server::SOCKET_DIRECTORY;
 use super::{auth_cookie, MIT_COOKIE};
 use crate::bridge::PeerCredentials;
-use crate::session::connect_peer;
+use crate::session::{connect_peer, DisplayOwner};
 
 /// Connect to `display` with the cookie `authority` holds for it, complete the
-/// X11 connection set-up and disconnect.
+/// X11 connection set-up and disconnect. Returns the number of the display and
+/// who runs its server.
 ///
 /// An error means this account can't open the display. A plain connection
 /// wouldn't show that: every account may connect to the socket in
@@ -26,10 +27,11 @@ use crate::session::connect_peer;
 pub async fn open_display(
     display: &str,
     authority: Option<&Path>,
-    admit: &(dyn Fn(&PeerCredentials) -> bool + Sync),
-) -> io::Result<()> {
+    admit: &(dyn Fn(&PeerCredentials) -> Option<DisplayOwner> + Sync),
+) -> io::Result<(u16, DisplayOwner)> {
     let parsed = parse_local(display)?;
-    let stream = connect_local(parsed.display, admit).await?.into_std()?;
+    let (stream, owner) = connect_local(parsed.display, admit).await?;
+    let stream = stream.into_std()?;
     // An authority file lists each cookie under the family and host of its
     // server. x11rb tells these two only while it wraps a stream, so it gets a
     // duplicate that is dropped again.
@@ -46,14 +48,15 @@ pub async fn open_display(
         }
         None => None,
     };
-    set_up(stream, cookie, parsed.screen.into()).await
+    set_up(stream, cookie, parsed.screen.into()).await?;
+    Ok((parsed.display, owner))
 }
 
 /// Parse the name of a display that has a socket on this computer. A display
 /// with a host name is refused: it is reached through a TCP port, and a port
 /// doesn't tell who listens. `DISPLAY=localhost:10.0` stays behind after its SSH
 /// login has ended, and any account can then listen on that port.
-fn parse_local(display: &str) -> io::Result<ParsedDisplay> {
+pub(crate) fn parse_local(display: &str) -> io::Result<ParsedDisplay> {
     let parsed = parse_display(Some(display)).map_err(io::Error::other)?;
     if parsed.host.starts_with('/') {
         // Some X libraries take this as the path of the socket, others don't.
@@ -71,8 +74,8 @@ fn parse_local(display: &str) -> io::Result<ParsedDisplay> {
 /// then there is no display here.
 async fn connect_local(
     number: u16,
-    admit: &(dyn Fn(&PeerCredentials) -> bool + Sync),
-) -> io::Result<UnixStream> {
+    admit: &(dyn Fn(&PeerCredentials) -> Option<DisplayOwner> + Sync),
+) -> io::Result<(UnixStream, DisplayOwner)> {
     let file = format!("{SOCKET_DIRECTORY}/X{number}");
     match connect_peer(Path::new(&format!("\0{file}")), admit).await {
         Err(error)
@@ -115,6 +118,10 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
     use tokio::net::{TcpListener, UnixListener};
+
+    fn ours(_: &PeerCredentials) -> Option<DisplayOwner> {
+        Some(DisplayOwner::ThisAccount)
+    }
 
     const COOKIE: [u8; 16] = *b"0123456789abcdef";
 
@@ -213,17 +220,16 @@ mod tests {
     #[tokio::test]
     async fn only_an_accepted_set_up_opens_a_display() {
         let scratch = Scratch::new("setup");
-        let ours = scratch.authority("ours", &COOKIE);
+        let cookie = scratch.authority("ours", &COOKIE);
         let other = scratch.authority("other", b"fedcba9876543210");
 
         let display = LocalDisplay::new(1);
         let local = UnixListener::bind(&display.file).unwrap();
-        for (authority, opens) in [(None, false), (Some(&other), false), (Some(&ours), true)] {
+        for (authority, opens) in [(None, false), (Some(&other), false), (Some(&cookie), true)] {
             let authority = authority.map(PathBuf::as_path);
-            let (opened, ()) =
-                tokio::join!(open_display(&display.name, authority, &|_| true), async {
-                    serve(local.accept().await.unwrap().0).await;
-                });
+            let (opened, ()) = tokio::join!(open_display(&display.name, authority, &ours), async {
+                serve(local.accept().await.unwrap().0).await;
+            });
             assert_eq!(opened.is_ok(), opens, "{authority:?}: {opened:?}");
         }
     }
@@ -235,7 +241,7 @@ mod tests {
         assert!(stale.file.exists());
         for display in [stale.name.as_str(), "", ":", "nonsense", ":65536", ":0.x"] {
             assert!(
-                open_display(display, None, &|_| true).await.is_err(),
+                open_display(display, None, &ours).await.is_err(),
                 "{display}"
             );
         }
@@ -246,8 +252,7 @@ mod tests {
         let display = LocalDisplay::new(5);
         let _listener = UnixListener::bind(&display.file).unwrap();
         let limit = Duration::from_millis(50);
-        let waited =
-            tokio::time::timeout(limit, open_display(&display.name, None, &|_| true)).await;
+        let waited = tokio::time::timeout(limit, open_display(&display.name, None, &ours)).await;
         assert!(waited.is_err(), "{waited:?}");
     }
 
@@ -256,10 +261,10 @@ mod tests {
     #[tokio::test]
     async fn a_listener_of_another_account_is_refused_before_anything_is_sent() {
         let scratch = Scratch::new("stranger");
-        let ours = scratch.authority("ours", &COOKIE);
+        let cookie = scratch.authority("ours", &COOKIE);
         let display = LocalDisplay::new(2);
         let listener = UnixListener::bind(&display.file).unwrap();
-        let opened = open_display(&display.name, Some(&ours), &|_| false);
+        let opened = open_display(&display.name, Some(&cookie), &|_| None);
         let (opened, sent) = tokio::join!(opened, async {
             let mut sent = [0; 64];
             let (mut client, _) = listener.accept().await.unwrap();
@@ -279,8 +284,14 @@ mod tests {
         let _stranger = UnixListener::bind(abstract_name).unwrap();
         let own = UnixListener::bind(&display.file).unwrap();
         let seen = std::sync::atomic::AtomicUsize::new(0);
-        let only_the_second =
-            |_: &PeerCredentials| seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+        let only_the_second = |peer: &PeerCredentials| {
+            let first = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if first {
+                None
+            } else {
+                ours(peer)
+            }
+        };
         let opened = refused_at_once(open_display(&display.name, None, &only_the_second)).await;
         assert_eq!(opened.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         let file = tokio::time::timeout(Duration::from_millis(50), own.accept()).await;
@@ -304,7 +315,7 @@ mod tests {
             format!("localhost:{number}"),
             format!("tcp/localhost:{number}"),
         ] {
-            let opened = refused_at_once(open_display(&display, None, &|_| true)).await;
+            let opened = refused_at_once(open_display(&display, None, &ours)).await;
             assert!(opened.is_err(), "{display}");
         }
         let connected = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;

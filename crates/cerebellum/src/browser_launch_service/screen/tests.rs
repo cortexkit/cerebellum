@@ -1,4 +1,6 @@
+use super::rule::Accounts;
 use super::*;
+use cerebellum_linux::bridge::{read_effective_uid, PeerCredentials};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,12 +48,30 @@ fn pairs(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
         .collect()
 }
 
+fn ours(_: &PeerCredentials) -> Option<DisplayOwner> {
+    Some(DisplayOwner::ThisAccount)
+}
+
+fn root(_: &PeerCredentials) -> Option<DisplayOwner> {
+    Some(DisplayOwner::Root)
+}
+
+/// For the tests in which no display server runs as root.
+async fn not_asked(_: u16) -> Accounts {
+    panic!("only the display of a root server needs the question")
+}
+
 fn choose(
     manager: Option<Environment>,
     own: Vec<(OsString, OsString)>,
 ) -> Option<Vec<(OsString, OsString)>> {
-    BrowserScreen::choose(None, std::future::ready(manager), own, &|_| true)
-        .map(|screen| screen.variables)
+    BrowserScreen::choose(
+        None,
+        std::future::ready(manager),
+        own,
+        &Rule::pretend(ours, not_asked),
+    )
+    .map(|screen| screen.variables)
 }
 
 /// A display server that never answers, and the `DISPLAY` that leads to it. No
@@ -139,8 +159,12 @@ fn our_own_screen_is_used_whole_when_the_managers_cannot_be_opened() {
 fn a_manager_that_never_answers_ends_in_time_and_leaves_our_own_screen() {
     let desktop = Desktop::new("slow");
     let started = Instant::now();
-    let screen =
-        BrowserScreen::choose(None, std::future::pending(), desktop.variables(), &|_| true);
+    let screen = BrowserScreen::choose(
+        None,
+        std::future::pending(),
+        desktop.variables(),
+        &Rule::pretend(ours, not_asked),
+    );
     assert_eq!(
         screen.map(|screen| screen.variables),
         Some(desktop.variables())
@@ -162,7 +186,7 @@ fn a_silent_display_server_ends_in_time_and_the_launch_deadline_shortens_it() {
         Some(started + Duration::from_millis(50)),
         std::future::pending(),
         silent,
-        &|_| true,
+        &Rule::pretend(ours, not_asked),
     );
     assert_eq!(screen, None);
     assert!(started.elapsed() < STEP_LIMIT);
@@ -195,7 +219,12 @@ async fn a_screen_can_be_found_inside_a_runtime() {
 fn a_wayland_server_of_another_account_is_no_screen() {
     let desktop = Desktop::new("stranger");
     let manager = std::future::ready(Some(manager(&desktop.variables())));
-    let screen = BrowserScreen::choose(None, manager, desktop.variables(), &|_| false);
+    let screen = BrowserScreen::choose(
+        None,
+        manager,
+        desktop.variables(),
+        &Rule::pretend(|_| None, not_asked),
+    );
     assert_eq!(screen, None);
 }
 
@@ -218,9 +247,17 @@ fn the_browser_is_told_only_the_display_server_that_opened() {
         let own = [named.clone(), desktop.variables()].concat();
         // The Wayland server is asked first.
         let asked = AtomicU32::new(0);
-        let admit = |_: &PeerCredentials| asked.fetch_add(1, Ordering::Relaxed) > 0 || wayland;
-        let screen =
-            BrowserScreen::choose(None, std::future::ready(None), own, &admit).expect(&display);
+        let admit = |peer: &PeerCredentials| {
+            let first = asked.fetch_add(1, Ordering::Relaxed) == 0;
+            (wayland || !first).then(|| ours(peer)).flatten()
+        };
+        let screen = BrowserScreen::choose(
+            None,
+            std::future::ready(None),
+            own,
+            &Rule::pretend(admit, not_asked),
+        )
+        .expect(&display);
         if x11 {
             assert_eq!(screen.argument(), "--ozone-platform=x11");
             assert_eq!(screen.variables, [&named, runtime].concat());
@@ -232,6 +269,74 @@ fn the_browser_is_told_only_the_display_server_that_opened() {
             .argument()
             .into_string()
             .unwrap()]));
+    }
+}
+
+/// Another person's desktop can let this account in, but would show them the
+/// browser. An unclear answer is no reason to leave somebody without a browser.
+#[test]
+fn a_root_display_is_refused_only_if_it_is_known_to_be_another_accounts() {
+    let own = read_effective_uid();
+    let other = own + 1;
+    for (accounts, opens) in [
+        (Some(vec![other]), false),
+        (Some(vec![other, own]), true),
+        (Some(vec![own]), true),
+        // No session names the display.
+        (Some(vec![]), true),
+        // There is no logind.
+        (None, true),
+    ] {
+        let display = open_display();
+        let named = pairs(&[("DISPLAY", &display)]);
+        let answer = |number| {
+            assert_eq!(format!(":{number}"), display);
+            std::future::ready(accounts.clone())
+        };
+        for (manager, own) in [(Some(manager(&named)), vec![]), (None, named.clone())] {
+            let manager = std::future::ready(manager);
+            let screen = BrowserScreen::choose(None, manager, own, &Rule::pretend(root, answer));
+            assert_eq!(screen.is_some(), opens, "{accounts:?}");
+        }
+    }
+}
+
+/// The browser goes to this account's own Wayland desktop instead.
+#[test]
+fn a_root_display_of_another_account_leaves_the_wayland_server() {
+    let desktop = Desktop::new("beside");
+    let mut own = pairs(&[("DISPLAY", &open_display())]);
+    own.extend(desktop.variables());
+    let other = |_| std::future::ready(Some(vec![read_effective_uid() + 1]));
+    let screen = BrowserScreen::choose(
+        None,
+        std::future::ready(None),
+        own,
+        &Rule::pretend(root, other),
+    )
+    .unwrap();
+    assert_eq!(screen.argument(), "--ozone-platform=wayland");
+    assert_eq!(screen.variables, desktop.variables());
+}
+
+#[test]
+fn a_silent_logind_ends_in_time_and_leaves_the_root_display() {
+    let named = pairs(&[("DISPLAY", &open_display())]);
+    let silent = |_| std::future::pending();
+    for (limit, longest) in [
+        (None, 3 * STEP_LIMIT),
+        (Some(Duration::from_millis(500)), STEP_LIMIT),
+    ] {
+        let started = Instant::now();
+        let screen = BrowserScreen::choose(
+            limit.map(|limit| started + limit),
+            std::future::ready(Some(manager(&named))),
+            vec![],
+            &Rule::pretend(root, silent),
+        );
+        assert_eq!(screen.map(|screen| screen.variables), Some(named.clone()));
+        assert!(started.elapsed() >= limit.unwrap_or(STEP_LIMIT));
+        assert!(started.elapsed() < longest);
     }
 }
 
@@ -286,7 +391,8 @@ fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
         expected.extend(named.clone());
         expected.extend(std::env::var_os("HOME").map(|home| ("HOME".into(), home)));
         let manager = std::future::ready(manager);
-        let screen = BrowserScreen::choose(None, manager, own, &|_| true).unwrap();
+        let screen =
+            BrowserScreen::choose(None, manager, own, &Rule::pretend(ours, not_asked)).unwrap();
         assert_eq!(
             browser_launch_environment(Path::new("/tmp/browser-profile"), &screen),
             expected
