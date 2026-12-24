@@ -5,6 +5,9 @@ use cortexkit_test_support::ScratchDir;
 fn unregister_removes_only_the_owned_manifest_and_keeps_its_directory() {
     let scratch = ScratchDir::new("unregister-ownership");
     let home = fs::canonicalize(scratch.path()).unwrap();
+    // LOCALAPPDATA is an ordinary path, without the prefix that canonicalize adds.
+    #[cfg(windows)]
+    let home = windows::chrome_path(&home);
     let executable = home.join("host.exe");
     let other_executable = home.join("other.exe");
     fs::write(&executable, b"this program").unwrap();
