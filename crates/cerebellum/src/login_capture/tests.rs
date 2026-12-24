@@ -1252,21 +1252,23 @@ async fn each_vault_refusal_is_capture_not_stored_with_its_reason_and_remedy() {
 #[tokio::test]
 async fn every_fixture_reply_gives_the_capture_reply_it_should() {
     use super::test_support::contract_reply;
-    let ufuk = CaptureRequest {
-        account: "ufuk".to_string(),
-        ..ollama()
+    let request = CaptureRequest {
+        credential_domain: "example.com".to_string(),
+        account: "ada".to_string(),
+        fetch_url: "https://example.com/settings".to_string(),
+        login_url: "https://example.com/signin".to_string(),
     };
     for (case, version) in [("created", 1), ("replaced", 2)] {
         let fixture = fixture();
         fixture
             .vault
             .script([FakeReply::Bytes(contract_reply(case))]);
-        let (outcome, _) = capture(&fixture, &ufuk, allow()).await;
+        let (outcome, _) = capture(&fixture, &request, allow()).await;
         assert_eq!(
             outcome.reply,
             json!({
                 "outcome": "captured",
-                "credential_id": "cookie:ollama.com:ufuk",
+                "credential_id": "cookie:example.com:ada",
                 "vault_outcome": case,
                 "record_version": version,
             })
@@ -1283,7 +1285,7 @@ async fn every_fixture_reply_gives_the_capture_reply_it_should() {
         ("not_found", "deposit grant", None),
         (
             "not_permitted",
-            "operator-managed vault record already holds cookie:ollama.com:ufuk",
+            "operator-managed vault record already holds cookie:example.com:ada",
             None,
         ),
         ("store_error", "Capture again shortly", Some(4)),
@@ -1292,7 +1294,7 @@ async fn every_fixture_reply_gives_the_capture_reply_it_should() {
         fixture
             .vault
             .script(vec![FakeReply::Bytes(contract_reply(code)); 4]);
-        let (outcome, _) = capture(&fixture, &ufuk, allow()).await;
+        let (outcome, _) = capture(&fixture, &request, allow()).await;
         let reply = &outcome.reply;
         assert_eq!(reply["outcome"], "capture_not_stored", "{code}: {reply}");
         assert_eq!(reply["reason"], code, "{reply}");

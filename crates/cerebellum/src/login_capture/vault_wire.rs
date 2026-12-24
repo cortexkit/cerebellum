@@ -16,7 +16,7 @@
 //!   are the `params`.
 //!
 //! The deposit shapes follow claustrum's published wire contract for the op
-//! (its `docs/wire-contract-v1.md`, "Cookie deposit", at claustrum f3f968a).
+//! (its `docs/wire-contract-v1.md`, "Cookie deposit", at claustrum 1246105f).
 //! Its producer-pinned fixture is copied byte for byte to
 //! `crates/cerebellum/tests/fixtures/deposit_cookie_wire_contract.json`, and
 //! this file's tests run every reply body in it through
@@ -386,7 +386,7 @@ mod tests {
     use crate::login_capture::test_support::{contract_reply, DEPOSIT_CONTRACT};
     use sha2::{Digest, Sha256};
 
-    /// The copy is the file claustrum published at f3f968a, unedited.
+    /// The copy is the file claustrum published at 1246105f, unedited.
     #[test]
     fn the_fixture_is_the_one_claustrum_published() {
         let digest = Sha256::digest(DEPOSIT_CONTRACT.as_bytes());
@@ -396,7 +396,7 @@ mod tests {
             .collect::<String>();
         assert_eq!(
             hex,
-            "1eb8e1360d4a1267fa4f5a760634a2a16fbeedb58b0184f297b1cb20d3f64430"
+            "6682bc1d395042da2b89704527ea78a4fa7d8604bb7a4600b5e86f03fe8c6322"
         );
     }
 
@@ -427,7 +427,7 @@ mod tests {
         );
         let stored = |outcome, record_version| {
             Ok(DepositReply::Deposited(Deposited {
-                id: "cookie:ollama.com:ufuk".to_string(),
+                id: "cookie:example.com:ada".to_string(),
                 outcome,
                 record_version,
             }))
@@ -502,7 +502,7 @@ mod tests {
     fn the_example_request_is_built_byte_for_byte() {
         let header = CookieHeader::from_pairs([("session", "abc")]).unwrap();
         let request = deposit_request(
-            "cookie:ollama.com:ufuk",
+            "cookie:example.com:ada",
             header,
             "consent-123",
             Some("me@example.com"),
@@ -510,7 +510,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             std::str::from_utf8(request.as_bytes()).unwrap(),
-            r#"{"method":"credential.deposit_cookie","params":{"id":"cookie:ollama.com:ufuk","cookie":"session=abc","consent_ref":"consent-123","email":"me@example.com"}}"#
+            r#"{"method":"credential.deposit_cookie","params":{"id":"cookie:example.com:ada","cookie":"session=abc","consent_ref":"consent-123","email":"me@example.com"}}"#
         );
 
         let sent: serde_json::Value = serde_json::from_slice(request.as_bytes()).unwrap();
