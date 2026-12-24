@@ -9,6 +9,7 @@ use crate::agent_grants::{
     InMemoryAgentGrantStorage,
 };
 use crate::browser_standing_grants::{ManualWallClock, WallClock};
+use crate::cingulate_client::answer_time::{applying, AnswerTime};
 use crate::computer_grants::terminal_apps::FIXTURE as TERMINAL;
 use crate::login_capture::vault::{CookieVault, VaultReachError, VaultRoute};
 use std::sync::atomic::AtomicBool;
@@ -610,8 +611,6 @@ async fn closing_a_terminal_ends_its_approval_before_the_30_minutes() {
 /// An answer that is applied after its call stopped waiting.
 #[tokio::test]
 async fn a_late_answer_for_a_terminal_counts_from_when_it_was_given() {
-    use crate::cingulate_client::answer_time::{applying, AnswerTime};
-
     for (minutes_ago, left) in [(20, 10), (30, 0)] {
         let mut session = Session::new(TERMINAL);
         session.consent.park_limit = Duration::ZERO;
@@ -692,6 +691,70 @@ impl Clocks {
             choice,
         )
         .await
+    }
+
+    /// Ask in this conversation and let the call end with its card still open.
+    async fn ask(&self, conversation: &str, need: &GrantNeed) -> String {
+        let mut consent = self.consent.clone();
+        consent.caller.conversation_key = conversation.into();
+        consent.park_limit = Duration::ZERO;
+        let asked = self
+            .grants
+            .require(need, &consent, &CancelHandle::pending())
+            .await;
+        let Err(ConsentRefusal::Pending { ask_id }) = asked else {
+            panic!("the call waited for an answer: {asked:?}");
+        };
+        self.service.card(1, 1).await;
+        ask_id
+    }
+
+    /// What the consent service records for an answer given now.
+    fn answered_now(&self, choice: &str) -> ScriptedAnswer {
+        ScriptedAnswer::Answered(json!({
+            "decision": choice,
+            "answered_at_ms": self.wall.now_ms(),
+            "answered_uptime_ms": self.uptime.now_ms(),
+        }))
+    }
+
+    /// Apply the answer to a card whose call has ended, with this time.
+    fn apply(&self, ask_id: &str, choice: &str, time: AnswerTime, uptime_ms: Option<u64>) {
+        let answer = match choice {
+            DENY => CardEnding::Declined {
+                choice_id: DENY.into(),
+            },
+            _ => CardEnding::Granted {
+                choice_id: choice.into(),
+            },
+        };
+        applying(time, uptime_ms, || {
+            self.grants.settle(ask_id, &answer, None)
+        })
+        .unwrap()
+        .unwrap()
+        .send_replace(true);
+    }
+
+    fn pass(&self, ms: u64) {
+        self.uptime.advance_ms(ms);
+        self.wall.advance_ms(ms);
+    }
+
+    fn rows(&self) -> Vec<AgentGrant> {
+        let store = self.grants.agent_grants();
+        store.live_rows(None, store.now_ms()).unwrap()
+    }
+
+    /// Remove the one permission there is, as the person does in Permissions.
+    fn remove(&self) {
+        let rows = self.rows();
+        assert_eq!(rows.len(), 1);
+        let store = self.grants.agent_grants();
+        store
+            .revoke_with_stopping(&rows[0].id, store.now_ms(), None, |_| {})
+            .unwrap();
+        assert_eq!(self.rows(), []);
     }
 
     /// Whether the terminal may be used now, and listed as allowed.
@@ -815,8 +878,6 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
 /// An answer that is applied after its call stopped waiting.
 #[tokio::test]
 async fn a_late_answer_that_is_saved_counts_from_when_it_was_given() {
-    use crate::cingulate_client::answer_time::{applying, AnswerTime};
-
     for (minutes_ago, left) in [(20, 10), (30, 0)] {
         let mut clocks = Clocks::new();
         clocks.consent.park_limit = Duration::ZERO;
@@ -843,6 +904,359 @@ async fn a_late_answer_that_is_saved_counts_from_when_it_was_given() {
         clocks.uptime.advance_ms(left * MINUTE);
         assert!(!clocks.allowed(), "{minutes_ago} minutes ago");
     }
+}
+
+/// The person allowed the same thing on two cards, in two conversations, and
+/// removed the permission after only the second answer had been applied.
+#[tokio::test]
+async fn an_answer_from_before_a_removal_does_not_bring_the_permission_back() {
+    for (app, choice) in [
+        (TERMINAL, ALLOW_30M),
+        (EDITOR, ALLOW_ALWAYS),
+        (EDITOR, COMPUTER_ALWAYS),
+    ] {
+        let clocks = Clocks::new();
+        let carrier = clocks.consent.carrier.clone().unwrap();
+        let drain = crate::consent_drain::ConsentDrain::default();
+        clocks.grants.register_drain(&drain);
+        let next_call = async || {
+            let live = carrier.live().unwrap();
+            drain.run(&carrier.desk(), &live).await.unwrap()
+        };
+        let need = need(app);
+        let older = clocks.ask("first", &need).await;
+        assert!(clocks
+            .service
+            .answer_id(&older, clocks.answered_now(choice)));
+        clocks.pass(MINUTE);
+        approve_settings_fixture_card(
+            &clocks.service,
+            &clocks.grants,
+            &need,
+            &clocks.consent,
+            choice,
+        )
+        .await;
+        clocks.pass(MINUTE);
+        clocks.remove();
+        clocks.pass(MINUTE);
+
+        assert_eq!(next_call().await.applied, [older], "{app} {choice}");
+        assert_eq!(clocks.rows(), [], "{app} {choice}");
+        assert!(!clocks.grants.holds(&clocks.consent.caller, &need));
+
+        // The next call asks again, and that answer counts.
+        let newer = clocks.ask("first", &need).await;
+        assert!(clocks
+            .service
+            .answer_id(&newer, clocks.answered_now(choice)));
+        next_call().await;
+        assert_eq!(clocks.rows().len(), 1, "{app} {choice}");
+        assert!(clocks.grants.holds(&clocks.consent.caller, &need));
+    }
+}
+
+#[tokio::test]
+async fn a_removal_holds_back_older_answers_for_the_same_subject_only() {
+    const OTHER: &str = "com.example.Other";
+    let app = |app: &str| GrantSubject::App(app.into());
+    for (removed, kept) in [
+        (app(EDITOR), [app(OTHER), GrantSubject::WholeComputer]),
+        (GrantSubject::WholeComputer, [app(EDITOR), app(OTHER)]),
+    ] {
+        let clocks = Clocks::new();
+        let mut older = Vec::new();
+        for (need, choice, subject) in [
+            (need(EDITOR), ALLOW_30M, app(EDITOR)),
+            (need(OTHER), ALLOW_30M, app(OTHER)),
+            (
+                GrantNeed::Takeover,
+                COMPUTER_30M,
+                GrantSubject::WholeComputer,
+            ),
+        ] {
+            older.push((clocks.ask("first", &need).await, choice, subject));
+        }
+        let (wall, uptime) = (clocks.wall.now_ms(), clocks.uptime.now_ms());
+        let store = clocks.grants.agent_grants();
+        let mut newer = row("newer", removed.clone(), true);
+        newer.granted_at_ms = START;
+        newer.expires_at_ms = Some(START + HALF_HOUR);
+        store.seed_grant(newer, START).unwrap();
+        clocks.pass(MINUTE);
+        clocks.remove();
+        for (ask_id, choice, _) in &older {
+            clocks.apply(ask_id, choice, AnswerTime::Answered(wall), Some(uptime));
+        }
+        let rows: Vec<_> = clocks.rows().into_iter().map(|row| row.subject).collect();
+        assert_eq!(rows, kept, "after {removed:?} was removed");
+    }
+}
+
+/// The elapsed clock decides, because the wall clock can be set. An answer
+/// without a reading of it is compared by its wall time.
+#[tokio::test]
+async fn an_answer_counts_after_a_removal_only_if_it_is_shown_to_be_later() {
+    use AnswerTime::{Answered, RaisedNoEarlierThan, Unknown};
+    const UPTIME: u64 = 1000 * MINUTE;
+    // The removal is at START and UPTIME, the answer is applied a minute later.
+    for (time, uptime_ms, counts) in [
+        (Answered(START - 1), Some(UPTIME + 1), true),
+        (Answered(START + 1), Some(UPTIME), false),
+        (Unknown, Some(UPTIME + 1), true),
+        (Answered(START + 1), None, true),
+        (Answered(START), None, false),
+        (Answered(START - MINUTE), None, false),
+        (RaisedNoEarlierThan(START + 1), None, true),
+        (RaisedNoEarlierThan(START), None, false),
+        (Unknown, None, false),
+        // A reading from after now says nothing, so the wall time decides.
+        (Answered(START - 1), Some(UPTIME + 2 * MINUTE), false),
+        // The wall clock was set back since this answer.
+        (Answered(START + 2 * MINUTE), None, false),
+    ] {
+        let clocks = Clocks::new();
+        let ask_id = clocks.ask("first", &need(EDITOR)).await;
+        let mut newer = row("newer", GrantSubject::App(EDITOR.into()), false);
+        newer.granted_at_ms = START;
+        clocks
+            .grants
+            .agent_grants()
+            .seed_grant(newer, START)
+            .unwrap();
+        clocks.remove();
+        clocks.pass(MINUTE);
+        clocks.apply(&ask_id, ALLOW_ALWAYS, time, uptime_ms);
+        assert_eq!(!clocks.rows().is_empty(), counts, "{time:?} {uptime_ms:?}");
+    }
+}
+
+/// The computer sleeps after the person answered and before the waiting call
+/// can apply the answer.
+#[tokio::test]
+async fn a_waiting_call_counts_the_30_minutes_from_the_answer() {
+    for (choice, minutes, on_uptime) in [
+        (ALLOW_30M, 29, true),
+        (ALLOW_30M, 29, false),
+        (COMPUTER_30M, 29, true),
+        (ALLOW_30M, 30, true),
+        (COMPUTER_30M, 510, true),
+    ] {
+        let case = format!("{choice}, {minutes} minutes, elapsed clock: {on_uptime}");
+        let clocks = Clocks::new();
+        let (terminal, cancel) = (need(TERMINAL), CancelHandle::pending());
+        let answer = async {
+            let card = clocks.service.card(1, 1).await;
+            let answered = clocks.answered_now(choice);
+            clocks.pass(minutes * MINUTE);
+            assert!(clocks.service.answer(card.header.corr, answered));
+        };
+        let asked = async {
+            let call = clocks.grants.require(&terminal, &clocks.consent, &cancel);
+            tokio::time::timeout(HANG_GUARD, call).await.unwrap()
+        };
+        let (asked, ()) = tokio::join!(asked, answer);
+        if minutes >= 30 {
+            assert!(
+                matches!(
+                    asked,
+                    Err(ConsentRefusal::Unavailable {
+                        reason: "grant_not_recorded",
+                        ..
+                    })
+                ),
+                "{case}: {asked:?}"
+            );
+            assert!(!clocks.allowed(), "{case}");
+            continue;
+        }
+        let used = asked.unwrap();
+        // Either clock alone ends it.
+        let advance = |ms| match on_uptime {
+            true => clocks.uptime.advance_ms(ms),
+            false => clocks.wall.advance_ms(ms),
+        };
+        advance(MINUTE - 1);
+        assert!(used.commit() && clocks.allowed(), "{case}");
+        advance(1);
+        assert!(!used.commit() && !clocks.allowed(), "{case}");
+    }
+}
+
+/// The same for a terminal that is approved for one run.
+#[tokio::test]
+async fn a_waiting_call_counts_the_30_minutes_of_one_run_from_the_answer() {
+    for minutes in [29, 30] {
+        let session = Session::new(TERMINAL);
+        let cancel = CancelHandle::pending();
+        let answer = async {
+            let card = session.service.card(1, 1).await;
+            let answered = ScriptedAnswer::Answered(json!({
+                "decision": "allow_running_app",
+                "answered_at_ms": session.wall.now_ms(),
+                "answered_uptime_ms": session.uptime.now_ms(),
+            }));
+            session.uptime.advance_ms(minutes * MINUTE);
+            session.wall.advance_ms(minutes * MINUTE);
+            assert!(session.service.answer(card.header.corr, answered));
+        };
+        let call = session
+            .grants
+            .require(&session.need, &session.consent, &cancel);
+        let (asked, ()) = tokio::join!(tokio::time::timeout(HANG_GUARD, call), answer);
+        let asked = asked.unwrap();
+        if minutes == 30 {
+            assert!(
+                matches!(
+                    asked,
+                    Err(ConsentRefusal::Unavailable {
+                        reason: "grant_not_recorded",
+                        ..
+                    })
+                ),
+                "{asked:?}"
+            );
+            assert!(!session.allowed());
+            continue;
+        }
+        let used = asked.unwrap();
+        session.uptime.advance_ms(MINUTE - 1);
+        assert!(used.commit() && session.allowed());
+        session.uptime.advance_ms(1);
+        assert!(!used.commit() && !session.allowed());
+    }
+}
+
+/// How a call uses the app: like typing into it, or by moving the real mouse
+/// over it, which only checks the app's permission.
+#[derive(Clone, Copy, Debug)]
+enum Uses {
+    App,
+    Pointer,
+}
+
+/// A call uses `app` in this conversation under a yes for the whole computer.
+/// Meanwhile `change` happens. Whether the call was stopped by it.
+async fn stopped_by(
+    clocks: &Clocks,
+    (uses, app, conversation): (Uses, &str, &str),
+    change: impl FnOnce(),
+) -> bool {
+    let need = need(app);
+    let mut consent = clocks.consent.clone();
+    consent.caller.conversation_key = conversation.into();
+    let cancel = CancelHandle::pending();
+    let terminal = Arc::new(crate::TerminalArbiter::new(super::app_request(99)));
+    let call = async {
+        let admitted = match uses {
+            Uses::App => Some(
+                clocks
+                    .grants
+                    .require(&need, &consent, &CancelHandle::pending())
+                    .await
+                    .unwrap(),
+            ),
+            Uses::Pointer => {
+                assert!(clocks
+                    .grants
+                    .holds_for_pointer_dispatch(&consent.caller, &need));
+                None
+            }
+        };
+        assert!(terminal.gate.begin_mutation());
+        // Let the check that waits for a change begin to wait.
+        tokio::task::yield_now().await;
+
+        change();
+
+        // Far below the second after which a waiting check looks by itself.
+        let woken = tokio::time::timeout(Duration::from_millis(1), cancel.cancelled())
+            .await
+            .is_ok();
+        let stopped = !terminal.gate.begin_mutation();
+        assert_eq!(woken, stopped);
+        assert_eq!(terminal.gate.stopped(), stopped);
+        if let Some(admitted) = admitted {
+            assert_eq!(admitted.commit(), !stopped);
+        }
+        stopped
+    };
+    crate::CALL_TERMINAL
+        .scope(
+            terminal.clone(),
+            crate::grant_enforcement::scope(cancel.clone(), call),
+        )
+        .await
+}
+
+/// The refusal answers an older card, so it removes no permission.
+#[tokio::test(start_paused = true)]
+async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only() {
+    for uses in [Uses::App, Uses::Pointer] {
+        for (app, conversation, stops) in [
+            (EDITOR, "conversation", true),
+            ("com.example.Other", "conversation", false),
+            (EDITOR, "another", false),
+        ] {
+            let case = format!("{uses:?} {app} {conversation}");
+            let clocks = Clocks::new();
+            let older = clocks.ask("conversation", &need(EDITOR)).await;
+            approve_settings_fixture_card(
+                &clocks.service,
+                &clocks.grants,
+                &GrantNeed::Takeover,
+                &clocks.consent,
+                COMPUTER_30M,
+            )
+            .await;
+            let time = AnswerTime::Answered(START);
+            let deny = || clocks.apply(&older, DENY, time, Some(clocks.uptime.now_ms()));
+            let stopped = stopped_by(&clocks, (uses, app, conversation), deny).await;
+            assert_eq!(stopped, stops, "{case}");
+            assert_eq!(clocks.rows().len(), 1, "{case}: the wider yes stays");
+            assert!(clocks
+                .grants
+                .holds(&clocks.consent.caller, &GrantNeed::Takeover));
+            assert!(!clocks.grants.holds(&clocks.consent.caller, &need(EDITOR)));
+
+            // A removal ends the call in the same way.
+            clocks.grants.end_conversation("conversation");
+            let remove = || clocks.remove();
+            assert!(stopped_by(&clocks, (uses, app, conversation), remove).await);
+        }
+    }
+}
+
+/// A launch's last step doesn't look at the rows again, so it asks about the
+/// refusal itself. An approval for one run ends with the refusal too.
+#[tokio::test]
+async fn dont_allow_is_seen_at_a_launchs_last_step_and_ends_an_approval_for_one_run() {
+    let refuse = |grants: &ComputerGrants, consent: &ConsentContext, app: &str| {
+        grants.remember_deny(&Subject::App {
+            conversation_key: consent.caller.conversation_key.clone(),
+            bundle_identity: app.into(),
+        });
+    };
+    let clocks = Clocks::new();
+    clocks.approve(COMPUTER_30M).await;
+    let used = clocks
+        .grants
+        .require(&need(EDITOR), &clocks.consent, &CancelHandle::pending())
+        .await
+        .unwrap();
+    let rows = [used.row.unwrap()];
+    let proofs = [rows[0].prove_for_launch().unwrap()];
+    let last_check = crate::agent_grants::GrantUse::proven_rows_unexpired;
+    assert!(last_check(&rows, &proofs));
+    refuse(&clocks.grants, &clocks.consent, EDITOR);
+    assert!(!last_check(&rows, &proofs));
+
+    let session = Session::new(EDITOR);
+    let (admitted, _) = session.approve().await;
+    refuse(&session.grants, &session.consent, "com.example.Other");
+    assert!(admitted.commit() && session.allowed());
+    refuse(&session.grants, &session.consent, EDITOR);
+    assert!(!admitted.commit() && !session.allowed());
 }
 
 /// The setting for signed apps gives a lasting yes once the 30 minutes are over,

@@ -3,6 +3,7 @@
 //! grant could have admitted a new dispatch.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::MutexGuard;
 
@@ -146,6 +147,9 @@ struct GrantUseState {
     demand: GrantDemand,
     issuance: Option<Arc<super::WebsiteDeadline>>,
     permanent: Option<Arc<()>>,
+    /// Turns true when the person refuses the app in the conversation that uses
+    /// it. The row may be a wider yes, which stands for other apps.
+    refused: Option<Arc<AtomicBool>>,
 }
 
 type SelectedGrant = (
@@ -194,6 +198,12 @@ impl GrantUseState {
         }
     }
 
+    fn is_refused(&self) -> bool {
+        self.refused
+            .as_ref()
+            .is_some_and(|refused| refused.load(Ordering::Acquire))
+    }
+
     /// Read the elapsed clock if the row that stands for this use now has an end.
     fn refresh_lease(&self, state: &mut GrantState) {
         let ends = state.stored().as_ref().is_ok_and(|stored| {
@@ -209,7 +219,8 @@ impl GrantUseState {
 
     fn usable(&self, state: &GrantState, row: &AgentGrant, now: u64) -> bool {
         let issuance = state.websites.issuance(row);
-        (row.expires_at_ms.is_none() || issuance.is_some())
+        !self.is_refused()
+            && (row.expires_at_ms.is_none() || issuance.is_some())
             && (row.browser_target.is_none() || self.same_issuance(issuance))
             && self.store.usable_row(row, now)
     }
@@ -400,14 +411,15 @@ impl GrantUse {
             .then_some(Some(publications))
     }
 
-    /// Whether every proved row is still unexpired by its store's clocks and its
-    /// agent still exists. The last grant check before a launch's irreversible
+    /// Whether every proved row is still unexpired by its store's clocks, its
+    /// agent still exists and the person hasn't refused its app since. The last grant check before a launch's irreversible
     /// step.
     pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
         uses.len() == proven.len()
             && uses.iter().zip(proven).all(|(grant, proof)| {
                 let store = &grant.inner.store;
-                store.usable_row(&proof.row, store.now_ms())
+                !grant.inner.is_refused()
+                    && store.usable_row(&proof.row, store.now_ms())
                     && proof
                         .lease
                         .as_ref()
@@ -540,6 +552,18 @@ impl AgentGrants {
         demand: GrantDemand,
         eligible: impl Fn(&AgentGrant) -> bool,
     ) -> Option<GrantUse> {
+        self.authorize_until_refused(holder, demand, eligible, None)
+    }
+
+    /// A use that also ends when `refused` turns true. Whoever sets it calls
+    /// [`Self::wake_running_uses`].
+    pub(crate) fn authorize_until_refused(
+        self: &Arc<Self>,
+        holder: &GrantHolder,
+        demand: GrantDemand,
+        eligible: impl Fn(&AgentGrant) -> bool,
+        refused: Option<Arc<AtomicBool>>,
+    ) -> Option<GrantUse> {
         let row =
             self.authorization_row(holder, &demand, |row| self.reusable(row) && eligible(row));
         if row.is_none() && !self.revoke_drain.ready() {
@@ -562,9 +586,16 @@ impl AgentGrants {
                 demand,
                 issuance,
                 permanent,
+                refused,
             }),
         })
         .filter(|used| used.inner.issuance.is_none() || used.is_live())
+    }
+
+    /// Let every running call check its uses again now, as a removal does.
+    pub(crate) fn wake_running_uses(&self) {
+        self.changed
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub(crate) fn reusable(&self, row: &AgentGrant) -> bool {

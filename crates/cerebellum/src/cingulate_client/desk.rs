@@ -32,7 +32,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::answer_time::{applying, AnswerTime};
+use super::answer_time::applying_recorded;
 use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
@@ -2420,15 +2420,6 @@ impl DeskSession<'_> {
                 let Some(ending) = Ending::of_record(record, &card) else {
                     continue;
                 };
-                // A 30-minute choice runs from the person's answer, not from
-                // this later drain (see `answer_time`).
-                let answered = match record.raw.get("answered_at_ms").and_then(Value::as_u64) {
-                    Some(at) => AnswerTime::Answered(at),
-                    None => card
-                        .lifecycle
-                        .raised_at_ms
-                        .map_or(AnswerTime::Unknown, AnswerTime::RaisedNoEarlierThan),
-                };
                 let result = if let Some(ability) = ability.filter(|_| turn_on) {
                     if matches!(ending, Ending::Granted { .. }) {
                         ability.allow(self, &card).await.map(|saved| {
@@ -2456,7 +2447,9 @@ impl DeskSession<'_> {
                         .applying(&card.elicitation_id, || apply(&card, record, application))
                         .map(|applied| (applied, None))
                 } else {
-                    applying(answered, record.answered_uptime_ms(), || {
+                    // A 30-minute choice runs from the person's answer, not
+                    // from this later drain (see `answer_time`).
+                    applying_recorded(record, card.lifecycle.raised_at_ms, || {
                         apply(&card, record, &ending)
                     })
                     .map(|applied| (applied, None))

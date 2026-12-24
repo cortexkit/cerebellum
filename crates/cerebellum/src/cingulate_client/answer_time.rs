@@ -1,19 +1,24 @@
 //! When a consent answer that grants access for 30 minutes was given.
 //!
 //! A card's answer is usually applied by the call that waits on it, moments
-//! after the person chose. An answer that arrives after that call stopped
-//! waiting is applied later, by the session's next admitted call draining the
-//! answers feed, possibly long after the person answered. The 30 minutes the
-//! person was offered run from their answer, not from that later drain, so the
-//! drain names the answer's time here while it applies the answer, and the
-//! grant writers take their window from it.
+//! after the person chose. It can also be much later: the computer can sleep in
+//! between, and an answer that arrives after that call stopped waiting is
+//! applied by the session's next admitted call draining the answers feed. The 30
+//! minutes the person was offered run from their answer, so both name the
+//! answer's time here while they apply the answer, and the grant writers take
+//! their window from it.
+//!
+//! The same time says whether a permission that was removed may come back: an
+//! answer from before the removal must not write it again.
 
 use std::cell::Cell;
+
+use super::wire::Record;
 
 /// How long a "for 30 minutes" choice grants access.
 pub(crate) const THIRTY_MINUTES_MS: u64 = 30 * 60 * 1000;
 
-/// What the drain knows about when an answer was given.
+/// What is known about when an answer was given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AnswerTime {
     /// The consent service's record says when the person answered.
@@ -29,8 +34,8 @@ pub(crate) enum AnswerTime {
     Unknown,
 }
 
-#[derive(Clone, Copy)]
-struct Applying {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Applying {
     time: AnswerTime,
     /// The elapsed clock's reading, in milliseconds, when this computer
     /// accepted the answer. `None` when the record doesn't vouch for one.
@@ -41,8 +46,8 @@ thread_local! {
     static APPLYING: Cell<Option<Applying>> = const { Cell::new(None) };
 }
 
-/// Run `apply`, a synchronous application of one drained answer, with that
-/// answer's time in effect for the 30-minute grant writers it calls.
+/// Run `apply`, a synchronous application of one answer, with that answer's
+/// time in effect for the grant writers it calls.
 pub(crate) fn applying<T>(
     time: AnswerTime,
     uptime_ms: Option<u64>,
@@ -58,11 +63,86 @@ pub(crate) fn applying<T>(
     apply()
 }
 
+/// [`applying`] for an answer that the consent service recorded, on a card that
+/// this computer raised at `raised_at_ms`.
+pub(crate) fn applying_recorded<T>(
+    record: &Record,
+    raised_at_ms: Option<u64>,
+    apply: impl FnOnce() -> T,
+) -> T {
+    let answered_at_ms = record
+        .raw
+        .get("answered_at_ms")
+        .and_then(serde_json::Value::as_u64);
+    let time = match answered_at_ms {
+        Some(at) => AnswerTime::Answered(at),
+        None => raised_at_ms.map_or(AnswerTime::Unknown, AnswerTime::RaisedNoEarlierThan),
+    };
+    applying(time, record.answered_uptime_ms(), apply)
+}
+
+/// The time of the answer that is being applied now, for a writer that only
+/// runs after its application is over and calls [`applying_again`].
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn current() -> Option<Applying> {
+    APPLYING.with(Cell::get)
+}
+
+/// Run `apply` with the answer's time that [`current`] returned in effect.
+#[cfg(takeover_timed_approval_reviewed)]
+pub(crate) fn applying_again<T>(answer: Option<Applying>, apply: impl FnOnce() -> T) -> T {
+    match answer {
+        Some(answer) => applying(answer.time, answer.uptime_ms, apply),
+        None => apply(),
+    }
+}
+
+impl Applying {
+    /// The elapsed reading of the answer. One from after `uptime_ms`, which is
+    /// the reading now, or from before the clock began can't place it.
+    fn placed_at(&self, uptime_ms: u64) -> Option<u64> {
+        self.uptime_ms
+            .filter(|answered| (1..=uptime_ms).contains(answered))
+    }
+}
+
+/// One moment on both clocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Moment {
+    /// The elapsed clock in milliseconds. `None` when it can't be read.
+    pub(crate) uptime_ms: Option<u64>,
+    pub(crate) wall_ms: u64,
+}
+
+/// Whether the answer being applied at `now` was given after a permission was
+/// `removed`. An answer that can't be shown to be later counts as an earlier
+/// one. Without an answer's time in effect the answer is being applied as it is
+/// given, so it is later.
+///
+/// The elapsed readings decide if both exist, because the wall clock can be set.
+/// A wall time later than now shows that it was set back since the answer, so it
+/// can't be compared with the removal's.
+pub(crate) fn answered_after(removed: Moment, now: Moment) -> bool {
+    let Some(answer) = APPLYING.with(Cell::get) else {
+        return true;
+    };
+    let answered = now.uptime_ms.and_then(|now| answer.placed_at(now));
+    if let (Some(answered), Some(removed)) = (answered, removed.uptime_ms) {
+        return answered > removed;
+    }
+    match answer.time {
+        AnswerTime::Answered(at) | AnswerTime::RaisedNoEarlierThan(at) => {
+            at > removed.wall_ms && at <= now.wall_ms
+        }
+        AnswerTime::Unknown => false,
+    }
+}
+
 /// The start and end of a 30-minute grant being written at `now_ms`, or `None`
 /// when its 30 minutes have already passed and nothing may be granted.
 ///
-/// Outside a drain the answer is being applied as it is given, so the window
-/// starts now. Inside one it starts at the answer, never later than now (a
+/// Without an answer's time in effect the answer is being applied as it is
+/// given, so the window starts now. Otherwise it starts at the answer, never later than now (a
 /// clock that runs ahead must not lengthen the window).
 pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
     let start = match APPLYING.with(Cell::get).map(|applying| applying.time) {
@@ -79,14 +159,13 @@ pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
 /// and measured on the elapsed clock, which reads `uptime_ms` now. `None` when
 /// they have passed.
 ///
-/// In a drain the elapsed reading of the answer decides, so that setting the
+/// The elapsed reading of the answer decides if there is one, so that setting the
 /// wall clock can't lengthen the approval. An answer without one is placed by
 /// its wall time, as for a grant with a wall expiry.
 pub(crate) fn thirty_minutes_left(uptime_ms: u64, now_ms: u64) -> Option<u64> {
     let answered = APPLYING
         .with(Cell::get)
-        .and_then(|applying| applying.uptime_ms)
-        .filter(|answered| (1..=uptime_ms).contains(answered));
+        .and_then(|applying| applying.placed_at(uptime_ms));
     match answered {
         Some(answered) => THIRTY_MINUTES_MS
             .checked_sub(uptime_ms - answered)

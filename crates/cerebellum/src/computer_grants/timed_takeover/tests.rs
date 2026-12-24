@@ -53,7 +53,7 @@ fn assert_remember_refuses(
     change(&mut context, &cancel, &draining);
 
     assert_eq!(
-        grants.remember_timed_takeover(&question, &context, &cancel, now),
+        grants.remember_timed_takeover(&question, &context, &cancel, None, now),
         Err(expected)
     );
     assert!(grants.timed_takeover_rows(None, now, |_| false).is_empty());
