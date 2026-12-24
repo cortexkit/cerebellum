@@ -29,20 +29,32 @@ pub(crate) enum AnswerTime {
     Unknown,
 }
 
+#[derive(Clone, Copy)]
+struct Applying {
+    time: AnswerTime,
+    /// The elapsed clock's reading, in milliseconds, when this computer
+    /// accepted the answer. `None` when the record doesn't vouch for one.
+    uptime_ms: Option<u64>,
+}
+
 thread_local! {
-    static APPLYING: Cell<Option<AnswerTime>> = const { Cell::new(None) };
+    static APPLYING: Cell<Option<Applying>> = const { Cell::new(None) };
 }
 
 /// Run `apply`, a synchronous application of one drained answer, with that
 /// answer's time in effect for the 30-minute grant writers it calls.
-pub(crate) fn applying<T>(time: AnswerTime, apply: impl FnOnce() -> T) -> T {
-    struct Restore(Option<AnswerTime>);
+pub(crate) fn applying<T>(
+    time: AnswerTime,
+    uptime_ms: Option<u64>,
+    apply: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<Applying>);
     impl Drop for Restore {
         fn drop(&mut self) {
             APPLYING.with(|cell| cell.set(self.0));
         }
     }
-    let _restore = Restore(APPLYING.with(|cell| cell.replace(Some(time))));
+    let _restore = Restore(APPLYING.with(|cell| cell.replace(Some(Applying { time, uptime_ms }))));
     apply()
 }
 
@@ -53,7 +65,7 @@ pub(crate) fn applying<T>(time: AnswerTime, apply: impl FnOnce() -> T) -> T {
 /// starts now. Inside one it starts at the answer, never later than now (a
 /// clock that runs ahead must not lengthen the window).
 pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
-    let start = match APPLYING.with(Cell::get) {
+    let start = match APPLYING.with(Cell::get).map(|applying| applying.time) {
         None => now_ms,
         Some(AnswerTime::Answered(at)) => at.min(now_ms),
         Some(AnswerTime::RaisedNoEarlierThan(at)) => at.min(now_ms),
@@ -61,6 +73,27 @@ pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
     };
     let end = start.saturating_add(THIRTY_MINUTES_MS);
     (end > now_ms).then_some((start, end))
+}
+
+/// How many milliseconds are left of a 30-minute approval that is kept in memory
+/// and measured on the elapsed clock, which reads `uptime_ms` now. `None` when
+/// they have passed.
+///
+/// In a drain the elapsed reading of the answer decides, so that setting the
+/// wall clock can't lengthen the approval. An answer without one is placed by
+/// its wall time, as for a grant with a wall expiry.
+#[cfg(any(windows, test))]
+pub(crate) fn thirty_minutes_left(uptime_ms: u64, now_ms: u64) -> Option<u64> {
+    let answered = APPLYING
+        .with(Cell::get)
+        .and_then(|applying| applying.uptime_ms)
+        .filter(|answered| (1..=uptime_ms).contains(answered));
+    match answered {
+        Some(answered) => THIRTY_MINUTES_MS
+            .checked_sub(uptime_ms - answered)
+            .filter(|left| *left > 0),
+        None => thirty_minute_window(now_ms).map(|(_, end)| end - now_ms),
+    }
 }
 
 #[cfg(test)]
@@ -75,33 +108,60 @@ mod tests {
             Some((now, now + THIRTY_MINUTES_MS))
         );
         let twenty_minutes_ago = now - 20 * 60 * 1000;
-        applying(AnswerTime::Answered(twenty_minutes_ago), || {
+        applying(AnswerTime::Answered(twenty_minutes_ago), None, || {
             assert_eq!(
                 thirty_minute_window(now),
                 Some((twenty_minutes_ago, now + 10 * 60 * 1000))
             );
         });
-        applying(AnswerTime::Answered(now - THIRTY_MINUTES_MS), || {
+        applying(AnswerTime::Answered(now - THIRTY_MINUTES_MS), None, || {
             assert_eq!(thirty_minute_window(now), None);
         });
         applying(
             AnswerTime::RaisedNoEarlierThan(now - 31 * 60 * 1000),
+            None,
             || {
                 assert_eq!(thirty_minute_window(now), None);
             },
         );
-        applying(AnswerTime::Answered(now + 60_000), || {
+        applying(AnswerTime::Answered(now + 60_000), None, || {
             assert_eq!(
                 thirty_minute_window(now),
                 Some((now, now + THIRTY_MINUTES_MS))
             );
         });
-        applying(AnswerTime::Unknown, || {
+        applying(AnswerTime::Unknown, None, || {
             assert_eq!(thirty_minute_window(now), None);
         });
         assert_eq!(
             thirty_minute_window(now),
             Some((now, now + THIRTY_MINUTES_MS))
         );
+    }
+
+    #[test]
+    fn the_elapsed_reading_of_an_answer_decides_over_its_wall_time() {
+        const MINUTE: u64 = 60 * 1000;
+        let (uptime, wall) = (100 * MINUTE, 1000 * MINUTE);
+        let left = |answer: Option<(AnswerTime, Option<u64>)>| match answer {
+            None => thirty_minutes_left(uptime, wall),
+            Some((time, at)) => applying(time, at, || thirty_minutes_left(uptime, wall)),
+        };
+        let on_time = AnswerTime::Answered(wall);
+        assert_eq!(left(None), Some(30 * MINUTE));
+        assert_eq!(
+            left(Some((on_time, Some(uptime - 20 * MINUTE)))),
+            Some(10 * MINUTE)
+        );
+        assert_eq!(left(Some((on_time, Some(uptime - 30 * MINUTE)))), None);
+        assert_eq!(
+            left(Some((AnswerTime::Unknown, Some(uptime)))),
+            Some(30 * MINUTE)
+        );
+        // A reading from after now, or none, can't place the answer.
+        for reading in [None, Some(0), Some(uptime + 1)] {
+            let answered = AnswerTime::Answered(wall - 20 * MINUTE);
+            assert_eq!(left(Some((answered, reading))), Some(10 * MINUTE));
+        }
     }
 }

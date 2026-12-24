@@ -3,6 +3,9 @@
 //! those paths, not the app's loaded dependencies. So does a runtime such as
 //! `node.exe` that many apps share, because its signature doesn't say which app
 //! runs in it.
+//!
+//! Such an approval ends when the app closes. One for a terminal also ends after
+//! 30 minutes: a terminal can stay open for days, and no yes for it lasts longer.
 
 use super::{
     lock, AnsweredQuestion, AppCode, AppIdentityUnreadable, ComputerGrants, GrantCaller, GrantNeed,
@@ -11,10 +14,12 @@ use super::{
 use crate::agent_grants::GrantHolder;
 use crate::scope_watch::ScopeKey;
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::clock::MonoInstant;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 pub(super) const ALLOW_RUNNING_APP: &str = "allow_running_app";
 pub(super) const LABEL: &str = "Allow until the app closes";
@@ -134,13 +139,44 @@ pub(super) fn revoke_matching(
         .retain(|(subject, _), _| keep(subject));
 }
 
+/// The 30 minutes of a terminal's approval, on the service's elapsed clock.
+struct Lease {
+    from: MonoInstant,
+    until: MonoInstant,
+}
+
+impl Lease {
+    /// From the person's answer that is being applied. `None` when its 30
+    /// minutes have passed, or without a clock to measure them.
+    fn for_answer(grants: &crate::agent_grants::AgentGrants) -> Option<Self> {
+        let from = grants.elapsed_now()?;
+        let left = crate::cingulate_client::answer_time::thirty_minutes_left(
+            from.as_nanos() / 1_000_000,
+            grants.now_ms(),
+        )?;
+        Some(Self {
+            from,
+            until: from.saturating_add(Duration::from_millis(left)),
+        })
+    }
+
+    /// A clock that went back proves nothing, so it ends the lease as well.
+    fn runs(&self, grants: &crate::agent_grants::AgentGrants) -> bool {
+        grants
+            .elapsed_now()
+            .is_some_and(|now| (self.from..self.until).contains(&now))
+    }
+}
+
 pub(super) struct ProcessApproval {
     active: AtomicBool,
+    /// Only for a terminal.
+    lease: Option<Lease>,
     process: ProcessScope,
     holder: GrantHolder,
     card_ref: String,
     code: Arc<dyn AppCode>,
-    /// Knows which agents no longer exist.
+    /// Knows which agents no longer exist, and the time.
     agents: Arc<crate::agent_grants::AgentGrants>,
 }
 
@@ -149,10 +185,16 @@ impl ProcessApproval {
         self.active.store(false, Ordering::Release);
     }
 
-    /// Whether it wasn't revoked and its agent still exists. Everything that
-    /// uses an approval asks this.
+    /// Whether it wasn't revoked, its agent still exists and its 30 minutes, if
+    /// it has such a limit, still run. Everything that uses an approval asks
+    /// this. It never waits: a launch asks it at its last step.
     fn in_force(&self) -> bool {
-        self.active.load(Ordering::Acquire) && !self.agents.has_ended(self.holder.agent_id())
+        self.active.load(Ordering::Acquire)
+            && !self.agents.has_ended(self.holder.agent_id())
+            && self
+                .lease
+                .as_ref()
+                .is_none_or(|lease| lease.runs(&self.agents))
     }
 
     fn is_live(&self) -> bool {
@@ -201,8 +243,18 @@ impl ProcessApprovalUse {
     }
 }
 
+/// Whether the approval that this card asks for ends after 30 minutes.
+pub(super) fn ends_by_itself(open: &AnsweredQuestion) -> bool {
+    match (&open.subject, &open.process_code) {
+        (Subject::AppProcess { process, .. }, Some(code)) => {
+            super::terminal_apps::is_terminal(process.bundle(), code.as_ref())
+        }
+        _ => false,
+    }
+}
+
 impl ComputerGrants {
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn exact_process_approval(
         &self,
         caller: &GrantCaller,
@@ -299,6 +351,14 @@ impl ComputerGrants {
         if conversation_key.is_empty() {
             return false;
         }
+        let lease = if ends_by_itself(open) {
+            match Lease::for_answer(&self.agent_grants) {
+                Some(lease) => Some(lease),
+                None => return false,
+            }
+        } else {
+            None
+        };
         let mut state = lock(&self.state);
         if !state.applying.contains_key(&open.card_ref) {
             return false;
@@ -311,6 +371,7 @@ impl ComputerGrants {
         }
         let approval = Arc::new(ProcessApproval {
             active: AtomicBool::new(true),
+            lease,
             process: process.clone(),
             holder: holder.clone(),
             card_ref: open.card_ref.clone(),

@@ -48,6 +48,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
 #[cfg(test)]
 pub(crate) type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
+#[cfg(any(windows, test))]
+use cerebellum_core::clock::MonoInstant;
 use serde::{Deserialize, Serialize};
 
 use crate::authorization::HazardClass;
@@ -392,6 +394,16 @@ impl AgentGrants {
         }
         self.lease_clock = Some(clock);
         self
+    }
+
+    /// The time on the service's elapsed clock, which counts sleep. `None`
+    /// without a clock or from one that can't be read. It takes no lock.
+    #[cfg(any(windows, test))]
+    pub(crate) fn elapsed_now(&self) -> Option<MonoInstant> {
+        #[cfg(not(test))]
+        use cerebellum_core::clock::MonotonicClock;
+        let now = self.lease_clock.as_deref()?.suspend_inclusive_now();
+        (now.as_nanos() != 0).then_some(now)
     }
 
     #[cfg(test)]

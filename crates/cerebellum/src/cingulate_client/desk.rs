@@ -2450,8 +2450,10 @@ impl DeskSession<'_> {
                         .applying(&card.elicitation_id, || apply(&card, record, application))
                         .map(|applied| (applied, None))
                 } else {
-                    applying(answered, || apply(&card, record, &ending))
-                        .map(|applied| (applied, None))
+                    applying(answered, record.answered_uptime_ms(), || {
+                        apply(&card, record, &ending)
+                    })
+                    .map(|applied| (applied, None))
                 };
                 let (applied, execution) = match result {
                     Ok(result) => result,

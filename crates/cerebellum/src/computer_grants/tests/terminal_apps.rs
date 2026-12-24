@@ -3,12 +3,15 @@
 use super::cards::{approve_settings_fixture_card, grants};
 use super::*;
 use crate::ability_grants::card_text::FleetIdentity;
+use crate::agent_grants::TestWebsiteClock;
 use crate::agent_grants::{
     AgentGrant, AgentGrantStorage, AgentGrantStoreState, AgentGrants, GrantHolder, GrantSubject,
     InMemoryAgentGrantStorage,
 };
+use crate::browser_standing_grants::{ManualWallClock, WallClock};
 use crate::computer_grants::terminal_apps::FIXTURE as TERMINAL;
 use crate::login_capture::vault::{CookieVault, VaultReachError, VaultRoute};
+use std::sync::atomic::AtomicBool;
 
 const EDITOR: &str = "com.example.Editor";
 const FONSO: &str = "test-project";
@@ -321,18 +324,194 @@ async fn a_terminals_card_says_that_the_fonso_can_run_commands() {
     }
 }
 
-/// A program whose files can change keeps its yes until the app closes.
-#[test]
-fn a_terminal_approved_until_it_closes_gets_the_sentence_too() {
-    let body = question_body(
-        &need(TERMINAL),
-        &[process_approval::ALLOW_RUNNING_APP, DENY],
-        false,
-        None,
+const MINUTE: u64 = 60 * 1000;
+
+/// A running app whose files other programs can change, so that its approval
+/// counts only for this process.
+struct Changeable {
+    app: &'static str,
+    open: AtomicBool,
+}
+
+impl AppCode for Changeable {
+    fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
+        SignedByFixtureTeam.identity()
+    }
+    fn satisfies(&self, _requirement: &str) -> Result<bool, AppIdentityUnreadable> {
+        Ok(false)
+    }
+    fn process_approval(
+        &self,
+    ) -> Result<Option<cerebellum_computer::platform::ProcessGrant>, AppIdentityUnreadable> {
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(AppIdentityUnreadable::Failed {
+                detail: "the app closed".into(),
+            });
+        }
+        Ok(Some(cerebellum_computer::platform::ProcessGrant {
+            pid: 23,
+            bundle_identity: self.app.into(),
+            process_generation_evidence: "1".into(),
+        }))
+    }
+}
+
+/// Such an app, with clocks that a test sets.
+struct Session {
+    grants: Arc<ComputerGrants>,
+    code: Arc<Changeable>,
+    need: GrantNeed,
+    consent: ConsentContext,
+    service: Arc<CardService>,
+    uptime: Arc<TestWebsiteClock>,
+    wall: Arc<ManualWallClock>,
+}
+
+impl Session {
+    fn new(app: &'static str) -> Self {
+        let uptime = TestWebsiteClock::new();
+        uptime.set_ms(1000 * MINUTE);
+        let wall = Arc::new(ManualWallClock::at(100_000 * MINUTE));
+        let store = AgentGrants::in_memory(Some("machine".into()))
+            .with_clock(wall.clone())
+            .with_lease_clock(uptime.clone());
+        let code = Arc::new(Changeable {
+            app,
+            open: AtomicBool::new(true),
+        });
+        let service = CardService::new();
+        Self {
+            grants: Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::new(store))),
+            need: GrantNeed::App {
+                bundle_identity: app.into(),
+                display_name: "Ghostty".into(),
+                code: code.clone(),
+            },
+            code,
+            consent: context(TestCarrier::new(&service)),
+            service,
+            uptime,
+            wall,
+        }
+    }
+
+    /// Ask, answer with the card's only yes, and return the card.
+    async fn approve(&self) -> (GrantAdmission, Value) {
+        let cancel = CancelHandle::pending();
+        let answer = async {
+            let card = self.service.card(1, 1).await;
+            assert!(self.service.answer(
+                card.header.corr,
+                ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+            ));
+            let body: Value = serde_json::from_slice(&card.body).unwrap();
+            body["params"].clone()
+        };
+        let (admitted, card) = tokio::join!(
+            self.grants.require(&self.need, &self.consent, &cancel),
+            answer
+        );
+        (admitted.unwrap(), card)
+    }
+
+    /// Whether the app may be used now, as every reader of the approval sees it.
+    fn allowed(&self) -> bool {
+        let caller = &self.consent.caller;
+        let held = self.grants.holds(caller, &self.need);
+        let exact = self.grants.exact_process_approval(caller, self.code.app);
+        assert_eq!(exact.is_some(), held);
+        // Asked last, because it also removes an approval that has ended.
+        let scope = caller.scope.as_ref().unwrap();
+        assert_eq!(self.grants.has_live_process_approvals(scope), held);
+        held
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_approved_for_one_run_asks_again_after_30_minutes() {
+    let session = Session::new(TERMINAL);
+    let (admitted, card) = session.approve().await;
+    let process = admitted.process.as_ref().unwrap();
+    assert_eq!(
+        card["options"][0],
+        json!({
+            "id": "allow_running_app",
+            "effect": "grant",
+            "label": "Use Ghostty for 30 minutes",
+            "detail": "Other programs can change this app's files",
+        })
     );
-    let facts = body["params"]["facts"].as_array().unwrap();
+    let facts = card["facts"].as_array().unwrap();
     assert!(facts.iter().any(|fact| fact["label"] == "Commands"));
-    assert_eq!(body["params"]["options"][0]["id"], "allow_running_app");
+
+    // Only elapsed time counts, whatever the wall clock is set to.
+    session.wall.advance_ms(300 * MINUTE);
+    session.uptime.advance_ms(30 * MINUTE - 1);
+    assert!(admitted.commit() && process.still_approved());
+    assert!(session.allowed());
+
+    session.uptime.advance_ms(1);
+    assert!(session.code.open.load(Ordering::SeqCst), "it still runs");
+    assert!(!admitted.commit() && !process.still_approved());
+    assert!(!session.allowed());
+
+    let (again, _) = session.approve().await;
+    assert!(again.commit() && session.allowed());
+    assert!(!admitted.commit(), "the ended approval stays ended");
+}
+
+#[tokio::test]
+async fn an_ordinary_app_approved_for_one_run_stays_approved_until_it_closes() {
+    let session = Session::new(EDITOR);
+    let (admitted, card) = session.approve().await;
+    assert_eq!(card["options"][0]["label"], "Allow until the app closes");
+    session.uptime.advance_ms(3 * 24 * 60 * MINUTE);
+    assert!(admitted.commit() && session.allowed());
+    session.code.open.store(false, Ordering::SeqCst);
+    assert!(!admitted.commit() && !session.allowed());
+}
+
+#[tokio::test]
+async fn closing_a_terminal_ends_its_approval_before_the_30_minutes() {
+    let session = Session::new(TERMINAL);
+    let (admitted, _) = session.approve().await;
+    session.uptime.advance_ms(MINUTE);
+    assert!(admitted.commit() && session.allowed());
+    session.code.open.store(false, Ordering::SeqCst);
+    assert!(!admitted.commit() && !session.allowed());
+}
+
+/// An answer that is applied after its call stopped waiting.
+#[tokio::test]
+async fn a_late_answer_for_a_terminal_counts_from_when_it_was_given() {
+    use crate::cingulate_client::answer_time::{applying, AnswerTime};
+
+    for (minutes_ago, left) in [(20, 10), (30, 0)] {
+        let mut session = Session::new(TERMINAL);
+        session.consent.park_limit = Duration::ZERO;
+        let asked = session
+            .grants
+            .require(&session.need, &session.consent, &CancelHandle::pending())
+            .await;
+        let Err(ConsentRefusal::Pending { ask_id }) = asked else {
+            panic!("the call waited for an answer: {asked:?}");
+        };
+        let answered = session.uptime.now_ms() - minutes_ago * MINUTE;
+        // The wall clock was set back since the answer.
+        let time = AnswerTime::Answered(session.wall.now_ms() + 60 * MINUTE);
+        let yes = CardEnding::Granted {
+            choice_id: "allow_running_app".into(),
+        };
+        applying(time, Some(answered), || {
+            session.grants.settle(&ask_id, &yes, None)
+        })
+        .unwrap()
+        .unwrap()
+        .send_replace(true);
+        assert_eq!(session.allowed(), left > 0, "{minutes_ago} minutes ago");
+        session.uptime.advance_ms(left * MINUTE);
+        assert!(!session.allowed(), "{minutes_ago} minutes ago");
+    }
 }
 
 #[cfg(target_os = "linux")]

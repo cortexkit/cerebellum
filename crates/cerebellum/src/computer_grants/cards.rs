@@ -132,7 +132,12 @@ pub(super) fn render_options(
                     let GrantNeed::App { code, .. } = need else {
                         return None;
                     };
-                    ConsentOption::grant(*id, super::process_approval::LABEL)
+                    let label = if need.is_terminal() {
+                        format!("Use {app} for 30 minutes")
+                    } else {
+                        super::process_approval::LABEL.into()
+                    };
+                    ConsentOption::grant(*id, label)
                         .with_detail(code.process_approval_reason().warning())
                 }
                 ALLOW_30M => ConsentOption::grant(*id, format!("Use {app} for 30 minutes")),
