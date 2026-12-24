@@ -2713,8 +2713,11 @@ impl ComputerGrants {
                 Some(process_approval::ALLOW_RUNNING_APP) if self.remember_process_approval(open) => {
                     Settlement::ProcessApproved
                 }
-                // Like an answer that would be saved for such an agent.
-                Some(process_approval::ALLOW_RUNNING_APP) if agent_ended() => {
+                // Like an answer that would be saved for such an agent. For a
+                // terminal the answer's 30 minutes may also have passed.
+                Some(process_approval::ALLOW_RUNNING_APP)
+                    if agent_ended() || process_approval::ends_by_itself(open) =>
+                {
                     self.grant_not_recorded()
                 }
                 Some(DENY) => {
