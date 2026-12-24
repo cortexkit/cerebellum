@@ -713,6 +713,11 @@ pub(crate) enum FocusRefusal {
     /// The target's focus could not be read, so a secure field could not be
     /// ruled out.
     Unreadable,
+    /// A Tab in the text left the focus in the same field of one line. Either
+    /// the application hasn't handled the Tab yet, so the rest could still land
+    /// in a secure field, or it ignores this Tab and the rest would be added to
+    /// the wrong field.
+    TabStayed,
 }
 
 impl FocusRefusal {
@@ -721,6 +726,7 @@ impl FocusRefusal {
         match self {
             Self::Secure => "secure_field_focused",
             Self::Unreadable => "focus_unreadable",
+            Self::TabStayed => "focus_not_moved",
         }
     }
 
@@ -739,9 +745,17 @@ impl FocusRefusal {
                            field could not be ruled out; nothing was posted. Read the state and \
                            use write_text on a settable element instead",
             }),
+            Self::TabStayed => json!({
+                "outcome": "secure_field_refused",
+                "reason": self.reason(),
+                "remedy": format!("The typing stopped there. {TAB_STAYED_REMEDY}"),
+            }),
         }
     }
 }
+
+const TAB_STAYED_REMEDY: &str = "Call read_state to see what each field holds. Then fill the next \
+     field by its element, or press Tab with keys, before you type the rest.";
 
 /// Where a text stopped, in characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -766,6 +780,9 @@ impl FocusRefusal {
                     "the application's focused element could not be read after {typed} of {total} \
                      characters, so a secure field could not be ruled out, and the rest was not \
                      typed. Read the state before going on"
+                ),
+                Self::TabStayed => format!(
+                    "The typing stopped after {typed} of {total} characters. {TAB_STAYED_REMEDY}"
                 ),
             });
         }

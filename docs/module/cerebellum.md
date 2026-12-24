@@ -232,7 +232,7 @@ Programs running under your own account are a different matter:
 
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
-**Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If the app takes longer, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
+**Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
 
 **Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
 

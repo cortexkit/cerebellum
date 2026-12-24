@@ -379,6 +379,7 @@ fn replies(capability: ComputerCapability) -> Vec<Value> {
         parse_synthetic_request(capability, &json!({})).unwrap_err(),
         keystrokes::FocusRefusal::Secure.reply(),
         keystrokes::FocusRefusal::Unreadable.reply(),
+        keystrokes::FocusRefusal::TabStayed.reply(),
         keystrokes::needs_foreground_reply(),
         keystrokes::refused_before_posting(element_actions::state_changed_by_person_reply(
             "Editor",

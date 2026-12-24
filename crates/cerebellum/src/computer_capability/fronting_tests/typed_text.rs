@@ -291,6 +291,31 @@ async fn a_focus_that_stays_lets_the_text_go_on_after_the_wait() {
     assert_eq!(typing.waited(text), 2 * WAIT);
 }
 
+/// In a field of one line a Tab is meant to leave it. When it doesn't, the rest
+/// would be added to the field before, or reach a password field late.
+#[tokio::test]
+async fn a_tab_that_leaves_the_focus_in_a_field_of_one_line_ends_the_text() {
+    let typing = Typing::into("AXTextField")
+        .await
+        .moves(3, 600, DeskFocus::Element(PASSWORD));
+    let reply = typing.text("al\tSECRET").await;
+    assert_eq!(typing.typed(), "al\t", "{reply}");
+    assert_stopped(
+        &reply,
+        "focus_not_moved",
+        3,
+        "The typing stopped after 3 of 9 characters. Call read_state to see what each field \
+         holds. Then fill the next field by its element, or press Tab with keys, before you type \
+         the rest.",
+    );
+    // A cell of a table can stay the focused element of the next one, too.
+    for role in ["AXCell", "AXComboBox"] {
+        let typing = Typing::into(role).await;
+        let reply = typing.text("a\tb").await;
+        assert_eq!(typing.typed(), "a\tb", "{role}: {reply}");
+    }
+}
+
 #[tokio::test]
 async fn line_breaks_in_a_field_with_several_lines_do_not_wait() {
     let text = "one\ntwo\r\nthree";
@@ -518,7 +543,11 @@ async fn a_control_character_at_the_end_reads_nothing() {
 #[test]
 fn the_refusal_says_nothing_was_posted_only_when_nothing_was() {
     use super::super::keystrokes::{FocusRefusal, TypedPart};
-    for refusal in [FocusRefusal::Secure, FocusRefusal::Unreadable] {
+    for refusal in [
+        FocusRefusal::Secure,
+        FocusRefusal::Unreadable,
+        FocusRefusal::TabStayed,
+    ] {
         let after = |typed| refusal.reply_after(TypedPart { typed, total: 5 });
         assert_eq!(after(0), refusal.reply());
         let part = after(2);
