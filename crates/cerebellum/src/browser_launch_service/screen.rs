@@ -14,7 +14,8 @@
 //! for every login, also where that display belongs to another account or
 //! doesn't exist. Only a screen that this account can open counts, and only if
 //! its server runs as this account or as root: whoever runs the server sees the
-//! browser's signed-in pages and can send it keys and clicks.
+//! browser's signed-in pages and can send it keys and clicks. A display with a
+//! host name never counts, because nothing tells who runs its server.
 //!
 //! The browser connects again by itself, so another account could still take the
 //! socket's place in between, but only if the real server ends at that moment.
@@ -108,31 +109,22 @@ impl BrowserScreen {
             let manager = manager
                 .into_iter()
                 .map(|(name, value)| (name.into(), value.into()));
-            // The manager keeps `DISPLAY=localhost:10.0` after the SSH login
-            // behind it has ended. Any account can then listen on that port,
-            // and a port doesn't tell who does. So `tcp` is false here.
-            Self::open(deadline, screen_variables(manager), false, admit).await
+            Self::open(deadline, screen_variables(manager), admit).await
         })
-        .or_else(|| {
-            within_limit(call_deadline, |deadline| {
-                Self::open(deadline, own, true, admit)
-            })
-        })
+        .or_else(|| within_limit(call_deadline, |deadline| Self::open(deadline, own, admit)))
     }
 
     /// The X11 server of this environment if it lets this account in, or else
     /// its Wayland server. Only the variables of the chosen one are kept: the
-    /// other may be stale or lead to another account's server. `tcp` allows an
-    /// X11 display with a host name.
+    /// other may be stale or lead to another account's server.
     async fn open(
         deadline: tokio::time::Instant,
         mut variables: Variables,
-        tcp: bool,
         admit: AdmitPeer<'_>,
     ) -> Option<Self> {
         // First, because it takes no time, while an X11 server may use it all.
         let wayland = wayland_opens(&variables, admit).await;
-        let x11 = timeout_at(deadline, x11_opens(&variables, tcp, admit));
+        let x11 = timeout_at(deadline, x11_opens(&variables, admit));
         let (argument, others): (_, &[&str]) = if x11.await.unwrap_or(false) {
             ("--ozone-platform=x11", &["WAYLAND_DISPLAY"])
         } else if wayland {
@@ -186,7 +178,7 @@ async fn wayland_opens(variables: &Variables, admit: AdmitPeer<'_>) -> bool {
         .is_ok()
 }
 
-async fn x11_opens(variables: &Variables, tcp: bool, admit: AdmitPeer<'_>) -> bool {
+async fn x11_opens(variables: &Variables, admit: AdmitPeer<'_>) -> bool {
     let Some(display) = variable(variables, "DISPLAY").and_then(OsStr::to_str) else {
         return false;
     };
@@ -196,7 +188,7 @@ async fn x11_opens(variables: &Variables, tcp: bool, admit: AdmitPeer<'_>) -> bo
             // The browser gets this process's HOME, so it looks there too.
             std::env::var_os("HOME").map(|home| Path::new(&home).join(".Xauthority"))
         });
-    cerebellum_linux::x11::open_display(display, authority.as_deref(), tcp, admit)
+    cerebellum_linux::x11::open_display(display, authority.as_deref(), admit)
         .await
         .is_ok()
 }
@@ -219,8 +211,8 @@ fn within_limit<F: Future<Output = Option<BrowserScreen>>>(
                     .build()
                     .ok()?;
                 let screen = runtime.block_on(reading(deadline.into()));
-                // Looking up a host name and reading the authority file can't
-                // be cancelled, so don't wait for them.
+                // Reading the authority file can't be cancelled, so don't wait
+                // for it.
                 runtime.shutdown_background();
                 screen
             })

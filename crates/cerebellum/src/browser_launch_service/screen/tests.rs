@@ -1,6 +1,7 @@
 use super::*;
-use std::net::TcpListener;
-use std::os::unix::net::UnixListener;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixListener};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A runtime directory with a Wayland server that accepts connections.
 struct Desktop {
@@ -53,30 +54,38 @@ fn choose(
         .map(|screen| screen.variables)
 }
 
-/// A listener that never answers, and the `DISPLAY` that leads to it.
-fn silent_display() -> (TcpListener, String) {
+/// A display server that never answers, and the `DISPLAY` that leads to it. No
+/// other test gets the same number, also after this server has ended.
+fn silent_display() -> (UnixListener, String) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
     loop {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if let Some(number) = port.checked_sub(6000) {
-            return (listener, format!("127.0.0.1:{number}"));
+        let number =
+            50_000 + 8 * (std::process::id() % 1_900) + NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{number}")).unwrap();
+        if let Ok(listener) = UnixListener::bind_addr(&name) {
+            return (listener, format!(":{number}"));
         }
     }
 }
 
-/// A server that lets one client in, and the `DISPLAY` that leads to it.
+/// A server that lets every client in, and the `DISPLAY` that leads to it.
 fn open_display() -> String {
     use std::io::{Read, Write};
 
     let (listener, display) = silent_display();
     std::thread::spawn(move || {
-        let (mut client, _) = listener.accept().unwrap();
-        assert_ne!(client.read(&mut [0; 1024]).unwrap(), 0);
-        // The smallest set-up reply that accepts a client and names one screen.
-        let mut reply = [0_u8; 80];
-        (reply[0], reply[2], reply[28]) = (1, 11, 1);
-        reply[6..8].copy_from_slice(&18_u16.to_ne_bytes());
-        client.write_all(&reply).unwrap();
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            if client.read(&mut [0; 1024]).unwrap() == 0 {
+                continue;
+            }
+            // The smallest set-up reply that accepts a client and names one
+            // screen.
+            let mut reply = [0_u8; 80];
+            (reply[0], reply[2], reply[28]) = (1, 11, 1);
+            reply[6..8].copy_from_slice(&18_u16.to_ne_bytes());
+            client.write_all(&reply).unwrap();
+        }
     });
     display
 }
@@ -198,7 +207,7 @@ fn the_browser_is_told_only_the_display_server_that_opened() {
     let desktop = Desktop::new("chosen");
     let runtime = &desktop.variables()[..1];
     let (_listener, silent) = silent_display();
-    for (display, admitted, x11) in [
+    for (display, wayland, x11) in [
         (open_display(), true, true),
         // The Wayland server belongs to another account.
         (open_display(), false, true),
@@ -207,7 +216,9 @@ fn the_browser_is_told_only_the_display_server_that_opened() {
     ] {
         let named = pairs(&[("DISPLAY", &display), ("XAUTHORITY", "/own/xauth")]);
         let own = [named.clone(), desktop.variables()].concat();
-        let admit = move |_: &PeerCredentials| admitted;
+        // The Wayland server is asked first.
+        let asked = AtomicU32::new(0);
+        let admit = |_: &PeerCredentials| asked.fetch_add(1, Ordering::Relaxed) > 0 || wayland;
         let screen =
             BrowserScreen::choose(None, std::future::ready(None), own, &admit).expect(&display);
         if x11 {
@@ -224,18 +235,25 @@ fn the_browser_is_told_only_the_display_server_that_opened() {
     }
 }
 
+/// The manager can keep an SSH display after the SSH login behind it has ended,
+/// and this process may have started with the manager's environment.
 #[test]
-fn a_display_with_a_host_name_counts_only_from_our_own_environment() {
-    let (listener, display) = silent_display();
+fn a_display_with_a_host_name_never_counts_and_is_not_connected_to() {
+    let (listener, number) = loop {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if let Some(number) = port.checked_sub(6000) {
+            break (listener, number);
+        }
+    };
     listener.set_nonblocking(true).unwrap();
-    let named = pairs(&[("DISPLAY", &display)]);
+    let named = pairs(&[("DISPLAY", &format!("127.0.0.1:{number}"))]);
     assert_eq!(choose(Some(manager(&named)), vec![]), None);
+    assert_eq!(choose(None, named), None);
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    assert_eq!(choose(None, named), None, "the server stays silent");
-    listener.accept().unwrap();
 }
 
 #[test]
@@ -261,15 +279,11 @@ fn nothing_but_the_screen_reaches_the_browser_from_either_environment() {
         ("SUBC_LAUNCH_NONCE", "0123456789abcdef"),
         ("SUBC_LAUNCH_NONCE_FD", "3:12345"),
     ]));
-    // The browser gets X11 from our own set. The manager's X11 display has a
-    // host name, so from there it gets Wayland.
+    // The browser gets X11, so not the name of the Wayland server.
     named.truncate(3);
-    for (manager, own, screen) in [
-        (Some(manager(&hostile)), vec![], desktop.variables()),
-        (None, hostile, named),
-    ] {
+    for (manager, own) in [(Some(manager(&hostile)), vec![]), (None, hostile)] {
         let mut expected = pairs(&[("XDG_CONFIG_HOME", "/tmp/browser-profile/config")]);
-        expected.extend(screen);
+        expected.extend(named.clone());
         expected.extend(std::env::var_os("HOME").map(|home| ("HOME".into(), home)));
         let manager = std::future::ready(manager);
         let screen = BrowserScreen::choose(None, manager, own, &|_| true).unwrap();
