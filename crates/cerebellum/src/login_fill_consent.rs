@@ -437,7 +437,9 @@ async fn wait_for_vault(
                     return VaultWait::ended("expired");
                 }
                 // The end of a card moves while the vault checks an answer.
-                known = Some(KnownCard::new(card));
+                if known.as_ref().is_none_or(|known| known.card != card) {
+                    known = Some(KnownCard::new(card));
+                }
             }
             Ok(Ok(SecretUseAnswer::VaultAsksPerson(None))) => {
                 if known.is_some() {
