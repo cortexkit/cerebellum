@@ -2614,10 +2614,10 @@ mod tests {
             (
                 refusal(
                     "consent_unavailable",
-                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
-                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"}),
+                    "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
+                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"}),
                 ),
-                vec!["Consent unavailable.", "Reason: Cingulate does not advertise secret-use-approval/v1."],
+                vec!["Consent unavailable.", "Reason: this version of Approvals can't ask about saved logins."],
             ),
             (
                 screenshot_refused,

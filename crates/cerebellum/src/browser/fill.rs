@@ -417,7 +417,7 @@ impl FillRefusal {
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
             Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
-            Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Cingulate may need an update.",
+            Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
         }
     }
 
@@ -450,7 +450,7 @@ impl FillRefusal {
             }),
             Self::ApprovalServiceRefused(reason) => match reason {
                 crate::cingulate_client::desk::SecretUseRefusal::MissingCapability => {
-                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "Cingulate does not advertise secret-use-approval/v1"})
+                    json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"})
                 }
                 crate::cingulate_client::desk::SecretUseRefusal::InvalidRequest => {
                     json!({"reason_code": "elicitation_invalid_request"})
