@@ -793,6 +793,13 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             self.kind.never_left();
             return self.give_up(error.refusal());
         }
+        if !result.is_err_and(|error| !error.may_have_arrived()) {
+            services
+                .management
+                .email_rules
+                .restarts
+                .mail_took_an_email();
+        }
         match result {
             Ok(true) => Outcome::Sent,
             _ => Outcome::SendUncertain,

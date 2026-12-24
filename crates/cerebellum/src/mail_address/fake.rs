@@ -43,6 +43,8 @@ pub(crate) struct Message {
     pub inbox: bool,
     pub readable: bool,
     pub position_readable: bool,
+    /// Mail didn't answer about it before, so it is passed over whole.
+    pub passed_over: bool,
     pub headers: Option<String>,
     pub replied_to: Option<bool>,
     /// The server name of the mail's account.
@@ -83,6 +85,7 @@ impl Message {
             inbox: true,
             readable: true,
             position_readable: true,
+            passed_over: false,
             headers: Some("From: sender@example.com\n".into()),
             replied_to: Some(false),
             server: Some("imap.example.com".into()),
@@ -325,7 +328,9 @@ impl MailSource for FakeMail {
         let entries = candidates
             .into_iter()
             .map(|message| {
-                if message.readable {
+                if message.passed_over {
+                    Entry::PassedOver(message.position())
+                } else if message.readable {
                     Entry::Readable(message.full.details.mail)
                 } else {
                     // The fake models a source that can advance past an item

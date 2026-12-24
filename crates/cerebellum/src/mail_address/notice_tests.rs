@@ -130,6 +130,30 @@ async fn new_mail_is_counted_once() {
     assert_eq!(checks.check(START + 300).await, (0, false));
 }
 
+/// The automation is told each time, because each time the mail may be a new one
+/// for this address.
+#[tokio::test]
+async fn a_mail_that_is_passed_over_is_told_by_every_check_and_counted_once_it_is_read() {
+    let mut checks = Checks::begun(25, 1_000).await;
+    let mut slow = message(1, START + 1);
+    slow.passed_over = true;
+    let read = message(2, START + 2);
+    checks.mail.replace(vec![slow, read.clone()]);
+    for count in [1, 0] {
+        let new = checks.ask(checks.cursor.as_deref(), START + 10).await;
+        let new = new.unwrap();
+        assert_eq!((new.count, new.more, new.skipped), (count, false, 1));
+        assert_eq!(serde_json::to_value(&new).unwrap()["skipped"], 1);
+        checks.cursor = Some(new.cursor);
+    }
+    checks.mail.replace(vec![message(1, START + 1), read]);
+    let new = checks.ask(checks.cursor.as_deref(), START + 20).await;
+    let new = new.unwrap();
+    assert_eq!((new.count, new.more, new.skipped), (1, false, 0));
+    let reply = serde_json::to_value(&new).unwrap();
+    assert!(reply.get("skipped").is_none(), "{reply}");
+}
+
 #[tokio::test]
 async fn a_first_pass_over_several_checks_counts_nothing() {
     // The oldest lies at the floor, the next one behind it.

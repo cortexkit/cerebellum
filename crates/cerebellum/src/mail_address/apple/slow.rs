@@ -2,14 +2,52 @@
 //!
 //! Without this, one such mail would stop every question at the same place: each
 //! check for new mail begins behind the last mail that it could read.
+//!
+//! What is remembered is also what Mail was silent about. A mail whose text is
+//! slow is often a large one that the Fonso should at least hear of.
 
 use std::{
     collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
+use super::raw::Fact;
+
 /// An account and Mail's number of the mail.
 pub(super) type Mail = (String, u64);
+
+/// What can be passed over of a mail.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum Part {
+    /// The list, the check and every read need one of these facts, so nothing can
+    /// be told of the mail without them.
+    Whole,
+    Text,
+    Headers,
+    WasRepliedTo,
+}
+
+impl Part {
+    pub(super) fn of(fact: Fact) -> Self {
+        match fact {
+            Fact::Size | Fact::Source | Fact::Content => Self::Text,
+            Fact::Headers => Self::Headers,
+            Fact::WasRepliedTo => Self::WasRepliedTo,
+            Fact::MessageId
+            | Fact::Junk
+            | Fact::ToAddresses
+            | Fact::ToNames
+            | Fact::CcAddresses
+            | Fact::CcNames
+            | Fact::Sender
+            | Fact::Subject
+            | Fact::Read
+            | Fact::AttachmentNames => Self::Whole,
+        }
+    }
+}
+
+pub(super) type Slow = (Mail, Part);
 
 /// An event had to have this much time. Mail needs about 16 milliseconds for one
 /// about a single mail, and the longest one measured took 0.27 seconds.
@@ -24,25 +62,25 @@ const MOST: usize = 300;
 /// In memory only. A restart of Mail keeps it: Mail uses the same numbers again,
 /// and a mail that makes Mail hang would do so again.
 #[derive(Default)]
-pub(super) struct SlowMails(HashMap<Mail, Silence>);
+pub(super) struct SlowMails(HashMap<Slow, Silence>);
 
 struct Silence {
     last: Instant,
-    /// From the second one on, the mail counts as unreadable. Once isn't enough,
+    /// From the second one on, this part counts as unreadable. Once isn't enough,
     /// because Mail may have been busy with something else.
     repeated: bool,
 }
 
 impl SlowMails {
-    /// An event about this mail got no answer within `limit`. Every question first
+    /// An event about this part of a mail got no answer within `limit`. Every question first
     /// gets the lists of the inboxes from Mail, so before a second silence Mail has
     /// answered again.
-    pub(super) fn unanswered(&mut self, mail: Mail, limit: Duration, now: Instant) {
+    pub(super) fn unanswered(&mut self, slow: Slow, limit: Duration, now: Instant) {
         if limit < LEAST {
             return;
         }
         self.forget_old(now);
-        if let Some(silence) = self.0.get_mut(&mail) {
+        if let Some(silence) = self.0.get_mut(&slow) {
             if now.duration_since(silence.last) >= APART {
                 silence.last = now;
                 silence.repeated = true;
@@ -51,7 +89,7 @@ impl SlowMails {
         }
         if self.0.len() >= MOST {
             let oldest = self.0.iter().min_by_key(|(_, silence)| silence.last);
-            if let Some(oldest) = oldest.map(|(mail, _)| mail.clone()) {
+            if let Some(oldest) = oldest.map(|(slow, _)| slow.clone()) {
                 self.0.remove(&oldest);
             }
         }
@@ -59,14 +97,14 @@ impl SlowMails {
             last: now,
             repeated: false,
         };
-        self.0.insert(mail, first);
+        self.0.insert(slow, first);
     }
 
-    /// The mails that Mail isn't asked about now.
-    pub(super) fn passed_over(&mut self, now: Instant) -> HashSet<Mail> {
+    /// What Mail isn't asked about now.
+    pub(super) fn passed_over(&mut self, now: Instant) -> HashSet<Slow> {
         self.forget_old(now);
         let repeated = self.0.iter().filter(|(_, silence)| silence.repeated);
-        repeated.map(|(mail, _)| mail.clone()).collect()
+        repeated.map(|(slow, _)| slow.clone()).collect()
     }
 
     fn forget_old(&mut self, now: Instant) {
@@ -79,8 +117,8 @@ impl SlowMails {
 mod tests {
     use super::*;
 
-    fn mail(number: u64) -> Mail {
-        ("a".into(), number)
+    fn mail(number: u64) -> Slow {
+        (("a".into(), number), Part::Whole)
     }
 
     #[test]
@@ -106,6 +144,18 @@ mod tests {
         // Then it takes two again.
         slow.unanswered(mail(1), LEAST, end);
         assert!(slow.passed_over(end).is_empty());
+    }
+
+    #[test]
+    fn a_silence_about_the_text_and_one_about_the_rest_do_not_add_up() {
+        let mut slow = SlowMails::default();
+        let start = Instant::now();
+        let text = (("a".into(), 1), Part::Text);
+        slow.unanswered(text.clone(), LEAST, start);
+        slow.unanswered(mail(1), LEAST, start + APART);
+        assert!(slow.passed_over(start + APART).is_empty());
+        slow.unanswered(text.clone(), LEAST, start + APART);
+        assert_eq!(slow.passed_over(start + APART), HashSet::from([text]));
     }
 
     #[test]

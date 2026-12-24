@@ -19,6 +19,7 @@ mod store;
 pub(crate) mod tests;
 
 use std::{
+    collections::HashSet,
     future::Future,
     path::{Path, PathBuf},
     sync::{
@@ -46,26 +47,36 @@ pub(crate) const NOT_REOPENED: &str = "mail_not_reopened";
 const NOBODY_THERE: Duration = Duration::from_secs(5 * 60);
 /// How long a restart waits for Mail commands that are under way.
 const OTHERS_LIMIT: Duration = Duration::from_secs(10);
+/// After Mail has taken an email, its outbox is still empty for about a second
+/// before the email is in it, and the email left after about 10 s. A Mail that ends
+/// in between may keep it back, so it isn't asked to quit for this long.
+const AFTER_AN_EMAIL: Duration = Duration::from_secs(15);
 /// Mail took 1 to 20 s to end.
 const QUIT_LIMIT: Duration = Duration::from_secs(30);
 /// Mail answered 1.2 to 1.5 s after it was opened.
 const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 /// The longest that a call can have to wait for a restart.
 pub(crate) const LONGEST: Duration = OTHERS_LIMIT
+    .saturating_add(AFTER_AN_EMAIL)
     .saturating_add(QUIT_LIMIT)
     .saturating_add(ANSWER_LIMIT);
 /// Mail can still end after [`QUIT_LIMIT`], because nothing takes the quit event
-/// back, and a person can answer a question of Mail much later. For this long it
-/// is then opened again.
+/// back, and a person can answer a question of Mail much later. So this time begins
+/// only when somebody uses the computer again. A Mail that ends within it is opened
+/// again. Later it's more likely that the person wants it closed.
 const LATE_QUIT: Duration = Duration::from_secs(10 * 60);
 /// Mail is asked to quit at most once in this time, also after a restart that
 /// worked: a Fonso can make messages faster than a person wants Mail to close.
 const BETWEEN_RESTARTS: Duration = Duration::from_secs(60 * 60);
-/// After this time nobody waits any more for the Mail that was closed.
+/// After this time nobody waits any more for the Mail that was closed or asked to
+/// quit.
 const OWED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// A duty without [`Duty::event_sent`] counts only for this long: if Mail was never
+/// asked, it's the person who closed it.
+const UNSURE_FOR: Duration = QUIT_LIMIT.saturating_add(LATE_QUIT);
 /// The pauses between the tries to open a Mail that didn't open at once. After
-/// the last one the next start of the module tries again, unless Mail ran in
-/// between.
+/// the last one there is one more try when somebody uses the computer again, and
+/// one at the next start of the module, unless Mail ran in between.
 const TRY_AGAIN: [Duration; 4] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -74,7 +85,8 @@ const TRY_AGAIN: [Duration; 4] = [
 ];
 const BETWEEN_LOOKS: Duration = Duration::from_millis(100);
 const BETWEEN_LATE_LOOKS: Duration = Duration::from_secs(1);
-/// Between two looks whether somebody else has opened the Mail that didn't open.
+/// Between two looks whether somebody else has opened the Mail that didn't open, or
+/// uses the computer again.
 const BETWEEN_LOOKS_FOR_ANOTHER: Duration = Duration::from_secs(60);
 
 /// One run of Mail, and the app that it was started from.
@@ -108,8 +120,18 @@ impl Contents {
     fn only_main_windows(&self) -> bool {
         let windows = self.windows.as_deref().unwrap_or_default();
         let main = self.viewer_windows.as_deref().unwrap_or_default();
-        windows.len() == self.window_count && windows.iter().all(|window| main.contains(window))
+        tell_windows_apart(windows)
+            && tell_windows_apart(main)
+            && windows.len() == self.window_count
+            && windows.iter().all(|window| main.contains(window))
     }
+}
+
+/// macOS can give several windows that aren't on the screen the same id, such as -1.
+/// Then a message could pass for a main window.
+fn tell_windows_apart(ids: &[i32]) -> bool {
+    let different: HashSet<_> = ids.iter().filter(|id| **id > 0).collect();
+    different.len() == ids.len()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,6 +338,13 @@ pub(crate) struct MailRestarts {
     /// How many runs of Mail this ended. A call that found its Mail before that
     /// has to look for the new one.
     ended_runs: AtomicU64,
+    /// How many runs of Mail this asked to quit. Only the last event is waited for.
+    events: AtomicU64,
+    /// When Mail was last asked to quit, by [`Mail::clock`], which nobody can set.
+    asked_at: Mutex<Option<Duration>>,
+    /// When Mail last took an email of ours, by the same clock. Nobody knows what an
+    /// earlier run of the module sent, so the start of this one counts as well.
+    last_email: Mutex<Option<Duration>>,
     /// Calls that make, save or send a message now.
     under_way: AtomicUsize,
     #[cfg(feature = "desk-probe")]
@@ -347,6 +376,9 @@ impl MailRestarts {
             }),
             connected: OnceLock::new(),
             ended_runs: AtomicU64::new(0),
+            events: AtomicU64::new(0),
+            asked_at: Mutex::default(),
+            last_email: Mutex::default(),
             under_way: AtomicUsize::new(0),
             #[cfg(feature = "desk-probe")]
             nobody_there_ms: AtomicU64::new(NOBODY_THERE.as_millis() as u64),
@@ -371,9 +403,41 @@ impl MailRestarts {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    fn asked_at(&self) -> MutexGuard<'_, Option<Duration>> {
+        let asked_at = self.asked_at.lock();
+        asked_at.unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn last_email(&self) -> MutexGuard<'_, Option<Duration>> {
+        let last_email = self.last_email.lock();
+        last_email.unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Without this, Mail is never restarted.
     pub(crate) fn connect(&self, mail: Arc<dyn Mail>, journal: Journal) {
         let _ = self.connected.set(Connected { mail, journal });
+        self.mail_took_an_email();
+    }
+
+    /// Mail has got a Send, or may have. Call this once its answer is there or the
+    /// time for it is over, and before [`UnderWay`] is given back.
+    pub(crate) fn mail_took_an_email(&self) {
+        if let Some(connected) = self.connected.get() {
+            *self.last_email() = Some(connected.mail.clock());
+        }
+    }
+
+    /// How long Mail has to be left open yet for the last email that it took.
+    pub(crate) fn left_for_the_last_email(&self) -> Duration {
+        let connected = self.connected.get();
+        let left = connected.map(|connected| self.left_for_an_email(&*connected.mail));
+        left.unwrap_or_default()
+    }
+
+    fn left_for_an_email(&self, mail: &dyn Mail) -> Duration {
+        let since = |last| mail.clock().saturating_sub(last);
+        let left = |last| AFTER_AN_EMAIL.saturating_sub(since(last));
+        self.last_email().map(left).unwrap_or_default()
     }
 
     /// Let an attended program count less time as "nobody is there". The time
@@ -409,8 +473,9 @@ impl MailRestarts {
         state.running.as_mut().map(|running| running.wait(false))
     }
 
-    /// Whether Mail could be restarted at this moment. It asks Mail, so it
-    /// blocks. A restart checks everything again itself.
+    /// Whether Mail could be restarted at this moment, or as soon as the last email
+    /// that it took has left. It asks Mail, so it blocks. A restart checks everything
+    /// again itself.
     pub(crate) fn possible(&self) -> Result<(), Unmet> {
         let Connected { mail, .. } = self.connected.get().ok_or(Unmet::NoMail)?;
         let lock = mail.lock();
@@ -420,16 +485,26 @@ impl MailRestarts {
         }
         self.not_lately(&**mail)?;
         let process = mail.running().ok_or(Unmet::NoMail)?;
-        self.met(&**mail, &process)
+        match self.met(&**mail, &process) {
+            // This can be the email that a restart waits for anyway.
+            Err(Unmet::MailInOutbox) if !self.left_for_an_email(&**mail).is_zero() => Ok(()),
+            met => met,
+        }
     }
 
-    /// What is saved, unless Mail was asked to quit less than an hour ago.
+    /// What is saved, unless Mail was asked to quit less than an hour ago. The person
+    /// can set the clock that the saved time goes by, so while the module runs the
+    /// other one counts as well.
     fn not_lately(&self, mail: &dyn Mail) -> Result<Document, Unmet> {
         let document = self.state().storage.load().map_err(|_| Unmet::NoRecord)?;
-        let lately = document
-            .asked_at_ms
-            .is_some_and(|asked| since(mail, asked) < BETWEEN_RESTARTS);
-        if lately {
+        let saved = document.asked_at_ms.map(|asked| since(mail, asked));
+        let asked_at = *self.asked_at();
+        let own = asked_at.map(|asked| mail.clock().saturating_sub(asked));
+        if saved
+            .into_iter()
+            .chain(own)
+            .any(|ago| ago < BETWEEN_RESTARTS)
+        {
             Err(Unmet::AskedLately)
         } else {
             Ok(document)
@@ -564,12 +639,30 @@ fn wait_until(
     }
 }
 
-/// How long to look whether Mail has ended.
-struct Watch {
-    /// While the calls wait.
-    first: Duration,
-    /// After they were told that Mail is still open.
-    late: Duration,
+/// An event that asked Mail to quit.
+struct Asked {
+    duty: Duty,
+    /// How long ago the event was when `at` was read from [`Mail::clock`].
+    ago: Duration,
+    at: Duration,
+    /// The value of [`MailRestarts::events`] while this is the last one.
+    number: u64,
+}
+
+impl Asked {
+    /// How long ago the event is now.
+    fn ago(&self, mail: &dyn Mail) -> Duration {
+        self.ago + mail.clock().saturating_sub(self.at)
+    }
+}
+
+/// How the wait for a Mail that ends late is over.
+enum Late {
+    Ended,
+    /// If Mail ends now, it isn't because of the event.
+    Over,
+    /// Another restart has asked Mail to quit and waits for it.
+    AskedAgain,
 }
 
 /// The restart that is under way. Dropping it lets the next one begin.
@@ -617,7 +710,11 @@ impl Running {
         let Ok(mut document) = state.storage.load() else {
             return;
         };
-        if document.open_again.as_ref() == Some(duty) {
+        if document
+            .open_again
+            .as_ref()
+            .is_some_and(|owed| owed.is(duty))
+        {
             document.open_again = None;
             let _ = state.storage.save(document);
         }
@@ -641,23 +738,21 @@ impl Running {
         let lock = mail.lock();
         let asked = self.ask_to_quit(mail, &lock);
         match asked {
-            Ok((held, duty, quit)) => {
-                let watch = match quit {
-                    Quit::Asked => Watch {
-                        first: QUIT_LIMIT,
-                        late: LATE_QUIT,
-                    },
-                    Quit::Declined => Watch {
-                        first: Duration::ZERO,
-                        late: LATE_QUIT,
-                    },
-                    Quit::NotSent => Watch {
-                        first: Duration::ZERO,
-                        late: Duration::ZERO,
-                    },
+            Ok((held, asked, quit)) => {
+                let first = match quit {
+                    Quit::Asked => QUIT_LIMIT,
+                    Quit::Declined => Duration::ZERO,
+                    // Mail goes on running. If it is closed all the same, the
+                    // person closed it.
+                    Quit::NotSent => {
+                        drop(held);
+                        self.end(Ended::NotQuit);
+                        self.row(connected, &asked.duty, "not_quit", None);
+                        return;
+                    }
                 };
                 let outcomes = ["restarted", "quit_late"];
-                self.after_quit(connected, Some(held), &duty, watch, outcomes);
+                self.after_quit(connected, Some(held), &asked, first, outcomes);
             }
             Err(_) => self.end(Ended::NotAllowed),
         }
@@ -667,17 +762,18 @@ impl Running {
         &self,
         mail: &dyn Mail,
         lock: &'a Mutex<()>,
-    ) -> Result<(MutexGuard<'a, ()>, Duty, Quit), Unmet> {
+    ) -> Result<(MutexGuard<'a, ()>, Asked, Quit), Unmet> {
         let restarts = &self.restarts;
         let before = restarts.not_lately(mail)?;
         let held = self
-            .wait_for_others(mail, lock)
+            .wait_for_others(mail, lock, || restarts.left_for_an_email(mail).is_zero())
             .ok_or(Unmet::OthersUnderWay)?;
         let process = mail.running().ok_or(Unmet::NoMail)?;
         restarts.met(mail, &process)?;
-        let duty = Duty {
+        let mut duty = Duty {
             process,
             asked_at_ms: mail.wall_ms(),
+            event_sent: false,
         };
         // From here on the next start of the module would open Mail again.
         self.save(Document::owing(duty.clone()))
@@ -686,8 +782,26 @@ impl Running {
             let _ = self.save(before);
             return Err(unmet);
         }
+        let at = mail.clock();
+        *restarts.asked_at() = Some(at);
         let quit = mail.quit(&duty.process);
-        Ok((held, duty, quit))
+        if quit == Quit::NotSent {
+            // An earlier event can still end this Mail, and that stays owed.
+            let _ = self.save(before.asked_at(duty.asked_at_ms));
+        } else {
+            restarts.events.fetch_add(1, Ordering::AcqRel);
+            duty.event_sent = true;
+            // Without this mark the next start of the module only opens Mail for
+            // a shorter time.
+            let _ = self.save(Document::owing(duty.clone()));
+        }
+        let asked = Asked {
+            duty,
+            ago: Duration::ZERO,
+            at,
+            number: restarts.events.load(Ordering::Acquire),
+        };
+        Ok((held, asked, quit))
     }
 
     /// Once more, because the disk may have been slow. Nothing comes between this
@@ -703,18 +817,24 @@ impl Running {
         self.restarts.nobody_uses_mail(mail, process)
     }
 
-    /// The lock, once no command works in Mail. With the lock held none can
-    /// begin.
+    /// The lock, once no command works in Mail and `ready` says yes. With the lock
+    /// held none can begin.
     fn wait_for_others<'a>(
         &self,
         mail: &dyn Mail,
         lock: &'a Mutex<()>,
+        ready: impl Fn() -> bool,
     ) -> Option<MutexGuard<'a, ()>> {
-        let end = mail.clock() + OTHERS_LIMIT;
+        let others_end = mail.clock() + OTHERS_LIMIT;
         loop {
+            let mut end = others_end;
             if let Some(held) = free(lock) {
                 if self.restarts.under_way.load(Ordering::Acquire) == 0 {
-                    return Some(held);
+                    if ready() {
+                        return Some(held);
+                    }
+                    // The command that was waited for may have sent an email.
+                    end += AFTER_AN_EMAIL;
                 }
             }
             if mail.clock() >= end {
@@ -724,38 +844,85 @@ impl Running {
         }
     }
 
-    /// `outcomes` are what the journal says if Mail ends in time, and if it ends
-    /// late.
+    /// `first` is how long the calls wait for the end of Mail. `outcomes` are what
+    /// the journal says if Mail ends in time, and if it ends late.
     fn after_quit(
         &self,
         connected: &Connected,
         held: Option<MutexGuard<'_, ()>>,
-        duty: &Duty,
-        watch: Watch,
+        asked: &Asked,
+        first: Duration,
         [in_time, late]: [&str; 2],
     ) {
         let mail = &*connected.mail;
-        let gone = || !mail.runs(&duty.process);
-        if wait_until(mail, watch.first, BETWEEN_LOOKS, gone) {
+        let duty = &asked.duty;
+        if wait_until(mail, first, BETWEEN_LOOKS, || !mail.runs(&duty.process)) {
             self.open_again(connected, held, duty, in_time);
             return;
         }
         drop(held);
         self.end(Ended::NotQuit);
-        if !watch.late.is_zero() && wait_until(mail, watch.late, BETWEEN_LATE_LOOKS, gone) {
-            self.open_again(connected, None, duty, late);
-            return;
+        match self.wait_for_late_end(mail, asked) {
+            Late::Ended => return self.open_again(connected, None, duty, late),
+            Late::Over => self.no_longer_owed(duty),
+            Late::AskedAgain => {}
         }
-        self.no_longer_owed(duty);
         self.row(connected, duty, "not_quit", None);
     }
 
+    /// Nobody is at the computer when Mail is asked, so its question to the person
+    /// can stay open for hours. The time in which Mail ends because of the answer is
+    /// counted from when somebody is there again.
+    fn wait_for_late_end(&self, mail: &dyn Mail, asked: &Asked) -> Late {
+        let duty = &asked.duty;
+        let mut somebody_there = None;
+        loop {
+            // In this order: if Mail ended because another restart asked it, that
+            // restart is still under way behind this look, or it has counted its
+            // event.
+            let ended = !mail.runs(&duty.process);
+            let another = self.restarts.state().running.is_some();
+            if self.restarts.events.load(Ordering::Acquire) != asked.number {
+                return Late::AskedAgain;
+            }
+            // A restart that is under way may be about to ask the same Mail. If it
+            // does, it also waits for its end.
+            if !another {
+                if ended {
+                    return Late::Ended;
+                }
+                let ago = asked.ago(mail);
+                let since_event = |idle: &Duration| *idle < ago;
+                let input = || mail.idle().filter(since_event).map(|idle| ago - idle);
+                somebody_there = somebody_there.or_else(input);
+                let late = if duty.event_sent {
+                    somebody_there.is_some_and(|there| ago >= there + LATE_QUIT)
+                } else {
+                    ago >= UNSURE_FOR
+                };
+                // This clock stands still while the computer sleeps, the other one
+                // doesn't.
+                let ago = ago.max(since(mail, duty.asked_at_ms));
+                if late || ago >= OWED_FOR {
+                    return Late::Over;
+                }
+            }
+            mail.sleep(BETWEEN_LATE_LOOKS);
+        }
+    }
+
     /// What an earlier run of the module left. It may have stopped right before
-    /// Mail got the event, so Mail can still be open.
+    /// Mail got the event. Without the mark that it did, Mail is opened only if it
+    /// is known to have ended shortly after that.
     fn go_on(&self, connected: &Connected, duty: Duty) {
         let mail = &*connected.mail;
         let passed = since(mail, duty.asked_at_ms);
-        if passed >= OWED_FOR {
+        let owed_for = if duty.event_sent {
+            OWED_FOR
+        } else {
+            UNSURE_FOR
+        };
+        if passed >= owed_for {
             self.no_longer_owed(&duty);
             self.end(Ended::NotAllowed);
             let open = mail.runs(&duty.process);
@@ -763,13 +930,16 @@ impl Running {
             self.row(connected, &duty, outcome, None);
             return;
         }
-        let watch = Watch {
-            first: QUIT_LIMIT.saturating_sub(passed),
-            late: LATE_QUIT.saturating_sub(passed.saturating_sub(QUIT_LIMIT)),
+        let first = QUIT_LIMIT.saturating_sub(passed);
+        let asked = Asked {
+            duty,
+            ago: passed,
+            at: mail.clock(),
+            number: self.restarts.events.load(Ordering::Acquire),
         };
         let lock = mail.lock();
-        let held = self.wait_for_others(mail, &lock);
-        self.after_quit(connected, held, &duty, watch, ["module_stopped"; 2]);
+        let held = self.wait_for_others(mail, &lock, || true);
+        self.after_quit(connected, held, &asked, first, ["module_stopped"; 2]);
     }
 
     /// Mail is closed. `outcome` is what the journal says if it opens again. The
@@ -814,13 +984,26 @@ impl Running {
         self.row(connected, duty, "not_reopened", None);
         // Once somebody else has opened Mail, it isn't ours to open any more,
         // also when they close it again.
+        let mut last_try = Some(mail.clock());
         while since(mail, duty.asked_at_ms) < OWED_FOR && mail.running().is_none() {
+            // What kept Mail from opening may be over once somebody is there, and
+            // now they miss it.
+            let somebody_there = |tried: &mut Duration| {
+                let passed = mail.clock().saturating_sub(*tried);
+                mail.idle().is_some_and(|idle| idle < passed)
+            };
+            if last_try.take_if(somebody_there).is_some() && mail.open(&duty.process.app) {
+                self.no_longer_owed(duty);
+                self.row(connected, duty, "reopened_late", away());
+                return;
+            }
             mail.sleep(BETWEEN_LOOKS_FOR_ANOTHER);
         }
         self.no_longer_owed(duty);
     }
 
-    /// The one row of a restart. It names nobody and nothing of an email.
+    /// The row of a restart, or the second one if Mail opened only after the first
+    /// one said that it didn't. It names nobody and nothing of an email.
     fn row(&self, connected: &Connected, duty: &Duty, outcome: &str, away_ms: Option<u64>) {
         (connected.journal)(json!({
             "event": "mail_restart",

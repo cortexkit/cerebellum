@@ -33,7 +33,8 @@ permissions can't be read; nothing may be switched off because of it.
 
 `catalog-row.json` is the tool's row in the reply to `tool.catalog`. The checks
 follow each other: each request has the cursor of the reply before it, except
-`check.mail-address-off`, which has that of `check.reset`.
+`check.mail-unavailable` and `check.mail-address-off`, which have that of
+`check.reset`.
 
 | File | What it shows |
 | --- | --- |
@@ -43,8 +44,15 @@ follow each other: each request has the cursor of the reply before it, except
 | `check.more` | 51 new mails came. One check counts at most 50 of them, and `more` says that this pass over the inboxes isn't finished. `more` can also come with a count of 0. |
 | `check.rest` | The next check goes on from there and finds the last one. |
 | `check.reset` | The person chose another address, so the cursor and everything counted with it are of no use any more. |
+| `check.skipped` | One new mail, and one that Mail didn't answer about in time, so that it was passed over. `skipped` is there only if it is above 0. |
 | `check.mail-unavailable` | Mail is closed. The other reasons are `not_permitted` and `timeout`. |
 | `check.mail-address-off` | The person turned the ability off. |
+
+`skipped` says how many mails this check couldn't look at. Nobody knows whether
+they are new or for this address. Mail isn't asked about such a mail for a day, so
+the following checks tell of the same one again; don't add the numbers up. If it
+is a new one for this address, `count` includes it once Mail answers, if that is
+within 48 hours of the newest mail.
 
 The automation's route doesn't declare that it reads `tool-result/v1`, so each
 reply is the result alone. `mail_unavailable`, `mail_restart_needed` and
@@ -60,6 +68,12 @@ A check answers within 10 seconds, waiting for Mail and for other Mail actions
 included. If that isn't enough, it answers `mail_unavailable` with the reason
 `timeout`. The row's `reply.max_ms` is far longer because it also covers a full
 disk queue and a blocked connection.
+
+## The operation `messages.list`
+
+| File | What it shows |
+| --- | --- |
+| `messages-list.skipped` | One message, and `skipped` for one that Mail didn't answer about in time. `skipped` is there only if it is above 0. Each reply counts only the messages that it passed itself, so over all pages of one list the numbers add up. |
 
 ## The operation `messages.reply`
 

@@ -246,6 +246,11 @@ impl MailError {
             Self::Failed | Self::NotAnswered | Self::ObjectGone | Self::AutomationDenied
         )
     }
+
+    /// Whether Mail may have got it. An event that macOS refused never reached Mail.
+    fn may_have_arrived(self) -> bool {
+        self.may_have_issued() && self != Self::AutomationDenied
+    }
 }
 
 struct Account {
@@ -949,19 +954,37 @@ async fn create_when_ready(
     }
 }
 
+impl Context {
+    /// Whether macOS may ask the person if this program may control Mail. Nobody
+    /// waits for the call of an automation, and maybe nobody is there. The refusal
+    /// that it gets instead says where the person can allow it.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS asks"))]
+    pub(crate) fn macos_may_ask(&self) -> bool {
+        self.automation_end.is_none()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native(&self) -> native::Native {
+        native::Native::which_may_ask(self.macos_may_ask())
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub(super) async fn native_draft(context: Context, draft: MailDraft) -> Outcome {
-    create_draft(context, draft, native::Native::default()).await
+    let mail = context.native();
+    create_draft(context, draft, mail).await
 }
 
 #[cfg(target_os = "macos")]
 pub(super) async fn native_send(context: Context, draft: MailDraft) -> Outcome {
-    send::run(context, draft, native::Native::default()).await
+    let mail = context.native();
+    send::run(context, draft, mail).await
 }
 
 #[cfg(all(target_os = "macos", mail_address_reviewed))]
 pub(super) async fn native_reply(context: Context, request: ReplyRequest) -> Outcome {
-    send::run(context, request, native::Native::default()).await
+    let mail = context.native();
+    send::run(context, request, mail).await
 }
 
 /// Remove what an earlier run of the module left in Mail's list of signatures,

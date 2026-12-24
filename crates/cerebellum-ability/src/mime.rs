@@ -248,7 +248,12 @@ pub fn parse_uncut(input: &[u8], until: Option<Instant>) -> Result<Message, Pars
         budget.check_time()?;
         // Only header parsing is used on containers. mailparse's recursive
         // multipart parser never sees attacker-controlled nesting.
-        let (headers, body_start) = fields::read(raw, parent.is_none(), &mut budget)?;
+        let needed = if parent.is_none() {
+            fields::ALL
+        } else {
+            fields::OF_A_PART
+        };
+        let (headers, body_start) = fields::read(raw, needed, &mut budget)?;
         let content_type = headers.get_first_value("Content-Type");
         let content_disposition = headers.get_first_value("Content-Disposition");
         for value in [&content_type, &content_disposition].into_iter().flatten() {
@@ -344,6 +349,19 @@ pub fn parse_uncut(input: &[u8], until: Option<Instant>) -> Result<Message, Pars
     Ok(result)
 }
 
+/// The media type that the headers of an email give it, such as `text/html`. Every
+/// other header is passed over unread. `until` is the same as for
+/// [`parse_uncut`].
+pub fn media_type(headers: &str, until: Option<Instant>) -> Result<String, ParseError> {
+    let budget = &mut Budget::new(until);
+    let (headers, _) = fields::read(headers.as_bytes(), fields::CONTENT_TYPE, budget)?;
+    let value = headers
+        .get_first_value("Content-Type")
+        .unwrap_or_else(|| "text/plain".into());
+    fields::check_parameters(value.as_bytes())?;
+    Ok(mailparse::parse_content_type(&value).mimetype)
+}
+
 /// The headers of an email in the order they stand, the topmost first. A header
 /// that is repeated is listed each time.
 ///
@@ -352,7 +370,8 @@ pub fn parse_uncut(input: &[u8], until: Option<Instant>) -> Result<Message, Pars
 ///
 /// `block` may stop after the headers or go on with the body. A line that is no
 /// header, a line break that only some programs take for one, and a NUL refuse
-/// the whole block, because two programs could then read different headers.
+/// the whole block, because two programs could then read different headers. So
+/// does a block above 1 MiB.
 pub fn raw_headers(block: &str) -> Result<Vec<Header>, ParseError> {
     if block.len() > MAX_MESSAGE_BYTES {
         return Err(ParseError::InputTooLarge);
@@ -381,6 +400,9 @@ pub fn raw_headers(block: &str) -> Result<Vec<Header>, ParseError> {
             value,
         });
         rest = &rest[length..];
+        if block.len() - rest.len() > fields::MAX_BLOCK_BYTES {
+            return Err(ParseError::InputTooLarge);
+        }
     }
     if headers.is_empty() {
         return Err(ParseError::Malformed);

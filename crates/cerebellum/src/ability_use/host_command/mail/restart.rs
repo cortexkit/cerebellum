@@ -25,6 +25,10 @@ use super::{
 /// An automation waits about 25 s for a call.
 pub(in super::super) const AUTOMATION_TIME: Duration = Duration::from_secs(25);
 
+/// How long a restart looks at Mail and the computer before it asks Mail to quit.
+/// Mail answers each of the few questions within milliseconds.
+const LOOKS_BEFORE_QUIT: Duration = Duration::from_secs(2);
+
 /// Say that Mail was restarted before the call ended as `reply` says.
 pub(in super::super) fn add_restarted_first(reply: &mut Value) {
     let first = reply["message"].as_str();
@@ -135,6 +139,12 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         Asked: Future<Output = Result<(), Refusal>>,
     {
         let until = stop_waiting(context, self.make_cutoff(), Self::BEFORE_MAKE);
+        // Otherwise this call would stop waiting before Mail is asked to quit, and
+        // say that Mail is being restarted when it isn't.
+        let asked_in = context.restarts.left_for_the_last_email() + LOOKS_BEFORE_QUIT;
+        if Instant::now() + asked_in >= until {
+            return Err(Refusal::restart_needed());
+        }
         let wait = context.restarts.restart(self.runs_seen);
         let draft = &self.draft;
         let ended = timeout_at(until, wait.unless(|| still_wanted(draft))).await;

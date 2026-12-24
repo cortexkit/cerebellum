@@ -12,6 +12,10 @@ use mailparse::MailHeader;
 
 use super::ParseError;
 
+/// All fields that an email, or one of its parts, begins with. The mail server Exim
+/// accepts no more either. An address of two bytes takes about 64 bytes of memory
+/// once it is read, so without this limit one email could take gigabytes.
+pub(super) const MAX_BLOCK_BYTES: usize = 1024 * 1024;
 /// One line as it stands in the email. RFC 5322 allows 998 bytes, but some
 /// programs write all recipients into one line: this has room for about 600.
 const MAX_LINE_BYTES: usize = 32 * 1024;
@@ -32,9 +36,11 @@ const MAX_PARAMETERS: usize = 100;
 /// second.
 const MAX_DECODING_STEPS: usize = 500_000_000;
 
-/// The fields that are read, and whether each of them counts when it is repeated.
-/// Of the others the first one counts.
-const NEEDED: [(&str, bool); 7] = [
+/// The name of a field that is read, and whether it counts each time it is
+/// repeated. Otherwise the first one counts.
+type Field = (&'static str, bool);
+
+const NEEDED: [Field; 7] = [
     ("Content-Type", false),
     ("Content-Disposition", false),
     ("Content-Transfer-Encoding", false),
@@ -45,6 +51,12 @@ const NEEDED: [(&str, bool); 7] = [
     ("Cc", true),
 ];
 const NEEDED_OF_A_PART: usize = 3;
+
+/// Of a whole email.
+pub(super) const ALL: &[Field] = NEEDED.as_slice();
+/// Of one part of an email.
+pub(super) const OF_A_PART: &[Field] = NEEDED.split_at(NEEDED_OF_A_PART).0;
+pub(super) const CONTENT_TYPE: &[Field] = NEEDED.split_at(1).0;
 
 /// What reading one email may still take.
 pub(super) struct Budget {
@@ -92,18 +104,13 @@ impl Budget {
     }
 }
 
-/// The needed fields of the header block that `raw` begins with, in their order,
-/// and where the body begins. `whole` is false for a part of an email.
+/// The `needed` fields of the header block that `raw` begins with, in their order,
+/// and where the body begins.
 pub(super) fn read<'a>(
     raw: &'a [u8],
-    whole: bool,
+    needed: &[Field],
     budget: &mut Budget,
 ) -> Result<(Vec<MailHeader<'a>>, usize), ParseError> {
-    let needed = if whole {
-        NEEDED.as_slice()
-    } else {
-        &NEEDED[..NEEDED_OF_A_PART]
-    };
     let mut seen = [false; NEEDED.len()];
     let mut fields = Vec::new();
     let mut at = 0;
@@ -124,6 +131,9 @@ pub(super) fn read<'a>(
         }
         let field = &raw[at..at + length(&raw[at..])];
         at += field.len();
+        if at > MAX_BLOCK_BYTES {
+            return Err(ParseError::Malformed);
+        }
         let name = field.split(|byte| matches!(byte, b':' | b'\n')).next();
         let Some(place) = needed.iter().position(|(needed, _)| {
             name.is_some_and(|name| name.eq_ignore_ascii_case(needed.as_bytes()))
@@ -170,13 +180,13 @@ fn length(raw: &[u8]) -> usize {
     end
 }
 
-struct EncodedWords {
+pub(super) struct EncodedWords {
     words: usize,
-    steps: usize,
+    pub(super) steps: usize,
 }
 
 /// Counts the encoded words of one line, and the parser's steps for them.
-fn encoded_words(line: &[u8]) -> EncodedWords {
+pub(super) fn encoded_words(line: &[u8]) -> EncodedWords {
     // The parser finds the character behind a `?=` by its place in bytes. In a
     // line with longer characters that is another one, so no `?=` can be relied
     // on to end a word.
@@ -190,19 +200,25 @@ fn encoded_words(line: &[u8]) -> EncodedWords {
     };
     let mut words = 0;
     let mut looks = 0;
-    // How often a word that begins here makes the parser look for its end.
-    let mut looks_from_here = 0;
+    // How often the parser looks for the end of a word when it begins to look
+    // one byte behind here, and two bytes behind here.
+    let (mut one_behind, mut two_behind) = (0, 0);
     for at in (0..line.len().saturating_sub(1)).rev() {
-        match &line[at..at + 2] {
-            b"?=" if ends_word(line.get(at + 2)) => looks_from_here = 1,
-            b"?=" => looks_from_here += 1,
+        let from_here = match &line[at..at + 2] {
+            b"?=" if ends_word(line.get(at + 2)) => 1,
+            b"?=" => one_behind + 1,
             b"=?" => {
                 words += 1;
-                // One more for the character in front of the word.
-                looks += looks_from_here + 1;
+                // The parser looks for the end behind these two bytes. In `=?=`
+                // the `?=` shares one with them, so it ends another word but
+                // never this one. One more for the character in front of the word.
+                looks += two_behind + 1;
+                one_behind
             }
-            _ => {}
-        }
+            _ => one_behind,
+        };
+        two_behind = one_behind;
+        one_behind = from_here;
     }
     EncodedWords {
         words,

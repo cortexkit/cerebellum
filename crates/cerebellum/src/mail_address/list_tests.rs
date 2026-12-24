@@ -392,3 +392,26 @@ async fn a_cursor_that_is_unknown_or_from_another_permission_is_refused() {
     let error = restarted.try_list(50, &good).await.unwrap_err();
     assert_eq!(error.reply(), refused);
 }
+
+#[tokio::test]
+async fn mails_that_were_passed_over_are_counted_once_over_all_replies() {
+    // Newest first: two passed over, a match, one passed over, two matches.
+    let mut messages = inbox_of([ADDRESS; 6]);
+    for place in [5, 4, 2] {
+        messages[place].passed_over = true;
+    }
+    for (page, scan, in_the_first) in [(100, 1_000, 3), (1, 1_000, 3), (4, 4, 3), (2, 2, 2)] {
+        let inbox = Inbox::new(messages.clone(), page, scan);
+        let replies = inbox.walk(1).await;
+        assert_eq!(
+            replies.iter().flat_map(dates).collect::<Vec<_>>(),
+            [4, 2, 1]
+        );
+        let skipped = replies.iter().map(|reply| match reply.get("skipped") {
+            Some(skipped) => skipped.as_u64().filter(|skipped| *skipped > 0).unwrap(),
+            None => 0,
+        });
+        assert_eq!(skipped.sum::<u64>(), 3, "{replies:?}");
+        assert_eq!(replies[0]["skipped"], in_the_first);
+    }
+}

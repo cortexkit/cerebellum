@@ -35,9 +35,14 @@ enum Phase {
 /// - A Fonso's `messages.list` and `messages.get`, because the person may have
 ///   saved the address on a phone, or while Mail was closed.
 ///
-/// Nothing else asks. A save from a phone or another computer would show the
+/// For this ability nothing else asks. A save from a phone or another computer would show the
 /// question where maybe nobody sits. Settings pages and the automation's check
 /// come by themselves, and nobody waits for them.
+///
+/// Sending email has actions of its own that can cause the same question: a Fonso's
+/// draft or email, but never an automation's, and the pages in settings where the
+/// person sets who a Fonso may write to
+/// ([`management_dispatch::email`](crate::management_dispatch::email)).
 ///
 /// Mail has to run for the question. It is never started for that; if it is
 /// closed, a later save or read asks. After a "no" macOS doesn't ask again.

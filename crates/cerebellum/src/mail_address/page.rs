@@ -66,6 +66,9 @@ impl PageQuery {
 pub(crate) enum Entry {
     Readable(InboxMail),
     Unreadable(Option<Position>),
+    /// Mail didn't answer in time about this mail before, so it wasn't asked now.
+    /// Nobody knows whether the mail is for the Fonso.
+    PassedOver(Position),
 }
 
 impl Entry {
@@ -73,6 +76,7 @@ impl Entry {
         match self {
             Self::Readable(mail) => Some(mail.position()),
             Self::Unreadable(position) => *position,
+            Self::PassedOver(position) => Some(*position),
         }
     }
 }
@@ -141,6 +145,15 @@ impl Page {
 
     pub(crate) fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// How many of the first `processed` mails were passed over because Mail
+    /// didn't answer about them.
+    pub(crate) fn passed_over(&self, processed: usize) -> usize {
+        let entries = self.entries.iter().take(processed);
+        entries
+            .filter(|entry| matches!(entry, Entry::PassedOver(_)))
+            .count()
     }
 
     pub(crate) fn looked_at(&self) -> usize {

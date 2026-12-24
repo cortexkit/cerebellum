@@ -22,6 +22,9 @@ const PAGE_QUESTIONS: u32 = 2;
 /// If Mail fails after this call has passed a mail, the reply is what was found
 /// up to there. Else a mail that Mail can't tell about would keep the Fonso from
 /// everything in front of it too.
+///
+/// `skipped` is how many mails this call passed over because Mail didn't answer
+/// about them. Without it a mail would be missing and nobody would know.
 pub(super) async fn list(
     reader: &Reader<'_>,
     cursor: Option<&str>,
@@ -38,6 +41,7 @@ pub(super) async fn list(
     reader.check_state_or_ask().await?;
     let mut items = Items::new(limit);
     let mut looked_at = 0;
+    let mut skipped = 0;
     loop {
         let query = PageQuery {
             direction: Direction::NewestFirst,
@@ -51,9 +55,10 @@ pub(super) async fn list(
             Err(error) => (false, Some(error)),
             Ok(page) => {
                 let (processed, failure) = take_matches(reader, &page, &mut items).await;
+                skipped += page.passed_over(processed);
                 let progress = page.progress(processed)?;
                 if progress.end {
-                    return Ok(json!({"items": items.taken}));
+                    return Ok(finished(items, skipped));
                 }
                 after = progress.position;
                 looked_at += page.looked_at();
@@ -67,12 +72,19 @@ pub(super) async fn list(
             // Every stop is behind a mail with a position or behind a whole
             // page. Without a position the next call would start all over.
             let after = after.ok_or(SourceError::Internal)?;
-            return Ok(json!({
-                "items": items.taken,
-                "next_cursor": cursors.make(&reader.grant, after, Instant::now()),
-            }));
+            let mut reply = finished(items, skipped);
+            reply["next_cursor"] = json!(cursors.make(&reader.grant, after, Instant::now()));
+            return Ok(reply);
         }
     }
+}
+
+fn finished(items: Items, skipped: usize) -> Value {
+    let mut reply = json!({"items": items.taken});
+    if skipped > 0 {
+        reply["skipped"] = json!(skipped);
+    }
+    reply
 }
 
 /// Goes through the page mail by mail and takes the matches. Returns how many

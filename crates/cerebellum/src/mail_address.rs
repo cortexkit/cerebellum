@@ -223,8 +223,9 @@ pub(crate) enum Lookup {
 ///
 /// `address` is the one the Fonso may read mail for. A single mail is first asked
 /// only for what [`visible::is_visible`] needs. A hidden mail counts as missing and
-/// nothing else of it is read, so that it costs no more than one that doesn't
-/// exist.
+/// nothing else of it is read. It still costs a little more time than one that
+/// doesn't exist, because Mail has to be asked who it is for: who measures that can
+/// tell that there is a mail with this number. This is a known limit.
 pub(crate) trait MailSource: Send + 'static {
     /// Observe only; never send an event or cause a macOS permission prompt.
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError>;
@@ -241,8 +242,9 @@ pub(crate) trait MailSource: Send + 'static {
     /// exactly one visible mail with both the requested Message-ID and received
     /// second.
     ///
-    /// If Mail doesn't say in time whether the mail is visible, the error is
-    /// [`ReadError::NotFound`]: a slow answer would tell that the mail exists.
+    /// If it can't be found out whether the mail is visible, the error is
+    /// [`ReadError::NotFound`] whatever the reason is: any other error would tell
+    /// that the mail exists.
     fn one(
         &mut self,
         lookup: Lookup,

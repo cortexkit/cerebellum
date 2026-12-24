@@ -312,11 +312,11 @@ fn query(direction: Direction, limit: usize) -> PageQuery {
     }
 }
 
-/// The numbers on a page. An unreadable mail has none.
+/// The numbers on a page. A mail that wasn't read has none.
 fn numbers(page: &Page) -> Vec<Option<u64>> {
     let number = |entry: &Entry| match entry {
         Entry::Readable(mail) => Some(mail.key.number),
-        Entry::Unreadable(_) => None,
+        Entry::Unreadable(_) | Entry::PassedOver(_) => None,
     };
     page.entries().iter().map(number).collect()
 }
@@ -355,7 +355,7 @@ impl Rig {
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Readable(mail) => Some(mail.key.clone()),
-                Entry::Unreadable(_) => None,
+                Entry::Unreadable(_) | Entry::PassedOver(_) => None,
             })
             .collect()
     }
@@ -512,7 +512,7 @@ fn a_list_read_while_the_accounts_changed_is_not_used() {
         .iter()
         .map(|entry| match entry {
             Entry::Readable(mail) => (mail.key.account.as_str(), mail.key.number),
-            Entry::Unreadable(_) => panic!("both mails can be read"),
+            Entry::Unreadable(_) | Entry::PassedOver(_) => panic!("both mails can be read"),
         })
         .collect();
     assert_eq!(accounts, [("b", 2), ("a", 1)]);
@@ -1291,10 +1291,13 @@ struct Calls {
 impl Calls {
     /// Mail never tells the recipients of the mail with the number 2.
     fn with_a_slow_mail(letters: Vec<Letter>) -> Self {
+        Self::with_a_slow_fact(letters, Fact::ToAddresses)
+    }
+
+    /// Mail never tells this fact of the mail with the number 2.
+    fn with_a_slow_fact(letters: Vec<Letter>, fact: Fact) -> Self {
         let rig = rig(letters);
-        rig.hook(|event, _| {
-            (*event == Event::Fact(2, Fact::ToAddresses)).then_some(EventError::TimedOut)
-        });
+        rig.hook(move |event, _| (*event == Event::Fact(2, fact)).then_some(EventError::TimedOut));
         Self {
             raw: Arc::clone(&rig.raw),
             skipped: Arc::clone(&rig.source.skipped),
@@ -1330,6 +1333,7 @@ fn a_check_keeps_its_progress_and_steps_over_a_mail_that_mail_never_answers_for(
 
     let first = calls.mail.check(None).reply;
     assert_eq!(found(&first), (Some(0), Some(true)));
+    assert!(first.get("skipped").is_none(), "{first}");
     // Nothing is passed in this call, and once more Mail is left alone.
     calls.let_the_pause_end();
     let cursor = first["cursor"].as_str();
@@ -1338,11 +1342,13 @@ fn a_check_keeps_its_progress_and_steps_over_a_mail_that_mail_never_answers_for(
     calls.let_the_pause_end();
     let rest = calls.mail.check(cursor).reply;
     assert_eq!(found(&rest), (Some(0), Some(false)));
+    assert_eq!(rest["skipped"], 1);
 
     let fourth = letter("a", 4, now - 10);
     calls.raw.mail.lock().unwrap().letters.push(fourth);
     let new = calls.mail.check(rest["cursor"].as_str()).reply;
     assert_eq!(found(&new), (Some(1), Some(false)));
+    assert_eq!(new["skipped"], 1);
     assert!(!calls.asked_about_it());
 
     // A day later it gets another chance.
@@ -1371,12 +1377,14 @@ fn a_list_keeps_its_progress_and_steps_over_the_same_mail() {
     };
     let first = list(&json!(null));
     assert_eq!(dates(&first), []);
+    assert!(first.get("skipped").is_none(), "{first}");
     calls.let_the_pause_end();
     assert_eq!(problem(&list(&first["next_cursor"])), TIMEOUT);
     calls.let_the_pause_end();
     let rest = list(&first["next_cursor"]);
     assert_eq!(dates(&rest), [Some(10_000)]);
     assert!(rest.get("next_cursor").is_none(), "{rest}");
+    assert_eq!(rest["skipped"], 1);
 }
 
 /// Then the silence says nothing about the mail, however often it comes.
@@ -1409,5 +1417,145 @@ fn a_mail_that_quits_or_is_silent_for_everybody_marks_no_mail_as_slow() {
         mail.process += 1;
         mail.hook = None;
     });
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+}
+
+/// Only its text is slow, so the Fonso hears of the mail all the same.
+#[test]
+fn a_mail_with_a_slow_text_stays_in_the_list_and_in_the_count() {
+    for slow in [Fact::Size, Fact::Source, Fact::Content, Fact::Headers] {
+        let now = i64::try_from(crate::wall_clock_ms() / 1_000).unwrap();
+        let mut mail = letter("a", 2, now - 100);
+        // Then Mail is asked for all four.
+        mail.source = Some("Content-Type: text/plain; charset=utf-7\n\nx");
+        let calls = Calls::with_a_slow_fact(vec![], slow);
+        let before = calls.mail.check(None).reply;
+        calls.raw.mail.lock().unwrap().accounts = vec!["a"];
+        calls.raw.mail.lock().unwrap().letters = vec![mail];
+        let list = || {
+            let list = calls.mail.read("messages.list", &json!({"limit": 5}));
+            list.unwrap().reply
+        };
+        let id = list()["items"][0]["id"].take();
+        let get = || {
+            let read = calls.mail.read("messages.get", &json!({"id": id}));
+            read.unwrap().reply
+        };
+        for _ in 0..2 {
+            assert_eq!(problem(&get()), TIMEOUT, "{slow:?}");
+            calls.let_the_pause_end();
+        }
+
+        let list = list();
+        assert_eq!(list["items"][0]["id"], id, "{slow:?}");
+        assert!(list.get("skipped").is_none(), "{list}");
+        let new = calls.mail.check(before["cursor"].as_str()).reply;
+        assert_eq!(new["count"], 1, "{slow:?}");
+        assert!(new.get("skipped").is_none(), "{new}");
+        calls.raw.mail.lock().unwrap().events.clear();
+        let item = get()["item"].take();
+        assert_eq!(item["subject"], "Hello", "{slow:?}");
+        assert_eq!(item["body"], json!(null));
+        assert_eq!(item["body_state"], "undecodable");
+        let events = std::mem::take(&mut calls.raw.mail.lock().unwrap().events);
+        for text in [Fact::Size, Fact::Source, Fact::Content, Fact::Headers] {
+            assert!(!events.contains(&Event::Fact(2, text)), "{slow:?}");
+        }
+
+        // A day later Mail is asked for it again.
+        calls.skipped.fetch_add(24 * 60 * 60, Ordering::SeqCst);
+        assert_eq!(problem(&get()), TIMEOUT, "{slow:?}");
+    }
+}
+
+/// A reply can do without knowing whether the mail was answered.
+#[test]
+fn a_mail_whose_answer_is_slow_can_still_be_read_and_answered() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    rig.hook(|event, _| {
+        (*event == Event::Fact(1, Fact::WasRepliedTo)).then_some(EventError::TimedOut)
+    });
+    let original = |rig: &mut Rig| rig.source.original(by_number(1), ADDRESS, soon());
+    for _ in 0..2 {
+        assert!(original(&mut rig).is_err());
+        rig.source.skipped.fetch_add(15 * 60, Ordering::SeqCst);
+    }
+    let found = original(&mut rig).unwrap().unwrap();
+    assert_eq!(found.replied_to, None);
+    assert!(found.headers.is_some());
+    assert_eq!(rig.one(1).unwrap().body.as_deref(), Some("Text"));
+    assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
+}
+
+#[test]
+fn ten_slow_mails_in_a_row_keep_everybody_waiting_for_half_an_hour_at_most() {
+    let mut rig = rig((1..=10).map(|number| letter("a", number, 10)).collect());
+    rig.hook(|event, _| matches!(event, Event::Fact(..)).then_some(EventError::TimedOut));
+    let mut minutes = 0;
+    while !rig.newest(20).is_ok_and(|page| page.looked_at() == 10) {
+        rig.source.skipped.fetch_add(60, Ordering::SeqCst);
+        minutes += 1;
+        assert!(minutes < 24 * 60, "the pauses don't end");
+    }
+    // For each mail one minute, and two after its second silence.
+    assert_eq!(minutes, 30);
+}
+
+/// Nothing is asked about a mail that isn't there, so an error would tell that this
+/// one is.
+#[test]
+fn no_error_of_the_question_who_a_mail_is_for_tells_that_the_mail_exists() {
+    let mut letters = hidden().to_vec();
+    letters.push(letter("a", 1, 10));
+    for letter in letters {
+        for error in [
+            Some(EventError::NotRunning),
+            Some(EventError::Restarted),
+            Some(EventError::Os(-1743)),
+            Some(EventError::Os(-609)),
+            // The lists of the inboxes used up the time.
+            None,
+        ] {
+            let mut rig = rig(vec![letter.clone()]);
+            let deadline = match error {
+                Some(_) => soon(),
+                None => Instant::now() + Duration::from_secs(4),
+            };
+            let mut lists = 0;
+            rig.hook(move |event, _| {
+                lists += u32::from(*event == Event::Inboxes);
+                if error.is_none() && *event == Event::Inboxes && lists == 2 {
+                    let end = deadline - ANSWER_RESERVE - Duration::from_millis(200);
+                    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+                }
+                error.filter(|_| matches!(event, Event::Fact(..)))
+            });
+            let found = rig.source.one(by_number(1), ADDRESS, deadline);
+            assert_eq!(found.err(), Some(ReadError::NotFound), "{error:?}");
+        }
+    }
+}
+
+/// The pauses go on growing: only a question without an error shows that Mail
+/// answers again.
+#[test]
+fn an_error_that_is_told_as_a_missing_mail_does_not_shorten_the_next_pause() {
+    let mut rig = rig(vec![letter("a", 1, 10)]);
+    let silent = |rig: &Rig| {
+        rig.hook(|event, _| (*event == numbered("a")).then_some(EventError::TimedOut));
+    };
+    silent(&rig);
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    rig.source.pause.end_now();
+    rig.hook(|event, _| matches!(event, Event::Fact(..)).then_some(EventError::Os(-1743)));
+    let found = rig.source.one(by_number(1), ADDRESS, soon());
+    assert_eq!(found.err(), Some(ReadError::NotFound));
+    silent(&rig);
+    assert_eq!(rig.newest(9).err(), Some(TIMED_OUT));
+    // The second pause lasts two minutes.
+    rig.hook(|_, _| None);
+    rig.source.skipped.fetch_add(90, Ordering::SeqCst);
+    assert_eq!(rig.newest(9).err(), Some(SourceError::Deadline));
+    rig.source.skipped.fetch_add(30, Ordering::SeqCst);
     assert_eq!(numbers(&rig.newest(9).unwrap()), [Some(1)]);
 }

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::mail_restart::{
     self,
-    tests::{wanted, Act, Desk, OnQuit, Seen},
+    tests::{started_long_ago, wanted, Act, Desk, OnQuit, Seen},
     Ended, MailRestarts, Unmet,
 };
 
@@ -59,6 +59,7 @@ impl Office {
             tokio::runtime::Handle::current(),
         );
         restarts(&f).connect(Arc::<Desk>::clone(&desk), journal);
+        started_long_ago(restarts(&f));
         Self { f, fake, desk }
     }
 
@@ -507,8 +508,12 @@ async fn an_automation_gets_its_answer_in_time_and_mail_comes_back_after_it() {
 
 #[tokio::test]
 async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
-    let office =
-        Office::allowed(Fake::default(), |seen| seen.on_quit = OnQuit::Refuses(None)).await;
+    let office = Office::allowed(Fake::default(), |seen| {
+        seen.on_quit = OnQuit::Refuses(None);
+        // Somebody comes back, so that the wait for Mail's end is over within the hour.
+        seen.input_at = Some(Duration::from_secs(1));
+    })
+    .await;
     assert_eq!(send(&office.f, SEND).await, restart_needed());
     assert_eq!(office.until_over().await[0]["outcome"], "not_quit");
     // The next email doesn't try it again.
@@ -523,6 +528,77 @@ async fn a_mail_that_did_not_quit_or_come_back_is_said_and_nothing_is_made() {
     );
     assert!(!office.made());
     assert_eq!(office.until_over().await[0]["outcome"], "reopened_late");
+}
+
+/// An email that Mail has just taken isn't in its outbox yet.
+#[tokio::test]
+async fn mail_is_left_open_for_fifteen_seconds_after_it_has_taken_an_email() {
+    for (first, waits) in [
+        (None, true),
+        (Some(Change::Unconfirmed), true),
+        (Some(Change::LostReply), true),
+        // The time for an answer is over.
+        (Some(Change::TimedOut), true),
+        // These never reached Mail.
+        (Some(Change::Permission), false),
+        (Some(Change::NotRunning), false),
+        (Some(Change::Build), false),
+    ] {
+        let mut fake = Fake::default();
+        let sends = AtomicUsize::new(0);
+        fake.hook = Some(Arc::new(move |step| {
+            let is_first = step == Send && sends.fetch_add(1, Ordering::SeqCst) == 0;
+            first.filter(|_| is_first)
+        }));
+        let office = Office::allowed(fake, |_| {}).await;
+        office.fake.blocks(&[20]);
+        let mut outgoing = begin(&office.f, CHANNEL, "send", "first").await;
+        receive(&mut outgoing).await;
+        assert_eq!(office.desk.asked_to_quit(), 0);
+
+        office.fake.blocks(&[48]);
+        let mut outgoing = begin(&office.f, CHANNEL, "send", "second").await;
+        let reply = receive(&mut outgoing).await.1;
+        assert_sent_after_restart(&reply);
+        // The clock of the simulated computer began with the first email.
+        let asked_at = office.until_over().await[0]["asked_at_ms"].as_u64();
+        let after = asked_at.unwrap() - 1_800_000_000_000;
+        let expected = if waits { 15_000..15_200 } else { 0..100 };
+        assert!(expected.contains(&after), "{after} ms, {waits}");
+    }
+}
+
+/// Seven seconds of an automation's time are over, and the rest isn't enough. So
+/// for this call Mail can't be restarted now.
+#[tokio::test(start_paused = true)]
+async fn an_automation_with_too_little_time_does_not_wait_for_an_earlier_email() {
+    let (looks, mut looked) = tokio::sync::mpsc::unbounded_channel();
+    let (go, gate) = std::sync::mpsc::channel::<()>();
+    let (gate, calls) = (Mutex::new(gate), AtomicUsize::new(0));
+    let mut fake = Fake::default();
+    fake.hook = Some(Arc::new(move |step| {
+        // The first question of the second call.
+        if step == Accounts && calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            looks.send(()).unwrap();
+            gate.lock().unwrap().recv_timeout(HANG_GUARD).unwrap();
+        }
+        None
+    }));
+    let office = Office::allowed(fake, |_| {}).await;
+    let flow = CHANNEL + 1;
+    let capability = ABILITY_USE_CAPABILITY;
+    let f = &office.f;
+    f.bind(flow, "commands-flow", true, Some(AGENT), true, capability);
+    office.fake.blocks(&[20]);
+    assert_eq!(send(f, SEND).await["result"]["status"], "sent");
+    office.fake.blocks(&[48]);
+    let mut outgoing = begin(f, flow, "send", "flow-key").await;
+    looked.recv().await.unwrap();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    go.send(()).unwrap();
+    assert_eq!(receive(&mut outgoing).await.1, restart_needed());
+    assert_eq!(office.desk.asked_to_quit(), 0);
+    assert!(restarts(f).running().is_none());
 }
 
 /// Mail is only at its limit again when the call has its turn to make the email.
