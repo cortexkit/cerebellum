@@ -441,6 +441,26 @@ mod wire {
         }
     }
 
+    #[test]
+    fn a_refusal_names_the_program_as_macos_lists_it() {
+        let home = "/Users/ada/.local/share/cortexkit";
+        for (program, name) in [
+            (
+                "apps/cerebellum/Browser and Computer Use.app/Contents/MacOS/ck-cerebellum",
+                "Browser and Computer Use",
+            ),
+            ("bin/ck-cerebellum", "ck-cerebellum"),
+            ("Contents/MacOS/ck-cerebellum", "ck-cerebellum"),
+            ("Tools.app/ck-cerebellum", "ck-cerebellum"),
+        ] {
+            let program = std::path::PathBuf::from(format!("{home}/{program}"));
+            assert_eq!(
+                crate::computer_capability::permissions::listed_name(&program),
+                name
+            );
+        }
+    }
+
     #[tokio::test]
     async fn permission_missing_type_is_refused_before_lookup_or_consent() {
         assert_refuses(
