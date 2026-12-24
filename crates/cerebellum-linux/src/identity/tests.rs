@@ -525,6 +525,8 @@ fn verified_basename_blocks_proxy_interpreter_and_operator_images() {
         "/usr/bin/python3.12",
         "/lib64/ld-linux-x86-64.so.2",
         "/usr/lib/electron1/helper",
+        "/usr/lib/wine/wine64-preloader",
+        "/usr/local/bin/bun",
     ] {
         assert_eq!(check_basename(Path::new(path)), Err(InterpreterHostedImage));
     }

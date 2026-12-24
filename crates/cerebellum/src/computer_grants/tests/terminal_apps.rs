@@ -106,6 +106,35 @@ fn a_terminals_card_offers_no_lasting_choice() {
     );
 }
 
+/// The signature of a runtime is the same for every app that runs in it, so a
+/// lasting yes would cover them all.
+#[test]
+fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
+    let grants = grants();
+    let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
+    for runtime in [
+        "com.apple.python3",
+        "org.python.python",
+        "net.java.openjdk.java",
+    ] {
+        let need = need(runtime);
+        let offered = offered(&grants, &caller, &need);
+        assert_eq!(
+            offered,
+            [ALLOW_30M, COMPUTER_30M, COMPUTER_ALWAYS, DENY],
+            "{runtime}"
+        );
+        // The setting for signed apps gives a lasting yes without asking.
+        assert!(grants.grant_signed_app(&caller, &need).is_none());
+        let card = question_body(&need, &offered, false, None);
+        assert_eq!(
+            card["params"]["options"][0]["detail"],
+            "Different apps can run in this program"
+        );
+    }
+    assert!(grants.grant_signed_app(&caller, &need(EDITOR)).is_some());
+}
+
 #[tokio::test]
 async fn a_terminals_card_never_replaces_a_lasting_yes_for_the_whole_computer() {
     let (grants, _) = saved(vec![row("whole", GrantSubject::WholeComputer, false)]);

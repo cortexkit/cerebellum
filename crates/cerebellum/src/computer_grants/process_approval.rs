@@ -24,7 +24,6 @@ use std::time::Duration;
 pub(super) const ALLOW_RUNNING_APP: &str = "allow_running_app";
 pub(super) const LABEL: &str = "Allow until the app closes";
 pub(super) const WARNING: &str = "Other programs can change this app's files";
-pub(super) const SHARED_RUNTIME_WARNING: &str = "Different apps can run in this program";
 
 /// Why an approval counts only for the running process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,7 +40,7 @@ impl ProcessApprovalReason {
     pub(super) fn warning(self) -> &'static str {
         match self {
             Self::FilesCanChange => WARNING,
-            Self::SharedRuntime => SHARED_RUNTIME_WARNING,
+            Self::SharedRuntime => super::shared_runtimes::WARNING,
         }
     }
 }

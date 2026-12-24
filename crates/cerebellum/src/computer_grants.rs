@@ -719,6 +719,16 @@ impl GrantNeed {
         }
     }
 
+    /// Whether this is about a program that different apps run in.
+    fn is_shared_runtime(&self) -> bool {
+        match self {
+            Self::App {
+                bundle_identity, ..
+            } => shared_runtimes::names_shared_runtime(bundle_identity),
+            Self::Takeover => false,
+        }
+    }
+
     fn grant_kind(&self) -> &'static str {
         match self {
             Self::App { .. } => "app",
@@ -1483,7 +1493,8 @@ impl ComputerGrants {
     /// All five must hold: a daemon-attested identity to key the record by, a
     /// machine identity to bind it to, a store that was read, so that writing
     /// does not overwrite one that could not be, an app identity that
-    /// lasts beyond this one build, and an app that isn't a terminal.
+    /// lasts beyond this one build, and an app that is neither a terminal nor a
+    /// program that different apps run in.
     fn offers_always(
         &self,
         caller: &GrantCaller,
@@ -1498,6 +1509,7 @@ impl ComputerGrants {
             && self.machine_uuid.is_some()
             && identity.is_some_and(AppIdentity::names_a_lasting_signer)
             && !need.is_terminal()
+            && !need.is_shared_runtime()
     }
 
     /// Used by flow installation to predict whether an app action would ask.
@@ -3360,6 +3372,7 @@ pub use cards::AppProvenance;
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]
 pub use process_approval::ProcessApprovalReason;
+mod shared_runtimes;
 pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]
 mod timed_takeover;

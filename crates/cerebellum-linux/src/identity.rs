@@ -655,6 +655,12 @@ pub fn basename_kind(path: &Path) -> BasenameKind {
             | "qmlscene"
             | "R"
             | "Rscript"
+            | "bun"
+            | "deno"
+            | "wine"
+            | "wine64"
+            | "wine-preloader"
+            | "wine64-preloader"
     ) || prefix(&[
         "python", "perl", "ruby", "gjs", "ld-linux", "electron", "lua", "tclsh", "wish", "php",
         "guile",

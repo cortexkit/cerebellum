@@ -68,7 +68,7 @@ These refuse whatever the person approved. Don't look for another way in.
 
 - Password and payment fields: `secure_field_refused`.
 - Session-ending chords (lock, log out, force quit, empty trash and the like): `chord_blocked`.
-- The person's operator apps, where they confirm your actions: the CortexKit desktop app (Alfonso), and iPhone Mirroring on macOS. They refuse with `authorization_denied` and `reason: "operator_app_blocked"`.
+- The person's operator apps, where they confirm your actions: the CortexKit desktop app (Alfonso), iPhone Mirroring on macOS and Phone Link on Windows. They refuse with `authorization_denied` and `reason: "operator_app_blocked"`.
 - Never act on password, payment or system permission screens, even where nothing refuses: a form drawn without accessible fields isn't detected.
 
 ### Waiting for the person
