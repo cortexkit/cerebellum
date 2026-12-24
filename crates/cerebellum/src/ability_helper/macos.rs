@@ -1,4 +1,4 @@
-use super::{helper_directory, helper_identifier, Channel, HelperFuture, Launcher, Process};
+use super::{helper_directory, helper_requirement, Channel, HelperFuture, Launcher, Process};
 use crate::ability_source::UnitKind;
 use cerebellum_macos::{
     code_satisfies_requirement, current_process_leaf_sha1, process_executable_path,
@@ -46,8 +46,8 @@ impl AbilityHelperLauncher {
         }
         let leaf = current_process_leaf_sha1(SIGNING_LIMIT).map_err(launch_error)?;
         let mut requirement = format!(
-            "identifier \"{}\" and anchor apple generic and certificate leaf = H\"",
-            helper_identifier(kind)
+            "{} and anchor apple generic and certificate leaf = H\"",
+            helper_requirement(kind)
         );
         for byte in leaf {
             write!(requirement, "{byte:02x}").expect("writing to String cannot fail");

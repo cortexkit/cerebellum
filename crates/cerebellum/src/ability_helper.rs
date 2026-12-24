@@ -24,11 +24,13 @@ pub use cerebellum_ability::helper_server::{
 };
 
 // The macOS launcher module is also compiled into a standalone signing test
-// binary, which mounts these two path functions beside it the same way.
+// binary, which mounts these path functions beside it the same way.
 mod paths;
 #[cfg(any(target_os = "macos", test))]
 use paths::helper_directory;
 use paths::helper_identifier;
+#[cfg(target_os = "macos")]
+use paths::helper_requirement;
 
 /// Where one helper's executable belongs, given the module's own.
 #[cfg(any(all(target_os = "macos", macos_ability_readers_reviewed), test))]

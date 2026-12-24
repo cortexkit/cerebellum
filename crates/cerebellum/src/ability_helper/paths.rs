@@ -51,6 +51,15 @@ fn helper_app(kind: UnitKind) -> &'static str {
     }
 }
 
+/// A helper by the names it can be signed with: its own as a plain program, and
+/// that of its app when a release packs it as one.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn helper_requirement(kind: UnitKind) -> String {
+    let name = helper_identifier(kind);
+    let app = name.trim_start_matches("ck-");
+    format!("(identifier \"{name}\" or identifier \"io.cortexkit.{app}\")")
+}
+
 pub(super) fn helper_identifier(kind: UnitKind) -> &'static str {
     match kind {
         UnitKind::Pim => "ck-cerebellum-pim",
@@ -78,6 +87,18 @@ mod tests {
                 Some(apps.join(app).join("Contents/MacOS"))
             );
         }
+    }
+
+    #[test]
+    fn a_helper_is_known_as_a_program_and_as_an_app() {
+        assert_eq!(
+            helper_requirement(UnitKind::Pim),
+            "(identifier \"ck-cerebellum-pim\" or identifier \"io.cortexkit.cerebellum-pim\")"
+        );
+        assert_eq!(
+            helper_requirement(UnitKind::Fda),
+            "(identifier \"ck-cerebellum-fda\" or identifier \"io.cortexkit.cerebellum-fda\")"
+        );
     }
 
     #[test]
