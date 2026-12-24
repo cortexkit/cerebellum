@@ -982,6 +982,9 @@ mod tests {
         }
     }
     impl crate::cingulate_client::route::CingulateRoute for GatedRoute {
+        fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
+            self.inner.features()
+        }
         fn call<'a>(
             &'a mut self,
             method: &'a str,

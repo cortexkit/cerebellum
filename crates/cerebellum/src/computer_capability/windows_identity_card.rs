@@ -137,7 +137,9 @@ pub(crate) fn program_provenance(
         // The approval holds for this program from this publisher wherever it
         // runs. When other programs can change its files, or many apps share it,
         // the approval holds only for the running process.
-        Principal::Signed { program, .. } if !files_can_change && !shared_runtime(principal) => {
+        Principal::Signed { program, .. }
+            if !files_can_change && !shared_runtime(principal, None) =>
+        {
             fact(program, MAX_APP_IDENTIFIER_BYTES - ANY_SIGNED_PROGRAM.len())
                 .map(|program| format!("{ANY_SIGNED_PROGRAM}{program}"))
         }

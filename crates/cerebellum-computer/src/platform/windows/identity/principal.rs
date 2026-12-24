@@ -301,15 +301,26 @@ pub fn signed_script_host(principal: &Principal) -> bool {
     else {
         return false;
     };
-    organization.eq_ignore_ascii_case("Microsoft Corporation")
-        && SYSTEM_SCRIPT_HOSTS
-            .iter()
-            .chain(&["pwsh.exe", "pwsh.dll"])
-            .any(|host| program.eq_ignore_ascii_case(host))
+    organization.eq_ignore_ascii_case("Microsoft Corporation") && names_script_host(program)
 }
 
-/// Programs that run other programs' code, by the original file name of a
-/// signed program or the file name of an unsigned one. Signer, name and bytes
+/// Whether an unsigned program states the original file name of a script host.
+/// A copy of `cmd.exe` with one changed byte has lost Microsoft's signature but
+/// still states that name. The name of the file alone says nothing: another
+/// publisher's unsigned `cmd.exe` is an ordinary program.
+pub fn unsigned_script_host(principal: &Principal, original: Option<&str>) -> bool {
+    matches!(principal, Principal::Unsigned { .. }) && original.is_some_and(names_script_host)
+}
+
+fn names_script_host(original: &str) -> bool {
+    SYSTEM_SCRIPT_HOSTS
+        .iter()
+        .chain(&["pwsh.exe", "pwsh.dll"])
+        .any(|host| original.eq_ignore_ascii_case(host))
+}
+
+/// Programs that run other programs' code, by the original file name that a
+/// program states, or the file name of an unsigned one. Signer, name and bytes
 /// are the same whichever app runs in such a program, so they can't say which
 /// app the person approved.
 const SHARED_RUNTIMES: &[&str] = &[
@@ -328,9 +339,14 @@ const SHARED_RUNTIMES: &[&str] = &[
     "electron.exe",
     "ruby.exe",
     "rubyw.exe",
-    "perl.exe",
     "wperl.exe",
     "msedgewebview2.exe",
+    // The 64-bit edition states the first name, too.
+    "AutoIt3.exe",
+    "AutoIt3_x64.exe",
+    "php-win.exe",
+    // Shows the windows of every app in the Windows Subsystem for Linux.
+    "msrdc.exe",
 ];
 
 /// Whether `text` starts with `prefix`, without regard to ASCII case.
@@ -340,29 +356,50 @@ fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
 }
 
 /// Whether `principal` is a runtime that many apps share: one of
-/// [`SHARED_RUNTIMES`], any edition of AutoHotkey, or Python from the
-/// Microsoft Store. An approval of one app would cover every other app that
-/// runs in it, so an approval counts only for the running process and ends
-/// with it.
-pub fn shared_runtime(principal: &Principal) -> bool {
+/// [`SHARED_RUNTIMES`], any edition of AutoHotkey, of Perl, of Tk's `wish.exe` or of
+/// PyPy, or Python from the Microsoft Store. An approval of one app would cover every
+/// other app that runs in it, so an approval counts only for the running process
+/// and ends with it.
+///
+/// `original` is the original file name that the program states, if it's known.
+/// An unsigned program can state any name, so its own only adds to what its
+/// file name says.
+pub fn shared_runtime(principal: &Principal, original: Option<&str>) -> bool {
     match principal {
-        Principal::Signed { program, .. }
-        | Principal::Unsigned {
-            image_name: program,
-            ..
-        } => {
-            SHARED_RUNTIMES
-                .iter()
-                .any(|runtime| program.eq_ignore_ascii_case(runtime))
-                || (starts_with_ignore_case(program, "AutoHotkey")
-                    && program
-                        .rsplit_once('.')
-                        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("exe")))
+        Principal::Signed { program, .. } => names_shared_runtime(program),
+        Principal::Unsigned { image_name, .. } => {
+            names_shared_runtime(image_name) || original.is_some_and(names_shared_runtime)
         }
         Principal::Packaged { family, .. } => {
             starts_with_ignore_case(family, "PythonSoftwareFoundation.Python.")
         }
     }
+}
+
+fn names_shared_runtime(program: &str) -> bool {
+    let stem = program
+        .rsplit_once('.')
+        .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+        .map(|(stem, _)| stem);
+    SHARED_RUNTIMES
+        .iter()
+        .any(|runtime| program.eq_ignore_ascii_case(runtime))
+        || stem.is_some_and(|stem| {
+            starts_with_ignore_case(stem, "AutoHotkey")
+                || names_edition(stem, "perl", &[])
+                || names_edition(stem, "wish", &['t', 's', 'g'])
+                || names_edition(stem, "pypy", &['w'])
+        })
+}
+
+/// Whether `stem` is `name`, or `name` with a version and the letters for the
+/// ways to build it, as in `wish86t` and `pypy3.12w`.
+fn names_edition(stem: &str, name: &str, builds: &[char]) -> bool {
+    starts_with_ignore_case(stem, name)
+        && stem[name.len()..]
+            .trim_start_matches(|part: char| part.is_ascii_digit() || part == '.')
+            .chars()
+            .all(|letter| builds.contains(&letter.to_ascii_lowercase()))
 }
 
 const PUBLISHER_LINE: &str = "\npublisher=";
@@ -503,6 +540,46 @@ mod tests {
         }));
     }
 
+    fn unsigned(image_name: &str) -> Principal {
+        Principal::Unsigned {
+            sha256: [0; 32],
+            image_name: image_name.into(),
+        }
+    }
+
+    #[test]
+    fn an_unsigned_script_host_is_known_by_the_original_name_it_states() {
+        let renamed = unsigned("tool.exe");
+        for original in ["Cmd.Exe", "PowerShell.EXE", "pwsh.dll"] {
+            assert!(unsigned_script_host(&renamed, Some(original)), "{original}");
+            // A signer of its own makes it that publisher's program.
+            assert!(!unsigned_script_host(
+                &signed("Contoso", original),
+                Some(original)
+            ));
+        }
+        for original in [None, Some("tool.exe")] {
+            for name in ["tool.exe", "cmd.exe"] {
+                assert!(!unsigned_script_host(&unsigned(name), original), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unsigned_runtime_is_known_by_its_file_name_or_the_name_it_states() {
+        for original in ["perl.exe", "Node.exe", "wish86t.exe", "AutoHotkey64.exe"] {
+            assert!(
+                shared_runtime(&unsigned("editor.exe"), Some(original)),
+                "{original}"
+            );
+        }
+        // A name it states never makes a runtime an ordinary app.
+        assert!(shared_runtime(&unsigned("perl.exe"), Some("editor.exe")));
+        assert!(shared_runtime(&unsigned("perl.exe"), None));
+        assert!(!shared_runtime(&unsigned("editor.exe"), Some("editor.exe")));
+        assert!(!shared_runtime(&unsigned("editor.exe"), None));
+    }
+
     #[test]
     fn a_runtime_that_many_apps_share_is_known_by_its_signed_name() {
         for program in SHARED_RUNTIMES.iter().chain(&[
@@ -510,17 +587,42 @@ mod tests {
             "AutoHotkey.exe",
             "autohotkey64.exe",
             "AutoHotkeyU64.exe",
+            "perl.exe",
+            "perl5.44.0.exe",
+            "wish.exe",
+            "wish86t.exe",
+            "WISH90.exe",
+            "pypy.exe",
+            "pypyw.exe",
+            "pypy3.exe",
+            "pypy3.12w.exe",
         ]) {
-            assert!(shared_runtime(&signed("Contoso", program)), "{program}");
+            assert!(
+                shared_runtime(&signed("Contoso", program), None),
+                "{program}"
+            );
             // Git for Windows comes with an unsigned perl.exe.
             let unsigned = Principal::Unsigned {
                 sha256: [0; 32],
                 image_name: (*program).into(),
             };
-            assert!(shared_runtime(&unsigned), "{program}");
+            assert!(shared_runtime(&unsigned, None), "{program}");
         }
-        for program in ["javaws.exe", "AutoHotkey.dll", "code.exe", "é.exe", "py"] {
-            assert!(!shared_runtime(&signed("Contoso", program)), "{program}");
+        for program in [
+            "javaws.exe",
+            "AutoHotkey.dll",
+            "code.exe",
+            "é.exe",
+            "py",
+            "wishlist.exe",
+            "wish86x.exe",
+            "wish86t.dll",
+            "AutoIt3Help.exe",
+        ] {
+            assert!(
+                !shared_runtime(&signed("Contoso", program), None),
+                "{program}"
+            );
         }
         for (family, shared) in [
             ("PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0", true),
@@ -534,7 +636,7 @@ mod tests {
                 family: family.into(),
                 application: "Python".into(),
             };
-            assert_eq!(shared_runtime(&package), shared, "{family}");
+            assert_eq!(shared_runtime(&package, None), shared, "{family}");
         }
     }
 

@@ -34,10 +34,6 @@ struct Applying {
     time: AnswerTime,
     /// The elapsed clock's reading, in milliseconds, when this computer
     /// accepted the answer. `None` when the record doesn't vouch for one.
-    #[cfg_attr(
-        not(any(windows, test)),
-        expect(dead_code, reason = "only Windows keeps 30-minute approvals in memory")
-    )]
     uptime_ms: Option<u64>,
 }
 
@@ -86,7 +82,6 @@ pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
 /// In a drain the elapsed reading of the answer decides, so that setting the
 /// wall clock can't lengthen the approval. An answer without one is placed by
 /// its wall time, as for a grant with a wall expiry.
-#[cfg(any(windows, test))]
 pub(crate) fn thirty_minutes_left(uptime_ms: u64, now_ms: u64) -> Option<u64> {
     let answered = APPLYING
         .with(Cell::get)

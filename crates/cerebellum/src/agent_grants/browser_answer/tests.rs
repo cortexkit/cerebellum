@@ -89,8 +89,9 @@ fn prior(row: &AgentGrant, observed_at_ms: u64) -> BrowserAnswerAdmission<'_> {
 
 #[test]
 fn a_store_without_the_service_clock_refuses_timed_website_answers() {
-    let store =
-        AgentGrants::in_memory(Some(MACHINE.into())).with_clock(Arc::new(ManualWallClock::at(T)));
+    let store = AgentGrants::in_memory(Some(MACHINE.into()))
+        .with_clock(Arc::new(ManualWallClock::at(T)))
+        .without_lease_clock();
     let observed = store.observe_website_time();
     let settled = store.observe_website_time();
     assert_eq!(settled.wall_ms, T);
@@ -220,7 +221,7 @@ fn unrelated_authorizations_do_not_sample_the_website_clock() {
 }
 
 #[test]
-fn restart_drops_timed_website_rows_but_keeps_always_and_app_rows() {
+fn restart_drops_every_timed_row_but_keeps_always_rows() {
     let storage = Arc::new(CountedStorage::default());
     let store = open(&storage);
     let mut temporary = row(SITE, "el-site");
@@ -250,24 +251,16 @@ fn restart_drops_timed_website_rows_but_keeps_always_and_app_rows() {
     let mut app = row(OTHER, "el-app");
     app.subject = GrantSubject::App("com.example.Editor".into());
     app.browser_target = None;
+    app.granted_at_ms = T;
     app.expires_at_ms = Some(T + THIRTY_MINUTES_MS);
-    store.upsert(app, T).unwrap();
+    store.seed_grant(app, T).unwrap();
     assert_eq!(store.live_rows(None, T).unwrap().len(), 4);
     drop(store);
 
     let restarted = open(&storage);
     let rows = restarted.live_rows(None, T + 1).unwrap();
-    assert_eq!(
-        rows.len(),
-        2,
-        "temporary website permission survived restart"
-    );
-    assert!(rows
-        .iter()
-        .any(|row| row.card_ref.as_deref() == Some("el-always")));
-    assert!(rows
-        .iter()
-        .any(|row| row.card_ref.as_deref() == Some("el-app")));
+    assert_eq!(rows.len(), 1, "a temporary permission survived restart");
+    assert_eq!(rows[0].card_ref.as_deref(), Some("el-always"));
     assert_eq!(
         storage.saves.load(Ordering::Relaxed),
         4,

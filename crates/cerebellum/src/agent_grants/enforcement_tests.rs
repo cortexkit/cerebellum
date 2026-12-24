@@ -60,6 +60,26 @@ fn app() -> GrantDemand {
     }
 }
 
+/// A launch asks this at its last step, after the full check.
+#[test]
+fn the_last_check_before_a_launch_sees_the_elapsed_end_of_a_yes_for_an_app() {
+    let (store, _) = store();
+    let uptime = TestWebsiteClock::new();
+    let store = Arc::new(
+        Arc::into_inner(store)
+            .unwrap()
+            .with_lease_clock(uptime.clone()),
+    );
+    let subject = GrantSubject::App("com.example.Editor".into());
+    store.seed_grant(row(head(), subject, None), 100).unwrap();
+    let uses = [store.authorize(&head(), app()).unwrap()];
+    let proven = [uses[0].prove_for_launch().ok().unwrap()];
+    uptime.advance_ms(30 * 60 * 1000 - 1);
+    assert!(GrantUse::proven_rows_unexpired(&uses, &proven));
+    uptime.advance_ms(1);
+    assert!(!GrantUse::proven_rows_unexpired(&uses, &proven));
+}
+
 #[test]
 fn worker_scope_ref_never_lends_authority_to_another_holder_even_after_restart() {
     let backing = Arc::new(InMemoryAgentGrantStorage::default());
@@ -75,7 +95,7 @@ fn worker_scope_ref_never_lends_authority_to_another_holder_even_after_restart()
             .with_clock(clock.clone()),
     );
     store
-        .upsert(
+        .seed_grant(
             row(worker("same-ref"), GrantSubject::WholeComputer, None),
             100,
         )
@@ -90,9 +110,12 @@ fn worker_scope_ref_never_lends_authority_to_another_holder_even_after_restart()
         }
     };
     check(&store);
-    check(&Arc::new(
-        AgentGrants::open(backing, &Empty, Some("machine".into())).with_clock(clock),
-    ));
+    // A worker's row always ends by itself, so after a restart nobody has it.
+    let restarted =
+        Arc::new(AgentGrants::open(backing, &Empty, Some("machine".into())).with_clock(clock));
+    for holder in [worker("same-ref"), head(), worker("another-ref")] {
+        assert!(restarted.authorize(&holder, app()).is_none(), "{holder:?}");
+    }
 }
 
 #[test]
@@ -227,11 +250,11 @@ async fn browser_commit_rechecks_revocation_expiry_tier_and_hazards_of_the_same_
             }
             "tier" => {
                 initial.max_level = 2;
-                assert_eq!(store.upsert(initial, 100).unwrap(), id);
+                assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
             }
             "hazard" => {
                 initial.hazards.clear();
-                assert_eq!(store.upsert(initial, 100).unwrap(), id);
+                assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
             }
             _ => unreachable!(),
         }
@@ -280,7 +303,7 @@ fn all_sites_never_covers_private_origins_or_sensitive_hazards_and_unsigned_apps
     }
     let mut unsigned = row(head(), GrantSubject::App("com.example.Editor".into()), None);
     unsigned.designated_requirement = None;
-    store.upsert(unsigned, 100).unwrap();
+    store.seed_grant(unsigned, 100).unwrap();
     assert!(store.authorize(&head(), app()).is_none());
 }
 
@@ -288,7 +311,7 @@ fn all_sites_never_covers_private_origins_or_sensitive_hazards_and_unsigned_apps
 async fn takeover_cancels_at_its_wall_clock_expiry_and_nothing_commits_afterwards() {
     let (store, clock) = store();
     let id = store
-        .upsert(row(head(), GrantSubject::WholeComputer, None), 100)
+        .seed_grant(row(head(), GrantSubject::WholeComputer, None), 100)
         .unwrap();
     let used = store.authorize(&head(), GrantDemand::Takeover).unwrap();
     let cancel = crate::CancelHandle::pending();
@@ -327,10 +350,10 @@ async fn revoking_the_selected_row_stops_inflight_work_but_revoking_a_covering_r
     for change in ["selected", "other", "replacement"] {
         let (store, _) = store();
         let whole = store
-            .upsert(row(head(), GrantSubject::WholeComputer, None), 100)
+            .seed_grant(row(head(), GrantSubject::WholeComputer, None), 100)
             .unwrap();
         let selected = store
-            .upsert(
+            .seed_grant(
                 row(head(), GrantSubject::App("com.example.Editor".into()), None),
                 100,
             )
@@ -361,7 +384,7 @@ async fn revoking_the_selected_row_stops_inflight_work_but_revoking_a_covering_r
             "replacement" => {
                 let mut changed = row(head(), GrantSubject::App("com.example.Editor".into()), None);
                 changed.designated_requirement = Some("another signer".into());
-                assert_eq!(store.upsert(changed, 100).unwrap(), selected);
+                assert_eq!(store.seed_grant(changed, 100).unwrap(), selected);
             }
             _ => unreachable!(),
         }
@@ -386,10 +409,10 @@ async fn revoking_the_selected_row_stops_inflight_work_but_revoking_a_covering_r
 fn app_signature_and_target_are_rechecked_on_every_commit() {
     let (store, _) = store();
     let mut initial = row(head(), GrantSubject::App("com.example.Editor".into()), None);
-    let id = store.upsert(initial.clone(), 100).unwrap();
+    let id = store.seed_grant(initial.clone(), 100).unwrap();
     let used = store.authorize(&head(), app()).unwrap();
     initial.designated_requirement = Some("another signer".into());
-    assert_eq!(store.upsert(initial, 100).unwrap(), id);
+    assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
     assert!(!used.is_live());
     assert!(store.authorize(&head(), app()).is_none());
     assert!(
@@ -402,7 +425,7 @@ fn app_signature_and_target_are_rechecked_on_every_commit() {
 async fn native_mutation_gate_rechecks_same_id_before_async_cancel_can_run() {
     let (store, _) = store();
     let mut initial = row(head(), GrantSubject::App("com.example.Editor".into()), None);
-    let id = store.upsert(initial.clone(), 100).unwrap();
+    let id = store.seed_grant(initial.clone(), 100).unwrap();
     let used = store.authorize(&head(), app()).unwrap();
     let request = subc_protocol::Frame::build(
         subc_protocol::FrameType::Request,
@@ -421,7 +444,7 @@ async fn native_mutation_gate_rechecks_same_id_before_async_cancel_can_run() {
                 crate::grant_enforcement::track(&used);
                 assert!(terminal.gate.begin_mutation());
                 initial.designated_requirement = Some("another signer".into());
-                assert_eq!(store.upsert(initial, 100).unwrap(), id);
+                assert_eq!(store.seed_grant(initial, 100).unwrap(), id);
                 assert!(!terminal.gate.begin_mutation());
                 assert!(terminal.gate.stopped());
             }),
