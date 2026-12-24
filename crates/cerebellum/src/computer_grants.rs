@@ -1632,8 +1632,12 @@ impl ComputerGrants {
                     .agent_grants
                     .live_rows(Some(&caller.agent_project_id), self.agent_grants.now_ms())
                     .unwrap_or_default();
+                // An old lasting yes for such an app counts for nothing. It
+                // doesn't mean that the app's signature has changed.
+                let never_lasting = need.is_terminal() || need.is_shared_runtime();
                 for row in rows.iter().filter(|row| {
                     caller.holder.as_ref() == Some(&row.holder)
+                        && (row.expires_at_ms.is_some() || !never_lasting)
                         && self.agent_grants.reusable(row)
                         && row.subject
                             == crate::agent_grants::GrantSubject::App(bundle_identity.clone())
