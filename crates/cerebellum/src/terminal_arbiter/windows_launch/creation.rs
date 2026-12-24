@@ -2,6 +2,7 @@
 
 use super::{resume_admitted, LaunchPermit};
 use crate::{
+    agent_grants::GrantLapse,
     grant_enforcement::{LaunchGrantWitness, LaunchProof},
     CancelHandle, TerminalArbiter,
 };
@@ -21,6 +22,19 @@ pub(crate) enum CreateError {
     Failed,
     Stopped,
     TimedOut,
+    /// Nobody stopped the launch, but the program couldn't be confirmed to be
+    /// the approved one. An agent that read this as a cancellation would
+    /// believe that the person had stopped it.
+    ProgramUnconfirmed,
+}
+
+impl From<GrantLapse> for CreateError {
+    fn from(lapse: GrantLapse) -> Self {
+        match lapse {
+            GrantLapse::Ended => Self::Stopped,
+            GrantLapse::ProgramUnconfirmed => Self::ProgramUnconfirmed,
+        }
+    }
 }
 
 pub(crate) struct DaemonCreation {
@@ -177,16 +191,16 @@ impl DaemonCreation {
             .as_ref()
             .is_some_and(|(terminal, permit)| !terminal.daemon_creation_pending(*permit))
         {
-            None
+            Err(CreateError::Stopped)
         } else {
-            self.grants.prove()
+            self.grants.prove().map_err(CreateError::from)
         };
-        let Some(proof) = proof else {
-            self.latch.stop();
-            return Err(CreateError::Stopped);
-        };
+        // First, because the proof also fails when its readings run out of
+        // time, or when the call was stopped while they ran.
         self.check_time_and_stop(deadline)?;
-        Ok(proof)
+        proof.inspect_err(|_| {
+            self.latch.stop();
+        })
     }
 
     /// The last check before an irreversible step: the create frame's commit

@@ -63,6 +63,43 @@ async fn the_same_rule_is_used_again_and_not_saved_twice() {
     );
 }
 
+/// A rule that differs in one part doesn't cover the email, so relying on it
+/// would tell the person that something was saved that isn't there.
+#[tokio::test]
+async fn a_rule_that_differs_in_one_part_is_not_taken_for_the_one_on_the_card() {
+    let zoe = ["zoe@example.org".to_owned()];
+    let exact = |address| RecipientScope::parse("exact", Some(address)).unwrap();
+    let to_zoe = exact("zoe@example.org");
+    let to_ada = exact("ada@example.org");
+    let here = computer();
+    let elsewhere = ComputerId::from_connected_devices_self("0".repeat(32)).unwrap();
+    let own = [account(ACCOUNT, &[SENDER])];
+    let other_account = [account("mail-2", &[SENDER])];
+    let other_sender = [account(ACCOUNT, &["work@example.test"])];
+    for (part, rule) in [
+        (
+            "agent",
+            Add {
+                agent_id: "agent-other",
+                ..edit(&here, &own, &to_zoe)
+            },
+        ),
+        ("computer", edit(&elsewhere, &own, &to_zoe)),
+        ("account", edit(&here, &other_account, &to_zoe)),
+        ("sender", edit(&here, &other_sender, &to_zoe)),
+        ("recipient", edit(&here, &own, &to_ada)),
+    ] {
+        let store = Store::default();
+        let there = store.add(rule, || true).await.unwrap();
+        let ready = FirstDrain::default();
+        let evaluation = evaluate(&store, scope(&zoe), &ready).await;
+        let (id, created) = save(&store, &zoe, &evaluation, &ready, true).await.unwrap();
+        assert!(created, "{part}");
+        assert_ne!(id, there[0].rule_id, "{part}");
+        assert_eq!(store.list(None).await.unwrap().len(), 2, "{part}");
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_saved_while_a_revocation_is_processed_or_after_the_call_ended() {
     let zoe = ["zoe@example.org".to_owned()];

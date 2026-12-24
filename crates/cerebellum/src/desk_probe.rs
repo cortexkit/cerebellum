@@ -123,6 +123,40 @@ impl DeskProbeCalls {
             .windows_desk_element_window(&handle)
     }
 
+    /// Why this build doesn't serve `name`, or None when it does. The reply to
+    /// such a call only says that the action isn't served.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_withheld_reason(&self, name: &str) -> Option<&'static str> {
+        crate::windows_desktop::blocked(&crate::default_computer_context(), name)
+    }
+
+    /// Press F20 through the module's own input path and leave it down.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_leave_key_down(&self) -> bool {
+        self.planes
+            .computer
+            .as_ref()
+            .is_ok_and(|plane| plane.windows_desk_leave_key_down())
+    }
+
+    /// Book the key left down as unconfirmed, which hands it to the module's
+    /// clean-up.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_book_key_left_down(&self, grant: &cerebellum_computer::platform::ProcessGrant) {
+        if let Ok(plane) = &self.planes.computer {
+            plane.windows_desk_book_key(grant);
+        }
+    }
+
+    /// Whether the clean-up still has a key to release.
+    #[cfg(all(windows, debug_assertions))]
+    pub fn windows_key_is_booked(&self) -> bool {
+        self.planes
+            .computer
+            .as_ref()
+            .is_ok_and(|plane| plane.windows_desk_key_is_booked())
+    }
+
     /// Exercise the native view-only bracket with the route's real restore
     /// hooks. This does not advertise any otherwise withheld action.
     #[cfg(all(windows, debug_assertions))]

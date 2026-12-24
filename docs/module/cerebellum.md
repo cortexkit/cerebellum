@@ -258,7 +258,7 @@ After an unknown result, the Fonso is told to read the screen again before it re
 
 ## Settings
 
-You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call; the other settings apply when the module restarts.
+You can change these settings in the Settings screen of the Alfonso desktop app, or in the settings file (see Security). They are your own settings; projects can't change them. App use and approval settings apply to the next call, and the notice about macOS's permission windows changes right away; the other settings apply when the module restarts.
 
 ### `/health/dispatch_heartbeat_stale_ms`
 
@@ -286,6 +286,10 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 Withdrawing an approval stops every action that hasn't started posting input; an action already posting can finish.
 An action starts posting when the dispatch worker begins its input sequence, after any wait for the fronting or input lock. That sequence may prepare the app before sending its first event.
+
+### `/computer_use/permission_notices`
+
+**Tell you when your Mac asks for a permission.** macOS asks in a window whether a program may, for example, read your Downloads folder. The program waits until somebody answers. When such a window has been open for 20 seconds and nobody is using the Mac, your phone gets a notice with macOS's question. You still answer at the Mac; nothing is clicked for you. The notice goes away once the window is closed. Default `true`. Only macOS shows such windows, so the setting exists only there. Applies right away.
 
 ### `/browser/mode`
 

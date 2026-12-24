@@ -24,11 +24,12 @@ impl Foreground {
         Self { hwnd, owner }
     }
 
+    pub(super) fn window_and_process(self) -> Option<(u32, u32)> {
+        self.hwnd.zip(self.owner.map(|(pid, _)| pid))
+    }
+
     pub(super) fn matches(self, hwnd: u32, pid: u32) -> bool {
-        crate::setup::may_test_foreground(
-            (hwnd, pid),
-            self.hwnd.zip(self.owner.map(|(pid, _)| pid)),
-        )
+        crate::setup::may_test_foreground((hwnd, pid), self.window_and_process())
     }
 
     pub(super) fn describe(self) -> String {
@@ -55,11 +56,11 @@ pub(super) async fn operator(
     b: u32,
 ) -> Result<bool> {
     let pid = child.pid();
-    let result = match child.handoff_prompt(a, b, true) {
+    let result = match child.handoff_prompt(a, b, Some(fixture::PromptBy::Click)) {
         Ok(()) => observe_click(run, a, pid).await,
         Err(error) => Err(error.into()),
     };
-    child.handoff_prompt(a, b, false)?;
+    child.handoff_prompt(a, b, None)?;
     let observed = Foreground::observe();
     let confirmed = match &result {
         Ok((checkpoint, clicked)) => {

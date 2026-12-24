@@ -1,5 +1,5 @@
 use super::{fixture_owner, wide, CreateWindowExW, DestroyWindow, Handle, Hwnd, SetWindowTextW};
-use super::{FIRST, HANDOFF_BANNER, HANDOFF_TITLE, SECOND};
+use super::{FIRST, SECOND};
 use std::{cell::RefCell, ptr::null_mut};
 
 const NO_ACTIVATE: u32 = 0x0010;
@@ -78,8 +78,9 @@ thread_local! {
     static ACTIVE: RefCell<Option<Prompt>> = const { RefCell::new(None) };
 }
 
-pub(super) fn present(window: Hwnd, sibling: u32, visible: bool) -> bool {
-    if !visible {
+/// Show the window with this title and banner text, or restore it.
+pub(super) fn present(window: Hwnd, sibling: u32, texts: Option<(&str, &str)>) -> bool {
+    let Some(texts) = texts else {
         // The layout is created and restored on the same fixture UI thread.
         let removed = ACTIVE.with_borrow_mut(|active| {
             if active
@@ -91,7 +92,7 @@ pub(super) fn present(window: Hwnd, sibling: u32, visible: bool) -> bool {
             Ok(active.take())
         });
         return removed.is_ok_and(|prompt| prompt.is_none_or(Prompt::restore));
-    }
+    };
     let pid = std::process::id();
     if fixture_owner(window as usize as u32, FIRST) != Some(pid)
         || fixture_owner(sibling, SECOND) != Some(pid)
@@ -102,7 +103,7 @@ pub(super) fn present(window: Hwnd, sibling: u32, visible: bool) -> bool {
     let Some((mut prompt, frame, dpi)) = Prompt::prepare(window, sibling) else {
         return false;
     };
-    let shown = prompt.show(frame, dpi);
+    let shown = prompt.show(frame, dpi, texts);
     // Retain the original layout even on partial failure so the caller can
     // remove the prompt before proceeding with the normal fixture checks.
     ACTIVE.set(Some(prompt));
@@ -143,11 +144,16 @@ impl Prompt {
         ))
     }
 
-    fn show(&mut self, [x, y, width, height]: [i32; 4], dpi: i32) -> bool {
+    fn show(
+        &mut self,
+        [x, y, width, height]: [i32; 4],
+        dpi: i32,
+        (title, banner): (&str, &str),
+    ) -> bool {
         let scaled = |dip| dip * dpi / 96;
         // SAFETY: the caller checked that these are the thread's own A and B
-        // fixtures. Only A is raised; NO_ACTIVATE leaves the title click to the
-        // person. All strings and output structures live for their calls.
+        // fixtures. Only A is raised; NO_ACTIVATE leaves the click or the keys to
+        // the person. All strings and output structures live for their calls.
         unsafe {
             if SetWindowPos(self.window, HWND_TOPMOST, x, y, width, height, NO_ACTIVATE) == 0 {
                 return false;
@@ -178,7 +184,7 @@ impl Prompt {
             self.banner = CreateWindowExW(
                 0,
                 wide("Static").as_ptr(),
-                wide(HANDOFF_BANNER).as_ptr(),
+                wide(banner).as_ptr(),
                 0x4000_0201, // WS_CHILD | SS_CENTERIMAGE | SS_CENTER
                 0,
                 client[3] - scaled(96),
@@ -197,7 +203,7 @@ impl Prompt {
             if !set_sibling_visible(self.sibling, false) {
                 return false;
             }
-            SetWindowTextW(self.window, wide(HANDOFF_TITLE).as_ptr()) != 0
+            SetWindowTextW(self.window, wide(title).as_ptr()) != 0
         }
     }
 

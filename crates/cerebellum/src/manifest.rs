@@ -161,16 +161,6 @@ fn management_surface() -> ProviderRole {
                  answer, replying granted once it is.",
             ),
             (
-                crate::management::LIST_APP_GRANTS,
-                "List the durable always-allow app grants, and any record naming \
-                 another machine, which grants nothing here. Operator-only.",
-            ),
-            (
-                crate::management::REVOKE_APP_GRANT,
-                "Remove a durable always-allow app grant for one agent and \
-                 application; dry_run reports what would be removed. Operator-only.",
-            ),
-            (
                 crate::management::OPEN_GRANT,
                 "Ask the person to authorise browser actions on an origin, \
                  disclosing the hazards the page carries. Returns once the \
@@ -220,16 +210,6 @@ fn management_surface() -> ProviderRole {
                 "Remove the calling agent's own standing browser access: every standing grant, \
                  or the one for origin. Only narrows, so it asks nobody.",
             ),
-            (
-                crate::management::REVOKE_GRANT,
-                "Remove a named agent's standing browser access: all of it, one origin's, or \
-                 the all-sites grants. Operator-only.",
-            ),
-            (
-                crate::management::LIST_GRANTS,
-                "List a named agent's live standing browser grants and always-allow app \
-                 grants. Operator-only.",
-            ),
             (crate::permissions::LIST, "List live agent and worker permissions. Cingulate aggregator only."),
             (crate::permissions::REVOKE, "Revoke a permission by id and stop work using it. Cingulate aggregator only."),
             (crate::private_content::QUERY, "Query scope and parent-head private-content provenance. Broca only."),
@@ -255,9 +235,7 @@ fn management_surface() -> ProviderRole {
                 ManagementOperationKind::Mutate
             } else if matches!(
                 name,
-                crate::management::REVOKE_APP_GRANT
-                    | crate::management::REVOKE_ACCESS
-                    | crate::management::REVOKE_GRANT
+                crate::management::REVOKE_ACCESS
                     | crate::permissions::REVOKE
                     | crate::management_dispatch::ability_access::GRANT
                     | crate::management_dispatch::ability_access::REVOKE
@@ -1352,8 +1330,6 @@ mod tests {
             "ability_access.automations",
             crate::management::WOULD_ASK,
             crate::management::OPEN_TARGET,
-            crate::management::LIST_APP_GRANTS,
-            crate::management::REVOKE_APP_GRANT,
             crate::management::OPEN_GRANT,
             crate::management::IMPORT_LOGIN,
             crate::management::PRESENT,
@@ -1363,8 +1339,6 @@ mod tests {
             crate::management::CLEAR_LAUNCH_RECOVERY,
             "browser.detect",
             crate::management::REVOKE_ACCESS,
-            crate::management::REVOKE_GRANT,
-            crate::management::LIST_GRANTS,
             crate::permissions::LIST,
             crate::permissions::REVOKE,
             crate::private_content::QUERY,

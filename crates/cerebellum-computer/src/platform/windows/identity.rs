@@ -7,6 +7,8 @@ mod held_logon;
 pub mod installed_program;
 #[cfg(test)]
 mod installed_program_tests;
+#[cfg(any(windows, test))]
+pub(in crate::platform::windows) mod listed_file;
 #[cfg(windows)]
 mod live;
 pub mod packaged;

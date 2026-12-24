@@ -1000,6 +1000,12 @@ struct HooksState {
     piece_lock: Option<FrontingLock>,
     #[cfg(windows)]
     input_progress: Option<cerebellum_computer::platform::WindowsInputProgress>,
+    /// The fields this conversation was told about; None for a key that can't
+    /// enter or change text.
+    #[cfg(windows)]
+    known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
+    #[cfg(windows)]
+    input_field: Option<cerebellum_computer::app_state::source::ElementHandle>,
 }
 
 /// The hooks a fronted dispatch or read runs its obligation through, shared
@@ -1071,10 +1077,26 @@ impl CellHooks {
     }
 
     #[cfg(windows)]
-    pub(crate) fn windows_input(parts: ObligationParts, lock: FrontingLock) -> Self {
+    pub(crate) fn windows_input(
+        parts: ObligationParts,
+        lock: FrontingLock,
+        known_fields: Option<Vec<cerebellum_computer::app_state::source::ElementHandle>>,
+    ) -> Self {
         let hooks = Self::new(parts);
-        hooks.state().piece_lock = Some(lock);
+        {
+            let mut state = hooks.state();
+            state.piece_lock = Some(lock);
+            state.known_fields = known_fields;
+        }
         hooks
+    }
+
+    /// The field that had the focus once an app that was behind came forward.
+    #[cfg(windows)]
+    pub(crate) fn take_input_field(
+        &self,
+    ) -> Option<cerebellum_computer::app_state::source::ElementHandle> {
+        self.state().input_field.take()
     }
 
     #[cfg(windows)]
@@ -1243,6 +1265,18 @@ impl FrontedDispatchHooks for CellHooks {
         progress: cerebellum_computer::platform::WindowsInputProgress,
     ) {
         self.state().input_progress = Some(progress);
+    }
+
+    #[cfg(windows)]
+    fn known_input_fields(
+        &self,
+    ) -> Option<Vec<cerebellum_computer::app_state::source::ElementHandle>> {
+        self.state().known_fields.clone()
+    }
+
+    #[cfg(windows)]
+    fn input_field_found(&mut self, field: cerebellum_computer::app_state::source::ElementHandle) {
+        self.state().input_field = Some(field);
     }
 
     fn uses_needs_front_restore_predictor(&self) -> bool {

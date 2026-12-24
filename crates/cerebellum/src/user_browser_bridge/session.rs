@@ -27,13 +27,22 @@ pub(super) async fn serve_session(
         protocol: PROTOCOL_VERSION,
         epoch,
     };
+    // This isn't a member of `HostAccepted`: an installed native host of another
+    // version refuses that frame if it has one it doesn't know, but passes every
+    // relay message on. No action can be written before it, because the writer
+    // below starts later.
+    let contract = relay_frame(&contract_message(epoch)).expect("the contract serializes");
+    let greeting = async {
+        write_frame(&mut stream, &accepted).await?;
+        write_frame(&mut stream, &contract).await
+    };
     tokio::select! {
         biased;
         _ = withdrawal.withdrawn() => {
             connection.reason = DisconnectReason::PeerUnverified;
             return;
         }
-        written = write_frame(&mut stream, &accepted) => if let Err(error) = written {
+        written = greeting => if let Err(error) = written {
             connection.reason = write_end_reason(&error);
             return;
         },
@@ -80,6 +89,27 @@ pub(super) async fn serve_session(
         _ = withdrawal.withdrawn() => connection.reason = DisconnectReason::PeerUnverified,
         reason = writing => connection.reason = reason,
     }
+}
+
+fn contract_message(epoch: u64) -> Message {
+    Message {
+        id: 0,
+        epoch,
+        body: MessageBody::Contract {
+            revision: EXTENSION_REVISION,
+        },
+    }
+}
+
+/// Read what the server sends straight after `HostAccepted`, for a test that
+/// then goes on as the extension.
+#[cfg(test)]
+pub(super) async fn read_contract(reader: &mut (impl AsyncRead + Unpin), epoch: u64) {
+    let frame = tokio::time::timeout(crate::test_support::HANG_GUARD, read_frame(reader))
+        .await
+        .expect("the server never named its contract")
+        .unwrap();
+    assert_eq!(frame, relay_frame(&contract_message(epoch)).unwrap());
 }
 
 pub(super) fn relay_frame(message: &Message) -> serde_json::Result<Frame> {

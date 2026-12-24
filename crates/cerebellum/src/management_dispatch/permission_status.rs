@@ -91,7 +91,7 @@ pub(super) struct Reading {
 // is restricted to maps. Keep the original map so repeated keys are visible.
 #[derive(Deserialize)]
 #[serde(transparent, bound(deserialize = "T: Deserialize<'de>"))]
-struct Object<T>(#[serde(deserialize_with = "object")] T);
+pub(super) struct Object<T>(#[serde(deserialize_with = "object")] pub(super) T);
 
 fn object<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -254,6 +254,12 @@ pub(super) async fn serve(
     facts: &AcceptedBindFacts,
     _planes: &Planes,
 ) -> Result<(), ModuleError> {
+    // The person may have allowed Accessibility just now, which the watch for
+    // permission windows needs.
+    #[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+    if ability_access::desktop_operator(facts) {
+        _planes.permission_notices.look_again();
+    }
     #[cfg(all(test, not(target_os = "macos")))]
     if let Ok(probe) = tests::entry::PROBE.try_with(|probe| *probe) {
         return handle(

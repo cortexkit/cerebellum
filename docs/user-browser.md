@@ -260,8 +260,12 @@ Use an unpacked extension for development. Branded Chrome 137 and later ignores
 extension can support some actions but not others. For example, returning a single tab
 requires revision 36, while input and navigation require revision 38. From revision 39,
 a click or typing also works on a page that reloads its data whenever it gets focus. If an
-action reports `extension_outdated` or `extension_newer`, install the extension
-that came with this build and reload it in `chrome://extensions`.
+action reports `extension_outdated`, install the extension
+that came with this build and reload it in `chrome://extensions`. A copy from the Chrome
+Web Store updates by itself; **Update** on that page, in Developer mode, does it at once.
+An extension newer than cerebellum keeps to what this cerebellum knows. Only revision 40
+and older can't do that: with an older cerebellum they report `extension_newer`, and
+then cerebellum needs the update.
 
 Only Google Chrome is supported for this feature. The helper does not install
 into Brave, Edge or Arc, modify browser profiles, launch a browser, or install

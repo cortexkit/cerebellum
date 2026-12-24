@@ -1156,6 +1156,7 @@ pub trait WindowsLaunchGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>>;
+    /// Why `begin_creation` or `resume` refused.
     fn resume_refusal(&self) -> OpenAppError {
         OpenAppError::StoppedBeforeResume
     }

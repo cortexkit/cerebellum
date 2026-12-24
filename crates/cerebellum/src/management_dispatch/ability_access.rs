@@ -79,6 +79,7 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                             || super::email::is_operation(method)
                             || method == crate::management::DETECT_BROWSER
                             || method == super::permission_status::METHOD
+                            || super::is_permission_windows(method)
                     })
                 }))
 }
@@ -93,7 +94,7 @@ enum Caller {
     AgentRun,
 }
 
-fn outside_agent_run(facts: &AcceptedBindFacts) -> bool {
+pub(super) fn outside_agent_run(facts: &AcceptedBindFacts) -> bool {
     facts.flow_id.is_none()
         && facts.codemode_head.is_none()
         && !facts

@@ -585,6 +585,14 @@ fn windows_pointer_refusal(refusal: &DispatchError) -> Value {
     else {
         return refusal_reply(refusal);
     };
+    #[cfg(windows)]
+    if failure.reason == cerebellum_computer::platform::windows::WHEEL_RECIPIENT_FOREIGN {
+        return json!({
+            "outcome": "dispatch_failed",
+            "reason": failure.reason,
+            "remedy": "Nothing was sent: this part of the window belongs to another program, so takeover_scroll can't scroll it. Move the pointer over another part of the app's window, or read this part and press its elements instead.",
+        });
+    }
     let (outcome, observation) = if failure.reason == "state_changed_by_person" {
         (
             "user_seized_control",
@@ -2057,6 +2065,26 @@ mod tests {
             assert!(reply["remedy"].as_str().unwrap().contains(message));
             validate_capability_result("computer.takeover_drag", &reply).unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_scroll_over_another_programs_part_says_it_cannot_work_there() {
+        use cerebellum_computer::platform::process_event::{PostCallFailure, ProcessEventRefusal};
+        use cerebellum_computer::platform::vocabulary::validate_capability_result;
+        let reason = cerebellum_computer::platform::windows::WHEEL_RECIPIENT_FOREIGN;
+        let reply = windows_pointer_refusal(&DispatchError::SyntheticSequenceFailed {
+            posts_returned: 0,
+            refusal: ProcessEventRefusal::PostCallFailed(PostCallFailure::new(reason)),
+            held_state: HeldStateDisposition::NoneHeld,
+        });
+        assert_eq!(reply["outcome"], "dispatch_failed");
+        assert_eq!(reply["reason"], reason);
+        assert!(reply["remedy"]
+            .as_str()
+            .unwrap()
+            .starts_with("Nothing was sent: this part of the window belongs to another program"));
+        validate_capability_result("computer.takeover_scroll", &reply).unwrap();
     }
 
     #[test]

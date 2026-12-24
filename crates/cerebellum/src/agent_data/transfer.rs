@@ -145,17 +145,9 @@ impl Participant {
             }
             offset = end;
         }
-        let params = json!({"sessionRef":item.session_ref});
-        writes.authorize(crate::terminal_arbiter::AgentDataWrite::Intermediate)?;
-        let cover = door
-            .call("session.cover", params)
-            .await
-            .map_err(unavailable)?;
-        if cover["durableOffset"].as_u64() != Some(item.end_offset)
-            || cover["cloudOffset"].as_u64().unwrap_or(0) < item.end_offset
-        {
-            return Err(unavailable("marks stream is not covered in the cloud yet").into());
-        }
+        // The stream is safe on this computer now, and the seal of the cut checks
+        // it again. Don't wait for a copy in the cloud: two computers can move an
+        // agent without one, and there that wait would never end.
         Ok(item)
     }
 

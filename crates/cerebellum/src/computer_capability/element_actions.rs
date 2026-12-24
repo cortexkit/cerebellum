@@ -504,7 +504,7 @@ const QUOTED_TITLE_CHARS: usize = 60;
 
 /// An element's title as a remedy quotes it: one line, cut short when long.
 /// `None` when it has none.
-fn quoted_title(title: Option<&str>) -> Option<String> {
+pub(super) fn quoted_title(title: Option<&str>) -> Option<String> {
     let title = title
         .map(cerebellum_computer::app_state::render::one_line)
         .filter(|title| !title.is_empty())?;

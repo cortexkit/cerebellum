@@ -24,6 +24,7 @@ pub mod mime;
 pub mod order;
 pub mod package;
 pub mod page;
+pub mod permission_sentence;
 pub mod recurrence;
 pub mod schema;
 pub mod scope;

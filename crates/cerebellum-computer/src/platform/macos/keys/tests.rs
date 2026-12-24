@@ -71,6 +71,42 @@ fn a_shortcut_carries_the_key_code_of_its_letter_and_so_does_a_later_release() {
 }
 
 #[test]
+fn a_layout_that_was_switched_during_its_read_is_read_again() {
+    let french: &[(u16, char)] = &[(0x0d, 'z'), (0x06, 'w')];
+    let us: &[(u16, char)] = &[(0x06, 'z'), (0x0d, 'w')];
+    let in_use = Arc::new(Mutex::new("french"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let switching = {
+        let (in_use, asked) = (Arc::clone(&in_use), Arc::clone(&asked));
+        KeyboardLayoutReader(Arc::new(move |identifier, deadline| {
+            asked.lock().unwrap().push(identifier.unwrap().to_owned());
+            // The person switches while the first read is under way.
+            *in_use.lock().unwrap() = "us";
+            let keys = if identifier == Some("us") { us } else { french };
+            (reader(keys).0)(identifier, deadline)
+        }))
+    };
+    let now = || Some((*in_use.lock().unwrap()).to_owned());
+    let soon = || Instant::now() + LAYOUT_READ_TIMEOUT;
+    let reading = LayoutReading::of_layout_in_use(now, Some(&switching), soon());
+    assert_eq!(reading.identifier.as_deref(), Some("us"));
+    assert_eq!(*asked.lock().unwrap(), ["french", "us"]);
+    let key_code = key_code_to_send(
+        reading.layouts.as_ref(),
+        SyntheticKey::Z,
+        COMMAND,
+        position_of(SyntheticKey::Z),
+    );
+    assert_eq!(key_code.ok(), Some(0x06));
+
+    // With no time left for another read, the old one doesn't count.
+    *in_use.lock().unwrap() = "french";
+    let late = LayoutReading::of_layout_in_use(now, Some(&switching), Instant::now());
+    assert_eq!(late.identifier.as_deref(), Some("us"));
+    assert!(late.layouts.is_none());
+}
+
+#[test]
 fn a_refused_shortcut_builds_no_event_and_brings_nothing_to_the_front() {
     let _source = cerebellum_macos::detached_event_source_for_test();
     for (reader, reason) in [

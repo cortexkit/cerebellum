@@ -381,6 +381,15 @@ export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-r
 # (crates/cerebellum/app_commands_review.rs).
 # The app commands binding line goes directly below this line.
 
+# Notices about macOS's permission windows: one accessibility observer on
+# Apple's UserNotificationCenter, which the module starts when it isn't there,
+# one notice to the person's phone while nobody is at the Mac, the setting
+# computer_use.permission_notices, and the operation macos.permission_windows.
+# The key is deliberately UNSET until SUBC has reviewed this part and names the
+# reviewed commit. A build without it has none of these. build.rs accepts this
+# form:
+#   export CEREBELLUM_PERMISSION_NOTICE_REVIEW_REVISION=permission-notice-review/v1@<sha>
+
 # Mail to one address is compiled out unless its review key is set. Only an
 # export in this script can bind it for release; preflight checks the ancestor.
 # Mail address review binding (leave unbound until reviewed).
@@ -429,6 +438,13 @@ fi
 readers_bound=no
 [[ -z ${CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION:-} ]] || readers_bound=yes
 
+# Only stage.sh, which builds for our own Macs, names the agent that may drive
+# the desktop app's review copy. A public release must never pass this argument.
+if [[ $# == 4 && $1 == --output-dir && $3 == --review-copy-driver && -n $4 ]]; then
+  export CEREBELLUM_REVIEW_COPY_DRIVER=$4
+  set -- "$1" "$2"
+fi
+
 preflight_only=false
 output_dir=
 format_receipt=
@@ -448,7 +464,7 @@ elif [[ $# == 2 && $1 == --output-dir ]]; then
     exit 1
   fi
 else
-  echo 'usage: release-build.sh --output-dir <empty directory> | --preflight | --readers-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
+  echo 'usage: release-build.sh --output-dir <empty directory> [--review-copy-driver <agent id>] | --preflight | --readers-bound | --app-commands-bound | --check-format-floor <receipt> <xdg-data-home>' >&2
   exit 1
 fi
 
@@ -672,7 +688,15 @@ echo
 echo "==> what this build advertises"
 # Read from the production path rather than restated here, so this cannot claim
 # a capability the build does not actually offer.
-cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum --example what_ships
+ships=$(cargo run --release --locked --target-dir "$cargo_target_dir" -q -p cerebellum --example what_ships)
+printf '%s\n' "$ships"
+# Ask the compiled library whether an agent may drive the desktop app's review
+# copy: nobody may, unless this build was asked for one.
+driver_line="review copy driver: ${CEREBELLUM_REVIEW_COPY_DRIVER:-none}"
+if [[ $'\n'$ships$'\n' != *$'\n'"$driver_line"$'\n'* ]]; then
+  printf 'error: the build does not report "%s".\n' "$driver_line" >&2
+  exit 1
+fi
 
 # Only hand the named products of this successful invocation to the caller.
 install -m 755 -- "${images[@]}" "$output_dir/"

@@ -121,7 +121,7 @@ fn require_trust() -> Result<(), AxElementActionError> {
     }
 }
 
-fn bound_messages(element: CfTypeRef) {
+pub(crate) fn bound_messages(element: CfTypeRef) {
     // SAFETY: the element is retained by the caller for the call; the timeout
     // applies to messages this process sends and changes nothing in the target.
     unsafe {
@@ -132,7 +132,10 @@ fn bound_messages(element: CfTypeRef) {
     };
 }
 
-fn copy(element: CfTypeRef, name: &'static str) -> Result<Option<CFRetained<CFType>>, i32> {
+pub(crate) fn copy(
+    element: CfTypeRef,
+    name: &'static str,
+) -> Result<Option<CFRetained<CFType>>, i32> {
     let attribute = CFString::from_static_str(name);
     let mut value: CfTypeRef = std::ptr::null();
     // SAFETY: element and attribute are retained for the call, and `value` is

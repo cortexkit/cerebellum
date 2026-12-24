@@ -784,7 +784,7 @@ async fn daemon_stamps_survive_bind_without_giving_phones_other_authority() {
     }
     let (ty, reply) = exchange(
         planes,
-        request(json!({"method":crate::management::LIST_APP_GRANTS,"params":{}})),
+        request(json!({"method":crate::management::CLEAR_LAUNCH_RECOVERY,"params":{}})),
     )
     .await;
     assert_eq!(ty, FrameType::Error, "{reply}");

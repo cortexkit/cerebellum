@@ -244,7 +244,7 @@ struct State {
     /// ids are never reused, so an id stays true for as long as this process.
     removed_during_send: HashSet<String>,
     /// Agents that no longer exist. No rule is saved for them.
-    ended: HashSet<String>,
+    ended: crate::deleted_fonso::EndedAgents,
 }
 
 pub(crate) struct Store {
