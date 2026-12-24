@@ -372,9 +372,12 @@ async fn new_mail_is_counted_once_and_a_cursor_from_another_permission_starts_ov
 
 #[tokio::test]
 async fn the_reply_leaves_in_the_format_the_route_declared() {
-    let Some(rig) = automation().await else {
+    let Some(mut rig) = automation().await else {
         return;
     };
+    // A first cursor holds the second of its check. With the computer's own
+    // clock the two answers differ whenever a second begins between them.
+    rig.set_mail_notice_clock(TEN_AM_MS);
     let plain = rig.ask(json!({}), None).await;
     assert!(plain.get("structuredContent").is_none());
     rig.declare_flow_reader();

@@ -9,7 +9,7 @@ use super::{
 use crate::mail_restart::{
     self,
     tests::{Act, Desk, OnQuit, Seen},
-    MailRestarts,
+    Ended, MailRestarts, Unmet,
 };
 
 const FIRST: &str = "Alfonso restarted Apple Mail first, because Mail had reached its limit for emails made by programs.";
@@ -278,6 +278,104 @@ async fn a_permission_taken_back_before_the_restart_leaves_mail_open() {
     let reply = send(&office.f, SEND).await;
     assert_eq!(reply["outcome"], "withdrawn", "{reply}");
     assert_eq!(office.desk.asked_to_quit(), 0);
+}
+
+/// Another device may have taken the rule back, and that isn't known yet.
+#[tokio::test]
+async fn a_rule_leaves_mail_open_while_revocations_are_applied() {
+    let mut fake = Fake::default();
+    let mut f = rig_for(&fake, true);
+    let grants = Arc::clone(f.planes.management.agent_grants());
+    fake.checks.read_grant = Some(Arc::new(move || grants.revoke_drain.begin()));
+    with_adapter(&mut f, fake.driver());
+    let office = Office::in_fixture(f, fake, |_| {}, |_| {});
+    add(&office.f, Effect::Allow).await;
+    let reply = send(&office.f, SEND).await;
+    assert_eq!(reply["outcome"], "withdrawn", "{reply}");
+    assert_eq!(office.desk.asked_to_quit(), 0);
+    assert!(!office.made());
+}
+
+/// Once the message has its text, the call holds no lock any more, but it still
+/// saves, checks and sends the message in this Mail.
+#[tokio::test]
+async fn mail_stays_open_until_a_call_is_done_with_its_message() {
+    for step in [ReadBack, SaveBeforeSend, Send] {
+        let (fake, entering, release) = pause_at(step);
+        let office = Office::allowed(fake, |_| {}).await;
+        // This call may still make its email. Mail comes to its limit after it.
+        office.fake.blocks(&[20]);
+        let mut outgoing = begin(&office.f, CHANNEL, "send", "under-way").await;
+        entered_step(&entering).await;
+        assert!(office.fake.text_lock().try_lock().is_ok(), "{step:?}");
+        let restarts = restarts(&office.f);
+        assert_eq!(restarts.possible(), Err(Unmet::OthersUnderWay), "{step:?}");
+        assert_eq!(restarts.restart(0).ended().await, Ended::NotAllowed);
+        assert_eq!(office.desk.asked_to_quit(), 0, "{step:?}");
+        release.send(()).unwrap();
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply["result"]["status"], "sent", "{step:?}: {reply}");
+        assert_eq!(restarts.possible(), Ok(()), "{step:?}");
+    }
+}
+
+async fn entered_step(entering: &tokio::sync::Notify) {
+    tokio::time::timeout(HANG_GUARD, entering.notified())
+        .await
+        .unwrap();
+}
+
+/// The restart comes after the answer, so the card has to end earlier by the
+/// time of a restart.
+#[tokio::test]
+async fn a_card_at_the_limit_leaves_the_time_for_the_restart() {
+    const CALL: Duration = Duration::from_secs(5 * 60);
+    let without_restart = CALL - mail_restart::LONGEST;
+    for (blocked, room) in [(48, true), (20, false)] {
+        let mut fake = Fake::default();
+        fake.time_for_a_call = Some(CALL);
+        let office = Office::new(fake, |_| {});
+        office.fake.blocks(&[blocked]);
+        let (waiting, approval) = scripted_file(&office.f);
+        let (_writer, mut outgoing) = start(&office.f, SEND).await;
+        entered(waiting).await;
+        let open_for = filed(&office.f)["expires_in_ms"].as_u64().unwrap();
+        let open_for = Duration::from_millis(open_for);
+        assert_eq!(open_for < without_restart, room, "{blocked}: {open_for:?}");
+        drop(approval);
+        receive(&mut outgoing).await;
+    }
+}
+
+/// Two calls that begin before the restart and then find Mail closed.
+#[tokio::test]
+async fn a_mail_that_a_restart_closed_is_said_to_be_restarting() {
+    for action in ["send", "create_draft"] {
+        let (hold, asked, go) = held_at_quit();
+        let asked = Mutex::new(asked);
+        let another = Arc::new(std::sync::OnceLock::<Arc<MailRestarts>>::new());
+        let restarted = Arc::clone(&another);
+        let mut fake = Fake::default();
+        fake.hook = Some(Arc::new(move |step| {
+            assert_eq!(step, Accounts);
+            restarted.get().unwrap().restart(0);
+            asked.lock().unwrap().blocking_recv().unwrap();
+            Some(Change::NotRunning)
+        }));
+        let office = Office::watched(fake, |_| {}, hold);
+        add(&office.f, Effect::Allow).await;
+        assert!(another.set(Arc::clone(restarts(&office.f))).is_ok());
+        // These calls can still make an email.
+        office.fake.blocks(&[20]);
+        let mut outgoing = begin(&office.f, CHANNEL, action, "meanwhile").await;
+        assert_eq!(
+            receive(&mut outgoing).await.1,
+            json!({"outcome": "mail_restarting", "message": RESTARTING}),
+            "{action}"
+        );
+        go.send(()).unwrap();
+        assert_eq!(office.until_over().await[0]["outcome"], "restarted");
+    }
 }
 
 #[tokio::test]

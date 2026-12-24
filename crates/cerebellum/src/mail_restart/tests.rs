@@ -77,6 +77,8 @@ pub(crate) struct Desk {
     acts: Mutex<Vec<Act>>,
     opened: Mutex<Vec<PathBuf>>,
     on_act: Option<OnAct>,
+    /// How far the person has set the computer's clock back.
+    set_back: Mutex<Duration>,
     pub(crate) rows: Arc<Mutex<Vec<Value>>>,
 }
 
@@ -225,7 +227,8 @@ impl Mail for Desk {
     }
 
     fn wall_ms(&self) -> u64 {
-        1_800_000_000_000 + self.clock().as_millis() as u64
+        let set_back = *self.set_back.lock().unwrap();
+        1_800_000_000_000 + self.clock().as_millis() as u64 - set_back.as_millis() as u64
     }
 }
 
@@ -452,6 +455,17 @@ async fn a_mail_that_refuses_stays_open_and_is_left_alone_for_an_hour() {
 }
 
 #[tokio::test]
+async fn a_clock_that_was_set_back_far_does_not_forbid_restarts() {
+    let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::Refuses);
+    assert_eq!(restart(&restarts).await, Ended::NotQuit);
+    over(&restarts).await;
+    *desk.set_back.lock().unwrap() = AFTER_A_FAILURE / 2;
+    assert_eq!(restarts.possible(), Err(Unmet::FailedLately));
+    *desk.set_back.lock().unwrap() = AFTER_A_FAILURE * 24 * 365;
+    assert_eq!(restarts.possible(), Ok(()));
+}
+
+#[tokio::test]
 async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
     for (seconds, ended, outcome) in [
         (29, Ended::Restarted, "restarted"),
@@ -460,8 +474,11 @@ async fn a_mail_that_ends_too_late_is_opened_again_all_the_same() {
     ] {
         let time = Duration::from_secs(seconds);
         let (desk, restarts) = rig(|seen| seen.on_quit = OnQuit::EndsAfter(time));
-        assert_eq!(restart(&restarts).await, ended, "{seconds}");
+        let wait = restarts.restart(0);
+        // This call looks only when the thread has opened Mail again, too. What
+        // it is told must still be how the restart ended for the calls.
         over(&restarts).await;
+        assert_eq!(wait.ended().await, ended, "{seconds}");
         assert_eq!(desk.row()["outcome"], outcome);
         assert_eq!(desk.acts().last(), Some(&Act::Opened));
         assert_eq!(restarts.ended_runs(), 1);
@@ -587,6 +604,21 @@ async fn without_a_record_of_what_is_owed_mail_stays_open() {
         restart(&Arc::<MailRestarts>::default()).await,
         Ended::NotAllowed
     );
+}
+
+/// The file can be read but not written. Mail would stay closed if the module
+/// stopped now, so it is never asked to quit.
+#[tokio::test]
+async fn a_mail_whose_return_cannot_be_written_down_is_not_asked_to_quit() {
+    let disk = Disk::new();
+    // Every write first raises the format's floor, which fails for a folder.
+    std::fs::create_dir(disk.0.join(FORMAT_FLOOR_FILE)).unwrap();
+    let (desk, restarts) = connected(Desk::default(), disk.open());
+    assert_eq!(restarts.possible(), Ok(()), "only the write fails");
+    assert_eq!(restart(&restarts).await, Ended::NotAllowed);
+    over(&restarts).await;
+    assert_eq!(desk.asked_to_quit(), 0);
+    assert!(!disk.file().exists());
 }
 
 #[tokio::test]
