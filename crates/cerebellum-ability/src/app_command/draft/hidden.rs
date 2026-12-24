@@ -4,26 +4,69 @@
 //! few of them are part of ordinary writing: emoji are put together with them,
 //! and some scripts need them between two letters. Only there they are allowed,
 //! and only one at a time.
+//!
+//! Unicode has many kinds of blank, and hardly anybody can tell them apart. A row
+//! of different ones carries data as well, so a row has only one kind.
 
 use crate::label::{is_invisible, is_mark, within};
 
 /// More empty lines in a row than this push the text below them out of sight on
 /// a phone.
 const MOST_EMPTY_LINES: usize = 5;
-/// More spaces in a row than this do the same within one line, because a card
-/// breaks a line that is too long for it. Columns of a table take far fewer.
-const MOST_SPACES: usize = 200;
+/// More blanks in a row than this do the same within one line, because a card
+/// breaks a line that is too long for it.
+const MOST_BLANKS: usize = 40;
+/// Nobody sees blanks behind the last word of a line, so their number could
+/// carry data. Many programs and people leave one or two there.
+const MOST_BLANKS_AT_END: usize = 2;
+/// Marks are drawn on top of each other, so nobody can count a long row of them.
+/// Except for Burmese, no everyday word that we know of has more.
+const MOST_MARKS: usize = 4;
+/// Burmese writes most of its vowels as marks beside the letter. The words for
+/// "to hope" (မျှော်လင့်) and "to reduce" (လျှော့) have five in a row.
+const MOST_BURMESE_MARKS: usize = 6;
 
 const JOINER: char = '\u{200d}';
 const NON_JOINER: char = '\u{200c}';
+/// Tells a program where it may break a line in a script without spaces.
+const ZERO_WIDTH_SPACE: char = '\u{200b}';
+/// The blank that Japanese uses, also to begin a paragraph.
+const IDEOGRAPHIC_SPACE: char = '\u{3000}';
 /// The frame of a keycap, as in "1\u{fe0f}\u{20e3}".
 const KEYCAP: char = '\u{20e3}';
 
-/// Whether the text has a character that nobody sees and that isn't needed for
-/// what they do see.
-pub(super) fn has_invisible(text: &str) -> bool {
+/// The three flags that Unicode recommends for a part of a country are a black
+/// flag, the letters of its code as tags, and the tag that ends them.
+const BLACK_FLAG: char = '\u{1f3f4}';
+#[rustfmt::skip]
+const FLAG_TAGS: [[char; 6]; 3] = [
+    // gbeng, England.
+    ['\u{e0067}', '\u{e0062}', '\u{e0065}', '\u{e006e}', '\u{e0067}', '\u{e007f}'],
+    // gbsct, Scotland.
+    ['\u{e0067}', '\u{e0062}', '\u{e0073}', '\u{e0063}', '\u{e0074}', '\u{e007f}'],
+    // gbwls, Wales.
+    ['\u{e0067}', '\u{e0062}', '\u{e0077}', '\u{e006c}', '\u{e0073}', '\u{e007f}'],
+];
+
+/// Whether the text holds something that the person can't see, or that moves
+/// the rest of it out of sight.
+pub(super) fn hides_something(text: &str) -> bool {
     let text: Vec<char> = text.chars().collect();
     (0..text.len()).any(|at| is_hidden(&text, at))
+        || !excess_marks(&text).is_empty()
+        || has_too_many_empty_lines(&text)
+        || text
+            .split(|c| breaks_line(*c))
+            .any(|line| rows(line).any(|row| !row.is_allowed()))
+}
+
+/// Whether `c` belongs to a writing system or an emoji in one place and is
+/// hidden in another, so that [`is_hidden`] decides about it and not its kind.
+pub(super) fn depends_on_its_place(c: char) -> bool {
+    matches!(
+        c,
+        JOINER | NON_JOINER | ZERO_WIDTH_SPACE | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// Whether the character at `at` shows nothing and has no reason to be there.
@@ -42,29 +85,124 @@ pub(super) fn is_hidden(text: &[char], at: usize) -> bool {
         JOINER | NON_JOINER => {
             let letters =
                 before.is_some_and(is_joined_letter) && after.is_some_and(is_joined_letter);
-            letters || (c == JOINER && ends_with_emoji(&text[..at]) && after.is_some_and(is_emoji))
+            let emoji = || ends_with_emoji(&text[..at]) && after.is_some_and(is_emoji);
+            // It gives the last letter of a word the form that it has within one.
+            let last = || before.is_some_and(is_joined_at_end) && ends_word(after);
+            letters || (c == JOINER && (emoji() || last()))
         }
-        _ => false,
+        ZERO_WIDTH_SPACE => {
+            before.is_some_and(is_unspaced_letter)
+                && after.is_some_and(|c| is_unspaced_letter(c) && !is_mark(c))
+        }
+        _ => is_tag_of_flag(text, at),
     };
     !needed
 }
 
-/// Whether more than [`MOST_EMPTY_LINES`] lines or [`MOST_SPACES`] characters in
-/// a row show nothing.
-pub(super) fn has_long_gap(text: &str) -> bool {
-    let mut spaces = 0;
-    let long_row = |c: char| {
-        spaces = if c.is_whitespace() { spaces + 1 } else { 0 };
-        spaces > MOST_SPACES
-    };
-    if text.chars().any(long_row) {
-        return true;
+/// Where each mark stands that is one too many in its row. A character that
+/// shows nothing doesn't end a row.
+fn excess_marks(text: &[char]) -> Vec<usize> {
+    let (mut row, mut burmese) = (0, true);
+    let mut excess = Vec::new();
+    for (at, &c) in text.iter().enumerate().filter(|(_, c)| !is_invisible(**c)) {
+        if !is_mark(c) {
+            (row, burmese) = (0, true);
+            continue;
+        }
+        row += 1;
+        burmese &= is_burmese(c);
+        let most = if burmese {
+            MOST_BURMESE_MARKS
+        } else {
+            MOST_MARKS
+        };
+        if row > most {
+            excess.push(at);
+        }
     }
+    excess
+}
+
+pub(super) fn without_excess_marks(text: &str) -> Vec<char> {
+    let text: Vec<char> = text.chars().collect();
+    let excess = excess_marks(&text);
+    let kept = |(at, c)| excess.binary_search(&at).is_err().then_some(c);
+    text.iter().copied().enumerate().filter_map(kept).collect()
+}
+
+fn has_too_many_empty_lines(text: &[char]) -> bool {
     let mut empty = 0;
-    text.split(['\n', '\u{2028}', '\u{2029}']).any(|line| {
-        empty = if line.trim().is_empty() { empty + 1 } else { 0 };
+    text.split(|c| breaks_line(*c)).any(|line| {
+        let is_empty = line.iter().all(|c| c.is_whitespace());
+        empty = if is_empty { empty + 1 } else { 0 };
         empty > MOST_EMPTY_LINES
     })
+}
+
+/// The line breaks that the text of an email may have.
+fn breaks_line(c: char) -> bool {
+    matches!(c, '\n' | '\u{2028}' | '\u{2029}')
+}
+
+/// Neighbours in one line that are all blank or all not blank.
+struct Row<'a> {
+    text: &'a [char],
+    begins_line: bool,
+    ends_line: bool,
+}
+
+fn rows(line: &[char]) -> impl Iterator<Item = Row<'_>> {
+    let mut end = 0;
+    line.chunk_by(|first, second| first.is_whitespace() == second.is_whitespace())
+        .map(move |text| {
+            let begins_line = end == 0;
+            end += text.len();
+            Row {
+                text,
+                begins_line,
+                ends_line: end == line.len(),
+            }
+        })
+}
+
+impl Row<'_> {
+    fn is_blank(&self) -> bool {
+        self.text[0].is_whitespace()
+    }
+
+    fn most_blanks(&self) -> usize {
+        if self.ends_line {
+            MOST_BLANKS_AT_END
+        } else {
+            MOST_BLANKS
+        }
+    }
+
+    fn is_allowed(&self) -> bool {
+        match self.text {
+            _ if !self.is_blank() => true,
+            // The first two keep a sign or a number on the line of its word.
+            ['\u{a0}' | '\u{202f}'] => !self.begins_line && !self.ends_line,
+            [IDEOGRAPHIC_SPACE] => !self.ends_line,
+            [first @ (' ' | '\t'), others @ ..] => {
+                self.text.len() <= self.most_blanks() && others.iter().all(|c| c == first)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// One line with plain spaces in place of the blanks that it may not have.
+pub(super) fn with_plain_blanks(line: &[char]) -> String {
+    let mut plain = String::new();
+    for row in rows(line) {
+        if row.is_allowed() {
+            plain.extend(row.text);
+        } else {
+            plain.push_str(&" ".repeat(row.text.len().min(row.most_blanks())));
+        }
+    }
+    plain
 }
 
 /// The two selectors that ask for a character as text or as an emoji.
@@ -89,10 +227,60 @@ fn is_emoji(c: char) -> bool {
     within(EMOJI, c)
 }
 
+fn is_tag_of_flag(text: &[char], at: usize) -> bool {
+    FLAG_TAGS.iter().any(|tags| {
+        (1..=tags.len())
+            .filter_map(|back| at.checked_sub(back))
+            .any(|flag| text[flag] == BLACK_FLAG && text[flag + 1..].starts_with(tags))
+    })
+}
+
 /// A letter, digit or mark of a script that writes some words with a joiner.
 fn is_joined_letter(c: char) -> bool {
     within(JOINED_SCRIPTS, c) && !is_invisible(c) && (c.is_alphanumeric() || is_mark(c))
 }
+
+/// Whether a joiner behind `c` can change how the end of a word looks: an Arabic
+/// letter, or the sign that takes the vowel from a letter of India or Sri Lanka.
+/// Abbreviations in Persian and older texts in Malayalam are written so.
+fn is_joined_at_end(c: char) -> bool {
+    within(VIRAMAS, c) || (within(ARABIC, c) && c.is_alphabetic() && !is_mark(c))
+}
+
+fn ends_word(after: Option<char>) -> bool {
+    after.is_none_or(|c| !c.is_alphanumeric() && !is_mark(c) && !is_invisible(c))
+}
+
+/// A letter or mark of a language that puts no spaces between its words.
+fn is_unspaced_letter(c: char) -> bool {
+    within(UNSPACED_SCRIPTS, c) && !is_invisible(c) && (c.is_alphabetic() || is_mark(c))
+}
+
+fn is_burmese(c: char) -> bool {
+    ('\u{1000}'..='\u{109F}').contains(&c)
+}
+
+const ARABIC: &[(char, char)] = &[
+    ('\u{600}', '\u{6FF}'),
+    ('\u{750}', '\u{77F}'),
+    ('\u{870}', '\u{8FF}'),
+];
+
+/// From Devanagari to Malayalam, and Sinhala.
+#[rustfmt::skip]
+const VIRAMAS: &[(char, char)] = &[
+    ('\u{94D}', '\u{94D}'), ('\u{9CD}', '\u{9CD}'), ('\u{A4D}', '\u{A4D}'), ('\u{ACD}', '\u{ACD}'),
+    ('\u{B4D}', '\u{B4D}'), ('\u{BCD}', '\u{BCD}'), ('\u{C4D}', '\u{C4D}'), ('\u{CCD}', '\u{CCD}'),
+    ('\u{D4D}', '\u{D4D}'), ('\u{DCA}', '\u{DCA}'),
+];
+
+const UNSPACED_SCRIPTS: &[(char, char)] = &[
+    // Thai and Lao.
+    ('\u{E00}', '\u{EFF}'),
+    // Burmese, Khmer.
+    ('\u{1000}', '\u{109F}'),
+    ('\u{1780}', '\u{17FF}'),
+];
 
 /// The blocks of these scripts, as the first and last character of each.
 #[rustfmt::skip]
@@ -174,7 +362,7 @@ mod tests {
 
     #[test]
     fn the_ranges_are_in_order() {
-        for ranges in [JOINED_SCRIPTS, EMOJI] {
+        for ranges in [ARABIC, VIRAMAS, UNSPACED_SCRIPTS, JOINED_SCRIPTS, EMOJI] {
             assert!(ranges.iter().all(|(first, last)| first <= last));
             assert!(ranges.windows(2).all(|pair| pair[0].1 < pair[1].0));
         }

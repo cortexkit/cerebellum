@@ -119,13 +119,19 @@ impl ReplyRequest {
 }
 
 impl Reply {
-    /// The person approved a second answer only if the card said that it is one.
-    fn told_that_it_was_answered(&self) -> Result<(), Refusal> {
-        if self.signs.contains(&Sign::Answered) {
-            Ok(())
-        } else {
-            Err(Refusal::told("original_changed", texts::ORIGINAL_ANSWERED))
-        }
+    /// Whether the person knew this about an earlier answer when they approved
+    /// the reply. `answered` is None if nobody can tell. A card that warned of a
+    /// possible answer covers that, but not an answer that is known by now.
+    fn approved_knowing(&self, answered: Option<bool>) -> Result<(), Refusal> {
+        let told = |sign| self.signs.contains(&sign);
+        let text = match answered {
+            Some(false) => return Ok(()),
+            _ if told(Sign::Answered) => return Ok(()),
+            None if told(Sign::Unchecked) => return Ok(()),
+            Some(true) => texts::ORIGINAL_ANSWERED,
+            None => texts::ORIGINAL_ANSWER_UNKNOWN,
+        };
+        Err(Refusal::told("original_changed", text))
     }
 }
 
@@ -196,22 +202,21 @@ impl Kind for Reply {
         if !same {
             return Err(changed());
         }
-        if self.request.was_answered(&now) == Some(true) {
-            self.told_that_it_was_answered()?;
-        }
+        self.approved_knowing(self.request.was_answered(&now))?;
         // Mail can have given the same email another number.
         self.original.mail.key.number = now.mail.key.number;
         Ok(())
     }
 
     fn note_leaving(&mut self) -> Result<(), Refusal> {
+        if !self.request.replies.can_note() {
+            return Err(not_noted());
+        }
         let email = named(&self.original);
         // Another reply can have been noted since the last look at the email.
         // Notes are written one after the other, so of two replies that were
         // approved together the second one finds the first here.
-        if self.request.replies.answered(email) == Some(true) {
-            self.told_that_it_was_answered()?;
-        }
+        self.approved_knowing(self.request.replies.answered(email))?;
         let noted = self.request.replies.note(email, crate::wall_clock_ms());
         self.noted = Some(noted.map_err(|_| not_noted())?);
         Ok(())

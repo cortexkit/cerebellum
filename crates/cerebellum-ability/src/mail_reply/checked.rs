@@ -5,6 +5,11 @@
 //! provider doesn't always write or remove one. So the provider's name has to
 //! stand on exactly one header, and anything that could be a second one means
 //! that nothing is proven.
+//!
+//! This can't tell a forged header from a real one where the provider wrote none
+//! at all: a sender's header then stands there alone and counts. So a proven
+//! sender only leaves a warning off the card on which the person decides. It must
+//! never let an answer go out without that card.
 
 use crate::{caps, mime};
 

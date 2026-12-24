@@ -552,7 +552,14 @@ async fn a_saved_allow_still_shows_the_card_and_a_dont_allow_refuses_without_one
     let domain = RecipientScope::parse("domain", Some("example.com")).unwrap();
     // The sender of an email chooses the capital letters in its address.
     let other_case = RecipientScope::parse("exact", Some(&WRITER.to_uppercase())).unwrap();
-    for recipients in [exact(), other_case, domain, RecipientScope::Anyone {}] {
+    let tagged = RecipientScope::parse("exact", Some("writer+x@example.com")).unwrap();
+    for recipients in [
+        exact(),
+        other_case,
+        tagged,
+        domain,
+        RecipientScope::Anyone {},
+    ] {
         let rig = Replies::new();
         rig.add_rule(Effect::Allow, exact()).await;
         rig.add_rule(Effect::Block, recipients).await;

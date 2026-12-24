@@ -8,7 +8,7 @@
 //! until Mail was asked for its signatures and named none of ours. A call removes
 //! only a note that it wrote itself, and only if Mail answered when it was asked
 //! to make the signature. Mail has to name none twice before any other note
-//! goes, and that is the watch's work.
+//! goes, without another call in between, and that is the watch's work.
 //!
 //! As long as the note exists and no call removes the text, a watch looks again
 //! every two minutes. While Mail is closed that look sends Mail nothing. Without
@@ -64,18 +64,24 @@ pub(crate) enum Attempt {
     /// The note is gone.
     Removed,
     /// Mail names no temporary signature now. The note stays until Mail was
-    /// asked a second time.
-    NamedNone,
+    /// asked a second time, and no call had it make one in between.
+    NamedNone(Makings),
     /// Mail doesn't run, was too slow, still names one, or macOS doesn't let
     /// this program control it.
     Failed,
 }
 
+/// How many signatures calls were about to have Mail make since the start. Mail
+/// may make the last one late, so a "none" from before it says nothing about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Makings(u64);
+
 /// Deletes the temporary signatures of a running Mail. It blocks, never starts
-/// Mail and never makes macOS ask the person for permission. The flag says that
-/// Mail named none a few seconds ago. Only then may it call
-/// [`Leftovers::confirm`] for a Mail that names none.
-pub(crate) type Remover = Arc<dyn Fn(&Leftovers, bool) -> Attempt + Send + Sync>;
+/// Mail and never makes macOS ask the person for permission. It gets the number
+/// of makings when Mail named none a few seconds ago, if it did. Only while that
+/// is still the number may it call [`Leftovers::confirm`] for a Mail that names
+/// none.
+pub(crate) type Remover = Arc<dyn Fn(&Leftovers, Option<Makings>) -> Attempt + Send + Sync>;
 
 /// Whose text may still be in Mail when a call has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,6 +160,7 @@ struct State {
     /// How many calls may still make a signature. The note stays for them,
     /// although Mail names none yet.
     expected: usize,
+    makings: Makings,
     /// The names that this process used or that Mail named, and that Mail may
     /// still have.
     names: Vec<Name>,
@@ -203,6 +210,7 @@ impl Leftovers {
             state: Mutex::new(State {
                 note,
                 expected: 0,
+                makings: Makings(0),
                 names: Vec::new(),
                 unchecked: exists,
                 ask_twice: exists,
@@ -278,10 +286,16 @@ impl Leftovers {
 
     /// A signature with this name is about to be made.
     pub(crate) fn making(&self, name: &str) {
-        self.state().names.push(Name {
+        let mut state = self.state();
+        state.makings.0 += 1;
+        state.names.push(Name {
             name: name.to_owned(),
             in_use: true,
         });
+    }
+
+    pub(crate) fn makings(&self) -> Makings {
+        self.state().makings
     }
 
     /// Mail never got the event that makes the signature with this name.
@@ -417,10 +431,12 @@ impl Leftovers {
     /// One try. Says whether the note is gone.
     async fn attempt(self: &Arc<Self>) -> bool {
         // A question that finds a text and deletes it isn't the second "none",
-        // so a third one follows. More would not end if another device of the
+        // and neither is one after a call that had Mail make another text. So a
+        // third question follows. More would not end if another device of the
         // person kept putting the text back.
-        for named_none in [false, true, true] {
-            if named_none {
+        let mut named_none = None;
+        for _ in 0..3 {
+            if named_none.is_some() {
                 // Calls can use Mail meanwhile: nothing is locked now.
                 tokio::time::sleep(ASK_AGAIN).await;
             }
@@ -428,14 +444,14 @@ impl Leftovers {
             let tried = tokio::task::spawn_blocking(move || this.ask_mail(named_none)).await;
             match tried {
                 Ok(Attempt::Removed) => return true,
-                Ok(Attempt::NamedNone) => {}
+                Ok(Attempt::NamedNone(makings)) => named_none = Some(makings),
                 Ok(Attempt::Failed) | Err(_) => return false,
             }
         }
         false
     }
 
-    fn ask_mail(&self, named_none: bool) -> Attempt {
+    fn ask_mail(&self, named_none: Option<Makings>) -> Attempt {
         let Some(remover) = self.remover.get() else {
             return Attempt::Failed;
         };

@@ -174,7 +174,10 @@ fn check_reviewed_mail_commit(
     revisions: &MacReviewRevisions,
 ) -> Result<(), String> {
     let commit = reviewed_ancestor(sha)?;
-    check_reviewed_tree(&commit, "Mail")?;
+    let paths = reviewed_pathspecs();
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    check_index(&paths, "Mail")?;
+    check_reviewed_paths(&commit, &paths, "Mail")?;
     check_reviewed_release_script(
         &commit,
         "Mail binding line",
@@ -234,7 +237,7 @@ fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
     println!("cargo:rerun-if-changed=../..");
     let checked = (|| {
         let commit = reviewed_ancestor(sha)?;
-        check_picture_review_index()?;
+        check_index(picture_text_review::PROTECTED_PATHS, "picture-text")?;
         check_reviewed_paths(
             &commit,
             picture_text_review::PROTECTED_PATHS,
@@ -259,13 +262,13 @@ fn bind_macos_picture_text_review(revisions: &MacReviewRevisions) {
     }
 }
 
-fn check_picture_review_index() -> Result<(), String> {
+fn check_index(paths: &[&str], subject: &str) -> Result<(), String> {
     let mut args = vec!["ls-files", "-v", "-z", "--"];
-    args.extend_from_slice(picture_text_review::PROTECTED_PATHS);
+    args.extend_from_slice(paths);
     let output = git_capture(&args)
         .ok()
         .filter(|out| out.status.success())
-        .ok_or("Git could not inspect the picture-text index")?;
+        .ok_or_else(|| format!("Git could not inspect the {subject} index"))?;
     // Git status can hide edits to paths marked assume-unchanged or
     // skip-worktree. Accept only ordinary tracked entries in this inventory.
     if output
@@ -275,7 +278,9 @@ fn check_picture_review_index() -> Result<(), String> {
     {
         Ok(())
     } else {
-        Err("the picture-text index has entries Git cannot treat as ordinary tracked files".into())
+        Err(format!(
+            "the {subject} index has entries Git cannot treat as ordinary tracked files"
+        ))
     }
 }
 
@@ -348,7 +353,9 @@ fn check_reviewed_readers_commit(
         .map(|(_, sha)| sha)
         .ok_or("must have the form <name>@<commit sha>")?;
     let commit = reviewed_ancestor(sha)?;
-    check_reviewed_tree(&commit, "reader")?;
+    let paths = reviewed_pathspecs();
+    let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+    check_reviewed_paths(&commit, &paths, "reader")?;
     check_reviewed_release_script(
         &commit,
         "readers binding line",
@@ -385,19 +392,16 @@ fn paired_or(
     }
 }
 
-/// Whether the paths of `readers_review_paths` are still those of `commit`.
-fn check_reviewed_tree(commit: &str, subject: &str) -> Result<(), String> {
+/// The paths of `readers_review_paths` as Git takes them.
+fn reviewed_pathspecs() -> Vec<String> {
     let toolchain = format!(":(top,glob){}*", readers_review_paths::TOOLCHAIN_PREFIX);
-    let exclusions: Vec<_> = readers_review_paths::EXCLUDED
+    let exclusions = readers_review_paths::EXCLUDED
         .iter()
-        .map(|(path, _)| format!(":(top,exclude,literal){path}"))
-        .collect();
-    let mut paths = vec![toolchain.as_str()];
-    paths.extend(exclusions.iter().map(String::as_str));
-    for path in readers_review_paths::reviewed_paths() {
-        paths.push(path);
-    }
-    check_reviewed_paths(commit, &paths, subject)
+        .map(|(path, _)| format!(":(top,exclude,literal){path}"));
+    std::iter::once(toolchain)
+        .chain(exclusions)
+        .chain(readers_review_paths::reviewed_paths().map(str::to_owned))
+        .collect()
 }
 
 fn reviewed_ancestor(sha: &str) -> Result<String, String> {
@@ -423,7 +427,16 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
         ":(top,exclude,literal){}",
         readers_review_binding::RELEASE_SCRIPT
     );
-    let mut diff = vec!["diff", "--quiet", "--no-ext-diff", commit, "HEAD", "--"];
+    let mut diff = vec![
+        "diff",
+        "--quiet",
+        "--no-ext-diff",
+        // Otherwise .gitmodules, which nobody reviews, could hide a submodule.
+        "--ignore-submodules=none",
+        commit,
+        "HEAD",
+        "--",
+    ];
     diff.extend_from_slice(paths);
     diff.push(&release_script);
     // A diff of two commits does not see staged, unstaged or new files. Even

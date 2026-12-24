@@ -308,6 +308,47 @@ async fn a_signature_that_mail_makes_after_the_call_has_asked_is_removed() {
     }
 }
 
+/// The watch has asked Mail once. Its second question waits for another call,
+/// whose signature Mail makes late as well. The first "none" says nothing about
+/// that signature.
+#[tokio::test(start_paused = true)]
+async fn a_late_signature_between_the_two_questions_of_the_watch_is_removed() {
+    const LATE: &str = "Alfonso temporary text 1f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516";
+    let fake = Fake::default();
+    let leftovers = Arc::new(Leftovers::default());
+    let call = |leftovers: &Arc<Leftovers>, name: &str| {
+        let running = leftovers.expect().unwrap();
+        leftovers.making(name);
+        leftovers.may_come_late();
+        drop(running);
+        leftovers.named_in_call(&[]);
+    };
+    let (this, ask) = (Arc::downgrade(&leftovers), fake.remover());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let questions = Arc::clone(&asked);
+    leftovers.connect(Arc::new(move |leftovers, named_none| {
+        if questions.fetch_add(1, Ordering::SeqCst) == 1 {
+            call(&this.upgrade().unwrap(), LATE);
+        }
+        ask(leftovers, named_none)
+    }));
+    call(&leftovers, OLD);
+    assert_eq!(leftovers.call_ended(Some(OLD)), None);
+    assert!(leftovers.may_exist() && leftovers.watches());
+
+    tokio::time::sleep(Duration::from_millis(10_500)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    assert!(leftovers.may_exist(), "nobody would look for the text");
+    fake.add_signature(LATE);
+    // The third question finds it. The next two, after 30 s, name none.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fake.signatures(), Vec::<String>::new());
+    assert!(leftovers.may_exist());
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    assert!(!leftovers.may_exist() && !leftovers.watches());
+    assert_eq!(asked.load(Ordering::SeqCst), 5);
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_tries_after_a_call_go_on_until_the_text_is_gone() {
     for (case, fails) in [

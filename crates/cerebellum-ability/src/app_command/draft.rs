@@ -187,7 +187,7 @@ fn check_text(text: &str, field: TextField) -> Result<(), DraftReason> {
     if !shows_something(text) {
         return Err(Blank);
     }
-    if hidden::has_invisible(text) || hidden::has_long_gap(text) {
+    if hidden::hides_something(text) {
         return Err(TextControl);
     }
     Ok(())
@@ -198,23 +198,21 @@ fn refused_in_subject(c: char) -> bool {
 }
 
 /// `text` without what a subject may not hold. A control character becomes a
-/// space, because it can stand between two words. A character that shows
-/// nothing goes.
+/// space, because it can stand between two words, and so does a blank of an
+/// unusual kind. A character that shows nothing goes, and so do the marks and
+/// blanks that a row has too many.
 pub(crate) fn clean_subject(text: &str) -> String {
-    let text: Vec<char> = text.chars().collect();
+    let text = hidden::without_excess_marks(text);
     let clean = |(at, &c): (usize, &char)| match c {
         c if refused_in_subject(c) => Some(' '),
         c => (!hidden::is_hidden(&text, at)).then_some(c),
     };
-    text.iter().enumerate().filter_map(clean).collect()
+    let text: Vec<char> = text.iter().enumerate().filter_map(clean).collect();
+    hidden::with_plain_blanks(&text)
 }
 
 fn control(c: char) -> bool {
-    !is_joiner(c) && contains_control(c.encode_utf8(&mut [0; 4]))
-}
-
-fn is_joiner(c: char) -> bool {
-    matches!(c, '\u{200c}' | '\u{200d}')
+    !hidden::depends_on_its_place(c) && contains_control(c.encode_utf8(&mut [0; 4]))
 }
 
 fn refuse(field: impl Into<String>, reason: DraftReason) -> DraftError {

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::mail_leftovers::{Attempt, Leftovers};
+use crate::mail_leftovers::{Attempt, Leftovers, Makings};
 
 use super::{
     text::{hold, leftovers_in},
@@ -18,12 +18,12 @@ const TRY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a try waits for calls that are putting their text in.
 const TRY_WAIT: Duration = Duration::from_secs(20);
 
-/// Remove every temporary signature of a running Mail now. `named_none` says
-/// that Mail named none a few seconds ago.
+/// Remove every temporary signature of a running Mail now. `named_none` is the
+/// number of makings when Mail named none a few seconds ago.
 pub(super) fn remove_leftovers<A: Adapter>(
     adapter: &mut A,
     leftovers: &Leftovers,
-    named_none: bool,
+    named_none: Option<Makings>,
 ) -> Attempt {
     let lock = adapter.text_lock();
     let Ok(_held) = hold(&lock, Instant::now() + TRY_WAIT, &|| Ok(())) else {
@@ -33,6 +33,9 @@ pub(super) fn remove_leftovers<A: Adapter>(
     if !leftovers.may_exist() {
         return Attempt::Removed;
     }
+    // Calls make their signatures under the lock, so this number holds until the
+    // end of the try.
+    let makings = leftovers.makings();
     let mut budget = Budget {
         deadline: Instant::now() + TRY_TIMEOUT,
         remaining: TRY_TIMEOUT,
@@ -43,11 +46,13 @@ pub(super) fn remove_leftovers<A: Adapter>(
         let found = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
         leftovers.asked(true);
         if found.is_empty() {
-            return Ok(match named_none {
-                true if leftovers.confirm(&found) => Attempt::Removed,
+            return Ok(if named_none != Some(makings) {
+                Attempt::NamedNone(makings)
+            } else if leftovers.confirm(&found) {
+                Attempt::Removed
+            } else {
                 // A call that runs now still needs the note.
-                true => Attempt::Failed,
-                false => Attempt::NamedNone,
+                Attempt::Failed
             });
         }
         for name in &found {
@@ -56,7 +61,7 @@ pub(super) fn remove_leftovers<A: Adapter>(
         // What Mail names afterwards decides, not what it answered above.
         let left = leftovers_in(budget.event(|time| adapter.signature_names(time))?);
         if left.is_empty() {
-            return Ok(Attempt::NamedNone);
+            return Ok(Attempt::NamedNone(makings));
         }
         leftovers.confirm(&left);
         Ok::<_, MailError>(Attempt::Failed)

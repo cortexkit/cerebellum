@@ -43,14 +43,14 @@ fn one(address: &str) -> String {
 #[test]
 fn preserves_exact_decoded_strings_and_recipient_order() {
     let draft = accepted(
-        r#"{"body":" \t café\n ","to":["First+tag@EXAMPle.com","first+tag@example.com"],"subject":" e\u0301 "}"#,
+        r#"{"body":"\t\tcafé\n ","to":["First+tag@EXAMPle.com","first+tag@example.com"],"subject":" e\u0301 "}"#,
     );
     assert_eq!(
         draft.to(),
         ["First+tag@EXAMPle.com", "first+tag@example.com"]
     );
     assert_eq!(draft.subject(), " e\u{0301} ");
-    assert_eq!(draft.body(), " \t café\n ");
+    assert_eq!(draft.body(), "\t\tcafé\n ");
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn accepts_joined_text_but_not_joiners_or_unicode_whitespace_alone() {
         refused(text_request(blank, "b"), "/subject", Blank);
         refused(text_request("s", blank), "/body", Blank);
     }
-    assert_eq!(accepted(text_request("s", "\t b\n")).body(), "\t b\n");
+    assert_eq!(accepted(text_request("s", "\t\tb\n")).body(), "\t\tb\n");
     refused(text_request("s", "\t\n"), "/body", Blank);
     refused(text_request("\t", "b"), "/subject", TextControl);
 }
@@ -327,12 +327,31 @@ fn ordinary_greetings_and_composed_emoji_are_accepted() {
         "السلام علیکم، آپ کیسے ہیں؟",
         "שלום, מה שלומך?",
         "안녕하세요",
+        // A Persian and an Arabic abbreviation, and Malayalam as it was written
+        // before it had letters of its own for this.
+        "سال ۱۴۰۳ ه\u{200d}. و ه\u{200d}",
+        "(١٤٤٥ ه\u{200d})",
+        "അവന\u{d4d}\u{200d} വന്നു, അവന\u{d4d}\u{200d}",
+        // Thai, Lao, Khmer and Burmese with places where a line may break.
+        "สวัสดี\u{200b}ครับ ที่\u{200b}นี่",
+        "ສະບາຍດີ\u{200b}ທ່ານ",
+        "ភាសា\u{200b}ខ្មែរ",
+        "မြန်မာ\u{200b}စာ",
+        // Burmese for "to hope" and "to reduce", with five marks in a row.
+        "မျှော်လင့်ပါတယ်။ လျှော့ပါ။",
+        // French and German numbers and signs, and Japanese names.
+        "Déjà\u{a0}? 1\u{202f}250,00\u{a0}€ «\u{a0}oui\u{a0}» ❤\u{fe0f}\u{a0}!",
+        "\u{3000}山田\u{3000}太郎 様",
         // Families, a couple, jobs, skin tones, flags, keycaps, and signs that
         // are a text or an emoji.
         "👨\u{200d}👩\u{200d}👧\u{200d}👦 👩\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨",
         "👩🏽\u{200d}💻 🕵\u{fe0f}\u{200d}♂\u{fe0f} 🏋🏿\u{200d}♀\u{fe0f}",
         "👍🏻👍🏿 👋🏾",
         "🇩🇪🇯🇵 🏳\u{fe0f}\u{200d}🌈 🏴\u{200d}☠\u{fe0f}",
+        // England, Scotland and Wales.
+        "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+        "🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}!",
+        "🏴\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}🏴",
         "1\u{fe0f}\u{20e3} #\u{fe0f}\u{20e3} *\u{fe0f}\u{20e3} 2\u{20e3}",
         "❤\u{fe0f} ❤\u{fe0e} ©\u{fe0f} ㊗\u{fe0f} ☺\u{fe0f}!",
     ] {
@@ -367,8 +386,32 @@ fn text_that_the_person_cannot_see_is_refused() {
         "a\u{200d}b",
         "1\u{fe0f}",
         "1\u{fe0f}2",
-        // The parts of a flag that aren't a flag.
+        // A joiner beside a sign of the same script, which joins nothing.
+        "م\u{200c}، x",
+        "،\u{200c}م",
+        "،\u{200d}م",
+        "क।\u{200d}ष",
+        "क\u{200c}। ष",
+        // A joiner at the end of a word that it doesn't change.
+        "क\u{200d} ष",
+        "٣\u{200d} م",
+        "a\u{200d}. b",
+        "ه\u{200d}\u{200d}.",
+        // Two places for a line break, or one beside something else.
+        "สวัสดี\u{200b}\u{200b}ครับ",
+        "สวัสดี\u{200b} ครับ",
+        "สวัสดี\u{200b}",
+        "สวัสดี\u{200b}x",
+        "๑\u{200b}ครับ",
+        "日\u{200b}本",
+        // The parts of a flag that aren't a flag, one letter in capitals, the
+        // code of Texas, tags behind a complete flag, and behind another emoji.
         "🏴\u{e0067}\u{e007f}",
+        "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}",
+        "🏴\u{e0067}\u{e0062}\u{e0045}\u{e006e}\u{e0067}\u{e007f}",
+        "🏴\u{e0075}\u{e0073}\u{e0074}\u{e0078}\u{e007f}",
+        "🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}\u{e0067}",
+        "👩\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
     ] {
         hidden(text);
     }
@@ -379,8 +422,8 @@ fn text_far_below_the_rest_is_refused() {
     let below = |gap: &str| text_request("s", &format!("Thanks!{gap}and more"));
     for gap in [
         "\n".repeat(6),
-        "\n \t".repeat(5) + "\n",
-        "\n\u{3000}\u{a0}\n\n \n\n\n".into(),
+        "\n  ".repeat(5) + "\n",
+        "\n\t\t\n\n \n\n\n".into(),
         "\u{2028}\u{2029}\n".repeat(2),
     ] {
         accepted(below(&gap));
@@ -388,17 +431,102 @@ fn text_far_below_the_rest_is_refused() {
     }
     // Any number of them, as long as something stands in between.
     accepted(below(&"\n\n\n.\n\n\n".repeat(50)));
-    // The same within one line, whatever kind of space it is.
-    for space in [" ", "\u{a0}", "\u{3000}"] {
-        accepted(below(&space.repeat(200)));
-        refused(below(&space.repeat(201)), "/body", TextControl);
-        accepted(below(&format!("{}.", space.repeat(150)).repeat(10)));
-    }
     refused(
         text_request("s", &format!("{}Hi", "\n".repeat(6))),
         "/body",
         TextControl,
     );
+}
+
+#[test]
+fn a_row_of_blanks_has_one_kind_and_is_short() {
+    let body = |text: &str| check_body(text);
+    for blank in [" ", "\t"] {
+        let row = |count: usize| blank.repeat(count);
+        for (text, most) in [
+            (("a", "b"), 40),
+            (("", "b"), 40),
+            (("a\n", "b"), 40),
+            (("a", ""), 2),
+            (("a", "\nb"), 2),
+            (("a", "\u{2029}b"), 2),
+            (("a\n", "\nb"), 2),
+        ] {
+            let text = |count| format!("{}{}{}", text.0, row(count), text.1);
+            assert_eq!(body(&text(most)), Ok(()), "{:?}", text(most));
+            assert_eq!(body(&text(most + 1)), Err(TextControl), "{:?}", text(1));
+        }
+    }
+    for mixed in ["a \tb", "a\t b", "a  \t b", " \tb", "a \t"] {
+        assert_eq!(body(mixed), Err(TextControl), "{mixed:?}");
+    }
+    // Many short rows are the table or the list that they look like.
+    assert_eq!(body(&"a    b\tc\n".repeat(500)), Ok(()));
+}
+
+#[test]
+fn a_blank_of_another_kind_stands_alone_between_two_characters() {
+    for blank in ('\0'..=char::MAX).filter(|c| c.is_whitespace()) {
+        let usual = matches!(blank, ' ' | '\t' | '\n' | '\u{2028}' | '\u{2029}');
+        let single = matches!(blank, '\u{a0}' | '\u{202f}' | '\u{3000}');
+        let begins = usual || blank == '\u{3000}';
+        for (text, allowed) in [
+            (format!("a{blank}b"), usual || single),
+            (format!("{blank}b"), begins),
+            (format!("a\n{blank}b"), begins),
+            (format!("a\u{2028}{blank}b"), begins),
+            (format!("a{blank}"), usual),
+            (format!("a{blank}\nb"), usual),
+            (format!("a\n{blank}\nb"), usual),
+            (format!("a{blank}{blank}b"), usual),
+            (format!("{blank}{blank}b"), usual),
+        ] {
+            let expected = if allowed { Ok(()) } else { Err(TextControl) };
+            assert_eq!(check_body(&text), expected, "{text:?}");
+        }
+        for beside in [' ', '\t', '\u{a0}', '\u{3000}'] {
+            if usual || beside == blank {
+                continue;
+            }
+            for text in [format!("a{blank}{beside}b"), format!("a{beside}{blank}b")] {
+                assert_eq!(check_body(&text), Err(TextControl), "{text:?}");
+            }
+        }
+    }
+    // The subject has the same rule, and no line breaks or tabs.
+    let subject = |text: &str| MailDraft::new(None, &["ada@example.com"], text, "b").is_ok();
+    assert!(subject("a\u{a0}b"));
+    for text in ["a\u{2003}b", "a\u{a0} b", "a\u{a0}", "a   ", "a\tb"] {
+        assert!(!subject(text), "{text:?}");
+    }
+}
+
+#[test]
+fn more_marks_on_one_letter_than_can_be_told_apart_are_refused() {
+    let marked = |marks: &str| format!("x{marks}y");
+    for (marks, allowed) in [
+        ("\u{301}\u{302}\u{303}\u{304}", true),
+        ("\u{338}\u{338}\u{338}\u{338}\u{338}", false),
+        // What stands between marks and shows nothing begins no new row.
+        ("\u{64b}\u{64c}\u{200c}\u{64d}\u{64e}", true),
+        ("\u{64b}\u{64c}\u{200c}\u{64d}\u{64e}\u{64f}", false),
+        // Six are enough for every Burmese word, but only of Burmese marks.
+        ("\u{103b}\u{103d}\u{103e}\u{1031}\u{102c}\u{103a}", true),
+        (
+            "\u{103b}\u{103d}\u{103e}\u{1031}\u{102c}\u{1037}\u{103a}",
+            false,
+        ),
+        ("\u{103b}\u{103e}\u{1031}\u{102c}\u{301}", false),
+        ("\u{301}\u{103b}\u{103e}\u{1031}\u{102c}", false),
+    ] {
+        let text = marked(marks);
+        let expected = if allowed { Ok(()) } else { Err(TextControl) };
+        assert_eq!(check_body(&text), expected, "{text:?}");
+        let subject = MailDraft::new(None, &["ada@example.com"], &text, "b");
+        assert_eq!(subject.is_ok(), allowed, "{text:?}");
+    }
+    // Any number of letters may have some.
+    assert_eq!(check_body(&"e\u{301}\u{323}".repeat(500)), Ok(()));
 }
 
 #[test]

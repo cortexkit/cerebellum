@@ -402,44 +402,90 @@ async fn matching_requires_exact_sender_scope_all_recipients_and_no_block() {
     assert!(store.state.lock().await.reviews.is_empty());
 }
 
-/// Most mail systems deliver "Boss@" and "boss@" to the same person.
+/// Most mail systems deliver "Boss@" and "boss@" to the same person, and many
+/// also "boss+anything@".
 #[tokio::test]
-async fn a_block_for_one_address_holds_in_upper_and_lower_case() {
+async fn a_block_for_one_address_holds_for_every_spelling_of_the_mailbox() {
+    for (in_rule, written, other) in [
+        ("boss@example.org", "BOSS@example.org", "boss2@example.org"),
+        (
+            "boss@example.org",
+            "boss+x@example.org",
+            "b.oss@example.org",
+        ),
+        (
+            "boss+a@example.org",
+            "boss@example.org",
+            "a+boss@example.org",
+        ),
+        (
+            "boss@gmail.com",
+            "b.oss+x@googlemail.com",
+            "boss2@gmail.com",
+        ),
+    ] {
+        let store = Store::default();
+        let drain = FirstDrain::default();
+        let to = [written.to_owned()];
+        // The sender is written in another way than in the rule, too.
+        let from_alias = SendScope {
+            sender: "aLIAS+news@Example.Test",
+            ..scope(&to)
+        };
+        add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
+        let before = evaluate(&store, scope(&to), &drain).await;
+        let marked = store
+            .with_commit_rules(cutoff(), |rules| {
+                rules.authorize(scope(&to), &before, Some(&computer()), &drain)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let issue = || {
+            store.with_commit_rules(cutoff(), |rules| {
+                rules.authorize_issue(scope(&to), &marked, Some(&computer()))
+            })
+        };
+        let handoff = issue().await.unwrap().unwrap();
+
+        let boss = RecipientScope::parse("exact", Some(in_rule)).unwrap();
+        let block = add(&store, &boss, Effect::Block).await;
+        // A new "Don't allow" waits for the email that is just leaving, and one
+        // that comes before its last step stops it.
+        assert!(handoff.blocked_by(&block), "{written}");
+        assert_eq!(issue().await.unwrap().err(), Some(Refusal::Blocked));
+        for query in [scope(&to), from_alias] {
+            let evaluated = evaluate(&store, query, &drain).await;
+            assert!(matches!(evaluated.path, Path::Blocked), "{written}");
+        }
+        let other = [other.to_owned()];
+        let evaluated = evaluate(&store, scope(&other), &drain).await;
+        assert!(matches!(evaluated.path, Path::Covered(_)), "{other:?}");
+    }
+}
+
+/// The person allowed only the spelling that they saw.
+#[tokio::test]
+async fn an_allow_for_one_address_covers_no_other_spelling() {
     let store = Store::default();
     let drain = FirstDrain::default();
-    let written = ["BOSS@example.org".to_owned()];
-    let from_alias = SendScope {
-        sender: "aLIAS@Example.Test",
-        ..scope(&written)
-    };
-    add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
-    let before = evaluate(&store, scope(&written), &drain).await;
-    let marked = store
-        .with_commit_rules(cutoff(), |rules| {
-            rules.authorize(scope(&written), &before, Some(&computer()), &drain)
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let handoff = store
-        .with_commit_rules(cutoff(), |rules| {
-            rules.authorize_issue(scope(&written), &marked, Some(&computer()))
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
-    let boss = RecipientScope::parse("exact", Some("boss@example.org")).unwrap();
-    let block = add(&store, &boss, Effect::Block).await;
-    // A new "Don't allow" waits for the email that is just leaving.
-    assert!(handoff.blocked_by(&block));
-    for query in [scope(&written), from_alias] {
-        let evaluated = evaluate(&store, query, &drain).await;
-        assert!(matches!(evaluated.path, Path::Blocked), "{}", query.sender);
+    let boss = RecipientScope::parse("exact", Some("boss@gmail.com")).unwrap();
+    add(&store, &boss, Effect::Allow).await;
+    for (to, covered) in [
+        ("boss@gmail.com", true),
+        ("boss+x@gmail.com", false),
+        ("b.oss@gmail.com", false),
+        ("boss@googlemail.com", false),
+        ("Boss@gmail.com", false),
+    ] {
+        let to = [to.to_owned()];
+        let evaluated = evaluate(&store, scope(&to), &drain).await;
+        assert_eq!(
+            matches!(evaluated.path, Path::Covered(_)),
+            covered,
+            "{to:?}"
+        );
     }
-    let other = ["boss2@example.org".to_owned()];
-    let evaluated = evaluate(&store, scope(&other), &drain).await;
-    assert!(matches!(evaluated.path, Path::Covered(_)));
 }
 
 #[tokio::test(start_paused = true)]
