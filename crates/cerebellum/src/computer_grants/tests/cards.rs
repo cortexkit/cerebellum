@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent_grants::{GrantHolder, GrantSubject};
+use cerebellum_ability::label::clean_publisher;
 
 mod deleted_fonso;
 #[cfg(takeover_timed_approval_reviewed)]
@@ -1621,6 +1622,13 @@ fn the_publisher_and_the_app_survive_a_long_name_and_hostile_values() {
     // A finished line isn't cleaned again.
     assert_eq!(card(None, &app)[1], app);
     assert_eq!(card(None, "\u{200b}"), ["unknown", "com.example.Editor"]);
+    // A publisher whose name differs from a known one only by something that
+    // nobody sees doesn't look like it, and neither line loses its digest.
+    let forged = clean_publisher("Example,\u{200b} Inc.").unwrap();
+    assert!(forged.starts_with("Example, Inc.…"), "{forged}");
+    for publisher in ["Example,\u{200b} Inc.", &forged] {
+        assert_eq!(card(Some(publisher), "com.example.Editor")[0], forged);
+    }
     // A publisher's name can't show an app that isn't this one.
     assert_eq!(
         card(

@@ -333,7 +333,8 @@ impl AppCode for RunningCode {
             let publisher =
                 apple_signer::publisher(signature.leaf_common_name.as_deref(), satisfies)?;
             // Read last, so that all of the above was about this process.
-            self.same_process().ok().map(|()| publisher)
+            self.same_process().ok()?;
+            cerebellum_ability::label::clean_publisher(&publisher)
         };
         crate::computer_grants::AppProvenance {
             publisher: read(),
