@@ -134,22 +134,6 @@ async fn a_signature_that_could_not_be_deleted_goes_with_the_next_call() {
 
 /// A timed-out event still reaches Mail, so a signature whose making timed out
 /// must be deleted as well.
-/// One call in which Mail doesn't answer `stage`. A call has four and a half
-/// seconds of real time for its text, and a busy test computer can use them up by
-/// itself. Such a call says nothing about the timeout, so it's made again.
-async fn timed_out_at(stage: Step, action: &str) -> (Fake, Value) {
-    for _ in 0..10 {
-        let fake = fake_at(stage, Change::TimedOut);
-        let f = allowed(&fake).await;
-        let started = std::time::Instant::now();
-        let reply = call(&f, action, SEND).await;
-        if started.elapsed() < Duration::from_secs(2) {
-            return (fake, reply);
-        }
-    }
-    panic!("no call was quick enough to tell anything");
-}
-
 #[tokio::test]
 async fn a_timeout_at_each_event_says_what_is_true() {
     for action in COMMANDS {
@@ -184,7 +168,9 @@ async fn a_timeout_at_each_event_says_what_is_true() {
             if other {
                 continue;
             }
-            let (fake, reply) = timed_out_at(stage, action).await;
+            let fake = fake_at(stage, Change::TimedOut);
+            let f = allowed(&fake).await;
+            let reply = call(&f, action, SEND).await;
             match stage {
                 Accounts => assert_eq!(
                     reply,
@@ -204,6 +190,18 @@ async fn a_timeout_at_each_event_says_what_is_true() {
                 }
                 Save | Send | Id => {
                     assert_eq!(reply["result"]["status"], "uncertain", "{stage:?}");
+                }
+                // Mail may still make it after it was asked for the names, so
+                // that it names none now proves nothing.
+                MakeSignature => {
+                    assert_eq!(reply["outcome"], "mail_failed", "{action}");
+                    assert_eq!(reply["residual_message"], true, "{action}");
+                    let message = reply["message"].as_str().unwrap();
+                    let left = message.strip_prefix(left_behind(action)).unwrap();
+                    assert!(
+                        left.starts_with(" Its text may still be in Mail's list of signatures"),
+                        "{action}: {message}"
+                    );
                 }
                 _ => assert_given_up(&reply, action, "mail_failed", &format!("{stage:?}")),
             }
