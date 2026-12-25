@@ -16,6 +16,9 @@ pub(crate) struct SavedRule {
     pub(crate) id: String,
     /// False when the same rule was there already.
     pub(crate) created: bool,
+    /// False while the shared permissions pause: then no rule lets an email go, and this
+    /// one goes by the answer to its card.
+    pub(crate) counts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,9 +139,14 @@ impl Store {
             return Err(withdrawn);
         }
         let live = || drain.ready() && live();
+        let counts = !rules.state.shared.paused();
         if let Some(id) = existing {
             return if live() {
-                Ok(SavedRule { id, created: false })
+                Ok(SavedRule {
+                    id,
+                    created: false,
+                    counts,
+                })
             } else {
                 Err(NotSaved::Stopped)
             };
@@ -168,6 +176,7 @@ impl Store {
         Ok(SavedRule {
             id: rule.rule_id.clone(),
             created: true,
+            counts,
         })
     }
 }

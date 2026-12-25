@@ -88,6 +88,40 @@ async fn a_verified_answer_saves_the_rule_before_the_message_is_made_and_then_se
     }
 }
 
+/// While the permissions shared between the computers pause, no rule lets an email go. The
+/// person has just approved this one, so it goes by their answer.
+#[tokio::test]
+async fn the_email_goes_by_the_answer_while_no_rule_counts() {
+    let fake = Fake::sole_owner();
+    let f = rig_with(&fake);
+    let phone =
+        crate::fleet_permissions::tests::signed_mail::Phone::paired_with(&f.planes.management);
+    phone.await.pause().await;
+    assert_eq!(
+        result_of(&reply_to_always(&f, TO_ZOE).await),
+        json!({"result": {"status": "sent"}, "rule_saved": true})
+    );
+    writes(&fake, 1);
+    let saved = rules(&f).await;
+    assert_eq!(saved.len(), 1);
+    let row = audited(&f).await;
+    assert_eq!(row["rule_id"], saved[0].rule_id);
+    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+    // The rule itself still waits for the pause to end.
+    let scope = SendScope {
+        agent_id: AGENT,
+        mail_account_id: &saved[0].account.mail_account_id,
+        sender: &saved[0].from[0],
+        recipients: &["zoe@example.com".to_owned()],
+    };
+    let store = &f.planes.management.email_rules;
+    let drain = &f.planes.management.agent_grants().revoke_drain;
+    let here = || std::future::ready(Some(saved[0].computer.clone()));
+    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let next = store.evaluate(scope, here, drain, cutoff).await.unwrap();
+    assert!(matches!(next.path, Path::Review(_)));
+}
+
 #[tokio::test]
 async fn a_plain_send_on_the_same_card_saves_nothing() {
     let fake = Fake::sole_owner();

@@ -4,7 +4,8 @@
 //! The rule widens what the agent may do later, so it is saved only when it
 //! could also be saved on the Permissions page at that moment. It is saved
 //! before the message is made. From then on the send relies on the rule and no
-//! longer on the card: whatever ends the rule also stops this email.
+//! longer on the card: whatever ends the rule also stops this email. While the shared
+//! permissions pause, no rule lets an email go, so the send still relies on the card.
 //!
 //! Before that, the call waits until no other one uses Mail's signatures, which
 //! can take many seconds. Every check of the save comes after the wait, so a
@@ -158,7 +159,7 @@ pub(super) fn steps(
 }
 
 impl Save {
-    /// On success `evaluation` relies on the rule, and the other thread goes on
+    /// On success `evaluation` relies on the rule, if rules count now, and the other thread goes on
     /// to make the message. A rule that is only saved after `cutoff` would come
     /// too late for that.
     pub(super) async fn run(
@@ -249,6 +250,9 @@ async fn save(
         "already_saved"
     };
     let _ = services.card.rule.set((rule.id.clone(), source));
+    if !rule.counts {
+        return Ok(());
+    }
     let answered = std::mem::replace(&mut evaluation.path, Path::Covered(vec![rule.id]));
     if let Path::Review(review) = answered {
         services.management.email_rules.remove_review(&review).await;
