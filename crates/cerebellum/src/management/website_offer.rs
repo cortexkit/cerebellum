@@ -70,7 +70,7 @@ impl Subdomains {
 
 /// What the button of a lasting choice says when it counts on this computer only,
 /// although the person has others.
-const HERE: &str = " on this computer";
+pub(crate) const HERE: &str = " on this computer";
 
 /// On which computers the lasting choices of a card count.
 #[derive(Clone, Debug, PartialEq, Eq)]

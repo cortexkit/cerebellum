@@ -1,4 +1,8 @@
 //! Operator settings for Apple Mail sender inventory and durable sending rules.
+//!
+//! A "Don't allow" for every account that the page lists counts on all of the person's
+//! computers, wherever that is possible. In every other case, and for each permission,
+//! the page writes a rule of this computer.
 
 mod accounts;
 mod params;
@@ -9,7 +13,8 @@ use serde_json::{json, Map, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::email_rules::{self, Add, Effect, RecipientScope, ScopeError};
+use crate::email_rules::{self, Add, DenialCheck, Effect, RecipientScope, ScopeError};
+use crate::fleet_permissions::Forbidden;
 use crate::{AcceptedBindFacts, ModuleError, Planes, TerminalArbiter};
 
 use self::{accounts::Reader, params::Params};
@@ -123,7 +128,8 @@ impl Call<'_> {
         let computer = email_rules::computer_self(self.planes)
             .await
             .map_err(|_| Failure::code("computer_unknown"))?;
-        accounts::check_reviewed(&params.accounts, &self.read(&mut reader).await?)?;
+        let mut accounts = self.read(&mut reader).await?;
+        accounts::check_reviewed(&params.accounts, &accounts)?;
 
         let store = &self.planes.management.email_rules;
         let replaced_effect = match params.replaces {
@@ -133,7 +139,16 @@ impl Call<'_> {
         if params.effect == Effect::Allow || replaced_effect == Some(Effect::Block) {
             self.confirm(params.agent_id, replaced_effect == Some(Effect::Block))
                 .await?;
-            accounts::check_reviewed(&params.accounts, &self.read(&mut reader).await?)?;
+            accounts = self.read(&mut reader).await?;
+            accounts::check_reviewed(&params.accounts, &accounts)?;
+        }
+        if params.effect == Effect::Block
+            && accounts::names_every_sender(&params.accounts, &accounts)
+        {
+            let shared = self.forbid_everywhere(&params, &recipients);
+            if let Some(reply) = Box::pin(shared).await? {
+                return Ok(reply);
+            }
         }
 
         // Check the route and gate again inside the store lock, even after a
@@ -153,12 +168,50 @@ impl Call<'_> {
             .await
             .map_err(|error| match error {
                 email_rules::AddError::Normal(error) => Failure::from(error),
-                email_rules::AddError::SaveUnconfirmed => Failure::Reply(json!({
-                    "outcome":"save_unconfirmed",
-                    "message":"Mail couldn’t confirm the change. Check Permissions before trying again."
-                })),
+                email_rules::AddError::SaveUnconfirmed => Failure::unconfirmed(),
             })?;
         Ok(json!({"result": {"rules": rules}}))
+    }
+
+    /// Say this "Don't allow" for every account and on all of the person's computers.
+    /// `None` when that can't be done now. Then nothing was written, and it becomes a rule
+    /// of this computer.
+    async fn forbid_everywhere(
+        &self,
+        params: &params::AddParams<'_>,
+        recipients: &RecipientScope,
+    ) -> Result<Option<Value>, Failure> {
+        let grants = self.planes.management.agent_grants();
+        // Without the second one nobody could see such a "Don't allow" or take it back.
+        if !grants.can_share_a_no() || !crate::permissions::can_offer_a_signature(self.planes).await
+        {
+            return Ok(None);
+        }
+        let said = grants
+            .forbid_emails(params.agent_id, recipients, || self.live())
+            .await;
+        let row = match said {
+            Forbidden::NotShared => return Ok(None),
+            Forbidden::Stopped => return Err(Failure::Stopped),
+            Forbidden::Everywhere(row) => row,
+        };
+        // Only now, so that there is no moment without either. If this fails, both stand.
+        if let Some(old) = params.replaces {
+            let store = &self.planes.management.email_rules;
+            let removed = store.revoke_checked(old, DenialCheck::Device).await;
+            removed.map_err(|error| match error {
+                email_rules::Error::HandoffOutstanding => Failure::from(error),
+                _ => Failure::unconfirmed(),
+            })?;
+        }
+        if !grants.withdrawn_sends_ended().await {
+            return Err(email_rules::Error::HandoffOutstanding.into());
+        }
+        let row = row
+            .as_ref()
+            .and_then(crate::permissions::describe_shared_deny);
+        let row = row.ok_or_else(Failure::unconfirmed)?;
+        Ok(Some(json!({"result": {"rules": [row]}})))
     }
 
     /// `unblock` is true when the save removes a Block rule. That asks for the
@@ -223,6 +276,13 @@ impl Failure {
     fn code(code: &str) -> Self {
         Self::Reply(refusal(code))
     }
+
+    fn unconfirmed() -> Self {
+        Self::Reply(json!({
+            "outcome":"save_unconfirmed",
+            "message":"Mail couldn’t confirm the change. Check Permissions before trying again."
+        }))
+    }
 }
 
 impl From<email_rules::Error> for Failure {
@@ -252,4 +312,4 @@ pub(crate) struct Fixture {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

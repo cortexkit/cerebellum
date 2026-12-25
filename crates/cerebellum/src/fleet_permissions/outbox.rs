@@ -10,6 +10,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_guard::{Answer, AnswerState, OwnKind, RecordToSign};
 use serde_json::{json, Value};
 
@@ -27,7 +28,8 @@ struct Todo {
     /// The last look at the records couldn't be saved.
     look_again: bool,
     answers: Vec<Answer>,
-    removals: Vec<RecordToSign>,
+    /// The removals and the "Don't allow" of this computer that nobody has signed yet.
+    own: Vec<RecordToSign>,
     /// The group whose removals may be missing here, so that its permissions pause.
     paused_in: Option<String>,
     /// When time alone changes something: a record that is dated ahead.
@@ -125,9 +127,9 @@ impl AgentGrants {
             }
         }
         let mut signed = Vec::new();
-        for removal in todo.removals {
-            if self.hand_over(&removal).await {
-                signed.push(removal.id);
+        for own in todo.own {
+            if self.hand_over(&own).await {
+                signed.push(own.id);
             } else {
                 failed = true;
             }
@@ -186,9 +188,7 @@ impl AgentGrants {
             });
             if let Ok(looked) = looked {
                 let (own, paused, due_at_ms) = looked.reply;
-                // This version makes no "Don't allow" of its own.
-                let removals = own.into_iter().filter(|own| own.kind == OwnKind::Removal);
-                todo.removals = removals.collect();
+                todo.own = own;
                 if paused {
                     let saved = records.saved.as_ref();
                     todo.paused_in = saved.and_then(|saved| saved.computer.fleet_id.clone());
@@ -220,13 +220,28 @@ impl AgentGrants {
         self.fleet.ask(carrier::REPORT, params).await
     }
 
-    async fn hand_over(&self, removal: &RecordToSign) -> bool {
-        let Ok(record) = serde_json::from_slice::<Value>(&removal.record) else {
+    /// Whether this record needn't be handed over again.
+    async fn hand_over(&self, own: &RecordToSign) -> bool {
+        let Ok(record) = serde_json::from_slice::<Value>(&own.record) else {
             return false;
         };
-        self.fleet
-            .ask(carrier::SIGN_REMOVAL, json!({"record": record}))
-            .await
+        let mut params = json!({"record": record});
+        let method = match own.kind {
+            OwnKind::Deny => {
+                // The record names what it forbids only by a digest.
+                let Some(payload) = &own.payload else {
+                    return false;
+                };
+                params["payload_b64url"] = json!(URL_SAFE_NO_PAD.encode(payload));
+                carrier::SIGN_DENY
+            }
+            _ => carrier::SIGN_REMOVAL,
+        };
+        match self.fleet.call(method, params).await {
+            // It goes on counting here, and nobody can carry it anywhere else.
+            Err(carrier::Failed::NeverSigned) => own.kind == OwnKind::Deny,
+            reply => taken_over(method, reply),
+        }
     }
 
     async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
@@ -277,14 +292,19 @@ impl super::Fleet {
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {
-        let Some(carrier) = self.carrier.get() else {
-            return false;
-        };
-        match carrier.call(method, params).await {
-            Ok(reply) => method == carrier::RESYNC || reply["queued"] == true,
-            Err(carrier::NoAnswer) => false,
+        taken_over(method, self.call(method, params).await)
+    }
+
+    async fn call(&self, method: &'static str, params: Value) -> Result<Value, carrier::Failed> {
+        match self.carrier.get() {
+            Some(carrier) => carrier.call(method, params).await,
+            None => Err(carrier::Failed::NoAnswer),
         }
     }
+}
+
+fn taken_over(method: &str, reply: Result<Value, carrier::Failed>) -> bool {
+    reply.is_ok_and(|reply| method == carrier::RESYNC || reply["queued"] == true)
 }
 
 /// Never, and without a timer, when there is no wait.

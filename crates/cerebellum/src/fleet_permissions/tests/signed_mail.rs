@@ -166,7 +166,7 @@ impl No {
     }
 }
 
-fn by_computer(record: &Record, payload: Option<&[u8]>) -> Vec<u8> {
+pub(super) fn by_computer(record: &Record, payload: Option<&[u8]>) -> Vec<u8> {
     let signer = Signer::Computer {
         box_id: HERE.into(),
     };
@@ -203,6 +203,36 @@ impl Phone {
         }
     }
 
+    /// Connected Devices doesn't answer any more, so no signature can be checked.
+    pub(crate) fn keys_are_gone(&self) {
+        self.grants.fleet.key_book_lost();
+    }
+
+    pub(crate) async fn keys_are_back(&self) {
+        let book = book().to_string();
+        self.grants.take_key_book(book.as_bytes()).await;
+    }
+
+    /// What Approvals serves for an answer when the phone signed these containers.
+    pub(crate) fn enclosed(&self, containers: &[Vec<u8>]) -> Value {
+        containers
+            .iter()
+            .map(|container| super::cards::enclosed(container))
+            .collect()
+    }
+
+    /// The phone signs what a choice of a card carries.
+    pub(crate) fn signs(&self, grant: &Value) -> Vec<u8> {
+        super::cards::signed_by_the_phone(grant)
+    }
+
+    /// The phone signs a permission that no card offered.
+    pub(crate) fn permission(&self, number: u64, rows: Vec<RowInput>) -> Vec<u8> {
+        let mut permission = Permission::new(number, rows);
+        permission.issued_at_ms = self.now_ms;
+        permission.sign()
+    }
+
     pub(crate) async fn deliver(&self, container: &[u8]) {
         let container = URL_SAFE_NO_PAD.encode(container);
         self.grants.deliver_shared(&container).await.unwrap();
@@ -210,9 +240,7 @@ impl Phone {
 
     /// Give the permission, and return the id of its first row.
     pub(crate) async fn allow(&self, number: u64, rows: Vec<RowInput>) -> String {
-        let mut permission = Permission::new(number, rows);
-        permission.issued_at_ms = self.now_ms;
-        self.deliver(&permission.sign()).await;
+        self.deliver(&self.permission(number, rows)).await;
         format!("fleet:{}:0", id(number))
     }
 

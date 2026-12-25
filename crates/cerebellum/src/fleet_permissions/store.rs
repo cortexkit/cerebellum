@@ -133,32 +133,42 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
     }
 }
 
-/// The groups of computers whose "Don't allow" this state holds.
+/// Every "Don't allow" in this state, as its record.
 ///
-/// The library keeps each record as the signed text that was delivered, and that
-/// text has a public form. Where it stands in the state is the library's own
-/// business, so this looks through all of it.
-pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
-    fn look(value: &Value, groups: &mut BTreeSet<String>) {
+/// The library keeps each one that was delivered as the signed text that came, and each
+/// one that was said here as the text to sign. Both texts have a public form. Where they
+/// stand in the state is the library's own business, so this looks through all of it.
+fn denies(state: &State) -> Vec<Value> {
+    fn look(value: &Value, denies: &mut Vec<Value>) {
         match value {
-            Value::Array(values) => values.iter().for_each(|value| look(value, groups)),
-            Value::Object(members) => members.values().for_each(|value| look(value, groups)),
+            Value::Array(values) => values.iter().for_each(|value| look(value, denies)),
+            Value::Object(members) => members.values().for_each(|value| look(value, denies)),
             Value::String(text) if text.contains(DENY_KIND) => {
-                let container: Value = serde_json::from_str(text).unwrap_or_default();
-                let record = &container["record"];
-                if record["kind"] == DENY_KIND {
-                    groups.extend(record["fleet_id"].as_str().map(str::to_owned));
-                }
+                let read: Value = serde_json::from_str(text).unwrap_or_default();
+                let records = [&read["record"], &read].into_iter();
+                denies.extend(records.filter(|one| one["kind"] == DENY_KIND).cloned());
             }
             _ => {}
         }
     }
-    let mut groups = BTreeSet::new();
-    look(
-        &serde_json::to_value(state).unwrap_or_default(),
-        &mut groups,
-    );
-    groups
+    let mut found = Vec::new();
+    look(&serde_json::to_value(state).unwrap_or_default(), &mut found);
+    found
+}
+
+/// The groups of computers whose "Don't allow" this state holds.
+pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
+    let denies = denies(state).into_iter();
+    denies
+        .filter_map(|deny| deny["fleet_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// When the person said this "Don't allow" on this computer.
+pub(super) fn denied_here_at_ms(state: &State, id: &str) -> Option<u64> {
+    let denies = denies(state).into_iter();
+    let mut same = denies.filter(|deny| deny["id"] == id);
+    same.find_map(|deny| deny["issued_at_ms"].as_u64())
 }
 
 /// Where both files are.

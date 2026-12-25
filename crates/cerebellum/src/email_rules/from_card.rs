@@ -2,6 +2,8 @@
 //!
 //! The write itself is `Store::add_locked`, which the Permissions pages use
 //! too. This module only decides whether the choice may still become a rule.
+//! A choice that the person's device signed for all of their computers goes
+//! through the same checks, and then `fleet_permissions` saves it.
 
 use cerebellum_ability::app_command::address_eq;
 
@@ -68,6 +70,49 @@ impl<'a> Exact<'a> {
     }
 }
 
+impl CommitRules<'_> {
+    /// Accept the card's answer if the choice may still become a permission, and mark the
+    /// review as answered. Nothing is saved here.
+    fn accept(
+        &self,
+        scope: SendScope<'_>,
+        evaluation: &Evaluation,
+        current_self: Option<&ComputerId>,
+        drain: &FirstDrain,
+    ) -> Result<(), NotSaved> {
+        let withdrawn = NotSaved::Refused(Refusal::Withdrawn);
+        let computer = &evaluation.computer;
+        self.live_allows(scope, computer, current_self)
+            .map_err(refused)?;
+        let Path::Review(review) = &evaluation.path else {
+            return Err(withdrawn);
+        };
+        let pending = self
+            .pending_review(scope, computer, review.id())
+            .map_err(refused)?;
+        if !review.belongs_to(pending) || !drain.ready() {
+            return Err(withdrawn);
+        }
+        // Saving a rule withdraws the open reviews of its account. This one
+        // has its answer, so it must not be among them.
+        let accepted = pending.state.send_if_modified(|state| {
+            let open = *state == ReviewState::Open;
+            if open {
+                *state = ReviewState::Approved;
+            }
+            open
+        });
+        accepted.then_some(()).ok_or(withdrawn)
+    }
+}
+
+fn refused(reason: Refusal) -> NotSaved {
+    match reason {
+        Refusal::RulesUnavailable => NotSaved::Failed,
+        reason => NotSaved::Refused(reason),
+    }
+}
+
 impl Store {
     /// Whether a rule for this email could be saved now. The answer comes
     /// minutes later, so [`Self::save_from_card`] checks everything again.
@@ -81,6 +126,24 @@ impl Store {
         Exact::new(scope).is_some()
             && rules.live_allows(scope, expected, current_self).is_ok()
             && self.storage.writable()
+    }
+
+    /// Accept the card's answer and save no rule: the person's device signed the choice,
+    /// and the signed permission is taken in next. That step takes the lock of these rules
+    /// itself, so they are released here. What is withdrawn or forbidden from then on
+    /// stops the email in the checks before the send.
+    ///
+    /// `live` is the caller's last check, as for [`Self::save_from_card`].
+    pub(crate) fn accept_signed_from_card(
+        rules: CommitRules<'_>,
+        scope: SendScope<'_>,
+        evaluation: &Evaluation,
+        current_self: Option<&ComputerId>,
+        drain: &FirstDrain,
+        live: impl FnOnce() -> bool,
+    ) -> Result<(), NotSaved> {
+        rules.accept(scope, evaluation, current_self, drain)?;
+        live().then_some(()).ok_or(NotSaved::Stopped)
     }
 
     /// Save the rule and accept the card's answer in the same lock hold.
@@ -97,19 +160,9 @@ impl Store {
         drain: &FirstDrain,
         live: impl FnOnce() -> bool,
     ) -> Result<SavedRule, NotSaved> {
-        let refused = |reason| match reason {
-            Refusal::RulesUnavailable => NotSaved::Failed,
-            reason => NotSaved::Refused(reason),
-        };
-        let withdrawn = NotSaved::Refused(Refusal::Withdrawn);
         let computer = &evaluation.computer;
         let exact = Exact::new(scope).ok_or(NotSaved::Failed)?;
-        rules
-            .live_allows(scope, computer, current_self)
-            .map_err(refused)?;
-        let Path::Review(review) = &evaluation.path else {
-            return Err(withdrawn);
-        };
+        rules.accept(scope, evaluation, current_self, drain)?;
         let existing = rules
             .rows
             .as_ref()
@@ -117,24 +170,6 @@ impl Store {
             .iter()
             .find(|row| exact.is(row, computer))
             .map(|row| row.rule_id.clone());
-        let pending = rules
-            .pending_review(scope, computer, review.id())
-            .map_err(refused)?;
-        if !review.belongs_to(pending) || !drain.ready() {
-            return Err(withdrawn);
-        }
-        // Saving a rule withdraws the open reviews of its account. This one
-        // has its answer, so it must not be among them.
-        let accepted = pending.state.send_if_modified(|state| {
-            let open = *state == ReviewState::Open;
-            if open {
-                *state = ReviewState::Approved;
-            }
-            open
-        });
-        if !accepted {
-            return Err(withdrawn);
-        }
         let live = || drain.ready() && live();
         if let Some(id) = existing {
             return if live() {

@@ -208,15 +208,20 @@ impl Rules for Known<'_> {
     }
 }
 
+/// The Fonso that a row is for.
+pub(super) fn agent_of(row: &Row) -> Result<&String, &'static str> {
+    match row.holder() {
+        Holder::Agent {
+            agent_id,
+            workers: None,
+        } => Ok(agent_id),
+        // A worker's permission lasts 30 minutes at most, so it's never a record.
+        _ => Err(HOLDER_UNSUPPORTED),
+    }
+}
+
 fn read_row(row: &Row) -> Result<ReadRow, &'static str> {
-    // A worker's permission lasts 30 minutes at most, so it's never a record.
-    let Holder::Agent {
-        agent_id,
-        workers: None,
-    } = row.holder()
-    else {
-        return Err(HOLDER_UNSUPPORTED);
-    };
+    let agent_id = agent_of(row)?;
     let allows = if row.subject().kind == SubjectKind::Connection {
         Allows::Mail(mail::read_row(row)?)
     } else {
