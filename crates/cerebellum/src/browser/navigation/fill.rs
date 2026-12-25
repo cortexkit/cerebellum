@@ -31,6 +31,7 @@ type InsertArguments<'a> = (
     ValueArgument<bool>,
     Value,
     ValueArgument<bool>,
+    ValueArgument<bool>,
 );
 
 // Borrow values from FillTarget's zeroizing owner; never build a JSON value
@@ -46,36 +47,53 @@ struct InsertParams<'a> {
 
 // No focus events or focus-directed CDP insertion: the page cannot redirect
 // this value to a different element between validation and the setter.
-const INSERT_FILLED: &str = r#"function(doc, expectedType, autocomplete, origin, value, isUsername, password, checkOnly) {
+//
+// `partner` is the login's other field, sent where the pair is checked: the
+// password when the username is filled and, without a form, also the reverse.
+// The `formless` block repeats `check_login_pair`, because page script can run
+// between that check and this call. Only here do check and setter share a turn.
+const INSERT_FILLED: &str = r#"function(doc, expectedType, autocomplete, origin, value, isUsername, partner, checkOnly, formless) {
     const win = doc.defaultView;
     if (!this.isConnected || this.ownerDocument !== doc || !win || win.document !== doc ||
         win.origin !== origin || doc.location.protocol !== 'https:' ||
         !(this instanceof win.HTMLInputElement) || this.localName !== 'input' ||
         this.type !== expectedType || this.disabled || this.readOnly) return false;
-    const tokens = (this.getAttribute('autocomplete') || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const tokensOf = el => (el.getAttribute('autocomplete') || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const tokens = tokensOf(this);
     if (JSON.stringify(tokens) !== JSON.stringify(autocomplete)) return false;
-    if (isUsername) {
-        const roles = (this.getAttribute('role') || '').toLowerCase().split(/\s+/);
-        if (this.hidden || roles.some(role => role === 'search' || role === 'searchbox')) return false;
-        if (expectedType !== 'email' && !tokens.includes('username') && !tokens.includes('email')) {
-            const follows = (a, b) => {
-                const position = a.compareDocumentPosition(b);
-                return !(position & 1) && !!(position & 4);
-            };
-            const form = this.form;
-            if (!form || !(password instanceof win.HTMLInputElement) || !password.isConnected ||
-                password.ownerDocument !== doc || password.type !== 'password' ||
-                password.form !== form || !follows(this, password)) return false;
-            const usernameLike = value => value.toLowerCase().split(/\s+/).some(part =>
-                part === 'e-mail' || part === 'user_id' || part.split(/[_\-.]/).some(token =>
-                    ['username','user','login','email','mail','userid','account'].includes(token)));
-            const hinted = [this.name, this.id, ...tokens].some(usernameLike);
-            if (!hinted) {
-                const preceding = Array.from(doc.querySelectorAll('input')).filter(input =>
-                    input.form === form && ['text','email'].includes(input.type) &&
-                    follows(form, input) && follows(input, password));
-                if (preceding.length !== 1 || preceding[0] !== this) return false;
-            }
+    const searchOrHidden = el => el.hidden || (el.getAttribute('role') || '').toLowerCase().split(/\s+/)
+        .some(role => role === 'search' || role === 'searchbox');
+    const follows = (a, b) => {
+        const position = a.compareDocumentPosition(b);
+        return !(position & 1) && !!(position & 4);
+    };
+    const usernameLike = value => value.toLowerCase().split(/\s+/).some(part =>
+        part === 'e-mail' || part === 'user_id' || part.split(/[_\-.]/).some(token =>
+            ['username','user','login','email','mail','userid','account'].includes(token)));
+    const hinted = el => [el.name, el.id, ...tokensOf(el)].some(usernameLike);
+    if (isUsername && searchOrHidden(this)) return false;
+    if (formless) {
+        const user = isUsername ? this : partner;
+        const pass = isUsername ? partner : this;
+        const standsAlone = el => el instanceof win.HTMLInputElement && el.isConnected &&
+            el.ownerDocument === doc && el.getRootNode() === doc && el.form === null;
+        if (!standsAlone(user) || !standsAlone(pass) || pass.type !== 'password' ||
+            !['text','email'].includes(user.type) || searchOrHidden(user) ||
+            !(user.type === 'email' || hinted(user)) || !follows(user, pass)) return false;
+        const holdsPassword = el => (el instanceof win.HTMLInputElement && el.type === 'password') ||
+            (!!el.shadowRoot && Array.from(el.shadowRoot.querySelectorAll('*')).some(holdsPassword));
+        if (Array.from(doc.querySelectorAll('*')).some(el => el !== pass && holdsPassword(el) &&
+            follows(user, el) && follows(el, pass))) return false;
+    } else if (isUsername && expectedType !== 'email' && !tokens.includes('username') && !tokens.includes('email')) {
+        const form = this.form;
+        if (!form || !(partner instanceof win.HTMLInputElement) || !partner.isConnected ||
+            partner.ownerDocument !== doc || partner.type !== 'password' ||
+            partner.form !== form || !follows(this, partner)) return false;
+        if (!hinted(this)) {
+            const preceding = Array.from(doc.querySelectorAll('input')).filter(input =>
+                input.form === form && ['text','email'].includes(input.type) &&
+                follows(form, input) && follows(input, partner));
+            if (preceding.length !== 1 || preceding[0] !== this) return false;
         }
     }
     if (checkOnly) return true;
@@ -89,6 +107,29 @@ const INSERT_FILLED: &str = r#"function(doc, expectedType, autocomplete, origin,
 const CLEAR_FILLED: &str = "function() { if (typeof this.value === 'string') { this.value = ''; this.dispatchEvent(new Event('input', {bubbles: true})); this.dispatchEvent(new Event('change', {bubbles: true})); } return true; }";
 /// Whether the field is still in its document and holds a value.
 const STILL_FILLED: &str = "function() { return this.isConnected && typeof this.value === 'string' && this.value.length > 0; }";
+
+/// The other field to check `target` against. With a form, filling the
+/// password needs none: its form is part of its own classification. Without
+/// one, the page can break the pair after the username was filled, so the
+/// password is checked against the username too.
+fn pair_partner<'a>(
+    dispatch: &'a FillDispatch,
+    target: &FillTarget,
+) -> Result<Option<&'a FillTarget>, &'static str> {
+    let (partner, missing) = match target.field {
+        LoginField::Username => (LoginField::Password, "not_a_password_field"),
+        LoginField::Password if target.classification.form_owner.is_none() => {
+            (LoginField::Username, "not_a_username_field")
+        }
+        LoginField::Password | LoginField::Otp => return Ok(None),
+    };
+    dispatch
+        .targets
+        .iter()
+        .find(|field| field.field == partner)
+        .map(Some)
+        .ok_or(missing)
+}
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     /// All live field/frame checks, without sending values or changing fields.
@@ -299,25 +340,32 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         if &actual != expected {
             return Err("classification_changed");
         }
-        if target.field == LoginField::Username {
-            if crate::browser::fill::username_uses_form_heuristic(expected)
-                && actual.login_field != expected.login_field
-            {
-                return Err("classification_changed");
-            }
-            let password = dispatch
-                .targets
-                .iter()
-                .find(|field| field.field == LoginField::Password)
-                .ok_or("not_a_password_field")?;
-            let actual_password = build_non_type_classification(
+        if target.field == LoginField::Username
+            && crate::browser::fill::username_uses_form_heuristic(expected)
+            && actual.login_field != expected.login_field
+        {
+            return Err("classification_changed");
+        }
+        if let Some(partner) = pair_partner(dispatch, target)? {
+            let actual_partner = build_non_type_classification(
                 &nodes,
-                &password.identity,
+                &partner.identity,
                 expected.document_epoch,
                 &expected.current_top_level_origin,
             )
             .map_err(|_| "classification_unavailable")?;
-            crate::browser::fill::check_username_field(&actual, &actual_password)?;
+            // The comparison above covers only this field. If its partner was
+            // moved into a form, the pair rule would switch to the form rules.
+            if expected.form_owner.is_none() && actual_partner.form_owner.is_some() {
+                return Err("classification_changed");
+            }
+            let this = (&target.identity, &actual);
+            let partner = (&partner.identity, &actual_partner);
+            let (username, password) = match target.field {
+                LoginField::Username => (this, partner),
+                _ => (partner, this),
+            };
+            crate::browser::fill::check_login_pair(username, password)?;
         }
         let node = nodes
             .iter()
@@ -408,17 +456,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         // ownership. A later navigation detaches this document and the atomic
         // function below refuses it rather than inserting in its replacement.
         self.verify_fill_target(context_key, dispatch, target, deadline, clock)?;
-        let password_argument = if target.field == LoginField::Username {
-            let password = dispatch
-                .targets
-                .iter()
-                .find(|field| field.field == LoginField::Password)
-                .ok_or("not_a_password_field")?;
-            let password_id = self
-                .resolve_fill_node(&password.identity, runtime, deadline, clock)
+        let partner = pair_partner(dispatch, target)?;
+        let partner_argument = if let Some(partner) = partner {
+            let partner_id = self
+                .resolve_fill_node(&partner.identity, runtime, deadline, clock)
                 .map_err(|_| "fill_context_not_ready")?
                 .ok_or("node_changed")?;
-            serde_json::json!({"objectId": password_id})
+            serde_json::json!({"objectId": partner_id})
         } else {
             serde_json::json!({"value": null})
         };
@@ -460,8 +504,11 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 ValueArgument {
                     value: target.field == LoginField::Username,
                 },
-                password_argument,
+                partner_argument,
                 ValueArgument { value: check_only },
+                ValueArgument {
+                    value: partner.is_some() && target.classification.form_owner.is_none(),
+                },
             ),
         };
         let encode = |command: &crate::cdp::CdpCommand| command.sensitive_json_bytes(&params);
