@@ -643,6 +643,123 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
     assert_eq!(closed["outcome"], "closed", "{closed}");
 }
 
+/// Going back to a page that Chrome kept no copy of loads it anew, with a new loader, so
+/// nothing recognizes it as the filled one and it can be read. Chrome can then put back
+/// what its fields held. This says for which fields it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloaded_page() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    let vault = Arc::new(Vault::default());
+    vault.approved.store(true, Ordering::SeqCst);
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(vault)),
+    );
+    let pin = schema_pin();
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let open = |path: &str| {
+        json!({
+            "url": format!("{ORIGIN}/{path}"), "wait": "settle",
+            "intent": "open a page of the synthetic login fixture",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        })
+    };
+
+    let mut seen = Vec::new();
+    for page in ["password", "unstored", "shown", "plain-text"] {
+        let path = format!("fill-restored-{page}");
+        assert_ok(&call(&mut fixture, &pin, "navigate", open(&path)).await);
+        let snapshot = page_saying(&mut fixture, &pin, "Fixture load navigate anew").await;
+        assert!(
+            state_text(&snapshot).contains("username empty, password empty."),
+            "{snapshot}"
+        );
+        let fields = json!({
+            "snapshot_id": snapshot["snapshot_id"],
+            "username_ref": element_ref(&snapshot, "textbox", "Restored username"),
+            "password_ref": element_ref(&snapshot, "textbox", "Restored password"),
+            "secret": LOGIN,
+        });
+        assert_ok(&call(&mut fixture, &pin, "fill_login", fields).await);
+        if matches!(page, "shown" | "plain-text") {
+            page_saying(&mut fixture, &pin, "Fixture password shown").await;
+        }
+        assert_ok(&call(&mut fixture, &pin, "navigate", open("away")).await);
+        let away = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        assert_ok(&away);
+        let back = json!({
+            "ref": element_ref(&away, "button", "Go back"),
+            "snapshot_id": away["snapshot_id"],
+            "intent": "go back to the page with the login fields",
+            "severity": {"tier":2, "credential":false, "financial":false},
+        });
+        assert_ok(&call(&mut fixture, &pin, "click", back).await);
+        let snapshot = page_saying(&mut fixture, &pin, "Fixture load back_forward").await;
+        let text = state_text(&snapshot);
+        let said = &text[text.find("back_forward").unwrap()..];
+        seen.push(format!("{page}: {}", &said[..said.find('.').unwrap()]));
+    }
+    let user = USERNAME.len();
+    let password = PASSWORD.len();
+    assert_eq!(
+        seen,
+        [
+            format!("password: back_forward anew, username {user} characters, password empty"),
+            format!("unstored: back_forward anew, username {user} characters, password empty"),
+            format!("shown: back_forward anew, username {user} characters, password empty"),
+            format!("plain-text: back_forward anew, username {user} characters, password {password} characters"),
+        ]
+    );
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
+/// Read the page until it says this, for a page that needs a moment for it.
+async fn page_saying(fixture: &mut BrowserFixture, pin: &str, expected: &str) -> Value {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = call(fixture, pin, "snapshot", json!({})).await;
+        if snapshot["state_text"]
+            .as_str()
+            .is_some_and(|text| text.contains(expected))
+        {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "missing {expected}: {snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn assert_approval_requests(vault: &Vault, cingulate: &ScriptedConsent) {
     let requests = vault.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
