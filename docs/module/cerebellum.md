@@ -149,7 +149,7 @@ If the Fonso also has **Mail to one address**, it can answer that mail. A reply 
 Two things are due to Apple Mail:
 
 - **An email's text stands in Mail's list of signatures for a moment**, under a name that begins with "Alfonso temporary text". If Mail quits just then, it can stay there; Alfonso removes it later, and `ck doctor` tells you as long as it may still be there.
-- **Mail stops answering programs after 63 emails made by programs**, until it's restarted. Alfonso stops before that. If an email you allowed is waiting and nobody has used the computer for five minutes, Alfonso quits Mail and opens it again. It doesn't do that while an email is open in Mail. Otherwise the Fonso asks you to restart Mail.
+- **On macOS 27, Mail stops answering programs after 63 emails made by programs**, until it's restarted. Alfonso stops before that. If an email you allowed is waiting and nobody has used the computer for five minutes, Alfonso quits Mail and opens it again. It doesn't do that while an email is open in Mail. Otherwise the Fonso asks you to restart Mail.
 
 ### Choose background or foreground app use
 
