@@ -1,13 +1,13 @@
 // Separate binary: uses harness = false to open AppKit on the main thread.
-//! Hiding an agent cursor picture takes its window off the screen at once.
+//! Hiding an agent cursor picture takes its window off the screen with the same
+//! turn of the helper's loop.
 //!
 //! The helper hides a picture when its agent's turn ends or its idle fade
-//! finishes, and often blocks on its event channel straight afterwards, with
-//! the AppKit run loop not turning again. A hide that only takes effect on
-//! the next run-loop turn therefore leaves the badge on screen, frozen at
-//! whatever opacity was last committed. So this test asks the window server,
-//! not AppKit's own bookkeeping, and asks immediately after the hide, before
-//! anything turns the run loop.
+//! finishes, and then often sleeps until the next message, which may be hours
+//! later. A hide that needed one more turn would leave the badge on screen,
+//! frozen at whatever opacity was last committed. So this test hides the
+//! picture, finishes that one turn the way the helper does, and then asks the
+//! window server, not AppKit's own bookkeeping.
 //!
 //! WHY THIS TARGET HAS NO TEST HARNESS. AppKit windows must be created on a
 //! process's main thread, and the standard harness runs every test on a
@@ -73,8 +73,8 @@ fn main() {
     let mut failures = Vec::new();
     if probe.listed_after_hide {
         failures.push(
-            "the window server still lists the hidden picture's window as on screen: the hide \
-             waits for a run-loop turn that a blocked helper never takes",
+            "the window server still lists the hidden picture's window as on screen after the \
+             turn that hid it, and a sleeping helper takes no other",
         );
     }
     if probe.visible_after_hide {
