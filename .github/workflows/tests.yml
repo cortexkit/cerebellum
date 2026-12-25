@@ -412,7 +412,12 @@ jobs:
           Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
 
       - name: Native Rust workspace tests
-        run: ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast')
+        shell: pwsh
+        env:
+          EXPECT_CHROME_TOOL_ADMISSION: disabled
+        run: |
+          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--no-fail-fast') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Packaged-ability library tests (test-support)
         shell: pwsh
@@ -464,32 +469,35 @@ jobs:
           log="$(cygpath -u "$RUNNER_TEMP")/windows-desk.log"
           CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=true cargo test --locked -p cerebellum --features desk-probe --example windows_desk_check windows_desk_check_layers_fit_their_stack_budget | tee "$log"
 
-      - name: Check executed Windows desktop cases
+      - name: Check executed Windows cases
         if: ${{ !cancelled() }}
         env:
           CK_WINDOWS_DESK_TEST_PHASE: ${{ matrix.desk_phase }}
         shell: pwsh
         run: |
-          $phase = $env:CK_WINDOWS_DESK_TEST_PHASE
-          $expected = @(foreach ($line in Get-Content .github/windows-executed-cases.txt) {
-            if ($line -cnotmatch "^$phase(?:\s|$)") { continue }
-            if ($line -cnotmatch "^$phase ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$") {
-              throw "Invalid Windows case: $line"
+          # `unbound` are the workspace tests above, which run without any review key.
+          $logs = [ordered]@{ unbound = 'unbound.log' }
+          $logs[$env:CK_WINDOWS_DESK_TEST_PHASE] = 'windows-desk.log'
+          $report = @(foreach ($phase in $logs.Keys) {
+            $expected = @(foreach ($line in Get-Content .github/windows-executed-cases.txt) {
+              if ($line -cnotmatch "^$phase(?:\s|$)") { continue }
+              if ($line -cnotmatch "^$phase ([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)*)$") {
+                throw "Invalid Windows case: $line"
+              }
+              $Matches[1]
+            })
+            if ($expected.Count -eq 0) { throw "No $phase cases in the checked-in file" }
+            $passed = @(foreach ($line in Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP $logs[$phase])) {
+              if ($line -cmatch '^test (\S+) \.\.\. ok\s*$') { $Matches[1] }
+            })
+            foreach ($case in $expected) {
+              if ($passed -cnotcontains $case) { throw "Missing executed Windows case: $phase $case" }
             }
-            $Matches[1]
+            $passed | Sort-Object -Unique | ForEach-Object { "$phase $_" }
           })
-          if ($expected.Count -eq 0) { throw "No $phase cases in the checked-in file" }
-          $log = Join-Path $env:RUNNER_TEMP 'windows-desk.log'
-          $passed = @(foreach ($line in Get-Content -LiteralPath $log) {
-            if ($line -cmatch '^test (\S+) \.\.\. ok\s*$') { $Matches[1] }
-          })
-          foreach ($case in $expected) {
-            if ($passed -cnotcontains $case) { throw "Missing executed Windows case: $phase $case" }
-          }
-          $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
-          $passed | Sort-Object -Unique | ForEach-Object { "$phase $_" } | Set-Content -LiteralPath $report
+          $report | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt')
 
-      - name: Upload executed Windows desktop cases
+      - name: Upload executed Windows cases
         uses: actions/upload-artifact@v4
         with:
           name: windows-executed-cases-${{ matrix.desk_phase }}
