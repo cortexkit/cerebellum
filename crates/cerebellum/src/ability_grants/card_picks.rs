@@ -65,6 +65,12 @@ impl PickError {
     }
 
     pub(crate) fn unavailable(token: &str, reason: &'static str) -> Self {
+        // For the person it's the same as a Mac without the data, and the apps
+        // have a sentence for that.
+        let reason = match reason {
+            "data_service_missing" => "source_missing",
+            reason => reason,
+        };
         Self::StoreUnavailable {
             token: token.into(),
             reason,

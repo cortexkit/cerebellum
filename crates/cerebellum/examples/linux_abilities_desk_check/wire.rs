@@ -213,7 +213,7 @@ fn success<'a>(reply: &'a Value, fallback: &'static str) -> Result<&'a Value, &'
         .get("result")
         .ok_or_else(|| match reply["outcome"].as_str() {
             Some("ability_store_unavailable") => match reply["detail"]["reason"].as_str() {
-                Some("data_service_missing") => "EDS service missing",
+                Some("source_missing") => "EDS service missing",
                 Some("format_unrecognized") => "EDS service version unrecognized",
                 _ => "EDS store unavailable",
             },
