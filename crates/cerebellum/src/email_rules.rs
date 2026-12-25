@@ -33,7 +33,14 @@ pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
 pub(crate) use storage::fail_next_directory_sync;
 use storage::Storage;
 
-pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 1);
+/// The highest version that this build reads. The two have the same members.
+///
+/// Version 2 only keeps older builds out: they know no "Don't allow" that counts on
+/// several computers, so they would send what a rule in this file allows. A build that
+/// can't read the file sends nothing. The file stays at version 1, open to older
+/// builds, until the first such "Don't allow" is saved.
+pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 2);
+const FIRST_VERSION: u64 = 1;
 pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
 pub(crate) const FILE: &str = "email-rules.json";
 const PREFIX: &str = "email_rule_";
@@ -254,7 +261,7 @@ struct State {
 }
 
 pub(crate) struct Store {
-    storage: Storage,
+    storage: std::sync::Arc<Storage>,
     /// Taken before every lock of the signed records and of the site and app
     /// permissions. `fleet_permissions` has the whole order.
     state: std::sync::Arc<Mutex<State>>,
@@ -294,7 +301,7 @@ impl Store {
             ),
         };
         Self {
-            storage,
+            storage: std::sync::Arc::new(storage),
             state: Default::default(),
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
@@ -320,13 +327,8 @@ impl Store {
     /// The same store once more, for a second owner in a test.
     #[cfg(test)]
     pub(crate) fn same(&self) -> Self {
-        let storage = match &self.storage {
-            Storage::Memory => Storage::Memory,
-            Storage::Unavailable => Storage::Unavailable,
-            Storage::Filesystem { path, floor, .. } => Storage::at(path.clone(), floor.clone()),
-        };
         Self {
-            storage,
+            storage: std::sync::Arc::clone(&self.storage),
             state: std::sync::Arc::clone(&self.state),
             handoffs: std::sync::Arc::clone(&self.handoffs),
             leftovers: std::sync::Arc::clone(&self.leftovers),
