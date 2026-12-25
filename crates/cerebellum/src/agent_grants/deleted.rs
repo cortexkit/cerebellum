@@ -25,6 +25,7 @@ impl AgentGrants {
             }
             agents.extend(state.shared().iter().map(|row| row.agent_id().to_owned()));
         }
+        agents.extend(self.fleet.agents_waiting());
         agents.extend(lock(&self.app_approval_exceptions).agents());
         if let Some(legacy) = &self.legacy {
             legacy.collect_agents(&mut agents);

@@ -11,6 +11,7 @@ mod outbox;
 mod records;
 mod removal;
 pub(crate) mod signed_mail;
+mod taps;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,7 +29,8 @@ use ed25519_dalek::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
 
-use super::carrier::{Answered, NoAnswer};
+use super::approvals::Approvals;
+use super::carrier::{Answered, KeyBookWatch, Later, NoAnswer};
 use super::levels::DEFINITIONS;
 use super::*;
 use crate::agent_grants::{FilesystemAgentGrantStorage, GrantDemand, GrantHolder};
@@ -49,6 +51,11 @@ pub(crate) fn id(number: u64) -> String {
 
 fn phone() -> SigningKey {
     SigningKey::from_slice(&[7; 32]).unwrap()
+}
+
+/// The phone's second key, which signs after a mere tap.
+pub(super) fn tap_key() -> SigningKey {
+    SigningKey::from_slice(&[6; 32]).unwrap()
 }
 
 fn public_key(key: &SigningKey) -> Vec<u8> {
@@ -205,8 +212,8 @@ pub(super) fn signed_by_this_computer(record: &Value) -> Vec<u8> {
 
 /// Connected Devices, as far as this module calls it.
 pub(super) struct Devices {
-    /// What it says about the group, or that nobody answers.
-    pub(super) book: Mutex<Option<Value>>,
+    /// What it says about the keys and the group, or that nobody is there.
+    pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -215,7 +222,7 @@ pub(super) struct Devices {
 impl Devices {
     fn new() -> Self {
         Self {
-            book: Mutex::new(Some(book())),
+            book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
             calls: Mutex::default(),
         }
@@ -230,24 +237,28 @@ impl Devices {
     pub(super) fn say(&self, change: impl FnOnce(&mut Value)) {
         let mut book = book();
         change(&mut book);
-        *self.book.lock().unwrap() = Some(book);
+        self.book.send_replace(Some(book));
     }
 
     pub(super) fn go_silent(&self) {
-        *self.book.lock().unwrap() = None;
+        self.book.send_replace(None);
     }
 }
 
 pub(super) fn book() -> Value {
-    let key = public_key(&phone());
-    json!({
-        "box_id": HERE,
-        "fleet_id": FLEET,
-        "devices": [{
+    let device = |key: &SigningKey| {
+        let key = public_key(key);
+        json!({
             "fingerprint": fingerprint(&key),
             "public_key_b64url": URL_SAFE_NO_PAD.encode(&key),
             "registered_at_ms": 1,
-        }],
+        })
+    };
+    json!({
+        "box_id": HERE,
+        "fleet_id": FLEET,
+        "devices": [device(&phone())],
+        "tap_devices": [device(&tap_key())],
         "computers": [{
             "box_id": HERE,
             "public_keys_b64url": [URL_SAFE_NO_PAD.encode(computer_key().verifying_key().to_bytes())],
@@ -263,11 +274,64 @@ impl Carrier for Line {
             self.0.calls.lock().unwrap().push((method, params));
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
-                carrier::KEY_BOOK => self.0.book.lock().unwrap().clone().ok_or(NoAnswer),
                 carrier::RESYNC if takes => Ok(json!({})),
                 _ if takes => Ok(json!({"queued": true})),
                 _ => Err(NoAnswer),
             }
+        })
+    }
+
+    fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>> {
+        Box::pin(async move {
+            let opened = (carrier::KEY_BOOK, json!({}));
+            self.0.calls.lock().unwrap().push(opened);
+            let mut book = self.0.book.subscribe();
+            book.mark_changed();
+            Ok(Box::new(Watching(book)) as Box<dyn KeyBookWatch>)
+        })
+    }
+}
+
+/// Sends the book at once and at every change, and ends when nobody is there.
+struct Watching(tokio::sync::watch::Receiver<Option<Value>>);
+
+impl KeyBookWatch for Watching {
+    fn next(&mut self) -> Later<'_, Option<Vec<u8>>> {
+        Box::pin(async {
+            self.0.changed().await.ok()?;
+            let book = self.0.borrow_and_update().clone();
+            Some(book?.to_string().into_bytes())
+        })
+    }
+}
+
+/// Approvals, as far as this module asks it.
+#[derive(Default)]
+pub(super) struct Setting {
+    /// The whole reply, or `None` when nobody is there.
+    pub(super) reply: Mutex<Option<Value>>,
+    /// Never answers.
+    pub(super) hangs: AtomicBool,
+    pub(super) asked: AtomicUsize,
+}
+
+impl Setting {
+    pub(super) fn say(&self, card_check: &str) {
+        let reply = json!({"result": {"card_check": card_check}});
+        *self.reply.lock().unwrap() = Some(reply);
+    }
+}
+
+struct Settings(Arc<Setting>);
+
+impl Approvals for Settings {
+    fn card_check(&self) -> Later<'_, Option<Value>> {
+        Box::pin(async move {
+            self.0.asked.fetch_add(1, Ordering::SeqCst);
+            if self.0.hangs.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.0.reply.lock().unwrap().clone()
         })
     }
 }
@@ -298,6 +362,7 @@ pub(super) struct Desk {
     module: PathBuf,
     pub(super) clock: Arc<ManualWallClock>,
     pub(super) devices: Arc<Devices>,
+    pub(super) setting: Arc<Setting>,
     pub(super) time_machine: Arc<TimeMachine>,
     pub(super) ended: EndedAgents,
     pub(super) grants: Arc<AgentGrants>,
@@ -320,7 +385,11 @@ impl Desk {
             asked: AtomicUsize::new(0),
         });
         let (grants, rules) = start(&module, &clock, &devices, &ended, &time_machine, || {});
+        let setting = Arc::new(Setting::default());
+        let approvals = Arc::new(Settings(Arc::clone(&setting)));
+        grants.fleet.set_approvals(approvals);
         Self {
+            setting,
             _scratch: scratch,
             module,
             clock,
@@ -359,7 +428,7 @@ impl Desk {
         };
         let done = self.grants.remove_shared_everywhere(request).await;
         let (removed, record) = done.unwrap();
-        self.grants.clear_fleet_outbox(false).await;
+        self.outbox(false).await;
         let asked = self.devices.calls_of(carrier::SIGN_REMOVAL);
         let unsigned = &asked.last().unwrap()["record"];
         assert_eq!(unsigned["id"], record.unwrap().id);
@@ -383,10 +452,32 @@ impl Desk {
             &self.time_machine,
             || after = between(&self.file()),
         );
+        let approvals = Arc::new(Settings(Arc::clone(&self.setting)));
+        self.grants.fleet.set_approvals(approvals);
         after();
     }
 
+    /// The watch has brought what Connected Devices says now, or has ended. Everything
+    /// below that needs the keys begins with this. The tests of the watch itself let it
+    /// run instead.
+    pub(super) async fn hear(&self) {
+        let book = self.devices.book.borrow().clone();
+        match book {
+            Some(book) => {
+                let message = book.to_string();
+                self.grants.take_key_book(message.as_bytes()).await;
+            }
+            None => self.grants.fleet.key_book_lost(),
+        }
+    }
+
+    pub(super) async fn outbox(&self, due: bool) -> super::outbox::Rest {
+        self.hear().await;
+        self.grants.clear_fleet_outbox(due).await
+    }
+
     pub(super) async fn deliver(&self, container: &[u8]) -> Result<Value, Problem> {
+        self.hear().await;
         self.grants
             .deliver_shared(&URL_SAFE_NO_PAD.encode(container))
             .await
@@ -394,6 +485,7 @@ impl Desk {
 
     /// Connected Devices has delivered everything, and this start has asked for it.
     pub(super) async fn caught_up(&self) {
+        self.hear().await;
         let asked = self.grants.fleet.records().asked_about.is_some();
         if !asked {
             self.grants.fleet.ask_for_all(FLEET).await;

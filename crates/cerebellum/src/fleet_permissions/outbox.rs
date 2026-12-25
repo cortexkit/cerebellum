@@ -4,8 +4,8 @@
 //! On an ordinary day this waits without a timer. A record that came or a
 //! removal wakes it. It tries again after a while only when a call failed, and
 //! after a restore it asks every minute until every removal was delivered. A record
-//! whose signer isn't known yet needs nothing here: Connected Devices delivers it
-//! again until it has a final answer, and each delivery looks at it anew.
+//! whose signer isn't known yet needs nothing here: every record is looked at again
+//! when the key book changes.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,7 +13,7 @@ use std::time::Duration;
 use cortexkit_fleet_guard::{Answer, AnswerState, OwnKind, RecordToSign};
 use serde_json::{json, Value};
 
-use super::{carrier, Keys, Problem};
+use super::{carrier, Problem};
 use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -24,9 +24,8 @@ const PAUSED_RETRY: Duration = Duration::from_secs(60);
 /// What is left to do.
 #[derive(Default)]
 struct Todo {
-    /// Records wait for keys, or weren't looked at yet with the key book in this
-    /// start.
-    read_keys: bool,
+    /// The last look at the records couldn't be saved.
+    look_again: bool,
     answers: Vec<Answer>,
     removals: Vec<RecordToSign>,
     /// The group whose removals may be missing here, so that its permissions pause.
@@ -57,7 +56,9 @@ impl Drop for Task {
 
 #[cfg(not(test))]
 pub(crate) fn start(grants: std::sync::Arc<AgentGrants>) -> Task {
-    Task(tokio::spawn(async move { grants.run_fleet_outbox().await }))
+    Task(tokio::spawn(async move {
+        tokio::join!(grants.run_fleet_outbox(), grants.run_key_book_watch());
+    }))
 }
 
 impl AgentGrants {
@@ -92,7 +93,7 @@ impl AgentGrants {
     /// because the time for one of them may have come.
     pub(super) async fn clear_fleet_outbox(&self, due: bool) -> Rest {
         let mut failed = false;
-        if due || self.fleet_todo().await.is_some_and(|todo| todo.read_keys) {
+        if due || self.fleet_todo().await.is_some_and(|todo| todo.look_again) {
             match self.look_at_shared_again().await {
                 Ok(()) => {}
                 // A computer without a group has nothing to tell anybody.
@@ -107,7 +108,7 @@ impl AgentGrants {
                 Rest::UntilWoken
             };
         };
-        failed |= todo.read_keys;
+        failed |= todo.look_again;
 
         // "Applied" and "removed" tell the person that something no longer happens
         // here. That isn't so yet while an email that it stops is being handed to
@@ -163,22 +164,20 @@ impl AgentGrants {
                 return None;
             }
             if !records.opened {
-                // Without a file there is nothing to do, except when its mark says
-                // that there was one.
-                return (records.saved.is_some() || records.mark.is_some()).then(|| Todo {
-                    read_keys: true,
+                // Without a file there is nothing to do. If its mark says that there was
+                // one, the message that names the group of this computer comes first.
+                return (records.saved.is_some() || records.look_again).then(|| Todo {
+                    look_again: true,
                     ..Todo::default()
                 });
             }
             let mut todo = Todo {
-                // This computer may have left its group while nobody told this
-                // program, and then no removal can arrive any more.
-                read_keys: records.keys_missing || !records.book_read,
+                look_again: records.look_again,
                 answers: records.answers.values().cloned().collect(),
                 ..Todo::default()
             };
             // Nothing is changed by this step, so it saves nothing.
-            let looked = self.fleet_step_locked(&mut mail, &mut records, Keys::Without, |work| {
+            let looked = self.fleet_step_locked(&mut mail, &mut records, None, |work| {
                 Ok((
                     work.guard.records_to_sign(&work.state, &work.env),
                     work.guard.paused(&work.state, &work.env),
@@ -204,14 +203,8 @@ impl AgentGrants {
         })
     }
 
-    /// With the keys as they are now, also after a start or a restore.
     async fn look_at_shared_again(&self) -> Result<(), Problem> {
-        let book = self
-            .fleet
-            .read_book()
-            .await
-            .ok_or(Problem::ConnectedDevicesSilent)?;
-        let step = self.fleet_step(Keys::Read(&book), |work| {
+        let step = self.fleet_step(|work| {
             work.recheck();
             Ok(())
         });
@@ -237,7 +230,7 @@ impl AgentGrants {
     }
 
     async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
-        let step = self.fleet_step(Keys::Without, |work| {
+        let step = self.fleet_step(|work| {
             for answer in answers {
                 let step = work.guard.answered(&work.state, answer);
                 work.take(step);

@@ -610,6 +610,7 @@ fn build_with_browser_config_and_provenance(
                 crate::permissions::CAPABILITY.to_string(),
                 crate::grant_revokes::CAPABILITY.to_string(),
                 crate::grant_revokes::EVERYWHERE_CAPABILITY.to_string(),
+                crate::fleet_permissions::operations::TAP.to_string(),
                 crate::private_content::CAPABILITY.to_string(),
                 cortexkit_role_agent_data::PROVIDES.to_string(),
                 crate::ability_catalog::CAPABILITY.to_string(),

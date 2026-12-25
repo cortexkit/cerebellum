@@ -960,6 +960,14 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         serde_json::to_value(&entry.role_declarations).unwrap(),
         serde_json::json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1", "fleet-deny/v1", "fleet-deny-lift/v1"]}})
     );
+    // And here the keys that sign after a mere tap, which it names only then.
+    assert!(entry
+        .capabilities
+        .as_ref()
+        .unwrap()
+        .provides
+        .iter()
+        .any(|name| name == "fleet-guard-tap/v1"));
     // The supervising module checks for this before it reports turn endings.
     assert!(entry
         .capabilities

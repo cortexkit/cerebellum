@@ -4225,8 +4225,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert!(declarations.remove("callosum").is_some());
         assert!(declarations.is_empty());
         // The pins predate the permissions that count on several computers: the
-        // role that Connected Devices looks for, one capability and four
-        // operations.
+        // role that Connected Devices looks for, two capabilities and
+        // four operations.
         assert_eq!(
             fields.remove("role_declarations"),
             Some(json!({"fleet-guard/v1": {"kinds": [
@@ -4256,6 +4256,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             + 1;
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
         assert_eq!(provides.remove(revoke), "grant-revoke-fleet/v1");
+        assert_eq!(provides.remove(revoke), "fleet-guard-tap/v1");
         // Version 2 requires the session owner and number alongside the reference.
         // Check the new tag in place before comparing the historical bytes.
         assert_eq!(provides[revoke], "private-content-marks/v2");

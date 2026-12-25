@@ -762,7 +762,7 @@ async fn an_email_waits_until_the_records_of_a_start_were_saved() {
     assert!(why.contains("couldn't save"), "{why}");
     assert_eq!(std::fs::read(desk.file()).unwrap(), bytes);
     // The outbox tries again.
-    desk.grants.clear_fleet_outbox(true).await;
+    desk.outbox(true).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
     assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Asks);
     desk.caught_up().await;
@@ -913,13 +913,13 @@ async fn what_waited_for_its_signer_counts_when_it_is_delivered_again() {
             Some(("waiting".into(), Some("signer_unknown".into()))),
             "{case}"
         );
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, before, "{case}");
 
         desk.devices.say(|_| {});
         desk.deliver(&record).await.unwrap();
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, after, "{case}");
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         let reports = desk.devices.calls_of(carrier::REPORT);
         let mine = |report: &&Value| report["record_id"] == id(number);
         let last = reports.iter().rev().find(mine).unwrap();
@@ -959,11 +959,11 @@ async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_aga
             let health = desk.health();
             assert_eq!(health.len(), 1, "{pass}: {health:?}");
             assert!(desk.grants.fleet.list_is_incomplete(), "{pass}");
-            desk.grants.clear_fleet_outbox(false).await;
+            desk.outbox(false).await;
         }
 
         desk.devices.say(|_| {});
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks, "{lost}");
         assert!(!desk.health().is_empty());
@@ -1013,7 +1013,7 @@ async fn a_lost_file_holds_no_email_back_once_the_computer_is_known_to_be_in_no_
         Unavailable(_)
     ));
     desk.devices.say(|book| book["fleet_id"] = Value::Null);
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     assert!(desk.health().is_empty());
     assert!(!desk.grants.fleet.list_is_incomplete());
@@ -1029,11 +1029,11 @@ async fn health_says_that_a_no_of_another_group_no_longer_counts() {
             if lifted {
                 desk.deliver(&boss.lift(12)).await.unwrap();
             }
-            desk.grants.clear_fleet_outbox(false).await;
+            desk.outbox(false).await;
             assert!(desk.health().is_empty());
             desk.devices.say(|book| book["fleet_id"] = group.clone());
             desk.restart();
-            desk.grants.clear_fleet_outbox(false).await;
+            desk.outbox(false).await;
             for start in ["the one that learned it", "the next one"] {
                 let health = desk.health();
                 let says = health.iter().filter(|text| text.contains(ENDED));
@@ -1045,7 +1045,7 @@ async fn health_says_that_a_no_of_another_group_no_longer_counts() {
             }
             // It counts again where it was given.
             desk.devices.say(|_| {});
-            desk.grants.clear_fleet_outbox(false).await;
+            desk.outbox(false).await;
             desk.caught_up().await;
             assert!(desk.health().is_empty());
             let expected = if lifted { Asks } else { Refused };
@@ -1070,7 +1070,7 @@ async fn health_says_everything_the_most_serious_first() {
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     std::fs::remove_file(desk.mark()).unwrap();
     desk.restart();
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let health = desk.health();
     let parts = [
         "update Browser and Computer Use",
@@ -1087,7 +1087,7 @@ async fn health_says_everything_the_most_serious_first() {
 
     // Its time has come.
     desk.clock.advance_ms(5 * 60 * 1_000);
-    desk.grants.clear_fleet_outbox(true).await;
+    desk.outbox(true).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
     assert_eq!(desk.health().len(), parts.len() - 1);
 }

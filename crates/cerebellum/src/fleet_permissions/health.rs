@@ -14,6 +14,7 @@ pub(super) enum Trouble {
     NotOpened,
     FileMissing,
     DenyUnread,
+    SignerUnread,
     DenyOfAnotherGroup,
     DatedAhead,
     DenyWithoutEffect,
@@ -24,12 +25,13 @@ pub(super) enum Trouble {
 impl Trouble {
     /// The most serious first: no email can leave, then something that the person
     /// refused or removed doesn't count, then the rest.
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Damaged,
         Self::Newer,
         Self::NotOpened,
         Self::FileMissing,
         Self::DenyUnread,
+        Self::SignerUnread,
         Self::DenyOfAnotherGroup,
         Self::DatedAhead,
         Self::DenyWithoutEffect,
@@ -49,6 +51,7 @@ impl Trouble {
             Self::NotOpened => unopened && records.saved.is_some(),
             Self::FileMissing => unopened && records.saved.is_none(),
             Self::DenyUnread => records.deny_unread,
+            Self::SignerUnread => records.signer_unread,
             Self::DenyOfAnotherGroup => records.deny_of_another_group,
             Self::DatedAhead => records.dated_ahead,
             Self::DenyWithoutEffect => records.deny_without_effect,
@@ -70,6 +73,7 @@ impl Trouble {
             Self::FileMissing if cfg!(target_os = "macos") => "The file with the permissions shared between your computers is missing, so none of them applies here, and your Fonsos can't send emails with Apple Mail. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
             Self::FileMissing => "The file with the permissions shared between your computers is missing, so none of them applies here. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
             Self::DenyUnread => "A \"Don't allow\" that you gave for several computers isn't applied on this computer, because this version of Browser and Computer Use can't read it: update Browser and Computer Use.",
+            Self::SignerUnread => "What you allow, don't allow or remove with one of your phones or computers may not count on this computer yet, because this version of Browser and Computer Use can't check what it signs: update Browser and Computer Use.",
             Self::DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this computer, because this computer isn't in that group of computers any more. If it should still count here, give it again on this computer, on the Permissions page.",
             Self::DatedAhead => "A permission, a removal or a \"Don't allow\" that you gave for several computers doesn't count on this computer yet, because its date lies ahead. It counts by itself once that time has come. Check that the clocks of your computers and phones are right.",
             Self::DenyWithoutEffect => "A \"Don't allow\" that you gave for several computers has no effect on this computer, or only in part. For several computers, only sending emails with Apple Mail can be refused here, and only from all accounts at once.",

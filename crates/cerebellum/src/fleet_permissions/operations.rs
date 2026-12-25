@@ -21,7 +21,7 @@
 //! | `fleet_mismatch` | The record belongs to another group than this computer's. |
 //! | `record_unsettled` | Another record with this id still waits for its check. |
 //! | `state_full` | There is no room for another record. What counted before still counts. |
-//! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book couldn't be read. |
+//! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book hasn't come yet. |
 //! | `shared_permissions_unreadable` | The file can't be read. Nothing is written over it. |
 //! | `shared_permissions_not_saved` | Saving failed, and nothing was changed. |
 //!
@@ -29,12 +29,12 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cerebellum_core::identity::PairedBind;
-use cortexkit_fleet_guard::{Class, PageLimit, Refusal};
+use cortexkit_fleet_guard::{Class, PageLimit};
 use serde_json::{json, Map, Value};
 use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
-use super::{Keys, Problem};
+use super::Problem;
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
@@ -45,12 +45,16 @@ pub(crate) const CAUGHT_UP: &str = "fleet.records_caught_up";
 
 /// What the manifest declares so that Connected Devices finds this module.
 pub(crate) const ROLE: &str = "fleet-guard/v1";
+const PERMISSION: &str = "fleet-grant/v1";
 pub(crate) const KINDS: [&str; 4] = [
-    "fleet-grant/v1",
+    PERMISSION,
     "fleet-revoke/v1",
     "fleet-deny/v1",
     "fleet-deny-lift/v1",
 ];
+/// Also declared: this module tells a permission that a mere tap gave from one that the
+/// person confirmed. Only then does the key book name the keys that sign after a tap.
+pub(crate) const TAP: &str = "fleet-guard-tap/v1";
 
 /// One page stays far below the largest frame, also as base64url.
 const PAGE: PageLimit = PageLimit {
@@ -60,6 +64,12 @@ const PAGE: PageLimit = PageLimit {
 
 pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, DELIVER | HELD | CAUGHT_UP)
+}
+
+/// Whether this is a permission, by its own word. Nobody has checked it yet.
+fn is_permission(container: &[u8]) -> bool {
+    let container = serde_json::from_slice::<Value>(container).unwrap_or_default();
+    container["record"]["kind"] == PERMISSION
 }
 
 /// A bind classified as the record carrier is admitted to this module's
@@ -166,9 +176,7 @@ impl AgentGrants {
         let Some((id, digest)) = self.record_behind(row_id).await else {
             return Ok(None);
         };
-        let step = self.fleet_step(Keys::Without, |work| {
-            Ok(work.guard.record(&work.state, &id, &work.env))
-        });
+        let step = self.fleet_step(|work| Ok(work.guard.record(&work.state, &id, &work.env)));
         // A record that nobody has checked is only somebody's claim. It has no
         // row, and it isn't handed out as one that the person signed either.
         Ok(step
@@ -182,7 +190,9 @@ impl AgentGrants {
     async fn record_behind(&self, row_id: &str) -> Option<(String, String)> {
         let of = |record: &RecordOf| (record.grant_id.clone(), record.record_digest.clone());
         let websites = self.shared_rows();
-        if let Some(row) = websites.iter().find(|row| row.id() == row_id) {
+        let waiting = self.waiting_rows();
+        let mut rows = websites.iter().chain(&waiting);
+        if let Some(row) = rows.find(|row| row.id() == row_id) {
             return Some(of(row.record()));
         }
         let mail = self.fleet.mail().listed().await;
@@ -198,42 +208,34 @@ impl AgentGrants {
             // The same text can never be read, so it needn't come again.
             return Ok(json!({}));
         };
-        let mut again = true;
-        loop {
-            let book = self.fleet.read_book().await;
-            let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-            let step = self.fleet_step(keys, |work| {
-                work.looked_without_keys |= work.env.keys.is_none();
-                let step = work
-                    .guard
-                    .record_deliver(&work.state, &container, &work.env)?;
-                work.take(step);
-                Ok(())
-            });
-            return match step.await {
-                Ok(_) => {
-                    self.fleet.work.notify_one();
-                    Ok(json!({}))
-                }
-                Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
-                // Mostly the key book is a moment older than the record.
-                Err(Problem::Refused(Refusal::FleetMismatch)) if again => {
-                    again = false;
-                    continue;
-                }
-                Err(problem) => Err(problem),
-            };
+        // A removal or a "Don't allow" counts whatever that setting says, so it must not
+        // wait for Approvals.
+        let asked = if is_permission(&container) {
+            Some(self.fleet.ask_whether_a_tap_is_enough().await)
+        } else {
+            None
+        };
+        let step = self.fleet_step_with(asked, |work| {
+            let step = work
+                .guard
+                .record_deliver(&work.state, &container, &work.env)?;
+            work.take(step);
+            Ok(())
+        });
+        match step.await {
+            Ok(_) => {
+                self.fleet.work.notify_one();
+                Ok(json!({}))
+            }
+            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
+            // Also when the record overtook the message about a new group: Connected
+            // Devices delivers it again.
+            Err(problem) => Err(problem),
         }
     }
 
     pub(super) async fn held_shared(&self, cursor: Option<&str>) -> Result<Value, Problem> {
-        let book = if self.fleet.computer_unknown() {
-            self.fleet.read_book().await
-        } else {
-            None
-        };
-        let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-        let step = self.fleet_step(keys, |work| {
+        let step = self.fleet_step(|work| {
             work.in_a_group()?;
             work.guard
                 .records_held(&work.state, cursor, PAGE, &work.env)
@@ -255,8 +257,8 @@ impl AgentGrants {
     ///
     /// It can't know of a restore before it was asked: by its own books this computer
     /// has all that it ever delivered. So the call ends the pause only after this
-    /// start's own question for everything was taken over. It also needs the key
-    /// book, because a removal that waits for its check would otherwise not count yet
+    /// start's own question for everything was taken over. It also needs the keys,
+    /// because a removal that waits for its check would otherwise not count yet
     /// when the permissions do. While the pause lasts, the outbox goes on asking, so
     /// a call that came too early comes again.
     pub(super) async fn shared_caught_up(
@@ -264,12 +266,8 @@ impl AgentGrants {
         through: u64,
         fleet_id: Option<&str>,
     ) -> Result<Value, Problem> {
-        // The group may have changed since the last step, and a call about another
-        // group must end no pause.
-        let book = self.fleet.read_book().await;
-        let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
         let asked_about = self.fleet.records().asked_about.clone();
-        let step = self.fleet_step(keys, |work| {
+        let step = self.fleet_step(|work| {
             work.in_a_group()?;
             let asked = asked_about.is_some() && asked_about.as_deref() == work.env.fleet_id;
             if !asked || work.env.keys.is_none() {

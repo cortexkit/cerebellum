@@ -171,12 +171,12 @@ async fn a_removal_that_comes_first_wins_and_a_second_delivery_changes_nothing()
 #[tokio::test]
 async fn a_save_that_fails_changes_nothing_and_promises_nothing() {
     let desk = Desk::ready().await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let unblock = block(&desk.file());
     let refused = desk.deliver(&permission(1)).await.unwrap_err();
     assert_eq!(refused.code(), "shared_permissions_not_saved");
     assert!(!desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     assert!(desk.devices.calls_of(carrier::REPORT).is_empty());
     unblock();
     desk.deliver(&permission(1)).await.unwrap();
@@ -207,7 +207,7 @@ async fn a_stop_between_saving_and_reporting_loses_no_answer() {
     assert!(desk.devices.calls_of(carrier::REPORT).is_empty());
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let mut reported: Vec<_> = desk
         .devices
         .calls_of(carrier::REPORT)
@@ -242,7 +242,7 @@ async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again(
         "both can still be removed"
     );
     // Only the group of this computer ends the pause.
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     desk.grants
         .shared_caught_up(9, Some("fleet-two"))
         .await
@@ -269,7 +269,7 @@ async fn a_lost_file_counts_as_a_restore() {
     std::fs::remove_file(desk.file()).unwrap();
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
     desk.deliver(&permission(1)).await.unwrap();
     assert!(
@@ -382,7 +382,7 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
             .unwrap();
         desk.ended = EndedAgents::default();
         assert_eq!(
-            desk.grants.clear_fleet_outbox(false).await,
+            desk.outbox(false).await,
             super::super::outbox::Rest::UntilWoken
         );
         assert_eq!(std::fs::read(desk.file()).unwrap(), bytes, "{case}");
@@ -517,6 +517,7 @@ async fn restored() -> Desk {
 }
 
 async fn says_caught_up(desk: &Desk) {
+    desk.hear().await;
     let reply = desk.grants.shared_caught_up(7, Some(FLEET)).await.unwrap();
     assert_eq!(reply, json!({}));
 }
@@ -532,17 +533,17 @@ async fn a_catch_up_that_this_start_didnt_ask_for_ends_no_pause() {
     // A question that nobody has taken over is none.
     let minute = std::time::Duration::from_secs(60);
     desk.devices.takes.store(false, Ordering::SeqCst);
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
     says_caught_up(&desk).await;
     assert!(!desk.allows(SITE, COMPOSE), "the question got lost");
 
     desk.devices.takes.store(true, Ordering::SeqCst);
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let asked = desk.devices.calls_of(carrier::RESYNC).len();
     assert_eq!(asked, 1, "not again within a minute");
     tokio::time::advance(minute).await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 2);
 
     desk.devices.go_silent();
@@ -560,12 +561,13 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
     let desk = Desk::ready().await;
     desk.devices
         .say(|book| book["fleet_id"] = json!("fleet-two"));
+    desk.hear().await;
     let paused = || desk.grants.fleet.records().paused;
     let caught_up = || desk.grants.shared_caught_up(1, Some("fleet-two"));
     caught_up().await.unwrap();
     assert!(paused());
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     caught_up().await.unwrap();
     assert!(!paused());
 }
@@ -575,7 +577,7 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
 #[tokio::test]
 async fn a_removal_that_waits_for_the_keys_counts_in_the_step_that_ends_the_pause() {
     let desk = restored().await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     desk.devices.go_silent();
     desk.deliver(&removal(20, 1)).await.unwrap();
     says_caught_up(&desk).await;
@@ -593,7 +595,7 @@ async fn a_removal_that_waits_for_the_keys_counts_in_the_step_that_ends_the_paus
 #[tokio::test]
 async fn a_record_of_a_removed_device_doesnt_keep_the_pause_alive() {
     let desk = restored().await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let old_phone = SigningKey::from_slice(&[8; 32]).unwrap();
     let public = public_key(&old_phone);
     desk.devices.say(|book| {

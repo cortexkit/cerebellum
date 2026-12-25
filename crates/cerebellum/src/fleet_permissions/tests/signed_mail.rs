@@ -193,6 +193,7 @@ impl Phone {
         grants
             .fleet
             .set_carrier(Arc::new(Line(Arc::clone(&devices))));
+        grants.take_key_book(book().to_string().as_bytes()).await;
         grants.fleet.ask_for_all(FLEET).await;
         grants.shared_caught_up(1, Some(FLEET)).await.unwrap();
         Self {

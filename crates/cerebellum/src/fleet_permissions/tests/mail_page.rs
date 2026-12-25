@@ -17,7 +17,7 @@ const ACME: &str = "domain:acme.com";
 const MARBLE: &str = "agent-marble";
 
 /// The page, for an Approvals that can lift a "Don't allow" or not.
-fn page(desk: &Desk, can_lift: bool) -> Planes {
+pub(super) fn page(desk: &Desk, can_lift: bool) -> Planes {
     let mut planes = planes(desk);
     let approvals = ScriptedCingulate::new();
     approvals.report_features(Some(CingulateFeatures {
@@ -28,17 +28,17 @@ fn page(desk: &Desk, can_lift: bool) -> Planes {
     planes
 }
 
-async fn ask(planes: &Planes, method: &str, params: Value) -> (FrameType, Value) {
+pub(super) async fn ask(planes: &Planes, method: &str, params: Value) -> (FrameType, Value) {
     call(planes, route("cingulate"), method, params).await
 }
 
-async fn list(planes: &Planes, params: Value) -> Vec<Value> {
+pub(super) async fn list(planes: &Planes, params: Value) -> Vec<Value> {
     let (ty, reply) = ask(planes, LIST, params).await;
     assert_eq!(ty, FrameType::Response, "{reply}");
     reply["grants"].as_array().unwrap().clone()
 }
 
-fn row_id(record: u64, index: usize) -> String {
+pub(super) fn row_id(record: u64, index: usize) -> String {
     format!("fleet:{}:{index}", id(record))
 }
 
@@ -355,7 +355,7 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
     assert_eq!(reply, json!({"outcome": "revoked"}));
     let (_, reply) = ask(&planes, REVOKE, json!({"id": row_id(2, 0)})).await;
     assert_eq!(reply, json!({"outcome": "not_found"}));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let row_key = format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{ACME}");
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     assert_eq!(asked[0]["record"]["computers"], json!([HERE]));
@@ -369,7 +369,7 @@ async fn a_shared_permission_for_emails_is_removed_here_or_on_every_computer() {
         crate::grant_revokes::tests::confirmed(&planes, &row_id(1, 0), Some(everywhere)).await;
     assert_eq!(confirmed["outcome"], "revoked");
     assert!(list(&planes, json!({})).await.is_empty());
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     let record = &asked[1]["record"];
     assert_eq!(record["computers"], "fleet");
