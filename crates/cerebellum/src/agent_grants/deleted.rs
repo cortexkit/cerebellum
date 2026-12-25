@@ -34,15 +34,15 @@ impl AgentGrants {
 
     /// Remove the agent's rows from all grant files and refuse every later one.
     /// `counts` has what is durably gone, also when a later file fails.
-    pub(crate) fn remove_agent(
+    pub(crate) async fn remove_agent(
         &self,
         agent: &str,
         counts: &mut Counts,
     ) -> Result<(), AgentGrantStoreError> {
-        let local = self.remove_local_agent(agent, counts);
+        let local = crate::journal::off_worker(|| self.remove_local_agent(agent, counts));
         // The agent has ended by now, so its signed records are refused for good
         // when all of them are looked at again.
-        let shared = self.drop_shared_of_ended(agent, counts);
+        let shared = self.drop_shared_of_ended(agent, counts).await;
         local.and(shared)
     }
 

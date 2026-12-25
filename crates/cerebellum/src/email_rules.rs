@@ -19,6 +19,7 @@ pub(crate) mod from_card;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 pub(crate) mod matching;
 mod scope;
+pub(crate) mod shared;
 mod storage;
 
 #[cfg(test)]
@@ -247,11 +248,16 @@ struct State {
     /// Agents that no longer exist. No rule is saved for them, and none that
     /// they still have allows an email.
     ended: crate::deleted_fonso::EndedAgents,
+    /// What signed records allow and refuse here. [`Storage::write`] takes only a
+    /// list of rules, so none of it can be written into their file.
+    shared: shared::Shared,
 }
 
 pub(crate) struct Store {
     storage: Storage,
-    state: Mutex<State>,
+    /// Taken before every lock of the signed records and of the site and app
+    /// permissions. `fleet_permissions` has the whole order.
+    state: std::sync::Arc<Mutex<State>>,
     pub(crate) handoffs: std::sync::Arc<crate::mail_handoffs::Registry>,
     pub(crate) leftovers: std::sync::Arc<Leftovers>,
     #[cfg_attr(
@@ -289,7 +295,7 @@ impl Store {
         };
         Self {
             storage,
-            state: Mutex::default(),
+            state: Default::default(),
             handoffs: Default::default(),
             leftovers: std::sync::Arc::new(leftovers),
             replies: std::sync::Arc::new(replies),
@@ -506,15 +512,7 @@ impl Store {
                 // Only a directory sync lets us confirm that absence.
                 self.storage.sync_present_store()?;
             }
-            // An earlier revoke may have removed the Allow while the Send it
-            // covered was still being handed over. That Send may still be
-            // outstanding, so the rule's absence alone confirms nothing.
-            let drain = self.handoffs.for_allow(id);
-            let absent = if state.removed_during_send.contains(id) {
-                Removal::RemovedEarlier
-            } else {
-                Removal::NotFound
-            };
+            let (drain, absent) = self.absent(&state, id);
             drop(state);
             settle(drain).await?;
             return Ok(absent);
@@ -545,6 +543,19 @@ impl Store {
             settle(drain).await?;
         }
         Ok(Removal::Removed)
+    }
+
+    /// What to say about a rule that isn't there. An earlier revoke may have
+    /// removed the Allow while the Send it covered was still being handed over.
+    /// That Send may still be outstanding, so the rule's absence alone confirms
+    /// nothing.
+    fn absent(&self, state: &State, id: &str) -> (Drain, Removal) {
+        let absent = if state.removed_during_send.contains(id) {
+            Removal::RemovedEarlier
+        } else {
+            Removal::NotFound
+        };
+        (self.handoffs.for_allow(id), absent)
     }
 
     /// Remove one rule as if the person passed the device check.

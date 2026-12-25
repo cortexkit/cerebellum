@@ -313,8 +313,8 @@ fn module_health() -> crate::ModuleControlResponse {
     )
 }
 
-#[test]
-fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
+#[tokio::test]
+async fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
     for damage_bytes in [false, true] {
         let scratch = Scratch::new();
         let path = scratch.0.join(AGENT_GRANT_STORE_FILE);
@@ -349,7 +349,8 @@ fn corrupt_pending_marker_blocks_loading_even_valid_live_grants() {
             BrowserTarget::UserBrowser,
             &crate::browser_standing_grants::RevokeTarget::Everything,
             |_| true,
-        );
+        )
+        .await;
         assert_eq!(refusal["outcome"], "store_unavailable");
         assert_eq!(refusal["remedy"], PENDING_GRANT_RECOVERY_REMEDY);
         assert!(store.upsert(row(), NOW + 1).is_err());

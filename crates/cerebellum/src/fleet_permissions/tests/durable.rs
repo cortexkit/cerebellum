@@ -83,6 +83,7 @@ async fn no_row_of_a_record_ever_reaches_the_file_of_this_computers_answers() {
     clean(&desk, "a recovery");
     grants
         .remove_agent("agent-marble", &mut Counts::default())
+        .await
         .unwrap();
     assert!(!grants.revoke(&second, NOW).unwrap());
     clean(&desk, "a deleted Fonso");
@@ -167,6 +168,7 @@ async fn a_save_that_fails_changes_nothing_and_promises_nothing() {
     assert!(desk
         .grants
         .remove_shared_here(|row| row.id() == id)
+        .await
         .is_err());
     assert!(desk.deliver(&removal(20, 1)).await.is_err());
     assert!(desk.allows(SITE, COMPOSE));
@@ -352,6 +354,7 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
         );
         desk.grants
             .remove_agent(CEDAR, &mut Counts::default())
+            .await
             .unwrap();
         desk.ended = EndedAgents::default();
         assert_eq!(
@@ -374,7 +377,7 @@ async fn a_deleted_fonso_loses_its_shared_permissions_for_good() {
         .unwrap();
     assert!(desk.grants.agents_with_rows().contains(CEDAR));
     let mut counts = Counts::default();
-    desk.grants.remove_agent(CEDAR, &mut counts).unwrap();
+    desk.grants.remove_agent(CEDAR, &mut counts).await.unwrap();
     let mut expected = Counts::default();
     expected.add("shared_permissions", 1);
     assert_eq!(counts, expected);
@@ -403,11 +406,13 @@ async fn a_deletion_that_cant_be_saved_is_tried_again_and_counts_at_once() {
     assert!(desk
         .grants
         .remove_agent(CEDAR, &mut Counts::default())
+        .await
         .is_err());
     assert!(!desk.allows(SITE, COMPOSE));
     unblock();
     desk.grants
         .remove_agent(CEDAR, &mut Counts::default())
+        .await
         .unwrap();
     assert!(desk.grants.agents_with_rows().is_empty());
 }

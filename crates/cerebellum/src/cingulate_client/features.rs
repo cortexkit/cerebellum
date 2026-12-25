@@ -28,6 +28,9 @@ pub struct CingulateFeatures {
     /// The person decides in Approvals whether everyday cards ask for the
     /// device check. Older versions refuse the `everyday` marker.
     pub card_check_setting: bool,
+    /// The Permissions page can lift a "Don't allow" that counts on several
+    /// computers. Without it such a row must not be listed.
+    pub permissions_sign: bool,
 }
 
 impl CingulateFeatures {
@@ -72,6 +75,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         deny_revoke_check: provides("deny-revoke-check/v1"),
         answer_uptime: provides("answer-uptime/v1"),
         card_check_setting: provides("card-check-setting/v1"),
+        permissions_sign: provides("permissions-sign/v1"),
     })
 }
 

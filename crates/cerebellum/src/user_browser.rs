@@ -2907,6 +2907,7 @@ async fn serve_inner(
                 crate::permission_scope::authorizing_holder(facts),
                 &revoke,
             )
+            .await
         } else {
             target
                 .grants

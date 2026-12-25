@@ -1007,6 +1007,9 @@ impl ManagementPlane {
     }
 
     pub fn with_agent_grants(mut self, grants: Arc<crate::agent_grants::AgentGrants>) -> Self {
+        // A store without the person's files. With them it was joined before the
+        // records were looked at, and that stays.
+        grants.fleet.publish_mail_to(&self.email_rules);
         self.unified_grants = Some(Arc::clone(&grants));
         self.computer_grants =
             Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::clone(&grants)));

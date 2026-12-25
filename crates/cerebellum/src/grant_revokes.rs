@@ -12,7 +12,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     email_rules,
-    fleet_permissions::{EverywhereRequest, RemovalRecord},
+    fleet_permissions::{EverywhereRequest, Problem, RemovalRecord},
     mail_handoffs::{Drain, Settlement},
     permissions, Planes,
 };
@@ -303,32 +303,35 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
     let (outcome, fleet_revoke) = match &event.fleet {
         Some(Everywhere::AllComputers { grant_id, row_key }) => {
             // A repeated event gets the record of the first one.
-            let (removed, record) = store
-                .remove_shared_everywhere(EverywhereRequest {
-                    revoke_id: &event.revoke_id,
-                    grant_id,
-                    row_key,
-                    requested_at_ms: event.requested_at_ms,
-                })
-                .await
-                .map_err(|_| ())?;
-            let outcome = if removed {
-                permissions::RevokeOutcome::Revoked
-            } else {
-                permissions::RevokeOutcome::NotFound
+            let request = EverywhereRequest {
+                revoke_id: &event.revoke_id,
+                grant_id,
+                row_key,
+                requested_at_ms: event.requested_at_ms,
             };
-            (outcome, record)
+            match store.remove_shared_everywhere(request).await {
+                Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
+                Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
+                Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
+                Err(_) => return Err(()),
+            }
         }
         None => {
-            let (outcome, _) = permissions::revoke(
+            let revoked = permissions::revoke(
                 planes,
                 &event.grant_id,
                 Some(event.requested_at_ms),
                 event.check,
-            )
-            .await
-            .map_err(|_| ())?;
-            (outcome, None)
+            );
+            match revoked.await {
+                Ok((outcome, _)) => (outcome, None),
+                // The "Don't allow" stays until a device of the person lifts it. The
+                // request would come again for ever if it weren't answered.
+                Err(permissions::StoreError::Shared(Problem::LiftRequired)) => {
+                    (permissions::RevokeOutcome::CheckRequired, None)
+                }
+                Err(_) => return Err(()),
+            }
         }
     };
     bounded(reader.confirm(&Confirmation {

@@ -792,7 +792,7 @@ pub(super) async fn handle_management_request_observed(
     }
 
     if method == management::REVOKE_ACCESS {
-        let reply = match revoke_own_browser_access(params_object, facts, planes) {
+        let reply = match revoke_own_browser_access(params_object, facts, planes).await {
             Ok(reply) => reply,
             Err(StandingGrantOperationRefusal::UnknownField(field)) => {
                 return send_invalid_request_response(
@@ -1175,7 +1175,7 @@ impl From<standing_grant_params::Refusal> for StandingGrantOperationRefusal {
 /// Serve `browser.revoke_access`: remove the standing browser access of the
 /// route's own agent. The agent must be attested, since it names the rows that
 /// go. Nobody is asked, because this only narrows.
-fn revoke_own_browser_access(
+async fn revoke_own_browser_access(
     params: &serde_json::Map<String, Value>,
     facts: &AcceptedBindFacts,
     planes: &Planes,
@@ -1208,7 +1208,8 @@ fn revoke_own_browser_access(
             agent_grants::BrowserTarget::AgentProfile,
             &target,
             |row_holder| Some(row_holder) == holder.as_ref(),
-        ));
+        )
+        .await);
     }
     Ok(planes
         .management

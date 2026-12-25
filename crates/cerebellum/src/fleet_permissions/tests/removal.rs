@@ -17,9 +17,10 @@ async fn desk_with(numbers: &[u64]) -> Desk {
     desk
 }
 
-fn remove_here(desk: &Desk, id: &str) -> super::super::removal::Removed {
+async fn remove_here(desk: &Desk, id: &str) -> super::super::removal::Removed {
     desk.grants
         .remove_shared_here(|row| row.id() == id)
+        .await
         .unwrap()
 }
 
@@ -29,9 +30,9 @@ async fn a_removal_here_counts_at_once_and_is_handed_over_with_the_same_record()
     let row = desk.grants.shared_rows()[0].id().to_owned();
     desk.devices.go_silent();
     desk.devices.takes.store(false, Ordering::SeqCst);
-    assert_eq!(remove_here(&desk, &row).count, 1);
+    assert_eq!(remove_here(&desk, &row).await.count, 1);
     assert!(!desk.allows(SITE, COMPOSE));
-    assert_eq!(remove_here(&desk, &row).count, 0);
+    assert_eq!(remove_here(&desk, &row).await.count, 0);
 
     assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
     desk.restart();
@@ -207,9 +208,9 @@ async fn a_fonso_that_gives_up_its_access_loses_the_shared_one_here_only() {
     let mine = |holder: &GrantHolder| *holder == cedar();
     let target = crate::agent_grants::BrowserTarget::AgentProfile;
     let other = RevokeTarget::Domain("example.org".into());
-    let reply = revoke_rows(&desk.grants, target, &other, mine);
+    let reply = revoke_rows(&desk.grants, target, &other, mine).await;
     assert_eq!(reply, json!({"outcome": "nothing_to_revoke", "revoked": 0}));
-    let reply = revoke_rows(&desk.grants, target, &RevokeTarget::Everything, mine);
+    let reply = revoke_rows(&desk.grants, target, &RevokeTarget::Everything, mine).await;
     assert_eq!(
         (&reply["outcome"], &reply["revoked"]),
         (&json!("revoked"), &json!(1))

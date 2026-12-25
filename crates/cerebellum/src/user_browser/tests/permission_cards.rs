@@ -1428,6 +1428,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         deny_revoke_check: false,
         answer_uptime: false,
         card_check_setting: false,
+        permissions_sign: false,
     }));
     fixture
         .call(3, json!({"browser":"user","action":"status"}), "")
@@ -2038,8 +2039,8 @@ async fn forged_user_browser_all_sites_answers_never_write_a_row() {
     }
 }
 
-#[test]
-fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
+#[tokio::test]
+async fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
     use crate::agent_grants::{AgentGrant, GrantHolder, GrantSubject};
     let store = AgentGrants::in_memory(Some("test-machine".into())).with_test_website_clock();
     let worker = |scope: &str| GrantHolder::Worker {
@@ -2087,7 +2088,8 @@ fn user_revoke_matches_only_the_callers_holder_target_and_subject() {
         &store,
         Some(caller.clone()),
         &crate::browser_standing_grants::RevokeTarget::Domain("example.com".into()),
-    );
+    )
+    .await;
     assert_eq!(reply["revoked"], 1);
     let remaining = store.live_rows(None, store.now_ms()).unwrap();
     assert_eq!(remaining.len(), 4);

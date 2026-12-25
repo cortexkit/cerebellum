@@ -93,6 +93,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
         option_presence: false,
         deny_revoke_check: false,
         card_check_setting,
+        permissions_sign: false,
     }));
     service
 }

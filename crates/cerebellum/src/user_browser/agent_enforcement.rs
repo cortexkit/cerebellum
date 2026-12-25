@@ -51,7 +51,7 @@ impl SiteUse<'_> {
     }
 }
 
-pub(super) fn revoke_access(
+pub(super) async fn revoke_access(
     store: &crate::agent_grants::AgentGrants,
     holder: Option<GrantHolder>,
     target: &crate::browser_standing_grants::RevokeTarget,
@@ -65,6 +65,7 @@ pub(super) fn revoke_access(
         target,
         |row_holder| row_holder == &holder,
     )
+    .await
 }
 
 impl Context<'_> {

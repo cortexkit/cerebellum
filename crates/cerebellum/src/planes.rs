@@ -236,10 +236,15 @@ impl Planes {
         let mut agent_grants = agent_grants
             .with_ended_agents(deleted_fonsos.agents())
             .with_lease_clock(lease_clock.clone());
-        if journal.is_durable() {
+        let email_rules = journal.is_durable().then(|| {
+            crate::email_rules::Store::production().with_ended_agents(deleted_fonsos.agents())
+        });
+        if let Some(rules) = &email_rules {
             // Last, because the records are looked at right here, and only for the
-            // person's own files. A test keeps none.
-            agent_grants = agent_grants.with_fleet(crate::fleet_permissions::Fleet::production());
+            // person's own files. A test keeps none. What they say about Apple Mail
+            // goes to the store that `management` gets below.
+            let fleet = crate::fleet_permissions::Fleet::production();
+            agent_grants = agent_grants.with_fleet(fleet, rules);
             agent_grants.note_durable_store_health();
         }
         let agent_grants = Arc::new(agent_grants);
@@ -261,9 +266,8 @@ impl Planes {
         .with_isolated_storage(journal == JournalPersistence::Isolated)
         .with_standing_browser_grants(standing)
         .with_signed_in_domains(Arc::clone(&signed_in));
-        if journal.is_durable() {
-            management.email_rules =
-                crate::email_rules::Store::production().with_ended_agents(deleted_fonsos.agents());
+        if let Some(rules) = email_rules {
+            management.email_rules = rules;
             management.ability_grants = crate::ability_grants::AbilityGrants::production()
                 .ok()
                 .map(|grants| Arc::new(grants.with_ended_agents(deleted_fonsos.agents())));

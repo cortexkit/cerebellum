@@ -16,7 +16,7 @@ use cingulate_grant::{
     resource_label, Action, Decision, GrantInput, GrantPayload, Holder, Resource, ResourceKind,
     RowInput, Subject, SubjectKind,
 };
-use cortexkit_fleet_records::{
+use cortexkit_fleet_guard::cortexkit_fleet_records::{
     encode_container, fingerprint, signing_input, Cancel, Computers, Grant as GrantRecord, Record,
     Revoke, Signer,
 };
@@ -285,6 +285,7 @@ pub(super) struct Desk {
     pub(super) time_machine: Arc<TimeMachine>,
     pub(super) ended: EndedAgents,
     pub(super) grants: Arc<AgentGrants>,
+    pub(super) rules: Arc<EmailRules>,
 }
 
 use crate::deleted_fonso::EndedAgents;
@@ -306,7 +307,7 @@ impl Desk {
             leaves_out: AtomicBool::new(true),
             asked: AtomicUsize::new(0),
         });
-        let grants = start(&module, &clock, &devices, &ended, &time_machine);
+        let (grants, rules) = start(&module, &clock, &devices, &ended, &time_machine);
         Self {
             _scratch: scratch,
             module,
@@ -315,6 +316,7 @@ impl Desk {
             time_machine,
             ended,
             grants,
+            rules,
         }
     }
 
@@ -327,7 +329,7 @@ impl Desk {
 
     /// The module ends and starts again on the same files.
     pub(super) fn restart(&mut self) {
-        self.grants = start(
+        (self.grants, self.rules) = start(
             &self.module,
             &self.clock,
             &self.devices,
@@ -381,19 +383,21 @@ fn start(
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
-) -> Arc<AgentGrants> {
+) -> (Arc<AgentGrants>, Arc<EmailRules>) {
+    let rules = EmailRules::isolated_disk(module.join("journal").join(crate::email_rules::FILE))
+        .with_ended_agents(ended.clone());
     let storage =
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
     let grants = AgentGrants::open_filesystem(storage, Some("machine".into()))
         .with_clock(clock.clone())
         .with_ended_agents(ended.clone())
-        .with_fleet(Fleet::open(
-            module,
-            Some(Box::new(Tool(time_machine.clone()))),
-        ));
+        .with_fleet(
+            Fleet::open(module, Some(Box::new(Tool(time_machine.clone())))),
+            &rules,
+        );
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));
-    Arc::new(grants)
+    (Arc::new(grants), Arc::new(rules))
 }
 
 pub(super) fn cedar() -> GrantHolder {

@@ -45,10 +45,11 @@ async fn allow(service: &CardService) {
 }
 
 /// What the removal does to the permissions, in its order.
-fn remove(grants: &ComputerGrants, agent: &str) {
+async fn remove(grants: &ComputerGrants, agent: &str) {
     grants
         .agent_grants()
         .remove_agent(agent, &mut crate::deleted_fonso::Counts::default())
+        .await
         .unwrap();
     grants.revoke_process_approvals_for_agent(agent);
 }
@@ -68,7 +69,7 @@ async fn removing_a_fonso_ends_its_process_approvals_and_no_other() {
         [GONE, OTHER].map(String::from).into()
     );
 
-    remove(&grants, GONE);
+    remove(&grants, GONE).await;
 
     assert!(!admitted[0].0.commit(), "a call under way sends no more");
     assert!(!grants.holds(&admitted[0].1.caller, &app()));
@@ -99,7 +100,7 @@ async fn an_answer_that_arrives_after_the_removal_allows_nothing() {
             "a Fonso that is only being asked is found too"
         );
 
-        remove(&grants, GONE);
+        remove(&grants, GONE).await;
 
         if !on_its_way {
             assert!(
@@ -138,7 +139,7 @@ async fn an_answer_that_arrives_after_the_removal_allows_nothing() {
 async fn a_card_raised_after_the_removal_allows_nothing() {
     let grants = grants();
     let (service, consent) = session(GONE);
-    remove(&grants, GONE);
+    remove(&grants, GONE).await;
     let asked = ask(&grants, &consent);
     allow(&service).await;
     assert!(matches!(

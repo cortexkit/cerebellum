@@ -1,9 +1,12 @@
-//! Lasting website permissions that count on all of a person's computers.
+//! Lasting permissions that count on all of a person's computers, and what the
+//! person doesn't allow on any of them.
 //!
-//! "Always allow on example.com" can be given once for every computer that the
-//! person has paired. The permission then travels as a record that the person's
-//! device signed. This module takes such records in, keeps them, and tells
-//! `AgentGrants` which rows they put in force here. It makes none itself.
+//! "Always allow on example.com", and in Apple Mail "Always allow emails to …" and
+//! "Don't allow", can be given once for every computer that the person has paired.
+//! The answer then travels as a record that a device of the person signed. This
+//! module takes such records in, keeps them, and publishes what they put in force
+//! here: website permissions to `AgentGrants`, and everything about Apple Mail to
+//! the store of the email rules. It makes none itself.
 //!
 //! `cortexkit-fleet-guard` decides about the records: signatures, addresses,
 //! replacements, removals and the pause after a restore. It keeps nothing and
@@ -12,16 +15,39 @@
 //! - [`rules`]: whether this version knows what a record allows, and which rows
 //!   that gives.
 //! - [`levels`]: what "Browse", "Edit" and "Full site access" mean in a record.
+//! - [`mail`]: the same for "Always allow emails to …".
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
 //! - [`operations`]: the calls that Connected Devices makes here.
 //! - [`outbox`]: sends the answers and the removals until they are taken over.
 //!
 //! **Every change has one order:** a step of the library, save the file, publish
-//! the rows, and only then reply or report. A save that fails changes nothing.
+//! in both places, and only then reply or report. A save that fails changes neither
+//! of them.
+//!
+//! **While the file is there and can't be read, no record counts,** and the Fonso
+//! asks about websites as if there were none. That is the safe side for a
+//! permission, but not for a "Don't allow", which may be in there too. So Apple Mail
+//! sends no email and no reply meanwhile, as when the file of the email rules can't
+//! be read. The same holds from a start on until the records were looked at and
+//! saved. Without a file nothing was ever shared, and nothing changes.
+//!
+//! **Locks** are always taken in this order:
+//!
+//! 1. The state of `email_rules::Store`. It's an async lock, and a send holds it from
+//!    its last check until Mail's call is registered. A step that has it knows every
+//!    send that an earlier permission let go, and none can pass a check in between.
+//! 2. [`Fleet::records`], for the whole step with its save.
+//! 3. The locks of `AgentGrants`, for the moment in which the rows are replaced.
+//!
+//! Nobody may wait for an earlier one while holding a later one. A step is therefore
+//! async up to the first lock and never waits for anything but the disk afterwards.
+//! An email that was being handed to Mail is waited for only once all of them are
+//! released.
 
 mod carrier;
 mod levels;
+mod mail;
 pub(crate) mod operations;
 mod outbox;
 mod removal;
@@ -46,8 +72,11 @@ use cortexkit_fleet_guard::{Answer, Env, Guard, InEffect, Mark, Refusal, State, 
 
 use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
+use crate::email_rules::shared::{Publisher, Shared, SharedRules};
+use crate::email_rules::Store as EmailRules;
+use crate::mail_handoffs::Drain;
 use carrier::{Book, Carrier, Group};
-use rules::Website;
+use rules::Known;
 use store::{Computer, Place, RequestedRemoval, Saved};
 
 /// The signed records of this computer. The default keeps them in memory only,
@@ -55,8 +84,10 @@ use store::{Computer, Place, RequestedRemoval, Saved};
 #[derive(Default)]
 pub(crate) struct Fleet {
     /// Held for a whole step, the save included, so that there is one at a time.
-    /// Taken before every lock of `AgentGrants`.
+    /// The module's description has the order of the locks.
     records: Mutex<Records>,
+    /// Where the part for Apple Mail is published. Set before the first step.
+    mail: OnceLock<SharedRules>,
     carrier: OnceLock<Arc<dyn Carrier>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
@@ -70,6 +101,7 @@ const HEALTH_FINE: u8 = 0;
 const HEALTH_UNREADABLE: u8 = 1;
 const HEALTH_NEWER: u8 = 2;
 const HEALTH_NEARLY_FULL: u8 = 3;
+const HEALTH_DENY_NOT_APPLIED: u8 = 4;
 
 #[derive(Default)]
 struct Records {
@@ -88,6 +120,8 @@ struct Records {
     /// Records were looked at while the keys couldn't be read, and some of them
     /// wait for those.
     keys_missing: bool,
+    /// A "Don't allow" is in force that this version doesn't apply.
+    deny_not_applied: bool,
     /// When Connected Devices was last asked to deliver everything again.
     asked_for_all: Option<tokio::time::Instant>,
 }
@@ -108,6 +142,11 @@ pub(crate) enum Problem {
     ConnectedDevicesSilent,
     NotSaved,
     Refused(Refusal),
+    /// A shared "Don't allow" ends only when a device of the person signs that.
+    LiftRequired,
+    /// The removal is saved, but an email that relied on the permission is still
+    /// being handed to Mail.
+    SendOutstanding,
 }
 
 impl From<Refusal> for Problem {
@@ -123,16 +162,22 @@ impl Problem {
             Self::ConnectedDevicesSilent => "connected_devices_unavailable",
             Self::NotSaved => "shared_permissions_not_saved",
             Self::Refused(refusal) => refusal.code(),
+            Self::LiftRequired => "lift_required",
+            Self::SendOutstanding => "save_unconfirmed",
         }
     }
 
     /// What happened and what to do next, for a person.
     pub(crate) fn message(&self) -> &'static str {
         match self {
+            Self::Unusable(Unusable::Damaged) if cfg!(target_os = "macos") => "The permissions shared between your computers can't be read, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Restart Browser and Computer Use. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
+            Self::Unusable(Unusable::Newer) if cfg!(target_os = "macos") => "A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Update Browser and Computer Use.",
             Self::Unusable(Unusable::Damaged) => "The permissions shared between your computers can't be read, so none of them applies here. Restart Browser and Computer Use. If that doesn't help, keep the file fleet-permissions.json as it is and ask for help.",
             Self::Unusable(Unusable::Newer) => "A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here. Update Browser and Computer Use.",
             Self::ConnectedDevicesSilent => "Connected Devices didn't answer, so it isn't known which computers share permissions. Try again in a moment.",
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
+            Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
+            Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",
             Self::Refused(refusal) => match refusal {
                 Refusal::NoCurrentFleet => "This computer shares no permissions, because it isn't in a group with other computers. Pair it with another computer, then try again.",
                 Refusal::FleetMismatch => "This permission belongs to another group of computers than the one this computer is in. Try again when this computer is in that group.",
@@ -141,6 +186,15 @@ impl Problem {
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
             },
+        }
+    }
+
+    /// Why no email leaves, for the Fonso that wanted to send one.
+    fn no_email_leaves(&self) -> &'static str {
+        match self {
+            Self::Unusable(Unusable::Newer) => "No email was sent. A newer version of Browser and Computer Use saved which emails the person doesn't allow, and this version can't read that. Tell the person to update Browser and Computer Use.",
+            Self::Unusable(Unusable::Damaged) => "No email was sent, because it can't be read which emails the person doesn't allow. Tell the person to restart Browser and Computer Use. If that doesn't help, the person should keep the file fleet-permissions.json as it is and ask for help.",
+            _ => "No email was sent, because the start of Browser and Computer Use couldn't save which emails the person doesn't allow. Try again in a minute. If it fails again, tell the person that the disk may be full.",
         }
     }
 }
@@ -204,6 +258,7 @@ impl Fleet {
         match self.health.load(Ordering::Acquire) {
             HEALTH_UNREADABLE => Some(Problem::Unusable(Unusable::Damaged).message()),
             HEALTH_NEWER => Some(Problem::Unusable(Unusable::Newer).message()),
+            HEALTH_DENY_NOT_APPLIED => Some("A \"Don't allow\" that you gave for several computers isn't applied on this computer, because this version of Browser and Computer Use can't apply it: update Browser and Computer Use."),
             HEALTH_NEARLY_FULL => Some("The room for permissions shared between your computers is nearly full. Remove shared permissions that you no longer need."),
             _ => None,
         }
@@ -216,6 +271,16 @@ impl Fleet {
             self.health.load(Ordering::Acquire),
             HEALTH_UNREADABLE | HEALTH_NEWER
         )
+    }
+
+    /// Publish the part for Apple Mail to this store. Only the first store counts,
+    /// because what was published before stays in it.
+    pub(crate) fn publish_mail_to(&self, rules: &EmailRules) {
+        let _ = self.mail.set(rules.shared_rules());
+    }
+
+    fn mail(&self) -> &SharedRules {
+        self.mail.get_or_init(SharedRules::default)
     }
 
     async fn read_book(&self) -> Option<Book> {
@@ -238,7 +303,7 @@ impl Fleet {
 /// One step, or several that are saved together. Nothing outside sees any of it
 /// before [`AgentGrants::fleet_step`] has saved it.
 struct Work<'a> {
-    guard: Guard<Website<'a>>,
+    guard: Guard<Known<'a>>,
     env: Env<'a>,
     state: State,
     in_effect: Option<InEffect>,
@@ -258,6 +323,15 @@ fn random<'a>(failed: &'a Cell<bool>) -> impl FnMut(&mut [u8]) + 'a {
             failed.set(true);
         }
     }
+}
+
+/// A step that was saved and is in force.
+struct Stepped<T> {
+    reply: T,
+    /// The ids of website rows that are gone but still in use.
+    stopped: Vec<String>,
+    /// The emails that are being handed to Mail, although they would be refused now.
+    sends: Drain,
 }
 
 impl Work<'_> {
@@ -287,6 +361,13 @@ impl Work<'_> {
         self.take(step);
     }
 
+    /// When a "Don't allow" was signed. `None` for one that has no signed form yet.
+    fn signed_at_ms(&self, id: &str) -> Option<u64> {
+        let record = self.guard.record(&self.state, id, &self.env)?;
+        let container: serde_json::Value = serde_json::from_slice(&record.container).ok()?;
+        container["record"]["issued_at_ms"].as_u64()
+    }
+
     fn recheck(&mut self) {
         let step = self.guard.recheck(&self.state, &self.env);
         self.looked_without_keys |= self.env.keys.is_none();
@@ -303,39 +384,55 @@ impl Work<'_> {
 }
 
 impl AgentGrants {
-    /// Use these records, and put the rows of those that count in force.
-    pub(crate) fn with_fleet(mut self, fleet: Fleet) -> Self {
+    /// Use these records, and put in force what counts: websites here, and the part
+    /// for Apple Mail in `rules`.
+    pub(crate) fn with_fleet(mut self, fleet: Fleet, rules: &EmailRules) -> Self {
         self.fleet = fleet;
-        if self.fleet.records().saved.is_some() {
+        self.fleet.publish_mail_to(rules);
+        let mut mail = self
+            .fleet
+            .mail()
+            .lock_at_start()
+            .expect("nobody uses the email rules before the module has started");
+        let mut records = self.fleet.records();
+        if let Some(unusable) = records.unusable {
+            mail.hold_back(Problem::Unusable(unusable).no_email_leaves());
+        } else if records.saved.is_some() {
+            mail.hold_back(Problem::NotSaved.no_email_leaves());
             // Works without asking anybody: what was proven once stays proven. If
-            // the result can't be saved, nothing counts, and the outbox tries again.
-            let _ = self.fleet_step(Keys::Without, |_| Ok(()));
+            // the result can't be saved, nothing counts, no email leaves, and the
+            // outbox tries again.
+            let _ = self.fleet_step_locked(&mut mail, &mut records, Keys::Without, |_| Ok(()));
         }
+        drop(records);
+        drop(mail);
         self
     }
 
     /// Run `run` on the current records, save, and put the result in force.
     ///
-    /// Returns what `run` replied and the ids of rows that are gone but still in
-    /// use. A refusal keeps what the step learned before it, for example that the
-    /// records have to pause, but nothing of the refused change.
-    fn fleet_step<T>(
+    /// A refusal keeps what the step learned before it, for example that the records
+    /// have to pause, but nothing of the refused change.
+    async fn fleet_step<T>(
         &self,
         keys: Keys<'_>,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
-    ) -> Result<(T, Vec<String>), Problem> {
+    ) -> Result<Stepped<T>, Problem> {
+        // The email rules first, then the records. See the module's description.
+        let mut mail = self.fleet.mail().lock().await;
         crate::journal::off_worker(|| {
             let mut records = self.fleet.records();
-            self.fleet_step_locked(&mut records, keys, run)
+            self.fleet_step_locked(&mut mail, &mut records, keys, run)
         })
     }
 
     fn fleet_step_locked<T>(
         &self,
+        mail: &mut Publisher<'_>,
         records: &mut Records,
         keys: Keys<'_>,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
-    ) -> Result<(T, Vec<String>), Problem> {
+    ) -> Result<Stepped<T>, Problem> {
         if let Some(unusable) = records.unusable {
             return Err(Problem::Unusable(unusable));
         }
@@ -361,7 +458,7 @@ impl AgentGrants {
             self.now_ms(),
         );
         let mut work = Work {
-            guard: Guard::new(Website::new(&self.ended)),
+            guard: Guard::new(Known::new(&self.ended)),
             env,
             state: before.state.clone(),
             in_effect: None,
@@ -389,23 +486,28 @@ impl AgentGrants {
         if failed.get() {
             return Err(Problem::NotSaved);
         }
-        let stopped = self.save_and_publish(records, before, computer.clone(), work)?;
-        Ok((reply?, stopped))
+        let stopped = self.save_and_publish(mail, records, before, computer.clone(), work)?;
+        Ok(Stepped {
+            reply: reply?,
+            stopped,
+            sends: mail.withdrawn_sends(),
+        })
     }
 
     fn save_and_publish(
         &self,
+        mail: &mut Publisher<'_>,
         records: &mut Records,
         before: Saved,
         computer: Computer,
         work: Work<'_>,
     ) -> Result<Vec<String>, Problem> {
-        let machine = self.machine_uuid().map(str::to_owned);
-        let rows = work.in_effect.as_ref().map(|in_effect| {
-            machine.map_or_else(Vec::new, |machine| {
-                work.guard.rules().rows(in_effect, &machine)
-            })
+        let published = work.in_effect.as_ref().map(|in_effect| {
+            let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
+            let denied_at_ms = |id: &str| work.signed_at_ms(id);
+            (websites, Shared::new(allows, in_effect, denied_at_ms))
         });
+        let deny_not_applied = work.in_effect.as_ref().map(mail::some_deny_is_not_applied);
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
@@ -424,7 +526,14 @@ impl AgentGrants {
             }
             records.saved = Some(next);
         }
-        let stopped = rows.map_or_else(Vec::new, |rows| self.publish_shared(rows));
+        // From here on nothing can fail, so the two never say different things.
+        let stopped = published.map_or_else(Vec::new, |(websites, shared)| {
+            mail.publish(shared);
+            self.publish_shared(websites)
+        });
+        if let Some(not_applied) = deny_not_applied {
+            records.deny_not_applied = not_applied;
+        }
         if changed || !records.opened {
             self.save_mark(records);
         }
@@ -437,13 +546,15 @@ impl AgentGrants {
             records.keys_missing = work.env.keys.is_none()
                 && usage.unverified.records > 0
                 && (work.looked_without_keys || records.keys_missing);
-            let nearly_full = [usage.grants, usage.removals, usage.unverified]
+            let nearly_full = [usage.grants, usage.removals, usage.denies, usage.unverified]
                 .iter()
                 .any(|part| {
                     part.records >= part.max_records / 4 * 3 || part.bytes >= part.max_bytes / 4 * 3
                 });
             self.fleet.health.store(
-                if nearly_full {
+                if records.deny_not_applied {
+                    HEALTH_DENY_NOT_APPLIED
+                } else if nearly_full {
                     HEALTH_NEARLY_FULL
                 } else {
                     HEALTH_FINE
@@ -467,25 +578,25 @@ impl AgentGrants {
 
     /// Look at every record again after a Fonso was deleted. Its records are then
     /// refused for good, so they can't come back into force.
-    pub(crate) fn drop_shared_of_ended(
+    pub(crate) async fn drop_shared_of_ended(
         &self,
         agent: &str,
         counts: &mut Counts,
     ) -> Result<(), AgentGrantStoreError> {
-        let before = self.shared_count(agent);
+        let count =
+            || async { self.shared_count(agent) + self.fleet.mail().lock().await.count_of(agent) };
+        let before = count().await;
         if self.fleet.computer_unknown() {
             return Ok(());
         }
-        match self.fleet_step(Keys::Without, |work| {
+        let step = self.fleet_step(Keys::Without, |work| {
             work.recheck();
             Ok(())
-        }) {
+        });
+        match step.await {
             Ok(_) => {
                 self.fleet.work.notify_one();
-                counts.add(
-                    "shared_permissions",
-                    before.saturating_sub(self.shared_count(agent)),
-                );
+                counts.add("shared_permissions", before.saturating_sub(count().await));
                 Ok(())
             }
             // A file that can't be read allows nothing. If it can be read again,
@@ -493,7 +604,7 @@ impl AgentGrants {
             Err(Problem::Unusable(_) | Problem::Refused(_) | Problem::ConnectedDevicesSilent) => {
                 Ok(())
             }
-            Err(problem @ Problem::NotSaved) => Err(AgentGrantStoreError::WriteFailed {
+            Err(problem) => Err(AgentGrantStoreError::WriteFailed {
                 detail: problem.message().into(),
             }),
         }

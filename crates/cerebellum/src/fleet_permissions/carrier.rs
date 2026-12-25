@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{DeviceKey, KeyBook};
+use cortexkit_fleet_guard::cortexkit_fleet_records::{DeviceKey, KeyBook};
 use serde_json::{json, Value};
 
 use crate::login_capture::vault::{ClaustrumVault, CookieVault};

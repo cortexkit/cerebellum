@@ -2,7 +2,9 @@ use std::{future::Future, sync::Arc};
 
 use tokio::{sync::watch, time::Instant};
 
+use super::shared::{Shared, SharedAllow};
 use super::{random_id, ComputerId, Effect, Rule, State, Store};
+use crate::agent_grants::shared_rows::ID_PREFIX;
 use crate::grant_revokes::FirstDrain;
 
 #[derive(Clone, Copy)]
@@ -17,6 +19,7 @@ pub(crate) struct SendScope<'a> {
 /// governs the Send even if the person approved it once, so every Send carries
 /// a scope; `allows` is empty when an approval, not a rule, let it go ahead.
 pub(crate) struct SendHandoff {
+    agent_id: String,
     computer: ComputerId,
     mail_account_id: String,
     sender: String,
@@ -28,6 +31,7 @@ impl SendHandoff {
     #[cfg(all(test, mail_reviewed))]
     pub(crate) fn for_test(rule: &Rule, allows: &[&str]) -> Self {
         Self {
+            agent_id: rule.agent_id.clone(),
             computer: rule.computer.clone(),
             mail_account_id: rule.account.mail_account_id.clone(),
             sender: rule.account.address.clone(),
@@ -42,6 +46,20 @@ impl SendHandoff {
 
     pub(crate) fn relies_on(&self, rule_id: &str) -> bool {
         self.allows.iter().any(|id| id == rule_id)
+    }
+
+    pub(super) fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    pub(super) fn recipients(&self) -> &[String] {
+        &self.recipients
+    }
+
+    /// The permissions from signed records among those it relies on.
+    pub(super) fn shared_allows(&self) -> impl Iterator<Item = &str> {
+        let allows = self.allows.iter().map(String::as_str);
+        allows.filter(|id| id.starts_with(ID_PREFIX))
     }
 
     pub(crate) fn blocked_by(&self, rule: &Rule) -> bool {
@@ -71,6 +89,9 @@ pub(crate) enum Refusal {
     Blocked,
     DeviceUnavailable,
     RulesUnavailable,
+    /// The permissions and refusals that count on several computers can't be
+    /// read. The sentence says why and what helps.
+    SharedUnavailable(&'static str),
     Withdrawn,
     Expired,
 }
@@ -110,7 +131,21 @@ pub(super) struct PendingReview {
     agent_id: String,
     computer: ComputerId,
     mail_account_id: String,
+    sender: String,
+    recipients: Vec<String>,
     pub(super) state: watch::Sender<ReviewState>,
+}
+
+impl PendingReview {
+    fn withdraw(&self) {
+        self.state.send_if_modified(|state| {
+            if *state != ReviewState::Open {
+                return false;
+            }
+            *state = ReviewState::Withdrawn;
+            true
+        });
+    }
 }
 
 impl State {
@@ -120,13 +155,22 @@ impl State {
                 && review.computer == changed.computer
                 && review.mail_account_id == changed.account.mail_account_id
             {
-                review.state.send_if_modified(|state| {
-                    if *state != ReviewState::Open {
-                        return false;
-                    }
-                    *state = ReviewState::Withdrawn;
-                    true
-                });
+                review.withdraw();
+            }
+        }
+    }
+
+    /// Close the cards that the change of the signed records concerns: those about
+    /// a sending address that lost a permission, and those about an email that is
+    /// refused from now on.
+    pub(super) fn withdraw_shared(&self, gone: &[SharedAllow], next: &Shared) {
+        for review in self.reviews.values() {
+            let lost = gone.iter().any(|allow| {
+                allow.agent_id == review.agent_id
+                    && allow.sender.eq_ignore_ascii_case(&review.sender)
+            });
+            if lost || next.denied(&review.agent_id, &review.recipients) {
+                review.withdraw();
             }
         }
     }
@@ -146,6 +190,8 @@ impl State {
             agent_id: scope.agent_id.into(),
             computer: computer.clone(),
             mail_account_id: scope.mail_account_id.into(),
+            sender: scope.sender.into(),
+            recipients: scope.recipients.to_vec(),
             state,
         });
         Ok(Review {
@@ -170,12 +216,22 @@ impl State {
     /// the one right before it is handed over included, reads the rules here. An
     /// Allow of an agent that no longer exists counts as absent; its Block rules
     /// still refuse.
+    ///
+    /// A "Don't allow" that counts on several computers is asked about first, and
+    /// for each recipient, also when the person has just approved the email. Only a
+    /// device of the person can lift it.
     fn matching_allows(
         &self,
         rows: &[Rule],
         scope: SendScope<'_>,
         computer: &ComputerId,
     ) -> Result<Vec<String>, Refusal> {
+        if let Some(why) = self.shared.unavailable() {
+            return Err(Refusal::SharedUnavailable(why));
+        }
+        if self.shared.denied(scope.agent_id, scope.recipients) {
+            return Err(Refusal::Blocked);
+        }
         let mut allows = Vec::new();
         for row in rows.iter().filter(|row| {
             row.agent_id == scope.agent_id
@@ -197,6 +253,12 @@ impl State {
                 _ => {}
             }
         }
+        allows.extend(
+            self.shared
+                .allows(scope)
+                .filter(|allow| !self.ended.contains(&allow.agent_id))
+                .map(|allow| allow.id.clone()),
+        );
         Ok(allows)
     }
 }
@@ -498,6 +560,7 @@ impl CommitRules<'_> {
             }
         };
         Ok(SendHandoff {
+            agent_id: scope.agent_id.into(),
             computer: marked.computer.clone(),
             mail_account_id: scope.mail_account_id.into(),
             sender: scope.sender.into(),

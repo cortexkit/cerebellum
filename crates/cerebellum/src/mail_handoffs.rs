@@ -30,7 +30,7 @@ use std::{
 use serde_json::{json, Value};
 use tokio::{sync::watch, time::Instant};
 
-use crate::email_rules::{matching::SendHandoff, Rule};
+use crate::email_rules::{matching::SendHandoff, shared::SharedAllow, Rule};
 
 // Save and Send allow 600 ms for the Apple Event reply. Leave an extra 100 ms
 // for the blocking thread to report the result.
@@ -117,9 +117,16 @@ struct Entry {
     call: watch::Sender<NativeCall>,
     /// What a Send is allowed to do. Saving a draft has no rule scope.
     send: Option<SendHandoff>,
-    /// Allow rules this Send relies on that were removed while it is
-    /// outstanding. Permissions lists them until the call has returned.
-    removed: Mutex<Vec<Rule>>,
+    removed: Mutex<Removed>,
+}
+
+/// What a Send relies on and was removed while it is outstanding. Permissions
+/// lists it until the call has returned.
+#[derive(Clone, Default)]
+struct Removed {
+    rules: Vec<Rule>,
+    /// Permissions that count on several computers.
+    shared: Vec<SharedAllow>,
 }
 
 /// A token belongs to the blocking Apple Event sender, not the async task
@@ -228,10 +235,18 @@ impl Registry {
     /// Send that relies on it has returned. Returns whether there is one. The
     /// rule authorizes nothing: sends are only checked against stored rules.
     pub(crate) fn keep_listed(&self, rule: &Rule) -> bool {
-        let sends = self.for_allow(&rule.rule_id).entries;
+        self.note_removed(&rule.rule_id, |removed| removed.rules.push(rule.clone()))
+    }
+
+    /// The same for a permission that counts on several computers.
+    pub(crate) fn keep_shared_listed(&self, allow: &SharedAllow) -> bool {
+        self.note_removed(&allow.id, |removed| removed.shared.push(allow.clone()))
+    }
+
+    fn note_removed(&self, id: &str, note: impl Fn(&mut Removed)) -> bool {
+        let sends = self.for_allow(id).entries;
         for send in &sends {
-            let mut removed = send.removed.lock().unwrap_or_else(|e| e.into_inner());
-            removed.push(rule.clone());
+            note(&mut send.removed.lock().unwrap_or_else(|e| e.into_inner()));
         }
         !sends.is_empty()
     }
@@ -239,6 +254,16 @@ impl Registry {
     /// The removed rules that an outstanding Send relies on. Several Sends can
     /// name the same rule.
     pub(crate) fn removed_rules(&self) -> Vec<Rule> {
+        let removed = self.removed().into_iter();
+        removed.flat_map(|removed| removed.rules).collect()
+    }
+
+    pub(crate) fn removed_shared(&self) -> Vec<SharedAllow> {
+        let removed = self.removed().into_iter();
+        removed.flat_map(|removed| removed.shared).collect()
+    }
+
+    fn removed(&self) -> Vec<Removed> {
         let sends = self.snapshot(None, |_| true).entries;
         let removed = |send: &Arc<Entry>| {
             send.removed
@@ -246,7 +271,12 @@ impl Registry {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
         };
-        sends.iter().flat_map(removed).collect()
+        sends.iter().map(removed).collect()
+    }
+
+    /// The Sends that `matches` picks by what they are allowed to do.
+    pub(crate) fn sends(&self, matches: impl Fn(&SendHandoff) -> bool) -> Drain {
+        self.snapshot(None, |entry| entry.send.as_ref().is_some_and(&matches))
     }
 
     pub(crate) fn for_rule_save(

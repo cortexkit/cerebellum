@@ -1,7 +1,7 @@
 //! The key book, as Connected Devices really answers. The file is one of its
 //! recorded samples and stays byte for byte as it was published.
 
-use cortexkit_fleet_records::KeyBook as _;
+use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 
 use super::super::carrier::{Book, Group};
 use super::*;

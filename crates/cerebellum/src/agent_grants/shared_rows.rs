@@ -15,6 +15,11 @@ use crate::authorization::{HazardClass, Severity};
 /// ids start with `grt_`.
 pub(crate) const ID_PREFIX: &str = "fleet:";
 
+/// The id of the row at this place in a record. The place never changes.
+pub(crate) fn row_id(record_id: &str, index: usize) -> String {
+    format!("{ID_PREFIX}{record_id}:{index}")
+}
+
 /// Where a row comes from, as the Permissions page shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RecordOf {
@@ -53,7 +58,7 @@ impl SharedRow {
         paused: bool,
     ) -> Option<Self> {
         let row = AgentGrant {
-            id: format!("{ID_PREFIX}{}:{}", record.grant_id, terms.index),
+            id: row_id(&record.grant_id, terms.index),
             holder: GrantHolder::Head {
                 agent_id: terms.agent_id,
             },

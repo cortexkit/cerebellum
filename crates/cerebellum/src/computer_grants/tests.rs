@@ -231,6 +231,7 @@ impl CingulateRoute for ServiceRoute {
             deny_revoke_check: false,
             answer_uptime: true,
             card_check_setting,
+            permissions_sign: false,
         })
     }
     fn call<'a>(

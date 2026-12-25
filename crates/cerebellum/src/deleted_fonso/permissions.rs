@@ -35,6 +35,8 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
             .await
             .unwrap_or_default(),
     );
+    let shared = management.email_rules.shared_rules().allows().await;
+    known.extend(shared.into_iter().map(|allow| allow.agent_id));
     known
 }
 
@@ -42,7 +44,11 @@ pub(super) async fn known_agents(planes: &Planes) -> BTreeSet<String> {
 /// others from being cleared.
 pub(super) async fn remove(planes: &Planes, agent: &str, counts: &mut Counts) -> bool {
     let management = &planes.management;
-    let grants = off_worker(|| management.agent_grants().remove_agent(agent, counts)).is_ok();
+    let grants = management
+        .agent_grants()
+        .remove_agent(agent, counts)
+        .await
+        .is_ok();
     // These two are kept in memory only, for sessions that may still run.
     #[cfg(any(windows, test))]
     management

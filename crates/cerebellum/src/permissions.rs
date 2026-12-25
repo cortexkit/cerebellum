@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fleet_guard::cingulate_grant::DenyHolder;
 use serde_json::{json, Value};
 
-use crate::agent_grants::shared_rows::{self, SharedRow};
+use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
-use crate::email_rules;
+use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
+use crate::email_rules::{self, RecipientScope};
 use crate::fleet_permissions::Problem;
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::management::StoredApp;
@@ -162,11 +164,10 @@ pub(crate) async fn handle(
         list(planes, value).await
     } else if method == RECORD {
         let id = value.expect("record requires an id");
-        match planes.management.agent_grants().shared_record(id) {
+        match planes.management.agent_grants().shared_record(id).await {
             Ok(Some(container)) => Ok(json!({
-                "container_b64url": URL_SAFE_NO_PAD.encode(container),
-                // The record names the browser only by an id.
-                "subject_names": {"browser": "the Fonso's own browser"},
+                "container_b64url": URL_SAFE_NO_PAD.encode(&container),
+                "subject_names": subject_names(&container),
             })),
             Ok(None) => {
                 return crate::send_route_error(
@@ -236,7 +237,7 @@ pub(crate) async fn handle(
                 channel,
                 epoch,
                 corr,
-                "permissions_unavailable",
+                error.code(),
                 &error.message(planes.management.agent_grants()),
             )
             .await
@@ -257,6 +258,15 @@ pub(crate) enum StoreError {
 }
 
 impl StoreError {
+    /// A person can do something about a "Don't allow" that needs a signature. In
+    /// every other case the permissions can't be read or changed now.
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Shared(problem @ Problem::LiftRequired) => problem.code(),
+            _ => "permissions_unavailable",
+        }
+    }
+
     fn message(&self, store: &crate::agent_grants::AgentGrants) -> String {
         match self {
             Self::Agent(error) => format!(
@@ -287,7 +297,20 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
         .map_err(|_| StoreError::EmailRules)?;
     let names = app_names(planes, &rows).await;
     let mut grants: Vec<_> = rows.iter().map(|row| describe(row, &names)).collect();
-    grants.extend(rules.iter().map(describe_email_rule));
+    let mail = shared_mail(planes, agent).await;
+    grants.extend(rules.iter().map(|rule| {
+        let mut row = describe_email_rule(rule);
+        if rule.effect == email_rules::Effect::Allow {
+            note_stopped(&mut row, &mail, &rule.agent_id, &rule.recipients);
+        }
+        row
+    }));
+    grants.extend(mail.allows.iter().map(|allow| {
+        let mut row = describe_shared_allow(allow);
+        note_stopped(&mut row, &mail, &allow.agent_id, &allow.recipients);
+        row
+    }));
+    grants.extend(mail.denies.iter().map(describe_shared_deny));
     let shared = store.shared_rows();
     grants.extend(
         shared
@@ -306,18 +329,133 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     Ok(listed)
 }
 
+/// What signed records allow and refuse for Apple Mail, as far as it belongs into
+/// this list.
+async fn shared_mail(planes: &Planes, agent: Option<&str>) -> Listed {
+    let mut mail = planes.management.email_rules.shared_rules().listed().await;
+    if let Some(agent) = agent {
+        // As for every holder that isn't one Fonso: its rows aren't in the list of
+        // one, although they count for it.
+        mail.denies.retain(
+            |deny| matches!(deny.holder(), DenyHolder::Agent { agent_id } if agent_id == agent),
+        );
+        mail.allows.retain(|allow| allow.agent_id == agent);
+    }
+    // Without this capability Approvals can't offer to lift one, and an app would
+    // offer an ordinary removal, which is refused.
+    if !mail.denies.is_empty()
+        && !planes
+            .consent
+            .peer_features()
+            .await
+            .is_some_and(|features| features.permissions_sign)
+    {
+        mail.denies.clear();
+    }
+    mail
+}
+
+/// Say that this permission allows nothing now, and because of which listed row.
+fn note_stopped(row: &mut Value, mail: &Listed, agent: &str, recipients: &RecipientScope) {
+    if let Some(deny) = mail.stopped_by(agent, recipients) {
+        row["stopped_by"] = json!(deny);
+    }
+}
+
+/// The names of what a signed record is about, for the sheet on which a person
+/// signs. The record itself has only ids.
+fn subject_names(container: &[u8]) -> Value {
+    let read = || {
+        let container: Value = serde_json::from_slice(container).ok()?;
+        let payload = URL_SAFE_NO_PAD
+            .decode(container["payload"].as_str()?)
+            .ok()?;
+        serde_json::from_slice::<Value>(&payload).ok()
+    };
+    let payload = read().unwrap_or_default();
+    let rows = payload["rows"].as_array().map_or(&[][..], Vec::as_slice);
+    let names = rows.iter().filter_map(|row| {
+        let id = row["subject"]["id"].as_str()?;
+        let name = match id.strip_prefix(shared::ACCOUNT_PREFIX) {
+            Some(address) => mail_account_name(address),
+            None if id == shared::ABILITY => "Apple Mail".to_owned(),
+            None if id == "browser" => "the Fonso's own browser".to_owned(),
+            None => return None,
+        };
+        Some((id.to_owned(), json!(name)))
+    });
+    Value::Object(names.collect())
+}
+
+fn mail_account_name(address: &str) -> String {
+    format!("Apple Mail ({address})")
+}
+
+/// "Always allow emails to …" for all computers. It has no `email_scope`: that
+/// names Mail's own number of the account, which is different on every computer. So
+/// the sentence says from where and to whom.
+fn describe_shared_allow(allow: &SharedAllow) -> Value {
+    let to = match &allow.recipients {
+        RecipientScope::Exact { value } => value.clone(),
+        RecipientScope::Domain { value } => format!("anyone at {value}"),
+        RecipientScope::Anyone {} => "anyone".into(),
+    };
+    json!({
+        "id": allow.id,
+        "agent_id": allow.agent_id,
+        "holder": {"kind": "agent", "agent_id": allow.agent_id},
+        "module": "cerebellum",
+        "subject_label": mail_account_name(&allow.sender),
+        "scope": "email_send",
+        "scope_label": format!("Send email from {} to {to}", allow.sender),
+        "granted_at_ms": allow.granted_at_ms,
+        "fleet": fleet_of(&allow.record),
+    })
+}
+
+fn describe_shared_deny(deny: &SharedDeny) -> Value {
+    let to = deny
+        .recipients()
+        .map_or_else(String::new, |to| format!(" to {to}"));
+    let mut described = json!({
+        "id": deny.id,
+        "effect": "deny",
+        "holder": deny.holder(),
+        "module": "cerebellum",
+        "subject_label": "Block email",
+        "scope": "email_send",
+        "scope_label": format!("Block email{to} with Apple Mail, from any account"),
+        "granted_at_ms": deny.denied_at_ms,
+        // `deny_id` stands in the place of a permission's id, so that nobody can
+        // name it in an ordinary removal.
+        "fleet": {
+            "deny_id": deny.deny_id,
+            "record_digest": deny.record_digest,
+            "row_key": deny.row_key(),
+            "computers": deny.computers(),
+        },
+    });
+    if let DenyHolder::Agent { agent_id } = deny.holder() {
+        described["agent_id"] = json!(agent_id);
+    }
+    described
+}
+
 /// A permission that counts on several computers. It reads like the same
 /// permission given on this computer alone, and says which record it is.
 fn describe_shared(row: &SharedRow) -> Value {
     let mut described = describe(row.terms(), &BTreeMap::new());
-    let record = row.record();
-    described["fleet"] = json!({
+    described["fleet"] = fleet_of(row.record());
+    described
+}
+
+fn fleet_of(record: &RecordOf) -> Value {
+    json!({
         "grant_id": record.grant_id,
         "record_digest": record.record_digest,
         "row_key": record.row_key,
         "computers": record.computers,
-    });
-    described
+    })
 }
 
 /// The names of the applications that these rows name. The apps read this list
@@ -412,30 +550,31 @@ pub(crate) async fn revoke(
                 email_rules::Error::HandoffOutstanding => StoreError::HandoffOutstanding,
                 _ => StoreError::EmailRules,
             })?;
-        let outcome = match removal {
-            email_rules::Removal::Removed => RevokeOutcome::Revoked,
-            // Only the revoke feed passes a request time. It delivers a request
-            // again until it is confirmed, so it is told what the request did.
-            email_rules::Removal::RemovedEarlier if requested_at_ms.is_some() => {
-                RevokeOutcome::Revoked
-            }
-            email_rules::Removal::RemovedEarlier | email_rules::Removal::NotFound => {
-                RevokeOutcome::NotFound
-            }
-            email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
-        };
-        return Ok((outcome, false));
+        return Ok((rule_outcome(removal, requested_at_ms), false));
     }
     let store = planes.management.agent_grants();
     if id.starts_with(shared_rows::ID_PREFIX) {
-        let removed = store
+        let unconfirmed = |problem| match problem {
+            Problem::SendOutstanding => StoreError::HandoffOutstanding,
+            problem => StoreError::Shared(problem),
+        };
+        let website = store
             .remove_shared_here(|row| row.id() == id)
-            .map_err(StoreError::Shared)?;
-        return Ok(if removed.count == 0 {
-            (RevokeOutcome::NotFound, false)
-        } else {
-            (RevokeOutcome::Revoked, removed.stopping)
-        });
+            .await
+            .map_err(unconfirmed)?;
+        if website.count != 0 {
+            return Ok((RevokeOutcome::Revoked, website.stopping));
+        }
+        let mail = store
+            .remove_shared_mail_here(id)
+            .await
+            .map_err(unconfirmed)?;
+        if mail.count != 0 {
+            return Ok((RevokeOutcome::Revoked, false));
+        }
+        let absent = planes.management.email_rules.shared_absent(id).await;
+        let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;
+        return Ok((rule_outcome(absent, requested_at_ms), false));
     }
     let now = store.now_ms();
     #[cfg(takeover_timed_approval_reviewed)]
@@ -459,6 +598,19 @@ pub(crate) async fn revoke(
                 .revoke_timed_takeover_for_agent(_agent);
         })
         .map_err(StoreError::Agent)
+}
+
+fn rule_outcome(removal: email_rules::Removal, requested_at_ms: Option<u64>) -> RevokeOutcome {
+    match removal {
+        email_rules::Removal::Removed => RevokeOutcome::Revoked,
+        // Only the revoke feed passes a request time. It delivers a request
+        // again until it is confirmed, so it is told what the request did.
+        email_rules::Removal::RemovedEarlier if requested_at_ms.is_some() => RevokeOutcome::Revoked,
+        email_rules::Removal::RemovedEarlier | email_rules::Removal::NotFound => {
+            RevokeOutcome::NotFound
+        }
+        email_rules::Removal::KeptDenial => RevokeOutcome::CheckRequired,
+    }
 }
 
 #[cfg(takeover_timed_approval_reviewed)]

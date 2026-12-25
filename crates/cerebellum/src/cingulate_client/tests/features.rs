@@ -151,6 +151,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
                     deny_revoke_check: false,
                     answer_uptime: true,
                     card_check_setting: false,
+                    permissions_sign: false,
                 }),
                 "answer-uptime-only" => test_answer_uptime(),
                 "single-use-only" => Some(CingulateFeatures {
@@ -331,6 +332,7 @@ async fn old_or_unknown_cingulate_receives_only_safe_options_and_records_only_sa
             deny_revoke_check: false,
             answer_uptime: false,
             card_check_setting: false,
+            permissions_sign: false,
         }),
         false,
     )
@@ -352,6 +354,7 @@ async fn supporting_cingulate_receives_the_full_card_and_records_danger_answers(
             deny_revoke_check: false,
             answer_uptime: false,
             card_check_setting: false,
+            permissions_sign: false,
         }),
         true,
     )

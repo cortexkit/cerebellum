@@ -5,9 +5,9 @@
 //!
 //! | Operation | Reply |
 //! | --- | --- |
-//! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved, and also for one that can never count here. The answer about the record is reported separately. |
+//! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
 //! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
-//! | `fleet.records_caught_up {through, fleet_id}` | `{}`. Every removal was delivered, so the pause after a restore ends. |
+//! | `fleet.records_caught_up {through, fleet_id}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. |
 //!
 //! Only `reserved:callosum` may call them, on the route that it opens for itself.
 //! A paired phone or app comes over the same principal and isn't admitted here.
@@ -35,6 +35,7 @@ use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 use super::{Keys, Problem};
+use crate::agent_grants::shared_rows::RecordOf;
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
@@ -44,7 +45,12 @@ pub(crate) const CAUGHT_UP: &str = "fleet.records_caught_up";
 
 /// What the manifest declares so that Connected Devices finds this module.
 pub(crate) const ROLE: &str = "fleet-guard/v1";
-pub(crate) const KINDS: [&str; 2] = ["fleet-grant/v1", "fleet-revoke/v1"];
+pub(crate) const KINDS: [&str; 4] = [
+    "fleet-grant/v1",
+    "fleet-revoke/v1",
+    "fleet-deny/v1",
+    "fleet-deny-lift/v1",
+];
 
 /// One page stays far below the largest frame, also as base64url.
 const PAGE: PageLimit = PageLimit {
@@ -150,20 +156,35 @@ async fn invalid(
 impl AgentGrants {
     /// The signed record behind the listed row with this id, byte for byte as it
     /// came, also long after its delivery time. `None` for a row that has none.
-    pub(crate) fn shared_record(&self, row_id: &str) -> Result<Option<Vec<u8>>, Problem> {
-        let rows = self.shared_rows();
-        let Some(row) = rows.iter().find(|row| row.id() == row_id) else {
+    pub(crate) async fn shared_record(&self, row_id: &str) -> Result<Option<Vec<u8>>, Problem> {
+        let Some((id, digest)) = self.record_behind(row_id).await else {
             return Ok(None);
         };
-        let (record, _) = self.fleet_step(Keys::Without, |work| {
-            let id = &row.record().grant_id;
-            Ok(work.guard.record(&work.state, id, &work.env))
-        })?;
+        let step = self.fleet_step(Keys::Without, |work| {
+            Ok(work.guard.record(&work.state, &id, &work.env))
+        });
         // A record that nobody has checked is only somebody's claim. It has no
         // row, and it isn't handed out as one that the person signed either.
-        Ok(record
-            .filter(|record| record.proven && record.digest == row.record().record_digest)
+        Ok(step
+            .await?
+            .reply
+            .filter(|record| record.proven && record.digest == digest)
             .map(|record| record.container))
+    }
+
+    /// The id and the digest of the record that this row belongs to.
+    async fn record_behind(&self, row_id: &str) -> Option<(String, String)> {
+        let of = |record: &RecordOf| (record.grant_id.clone(), record.record_digest.clone());
+        let websites = self.shared_rows();
+        if let Some(row) = websites.iter().find(|row| row.id() == row_id) {
+            return Some(of(row.record()));
+        }
+        let mail = self.fleet.mail().listed().await;
+        let allow = mail.allows.iter().find(|allow| allow.id == row_id);
+        allow.map(|allow| of(&allow.record)).or_else(|| {
+            let deny = mail.denies.iter().find(|deny| deny.id == row_id)?;
+            Some((deny.deny_id.clone(), deny.record_digest.clone()))
+        })
     }
 
     pub(super) async fn deliver_shared(&self, container: &str) -> Result<Value, Problem> {
@@ -175,7 +196,7 @@ impl AgentGrants {
         loop {
             let book = self.fleet.read_book().await;
             let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-            let delivered = self.fleet_step(keys, |work| {
+            let step = self.fleet_step(keys, |work| {
                 work.looked_without_keys |= work.env.keys.is_none();
                 let step = work
                     .guard
@@ -183,7 +204,7 @@ impl AgentGrants {
                 work.take(step);
                 Ok(())
             });
-            return match delivered {
+            return match step.await {
                 Ok(_) => {
                     self.fleet.work.notify_one();
                     Ok(json!({}))
@@ -206,11 +227,12 @@ impl AgentGrants {
             None
         };
         let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-        let (page, _) = self.fleet_step(keys, |work| {
+        let step = self.fleet_step(keys, |work| {
             work.in_a_group()?;
             work.guard
                 .records_held(&work.state, cursor, PAGE, &work.env)
-        })?;
+        });
+        let page = step.await?.reply;
         let containers: Vec<_> = page
             .containers
             .iter()
@@ -232,14 +254,15 @@ impl AgentGrants {
         // group must end no pause.
         let book = self.fleet.read_book().await;
         let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-        self.fleet_step(keys, |work| {
+        let step = self.fleet_step(keys, |work| {
             work.in_a_group()?;
             let step = work
                 .guard
                 .records_caught_up(&work.state, through, fleet_id, &work.env)?;
             work.take(step);
             Ok(())
-        })?;
+        });
+        step.await?;
         self.fleet.work.notify_one();
         Ok(json!({}))
     }

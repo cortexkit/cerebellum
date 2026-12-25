@@ -5,8 +5,8 @@ use crate::agent_grants::{
 use crate::browser_standing_grants::RevokeTarget;
 use serde_json::json;
 
-#[test]
-fn revokes_preserve_holder_target_and_wire_shape() {
+#[tokio::test]
+async fn revokes_preserve_holder_target_and_wire_shape() {
     let store = AgentGrants::in_memory(Some("machine-test".into())).with_test_website_clock();
     let head = GrantHolder::Head {
         agent_id: "head".into(),
@@ -66,7 +66,8 @@ fn revokes_preserve_holder_target_and_wire_shape() {
         BrowserTarget::AgentProfile,
         &RevokeTarget::Domain("example.com".into()),
         |holder| holder == &caller,
-    );
+    )
+    .await;
     assert_eq!(own, json!({"outcome":"revoked","revoked":1}));
     assert_eq!(own_browser_rows("head"), 2);
     let whole_agent = revoke_rows(
@@ -74,7 +75,8 @@ fn revokes_preserve_holder_target_and_wire_shape() {
         BrowserTarget::AgentProfile,
         &RevokeTarget::Everything,
         |holder| holder.agent_id() == "head",
-    );
+    )
+    .await;
     assert_eq!(whole_agent, json!({"outcome":"revoked","revoked":2}));
     assert_eq!(own_browser_rows("head"), 0);
     let remaining = store.live_rows(None, store.now_ms()).unwrap();
@@ -85,8 +87,8 @@ fn revokes_preserve_holder_target_and_wire_shape() {
     assert_eq!(own_browser_rows("other"), 1);
 }
 
-#[test]
-fn unreadable_agent_store_is_reported_by_a_revoke_and_never_mutated() {
+#[tokio::test]
+async fn unreadable_agent_store_is_reported_by_a_revoke_and_never_mutated() {
     let store = AgentGrants::unavailable(AgentGrantStoreError::UnknownVersion { found: 99 });
     // The Permissions list reads the same rows: an error, not an empty list.
     assert_eq!(
@@ -98,7 +100,8 @@ fn unreadable_agent_store_is_reported_by_a_revoke_and_never_mutated() {
         BrowserTarget::AgentProfile,
         &RevokeTarget::Everything,
         |_| true,
-    );
+    )
+    .await;
     assert_eq!(reply["outcome"], "store_unavailable");
     assert_eq!(reply["reason"], "standing_grant_store_version_unknown");
     assert_eq!(reply["revoked"], 0);

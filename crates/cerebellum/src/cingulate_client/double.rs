@@ -132,6 +132,7 @@ impl ScriptedCingulate {
             deny_revoke_check: false,
             answer_uptime: false,
             card_check_setting: false,
+            permissions_sign: false,
         }));
         service
     }

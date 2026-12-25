@@ -8,11 +8,12 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use cortexkit_fleet_guard::{Answer, RemovalToSign};
+use cortexkit_fleet_guard::{Answer, AnswerState, OwnKind, RecordToSign};
 use serde_json::{json, Value};
 
 use super::{carrier, Keys, Problem};
 use crate::agent_grants::AgentGrants;
+use crate::mail_handoffs::Settlement;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
@@ -25,7 +26,7 @@ struct Todo {
     /// Records wait for keys, or weren't looked at yet in this start.
     read_keys: bool,
     answers: Vec<Answer>,
-    removals: Vec<RemovalToSign>,
+    removals: Vec<RecordToSign>,
     paused: bool,
     /// When time alone changes something: a record that is dated ahead.
     due_at_ms: Option<u64>,
@@ -88,15 +89,15 @@ impl AgentGrants {
     /// because the time for one of them may have come.
     pub(super) async fn clear_fleet_outbox(&self, due: bool) -> Rest {
         let mut failed = false;
-        if due || self.fleet_todo().is_some_and(|todo| todo.read_keys) {
+        if due || self.fleet_todo().await.is_some_and(|todo| todo.read_keys) {
             match self.look_at_shared_again().await {
                 Ok(()) => {}
                 // A computer without a group has nothing to tell anybody.
                 Err(Problem::Refused(_) | Problem::Unusable(_)) => return Rest::UntilWoken,
-                Err(Problem::ConnectedDevicesSilent | Problem::NotSaved) => failed = true,
+                Err(_) => failed = true,
             }
         }
-        let Some(todo) = self.fleet_todo() else {
+        let Some(todo) = self.fleet_todo().await else {
             return if failed {
                 Rest::Retry
             } else {
@@ -105,9 +106,18 @@ impl AgentGrants {
         };
         failed |= todo.read_keys;
 
+        // "Applied" and "removed" tell the person that something no longer happens
+        // here. That isn't so yet while an email that it stops is being handed to
+        // Mail.
+        let confirms =
+            |answer: &Answer| matches!(answer.state, AnswerState::Applied | AnswerState::Removed);
+        let settled = !todo.answers.iter().any(confirms) || {
+            let sends = self.fleet.mail().lock().await.withdrawn_sends();
+            sends.wait().await == Settlement::Settled
+        };
         let mut taken = Vec::new();
         for answer in todo.answers {
-            if self.report(&answer).await {
+            if (settled || !confirms(&answer)) && self.report(&answer).await {
                 taken.push(answer);
             } else {
                 failed = true;
@@ -122,7 +132,7 @@ impl AgentGrants {
             }
         }
         if !(taken.is_empty() && signed.is_empty()) {
-            failed |= self.note_taken_over(&taken, &signed).is_err();
+            failed |= self.note_taken_over(&taken, &signed).await.is_err();
         }
         if todo.paused && self.fleet.may_ask_for_all() {
             // The answer comes as deliveries and a call of its own.
@@ -143,7 +153,9 @@ impl AgentGrants {
 
     /// `None` before anything was ever shared here, and while the file can't be
     /// read.
-    fn fleet_todo(&self) -> Option<Todo> {
+    async fn fleet_todo(&self) -> Option<Todo> {
+        // The email rules first, then the records, as for every step.
+        let mut mail = self.fleet.mail().lock().await;
         crate::journal::off_worker(|| {
             let mut records = self.fleet.records();
             if records.unusable.is_some() {
@@ -163,15 +175,18 @@ impl AgentGrants {
                 ..Todo::default()
             };
             // Nothing is changed by this step, so it saves nothing.
-            let looked = self.fleet_step_locked(&mut records, Keys::Without, |work| {
+            let looked = self.fleet_step_locked(&mut mail, &mut records, Keys::Without, |work| {
                 Ok((
-                    work.guard.removals_to_sign(&work.state, &work.env),
+                    work.guard.records_to_sign(&work.state, &work.env),
                     work.guard.paused(&work.state, &work.env),
                     work.guard.next_expiry(&work.state, &work.env),
                 ))
             });
-            if let Ok(((removals, paused, due_at_ms), _)) = looked {
-                todo.removals = removals;
+            if let Ok(looked) = looked {
+                let (own, paused, due_at_ms) = looked.reply;
+                // This version makes no "Don't allow" of its own.
+                let removals = own.into_iter().filter(|own| own.kind == OwnKind::Removal);
+                todo.removals = removals.collect();
                 todo.paused = paused;
                 todo.due_at_ms = due_at_ms;
             }
@@ -186,11 +201,11 @@ impl AgentGrants {
             .read_book()
             .await
             .ok_or(Problem::ConnectedDevicesSilent)?;
-        self.fleet_step(Keys::Read(&book), |work| {
+        let step = self.fleet_step(Keys::Read(&book), |work| {
             work.recheck();
             Ok(())
-        })
-        .map(|_| ())
+        });
+        step.await.map(|_| ())
     }
 
     /// Whether Connected Devices took the answer over.
@@ -202,7 +217,7 @@ impl AgentGrants {
         self.fleet.ask(carrier::REPORT, params).await
     }
 
-    async fn hand_over(&self, removal: &RemovalToSign) -> bool {
+    async fn hand_over(&self, removal: &RecordToSign) -> bool {
         let Ok(record) = serde_json::from_slice::<Value>(&removal.record) else {
             return false;
         };
@@ -211,8 +226,8 @@ impl AgentGrants {
             .await
     }
 
-    fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
-        self.fleet_step(Keys::Without, |work| {
+    async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
+        let step = self.fleet_step(Keys::Without, |work| {
             for answer in answers {
                 let step = work.guard.answered(&work.state, answer);
                 work.take(step);
@@ -222,7 +237,8 @@ impl AgentGrants {
                 work.take(step);
             }
             Ok(())
-        })?;
+        });
+        step.await?;
         let mut records = self.fleet.records();
         for answer in answers {
             // A newer answer about the same record still has to go out.

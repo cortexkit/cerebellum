@@ -286,10 +286,16 @@ fn stopped(context: &Context) -> Refusal {
 }
 
 fn rule_refusal(reason: RuleRefusal) -> Refusal {
+    if let RuleRefusal::SharedUnavailable(why) = reason {
+        return Refusal {
+            told: Some(why),
+            ..Refusal::new("rules_unavailable")
+        };
+    }
     Refusal::new(match reason {
         RuleRefusal::Blocked => "blocked_by_rule",
         RuleRefusal::DeviceUnavailable => "consent_unavailable",
-        RuleRefusal::RulesUnavailable => "rules_unavailable",
+        RuleRefusal::RulesUnavailable | RuleRefusal::SharedUnavailable(_) => "rules_unavailable",
         RuleRefusal::Withdrawn => "withdrawn",
         RuleRefusal::Expired => "expired",
     })

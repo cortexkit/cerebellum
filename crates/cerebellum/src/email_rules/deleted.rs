@@ -10,7 +10,10 @@ impl Store {
     /// Save nothing for the agents in this set, which the caller can add to, and
     /// let no saved rule of theirs allow an email.
     pub(crate) fn with_ended_agents(mut self, ended: crate::deleted_fonso::EndedAgents) -> Self {
-        self.state.get_mut().ended = ended;
+        std::sync::Arc::get_mut(&mut self.state)
+            .expect("a store that is being built isn't shared yet")
+            .get_mut()
+            .ended = ended;
         self
     }
 

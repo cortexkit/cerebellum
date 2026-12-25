@@ -82,7 +82,7 @@ impl Definition {
         });
         let canonical = canonicalize(meaning.to_string().as_bytes())
             .expect("strings, booleans and small numbers have a canonical form");
-        cortexkit_fleet_records::fingerprint(&canonical)
+        cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint(&canonical)
     }
 
     /// Whether the digest still says what the code allows. If somebody changed

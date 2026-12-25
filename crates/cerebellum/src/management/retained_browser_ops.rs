@@ -23,7 +23,7 @@ fn reason(error: &AgentGrantStoreError) -> &'static str {
 /// Added when some of the access also counts on the person's other computers.
 const OTHER_COMPUTERS_REMAIN: &str = "This access is removed on this computer only. The person can remove it on their other computers under Permissions.";
 
-pub(crate) fn revoke_rows(
+pub(crate) async fn revoke_rows(
     store: &AgentGrants,
     browser_target: BrowserTarget,
     target: &RevokeTarget,
@@ -44,23 +44,23 @@ pub(crate) fn revoke_rows(
                 RevokeTarget::Domain(domain) => row.subject == GrantSubject::Domain(domain.clone()),
             }
     };
-    let result = store
-        .revoke_matching(store.now_ms(), matches)
-        .and_then(|ids| {
-            // The Fonso gives up what it may do here. What the person allowed on
-            // their other computers stays.
-            let shared = store
-                .remove_shared_here(|row| matches(row.terms()))
-                .map_err(|problem| match problem {
-                    Problem::Unusable(_) => AgentGrantStoreError::Unreadable {
-                        detail: problem.message().into(),
-                    },
-                    _ => AgentGrantStoreError::WriteFailed {
-                        detail: problem.message().into(),
-                    },
-                })?;
-            Ok((ids.len() + shared.count, shared.count))
-        });
+    let result = match store.revoke_matching(store.now_ms(), matches) {
+        // The Fonso gives up what it may do here. What the person allowed on
+        // their other computers stays.
+        Ok(ids) => store
+            .remove_shared_here(|row| matches(row.terms()))
+            .await
+            .map(|shared| (ids.len() + shared.count, shared.count))
+            .map_err(|problem| match problem {
+                Problem::Unusable(_) => AgentGrantStoreError::Unreadable {
+                    detail: problem.message().into(),
+                },
+                _ => AgentGrantStoreError::WriteFailed {
+                    detail: problem.message().into(),
+                },
+            }),
+        Err(error) => Err(error),
+    };
     match result {
         Ok((0, _)) => json!({"outcome":"nothing_to_revoke","revoked":0}),
         Ok((revoked, 0)) => json!({"outcome":"revoked","revoked":revoked}),

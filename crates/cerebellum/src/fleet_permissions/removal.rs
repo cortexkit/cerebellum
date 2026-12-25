@@ -5,12 +5,14 @@
 //! Devices, which signs it for this computer. A computer may take a permission
 //! away; it can never give one.
 
-use cortexkit_fleet_guard::{Cancel, Class, Refusal, Scope};
+use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
+use cortexkit_fleet_guard::{Cancel, Class, OwnKind, Refusal, Scope};
 
 use super::store::RequestedRemoval;
 use super::{random, Keys, Problem, Work};
-use crate::agent_grants::shared_rows::SharedRow;
+use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::AgentGrants;
+use crate::mail_handoffs::Settlement;
 
 /// The most rows that one removal record can name.
 const MAX_CANCELS: usize = 64;
@@ -50,10 +52,10 @@ impl Work<'_> {
         let id = self.take(step);
         let digest = self
             .guard
-            .removals_to_sign(&self.state, &self.env)
+            .records_to_sign(&self.state, &self.env)
             .iter()
-            .find(|removal| removal.id == id)
-            .map(|removal| cortexkit_fleet_records::fingerprint(&removal.record))
+            .find(|own| own.kind == OwnKind::Removal && own.id == id)
+            .map(|own| fingerprint(&own.record))
             .ok_or(Refusal::RemovalInvalid)?;
         Ok(RemovalRecord { id, digest })
     }
@@ -67,37 +69,59 @@ pub(crate) struct Removed {
 }
 
 impl AgentGrants {
-    /// Remove these rows on this computer. The person's other computers keep
-    /// them.
-    pub(crate) fn remove_shared_here(
+    /// Remove these website rows on this computer. The person's other computers
+    /// keep them.
+    pub(crate) async fn remove_shared_here(
         &self,
         pick: impl Fn(&SharedRow) -> bool,
     ) -> Result<Removed, Problem> {
-        let rows: Vec<_> = self
-            .shared_rows()
-            .into_iter()
-            .filter(|row| pick(row))
-            .collect();
-        if rows.is_empty() {
+        let rows = self.shared_rows().into_iter();
+        let records = rows.filter(|row| pick(row)).map(|row| row.record().clone());
+        self.remove_records_here(records.collect()).await
+    }
+
+    /// Remove the permission to send emails that has this id on this computer. The
+    /// removal counts at once, but it's reported only when no email that relied on
+    /// the permission is still being handed to Mail.
+    ///
+    /// `LiftRequired` for the id of a "Don't allow".
+    pub(crate) async fn remove_shared_mail_here(&self, id: &str) -> Result<Removed, Problem> {
+        let mail = self.fleet.mail();
+        if mail.listed().await.denies.iter().any(|deny| deny.id == id) {
+            return Err(Problem::LiftRequired);
+        }
+        let allows = mail.allows().await.into_iter();
+        let records = allows
+            .filter(|allow| allow.id == id)
+            .map(|allow| allow.record);
+        self.remove_records_here(records.collect()).await
+    }
+
+    async fn remove_records_here(&self, records: Vec<RecordOf>) -> Result<Removed, Problem> {
+        if records.is_empty() {
             return Ok(Removed {
                 count: 0,
                 stopping: false,
             });
         }
-        let ((), stopped) = self.fleet_step(Keys::Without, |work| {
-            for some in rows.chunks(MAX_CANCELS) {
+        let step = self.fleet_step(Keys::Without, |work| {
+            for some in records.chunks(MAX_CANCELS) {
                 let what = some
                     .iter()
-                    .map(|row| cancel(&row.record().grant_id, &row.record().row_key))
+                    .map(|record| cancel(&record.grant_id, &record.row_key))
                     .collect();
                 work.remove(what, Scope::ThisComputer)?;
             }
             Ok(())
-        })?;
+        });
+        let done = step.await?;
         self.fleet.work.notify_one();
+        if done.sends.wait().await == Settlement::Unsettled {
+            return Err(Problem::SendOutstanding);
+        }
         Ok(Removed {
-            count: rows.len(),
-            stopping: !stopped.is_empty(),
+            count: records.len(),
+            stopping: !done.stopped.is_empty(),
         })
     }
 
@@ -107,6 +131,9 @@ impl AgentGrants {
     /// same Fonso and site would bring it back, so those go with it; one that was
     /// given after the request stays. Returns whether the reviewed row was still
     /// here, and the record, if there could be one.
+    ///
+    /// `SendOutstanding` when the removal is saved but can't be confirmed yet. The
+    /// same request then has to come again, and it gets the same record.
     pub(crate) async fn remove_shared_everywhere(
         &self,
         request: EverywhereRequest<'_>,
@@ -117,23 +144,33 @@ impl AgentGrants {
         } else {
             None
         };
+        let mail = self.fleet.mail();
+        let denies = mail.listed().await.denies;
+        if denies.iter().any(|deny| deny.deny_id == request.grant_id) {
+            return Err(Problem::LiftRequired);
+        }
         let mut listed = false;
         let mut what = vec![cancel(request.grant_id, request.row_key)];
-        for row in self.shared_rows() {
-            let record = row.record();
+        let websites = self.shared_rows();
+        let allows = mail.allows().await;
+        let rows = websites
+            .iter()
+            .map(|row| (row.record(), row.terms().granted_at_ms))
+            .chain(allows.iter().map(|row| (&row.record, row.granted_at_ms)));
+        for (record, granted_at_ms) in rows {
             if record.row_key != request.row_key {
                 continue;
             }
             if record.grant_id == request.grant_id {
                 listed = true;
-            } else if row.terms().granted_at_ms < request.requested_at_ms {
+            } else if granted_at_ms < request.requested_at_ms {
                 what.push(cancel(&record.grant_id, request.row_key));
             }
         }
         what.truncate(MAX_CANCELS);
         let now = self.now_ms();
         let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-        let removed = self.fleet_step(keys, |work| {
+        let step = self.fleet_step(keys, |work| {
             if let Some(done) = work
                 .earlier_requests
                 .iter()
@@ -157,9 +194,13 @@ impl AgentGrants {
             });
             Ok((listed, record))
         });
-        match removed {
-            Ok(((removed, record), _)) => {
+        match step.await {
+            Ok(done) => {
                 self.fleet.work.notify_one();
+                if done.sends.wait().await == Settlement::Unsettled {
+                    return Err(Problem::SendOutstanding);
+                }
+                let (removed, record) = done.reply;
                 Ok((removed, Some(record)))
             }
             // No other computer has the permission through this one's group, and

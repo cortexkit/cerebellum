@@ -3,8 +3,12 @@
 //! The guard library checks signatures, addresses, replacements and removals. It
 //! asks only one question here: does this version of the program know what the
 //! person was shown and allowed? The answer is yes or never. Nothing about a
-//! website permission can become right later, except by an update, and after one
-//! every held record is looked at again.
+//! permission can become right later, except by an update, and after one every
+//! held record is looked at again.
+//!
+//! Two kinds are known: a website in the Fonso's own browser, and emails that
+//! Apple Mail sends ([`super::mail`]). A "Don't allow" isn't asked about here: it
+//! counts whatever this version knows.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -13,11 +17,13 @@ use cingulate_grant::{Decision, Holder, Resource, ResourceKind, Row, SubjectKind
 use cortexkit_fleet_guard::{Grant, InEffect, Review, Rules};
 
 use super::levels::{definition, Definition};
-use crate::agent_grants::shared_rows::{RecordOf, SharedRow, SharedTerms};
+use super::mail::{self, MailRow};
+use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow, SharedTerms};
 use crate::agent_grants::GrantSubject;
 use crate::browser_standing_grants::{domain_scope, origin_is_public, MAX_ALL_SITES_LEVEL};
 use crate::classification::canonical_grant_origin;
 use crate::deleted_fonso::EndedAgents;
+use crate::email_rules::shared::SharedAllow;
 
 /// The module id under which records are issued for this program.
 pub(super) const ISSUER: &str = "cerebellum";
@@ -25,22 +31,44 @@ pub(super) const ISSUER: &str = "cerebellum";
 /// The subject of every website permission.
 const BROWSER: &str = "browser";
 
-/// More sites than one card asks about.
+/// More sites than one card asks about. The sending addresses of one computer are
+/// fewer.
 const MAX_ROWS: usize = 16;
 
 // These words travel in the signed answer about a record, and the apps turn them
 // into sentences. They say nothing about the site or the Fonso.
-const ACTION_UNKNOWN: &str = "action_unknown";
+pub(super) const ACTION_UNKNOWN: &str = "action_unknown";
 const AGENT_DELETED: &str = "agent_deleted";
 const HOLDER_UNSUPPORTED: &str = "holder_unsupported";
 const SITE_NOT_PUBLIC: &str = "site_not_public";
-const SUBJECT_UNSUPPORTED: &str = "subject_unsupported";
-const TERMS_UNSUPPORTED: &str = "terms_unsupported";
+pub(super) const SUBJECT_UNSUPPORTED: &str = "subject_unsupported";
+pub(super) const TERMS_UNSUPPORTED: &str = "terms_unsupported";
 
 struct ReadRow {
     agent_id: String,
-    subject: GrantSubject,
-    level: &'static Definition,
+    allows: Allows,
+}
+
+enum Allows {
+    Website {
+        subject: GrantSubject,
+        level: &'static Definition,
+    },
+    Mail(MailRow),
+}
+
+impl Allows {
+    /// Whether one choice of the person can hold both. Several sites on one card
+    /// have one level, and several sending addresses have the same recipients.
+    fn is_one_choice_with(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Website { level, .. }, Self::Website { level: other, .. }) => {
+                level.id == other.id
+            }
+            (Self::Mail(row), Self::Mail(other)) => row.recipients == other.recipients,
+            _ => false,
+        }
+    }
 }
 
 /// What the library's list of rows in effect leaves out.
@@ -51,14 +79,14 @@ struct ReadGrant {
     rows: BTreeMap<String, (usize, ReadRow)>,
 }
 
-pub(super) struct Website<'a> {
+pub(super) struct Known<'a> {
     ended: &'a EndedAgents,
     /// Every grant that made sense during this step. The library looks at each
     /// grant that it counts, so each of those is in here.
     read: RefCell<BTreeMap<String, ReadGrant>>,
 }
 
-impl<'a> Website<'a> {
+impl<'a> Known<'a> {
     pub(super) fn new(ended: &'a EndedAgents) -> Self {
         Self {
             ended,
@@ -66,12 +94,17 @@ impl<'a> Website<'a> {
         }
     }
 
-    /// The rows in effect as this program enforces them. Each grant gets rows of
-    /// its own, also where two allow the same, so that each can be removed by
-    /// itself.
-    pub(super) fn rows(&self, in_effect: &InEffect, machine_uuid: &str) -> Vec<SharedRow> {
+    /// The rows in effect as this program enforces them: those for websites, and
+    /// those for Apple Mail. Each grant gets rows of its own, also where two allow
+    /// the same, so that each can be removed by itself. Without this computer's own
+    /// id no website is allowed, as with its own answers.
+    pub(super) fn rows(
+        &self,
+        in_effect: &InEffect,
+        machine_uuid: Option<&str>,
+    ) -> (Vec<SharedRow>, Vec<SharedAllow>) {
         let read = self.read.borrow();
-        let mut rows = Vec::new();
+        let (mut websites, mut mail) = (Vec::new(), Vec::new());
         for row in &in_effect.rows {
             for grant in &row.grants {
                 let Some(known) = read.get(&grant.id) else {
@@ -80,27 +113,43 @@ impl<'a> Website<'a> {
                 let Some((index, terms)) = known.rows.get(&row.row_key) else {
                     continue;
                 };
-                rows.extend(SharedRow::new(
-                    machine_uuid,
-                    SharedTerms {
-                        index: *index,
+                let record = RecordOf {
+                    grant_id: grant.id.clone(),
+                    record_digest: grant.digest.clone(),
+                    row_key: row.row_key.clone(),
+                    computers: known.computers.clone(),
+                };
+                match &terms.allows {
+                    Allows::Website { subject, level } => {
+                        websites.extend(machine_uuid.and_then(|machine_uuid| {
+                            SharedRow::new(
+                                machine_uuid,
+                                SharedTerms {
+                                    index: *index,
+                                    agent_id: terms.agent_id.clone(),
+                                    subject: subject.clone(),
+                                    severity: level.severity,
+                                    hazards: level.hazards,
+                                    granted_at_ms: known.issued_at_ms,
+                                },
+                                record,
+                                row.paused,
+                            )
+                        }));
+                    }
+                    Allows::Mail(allowed) => mail.push(SharedAllow {
+                        id: shared_rows::row_id(&grant.id, *index),
                         agent_id: terms.agent_id.clone(),
-                        subject: terms.subject.clone(),
-                        severity: terms.level.severity,
-                        hazards: terms.level.hazards,
+                        sender: allowed.sender.clone(),
+                        recipients: allowed.recipients.clone(),
                         granted_at_ms: known.issued_at_ms,
-                    },
-                    RecordOf {
-                        grant_id: grant.id.clone(),
-                        record_digest: grant.digest.clone(),
-                        row_key: row.row_key.clone(),
-                        computers: known.computers.clone(),
-                    },
-                    row.paused,
-                ));
+                        record,
+                        paused: row.paused,
+                    }),
+                }
             }
         }
-        rows
+        (websites, mail)
     }
 
     fn read_grant(&self, grant: &Grant) -> Result<ReadGrant, &'static str> {
@@ -115,10 +164,12 @@ impl<'a> Website<'a> {
         for (index, row) in payload.rows().iter().enumerate() {
             rows.insert(row.row_key().to_owned(), (index, read_row(row)?));
         }
-        // Several sites on one card are one answer: one Fonso, one level.
+        // Several rows are one answer to one card: one Fonso, and one choice.
         let mut read = rows.values().map(|(_, row)| row);
         let same = read.next().is_some_and(|first| {
-            read.all(|row| row.agent_id == first.agent_id && row.level.id == first.level.id)
+            read.all(|row| {
+                row.agent_id == first.agent_id && row.allows.is_one_choice_with(&first.allows)
+            })
         });
         if !same {
             return Err(TERMS_UNSUPPORTED);
@@ -137,7 +188,7 @@ impl<'a> Website<'a> {
     }
 }
 
-impl Rules for Website<'_> {
+impl Rules for Known<'_> {
     const ISSUER: &'static str = ISSUER;
 
     fn review(&self, grant: &Grant) -> Review {
@@ -160,6 +211,18 @@ fn read_row(row: &Row) -> Result<ReadRow, &'static str> {
     else {
         return Err(HOLDER_UNSUPPORTED);
     };
+    let allows = if row.subject().kind == SubjectKind::Connection {
+        Allows::Mail(mail::read_row(row)?)
+    } else {
+        read_website(row)?
+    };
+    Ok(ReadRow {
+        agent_id: agent_id.clone(),
+        allows,
+    })
+}
+
+fn read_website(row: &Row) -> Result<Allows, &'static str> {
     let website = row
         .resource()
         .filter(|resource| resource.kind == ResourceKind::Website);
@@ -181,11 +244,7 @@ fn read_row(row: &Row) -> Result<ReadRow, &'static str> {
     {
         return Err(TERMS_UNSUPPORTED);
     }
-    Ok(ReadRow {
-        agent_id: agent_id.clone(),
-        subject,
-        level,
-    })
+    Ok(Allows::Website { subject, level })
 }
 
 /// The site, if it's public by the rule that also decides about "eligible public
