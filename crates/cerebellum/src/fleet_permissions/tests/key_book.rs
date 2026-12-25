@@ -1,5 +1,5 @@
 //! The key book, as Connected Devices really sends it, and the watch that brings it.
-//! The file is one of its recorded samples and stays byte for byte as it was
+//! The two files are recorded samples of it and stay byte for byte as they were
 //! published.
 
 use std::time::Duration;
@@ -11,6 +11,8 @@ use crate::authorization::COMPOSE;
 
 const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1-pretag/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
+const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1-pretag/cases.json");
+const REMOVED_SHA256: &str = "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3";
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -123,32 +125,82 @@ fn email(number: u64) -> Vec<u8> {
     Permission::new(number, vec![row]).sign()
 }
 
-/// Nobody delivers anything to a computer that has left its group, so no removal can
-/// arrive there any more. Only the watch says it.
+/// The person removes this computer from their account and signs in to it again. Nobody
+/// delivers anything to a computer without a group, so no removal can arrive there. Only
+/// the watch says that the shared permissions have ended.
 #[tokio::test(start_paused = true)]
-async fn a_computer_that_leaves_its_group_stops_counting_shared_permissions_at_once() {
-    for group in [Value::Null, json!("fleet-two")] {
-        let mut desk = Desk::ready().await;
-        desk.deliver(&website(1)).await.unwrap();
-        desk.deliver(&email(2)).await.unwrap();
-        let running = runs(&desk);
-        a_while().await;
-        assert!(desk.allows(SITE, COMPOSE));
-        assert_eq!(emails(&desk).await, 1);
+async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_at_once() {
+    const GROUP: &str = "fixture-fleet";
+    assert_eq!(fingerprint(REMOVED.as_bytes()), REMOVED_SHA256);
+    let recorded: Value = serde_json::from_str(REMOVED).unwrap();
+    let recorded = recorded["cases"].as_array().unwrap();
+    // The made-up phone of the recording.
+    let phone = SigningKey::from_slice(&[42; 32]).unwrap();
+    let signed = |number: u64, row: RowInput| {
+        let mut permission = Permission::new(number, vec![row]);
+        permission.fleet_id = GROUP.into();
+        permission.sign_with(&phone)
+    };
+    let website = signed(1, site(CEDAR, EXAMPLE, "browse"));
+    let email = signed(2, signed_mail::sending(CEDAR, "ada@work.example", "anyone"));
 
-        desk.devices.say(|book| book["fleet_id"] = group.clone());
-        a_while().await;
-        assert!(!desk.allows(SITE, COMPOSE), "{group}");
-        assert_eq!(emails(&desk).await, 0, "{group}");
-        running.abort();
-        let saved: Value = serde_json::from_slice(&std::fs::read(desk.file()).unwrap()).unwrap();
-        assert_eq!(saved["computer"]["fleet_id"], group);
-        // The next start knows it before anybody has said it again.
-        desk.devices.go_silent();
-        desk.restart();
-        assert!(!desk.allows(SITE, COMPOSE), "{group}");
-        assert_eq!(emails(&desk).await, 0, "{group}");
-    }
+    let mut desk = Desk::new();
+    let running = runs(&desk);
+    let says = |desk: &Desk, name: &str| {
+        let case = recorded.iter().find(|case| case["name"] == name).unwrap();
+        desk.devices.book.send_replace(Some(case["reply"].clone()));
+    };
+    let counts = async |desk: &Desk| (desk.allows(SITE, COMPOSE), emails(desk).await);
+    says(&desk, "before_the_removal");
+    a_while().await;
+    desk.deliver(&website).await.unwrap();
+    desk.deliver(&email).await.unwrap();
+    // The outbox has asked for everything by now, as after every first start.
+    a_while().await;
+    let caught_up = desk.grants.shared_caught_up(1, Some(GROUP));
+    caught_up.await.unwrap();
+    assert_eq!(counts(&desk).await, (true, 1));
+
+    says(&desk, "removed");
+    a_while().await;
+    assert_eq!(counts(&desk).await, (false, 0));
+    let refused = desk.deliver(&website).await.unwrap_err();
+    assert_eq!(refused.code(), "no_current_fleet");
+
+    says(&desk, "back_in_the_account");
+    a_while().await;
+    assert_eq!(counts(&desk).await, (true, 1), "the records were kept");
+
+    // After a stop, too, and before anybody has said it again.
+    says(&desk, "removed");
+    a_while().await;
+    running.abort();
+    desk.devices.go_silent();
+    desk.restart();
+    assert_eq!(counts(&desk).await, (false, 0));
+}
+
+/// What the old group shared must not count beside the records of the new one.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_joins_another_group_stops_counting_what_the_old_one_shared() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    desk.deliver(&email(2)).await.unwrap();
+    let running = runs(&desk);
+    a_while().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 1);
+
+    desk.devices
+        .say(|book| book["fleet_id"] = json!("fleet-two"));
+    a_while().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 0);
+    running.abort();
+    desk.devices.go_silent();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 0);
 }
 
 /// A message about another group comes only once. If the disk is full just then, the
