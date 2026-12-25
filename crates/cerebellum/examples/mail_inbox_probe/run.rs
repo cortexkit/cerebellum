@@ -79,7 +79,7 @@ const USAGE: &str = "usage: mail_inbox_probe --report /tmp/cereb-desk/run-NAME.l
   answers moved NAME             the same for a mail that leaves the inbox meanwhile
   answers end                    what is left in Mail after all replies
   signatures begin               remember the signatures, and make two of the person's own
-  signatures choose own|random   what Mail gives a new message by itself
+  signatures choose none|own|random  what Mail gives a new message by itself
   signatures plant               put an old temporary signature of ours into the list
   signatures message NAME        send a new message that the commands didn't make
   signatures reply NAME          the same for a reply to the made-up mail of this case

@@ -716,6 +716,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         let left = self.time_to_check_saved();
         self.kind.check_saved(
             &mut self.adapter,
+            self.message.as_mut().expect("constructed message"),
             &mut self.budget,
             left,
             &self.draft,

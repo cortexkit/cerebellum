@@ -33,4 +33,4 @@ cerebellum-windows = { path = "../cerebellum-windows" }
 
 [dev-dependencies]
 cerebellum-core = { path = "../cerebellum-core" }
-cortexkit-test-support = "=0.1.16"
+cortexkit-test-support = "=0.1.19"

@@ -14,9 +14,12 @@ use super::{Adapter, Budget, DraftHead, MailDraft, MailError, Refusal};
 /// Event time for listing the drafts before the reply is made.
 pub(super) const BEFORE_TIMEOUT: Duration = Duration::from_secs(1);
 /// For all questions after the Save and the waiting between them. The draft was
-/// there 0.3 s after the Save, also without a connection.
-pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// there 0.3 s after the Save, also without a connection. While Mail reads a large
+/// mailbox, it can take several seconds.
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const BETWEEN_LOOKS: Duration = Duration::from_millis(200);
+/// Looks between two Saves, about a second.
+const LOOKS_BETWEEN_SAVES: usize = 5;
 
 /// The numbers of the messages that were in Mail's drafts at one moment.
 pub(super) struct Drafts(HashSet<i32>);
@@ -37,9 +40,13 @@ impl Drafts {
     /// one can arrive from another device, and Mail can give an old one a new number.
     /// So only those with our subject and recipients count. More than one can have
     /// them, and then each has to begin with the text.
+    ///
+    /// Mail on macOS 15 can save a reply before it has put the text into it. That
+    /// draft never changes, so the message is saved again until one has the text.
     pub(super) fn check_new<A: Adapter>(
         &self,
         mail: &mut A,
+        message: &mut A::Message,
         budget: &mut Budget,
         left: Duration,
         draft: &MailDraft,
@@ -49,11 +56,12 @@ impl Drafts {
         let mut left = left.min(CHECK_TIMEOUT);
         // Those that say nothing about the reply.
         let mut others = HashSet::new();
+        let mut looks_since_save = LOOKS_BETWEEN_SAVES;
         loop {
             check()?;
             let listed = budget.event_in(&mut left, Duration::ZERO, |time| mail.drafts(time));
             let mut failed = listed.as_ref().err().copied();
-            let (mut found, mut unfinished) = (false, false);
+            let (mut found, mut unfinished, mut without_text) = (false, false, false);
             for number in listed.unwrap_or_default() {
                 if self.0.contains(&number) || others.contains(&number) {
                     continue;
@@ -67,7 +75,7 @@ impl Drafts {
                         return Ok(Place::NoContent);
                     }
                     if !is_ours(&head, draft) {
-                        return Ok(Place::Nowhere);
+                        return Ok(Place::Elsewhere);
                     }
                     let content = budget.event_in(&mut left, Duration::ZERO, |time| {
                         mail.draft_text(time, number)
@@ -79,7 +87,8 @@ impl Drafts {
                     Ok(Place::Below) => return Err(below_original()),
                     // Mail may not have all of it yet, so it is read again.
                     Ok(Place::NoContent) => unfinished = true,
-                    Ok(Place::Nowhere) => {
+                    Ok(Place::Nowhere) => without_text = true,
+                    Ok(Place::Elsewhere) => {
                         others.insert(number);
                     }
                     Err(error) => {
@@ -98,6 +107,16 @@ impl Drafts {
             // A draft that can't be read yet can be the one with the text below.
             if found && !unfinished && failed.is_none() {
                 return Ok(());
+            }
+            looks_since_save += 1;
+            if without_text && looks_since_save > LOOKS_BETWEEN_SAVES {
+                looks_since_save = 0;
+                check()?;
+                // A failure needs no answer of its own: without a draft that has the
+                // text, the reply doesn't leave.
+                let _ = budget.event_in(&mut left, Duration::ZERO, |time| {
+                    mail.save_before_send(time, message)
+                });
             }
             if left <= BETWEEN_LOOKS {
                 let silent = failed.and_then(|error| mail.restart_needed(budget.deadline, error));
@@ -142,8 +161,10 @@ fn without_white_space(text: &str) -> String {
 enum Place {
     Start,
     Below,
-    /// The draft says something else.
+    /// The draft says something else, or doesn't have our text yet.
     Nowhere,
+    /// The draft has another subject or other recipients.
+    Elsewhere,
     /// Or it has no subject or no recipients yet.
     NoContent,
 }

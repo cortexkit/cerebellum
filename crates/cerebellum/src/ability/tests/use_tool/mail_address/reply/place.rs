@@ -90,7 +90,7 @@ async fn a_reply_that_mail_puts_below_the_original_is_refused_at_once() {
 }
 
 #[tokio::test]
-async fn a_reply_without_a_draft_is_refused_after_three_seconds() {
+async fn a_reply_without_a_draft_is_refused_after_ten_seconds() {
     let rig = Replies::with(hooked(|at| {
         (at == SaveBeforeSend).then_some(Change::NoDraft)
     }));
@@ -101,7 +101,7 @@ async fn a_reply_without_a_draft_is_refused_after_three_seconds() {
     let steps = rig.fake.steps();
     let looks = steps.iter().filter(|step| **step == DraftsAfter).count();
     // Each look takes 5 ms here, with 200 ms between two.
-    assert_eq!(looks, 15);
+    assert_eq!(looks, 49);
     rig.assert_not_sent_and_not_noted();
 }
 
