@@ -102,6 +102,10 @@ struct Browser {
     native_field: Arc<Mutex<Option<&'static str>>>,
     frames: Arc<Mutex<Vec<FrameDocument>>>,
     readable_frames: Arc<Mutex<Vec<FrameDocument>>>,
+    /// The address that the page itself came from, if one was seen.
+    address: Arc<Mutex<Option<std::net::IpAddr>>>,
+    /// The production driver, where a test is about what it sees while it takes a picture.
+    driver: Arc<Mutex<Option<embedded_pages::Driver>>>,
 }
 
 impl Browser {
@@ -119,7 +123,10 @@ impl Browser {
             .cloned()
             .unwrap_or((1, "about:blank".to_string()));
         CommittedDocument {
-            network: Default::default(),
+            network: DocumentNetwork {
+                remote_ip_address: *self.address.lock().unwrap(),
+                ..Default::default()
+            },
             security_origin: cerebellum::classification::canonical_origin_from_url(&url)
                 .unwrap_or_else(|| "null".into()),
             url,
@@ -154,10 +161,20 @@ struct Process(Browser);
 impl OwnedBrowserProcess for Process {
     fn frame_documents(
         &mut self,
-        _: &str,
-        _: u64,
+        context: &str,
+        deadline_ms: u64,
     ) -> Result<Vec<FrameDocument>, NavigationDriveError> {
+        if let Some(driver) = self.0.driver.lock().unwrap().as_mut() {
+            return driver.frame_documents(context, deadline_ms);
+        }
         Ok(self.0.frames.lock().unwrap().clone())
+    }
+
+    fn local_frames_seen(&mut self) -> Result<u64, NavigationDriveError> {
+        let driver = self.0.driver.lock().unwrap();
+        Ok(driver
+            .as_ref()
+            .map_or(0, |driver| driver.local_frames_seen()))
     }
 
     fn set_read_frames(&mut self, frames: Vec<FrameDocument>) -> Result<(), NavigationDriveError> {
@@ -432,12 +449,15 @@ impl OwnedBrowserProcess for Process {
 
     fn screenshot(
         &mut self,
-        _: &str,
+        context: &str,
         document_epoch: u64,
-        _: u64,
-        _: bool,
-        _: usize,
+        deadline_ms: u64,
+        full: bool,
+        max_bytes: usize,
     ) -> Result<BrowserScreenshotObservation, NavigationDriveError> {
+        if let Some(driver) = self.0.driver.lock().unwrap().as_mut() {
+            return driver.screenshot(context, document_epoch, deadline_ms, full, max_bytes);
+        }
         let viewport = ViewportObservation::new(
             document_epoch,
             TransformInputs::from_values(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
@@ -2684,17 +2704,29 @@ async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permi
 async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
     let private = "10.0.0.7".parse().ok();
     let public = "93.184.215.14".parse().ok();
-    for (origin, address, asks) in [
-        ("https://widget.example.org", None, false),
-        ("https://widget.example.org:8443", public, false),
-        ("null", None, false),
-        ("null", public, false),
-        ("null", private, true),
-        ("https://widget.example.org", private, true),
-        ("http://127.0.0.1:3000", None, true),
-        ("http://[::1]", None, true),
-        ("http://router.lan", None, true),
-        ("http://printer", None, true),
+    // A sandboxed frame has the origin "null", and only its address says where it's from.
+    for (origin, site, address, asks) in [
+        ("https://widget.example.org", None, None, false),
+        ("https://widget.example.org:8443", None, public, false),
+        ("null", None, None, false),
+        ("null", None, public, false),
+        ("null", None, private, true),
+        ("null", Some("https://widget.example.org"), None, false),
+        ("null", Some("http://192.168.1.1"), None, true),
+        ("null", Some("http://router.lan"), None, true),
+        ("https://widget.example.org", None, private, true),
+        ("http://127.0.0.1:3000", None, None, true),
+        ("http://[::1]", None, None, true),
+        ("http://router.lan", None, None, true),
+        ("http://printer", None, None, true),
+        // A local name behind a proxy that has a public address.
+        ("http://wiki.corp", None, public, true),
+        ("http://router.lan:8080", None, public, true),
+        // Only for a host that is an address itself does the address decide.
+        ("http://8.8.8.8", None, None, false),
+        ("http://8.8.8.8", None, public, false),
+        ("http://[2001:4860:4860::8888]", None, public, false),
+        ("http://192.168.1.1", None, public, true),
     ] {
         for allowed in [false, true] {
             let mut fixture = Fixture::new();
@@ -2712,7 +2744,7 @@ async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
                 parent_id: parent.map(str::to_string),
                 session_id: format!("session-{id}"),
                 loader_id: format!("loader-{id}"),
-                url: format!("{origin}/"),
+                url: format!("{}/", parent.and(site).unwrap_or(origin)),
                 origin: origin.into(),
             };
             *fixture.browser.frames.lock().unwrap() = vec![
@@ -2735,7 +2767,7 @@ async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
                     cards += 1
                 })
                 .await;
-            let case = format!("{origin} at {address:?}, allowed: {allowed}: {picture}");
+            let case = format!("{origin} {site:?} at {address:?}, allowed: {allowed}: {picture}");
             assert_eq!(cards, usize::from(asks), "{case}");
             assert_eq!(picture["image"].is_object(), !asks || allowed, "{case}");
         }
@@ -2887,6 +2919,7 @@ async fn codemode_missing_browser_grant_refuses_without_elicitation() {
     assert!(fixture.browser.effects().is_empty());
 }
 
+mod embedded_pages;
 mod worker;
 
 #[tokio::test]

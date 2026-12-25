@@ -239,6 +239,12 @@ pub enum BrowserError {
         attempted_origin: String,
         required: crate::authorization::Severity,
     },
+    /// A picture would show an embedded page of the local network, and what allows
+    /// reading the page itself doesn't cover that.
+    EmbeddedLocalPage {
+        attempted_origin: String,
+        required: crate::authorization::Severity,
+    },
     /// The conversation holds grants, but no ceiling reaches the severity this
     /// action needs.
     AuthorizationSeverityInsufficient {
@@ -330,6 +336,7 @@ impl BrowserError {
             Self::AuthorizationDenied { .. }
             | Self::AuthorizationOriginScope { .. }
             | Self::AuthorizationNoGrantForAction { .. }
+            | Self::EmbeddedLocalPage { .. }
             | Self::AuthorizationSeverityInsufficient { .. } => "authorization_denied",
             Self::HazardNotDisclosed { .. } => "hazard_not_disclosed",
             Self::NavigationPolicyRejected { .. } => "navigation_policy_rejected",
@@ -419,6 +426,9 @@ impl BrowserError {
             // whose refusal (if any) names the exact grant to open.
             Self::AuthorizationDenied { .. } => {
                 "The person's permission changed while this call was starting, so nothing was done. Call again once. If it's refused again, that reply says what to ask for."
+            }
+            Self::EmbeddedLocalPage { .. } => {
+                refusal_text::for_code("embedded_local_page").expect("a text for this reason")
             }
             Self::AuthorizationNoGrantForAction {
                 attempted_origin,
@@ -532,6 +542,15 @@ impl BrowserError {
                 required,
             } => grant_requirement_detail(
                 "no_grant",
+                attempted_origin,
+                *required,
+                &Default::default(),
+            ),
+            Self::EmbeddedLocalPage {
+                attempted_origin,
+                required,
+            } => grant_requirement_detail(
+                "embedded_local_page",
                 attempted_origin,
                 *required,
                 &Default::default(),
@@ -5502,6 +5521,7 @@ fn journal_outcome(error: &BrowserError) -> Outcome {
         BrowserError::AuthorizationDenied { .. }
         | BrowserError::AuthorizationOriginScope { .. }
         | BrowserError::AuthorizationNoGrantForAction { .. }
+        | BrowserError::EmbeddedLocalPage { .. }
         | BrowserError::AuthorizationSeverityInsufficient { .. }
         | BrowserError::HazardNotDisclosed { .. }
         | BrowserError::PageNavigatedDuringRead { .. } => Outcome::Denied,
@@ -6861,6 +6881,15 @@ mod tests {
                 "call open_grant with the arguments in detail.grant_request, then retry",
             ),
             (
+                "embedded_local_page",
+                BrowserError::EmbeddedLocalPage {
+                    attempted_origin: "https://example.test".into(),
+                    required: crate::authorization::Severity::new(1, false, false),
+                },
+                "authorization_denied",
+                "This page shows content from the person's own network, so it needs their approval for this site. Call open_grant for the site, then call again.",
+            ),
+            (
                 "grant_severity_insufficient",
                 BrowserError::AuthorizationSeverityInsufficient {
                     attempted_origin: "https://example.test".into(),
@@ -7113,6 +7142,7 @@ mod tests {
             BrowserError::AuthorizationDenied { .. } => "AuthorizationDenied",
             BrowserError::AuthorizationOriginScope { .. } => "AuthorizationOriginScope",
             BrowserError::AuthorizationNoGrantForAction { .. } => "AuthorizationNoGrantForAction",
+            BrowserError::EmbeddedLocalPage { .. } => "EmbeddedLocalPage",
             BrowserError::AuthorizationSeverityInsufficient { .. } => {
                 "AuthorizationSeverityInsufficient"
             }
@@ -7134,7 +7164,7 @@ mod tests {
         }
     }
 
-    const BROWSER_ERROR_VARIANTS: usize = 34;
+    const BROWSER_ERROR_VARIANTS: usize = 35;
 
     /// A sample of every `BrowserError` variant, with one more sample for
     /// each case `remedy` words differently (a reason code, a sent flag, a
@@ -7205,6 +7235,10 @@ mod tests {
             BrowserError::AuthorizationNoGrantForAction {
                 attempted_origin: origin(),
                 required: Severity::new(4, true, false),
+            },
+            BrowserError::EmbeddedLocalPage {
+                attempted_origin: origin(),
+                required: Severity::new(1, false, false),
             },
             BrowserError::AuthorizationSeverityInsufficient {
                 attempted_origin: origin(),

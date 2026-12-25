@@ -1,12 +1,14 @@
 use super::screenshot_frame::{fits_model, CaptureRegion, PixelRegion};
 use super::*;
+use crate::agent_grants::RefusedAddress;
 
 /// Whether the page embeds one that is known to come from this computer or its
 /// network.
-fn shows_local_page(frames: &[snapshot_store::FrameDocument]) -> bool {
-    frames
-        .iter()
-        .any(|frame| frame.parent_id.is_some() && frame.network.is_local(&frame.origin))
+pub(super) fn shows_local_page(frames: &[snapshot_store::FrameDocument]) -> bool {
+    frames.iter().any(|frame| {
+        let site = document_network::frame_site(&frame.origin, &frame.url);
+        frame.parent_id.is_some() && frame.network.is_local(&site)
+    })
 }
 
 impl BrowserPlane {
@@ -20,18 +22,17 @@ impl BrowserPlane {
         document: &CommittedDocument,
     ) -> Result<BrowserError, BrowserError> {
         let origin = origin_from_url(&document.url);
-        self.grants
-            .lock()
-            .await
-            .note_address_refusal(&identity.conversation_key, &origin);
+        self.grants.lock().await.note_address_refusal(
+            &identity.conversation_key,
+            &origin,
+            RefusedAddress::EmbeddedPage,
+        );
         self.record_snapshot_refusal(identity, &document.url, SnapshotRefusalReason::NoGrant)
             .await?;
-        Ok(map_authorization_error(
-            crate::authorization::AuthorizationError::NoGrantForAction {
-                attempted_origin: origin,
-                required: Severity::new(crate::authorization::OBSERVE, false, false),
-            },
-        ))
+        Ok(BrowserError::EmbeddedLocalPage {
+            attempted_origin: origin,
+            required: Severity::new(crate::authorization::OBSERVE, false, false),
+        })
     }
 
     pub(super) async fn screenshot(
@@ -101,9 +102,12 @@ impl BrowserPlane {
             )
             .await?;
         let route = identity.conversation_key.clone();
-        let (operation, frames) = tokio::task::spawn_blocking(move || {
+        let (operation, seen_before, frames) = tokio::task::spawn_blocking(move || {
+            // Counted before the frames are listed: a local page that comes and goes
+            // while they are read is then in the list or changes the count.
+            let seen = public_frames_only.then(|| session_operation.local_frames_seen());
             let frames = session_operation.frame_documents(&route, deadline_ms);
-            (session_operation, frames)
+            (session_operation, seen, frames)
         })
         .await
         .map_err(|_| BrowserError::Internal {
@@ -111,6 +115,9 @@ impl BrowserPlane {
         })?;
         session_operation = operation;
         let frames = frames.map_err(map_navigation_drive_error)?;
+        let seen_before = seen_before
+            .transpose()
+            .map_err(map_navigation_drive_error)?;
         if public_frames_only && shows_local_page(&frames) {
             return Err(self.refuse_local_page(identity, &source_document).await?);
         }
@@ -188,8 +195,10 @@ impl BrowserPlane {
             // can sit between the capture and the check that it read the
             // authorized document.
             let live_after = session_operation.committed_document(&route_key, deadline_ms);
-            let frames_after = public_frames_only
-                .then(|| session_operation.frame_documents(&route_key, deadline_ms));
+            let frames_after = public_frames_only.then(|| {
+                let frames = session_operation.frame_documents(&route_key, deadline_ms)?;
+                Ok((frames, session_operation.local_frames_seen()?))
+            });
             (session_operation, result, live_after, frames_after)
         })
         .await
@@ -215,11 +224,13 @@ impl BrowserPlane {
             live_after,
         )
         .await?;
-        // The page can have embedded it since the first look.
+        // The page can have embedded one since the first look, and removed it again.
         let frames_after = frames_after
             .transpose()
             .map_err(map_navigation_drive_error)?;
-        if frames_after.is_some_and(|frames| shows_local_page(&frames)) {
+        if frames_after.is_some_and(|(frames, seen_after)| {
+            shows_local_page(&frames) || seen_before != Some(seen_after)
+        }) {
             let error = self.refuse_local_page(identity, &source_document).await?;
             self.finalize(
                 identity,

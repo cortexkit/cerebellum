@@ -980,14 +980,19 @@ pub(crate) const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
 /// Whether an origin names this computer or one in its network. `false` for an
 /// opaque origin, which names nothing.
 pub(crate) fn names_local_host(origin: &str) -> bool {
-    canonical_grant_origin(origin)
-        .as_deref()
-        .and_then(|origin| origin.split_once("://"))
-        .is_some_and(|(_, authority)| {
-            // The port says nothing about where the host is.
-            let host = authority.split(':').next().unwrap_or_default();
-            authority.starts_with('[') || !origin_is_public(&format!("https://{host}"))
-        })
+    let Some(origin) = canonical_grant_origin(origin) else {
+        return false;
+    };
+    let authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+    // The port says nothing about where the host is.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(address) => !crate::browser::document_network::address_is_public(address),
+        Err(_) => !origin_is_public(&format!("https://{host}")),
+    }
 }
 
 /// Public-web access requires a registrable DNS name under an explicit PSL

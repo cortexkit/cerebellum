@@ -673,6 +673,9 @@ impl OwnedBrowserProcess for ConnectionWorker {
     }
     forward!(fn frame_documents(&mut self, context: &str, deadline: u64) -> Result<Vec<crate::snapshot_store::FrameDocument>, NavigationDriveError>;
         { (context.to_owned(), deadline) } => |(context, deadline)| move |p: &mut dyn OwnedBrowserProcess| p.frame_documents(&context, deadline));
+    fn local_frames_seen(&mut self) -> Result<u64, NavigationDriveError> {
+        self.invoke(false, |p| p.local_frames_seen())
+    }
     forward!(fn set_read_frames(&mut self, frames: Vec<crate::snapshot_store::FrameDocument>) -> Result<(), NavigationDriveError>;
         { frames } => |frames| move |p: &mut dyn OwnedBrowserProcess| p.set_read_frames(frames));
     forward!(fn prepare_frame(&mut self, context: &str, frame: &crate::snapshot_store::FrameDocument, deadline: u64) -> Result<bool, NavigationDriveError>;

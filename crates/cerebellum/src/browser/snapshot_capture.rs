@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_grants::RefusedAddress;
 use crate::{ability_grants::invocation::CommitRefused, ability_runtime::CommitRefusals};
 
 impl BrowserPlane {
@@ -97,23 +98,29 @@ impl BrowserPlane {
                 reason_code: "frame_document_changed",
             });
         }
-        // A person's top-page grant on this computer retains inherited frame access.
-        // Implicit public browsing and a grant from another computer are not
-        // approval to read embedded local/private content.
+        // A person's yes for this site on this computer covers the pages it embeds.
+        // Implicit public browsing, a grant for all public sites and a grant from
+        // another computer are not approval to read embedded local/private content.
         let readable_frames = if public_frames_only {
             public_read_frames(&frames)
         } else {
             frames.clone()
         };
         let frames_omitted = frames.len().saturating_sub(readable_frames.len());
+        let local_page_omitted = frames_omitted > 0 && screenshot::shows_local_page(&frames);
         if frames_omitted > 0 {
             // The reply says that they need permission, so asking for it must not end
             // with "granted" by the one that wasn't enough.
             let origin = origin_from_url(&source_document.url);
-            self.grants
-                .lock()
-                .await
-                .note_address_refusal(&identity.conversation_key, &origin);
+            self.grants.lock().await.note_address_refusal(
+                &identity.conversation_key,
+                &origin,
+                if local_page_omitted {
+                    RefusedAddress::EmbeddedPage
+                } else {
+                    RefusedAddress::NotKnown
+                },
+            );
         }
         if !frames.is_empty() {
             let (operation, result) = tokio::task::spawn_blocking(move || {
@@ -248,11 +255,15 @@ impl BrowserPlane {
             fill::mask_filled_fields(&mut observation, filled);
         }
         if frames_omitted > 0 {
-            let note = if frames_omitted == 1 {
+            let mut note = if frames_omitted == 1 {
                 "1 embedded frame from a local, private or opaque origin omitted; it needs site permission".to_owned()
             } else {
                 format!("{frames_omitted} embedded frames from a local, private or opaque origin omitted; they need site permission")
             };
+            if local_page_omitted {
+                note.push_str(". ");
+                note.push_str(refusal_text::EMBEDDED_LOCAL_PAGE);
+            }
             observation.records.push(AxRecord {
                 depth: 0,
                 role: state_text::UNREAD_FRAME_ROLE.into(),
