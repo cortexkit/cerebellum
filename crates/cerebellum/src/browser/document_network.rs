@@ -29,6 +29,18 @@ impl DocumentNetwork {
                 None => !self.private_origin_seen,
             }
     }
+
+    /// Whether the document is known to come from this computer or its network.
+    /// Not the opposite of [`Self::is_public`]: an opaque origin or an unusual port
+    /// is neither, and ordinary pages embed both.
+    pub(super) fn is_local(self, origin: &str) -> bool {
+        match self.remote_ip_address {
+            Some(address) => !address_is_public(address),
+            None => {
+                self.private_origin_seen || crate::browser_standing_grants::names_local_host(origin)
+            }
+        }
+    }
 }
 
 pub(crate) fn address_is_public(address: IpAddr) -> bool {

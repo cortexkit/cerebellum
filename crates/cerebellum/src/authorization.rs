@@ -657,6 +657,20 @@ impl GrantStore {
         self.standing.as_ref()
     }
 
+    /// Remember that a permission for this site wasn't enough because of an address
+    /// in the local network, so that a request for the site raises a card.
+    pub(crate) fn note_address_refusal(&self, conversation_key: &str, origin: &str) {
+        if let (Some(caller), Some(grants), Some(origin)) = (
+            current_standing_caller(),
+            &self.agent_grants,
+            canonical_grant_origin(origin),
+        ) {
+            grants
+                .address_refusals
+                .note((&caller.holder, conversation_key), &origin);
+        }
+    }
+
     /// A grant standing in for the live standing row that covers this action,
     /// when the request runs for an attested agent that holds one.
     ///

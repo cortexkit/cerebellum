@@ -106,6 +106,15 @@ impl BrowserPlane {
             frames.clone()
         };
         let frames_omitted = frames.len().saturating_sub(readable_frames.len());
+        if frames_omitted > 0 {
+            // The reply says that they need permission, so asking for it must not end
+            // with "granted" by the one that wasn't enough.
+            let origin = origin_from_url(&source_document.url);
+            self.grants
+                .lock()
+                .await
+                .note_address_refusal(&identity.conversation_key, &origin);
+        }
         if !frames.is_empty() {
             let (operation, result) = tokio::task::spawn_blocking(move || {
                 let result = session_operation.set_read_frames(readable_frames);

@@ -977,6 +977,19 @@ pub(crate) const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
     "private",
 ];
 
+/// Whether an origin names this computer or one in its network. `false` for an
+/// opaque origin, which names nothing.
+pub(crate) fn names_local_host(origin: &str) -> bool {
+    canonical_grant_origin(origin)
+        .as_deref()
+        .and_then(|origin| origin.split_once("://"))
+        .is_some_and(|(_, authority)| {
+            // The port says nothing about where the host is.
+            let host = authority.split(':').next().unwrap_or_default();
+            authority.starts_with('[') || !origin_is_public(&format!("https://{host}"))
+        })
+}
+
 /// Public-web access requires a registrable DNS name under an explicit PSL
 /// rule: single-label names and unlisted suffixes can resolve on local networks,
 /// and public suffixes alone do not identify a site. Raw addresses and service

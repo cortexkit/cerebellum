@@ -1,7 +1,39 @@
 use super::screenshot_frame::{fits_model, CaptureRegion, PixelRegion};
 use super::*;
 
+/// Whether the page embeds one that is known to come from this computer or its
+/// network.
+fn shows_local_page(frames: &[snapshot_store::FrameDocument]) -> bool {
+    frames
+        .iter()
+        .any(|frame| frame.parent_id.is_some() && frame.network.is_local(&frame.origin))
+}
+
 impl BrowserPlane {
+    /// The refusal of a picture that would show an embedded page of the local network.
+    /// A text snapshot leaves such a page out, but a picture is whole or not taken.
+    /// Chrome itself refuses to embed one in a public page unless a policy or an
+    /// earlier answer in Chrome allows it, so this is rare.
+    async fn refuse_local_page(
+        &self,
+        identity: &RouteIdentity,
+        document: &CommittedDocument,
+    ) -> Result<BrowserError, BrowserError> {
+        let origin = origin_from_url(&document.url);
+        self.grants
+            .lock()
+            .await
+            .note_address_refusal(&identity.conversation_key, &origin);
+        self.record_snapshot_refusal(identity, &document.url, SnapshotRefusalReason::NoGrant)
+            .await?;
+        Ok(map_authorization_error(
+            crate::authorization::AuthorizationError::NoGrantForAction {
+                attempted_origin: origin,
+                required: Severity::new(crate::authorization::OBSERVE, false, false),
+            },
+        ))
+    }
+
     pub(super) async fn screenshot(
         &self,
         identity: &RouteIdentity,
@@ -56,7 +88,8 @@ impl BrowserPlane {
         let (session_operation, source_document) = self
             .read_live_document(identity, session_operation, deadline_ms)
             .await?;
-        self.authorize_read(identity, BrowserCapability::Screenshot, &source_document)
+        let public_frames_only = self
+            .authorize_read(identity, BrowserCapability::Screenshot, &source_document)
             .await?;
         let (mut session_operation, _) = self
             .fill_window_gate(
@@ -78,6 +111,9 @@ impl BrowserPlane {
         })?;
         session_operation = operation;
         let frames = frames.map_err(map_navigation_drive_error)?;
+        if public_frames_only && shows_local_page(&frames) {
+            return Err(self.refuse_local_page(identity, &source_document).await?);
+        }
         let region = if let Some((id, pixels)) = region_request {
             let state = self.state.lock().await;
             let context = state
@@ -152,13 +188,15 @@ impl BrowserPlane {
             // can sit between the capture and the check that it read the
             // authorized document.
             let live_after = session_operation.committed_document(&route_key, deadline_ms);
-            (session_operation, result, live_after)
+            let frames_after = public_frames_only
+                .then(|| session_operation.frame_documents(&route_key, deadline_ms));
+            (session_operation, result, live_after, frames_after)
         })
         .await
         .map_err(|_| BrowserError::Internal {
             reason_code: JournalReasonCode::InternalFailure,
         })?;
-        let (session_operation, drive_result, live_after) = driven;
+        let (session_operation, drive_result, live_after, frames_after) = driven;
         session_operation.finish();
         let (observation, image_viewport) = drive_result.map_err(|error| match error {
             crate::browser_session::NavigationDriveError::NodeUnavailable { method }
@@ -177,6 +215,21 @@ impl BrowserPlane {
             live_after,
         )
         .await?;
+        // The page can have embedded it since the first look.
+        let frames_after = frames_after
+            .transpose()
+            .map_err(map_navigation_drive_error)?;
+        if frames_after.is_some_and(|frames| shows_local_page(&frames)) {
+            let error = self.refuse_local_page(identity, &source_document).await?;
+            self.finalize(
+                identity,
+                BrowserCapability::Screenshot,
+                Outcome::Denied,
+                error.detail().unwrap_or(Value::Null),
+            )
+            .await?;
+            return Err(error);
+        }
         if !observation
             .before
             .coherent_with(observation.after, observation.invalidation_observed)
