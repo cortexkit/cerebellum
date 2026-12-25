@@ -4382,6 +4382,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 // build with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
                                 | "email_senders.list"
                                 | "email_rules.add"
+                                | "email_rules.prepare"
                         )
                     )
                 });
@@ -4389,7 +4390,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             }
         }
         let mail_rules = if cfg!(all(target_os = "macos", app_commands_reviewed)) {
-            2
+            3
         } else {
             0
         };

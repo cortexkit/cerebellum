@@ -22,6 +22,8 @@
 //!   answer.
 //! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.
 //! - [`email_card`]: the same for the card about one email.
+//! - [`email_page`]: the same for "Always allow" on the Permissions page, which can name
+//!   several sending addresses.
 //! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
 //! - [`said_here`]: such a "Don't allow" when it counts on this computer alone.
 //! - [`store`]: the file, and the mark that stays out of backups.
@@ -74,6 +76,7 @@ mod approvals;
 mod carrier;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 mod email_card;
+mod email_page;
 mod forbid;
 mod health;
 mod key_book;
@@ -93,7 +96,9 @@ pub(crate) mod tests;
 pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-pub(crate) use email_card::{EnclosedMail, MailChoice};
+pub(crate) use email_card::EnclosedMail;
+pub(crate) use email_card::MailChoice;
+pub(crate) use email_page::{NotTaken, Signed};
 pub(crate) use forbid::Forbidden;
 pub(crate) use health::NOT_SAVED;
 pub(crate) use offer::Enclosed;
@@ -446,6 +451,10 @@ struct Work<'a> {
 /// thrown away afterwards.
 fn random<'a>(failed: &'a Cell<bool>) -> impl FnMut(&mut [u8]) + 'a {
     move |bytes| {
+        #[cfg(test)]
+        if tests::numbered(bytes) {
+            return;
+        }
         if getrandom::getrandom(bytes).is_err() {
             failed.set(true);
         }
@@ -578,6 +587,13 @@ impl Work<'_> {
                 .waiting(&self.state, &self.env)
                 .iter()
                 .any(|grant| grant.id == id)
+    }
+
+    /// Whether the person has removed this row of the permission here, and that can't be
+    /// written yet. To the library it's still in force.
+    fn withholds(&self, grant_id: &str, row_key: &str) -> bool {
+        let mut wishes = self.wishes.iter();
+        wishes.any(|wish| wish.names(grant_id, row_key))
     }
 
     /// Whether this permission was here and can't count any more, for example because the
@@ -758,10 +774,7 @@ impl AgentGrants {
             .map(|here_alone| here_alone.one_from_elsewhere_ended);
         // What the person was told is removed never counts, also while the removal can't be
         // written.
-        let withheld = |record: &RecordOf| {
-            let mut wishes = work.wishes.iter();
-            wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
-        };
+        let withheld = |record: &RecordOf| work.withholds(&record.grant_id, &record.row_key);
         let ended = work.ended_stand_ins(self.stand_ins());
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (mut websites, mut allows) =

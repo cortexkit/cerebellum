@@ -56,14 +56,6 @@ impl SignedPermission {
     }
 }
 
-/// Whether the person has removed this row while the computer wasn't in its group. Nobody
-/// can write that removal yet, but the permission never counts here again.
-fn is_wished_away(wishes: &[WishedRemoval], permission: &SignedPermission, key: &str) -> bool {
-    wishes
-        .iter()
-        .any(|wish| wish.names(&permission.grant_id, key))
-}
-
 /// Whether this row of a signed permission counts, or can count later without being signed
 /// again. Also `true` while that can't be known here, for example in another group of
 /// computers than the permission's.
@@ -114,7 +106,7 @@ impl Work<'_> {
             .into_iter()
             .filter(|(row, signed)| {
                 self.taken_back.contains(&row.id)
-                    || is_wished_away(&self.wishes, &signed.permission, &signed.row_key)
+                    || self.withholds(&signed.permission.grant_id, &signed.row_key)
                     || !can_count(
                         &self.guard,
                         &self.state,
@@ -155,8 +147,9 @@ impl AgentGrants {
                     let mut keys = permission.rows.iter().map(|(_, key)| key);
                     let saved = records.saved.as_ref();
                     let wishes = saved.map_or(&[][..], |saved| &saved.wished_removals);
+                    let id = &permission.grant_id;
                     keys.all(|key| {
-                        !is_wished_away(wishes, permission, key)
+                        !wishes.iter().any(|wish| wish.names(id, key))
                             && can_count(&guard, &state, &env, &failed, permission, key)
                     })
                 }

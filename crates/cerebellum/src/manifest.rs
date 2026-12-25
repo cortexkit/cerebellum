@@ -229,6 +229,7 @@ fn management_surface() -> ProviderRole {
             ),
             (email::SENDERS_LIST, "List the Apple Mail accounts and eligible sender addresses the operator can review."),
             (email::RULES_ADD, "Save an Apple Mail sending rule for an agent; widening access requires operator confirmation."),
+            (email::RULES_PREPARE, "Return what the operator's device can sign so that an Apple Mail sending rule counts on all of their computers. Stores nothing."),
         ]
         .into_iter()
         .filter(|(name, _)| !email::is_operation(name) || email::advertised())
@@ -498,6 +499,11 @@ fn callosum_declarations() -> ProviderDeclarations {
                 email::RULES_ADD,
                 "Add a rule for sending email",
                 "Saves to whom a Fonso may send email without asking, or never. Allowing more asks you to confirm.",
+            ),
+            operation(
+                email::RULES_PREPARE,
+                "Prepare a rule for all your computers",
+                "Shows what you would sign so that a rule for sending email counts on all your computers. Changes nothing.",
             ),
         ]);
     }
@@ -1262,6 +1268,7 @@ mod tests {
             expected["callosum"]["phone_operations"].as_array_mut().unwrap().extend([
                 json!({"surface": "management", "name": "email_senders.list", "audience": ["phone", "app"]}),
                 json!({"surface": "management", "name": "email_rules.add", "audience": ["phone", "app"]}),
+                json!({"surface": "management", "name": "email_rules.prepare", "audience": ["phone", "app"]}),
             ]);
         }
         assert_eq!(

@@ -129,6 +129,20 @@ impl Rule {
             && valid_unique_addresses(&self.from, &mut HashSet::new())
             && self.recipients.canonical()
     }
+
+    /// Whether what this rule says is about exactly these recipients, and about no sending
+    /// address that isn't in `accounts`. A rule can name fewer of them.
+    pub(crate) fn is_within(
+        &self,
+        accounts: &[ReviewedAccount],
+        recipients: &RecipientScope,
+    ) -> bool {
+        let named = |from: &String| {
+            let mut addresses = accounts.iter().flat_map(|account| &account.addresses);
+            addresses.any(|address| address_eq(address, from))
+        };
+        self.recipients.is_same_as(recipients) && self.from.iter().all(named)
+    }
 }
 
 fn valid_unique_addresses<'a>(
@@ -386,16 +400,12 @@ impl Store {
         }
     }
 
-    pub(crate) async fn replacement_effect(
-        &self,
-        agent_id: &str,
-        id: &str,
-    ) -> Result<Effect, Error> {
+    /// The rule that an edit replaces. It has to belong to this agent.
+    pub(crate) async fn rule_to_replace(&self, agent_id: &str, id: &str) -> Result<Rule, Error> {
         self.list(Some(agent_id))
             .await?
             .into_iter()
             .find(|row| row.rule_id == id)
-            .map(|row| row.effect)
             .ok_or(Error::RuleUnknown)
     }
 

@@ -1,11 +1,12 @@
 //! Operator settings for Apple Mail sender inventory and durable sending rules.
 //!
 //! A "Don't allow" for every account that the page lists counts on all of the person's
-//! computers, wherever that is possible. In every other case, and for each permission,
-//! the page writes a rule of this computer.
+//! computers, wherever that is possible. "Always allow" does so if the person's device has
+//! signed it ([`signed`]). In every other case the page writes a rule of this computer.
 
 mod accounts;
 mod params;
+mod signed;
 
 use std::sync::Arc;
 
@@ -13,18 +14,24 @@ use serde_json::{json, Map, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::email_rules::{self, Add, Effect, RecipientScope, ScopeError};
+use crate::email_rules::{
+    self, Add, ComputerId, DenialCheck, Effect, RecipientScope, Rule, ScopeError,
+};
 use crate::fleet_permissions::Forbidden;
 use crate::{AcceptedBindFacts, ModuleError, Planes, TerminalArbiter};
 
-use self::{accounts::Reader, params::Params};
+use self::{
+    accounts::Reader,
+    params::{AddParams, Params},
+};
 use super::{ability_access, operator_confirmation};
 
 pub(crate) const SENDERS_LIST: &str = "email_senders.list";
 pub(crate) const RULES_ADD: &str = "email_rules.add";
+pub(crate) const RULES_PREPARE: &str = "email_rules.prepare";
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, SENDERS_LIST | RULES_ADD)
+    matches!(method, SENDERS_LIST | RULES_ADD | RULES_PREPARE)
 }
 
 pub(crate) fn advertised() -> bool {
@@ -75,6 +82,15 @@ pub(super) async fn handle(
     Ok(())
 }
 
+/// A request to save a rule that nothing speaks against so far.
+struct Checked {
+    recipients: RecipientScope,
+    computer: ComputerId,
+    /// What Mail has at this moment.
+    accounts: Vec<accounts::MailAccount>,
+    replaced: Option<Rule>,
+}
+
 struct Call<'a> {
     frame: &'a Frame,
     writer: &'a mpsc::Sender<Frame>,
@@ -112,35 +128,28 @@ impl Call<'_> {
         // macOS then asks.
         let here = ability_access::desktop_operator(self.facts);
         let mut reader = Reader::which_may_ask(here);
-        let Params::Add(params) = params else {
-            let accounts = self.read(&mut reader).await?;
-            return Ok(json!({"result": {"accounts": accounts}}));
+        let params = match params {
+            Params::List => {
+                let accounts = self.read(&mut reader).await?;
+                return Ok(json!({"result": {"accounts": accounts}}));
+            }
+            Params::Prepare(params) => {
+                return Box::pin(self.prepare(&params, &mut reader)).await;
+            }
+            Params::Add(params) => params,
         };
-        if !params.valid_account_structure() {
-            return Err(Failure::code("accounts_invalid"));
+        if let Some(container) = params.container {
+            return Box::pin(self.add_signed(&params, container, &mut reader)).await;
         }
-        let recipients = RecipientScope::parse(params.kind, params.value).map_err(|error| {
-            Failure::code(match error {
-                ScopeError::RecipientsInvalid => "recipients_invalid",
-                ScopeError::DomainPublic => "domain_public",
-            })
-        })?;
-        let computer = email_rules::computer_self(self.planes)
-            .await
-            .map_err(|_| Failure::code("computer_unknown"))?;
-        let mut accounts = self.read(&mut reader).await?;
-        accounts::check_reviewed(&params.accounts, &accounts)?;
-
-        let store = &self.planes.management.email_rules;
-        let replaced_effect = match params.replaces {
-            Some(id) => Some(store.replacement_effect(params.agent_id, id).await?),
-            None => None,
-        };
-        if params.effect == Effect::Allow || replaced_effect == Some(Effect::Block) {
-            self.confirm(params.agent_id, replaced_effect == Some(Effect::Block))
-                .await?;
-            accounts = self.read(&mut reader).await?;
-            accounts::check_reviewed(&params.accounts, &accounts)?;
+        let Checked {
+            recipients,
+            computer,
+            mut accounts,
+            replaced,
+        } = self.checked(&params, &mut reader).await?;
+        let unblock = replaced.is_some_and(|rule| rule.effect == Effect::Block);
+        if params.effect == Effect::Allow || unblock {
+            accounts = self.confirmed(&params, unblock, &mut reader).await?;
         }
         let no_from_any_account = params.effect == Effect::Block
             && accounts::names_every_sender(&params.accounts, &accounts);
@@ -153,6 +162,7 @@ impl Call<'_> {
 
         // Check the route and gate again inside the store lock, even after a
         // successful read or confirmation. The replacement id is checked there too.
+        let store = &self.planes.management.email_rules;
         let rules = store
             .add_for_settings(
                 Add {
@@ -179,13 +189,59 @@ impl Call<'_> {
         Ok(json!({"result": {"rules": rules}}))
     }
 
+    /// Everything that is refused before the person is asked anything. What they could
+    /// sign for a rule is refused for the same reasons.
+    async fn checked(
+        &self,
+        params: &AddParams<'_>,
+        reader: &mut Reader,
+    ) -> Result<Checked, Failure> {
+        if !params.valid_account_structure() {
+            return Err(Failure::code("accounts_invalid"));
+        }
+        let recipients = RecipientScope::parse(params.kind, params.value).map_err(|error| {
+            Failure::code(match error {
+                ScopeError::RecipientsInvalid => "recipients_invalid",
+                ScopeError::DomainPublic => "domain_public",
+            })
+        })?;
+        let computer = email_rules::computer_self(self.planes)
+            .await
+            .map_err(|_| Failure::code("computer_unknown"))?;
+        let accounts = self.read(reader).await?;
+        accounts::check_reviewed(&params.accounts, &accounts)?;
+        let replaced = match params.replaces {
+            Some(id) => self.rule_to_replace(params, &recipients, id).await?,
+            None => None,
+        };
+        Ok(Checked {
+            recipients,
+            computer,
+            accounts,
+            replaced,
+        })
+    }
+
+    /// Ask the person. The answer can take minutes, so Mail's accounts are read again.
+    async fn confirmed(
+        &self,
+        params: &AddParams<'_>,
+        unblock: bool,
+        reader: &mut Reader,
+    ) -> Result<Vec<accounts::MailAccount>, Failure> {
+        self.confirm(params.agent_id, unblock).await?;
+        let accounts = self.read(reader).await?;
+        accounts::check_reviewed(&params.accounts, &accounts)?;
+        Ok(accounts)
+    }
+
     /// Say this "Don't allow" for every account and on all of the person's computers.
     /// `None` when that can't be done now, or when it has already stopped counting here
     /// again. Then the rule that it replaces is still there, and the "Don't allow" becomes a
     /// rule of this computer in its place.
     async fn forbid_everywhere(
         &self,
-        params: &params::AddParams<'_>,
+        params: &AddParams<'_>,
         recipients: &RecipientScope,
     ) -> Result<Option<Value>, Failure> {
         let grants = self.planes.management.agent_grants();
@@ -210,11 +266,7 @@ impl Call<'_> {
             grants.fleet.let_happen("before a rule is replaced").await;
             let store = &self.planes.management.email_rules;
             let removed = store.remove_replaced(old, &row.deny_id).await;
-            let removed = removed.map_err(|error| match error {
-                email_rules::Error::HandoffOutstanding => Failure::from(error),
-                _ => Failure::unconfirmed(),
-            })?;
-            if removed.is_none() {
+            if removed.map_err(Failure::after_the_save)?.is_none() {
                 return Ok(None);
             }
         }
@@ -224,6 +276,19 @@ impl Call<'_> {
         let row = crate::permissions::describe_shared_deny(&row);
         let row = row.ok_or_else(Failure::unconfirmed)?;
         Ok(Some(json!({"result": {"rules": [row]}})))
+    }
+
+    /// Remove a rule that a new one, which counts already, takes the place of.
+    async fn remove_old(&self, id: &str, check: DenialCheck) -> Result<(), Failure> {
+        let store = &self.planes.management.email_rules;
+        let removed = store.revoke_checked(id, check).await;
+        removed.map_err(Failure::after_the_save)?;
+        Ok(())
+    }
+
+    async fn agent_name(&self, agent_id: &str) -> Option<String> {
+        let fleet = self.planes.management.ability_fleet_identity()?;
+        fleet.name(agent_id).await
     }
 
     /// `unblock` is true when the save removes a Block rule. That asks for the
@@ -239,10 +304,7 @@ impl Call<'_> {
                 Some(crate::permissions::UNBLOCK),
             )
         } else {
-            let name = match self.planes.management.ability_fleet_identity() {
-                Some(fleet) => fleet.name(agent_id).await,
-                None => None,
-            };
+            let name = self.agent_name(agent_id).await;
             // The summary text is provisional. Keep account and recipient data
             // out of the OS confirmation prompt.
             const SUMMARY_PREFIX: &str = "Change Apple Mail sending permissions for ";
@@ -287,6 +349,15 @@ enum Failure {
 impl Failure {
     fn code(code: &str) -> Self {
         Self::Reply(refusal(code))
+    }
+
+    /// The old rule couldn't be removed, but the new one counts already. So nobody may be
+    /// told that nothing happened.
+    fn after_the_save(error: email_rules::Error) -> Self {
+        match error {
+            email_rules::Error::HandoffOutstanding => error.into(),
+            _ => Self::unconfirmed(),
+        }
     }
 
     fn unconfirmed() -> Self {

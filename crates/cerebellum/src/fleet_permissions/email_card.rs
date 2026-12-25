@@ -1,5 +1,6 @@
-//! "Always allow emails to …" on the card about one email, as a permission for all of the
-//! person's computers.
+//! "Always allow emails to …" as a permission for all of the person's computers: how the
+//! choice is written into a record and read again, and what the card about one email makes
+//! of it. [`super::email_page`] does the rest for the Permissions page.
 
 use std::collections::BTreeMap;
 
@@ -9,81 +10,117 @@ use serde_json::{json, Value};
 
 use super::mail::{read_row, recipients_in, resource_for, sender_in, MailRow, SENDING};
 use super::offer::{chosen, TakenIn};
-use super::rules::agent_of;
+use super::rules::{agent_of, MAX_ROWS};
 use crate::agent_grants::AgentGrants;
-use crate::email_rules::shared::ACCOUNT_PREFIX;
+use crate::email_rules::shared::{SharedAllow, ACCOUNT_PREFIX};
 use crate::email_rules::RecipientScope;
 use crate::permissions::mail_account_name;
 
-/// The lasting choice of a card about one email: this Fonso, from this address, to this
-/// recipient.
+/// One lasting choice about emails: this Fonso, from each of these addresses, to these
+/// recipients. A card about one email has one address. The Permissions page can name
+/// several.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MailChoice {
     agent_id: String,
-    row: MailRow,
+    /// Each sending address once, in the order in which it was named.
+    rows: Vec<MailRow>,
     email: Resource,
 }
 
 impl MailChoice {
-    /// `None` when [`read_row`] would refuse it, so nothing is offered that no computer
-    /// would take in.
+    /// See [`Self::from_each`].
     pub(crate) fn new(agent_id: &str, sender: &str, recipient: &str) -> Option<Self> {
-        let sender = sender.to_ascii_lowercase();
-        sender_in(&format!("{ACCOUNT_PREFIX}{sender}"))?;
         let recipient = RecipientScope::parse("exact", Some(recipient)).ok()?;
-        let email = resource_for(&recipient)?;
-        Some(Self {
+        Self::from_each(agent_id, [sender], &recipient)
+    }
+
+    /// `None` when a computer would refuse one of the rows or all of them together, so
+    /// nothing is offered that no computer would take in. That includes two addresses that
+    /// differ only in capitals: a record has one spelling for both.
+    pub(crate) fn from_each<'a>(
+        agent_id: &str,
+        senders: impl IntoIterator<Item = &'a str>,
+        recipients: &RecipientScope,
+    ) -> Option<Self> {
+        let email = resource_for(recipients)?;
+        let recipients = recipients_in(&email.key)?;
+        let mut rows = Vec::new();
+        for sender in senders {
+            let row = MailRow {
+                sender: sender.to_ascii_lowercase(),
+                recipients: recipients.clone(),
+            };
+            sender_in(&row.subject_id())?;
+            if rows.contains(&row) {
+                return None;
+            }
+            rows.push(row);
+        }
+        (1..=MAX_ROWS).contains(&rows.len()).then(|| Self {
             agent_id: agent_id.to_owned(),
-            row: MailRow {
-                sender,
-                recipients: recipients_in(&email.key)?,
-            },
+            rows,
             email,
         })
     }
 
-    fn subject_id(&self) -> String {
-        format!("{ACCOUNT_PREFIX}{}", self.row.sender)
+    pub(super) fn agent_id(&self) -> &str {
+        &self.agent_id
     }
 
-    /// The choice as the row of a record.
-    pub(super) fn as_row(&self) -> RowInput {
-        RowInput {
+    pub(super) fn senders(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().map(|row| row.sender.as_str())
+    }
+
+    /// The choice as the rows of a record.
+    pub(super) fn as_rows(&self) -> Vec<RowInput> {
+        let rows = self.rows.iter().map(|row| RowInput {
             holder: Holder::Agent {
                 agent_id: self.agent_id.clone(),
                 workers: None,
             },
             subject: Subject {
                 kind: SubjectKind::Connection,
-                id: self.subject_id(),
+                id: row.subject_id(),
                 destination: None,
             },
             resource: Some(self.email.clone()),
             actions: vec![SENDING.action()],
             groups: Vec::new(),
             methods: None,
-        }
+        });
+        rows.collect()
     }
 
-    /// What a person reads for the id in the row.
+    /// What a person reads for each id in the rows.
     pub(super) fn subject_names(&self) -> Value {
-        json!({self.subject_id(): mail_account_name(&self.row.sender)})
+        let names = self.rows.iter();
+        let names = names.map(|row| (row.subject_id(), json!(mail_account_name(&row.sender))));
+        Value::Object(names.collect())
     }
 
-    /// Whether this is what one row of a signed permission allows.
-    pub(super) fn is(&self, agent_id: &str, sender: &str, recipients: &RecipientScope) -> bool {
-        self.agent_id == agent_id && self.row.sender == sender && self.row.recipients == *recipients
+    /// Whether the choice allows everything that this row of a signed permission does.
+    fn has(&self, allow: &SharedAllow) -> bool {
+        self.agent_id == allow.agent_id
+            && (self.rows.iter())
+                .any(|row| row.sender == allow.sender && row.recipients == allow.recipients)
     }
 
     /// Whether a signed permission says exactly this and nothing else.
     pub(super) fn is_said_by(&self, payload: &GrantPayload) -> bool {
-        let [row] = payload.rows() else {
-            return false;
-        };
+        // A payload has each row once, so the same number means the same rows.
         payload.decision() == Decision::Use
             && payload.expires_at_ms().is_none()
-            && agent_of(row) == Ok(&self.agent_id)
-            && read_row(row).as_ref() == Ok(&self.row)
+            && payload.rows().len() == self.rows.len()
+            && payload.rows().iter().all(|row| {
+                agent_of(row) == Ok(&self.agent_id)
+                    && read_row(row).is_ok_and(|row| self.rows.contains(&row))
+            })
+    }
+}
+
+impl MailRow {
+    fn subject_id(&self) -> String {
+        format!("{ACCOUNT_PREFIX}{}", self.sender)
     }
 }
 
@@ -106,16 +143,21 @@ impl AgentGrants {
         choice: &MailChoice,
         computers: &[String],
     ) -> Option<Value> {
-        // Normally there is none: an email that is allowed already needs no card.
-        let mut same = BTreeMap::new();
-        for allow in self.fleet.mail().allows().await {
-            let is = choice.is(&allow.agent_id, &allow.sender, &allow.recipients);
-            // A record is replaced as a whole, also what else it allows.
-            *same.entry(allow.record.grant_id).or_insert(true) &= is;
-        }
-        let draft = Draft::new(vec![choice.as_row()], computers.to_vec(), chosen(same));
+        let draft = self.draft_of(choice, computers).await;
         let mut offers = self.to_sign(vec![(draft, choice.subject_names())], computers)?;
         offers.pop()
+    }
+
+    /// The record for this choice, in place of each one that allows nothing more.
+    pub(super) async fn draft_of(&self, choice: &MailChoice, computers: &[String]) -> Draft {
+        // For a card there is normally none: an email that is allowed already needs none.
+        let mut same = BTreeMap::new();
+        for allow in self.fleet.mail().allows().await {
+            let has = choice.has(&allow);
+            // A record is replaced as a whole, also what else it allows.
+            *same.entry(allow.record.grant_id).or_insert(true) &= has;
+        }
+        Draft::new(choice.as_rows(), computers.to_vec(), chosen(same))
     }
 
     /// Take in the containers of an approved answer. `choice` is what the person was shown,
