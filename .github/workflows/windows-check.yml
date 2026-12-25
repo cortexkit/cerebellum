@@ -1,0 +1,36 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-sharedperm"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-sharedperm
+  cancel-in-progress: true
+jobs:
+  check:
+    name: sharedperm
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p cerebellum --lib --no-fail-fast -- fleet_permissions:: agent_grants:: permissions grant_revokes
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
