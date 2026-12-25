@@ -18,8 +18,9 @@ pub(super) const BEFORE_TIMEOUT: Duration = Duration::from_secs(1);
 /// mailbox, it can take several seconds.
 pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const BETWEEN_LOOKS: Duration = Duration::from_millis(200);
-/// Looks between two Saves, about a second.
-const LOOKS_BETWEEN_SAVES: usize = 5;
+/// Looks between two Saves, and between two readings of a draft that seemed to be
+/// another one: about a second.
+const LOOKS_A_SECOND: usize = 5;
 
 /// The numbers of the messages that were in Mail's drafts at one moment.
 pub(super) struct Drafts(HashSet<i32>);
@@ -41,6 +42,10 @@ impl Drafts {
     /// So only those with our subject and recipients count. More than one can have
     /// them, and then each has to begin with the text.
     ///
+    /// Mail on macOS 26 can list our own draft with a subject or recipients that
+    /// aren't the final ones. So while none was found, the drafts that seemed to be
+    /// others are read again, but not at every look: there can be many of them.
+    ///
     /// Mail on macOS 15 can save a reply before it has put the text into it. That
     /// draft never changes, so the message is saved again until one has the text.
     pub(super) fn check_new<A: Adapter>(
@@ -54,11 +59,17 @@ impl Drafts {
     ) -> Result<(), Refusal> {
         let text = without_white_space(draft.body());
         let mut left = left.min(CHECK_TIMEOUT);
-        // Those that say nothing about the reply.
+        // Those that seemed to say nothing about the reply when they were read last.
         let mut others = HashSet::new();
-        let mut looks_since_save = LOOKS_BETWEEN_SAVES;
+        let mut ever_found = false;
+        let mut looks_since_save = LOOKS_A_SECOND;
+        let mut look = 0_usize;
         loop {
             check()?;
+            look += 1;
+            if look.is_multiple_of(LOOKS_A_SECOND) && !ever_found {
+                others.clear();
+            }
             let listed = budget.event_in(&mut left, Duration::ZERO, |time| mail.drafts(time));
             let mut failed = listed.as_ref().err().copied();
             let (mut found, mut unfinished, mut without_text) = (false, false, false);
@@ -104,12 +115,13 @@ impl Drafts {
             {
                 return Err(error.refusal());
             }
+            ever_found |= found;
             // A draft that can't be read yet can be the one with the text below.
             if found && !unfinished && failed.is_none() {
                 return Ok(());
             }
             looks_since_save += 1;
-            if without_text && looks_since_save > LOOKS_BETWEEN_SAVES {
+            if without_text && looks_since_save > LOOKS_A_SECOND {
                 looks_since_save = 0;
                 check()?;
                 // A failure needs no answer of its own: without a draft that has the

@@ -335,6 +335,65 @@ async fn a_draft_that_mail_lists_before_its_subject_or_recipient_is_looked_at_ag
     }
 }
 
+/// Mail on macOS 26 can list a draft of ours before its subject and recipients are the
+/// final ones.
+#[tokio::test]
+async fn a_draft_that_seemed_to_be_another_one_is_read_again_until_ours_is_found() {
+    let another = |content: &str| Draft {
+        subject: "Draft".into(),
+        to: vec!["ada@example.com".into()],
+        content: content.into(),
+    };
+    // What it is at the first look, and what it is from the third one on.
+    let cases = [
+        (another("early"), Some(ours(right())), None),
+        (
+            another("early"),
+            Some(ours(wrong())),
+            Some(("reply_below_original", BELOW)),
+        ),
+        (
+            another(&right()),
+            None,
+            Some(("reply_not_checked", NOT_CHECKED)),
+        ),
+        // Ours from the start, with the text below the original.
+        (ours(wrong()), None, Some(("reply_below_original", BELOW))),
+    ];
+    for (case, (early, later, refusal)) in cases.into_iter().enumerate() {
+        let stays = later.is_none();
+        let rig = Replies::with(mail(move |mail, step, before| match step {
+            SaveBeforeSend => {
+                mail.add_draft(early.clone());
+                Some(Change::NoDraft)
+            }
+            DraftsAfter if before == 2 => {
+                if let Some(later) = &later {
+                    mail.change_draft(&early.content, later.clone());
+                }
+                None
+            }
+            _ => None,
+        }));
+        let reply = rig.approved().await;
+        let steps = rig.fake.steps();
+        let count = |wanted| steps.iter().filter(|step| **step == wanted).count();
+        match refusal {
+            Some((code, message)) => {
+                assert_eq!(reply, refused(code, message), "{case}");
+                rig.assert_not_sent_and_not_noted();
+            }
+            None => assert_eq!(reply["result"]["status"], "sent", "{case}: {reply}"),
+        }
+        if stays && count(DraftsAfter) > 1 {
+            // Somebody else's draft: read about once in each of the ten seconds.
+            assert!((9..=11).contains(&count(ReadDraftHead)), "{steps:?}");
+            assert_eq!(count(ReadDraft), 0, "its text says nothing");
+            assert!(count(DraftsAfter) > 40, "{steps:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_draft_is_read_before_the_commit_and_the_note() {
     let replies: Arc<OnceLock<Arc<MailReplies>>> = Arc::default();
