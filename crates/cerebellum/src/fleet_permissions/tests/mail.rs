@@ -43,7 +43,7 @@ fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a>
 
 /// What becomes of an email before anything is made in Mail.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Verdict {
+enum Verdict {
     Goes,
     Asks,
     Refused,
@@ -73,7 +73,7 @@ async fn verdict(desk: &Desk, scope: SendScope<'_>, allows_count: bool) -> Verdi
 }
 
 /// A new email from Ada's account.
-pub(super) async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
+async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
     verdict(desk, scope(agent, ADA, &strings(to)), true).await
 }
 

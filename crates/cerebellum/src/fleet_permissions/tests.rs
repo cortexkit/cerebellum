@@ -5,7 +5,6 @@ mod addresses;
 mod cards;
 mod durable;
 mod email_card;
-mod email_page;
 mod forbid;
 mod key_book;
 mod mail;
@@ -59,26 +58,6 @@ pub(crate) type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = (
 
 pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")
-}
-
-thread_local! {
-    static NEXT_ID: Cell<Option<u64>> = const { Cell::new(None) };
-}
-
-/// From now on, this test's records get the ids 1, 2, 3 and so on, so that recordings of
-/// them stay the same.
-pub(super) fn number_the_ids() {
-    NEXT_ID.set(Some(1));
-}
-
-/// Whether `bytes` are now such an id.
-pub(super) fn numbered(bytes: &mut [u8]) -> bool {
-    let Some(number) = NEXT_ID.get() else {
-        return false;
-    };
-    NEXT_ID.set(Some(number + 1));
-    bytes.copy_from_slice(&u128::from(number).to_be_bytes());
-    true
 }
 
 fn phone() -> SigningKey {

@@ -67,7 +67,7 @@ impl Setup {
         }
     }
 
-    pub(crate) async fn start(&self, writer: &mpsc::Sender<Frame>, method: &str, params: Value) {
+    async fn start(&self, writer: &mpsc::Sender<Frame>, method: &str, params: Value) {
         crate::handle_frame(
             frame(
                 FrameType::Request,
@@ -95,72 +95,15 @@ impl Setup {
         self.call(RULES_ADD, params).await
     }
 
-    /// Save an "Always allow" of this computer. The person confirms it.
-    pub(crate) async fn save_after_the_question(&self, params: Value) -> Value {
+    /// Save a rule in place of a "Don't allow" of this computer. The person confirms it.
+    pub(crate) async fn save_over_a_no(&self, params: Value) -> Value {
         let (writer, mut outgoing) = mpsc::channel(8);
         self.start(&writer, RULES_ADD, params).await;
-        self.approve(confirmation(&mut outgoing).await);
+        self.approve(unblock_confirmation(&mut outgoing).await);
         reply(&mut outgoing).await
     }
 
-    /// Save a rule in place of a "Don't allow" of this computer. The person confirms it.
-    pub(crate) async fn save_over_a_no(&self, params: Value) -> Value {
-        self.answer_over_a_no(params, true).await
-    }
-
-    /// The same, but the person can say no to the question. It comes exactly once.
-    pub(crate) async fn answer_over_a_no(&self, params: Value, yes: bool) -> Value {
-        let (writer, mut outgoing) = mpsc::channel(8);
-        self.start(&writer, RULES_ADD, params).await;
-        let question = unblock_confirmation(&mut outgoing).await;
-        if yes {
-            self.approve(question);
-        } else {
-            let declined = json!({"code":"operator_declined","message":"refused"});
-            self.answer(question, FrameType::Error, declined);
-        }
-        let reply = reply(&mut outgoing).await;
-        assert!(outgoing.try_recv().is_err());
-        reply
-    }
-
-    /// Take back the request that `start` has made.
-    pub(crate) async fn cancel(&self, writer: &mpsc::Sender<Frame>) {
-        let cancel = frame(FrameType::Cancel, CHANNEL, EPOCH, 7, Value::Null);
-        crate::handle_frame(cancel, writer, &self.planes)
-            .await
-            .unwrap();
-    }
-
-    pub(crate) async fn nothing_runs(&self) {
-        tokio::time::timeout(HANG_GUARD, async {
-            while self.planes.health.oldest_in_flight_instant().is_some() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-    }
-
-    /// How often Mail's accounts were read.
-    pub(crate) fn times_read(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
-    }
-
-    /// Connected Devices says from now on that this is that computer.
-    pub(crate) fn is_computer(&self, id: &str) {
-        let id = email_rules::ComputerId::from_connected_devices_self(id.into()).unwrap();
-        *self
-            .planes
-            .management
-            .email_fixture
-            .self_now
-            .lock()
-            .unwrap() = Some(Some(id));
-    }
-
-    /// The answer, without any question to the person before it.
-    pub(crate) async fn call(&self, method: &str, params: Value) -> Value {
+    async fn call(&self, method: &str, params: Value) -> Value {
         let (writer, mut outgoing) = mpsc::channel(8);
         self.start(&writer, method, params).await;
         let value = reply(&mut outgoing).await;
@@ -325,7 +268,6 @@ async fn only_desktops_and_production_phones_can_list_or_add() {
         for (method, params) in [
             (SENDERS_LIST, json!({"agent_id":AGENT})),
             (RULES_ADD, add("block")),
-            (RULES_PREPARE, add("allow")),
         ] {
             assert_eq!(
                 f.call(method, params).await,
@@ -399,8 +341,7 @@ async fn only_the_desktop_app_here_lets_the_save_of_a_rule_make_macos_ask() {
     ] {
         f.planes.routes.insert(CHANNEL, EPOCH, caller);
         f.seed().await;
-        f.call(RULES_PREPARE, add("allow")).await;
-        assert_eq!(*f.may_ask.lock().unwrap(), [may_ask; 2]);
+        assert_eq!(*f.may_ask.lock().unwrap(), [may_ask]);
         f.may_ask.lock().unwrap().clear();
     }
     let before = f.rows().await;
@@ -422,10 +363,6 @@ async fn unreviewed_build_refuses_without_reading_mail() {
         );
         assert_eq!(
             f.call(RULES_ADD, add("block")).await,
-            refusal("route_not_reviewed")
-        );
-        assert_eq!(
-            f.call(RULES_PREPARE, add("allow")).await,
             refusal("route_not_reviewed")
         );
         assert_eq!(f.reads.load(Ordering::SeqCst), 0);

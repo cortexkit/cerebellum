@@ -6,15 +6,10 @@ use serde_json::{Map, Value};
 use crate::email_rules::{Effect, ReviewedAccount};
 
 use super::super::ability_access::{invalid, member, pointer};
-use super::{RULES_ADD, RULES_PREPARE, SENDERS_LIST};
-
-const CONTAINER: &str = "container_b64url";
-pub(super) const CONTAINER_FIELD: &str = "/container_b64url";
+use super::SENDERS_LIST;
 
 pub(super) enum Params<'a> {
     List,
-    /// What the person could sign for this rule.
-    Prepare(AddParams<'a>),
     Add(AddParams<'a>),
 }
 
@@ -25,25 +20,16 @@ pub(super) struct AddParams<'a> {
     pub(super) value: Option<&'a str>,
     pub(super) effect: Effect,
     pub(super) replaces: Option<&'a str>,
-    /// The same permission for all of the person's computers, signed by their device.
-    pub(super) container: Option<&'a str>,
 }
 
 impl<'a> Params<'a> {
     pub(super) fn parse(method: &str, request: &'a Map<String, Value>) -> Result<Self, Value> {
         let params = member(request, "params", "/params", Value::as_object)?;
         let list = method == SENDERS_LIST;
-        let fields = match method {
-            SENDERS_LIST => &["agent_id"][..],
-            RULES_ADD => &[
-                "agent_id",
-                "accounts",
-                "recipients",
-                "effect",
-                "replaces",
-                CONTAINER,
-            ],
-            _ => &["agent_id", "accounts", "recipients", "effect", "replaces"],
+        let fields = if list {
+            &["agent_id"][..]
+        } else {
+            &["agent_id", "accounts", "recipients", "effect", "replaces"][..]
         };
         only(params, "", fields)?;
         let agent_id = member(params, "agent_id", "/agent_id", Value::as_str)?;
@@ -65,29 +51,18 @@ impl<'a> Params<'a> {
         let value = optional_str(recipients, "value", "/recipients/value")?;
         let effect = match member(params, "effect", "/effect", Value::as_str)? {
             "allow" => Effect::Allow,
-            // Nobody signs a "Don't allow".
-            "block" if method != RULES_PREPARE => Effect::Block,
+            "block" => Effect::Block,
             _ => return Err(invalid("/effect", "invalid_value")),
         };
         let replaces = optional_str(params, "replaces", "/replaces")?;
-        let container = optional_str(params, CONTAINER, CONTAINER_FIELD)?;
-        if effect == Effect::Block && container.is_some() {
-            return Err(invalid(CONTAINER_FIELD, "unknown_field"));
-        }
-        let params = AddParams {
+        Ok(Self::Add(AddParams {
             agent_id,
             accounts,
             kind,
             value,
             effect,
             replaces,
-            container,
-        };
-        Ok(if method == RULES_PREPARE {
-            Self::Prepare(params)
-        } else {
-            Self::Add(params)
-        })
+        }))
     }
 }
 

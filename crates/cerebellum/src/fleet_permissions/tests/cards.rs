@@ -243,7 +243,7 @@ pub(super) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
     (record, payload)
 }
 
-pub(super) fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
+fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
     let record = Record::Grant(read(grant).0);
     by_device(&record, key, Some(&bytes(&grant["payload_b64url"])))
 }

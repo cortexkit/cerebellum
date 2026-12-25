@@ -19,9 +19,6 @@ pub const ACCOUNT: &[&str] = &[
 ];
 
 const RECORDINGS: &str = "apple-mail-v1";
-/// "Always allow emails to …" on the Permissions page, for all of a person's computers.
-#[cfg(test)]
-pub(crate) const RULES_PREPARE: &str = "email-rules-prepare-v1";
 #[cfg(test)]
 const EMAIL_SCOPE: &str = "permissions-email-scope-v1";
 
@@ -32,16 +29,11 @@ pub(super) fn vectors(set: &str) -> PathBuf {
 }
 
 pub fn recording(name: &str, value: &Value) {
-    recording_of(RECORDINGS, name, value);
-}
-
-/// The same for the recordings of another set.
-pub fn recording_of(set: &str, name: &str, value: &Value) {
     let bytes = serde_json::to_string_pretty(value).unwrap() + "\n";
     if let Some(output) = std::env::var_os("CEREBELLUM_MAIL_RECORDING_OUTPUT") {
         fs::write(PathBuf::from(output).join(name), bytes).unwrap();
     } else {
-        let expected = fs::read_to_string(vectors(set).join(name)).unwrap();
+        let expected = fs::read_to_string(vectors(RECORDINGS).join(name)).unwrap();
         assert_eq!(expected, bytes, "recording {name}");
     }
 }
@@ -91,7 +83,6 @@ fn apple_mail_vector_checksums() {
         Some("ba6c2584d062f8f29bdf9515033e96ad52162aff336c90014333d26413cdd3af"),
     );
     check_sums(RECORDINGS, None);
-    check_sums(RULES_PREPARE, None);
 }
 
 #[cfg(test)]
