@@ -241,3 +241,19 @@ async fn a_signed_answer_counts_after_a_restart_once_it_is_delivered() {
     desk.restart();
     assert_eq!(ids(&desk).await.len(), 1);
 }
+
+/// A removal from a computer whose clock is ahead would take a new permission away until
+/// its date, so there is nothing to sign before that.
+#[tokio::test]
+async fn a_permission_that_would_count_only_later_isnt_offered() {
+    let desk = Desk::ready().await;
+    let key = format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{TO_BOSS}");
+    let ahead = desk.grants.now_ms() + 20 * 60 * 1_000;
+    let removal = super::cards::stand_in::removal_by_row(9, &key, ahead);
+    desk.deliver(&removal).await.unwrap();
+    let computers = desk.grants.computers_to_offer().await.unwrap();
+    let offer = desk.grants.offer_emails(&choice(), &computers).await;
+    assert_eq!(offer, None);
+    desk.clock.advance_ms(20 * 60 * 1_000);
+    offered(&desk).await;
+}

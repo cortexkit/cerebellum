@@ -1,8 +1,10 @@
 //! How an answer is settled: by one of several calls, after a removal, and with an older
 //! permission of this computer beside it. And which choice asks for the device check.
 
-use super::stand_in::{removal_by_row, tapped};
+use super::stand_in::{fonso, removal_by_row, tapped};
 use super::*;
+use crate::agent_grants::BrowserTarget;
+use crate::website_access::WebsiteAccessOffer;
 
 impl Module {
     /// What the card's own history says came of the answer.
@@ -90,6 +92,31 @@ async fn the_history_says_what_the_settled_answer_did() {
     assert_eq!(later.history(), Value::Null);
 }
 
+/// A removal can come from a computer whose clock is ahead of this one. Until its date, no
+/// new permission for the site would count.
+#[tokio::test]
+async fn a_choice_that_would_count_only_later_is_offered_for_this_computer() {
+    let desk = Desk::ready().await;
+    let ahead = desk.clock_now() + 20 * 60 * 1_000;
+    let removal = removal_by_row(9, &row_key(FONSO, EXAMPLE), ahead);
+    desk.deliver(&removal).await.unwrap();
+    let plain = |mut card: Value| {
+        card.as_object_mut().unwrap().remove("requester_ref");
+        card.to_string()
+    };
+    let today = module(&alone().await).await.card_for(&[SITE], 3).await;
+    let card = module(&desk).await.card_for(&[SITE], 3).await;
+    assert_eq!(plain(card), plain(said_to_stay_here(&today)));
+    // Another site isn't concerned.
+    let other = module(&desk).await;
+    let card = other.card_for(&["https://example.org"], 3).await;
+    assert!(option(&card, ALWAYS).get("grant").is_some());
+
+    desk.pass(20 * 60 * 1_000);
+    let card = module(&desk).await.card_for(&[SITE], 3).await;
+    assert!(option(&card, ALWAYS).get("grant").is_some());
+}
+
 #[tokio::test]
 async fn an_answer_that_a_removal_has_overtaken_says_so() {
     let desk = Desk::ready().await;
@@ -134,4 +161,116 @@ async fn a_programs_suspended_call_ends_when_a_removal_has_overtaken_the_answer(
     let late = late_key(&module.planes, PROGRAM, PROGRAM_CALL).await;
     assert_eq!(late["entries"][0]["detail"]["consent"], "denied", "{late}");
     assert_eq!(module.navigations(), 0);
+}
+
+impl Desk {
+    fn says_here(
+        &self,
+        holder: GrantHolder,
+        target: BrowserTarget,
+        subject: GrantSubject,
+        offer: WebsiteAccessOffer,
+    ) {
+        let row = AgentGrant {
+            id: String::new(),
+            holder,
+            subject,
+            browser_target: Some(target),
+            machine_uuid: "machine".into(),
+            granted_at_ms: self.clock_now(),
+            expires_at_ms: None,
+            card_ref: Some("an older card".into()),
+            max_level: offer.severity().tier,
+            hazards: offer.hazards().to_vec(),
+            team_id: None,
+            designated_requirement: None,
+        };
+        self.grants.upsert(row, self.clock_now()).unwrap();
+    }
+
+    fn older_rows(&self) -> Vec<(String, GrantSubject, BrowserTarget)> {
+        let rows = self.rows_of_this_computer().into_iter();
+        rows.map(|row| {
+            let agent = row.holder.agent_id().to_owned();
+            (agent, row.subject, row.browser_target.unwrap())
+        })
+        .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_signed_choice_takes_the_place_of_what_it_covers_on_this_computer() {
+    use BrowserTarget::{AgentProfile, UserBrowser};
+    let com = || domain("example.com");
+    let kept = [
+        (cedar(), AgentProfile, com()),
+        (fonso(), UserBrowser, com()),
+        (fonso(), AgentProfile, domain("example.org")),
+        (
+            fonso(),
+            AgentProfile,
+            GrantSubject::Origin("http://www.example.com".into()),
+        ),
+    ];
+    let desk = Desk::ready().await;
+    desk.says_here(fonso(), AgentProfile, com(), Browse);
+    for (holder, target, subject) in kept.clone() {
+        desk.says_here(holder, target, subject, Browse);
+    }
+    let module = module(&desk).await;
+    let answer = async |card: &Value| desk.signed(card, ALWAYS);
+    let reply = module.open_page(&desk, SITE, answer).await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    let kept = kept.map(|(holder, target, subject)| (holder.agent_id().into(), subject, target));
+    assert_eq!(desk.older_rows(), kept);
+    assert_eq!(desk.local_rows().len(), kept.len());
+
+    // So nothing is left once the person removes it everywhere.
+    let removal = removal_by_row(9, &row_key(FONSO, EXAMPLE), desk.clock_now());
+    desk.deliver(&removal).await.unwrap();
+    module.asks_again(SITE).await;
+}
+
+#[tokio::test]
+async fn an_older_permission_stays_beside_a_signed_one_that_doesnt_cover_it() {
+    let desk = Desk::ready().await;
+    let com = domain("example.com");
+    desk.says_here(cedar(), BrowserTarget::AgentProfile, com.clone(), Full);
+    let permission = permission(vec![site(CEDAR, EXAMPLE, "edit")], desk.clock_now());
+    let taken = desk
+        .grants
+        .take_in_answer(
+            &[enclosed(&permission)],
+            Some(&choice(CEDAR, slice::from_ref(&com), Edit)),
+            true,
+        )
+        .await;
+    assert!(matches!(taken, Enclosed::InForce(_)), "{taken:?}");
+    assert_eq!(desk.older_rows().len(), 1, "a higher level");
+
+    // What was said here isn't deleted by an answer on another computer.
+    let desk = Desk::ready().await;
+    desk.says_here(cedar(), BrowserTarget::AgentProfile, com, Browse);
+    desk.deliver(&permission).await.unwrap();
+    assert_eq!(desk.grants.shared_rows().len(), 1);
+    assert_eq!(desk.older_rows().len(), 1, "an answer elsewhere");
+}
+
+/// The signed permission is in force, whatever becomes of the older one.
+#[tokio::test]
+async fn the_signed_choice_counts_also_when_the_older_one_cant_be_removed() {
+    let desk = Desk::ready().await;
+    let com = domain("example.com");
+    desk.says_here(fonso(), BrowserTarget::AgentProfile, com, Browse);
+    let module = module(&desk).await;
+    let mut undo: Option<Box<dyn FnOnce()>> = None;
+    let answer = async |card: &Value| {
+        undo = Some(Box::new(block(&desk.local_file())));
+        desk.signed(card, ALWAYS)
+    };
+    let reply = module.open_page(&desk, SITE, answer).await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(desk.grants.shared_rows().len(), 1);
+    assert_eq!(desk.older_rows().len(), 1);
+    undo.unwrap()();
 }

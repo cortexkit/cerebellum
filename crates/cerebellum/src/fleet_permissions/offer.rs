@@ -18,7 +18,7 @@ use super::operations::{is_permission, Taken};
 use super::rules::{sites_of, WebsiteChoice, BROWSER, BROWSER_NAME};
 use super::store::is_computer_id;
 use super::*;
-use crate::agent_grants::AgentGrant;
+use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder};
 
 pub(super) const COMPUTERS: &str = "callosum.computers_read";
 /// A card waits for the answer, once.
@@ -120,7 +120,10 @@ impl AgentGrants {
     }
 
     /// Each draft in the form in which a choice of a card carries it, with the names of
-    /// what it's about.
+    /// what it's about. `None` when one of them can't be a record now, or when it would count
+    /// only later: a removal can be dated ahead of this computer's clock, and it takes away
+    /// everything given before that date. The person would sign, and the Fonso would ask
+    /// again.
     pub(super) fn to_sign(
         &self,
         drafts: Vec<(Draft, Value)>,
@@ -137,6 +140,11 @@ impl AgentGrants {
         let offers = drafts
             .into_iter()
             .map(|(draft, names)| {
+                let saved = records.saved.as_ref();
+                let from = saved.map(|saved| guard.counts_from(&saved.state, &draft, &env));
+                if from.is_some_and(|rows| rows.iter().any(Option::is_some)) {
+                    return None;
+                }
                 let prepared = guard.prepare(draft, &env, &mut random(&failed)).ok()?;
                 Some(json!({
                     "record_b64url": URL_SAFE_NO_PAD.encode(&prepared.record),
@@ -187,7 +195,32 @@ impl AgentGrants {
         if rows.is_empty() || (waits && !self.revoke_drain.ready()) {
             return Enclosed::later(containers, waits);
         }
+        if let Some(choice) = choice {
+            self.drop_what_it_replaces_here(choice);
+        }
         Enclosed::InForce(rows.iter().map(|row| row.terms().clone()).collect())
+    }
+
+    /// Remove the lasting permissions of this computer that allow nothing more now that this
+    /// choice counts on all of them. One that stayed would go on counting here after the
+    /// person has removed the choice everywhere. If that fails, both stand.
+    ///
+    /// Only for an answer that was given on this computer and counts at once. What the
+    /// person said here isn't deleted by an answer on another computer. And after an answer
+    /// that had to wait first, the older permission stays as well: the person did say it,
+    /// and it's listed.
+    fn drop_what_it_replaces_here(&self, choice: &WebsiteChoice) {
+        let replaced = |row: &AgentGrant| {
+            matches!(row.holder, GrantHolder::Head { .. })
+                && row.browser_target == Some(BrowserTarget::AgentProfile)
+                && row.expires_at_ms.is_none()
+                && choice.covers(row)
+        };
+        // Without one of them there is nothing to write.
+        let some = self.live_rows(Some(&choice.agent_id), self.now_ms());
+        if some.is_ok_and(|rows| rows.iter().any(|row| !row.is_shared() && replaced(row))) {
+            let _ = crate::journal::off_worker(|| self.revoke_matching(self.now_ms(), replaced));
+        }
     }
 
     /// Take in the one container of an approved answer if the permission in it is the
