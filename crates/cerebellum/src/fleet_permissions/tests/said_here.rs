@@ -130,6 +130,26 @@ async fn a_no_said_here_goes_on_here_when_the_computer_leaves_the_group() {
     }
 }
 
+/// Whoever allows the emails again for the whole group means this computer, too. So leaving
+/// the group doesn't bring the "Don't allow" back.
+#[tokio::test]
+async fn a_no_said_here_that_was_lifted_in_the_group_stays_lifted_outside_it() {
+    let mut desk = Desk::ready().await;
+    let no = No::new(9, vec![no_email(one(AGENT), Some(PRESS_KEY))]);
+    desk.deliver(&no.sign_here()).await.unwrap();
+    assert!(desk.blocks(PRESS).await);
+    desk.deliver(&no.lift(12)).await.unwrap();
+    for group in [Some(FLEET), None, Some("fleet-two"), Some(FLEET), None] {
+        desk.moves_to(group).await;
+        for time in ["at once", "after a start"] {
+            assert!(!desk.blocks(PRESS).await, "in {group:?}, {time}");
+            assert!(list(&page_of(&desk).planes, json!({})).await.is_empty());
+            desk.restart();
+            desk.hear().await;
+        }
+    }
+}
+
 /// The person said it elsewhere, and there it goes on counting.
 #[tokio::test]
 async fn a_no_from_another_computer_still_ends_with_the_group() {
