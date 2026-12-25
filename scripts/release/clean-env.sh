@@ -111,6 +111,18 @@ release_env_allows() {
   return 1
 }
 
+# Git for the checks of a release or a staging. Call it at the root of the
+# checkout. Local settings must not decide what the tree holds: core.worktree
+# makes Git look at another folder, a replaced commit shows another tree, and a
+# program named as fsmonitor says which files changed. Git looks for its own
+# directory from the current one upwards, also through the .git file of a linked
+# worktree, and no setting changes that.
+checkout_git() {
+  local git_dir
+  git_dir=$(git rev-parse --absolute-git-dir) || return 1
+  git --git-dir="$git_dir" --work-tree=. --no-replace-objects -c core.fsmonitor=false "$@"
+}
+
 release_env_program_files_x86() {
   local LC_ALL=C assignment name
   # Bash can pass this Windows name to children without listing it in compgen.

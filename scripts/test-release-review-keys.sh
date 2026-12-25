@@ -587,6 +587,34 @@ if [[ ! -f $workflows/release.yml ]] ||
   failures=$((failures + 1))
 fi
 
+# Settings of the local repository must not hide a new file, or make another commit
+# an ancestor of the build.
+settings_hide() {
+  if ! "$@"; then
+    printf 'This fixture does not mislead Git: %s\n' "$*" >&2
+    failures=$((failures + 1))
+  fi
+}
+git checkout-index --all --prefix="$scratch/elsewhere/"
+git config core.worktree "$scratch/elsewhere"
+printf 'new\n' > crates/new-build-input
+settings_hide test -z "$(git status --porcelain)"
+refuses 'release builds require a clean Git worktree'
+rm crates/new-build-input
+accepts 'preflight-reached (<unset>)'
+git config --unset core.worktree
+head=$(git rev-parse HEAD)
+git replace --graft "$head" "$later_commit"
+settings_hide git merge-base --is-ancestor "$later_commit" HEAD
+refuses "$key (linux-user-browser-review/v1@$later_commit) does not name an ancestor" \
+  "$key=linux-user-browser-review/v1@$later_commit"
+git replace -d "$head" > /dev/null
+git worktree add -q --detach "$scratch/linked" HEAD
+cd "$scratch/linked"
+accepts 'preflight-reached (<unset>)'
+cd "$scratch/repo"
+git worktree remove "$scratch/linked"
+
 # Changing only the capture SHA disqualifies the key from the ancestry
 # exception, which is tied to the exact historical name and value.
 # The pattern and replacement live in variables: Bash 3.2 (macOS) keeps a

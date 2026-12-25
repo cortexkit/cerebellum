@@ -145,7 +145,8 @@ echo 'ok: release trailer verifier rejects missing, nested, duplicate, or extra 
 publish="$scratch/publish"
 mkdir -p "$publish/bin" "$publish/cerebellum/scripts/release" \
   "$publish/cerebellum/docs/module" "$publish/manifest" "$publish/assets"
-python3 -I - "$here/../../.github/workflows/release.yml" "$publish" <<'PY'
+python3 -I - "$here/../../.github/workflows/release.yml" "$publish" "$matrix" <<'PY'
+import json
 import re
 import sys
 import textwrap
@@ -162,10 +163,21 @@ required += [f"needs.{need}.result == 'success'" for need in needs]
 if sorted(condition.removeprefix("${{ ").removesuffix(" }}").split(" && ")) != sorted(required):
     sys.exit(f"The publish job must test its own needs, not every job above them: {condition}")
 steps = re.split(r"(?m)^      - ", job)
+[check] = [step for step in re.split(r"(?m)^      - ", workflow) if step.startswith("name: Verify archived files and write checksums\n")]
+(out / "check.sh").write_text(textwrap.dedent(check.partition("        run: |\n")[2]), encoding="utf-8")
+# An output that the job doesn't pass on would stop the release only after the tag.
+outputs = re.search(r"(?m)^    outputs: &build-outputs\n((?:      .*\n)+)", workflow)[1]
+platforms = [entry["platform"] for entry in json.loads(sys.argv[3])["include"]]
+if outputs != "".join(f"      {name}: ${{{{ steps.checked.outputs.{name} }}}}\n" for name in platforms):
+    sys.exit(f"The build job must pass on the hashes of each platform:\n{outputs}")
+if workflow.count("    outputs: *build-outputs\n") != 1 or '--checked-zips candidate/assets "$CHECKED_ZIPS" "$CHECKED_SIGNED_ZIPS"\n' not in workflow:
+    sys.exit("The candidate must be compared with the hashes of both build jobs")
 for file, name in (
     ("draft.sh", "Verify packaged assets, then upload as a draft"),
     ("publish.sh", "Verify the bytes stored on the draft, then publish"),
 ):
+    if name.startswith("Verify packaged") and "CHECKED_ZIPS: ${{ toJSON(needs.build.outputs) }}\n" not in job:
+        sys.exit("The publish job doesn't get the hashes of the checked ZIPs")
     [step] = [step for step in steps if step.startswith(f"name: {name}\n")]
     settings, _, script = step.partition("        run: |\n")
     if "          RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}\n" not in settings:
@@ -173,11 +185,13 @@ for file, name in (
     (out / file).write_text(textwrap.dedent(script), encoding="utf-8")
 PY
 printf '%s\n' '{}' > "$publish/manifest/release-manifest.json"
-printf '%s\n' 'fixture' > "$publish/assets/fixture.zip"
-# Only the question where the tag points goes to the real script: the assets are
-# fixtures, and the checks of real ones are tested above.
+printf '%s\n' 'fixture' > "$publish/assets/fixture-linux-x64.zip"
+fixture_hash=$(shasum -a 256 < "$publish/assets/fixture-linux-x64.zip")
+checked_zips=$(jq -n --arg line "${fixture_hash%% *}  fixture-linux-x64.zip" '{"linux-x64": ($line + "\n"), "linux-arm64": ""}')
+# Only the questions where the tag points and whether the ZIPs were checked go to the
+# real script: the assets are fixtures, and the checks of real ones are tested above.
 cat > "$publish/cerebellum/scripts/release/verify-assets.sh" <<'SH'
-if [[ $1 == --tag-revision ]]; then exec bash "$REAL_CHECKER" "$@"; fi
+if [[ $1 == --tag-revision || $1 == --checked-zips ]]; then exec bash "$REAL_CHECKER" "$@"; fi
 SH
 cat > "$publish/bin/gh" <<'SH'
 #!/usr/bin/env bash
@@ -206,7 +220,7 @@ run_step() {
   rm -rf "$publish/released" "$publish/draft-assets"
   (cd "$publish" && env PATH="$publish/bin:$PATH" REAL_CHECKER="$here/verify-assets.sh" \
     GITHUB_REPOSITORY=owner/fixture GITHUB_REF_NAME=v1.2.3 RELEASE_COMMIT="$tested" \
-    TITLE=fixture TEXT_FILE=text.md bash --noprofile --norc -eo pipefail "$1") \
+    TITLE=fixture TEXT_FILE=text.md CHECKED_ZIPS="$checked_zips" bash --noprofile --norc -eo pipefail "$1") \
     > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
   printf '%s:%s\n' "$status" "$(cat "$publish/released" 2>/dev/null || true)"
 }
@@ -235,4 +249,48 @@ for step in draft.sh:create publish.sh:edit; do
   expect_step "${step%%:*}" 1: 'a tag that is gone'
 done
 echo 'ok: the direct release drafts and publishes only while the tag points to the tested commit'
+
+# The build job's last check runs here with the one ZIP that holds no program, and
+# the publishing step gets what it wrote. After that, no other ZIP may be drafted.
+point_tag_at commit "$tested"
+build="$scratch/build"
+platform=linux-x64
+zip_name="ck-cerebellum-extension-$platform.zip"
+mkdir -p "$build/assets" "$build/ck-cerebellum-extension"
+printf 'fixture\n' > "$build/ck-cerebellum-extension/manifest.json"
+python3 -I -m zipfile -c "$build/assets/$zip_name" "$build/ck-cerebellum-extension/manifest.json"
+(cd "$build" && env RUNNER_OS=Linux RUNNER_TEMP="$build" PLATFORM="$platform" PEER_MODE=release PEER_TRAILER=none \
+  PROGRAM_HASHES='' GITHUB_OUTPUT="$build/output" bash --noprofile --norc -eo pipefail "$publish/check.sh")
+checked_zips=$(python3 -I - "$build/output" <<'PY'
+import json
+import re
+import sys
+
+[(name, value)] = re.findall(r"(?ms)^([^<\n]+)<<EOF\n(.*?)^EOF$", open(sys.argv[1], encoding="utf-8").read())
+print(json.dumps({name: value}))
+PY
+)
+rm "$publish/assets/"*
+cp "$build/assets/"* "$publish/assets/"
+expect_step draft.sh 0:create 'the checked ZIP'
+# As the attack would do it: the new ZIP brings a .sha256 that matches.
+printf 'changed\n' >> "$publish/assets/$zip_name"
+(cd "$publish/assets" && shasum -a 256 "$zip_name" > "$zip_name.sha256")
+expect_step draft.sh 1: 'a ZIP that changed after its check'
+cp "$build/assets/"* "$publish/assets/"
+printf 'extra\n' > "$publish/assets/extra-$platform.zip"
+expect_step draft.sh 1: 'a ZIP that nobody checked'
+rm "$publish/assets/extra-$platform.zip" "$publish/assets/$zip_name"
+expect_step draft.sh 1: 'a checked ZIP that is missing'
+cp "$build/assets/"* "$publish/assets/"
+expect_step draft.sh 0:create 'the checked ZIP again'
+good=$checked_zips
+for checked_zips in '' '{}' null '{"linux-x64":""}' \
+  "$(jq -c '{"darwin-arm64": .["linux-x64"]}' <<< "$good")" \
+  "$(jq -c '.["linux-x64"] += .["linux-x64"]' <<< "$good")"; do
+  expect_step draft.sh 1: "the hashes [$checked_zips]"
+done
+# A candidate gets the outputs of two jobs, of which one may have been skipped.
+bash "$here/verify-assets.sh" --checked-zips "$publish/assets" '{}' "$good"
+echo 'ok: only the ZIPs that the build job checked are drafted'
 finished=1

@@ -30,14 +30,48 @@ pub fn bind() {
         clippy::disallowed_methods,
         reason = "this standalone build script runs Git and never links the browser launcher"
     )]
-    let clean = Command::new("git")
-        .args(["--no-optional-locks", "status", "--porcelain"])
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.is_empty());
+    let clean = git_command()
+        .and_then(|mut command| {
+            command
+                .args(["status", "--porcelain", "--untracked-files=all"])
+                .arg("--ignore-submodules=none")
+                .output()
+                .ok()
+        })
+        .is_some_and(|out| out.status.success() && out.stdout.is_empty());
     println!(
         "cargo:rustc-env=CEREBELLUM_BUILD_TREE={}",
         if clean { "clean" } else { "dirty" }
     );
+}
+
+/// Git at the root of the workspace that Cargo compiles, for checks that must not
+/// believe what the local repository is set to: `core.worktree` makes Git look at
+/// another folder, a replaced commit shows another tree, and a program named as
+/// fsmonitor says which files changed. `None` if Git finds no repository.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "this standalone build script runs Git and never links the browser launcher"
+)]
+pub fn git_command() -> Option<Command> {
+    // Build scripts start in the package directory, two levels below the root.
+    let root = Path::new(&std::env::var_os("CARGO_MANIFEST_DIR")?).join("../..");
+    // Git looks for this directory from the current one upwards, also through the
+    // .git file of a linked worktree. No setting changes that.
+    let found = Command::new("git")
+        .current_dir(&root)
+        .args(["rev-parse", "--absolute-git-dir"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let git_dir = String::from_utf8(found.stdout).ok()?;
+    let mut command = Command::new("git");
+    command
+        .current_dir(&root)
+        .args(["--git-dir", git_dir.trim(), "--work-tree", "."])
+        .args(["--no-optional-locks", "--no-replace-objects"])
+        .args(["-c", "core.fsmonitor=false"]);
+    Some(command)
 }
 
 /// One trimmed line of git output, or `None` when git fails or prints nothing.
@@ -46,7 +80,7 @@ fn git<const N: usize>(args: [&str; N]) -> Option<String> {
         clippy::disallowed_methods,
         reason = "this standalone build script runs Git and never links the browser launcher"
     )]
-    let output = Command::new("git").args(args).output();
+    let output = git_command()?.args(args).output();
     output
         .ok()
         .filter(|out| out.status.success())

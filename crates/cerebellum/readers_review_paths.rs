@@ -22,6 +22,7 @@ pub(crate) const WORKSPACE_CRATES: &[&str] = &[
 /// required-checks list decide which CI evidence a release requires.
 pub(crate) const OTHER_INPUTS: &[&str] = &[
     ".github/required-checks.txt",
+    ".github/workflows/release-publish.yml",
     ".github/workflows/release.yml",
     ".github/workflows/tests.yml",
     "Cargo.toml",

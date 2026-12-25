@@ -485,6 +485,21 @@ expect_hidden_from_status() {
     failures=$((failures + 1))
   fi
 }
+# What the programs of a build say about their tree. The index is touched because
+# Cargo runs the build script again only when that or the commit changes.
+expect_tree() {
+  local wanted=$1 label=$2 tree
+  touch .git/index
+  tree=$(helper_build fda --message-format=json |
+    jq -r 'select(.reason == "build-script-executed") | .env[] | select(.[0] == "CEREBELLUM_BUILD_TREE") | .[1]')
+  if [[ $tree != "$wanted" ]]; then
+    printf 'FAIL %s: expected the program to say tree=%s, got %q\n' "$label" "$wanted" "$tree" >&2
+    failures=$((failures + 1))
+  else
+    printf 'ok   %s: tree=%s\n' "$label" "$tree"
+  fi
+}
+expect_tree clean 'a committed tree'
 printf '#!/bin/sh\nprintf "token\\0"\n' > "$scratch/no-change"
 chmod +x "$scratch/no-change"
 git config core.fsmonitor "$scratch/no-change"
@@ -494,6 +509,7 @@ printf '\n// hidden edit\n' >> "$mail_source"
 expect_hidden_from_status 'fsmonitor'
 expect_refused 'Mail source edit that an fsmonitor program hides' \
   "$commands_key ($commands): the reviewed Mail paths hold files that differ" address_build
+expect_tree dirty 'an edit that an fsmonitor program hides'
 git config --unset core.fsmonitor
 git update-index --no-fsmonitor
 git restore -- "$mail_source"
@@ -511,6 +527,25 @@ rm .git/info/attributes
 git config --unset filter.hide.clean
 git restore -- "$mail_source"
 address_build
+
+# Git looks at a clean copy here, while Cargo would compile the new file.
+git checkout-index --all --prefix="$scratch/elsewhere/"
+git config core.worktree "$scratch/elsewhere"
+new_build_script=crates/cerebellum-macos/build.rs
+printf 'fn main() {}\n' > "$new_build_script"
+expect_hidden_from_status 'core.worktree'
+expect_refused 'a new build script that core.worktree hides' \
+  "$commands_key ($commands): the reviewed Mail paths hold files that differ from the commit, and the key is stale while they do: ?? $new_build_script" address_build
+expect_tree dirty 'a new build script that core.worktree hides'
+rm "$new_build_script"
+git config --unset core.worktree
+address_build
+
+# In a linked worktree .git is a file that names the directory.
+git worktree add -q --detach "$scratch/linked" HEAD
+(cd "$scratch/linked" && address_build)
+echo 'ok   a linked worktree accepts the keys'
+git worktree remove "$scratch/linked"
 
 printf '\n// unreviewed edit\n' >> "$mail_source"
 git commit -qam 'Unreviewed Mail edit behind a replaced commit'

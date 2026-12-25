@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "Raw macOS framework readings for ck-cerebellum. One of two seam crates in the workspace permitted to contain unsafe code."
+# Cargo would run a new build.rs here by itself, so this crate says it has none.
+build = false
 
 [features]
 default = ["computer-use"]

@@ -94,7 +94,7 @@ if [ "${1:-}" = "--check-hardening-only" ]; then
   exit 0
 fi
 
-HEAD_REV="$(git rev-parse HEAD)"
+HEAD_REV="$(checkout_git rev-parse HEAD)"
 
 PREBUILT=
 if [ "${1:-}" = "--prebuilt" ] && [ "$#" -eq 2 ]; then
@@ -136,13 +136,12 @@ MAIL_EVENTS_BOUND="$(release_build --mail-events-bound)"
 # A dirty tree produces bytes that no commit describes: the rev the binary
 # reports would name a commit that does not contain them. Refused here rather
 # than noted, because the whole point of the artifact check below is that the
-# reported rev means something. Git's fsmonitor and replaced objects are left out,
-# because they are local settings that can hide a change.
-worktree_status="$(git --no-replace-objects -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none)"
+# reported rev means something.
+worktree_status="$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)"
 if [ -n "$worktree_status" ]; then
   echo "REFUSING TO STAGE: the tree has uncommitted changes." >&2
   echo "The staged bytes would report a commit that does not contain them." >&2
-  git status --short >&2
+  printf '%s\n' "$worktree_status" >&2
   exit 1
 fi
 

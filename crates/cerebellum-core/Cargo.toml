@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "The plane-agnostic substrate for ck-cerebellum: three-fact bind identity, insulated health-v2, dispatch timing atomics, the monotonic clock, principal default-deny, and config parsing. Vendored one-way by each plane's module crate."
+# Cargo would run a new build.rs here by itself, so this crate says it has none.
+build = false
 
 [features]
 default = []

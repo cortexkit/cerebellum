@@ -575,14 +575,12 @@ if [[ $'\n'$cargo_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* 
   exit 1
 fi
 
-# A local setting must not decide what the tree holds: a program named as fsmonitor
-# says which files changed, and a replaced commit shows another tree.
-worktree_status=$(git --no-replace-objects -c core.fsmonitor=false status --porcelain --untracked-files=all --ignore-submodules=none)
+worktree_status=$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)
 if [[ -n $worktree_status ]]; then
   echo 'error: release builds require a clean Git worktree.' >&2
   exit 1
 fi
-build_commit=$(git rev-parse --verify HEAD)
+build_commit=$(checkout_git rev-parse --verify HEAD)
 
 for name in "${ATTESTATIONS[@]}"; do
   [[ $name == *_REVIEW_REVISION ]] || continue
@@ -607,11 +605,11 @@ for name in "${ATTESTATIONS[@]}"; do
     exit 1
   fi
   sha=${BASH_REMATCH[1]}
-  if ! reviewed_commit=$(git rev-parse --verify --quiet "$sha^{commit}") || [[ $reviewed_commit != "$sha"* ]]; then
+  if ! reviewed_commit=$(checkout_git rev-parse --verify --quiet "$sha^{commit}") || [[ $reviewed_commit != "$sha"* ]]; then
     printf 'error: %s (%s) names an unknown or ambiguous commit sha.\n' "$name" "$value" >&2
     exit 1
   fi
-  if ! git merge-base --is-ancestor "$reviewed_commit" "$build_commit"; then
+  if ! checkout_git merge-base --is-ancestor "$reviewed_commit" "$build_commit"; then
     printf 'error: %s (%s) does not name an ancestor of build commit %s.\n' "$name" "$value" "$build_commit" >&2
     exit 1
   fi

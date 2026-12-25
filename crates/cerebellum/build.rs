@@ -479,7 +479,7 @@ fn check_reviewed_paths(commit: &str, paths: &[&str], subject: &str) -> Result<(
         ));
     }
     // Status can still be told by a local filter that a changed file is the
-    // committed one, or look at another folder than Cargo. So compare the bytes too.
+    // committed one. So compare the bytes too.
     let mut listed = vec!["ls-files", "-z", "--"];
     listed.extend_from_slice(paths);
     listed.push(&release_script);
@@ -534,6 +534,7 @@ fn files_unlike_head() -> Option<HashSet<String>> {
     let list = std::path::Path::new(&std::env::var_os("OUT_DIR")?).join("files-of-head");
     std::fs::write(&list, names).ok()?;
     let hashed = git_command(&["hash-object", "--no-filters", "--stdin-paths"])
+        .ok()?
         .stdin(std::fs::File::open(&list).ok()?)
         .output()
         .ok()
@@ -643,21 +644,11 @@ fn git_blob(object: &str) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn git_command(args: &[&str]) -> std::process::Command {
-    let mut command = std::process::Command::new("git");
-    // Build scripts start in the package directory; the reviewed paths are
-    // relative to the workspace root.
-    if let Some(manifest) = std::env::var_os("CARGO_MANIFEST_DIR") {
-        command.current_dir(std::path::Path::new(&manifest).join("../.."));
-    }
-    // These checks must not believe what the local repository is set to: a replaced
-    // commit shows another tree, and a program named as fsmonitor says which files
-    // changed.
-    command
-        .args(["--no-optional-locks", "--no-replace-objects"])
-        .args(["-c", "core.fsmonitor=false"])
-        .args(args);
-    command
+fn git_command(args: &[&str]) -> std::io::Result<std::process::Command> {
+    let mut command = build_provenance::git_command()
+        .ok_or_else(|| std::io::Error::other("Git finds no repository at the workspace root"))?;
+    command.args(args);
+    Ok(command)
 }
 
 #[allow(
@@ -665,7 +656,7 @@ fn git_command(args: &[&str]) -> std::process::Command {
     reason = "Cargo runs this Git check at build time, outside the browser process and its spawn lock"
 )]
 fn git_capture(args: &[&str]) -> std::io::Result<std::process::Output> {
-    git_command(args).output()
+    git_command(args)?.output()
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
@@ -685,9 +676,12 @@ fn git_output(args: &[&str]) -> Option<String> {
 )]
 fn git_succeeds(args: &[&str]) -> bool {
     git_command(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
+        .and_then(|mut command| {
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        })
         .is_ok_and(|status| status.success())
 }
 

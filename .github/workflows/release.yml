@@ -215,6 +215,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.regular_matrix) }}
+    # The hashes of the checked ZIPs. Each platform needs a name of its own, because
+    # the jobs of a matrix share their outputs.
+    outputs: &build-outputs
+      darwin-arm64: ${{ steps.checked.outputs.darwin-arm64 }}
+      linux-x64: ${{ steps.checked.outputs.linux-x64 }}
+      linux-arm64: ${{ steps.checked.outputs.linux-arm64 }}
+      windows-x64: ${{ steps.checked.outputs.windows-x64 }}
+      windows-arm64: ${{ steps.checked.outputs.windows-arm64 }}
     env: &build-env
       PLATFORM: ${{ matrix.platform }}
       TARGET: ${{ matrix.target }}
@@ -555,8 +563,10 @@ jobs:
           mkdir assets
           mv -- target/macos-apps/*.zip target/macos-apps/*.zip.sha256 assets/
 
-      # The first line of the script compares all programs with the build once more:
-      # the steps that packed the apps are written elsewhere and ran since then.
+      # Before anything is signed, program-hashes.sh compares the files in the build
+      # folder with the recorded hashes once more: the steps that packed the apps are
+      # written elsewhere and ran since then. The programs inside the apps are compared
+      # with the build in the step "Verify archived files and write checksums".
       - name: Sign, notarize, and package the native host (darwin)
         if: runner.os == 'macOS' && env.SIGN_MACOS == 'true'
         env:
@@ -728,14 +738,26 @@ jobs:
         shell: bash
         run: python scripts/release/check-windows-crt.py assets/*.zip
 
+      # The hashes become an output of the job, which nothing on this machine can
+      # change after this step. The jobs that publish compare the ZIPs with them. A
+      # ZIP's .sha256 can't show this, because it is uploaded together with the ZIP.
       - name: Verify archived files and write checksums
+        id: checked
+        env:
+          PROGRAM_HASHES: ${{ steps.release-build.outputs.program_hashes }}
         shell: bash
         run: |
           cd assets
+          zip_hash() {
+            if [[ "$RUNNER_OS" == Windows ]]; then sha256sum -b "$1"; else shasum -a 256 "$1"; fi
+          }
+          checked=
           if [[ "$RUNNER_OS" != macOS ]]; then
             signing=(bash ../scripts/release/peer-signing.sh "$PEER_MODE" "$PEER_TRAILER")
           fi
           for archive in *.zip; do
+            # Taken before anything is unpacked, because its program is started below.
+            opened=$(zip_hash "$archive")
             in_app=no
             wrapper=$(mktemp -d "$RUNNER_TEMP/cerebellum-release.XXXXXX")
             if [[ "$RUNNER_OS" == Windows ]]; then
@@ -767,6 +789,14 @@ jobs:
                   # checked and started below where it lies.
                   in_app=yes
                   image=$(bash ../scripts/release/check-macos-app.sh "$wrapper" "$binary" "$MACOS_TEAM" "$mail_events")
+                  # Signing the native host changed that program in the build folder, so
+                  # look only at this one before comparing the app's program with it.
+                  built=$(shasum -a 256 < "$RELEASE_BINARIES/$binary")
+                  if [[ $'\n'$PROGRAM_HASHES$'\n' != *$'\n'"${built%% *}  $binary"$'\n'* ]]; then
+                    echo "::error::$binary in the build folder isn't the program that was built"
+                    exit 1
+                  fi
+                  bash ../scripts/release/compare-app-program.sh "$RELEASE_BINARIES/$binary" "$image"
                 elif [[ "$SIGN_MACOS" == true ]]; then
                   # Exactly the entitlements the signing step used for this binary, and an Info.plist only where it may have one.
                   checks=$(bash ../scripts/release/signing-inputs.sh check-args "$mail_events" "$binary")
@@ -809,8 +839,14 @@ jobs:
             else
               shasum -a 256 "$archive" > "$archive.sha256"
             fi
+            if [[ $(zip_hash "$archive") != "$opened" ]]; then
+              echo "::error::$archive changed while it was checked"
+              exit 1
+            fi
+            checked+="${opened%% *}  $archive"$'\n'
             rm -r "$wrapper"
           done
+          printf '%s<<EOF\n%sEOF\n' "$PLATFORM" "$checked" >> "$GITHUB_OUTPUT"
 
       - name: Record the throwaway root and key list for independent rehearsal checks
         if: github.event_name == 'workflow_dispatch' && env.BRIDGE_REVIEW != ''
@@ -838,6 +874,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.signed_matrix) }}
+    outputs: *build-outputs
     env: *build-env
     steps: *build-steps
 
@@ -861,6 +898,8 @@ jobs:
           RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
           HOST_VERSION: ${{ needs.verify.outputs.host_version }}
           OPEN_PLATFORMS: ${{ needs.preflight.outputs.open_platforms }}
+          CHECKED_ZIPS: ${{ toJSON(needs.build.outputs) }}
+          CHECKED_SIGNED_ZIPS: ${{ toJSON(needs.build-signed.outputs) }}
         shell: bash
         run: |
           shopt -s nullglob dotglob
@@ -882,6 +921,7 @@ jobs:
               mv -- "$item" "candidate/assets/$name"
             done
           done
+          bash scripts/release/verify-assets.sh --checked-zips candidate/assets "$CHECKED_ZIPS" "$CHECKED_SIGNED_ZIPS"
           bash scripts/release/verify-assets.sh --module-page candidate/assets docs/module/cerebellum.md
           bash scripts/release/verify-assets.sh --release-manifest "$RELEASE_COMMIT" "$HOST_VERSION" "$REQUIRES_CORE" > candidate/release-manifest.json
           cp candidate/release-manifest.json candidate/assets/
@@ -967,8 +1007,10 @@ jobs:
           RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
           TEXT_FILE: ${{ steps.release-text.outputs.text-file }}
           TITLE: ${{ steps.release-text.outputs.title }}
+          CHECKED_ZIPS: ${{ toJSON(needs.build.outputs) }}
         shell: bash
         run: |
+          bash cerebellum/scripts/release/verify-assets.sh --checked-zips assets "$CHECKED_ZIPS"
           cp manifest/release-manifest.json assets/
           bash cerebellum/scripts/release/verify-assets.sh --module-page assets cerebellum/docs/module/cerebellum.md
           bash cerebellum/scripts/release/verify-assets.sh assets manifest/release-manifest.json
