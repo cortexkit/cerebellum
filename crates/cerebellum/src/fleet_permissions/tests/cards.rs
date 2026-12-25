@@ -767,6 +767,8 @@ async fn a_permission_that_cant_count_yet_allows_30_minutes() {
         desk.devices.say(|_| {});
         desk.setting.say("tap");
         desk.deliver(&signed).await.unwrap();
+        // A computer that was away from its group pauses until it has heard everything.
+        desk.caught_up().await;
         module.consent.feed(json!([]));
         module.opens_without_a_card(PORTAL).await;
         assert!(desk.local_rows().is_empty());
