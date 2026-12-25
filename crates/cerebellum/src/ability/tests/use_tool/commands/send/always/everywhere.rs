@@ -13,6 +13,8 @@ use crate::fleet_permissions::tests::signed_mail::{one, sending, Phone};
 const SENDER: &str = "from@example.net";
 const ZOE: &str = "exact:zoe@example.com";
 const HERE: &str = " on this computer";
+const STILL_COUNTS: &str =
+    "The person's lasting permission for this address was signed and still counts.";
 
 fn can_sign() -> CingulateFeatures {
     CingulateFeatures {
@@ -204,7 +206,10 @@ async fn an_answer_that_cant_count_yet_sends_this_one_email_as_after_send() {
     phone.keys_are_gone();
     let (_writer, mut outgoing) = asked.answer(record);
     let reply = receive(&mut outgoing).await.1;
-    assert_eq!(result_of(&reply), json!({"result": {"status": "sent"}}));
+    assert_eq!(
+        result_of(&reply),
+        json!({"result": {"status": "sent"}, "rule_pending": true})
+    );
     assert_eq!(sent(&fake), 1);
     assert!(rules(&f).await.is_empty() && in_force(&f).await.is_empty());
     assert!(audited(&f).await.get("rule_id").is_none());
@@ -240,6 +245,249 @@ async fn a_no_stops_an_email_whose_signed_answer_cant_count_yet() {
     release.send(()).unwrap();
     let reply = receive(&mut outgoing).await.1;
     assert_eq!(reply["outcome"], "blocked_by_rule", "{reply}");
+    writes(&fake, 0);
+}
+
+/// This computer shares something for the first time, so the records pause.
+async fn first_paired(fake: &Fake) -> (Fixture, Phone) {
+    let f = rig_with(fake);
+    f.service.report_features(Some(can_sign()));
+    let phone = Phone::first_paired_with(&f.planes.management).await;
+    (f, phone)
+}
+
+/// The id of the one signed permission, which doesn't count yet.
+async fn pending(f: &Fixture) -> String {
+    let rules = f.planes.management.email_rules.shared_rules();
+    let allows = rules.allows().await;
+    let [allow] = &allows[..] else {
+        panic!("one permission: {allows:?}");
+    };
+    assert!(allow.paused);
+    allow.id.clone()
+}
+
+/// The person can remove it on this computer, or on all of them with their phone.
+#[tokio::test]
+async fn an_email_whose_permission_is_taken_back_before_it_counts_stops() {
+    for (step, phone_removes) in [(Make, false), (Make, true), (FinalReadBack, false)] {
+        let (fake, paused, release) = pause_at_pass(step, 1);
+        let (f, phone) = first_paired(&fake).await;
+        let asked = ask(&f, TO_ZOE).await;
+        let record = signed(&asked.card, right(&phone, &asked.card));
+        let (_writer, mut outgoing) = asked.answer(record);
+        tokio::time::timeout(HANG_GUARD, paused.notified())
+            .await
+            .unwrap();
+        // Something else that comes meanwhile doesn't matter.
+        phone
+            .deliver(&phone.no(9, one("another-fonso"), Some(ZOE)).sign())
+            .await;
+        let id = pending(&f).await;
+        if phone_removes {
+            phone.remove(20, &id).await;
+        } else {
+            let removed = crate::permissions::operator_revoke_response(&f.planes, &id).await;
+            assert_eq!(removed, json!({"outcome": "revoked"}));
+        }
+        release.send(()).unwrap();
+        let reply = receive(&mut outgoing).await.1;
+        assert_eq!(reply["outcome"], "withdrawn", "{step:?}: {reply}");
+        // It doesn't count any more, so nobody is told that it does.
+        assert_eq!(reply.get("rule_pending"), None, "{reply}");
+        assert!(!reply.to_string().contains("still counts"), "{reply}");
+        writes(&fake, 0);
+    }
+}
+
+/// As for a permission that counts: nobody hears that it's gone while Mail has the email.
+#[tokio::test]
+async fn taking_it_back_while_mail_gets_the_email_is_unconfirmed() {
+    let (hooked, paused, release) = pause_before_event(Send);
+    let mut fake = Fake::sole_owner();
+    fake.before_event = hooked.before_event.clone();
+    let (f, phone) = first_paired(&fake).await;
+    let asked = ask(&f, TO_ZOE).await;
+    let record = signed(&asked.card, right(&phone, &asked.card));
+    let (_writer, mut outgoing) = asked.answer(record);
+    tokio::time::timeout(HANG_GUARD, paused.notified())
+        .await
+        .unwrap();
+    let id = pending(&f).await;
+    let removed = crate::permissions::operator_revoke_response(&f.planes, &id).await;
+    assert_eq!(removed, crate::mail_handoffs::unconfirmed_rule_removal());
+    release.send(()).unwrap();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["result"]["status"], "uncertain", "{reply}");
+}
+
+/// The email fails for a reason of its own after the person has signed.
+#[tokio::test]
+async fn an_email_that_fails_says_that_what_was_signed_still_counts() {
+    use Change::*;
+
+    let nothing_made = "No draft was created and no email was sent in Apple Mail. ";
+    let remedy = format!("{} ", crate::email_rules::AUTOMATION_PERMISSION_REMEDY);
+    let left = format!("No email was sent. {DRAFT_LEFT} ");
+    for (step, change, outcome, reason) in [
+        (ReReadAccounts, AliasMoved, "email_scope_changed", ""),
+        (ReReadAccounts, DisableAccount, "email_scope_changed", ""),
+        (ReReadAccounts, NotRunning, "mail_not_running", ""),
+        (ReReadAccounts, LostReply, "mail_failed", nothing_made),
+        (ReReadAccounts, Panic, "mail_failed", nothing_made),
+        (
+            ReReadAccounts,
+            Permission,
+            "automation_permission_required",
+            &*remedy,
+        ),
+        (ReadBack, Content, "content_mismatch", &*left),
+    ] {
+        for counts in [true, false] {
+            let case = format!("{step:?} {outcome}, counts {counts}");
+            let fake = change_at_pass(step, 1, change);
+            let (f, phone) = if counts {
+                paired(&fake).await
+            } else {
+                first_paired(&fake).await
+            };
+            if counts && step == ReadBack {
+                // The reply says that it was saved, as for a rule.
+                continue;
+            }
+            let asked = ask(&f, TO_ZOE).await;
+            let record = signed(&asked.card, right(&phone, &asked.card));
+            let (_writer, mut outgoing) = asked.answer(record);
+            let reply = receive(&mut outgoing).await.1;
+            assert_eq!(reply["outcome"], outcome, "{case}: {reply}");
+            assert_eq!(
+                reply["message"],
+                format!("{reason}{STILL_COUNTS}"),
+                "{case}: {reply}"
+            );
+            assert_eq!(reply.get("cause").is_some(), step == ReadBack, "{case}");
+            if counts {
+                assert_eq!(in_force(&f).await.len(), 1, "{case}");
+            } else {
+                pending(&f).await;
+            }
+            assert!(rules(&f).await.is_empty(), "{case}");
+            assert_eq!(sent(&fake), 0, "{case}");
+            let reviews = f.planes.management.email_rules.open_review_count();
+            assert_eq!(reviews.await, 0, "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_email_that_was_forbidden_meanwhile_says_that_the_permission_stays() {
+    let (fake, paused, release) = pause_at_pass(ReReadAccounts, 1);
+    let (f, phone) = paired(&fake).await;
+    let asked = ask(&f, TO_ZOE).await;
+    let record = signed(&asked.card, right(&phone, &asked.card));
+    let (_writer, mut outgoing) = asked.answer(record);
+    tokio::time::timeout(HANG_GUARD, paused.notified())
+        .await
+        .unwrap();
+    phone
+        .deliver(&phone.no(9, one(AGENT), Some(ZOE)).sign())
+        .await;
+    release.send(()).unwrap();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(
+        reply,
+        json!({"outcome": "blocked_by_rule", "message": STILL_COUNTS})
+    );
+    assert_eq!(in_force(&f).await.len(), 1);
+}
+
+/// Mail has to be restarted before it makes another email, and Alfonso doesn't do it.
+#[tokio::test]
+async fn an_email_that_needs_a_restart_says_that_what_was_signed_still_counts() {
+    let fake = Fake::sole_owner();
+    fake.blocks(&[20, 48]);
+    let (f, phone) = paired(&fake).await;
+    let asked = ask(&f, TO_ZOE).await;
+    let record = signed(&asked.card, right(&phone, &asked.card));
+    let (_writer, mut outgoing) = asked.answer(record);
+    let reply = receive(&mut outgoing).await.1;
+    let mut expected = super::super::restart::restart_needed();
+    let what_to_do = expected["message"].as_str().unwrap();
+    expected["message"] = json!(format!("{what_to_do} {STILL_COUNTS}"));
+    assert_eq!(reply, expected);
+    assert_eq!(in_force(&f).await.len(), 1);
+}
+
+/// Nothing was saved then, and the reply says so as for a rule.
+#[tokio::test]
+async fn a_wrong_container_never_still_counts() {
+    let fake = change_at_pass(ReReadAccounts, 1, Change::NotRunning);
+    let (f, phone) = paired(&fake).await;
+    let asked = ask(&f, TO_ZOE).await;
+    answered_before(&f);
+    let wrong = phone.permission(77, vec![sending(AGENT, SENDER, "domain:example.com")]);
+    let record = signed(&asked.card, phone.enclosed(&[wrong]));
+    let (_writer, mut outgoing) = asked.answer(record);
+    assert_eq!(
+        receive(&mut outgoing).await.1,
+        json!({"outcome": "rule_not_saved", "cause": "mail_not_running",
+            "message": "Not sent. The rule couldn't be saved."})
+    );
+    assert!(in_force(&f).await.is_empty());
+}
+
+/// The records pause, so not even a rule of this computer lets an email go.
+async fn paused_with_a_card(fake: &Fake) -> (Fixture, Phone, Asked) {
+    let (f, phone) = first_paired(fake).await;
+    let other = phone.no(9, one("another-fonso"), Some(ZOE));
+    phone.deliver(&other.sign()).await;
+    let asked = ask(&f, TO_ZOE).await;
+    let label = asked.card["options"][1]["label"].as_str().unwrap();
+    assert!(label.ends_with(HERE), "{label}");
+    (f, phone, asked)
+}
+
+#[tokio::test]
+async fn a_rule_of_this_computer_that_is_saved_during_a_pause_still_sends_this_email() {
+    let fake = Fake::sole_owner();
+    let (f, phone, asked) = paused_with_a_card(&fake).await;
+    let record = always(&asked.card, "phone.json");
+    let (_writer, mut outgoing) = asked.answer(record);
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(
+        result_of(&reply),
+        json!({"result": {"status": "sent"}, "rule_saved": true})
+    );
+    assert_eq!(sent(&fake), 1);
+    let saved = rules(&f).await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(audited(&f).await["rule_id"], saved[0].rule_id);
+    assert_eq!(f.planes.management.email_rules.open_review_count().await, 0);
+
+    // The next email asks until the pause ends.
+    f.service.report_features(None);
+    let next = wire_call(&f, command("send", TO_ZOE, "", Some("next"))).await;
+    assert_eq!(next.1["outcome"], "consent_unavailable", "{}", next.1);
+    phone.caught_up().await;
+    sends_without_a_card(&f, &fake, "after").await;
+}
+
+/// It relies on the rule all the same.
+#[tokio::test]
+async fn a_rule_that_is_removed_during_a_pause_stops_the_email_that_came_with_it() {
+    let (fake, paused, release) = pause_at_pass(Make, 1);
+    let (f, _phone, asked) = paused_with_a_card(&fake).await;
+    let record = always(&asked.card, "phone.json");
+    let (_writer, mut outgoing) = asked.answer(record);
+    tokio::time::timeout(HANG_GUARD, paused.notified())
+        .await
+        .unwrap();
+    let rule = rules(&f).await.remove(0).rule_id;
+    let store = &f.planes.management.email_rules;
+    assert!(store.revoke(&rule).await.unwrap());
+    release.send(()).unwrap();
+    let reply = receive(&mut outgoing).await.1;
+    assert_eq!(reply["outcome"], "withdrawn", "{reply}");
     writes(&fake, 0);
 }
 

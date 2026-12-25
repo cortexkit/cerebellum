@@ -1,5 +1,6 @@
 {
   "reply": {
+    "message": "This computer doesn't know the device yet that you confirmed with. Try again in a moment.",
     "outcome": "signer_unknown",
     "retryable": true
   },

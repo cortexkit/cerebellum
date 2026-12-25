@@ -15,8 +15,9 @@ jobs:
     defaults:
       run:
         shell: pwsh
-    # Leave room for the final case checks. On Arm, passing tests alone can take 75 minutes.
-    timeout-minutes: 95
+    # The same tests without the keys run in tests.yml (`Test (windows-…)`), beside this job.
+    # On Arm the ones here take 40 minutes, and everything else another 25.
+    timeout-minutes: 85
     strategy: &windows-targets
       fail-fast: false
       matrix:
@@ -93,14 +94,6 @@ jobs:
           }
           Write-Host "Chrome's first start took $([int]$started.Elapsed.TotalMilliseconds) ms (exit $($warm.ExitCode))"
           Remove-Item -LiteralPath $warmProfile -Recurse -Force -ErrorAction SilentlyContinue
-
-      - name: Key unbound workspace tests
-        env:
-          EXPECT_CHROME_TOOL_ADMISSION: disabled
-        run: |
-          $env:CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION = $null
-          ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace') | Tee-Object (Join-Path $env:RUNNER_TEMP 'unbound.log')
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Key unbound workspace clippy
         run: |
@@ -206,14 +199,14 @@ jobs:
             if ($expected[$phase] -ccontains $case) { throw "Duplicate case: $line" }
             $expected[$phase] += @($case)
           }
-          foreach ($phase in (@('unbound', 'bound', 'real') + @($launchTargets.Keys))) {
+          foreach ($phase in (@('bound', 'real') + @($launchTargets.Keys))) {
             if (-not $expected[$phase]) { throw "No $phase cases in the checked-in file" }
           }
           if ($expected.lifecycle.Count -ne 6) { throw 'Expected six launch-attempt lifecycle cases' }
           $report = Join-Path $env:RUNNER_TEMP 'windows-executed-cases.txt'
           New-Item -ItemType File -Path $report | Out-Null
-          # The native Windows test matrix in tests.yml checks the desk phases.
-          foreach ($phase in (@('unbound', 'bound', 'lifecycle', 'real', 'headful') + @($launchTargets.Keys))) {
+          # The native Windows test matrix in tests.yml checks the desk phases and `unbound`.
+          foreach ($phase in (@('bound', 'lifecycle', 'real', 'headful') + @($launchTargets.Keys))) {
             if (-not $expected.ContainsKey($phase)) { continue }
             $log = Join-Path $env:RUNNER_TEMP "$phase.log"
             if ($phase -eq 'lifecycle') {

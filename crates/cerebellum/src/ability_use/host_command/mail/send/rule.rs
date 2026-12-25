@@ -16,7 +16,14 @@
 //! ([`BeforeMake`]). The task of the call saves the rule meanwhile ([`Save`]).
 //!
 //! If the person's device signed the answer for all of their computers, that permission
-//! takes the place of the rule, and no rule is written. Everything else is the same.
+//! takes the place of the rule, and no rule is written. Everything else is the same, with
+//! one difference: a rule that isn't saved doesn't exist, but what the device signed counts
+//! whatever becomes of this email. So a call that can't send the email still takes the
+//! permission in, and its reply doesn't say that it wasn't saved.
+//!
+//! While the rule or the permission can't count yet, for example because the shared
+//! permissions pause, the answer itself lets this one email go. It's tied to the rule or
+//! the permission, so whatever ends that stops the email here as well.
 
 use std::sync::Arc;
 
@@ -27,6 +34,7 @@ use tokio::{
 };
 
 use crate::{
+    agent_grants::shared_rows::row_id,
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
@@ -139,11 +147,53 @@ pub(super) struct Signed {
     pub(super) choice: Option<MailChoice>,
 }
 
+impl Signed {
+    /// The id of the permission on the Permissions page.
+    fn permission(&self) -> Option<String> {
+        let [container] = &self.containers[..] else {
+            return None;
+        };
+        Some(row_id(container["grant_id"].as_str()?, 0))
+    }
+}
+
+/// How a reason reads when the answer left no permission behind.
+type WithoutOne = fn(Refusal) -> Refusal;
+
+impl Answer {
+    /// The email can't be sent, for this reason. A permission that the person's device
+    /// signed counts all the same, so it's taken in now and the reply can say so.
+    pub(super) async fn without_the_email(
+        self,
+        context: &Context,
+        services: &Services,
+        why: Refusal,
+        without_one: WithoutOne,
+    ) -> Refusal {
+        let Some(signed) = self.signed else {
+            return without_one(why);
+        };
+        let grants = services.management.agent_grants();
+        let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
+        if Box::pin(taken).await == EnclosedMail::Refused {
+            return without_one(why);
+        }
+        context.terminal.rule_save.signed();
+        let _ = self.applied.send(());
+        why
+    }
+}
+
+/// The reason says nothing about the permission, so it's the same with or without one.
+pub(super) fn as_it_is(why: Refusal) -> Refusal {
+    why
+}
+
 /// Mail's own refusal names why the rule wasn't saved, but the outcome is that
 /// it wasn't. Not so for a call without time or a Mail that has to be restarted:
 /// both say what to do, whether or not a rule was to be saved.
 fn not_saved(why: Refusal) -> Refusal {
-    if matches!(why.code, "expired" | RESTART_NEEDED) {
+    if says_what_to_do(&why) {
         return why;
     }
     Refusal {
@@ -152,20 +202,32 @@ fn not_saved(why: Refusal) -> Refusal {
     }
 }
 
+fn says_what_to_do(why: &Refusal) -> bool {
+    matches!(why.code, "expired" | RESTART_NEEDED)
+}
+
+/// What Mail said when it was asked for its accounts once more.
+type Read = Result<Vec<Account>, Refusal>;
+
 /// What the thread that makes the message does before it makes one.
 pub(super) struct BeforeMake {
-    accounts: oneshot::Sender<Vec<Account>>,
+    accounts: oneshot::Sender<Read>,
     saved: oneshot::Receiver<()>,
 }
 
 impl BeforeMake {
     /// Read Mail's accounts once more and wait until the rule is saved.
     pub(super) fn wait<A: Adapter, K: Kind>(self, work: &mut Work<A, K>) -> Result<(), Refusal> {
-        let accounts = work.reread_accounts().map_err(not_saved)?;
-        // Now and not after the save: no rule may be saved for an email that
-        // can't be made.
-        work.check_can_make()?;
-        work.check_time_for_make()?;
+        let accounts = match work.reread_accounts() {
+            Err(why) if says_what_to_do(&why) => return Err(why),
+            read => read,
+        };
+        if accounts.is_ok() {
+            // Now and not after the save: no rule may be saved for an email that
+            // can't be made.
+            work.check_can_make()?;
+            work.check_time_for_make()?;
+        }
         let _ = self.accounts.send(accounts);
         // `Save::run` has the reason when it isn't.
         self.saved
@@ -178,7 +240,7 @@ impl BeforeMake {
 pub(super) struct Save {
     sender: Sender,
     recipients: Vec<String>,
-    accounts: oneshot::Receiver<Vec<Account>>,
+    accounts: oneshot::Receiver<Read>,
     saved: oneshot::Sender<()>,
     answer: Answer,
 }
@@ -212,7 +274,7 @@ pub(super) fn steps(recipients: &[String], sender: &Sender, answer: Answer) -> (
 }
 
 impl Save {
-    /// On success `evaluation` relies on the rule, and the other thread goes on
+    /// On success `evaluation` relies on the rule, if rules count now, and the other thread goes on
     /// to make the message. A rule that is only saved after `cutoff` would come
     /// too late for that.
     pub(super) async fn run(
@@ -222,22 +284,38 @@ impl Save {
         evaluation: &mut Evaluation,
         cutoff: Instant,
     ) -> Saved {
-        let Ok(accounts) = self.accounts.await else {
-            return Saved::NotReached(self.answer);
+        let Self {
+            sender,
+            recipients,
+            accounts,
+            saved: may_make,
+            answer,
+        } = self;
+        let Ok(accounts) = accounts.await else {
+            return Saved::NotReached(answer);
         };
         let scope = SendScope {
             agent_id: &services.agent,
-            mail_account_id: &self.sender.account_id,
-            sender: &self.sender.address,
-            recipients: &self.recipients,
+            mail_account_id: &sender.account_id,
+            sender: &sender.address,
+            recipients: &recipients,
         };
-        if let Err(refusal) = check_accounts(&self.sender, &accounts) {
-            return Saved::Refused(refusal);
+        let mut checked = accounts
+            .and_then(|accounts| check_accounts(&sender, &accounts))
+            .map_err(|why| (why, not_saved as WithoutOne));
+        if let (Ok(()), Some(signed)) = (&checked, &answer.signed) {
+            checked = accept(context, services, scope, evaluation, cutoff, signed).await;
         }
-        let Answer { signed, applied } = self.answer;
+        if let Err((why, without_one)) = checked {
+            // The other thread has nothing to wait for, and it holds Mail's signatures.
+            drop(may_make);
+            let answer = answer.without_the_email(context, services, why, without_one);
+            return Saved::Refused(answer.await);
+        }
+        let Answer { signed, applied } = answer;
         let saved = match &signed {
             None => save(context, services, scope, evaluation, cutoff).await,
-            Some(signed) => take_in(context, services, scope, evaluation, cutoff, signed).await,
+            Some(signed) => take_in(context, services, evaluation, signed).await,
         };
         if let Err(refusal) = saved {
             return Saved::Refused(refusal);
@@ -249,16 +327,16 @@ impl Save {
                 return Saved::Refused(refusal);
             }
         }
-        let _ = self.saved.send(());
+        let _ = may_make.send(());
         Saved::Done
     }
 }
 
 fn check_accounts(sender: &Sender, accounts: &[Account]) -> Result<(), Refusal> {
     if !sender.may_have_rule(accounts) {
-        return Err(not_saved(Refusal::new("email_scope_changed")));
+        return Err(Refusal::new("email_scope_changed"));
     }
-    sender.check(accounts).map_err(not_saved)
+    sender.check(accounts)
 }
 
 async fn save(
@@ -302,7 +380,10 @@ async fn save(
     } else {
         "already_saved"
     };
-    rely_on(context, services, evaluation, vec![rule.id], source).await;
+    note_saved(context, services, &rule.id, source);
+    if rule.counts {
+        rely_on(services, evaluation, vec![rule.id]).await;
+    }
     Ok(())
 }
 
@@ -315,18 +396,13 @@ fn why_not(why: NotSaved, refused: Option<Refusal>) -> Refusal {
     }
 }
 
-/// From here on the email needs one of these permissions and no longer the card.
-async fn rely_on(
-    context: &Context,
-    services: &Services,
-    evaluation: &mut Evaluation,
-    permissions: Vec<String>,
-    source: &'static str,
-) {
+fn note_saved(context: &Context, services: &Services, id: &str, source: &'static str) {
     context.terminal.rule_save.saved();
-    if let Some(first) = permissions.first() {
-        let _ = services.card.rule.set((first.clone(), source));
-    }
+    let _ = services.card.rule.set((id.to_owned(), source));
+}
+
+/// From here on the email needs one of these permissions and no longer the card.
+async fn rely_on(services: &Services, evaluation: &mut Evaluation, permissions: Vec<String>) {
     let answered = std::mem::replace(&mut evaluation.path, Path::Covered(permissions));
     if let Path::Review(review) = answered {
         services.management.email_rules.remove_review(&review).await;
@@ -341,20 +417,19 @@ fn still_live(context: &Context, cutoff: Instant) -> Result<(), Refusal> {
         .and_then(|()| check_cutoff(cutoff))
 }
 
-/// Take in what the person's device signed, in place of saving a rule.
-///
-/// If it's the right permission but can't count yet, this email goes as after "Send": the
-/// person has read it and approved it. `evaluation` then keeps the answered review.
-async fn take_in(
+/// The checks before a signed permission is taken in, the same as before a save. The review
+/// is answered then. A refusal comes with its form for an answer without a permission.
+async fn accept(
     context: &Arc<Context>,
     services: &Services,
     scope: SendScope<'_>,
     evaluation: &mut Evaluation,
     cutoff: Instant,
     signed: &Signed,
-) -> Result<(), Refusal> {
+) -> Result<(), (Refusal, WithoutOne)> {
     let rule_save = &context.terminal.rule_save;
-    let (rules, current_self) = services.lock_rules(context, cutoff).await?;
+    let locked = services.lock_rules(context, cutoff).await;
+    let (rules, current_self) = locked.map_err(|why| (why, as_it_is as WithoutOne))?;
     let mut refused = None;
     let grants = services.management.agent_grants();
     let accepted = Store::accept_signed_from_card(
@@ -363,6 +438,7 @@ async fn take_in(
         evaluation,
         current_self.as_ref(),
         &grants.revoke_drain,
+        signed.permission(),
         || {
             // Before the check, as in `save`.
             rule_save.begin();
@@ -370,16 +446,38 @@ async fn take_in(
             refused.is_none()
         },
     );
-    if let Err(why) = accepted {
+    accepted.map_err(|why| {
         rule_save.failed();
-        return Err(why_not(why, refused));
-    }
+        if why == NotSaved::Failed {
+            // The rules of this computer can't be read. What was signed isn't one of them.
+            let unsaved: WithoutOne = |_| Refusal::new("rule_not_saved");
+            return (Refusal::new("rules_unavailable"), unsaved);
+        }
+        (why_not(why, refused), as_it_is)
+    })
+}
+
+/// Take in what the person's device signed, in place of saving a rule.
+///
+/// If it's the right permission but can't count yet, this email goes as after "Send": the
+/// person has read it and approved it. `evaluation` then keeps the answered review.
+async fn take_in(
+    context: &Context,
+    services: &Services,
+    evaluation: &mut Evaluation,
+    signed: &Signed,
+) -> Result<(), Refusal> {
+    let rule_save = &context.terminal.rule_save;
+    let grants = services.management.agent_grants();
     let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
     match Box::pin(taken).await {
         EnclosedMail::InForce(ids) => {
-            rely_on(context, services, evaluation, ids, "card_answer").await;
+            if let Some(first) = ids.first() {
+                note_saved(context, services, first, "card_answer");
+            }
+            rely_on(services, evaluation, ids).await;
         }
-        EnclosedMail::Later => rule_save.failed(),
+        EnclosedMail::Later => rule_save.pending(),
         EnclosedMail::Refused => {
             rule_save.failed();
             return Err(Refusal::new("rule_not_saved"));

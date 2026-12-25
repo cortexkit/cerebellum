@@ -1,5 +1,6 @@
 {
   "reply": {
+    "message": "This isn't what you signed any more. Read it again and confirm it once more.",
     "outcome": "grant_changed"
   },
   "request": {

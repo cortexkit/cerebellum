@@ -672,6 +672,7 @@ async fn input_inner(
                 state
                     .claims
                     .insert(opened.tab.clone(), Arc::new(context.route));
+                state.opened.insert(opened.tab.clone());
                 // Chrome's _blank links are openerless by default. Opening a
                 // blank without an opener also lets the guarded first load run
                 // when Chrome cannot yet install a document observer.
@@ -1128,32 +1129,22 @@ async fn input_inner(
             Err(reply) if !dispatched && reply["input_dispatched"] == false => {
                 failed = Some(reply);
             }
-            // The extension ends a plan by checking the observer that saw its
-            // start. A page that was replaced no longer has that observer, so
-            // a click or key that loads another page before the plan ends is
-            // refused here although it was sent.
-            Err(reply)
-                if sends_click_or_key
-                    && reply["reason"] == "observer_unavailable"
-                    && reply["input_dispatched"] == true =>
-            {
-                attempt.looked_since = Some(tokio::time::Instant::now());
-                let landed = Box::pin(landing::replaced(
-                    context,
-                    tab,
-                    current,
-                    &frame.frame_id,
-                    landing::Seen::Nothing,
-                ))
-                .await;
-                if landed.is_none() {
-                    return Err(prior_input(reply, dispatched));
-                }
-                replaced_during_plan = landed;
-                dispatched = true;
-                break;
-            }
             Err(mut reply) => {
+                if sends_click_or_key && landing::can_follow_a_replaced_page(&reply) {
+                    attempt.looked_since = Some(tokio::time::Instant::now());
+                    replaced_during_plan = Box::pin(landing::replaced(
+                        context,
+                        tab,
+                        current,
+                        &frame.frame_id,
+                        landing::Seen::Nothing,
+                    ))
+                    .await;
+                    if replaced_during_plan.is_some() {
+                        dispatched = true;
+                        break;
+                    }
+                }
                 if clears
                     && reply["reason"] == "type_clear_not_ready"
                     && reply["input_dispatched"] == false

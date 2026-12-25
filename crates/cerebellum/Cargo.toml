@@ -115,7 +115,7 @@ cerebellum-windows = { path = "../cerebellum-windows" }
 cortexkit-doctor = "=0.6.0"
 
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.1"
 
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }
@@ -153,7 +153,7 @@ cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-suppo
 rustix = { version = "1.1.4", features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.1"
 cerebellum-windows = { path = "../cerebellum-windows", features = ["picture-text-fixture", "spawn-test-fixtures"] }
 cortexkit-lease = { version = "=0.1.14", features = ["test-support"] }
 

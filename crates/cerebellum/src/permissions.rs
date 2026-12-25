@@ -200,14 +200,17 @@ pub(crate) async fn handle(
         // its device check, so this direct revoke counts as device-checked
         // only while Approvals advertises that capability. When it doesn't,
         // or its capabilities can't be read, the revoke keeps a "Don't allow"
-        // rule and replies check_required. Only an email rule depends on the
-        // check, so the catalog is read only for a rule id. The capability is
+        // rule and replies check_required. Only an email rule, and a "Don't
+        // allow" that has come to count on this computer alone, depend on the
+        // check, so the catalog is read only for these. The capability is
         // read when the revoke arrives, not when Approvals sent it: if
         // Approvals is replaced by a build that advertises it while an older
         // process's revoke is still in flight, that revoke is trusted as
         // checked. Both processes are Approvals under the same daemon-stamped
         // identity, so this narrow window is accepted.
-        let check = if email_rules::is_rule_id(id)
+        let grants = planes.management.agent_grants();
+        let needs_check = email_rules::is_rule_id(id) || grants.is_no_of_this_computer(id).await;
+        let check = if needs_check
             && planes
                 .consent
                 .peer_features()
@@ -324,7 +327,9 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let allows = mail.allows.iter();
     let allows = allows.filter(|allow| agent.is_none_or(|agent| allow.agent_id == agent));
     grants.extend(allows.map(|allow| describe_listed_allow(allow, &mail)));
-    let denies: Vec<_> = mail.denies.iter().filter(belongs).collect();
+    let denies = mail.denies.iter().filter(belongs);
+    // One that counts here alone is removed here and needs no signature.
+    let (here_alone, denies): (Vec<_>, Vec<_>) = denies.partition(|deny| deny.here_alone);
     let mut waiting = store.waiting_rows();
     waiting.retain(|row| agent.is_none_or(|agent| agent == row.agent_id()));
     let nothing_to_sign = denies.is_empty() && waiting.is_empty();
@@ -337,8 +342,13 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     } else {
         Vec::new()
     };
-    let all_shown = shown.len() == denies.len();
+    let mut all_shown = shown.len() == denies.len();
     grants.extend(shown);
+    for deny in here_alone {
+        let row = describe_shared_deny(deny);
+        all_shown &= row.is_some();
+        grants.extend(row);
+    }
     let shared = store.shared_rows();
     grants.extend(
         shared
@@ -346,9 +356,10 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
             .filter(|row| agent.is_none_or(|agent| agent == row.agent_id()))
             .map(describe_shared),
     );
+    // One that has begun to count since stands above.
+    waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
+    all_shown &= can_sign || waiting.is_empty();
     if can_sign {
-        // One that has begun to count since stands above.
-        waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
         grants.extend(waiting.iter().map(describe_waiting));
     }
     #[cfg(takeover_timed_approval_reviewed)]
@@ -357,7 +368,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let mut listed = json!({"grants": grants});
     if store.fleet.list_is_incomplete() || !all_shown {
         // Something is missing here: rows that can't be read or may not have come yet,
-        // or a "Don't allow" that counts and can't be shown.
+        // or one that can't be shown: a "Don't allow", or a permission that waits.
         listed["incomplete"] = json!(true);
     }
     Ok(listed)
@@ -451,8 +462,9 @@ pub(crate) fn describe_listed_allow(allow: &SharedAllow, mail: &Listed) -> Value
 }
 
 /// One that was said on this computer is listed before anybody has signed it. Until then
-/// its record can't be read, and nobody can lift it. `None` when it can't be read when it
-/// was said.
+/// its record can't be read, and nobody can lift it. One that counts on this computer alone
+/// names no record, because it's removed like a rule of this computer. `None` when it can't
+/// be read when it was said.
 pub(crate) fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
     let to = deny
         .recipients()
@@ -466,15 +478,17 @@ pub(crate) fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
         "scope": "email_send",
         "scope_label": format!("Block email{to} with Apple Mail, from any account"),
         "granted_at_ms": deny.denied_at_ms?,
+    });
+    if !deny.here_alone {
         // `deny_id` stands in the place of a permission's id, so that nobody can
         // name it in an ordinary removal.
-        "fleet": {
+        described["fleet"] = json!({
             "deny_id": deny.deny_id,
             "record_digest": deny.record_digest,
             "row_key": deny.row_key(),
             "computers": deny.computers(),
-        },
-    });
+        });
+    }
     if let DenyHolder::Agent { agent_id } = deny.holder() {
         described["agent_id"] = json!(agent_id);
     }
@@ -581,7 +595,7 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
 }
 
 /// Revoke one listed row. `check` says whether the person passed the device
-/// check; only email Block rules depend on it.
+/// check; only a "Don't allow" for emails that this computer can remove depends on it.
 pub(crate) async fn revoke(
     planes: &Planes,
     id: &str,
@@ -608,19 +622,13 @@ pub(crate) async fn revoke(
             Problem::SendOutstanding => StoreError::HandoffOutstanding,
             problem => StoreError::Shared(problem),
         };
-        let website = store
-            .remove_shared_here(|row| row.id() == id)
-            .await
-            .map_err(unconfirmed)?;
-        if website.count != 0 {
-            return Ok((RevokeOutcome::Revoked, website.stopping));
+        let no = store.remove_no_of_this_computer(id, check).await;
+        if let Some(removal) = no.map_err(unconfirmed)? {
+            return Ok((rule_outcome(removal, requested_at_ms), false));
         }
-        let mail = store
-            .remove_shared_mail_here(id)
-            .await
-            .map_err(unconfirmed)?;
-        if mail.count != 0 {
-            return Ok((RevokeOutcome::Revoked, false));
+        let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
+        if removed.count != 0 {
+            return Ok((RevokeOutcome::Revoked, removed.stopping));
         }
         let absent = planes.management.email_rules.shared_absent(id).await;
         let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;

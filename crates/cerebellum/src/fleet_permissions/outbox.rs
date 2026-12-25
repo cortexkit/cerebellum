@@ -2,10 +2,10 @@
 //! everything over.
 //!
 //! On an ordinary day this waits without a timer. A record that came or a
-//! removal wakes it. It tries again after a while only when a call failed, and
-//! after a restore it asks every minute until every removal was delivered. A record
-//! whose signer isn't known yet needs nothing here: every record is looked at again
-//! when the key book changes.
+//! removal wakes it. It tries again after a while only when a call or a save failed, and
+//! after a restore it asks until every removal was delivered, whenever a minute has
+//! passed without a delivery. A record whose signer isn't known yet needs nothing here:
+//! every record is looked at again when the key book changes.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -19,6 +19,9 @@ use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
+/// The longest wait while something that takes away couldn't be saved: what the person
+/// removed or refused still counts here.
+const LAST_SAVE_RETRY: Duration = Duration::from_secs(60);
 /// While the shared permissions are paused, the Fonsos ask for each of them.
 const PAUSED_RETRY: Duration = Duration::from_secs(60);
 
@@ -42,7 +45,17 @@ pub(super) enum Rest {
     UntilWoken,
     /// A call failed. The waits grow.
     Retry,
+    /// Something couldn't be saved. The waits grow as well, but only up to a minute.
+    RetrySave,
     For(Duration),
+}
+
+/// What became of a record that was handed over for a signature.
+enum Handed {
+    TakenOver,
+    /// Nobody will ever sign it, so it counts on this computer alone.
+    NeverSigned,
+    NotYet,
 }
 
 /// Stops the work when the module ends.
@@ -70,8 +83,11 @@ impl AgentGrants {
         loop {
             let rest = self.clear_fleet_outbox(due).await;
             let wait = match rest {
-                Rest::Retry => {
-                    let wait = retry;
+                Rest::Retry | Rest::RetrySave => {
+                    let wait = match rest {
+                        Rest::RetrySave => retry.min(LAST_SAVE_RETRY),
+                        _ => retry,
+                    };
                     retry = (retry * 2).min(LAST_RETRY);
                     Some(wait)
                 }
@@ -95,22 +111,29 @@ impl AgentGrants {
     /// because the time for one of them may have come.
     pub(super) async fn clear_fleet_outbox(&self, due: bool) -> Rest {
         let mut failed = false;
+        let mut unsaved = false;
+        for container in self.fleet.unsaved() {
+            unsaved |= matches!(
+                self.take_in(&container, None, false).await,
+                Err(Problem::NotSaved)
+            );
+        }
         if due || self.fleet_todo().await.is_some_and(|todo| todo.look_again) {
             match self.look_at_shared_again().await {
                 Ok(()) => {}
                 // A computer without a group has nothing to tell anybody.
                 Err(Problem::Refused(_) | Problem::Unusable(_)) => return Rest::UntilWoken,
-                Err(_) => failed = true,
+                Err(_) => unsaved = true,
             }
         }
         let Some(todo) = self.fleet_todo().await else {
-            return if failed {
-                Rest::Retry
+            return if unsaved {
+                Rest::RetrySave
             } else {
                 Rest::UntilWoken
             };
         };
-        failed |= todo.look_again;
+        unsaved |= todo.look_again;
 
         // "Applied" and "removed" tell the person that something no longer happens
         // here. That isn't so yet while an email that it stops is being handed to
@@ -127,22 +150,26 @@ impl AgentGrants {
             }
         }
         let mut signed = Vec::new();
+        let mut never_signed = Vec::new();
         for own in todo.own {
-            if self.hand_over(&own).await {
-                signed.push(own.id);
-            } else {
-                failed = true;
+            match self.hand_over(&own).await {
+                Handed::TakenOver => signed.push(own.id),
+                Handed::NeverSigned => never_signed.push(own.id),
+                Handed::NotYet => failed = true,
             }
         }
-        if !(taken.is_empty() && signed.is_empty()) {
-            failed |= self.note_taken_over(&taken, &signed).await.is_err();
+        if !(taken.is_empty() && signed.is_empty() && never_signed.is_empty()) {
+            let noted = self.note_taken_over(&taken, &signed, &never_signed).await;
+            failed |= noted.is_err();
         }
         if let Some(group) = todo.paused_in.as_ref() {
             if self.fleet.may_ask_for_all() {
                 self.fleet.ask_for_all(group).await;
             }
         }
-        if failed {
+        if unsaved {
+            Rest::RetrySave
+        } else if failed {
             Rest::Retry
         } else if todo.paused_in.is_some() {
             Rest::For(PAUSED_RETRY)
@@ -166,7 +193,7 @@ impl AgentGrants {
                 return None;
             }
             if !records.opened {
-                // Without a file there is nothing to do. If its mark says that there was
+                // Without a file there is nothing to do. If something says that there was
                 // one, the message that names the group of this computer comes first.
                 return (records.saved.is_some() || records.look_again).then(|| Todo {
                     look_again: true,
@@ -220,17 +247,16 @@ impl AgentGrants {
         self.fleet.ask(carrier::REPORT, params).await
     }
 
-    /// Whether this record needn't be handed over again.
-    async fn hand_over(&self, own: &RecordToSign) -> bool {
+    async fn hand_over(&self, own: &RecordToSign) -> Handed {
         let Ok(record) = serde_json::from_slice::<Value>(&own.record) else {
-            return false;
+            return Handed::NotYet;
         };
         let mut params = json!({"record": record});
         let method = match own.kind {
             OwnKind::Deny => {
                 // The record names what it forbids only by a digest.
                 let Some(payload) = &own.payload else {
-                    return false;
+                    return Handed::NotYet;
                 };
                 params["payload_b64url"] = json!(URL_SAFE_NO_PAD.encode(payload));
                 carrier::SIGN_DENY
@@ -239,20 +265,30 @@ impl AgentGrants {
         };
         match self.fleet.call(method, params).await {
             // It goes on counting here, and nobody can carry it anywhere else.
-            Err(carrier::Failed::NeverSigned) => own.kind == OwnKind::Deny,
-            reply => taken_over(method, reply),
+            Err(carrier::Failed::NeverSigned) if own.kind == OwnKind::Deny => Handed::NeverSigned,
+            reply if taken_over(method, &reply) => Handed::TakenOver,
+            _ => Handed::NotYet,
         }
     }
 
-    async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
+    /// Neither what was taken over nor what is never signed is handed over again.
+    async fn note_taken_over(
+        &self,
+        answers: &[Answer],
+        signed: &[String],
+        never_signed: &[String],
+    ) -> Result<(), Problem> {
         let step = self.fleet_step(|work| {
             for answer in answers {
                 let step = work.guard.answered(&work.state, answer);
                 work.take(step);
             }
-            for id in signed {
+            for id in signed.iter().chain(never_signed) {
                 let step = work.guard.signed(&work.state, id);
                 work.take(step);
+            }
+            for id in never_signed {
+                work.is_never_signed(id);
             }
             Ok(())
         });
@@ -269,8 +305,14 @@ impl AgentGrants {
 }
 
 impl super::Fleet {
-    /// At most once a minute. The records that come as the answer wake the outbox
-    /// one by one, and none of them may start the delivery from the beginning.
+    /// Delivered removals and "Don't allow" that couldn't be saved.
+    fn unsaved(&self) -> Vec<Vec<u8>> {
+        self.records().unsaved.clone()
+    }
+
+    /// Only when a minute has passed since the last question and the last delivery. The
+    /// records that come as the answer wake the outbox one by one, and none of them may
+    /// start the delivery from the beginning.
     fn may_ask_for_all(&self) -> bool {
         let mut records = self.records();
         let may = records
@@ -297,7 +339,7 @@ impl super::Fleet {
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {
-        taken_over(method, self.call(method, params).await)
+        taken_over(method, &self.call(method, params).await)
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, carrier::Failed> {
@@ -308,8 +350,14 @@ impl super::Fleet {
     }
 }
 
-fn taken_over(method: &str, reply: Result<Value, carrier::Failed>) -> bool {
-    reply.is_ok_and(|reply| method == carrier::RESYNC || reply["queued"] == true)
+fn taken_over(method: &str, reply: &Result<Value, carrier::Failed>) -> bool {
+    let reply = reply.as_ref();
+    // An empty reply says that everything will come. Anything else isn't known to say so,
+    // and the pause must not end on it.
+    reply.is_ok_and(|reply| match method {
+        carrier::RESYNC => *reply == json!({}),
+        _ => reply["queued"] == true,
+    })
 }
 
 /// Never, and without a timer, when there is no wait.

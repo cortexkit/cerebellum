@@ -103,6 +103,29 @@ async fn a_delivery_waits_a_second_for_approvals_and_then_the_permission_waits()
     assert!(waiting(&desk).await.is_empty());
 }
 
+/// The step waits for whatever else is being done with the permissions, an email for
+/// example. The person can change the setting meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_is_old_when_the_step_begins_lets_nothing_count() {
+    for (wait, expected) in [(1, applied()), (3, waits("guard_unavailable"))] {
+        let desk = Desk::ready().await;
+        desk.setting.say("tap");
+        let container = URL_SAFE_NO_PAD.encode(tapped(1));
+        let held = desk.grants.fleet.mail().lock().await;
+        let released = async {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            drop(held);
+        };
+        let (delivered, ()) = tokio::join!(desk.grants.deliver_shared(&container), released);
+        delivered.unwrap();
+        assert_eq!(desk.answer(1), expected, "{wait} seconds");
+        assert_eq!(desk.allows(SITE, COMPOSE), wait == 1, "{wait} seconds");
+        // The next delivery asks again.
+        desk.deliver(&tapped(1)).await.unwrap();
+        assert!(desk.allows(SITE, COMPOSE), "{wait} seconds");
+    }
+}
+
 /// They count whatever that setting says, so they must not wait for Approvals.
 #[tokio::test(start_paused = true)]
 async fn nothing_but_the_delivery_of_a_permission_asks_approvals() {
@@ -243,7 +266,7 @@ async fn the_permissions_page_shows_what_waits_for_the_person_and_can_remove_it(
     // An Approvals that can't have it confirmed would show it as if it counted.
     let older = page(&desk, false);
     let listed = ask(&older, LIST, json!({})).await.1;
-    assert_eq!(listed, json!({"grants": []}));
+    assert_eq!(listed, json!({"grants": [], "incomplete": true}));
 
     let planes = page(&desk, true);
     let first = || json!({"id": row_id(1, 0)});

@@ -97,7 +97,10 @@ impl Tried {
             .guard
             .record_deliver(&work.state, &signed.container, &work.env)?;
         let rows = step.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
-        let counting = rows.filter(|row| row.grants.iter().any(|grant| grant.id == signed.id));
+        let counting = rows.filter(|row| {
+            row.grants.iter().any(|grant| grant.id == signed.id)
+                && !work.withholds(&signed.id, &row.row_key)
+        });
         if counting.count() == choice.senders().count() {
             work.take(step);
             return Ok(Self::Counts);

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { start } from "../service-worker.mjs";
-import { fakeChrome } from "./fake-chrome.mjs";
+import { deferred, fakeChrome } from "./fake-chrome.mjs";
 import { guardPolicy, press, read, release, route, turn } from "./harness.mjs";
 
 const FOCUS = "Emulation.setFocusEmulationEnabled";
@@ -274,4 +274,24 @@ test("a command the navigation guard needs is named when Chrome rejects it", asy
     assert.equal(detail.command_error.method, "Fetch.enable");
     assert.equal(detail.command_error.message, message);
   }
+});
+
+test("a hold that Chrome is slow to end delays the next plan by two seconds at most", async t => {
+  const f = await fixture(t);
+  await f.begin();
+  const answer = deferred();
+  f.chrome.debugger.detach = () => answer.promise;
+  const attaches = () => f.chrome.calls.filter(call => call[0] === "attach").length;
+  const before = attaches();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.send(f.nextId(), { type: "attach", route, command: { version: 2, action: "cdp", tab: f.record.handle, commands: [look] } });
+  await turn();
+  t.mock.timers.tick(1999);
+  await turn();
+  assert.equal(attaches(), before);
+  t.mock.timers.tick(1);
+  await turn();
+  assert.equal(attaches(), before + 1);
+  answer.resolve();
+  await turn();
 });

@@ -9,9 +9,9 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 use super::*;
 use crate::authorization::COMPOSE;
 
-const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1-pretag/key-book.json");
+const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
-const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1-pretag/cases.json");
+const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1/cases.json");
 const REMOVED_SHA256: &str = "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3";
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
@@ -217,11 +217,16 @@ async fn a_message_that_couldnt_be_saved_is_looked_at_again() {
     a_while().await;
     let unblock = super::durable::block(&desk.file());
     desk.devices.say(|book| book["fleet_id"] = Value::Null);
-    a_while().await;
+    // Long enough for the waits to have grown.
+    tokio::time::sleep(40 * MINUTE).await;
     assert!(desk.allows(SITE, COMPOSE), "nothing changes without a save");
+    let health = desk.health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert!(health[0].contains("couldn't be saved"), "{health:?}");
     unblock();
     tokio::time::sleep(MINUTE).await;
     assert!(!desk.allows(SITE, COMPOSE));
+    assert!(desk.health().is_empty());
     running.abort();
 }
 
@@ -269,6 +274,45 @@ async fn the_watch_ends_and_comes_back() {
     desk.devices.say(|_| {});
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(watches(), tried + 2);
+    running.abort();
+}
+
+/// Meanwhile this computer hears of no removal and no "Don't allow", and nothing else
+/// says so.
+#[tokio::test(start_paused = true)]
+async fn health_says_when_connected_devices_hasnt_answered_for_five_minutes() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    let mut running = runs(&desk);
+    a_while().await;
+    for start in ["while it runs", "from the start on"] {
+        if start == "from the start on" {
+            running.abort();
+            desk.devices.go_silent();
+            desk.restart();
+            running = runs(&desk);
+        }
+        desk.devices.go_silent();
+        tokio::time::sleep(4 * MINUTE).await;
+        assert!(desk.health().is_empty(), "{start}");
+        tokio::time::sleep(3 * MINUTE).await;
+        assert_eq!(
+            desk.health(),
+            ["Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or remove on your other computers. If this lasts, restart Connected Devices."],
+            "{start}"
+        );
+        desk.devices.say(|_| {});
+        tokio::time::sleep(2 * MINUTE).await;
+        assert!(desk.health().is_empty(), "{start}");
+    }
+    running.abort();
+
+    // One that shares nothing misses nothing.
+    let desk = Desk::ready().await;
+    desk.devices.go_silent();
+    let running = runs(&desk);
+    tokio::time::sleep(20 * MINUTE).await;
+    assert!(desk.health().is_empty());
     running.abort();
 }
 

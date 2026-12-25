@@ -14,6 +14,9 @@ const SAVED_UNCERTAIN: &str = "The rule was saved, but it isn't certain that the
 pub(crate) const NOT_SAVED: &str = "Not sent. The rule couldn't be saved.";
 pub(crate) const UNCONFIRMED: &str =
     "Not sent. It isn't certain that the rule was saved. Check Permissions before trying again.";
+/// Added to the reason why an email wasn't sent.
+const SIGNED: &str =
+    "The person's lasting permission for this address was signed and still counts.";
 /// The start of the refusal that says a draft may be left. The rule's own
 /// sentence replaces it.
 pub(crate) const NO_EMAIL: &str = "No email was sent. ";
@@ -28,6 +31,12 @@ enum State {
     /// The write has begun and didn't report its end.
     Unconfirmed,
     Saved,
+    /// The person's device signed the permission, but it can't count yet. The email goes by
+    /// the answer itself.
+    Pending,
+    /// The person's device signed the permission, and the email isn't sent for another
+    /// reason.
+    Signed,
 }
 
 #[derive(Default)]
@@ -52,6 +61,22 @@ impl RuleSave {
         self.set(State::Saved);
     }
 
+    pub(crate) fn pending(&self) {
+        self.set(State::Pending);
+    }
+
+    pub(crate) fn signed(&self) {
+        self.set(State::Signed);
+    }
+
+    /// The person took the permission back before it could count.
+    pub(crate) fn taken_back(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == State::Pending {
+            *state = State::None;
+        }
+    }
+
     pub(crate) fn disclose(&self, reply: &mut Value) {
         let state = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match state {
@@ -73,7 +98,22 @@ impl RuleSave {
                     reply["message"] = json!(message.trim_end());
                 }
             }
+            State::Pending => {
+                reply["rule_pending"] = json!(true);
+                add_signed(reply);
+            }
+            State::Signed => add_signed(reply),
         }
+    }
+}
+
+/// An email that wasn't sent doesn't undo what the person signed.
+fn add_signed(reply: &mut Value) {
+    let may_have_gone = reply["effect_status"] == "effect_indeterminate";
+    if reply.get("result").is_none() && !may_have_gone {
+        let reason = reply["message"].as_str().unwrap_or_default();
+        let message = format!("{reason} {SIGNED}");
+        reply["message"] = json!(message.trim_start());
     }
 }
 

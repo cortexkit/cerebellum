@@ -151,9 +151,9 @@ impl Call<'_> {
         if params.effect == Effect::Allow || unblock {
             accounts = self.confirmed(&params, unblock, &mut reader).await?;
         }
-        if params.effect == Effect::Block
-            && accounts::names_every_sender(&params.accounts, &accounts)
-        {
+        let no_from_any_account = params.effect == Effect::Block
+            && accounts::names_every_sender(&params.accounts, &accounts);
+        if no_from_any_account {
             let shared = self.forbid_everywhere(&params, &recipients);
             if let Some(reply) = Box::pin(shared).await? {
                 return Ok(reply);
@@ -180,6 +180,12 @@ impl Call<'_> {
                 email_rules::AddError::Normal(error) => Failure::from(error),
                 email_rules::AddError::SaveUnconfirmed => Failure::unconfirmed(),
             })?;
+        if no_from_any_account {
+            // Only now, so that there is no moment without either. If this fails, both stand.
+            let grants = self.planes.management.agent_grants();
+            let ended = grants.end_same_no_of_this_computer(params.agent_id, &recipients);
+            ended.await.map_err(|_| Failure::unconfirmed())?;
+        }
         Ok(json!({"result": {"rules": rules}}))
     }
 
@@ -230,8 +236,9 @@ impl Call<'_> {
     }
 
     /// Say this "Don't allow" for every account and on all of the person's computers.
-    /// `None` when that can't be done now. Then nothing was written, and it becomes a rule
-    /// of this computer.
+    /// `None` when that can't be done now, or when it has already stopped counting here
+    /// again. Then the rule that it replaces is still there, and the "Don't allow" becomes a
+    /// rule of this computer in its place.
     async fn forbid_everywhere(
         &self,
         params: &AddParams<'_>,
@@ -249,18 +256,24 @@ impl Call<'_> {
         let row = match said {
             Forbidden::NotShared => return Ok(None),
             Forbidden::Stopped => return Err(Failure::Stopped),
-            Forbidden::Everywhere(row) => row,
+            // The person's word on this page is newer than whatever ended that one.
+            Forbidden::Everywhere(None) => return Ok(None),
+            Forbidden::Everywhere(Some(row)) => row,
         };
         // Only now, so that there is no moment without either. If this fails, both stand.
         if let Some(old) = params.replaces {
-            self.remove_old(old, DenialCheck::Device).await?;
+            #[cfg(test)]
+            grants.fleet.let_happen("before a rule is replaced").await;
+            let store = &self.planes.management.email_rules;
+            let removed = store.remove_replaced(old, &row.deny_id).await;
+            if removed.map_err(Failure::after_the_save)?.is_none() {
+                return Ok(None);
+            }
         }
         if !grants.withdrawn_sends_ended().await {
             return Err(email_rules::Error::HandoffOutstanding.into());
         }
-        let row = row
-            .as_deref()
-            .and_then(crate::permissions::describe_shared_deny);
+        let row = crate::permissions::describe_shared_deny(&row);
         let row = row.ok_or_else(Failure::unconfirmed)?;
         Ok(Some(json!({"result": {"rules": [row]}})))
     }
@@ -268,11 +281,9 @@ impl Call<'_> {
     /// Remove a rule that a new one, which counts already, takes the place of.
     async fn remove_old(&self, id: &str, check: DenialCheck) -> Result<(), Failure> {
         let store = &self.planes.management.email_rules;
-        match store.revoke_checked(id, check).await {
-            Ok(_) => Ok(()),
-            Err(error @ email_rules::Error::HandoffOutstanding) => Err(error.into()),
-            Err(_) => Err(Failure::unconfirmed()),
-        }
+        let removed = store.revoke_checked(id, check).await;
+        removed.map_err(Failure::after_the_save)?;
+        Ok(())
     }
 
     async fn agent_name(&self, agent_id: &str) -> Option<String> {
@@ -338,6 +349,15 @@ enum Failure {
 impl Failure {
     fn code(code: &str) -> Self {
         Self::Reply(refusal(code))
+    }
+
+    /// The old rule couldn't be removed, but the new one counts already. So nobody may be
+    /// told that nothing happened.
+    fn after_the_save(error: email_rules::Error) -> Self {
+        match error {
+            email_rules::Error::HandoffOutstanding => error.into(),
+            _ => Self::unconfirmed(),
+        }
     }
 
     fn unconfirmed() -> Self {

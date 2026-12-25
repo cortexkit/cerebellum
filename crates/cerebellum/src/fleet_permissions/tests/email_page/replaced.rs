@@ -91,7 +91,7 @@ async fn the_rule_that_is_edited_goes_and_the_answer_can_be_repeated() {
     // A container that isn't taken in removes nothing.
     let wrong = Permission::new(7, vec![sending(CEDAR, ADA, "anyone")]).sign();
     let reply = page.save(with(&request, &wrong)).await;
-    assert_eq!(reply, json!({"outcome": "grant_changed"}));
+    assert_eq!(reply, grant_changed());
     assert_eq!(json!(desk.rules_of_this_computer().await), json!([old]));
 
     let container = signed(&page, &request).await;
@@ -231,4 +231,36 @@ async fn while_the_rules_cant_be_read_nothing_is_taken_in() {
     assert_eq!(reply, json!({"outcome": "rules_unavailable"}));
     assert_eq!(desk.files(), before);
     assert!(!desk.some_shared_one_counts().await);
+}
+
+/// A "Don't allow" that no rule of the page has said isn't edited here, also when it counts
+/// on this computer alone and when the signed permission counts already.
+#[tokio::test]
+async fn a_no_that_isnt_a_rule_of_the_page_is_an_unknown_rule() {
+    for here_alone in [false, true] {
+        let desk = Desk::ready().await;
+        let page = page_of(&desk);
+        let boss = json!({"kind": "exact", "value": BOSS});
+        let mut no = yes_to(boss, &[WORK, HOME]);
+        no["effect"] = json!("block");
+        let no = rules_in(&page.save(no).await).remove(0);
+        if here_alone {
+            desk.devices.never_signs.store(true, Ordering::SeqCst);
+            desk.outbox(false).await;
+        }
+        let denies = desk.rules.shared_rules().listed().await.denies;
+        assert_eq!(denies.len(), 1);
+        assert_eq!(denies[0].here_alone, here_alone);
+
+        let container = signed(&page, &yes_to_boss()).await;
+        let plain = with(&yes_to_boss(), &container);
+        let mut edit = plain.clone();
+        edit["replaces"] = no["id"].clone();
+        let unknown = json!({"outcome": "rule_unknown"});
+        assert_eq!(page.save(edit.clone()).await, unknown, "{here_alone}");
+        assert!(!desk.some_shared_one_counts().await);
+        assert_eq!(rules_in(&page.save(plain).await)[0]["stopped_by"], no["id"]);
+        assert_eq!(page.save(edit).await, unknown, "{here_alone}");
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Verdict::Refused);
+    }
 }

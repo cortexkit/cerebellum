@@ -73,6 +73,11 @@ async fn attach_deadline_cancels_and_a_missing_detach_closes_the_connection() {
     assert_eq!(result.terminal, Terminal::Refused);
     assert_eq!(result.reason, Some(Reason::CancelDeadline));
     assert_eq!(result.input_dispatched, Some(false));
+    assert!(bridge.connected_epoch().is_some());
+    tokio::time::advance(DETACH_PROOF_DEADLINE - CANCEL_DEADLINE).await;
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(bridge.connected_epoch(), None);
 }
 

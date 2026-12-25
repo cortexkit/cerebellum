@@ -13,12 +13,19 @@ use crate::permissions;
 use super::super::ability_access::invalid;
 use super::accounts::Reader;
 use super::params::{AddParams, CONTAINER_FIELD};
-use super::{refusal, Call, Failure};
+use super::{Call, Failure};
 
 /// Another computer is there, but this rule can't count on it.
 const STAYS_HERE: &str = "stays_here";
 /// There is no other computer.
 const THIS_COMPUTER_ONLY: &str = "this_computer_only";
+
+const CHANGED: &str =
+    "This isn't what you signed any more. Read it again and confirm it once more.";
+const SIGNER_UNKNOWN: &str =
+    "This computer doesn't know the device yet that you confirmed with. Try again in a moment.";
+const CATCHING_UP: &str =
+    "This computer is still catching up with your other computers. Try again in a moment.";
 
 fn choice(params: &AddParams<'_>, recipients: &RecipientScope) -> Option<MailChoice> {
     let accounts = params.accounts.iter();
@@ -61,7 +68,8 @@ impl Call<'_> {
 
     /// The rule that an edit replaces. The request with a signed permission can come a
     /// second time, because its answer got lost. The old rule is gone then, and nothing
-    /// is left to replace.
+    /// is left to replace. A "Don't allow" that isn't a rule of the page can never be
+    /// replaced, so it's an unknown rule also then.
     pub(super) async fn rule_to_replace(
         &self,
         params: &AddParams<'_>,
@@ -75,7 +83,8 @@ impl Call<'_> {
         };
         if let (email_rules::Error::RuleUnknown, Some(container)) = (missing, params.container) {
             let grants = self.planes.management.agent_grants();
-            if let Some(choice) = choice(params, recipients) {
+            let choice = choice(params, recipients).filter(|_| email_rules::is_rule_id(id));
+            if let Some(choice) = choice {
                 if let Ok(signed) = Signed::read(container, Some(&choice)) {
                     if grants.given_by(&signed, &choice).await.is_some() {
                         return Ok(None);
@@ -153,23 +162,20 @@ impl Call<'_> {
 
 impl From<NotTaken> for Failure {
     fn from(why: NotTaken) -> Self {
-        let again_later = |code: &str, message: Option<&str>| {
-            let mut reply = refusal(code);
-            reply["retryable"] = json!(true);
-            if let Some(message) = message {
-                reply["message"] = json!(message);
-            }
-            Self::Reply(reply)
+        let again_later = |code: &str, message: &str| {
+            Self::Reply(json!({"outcome": code, "message": message, "retryable": true}))
         };
         match why {
-            NotTaken::Changed => Self::code("grant_changed"),
+            NotTaken::Changed => {
+                Self::Reply(json!({"outcome": "grant_changed", "message": CHANGED}))
+            }
             NotTaken::Invalid => Self::Reply(invalid(CONTAINER_FIELD, "invalid_value")),
             // As for a rule of this computer.
             NotTaken::NoSuchFonso => Self::code("rules_unavailable"),
-            NotTaken::SignerUnknown => again_later("signer_unknown", None),
-            NotTaken::CatchingUp => again_later("resync_pending", None),
-            NotTaken::Full(message) => again_later("state_full", Some(message)),
-            NotTaken::StoreUnavailable(message) => again_later("store_unavailable", Some(message)),
+            NotTaken::SignerUnknown => again_later("signer_unknown", SIGNER_UNKNOWN),
+            NotTaken::CatchingUp => again_later("resync_pending", CATCHING_UP),
+            NotTaken::Full(message) => again_later("state_full", message),
+            NotTaken::StoreUnavailable(message) => again_later("store_unavailable", message),
             NotTaken::Stopped => Self::Stopped,
         }
     }

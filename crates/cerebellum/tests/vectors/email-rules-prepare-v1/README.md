@@ -69,11 +69,13 @@ removed. If they say no, nothing changes.
 
 ## Refusals
 
+Every refusal in this table except `invalid_request` has a `message` for the person.
+
 | `outcome` | What the app does |
 | --- | --- |
-| `grant_changed` | The signed permission isn't the one that the request asks for, it was taken away since, or it's too old. Prepare again and show the new `lines` |
-| `signer_unknown` | This computer can't check the signature yet. Send the same again later |
-| `resync_pending` | This computer still catches up with the others. Send the same again later |
+| `grant_changed` | The signed permission isn't the one that the request asks for, it was taken away since, or it's too old. Show `message`, then prepare again and show the new `lines` |
+| `signer_unknown` | This computer can't check the signature yet. Show `message`, and send the same again later |
+| `resync_pending` | This computer still catches up with the others. Show `message`, and send the same again later |
 | `state_full` | There is no room for another permission. Show `message` |
 | `store_unavailable` | The permission can't be saved now. Show `message`, and send the same again later |
 | `invalid_request` with `detail.field: "/container_b64url"` | The container can't be read, isn't for this computer and its group, or wasn't signed with the key that needs "Verify it's you" |

@@ -76,6 +76,13 @@ fn rules_in(reply: &Value) -> Vec<Value> {
     rules.unwrap_or_else(|| panic!("no rules: {reply}")).clone()
 }
 
+fn grant_changed() -> Value {
+    json!({
+        "outcome": "grant_changed",
+        "message": "This isn't what you signed any more. Read it again and confirm it once more.",
+    })
+}
+
 fn invalid() -> Value {
     json!({
         "outcome": "invalid_request",
@@ -325,7 +332,7 @@ async fn only_a_container_for_exactly_this_request_is_taken_in() {
         change(&mut permission);
         permission.sign()
     };
-    let grant_changed = json!({"outcome": "grant_changed"});
+    let grant_changed = grant_changed();
     let team = || sending(CEDAR, "team@work.example", TO_BOSS);
     let both = yes_to(
         json!({"kind": "exact", "value": BOSS}),
@@ -471,9 +478,9 @@ async fn a_right_container_that_cant_count_yet_is_written_nowhere() {
         let reply = page.save(with(&request, &container)).await;
         assert_eq!(reply["outcome"], outcome, "{case}: {reply}");
         assert_eq!(reply["retryable"], true, "{case}");
-        // The person hears what they can do, where they can do something.
-        let says_more = outcome == "store_unavailable";
-        assert_eq!(reply["message"].is_string(), says_more, "{case}: {reply}");
+        // The person hears why, and that it's worth trying again.
+        let message = reply["message"].as_str().unwrap();
+        assert!(message.to_lowercase().contains("try again"), "{message}");
         assert_eq!(desk.files(), before, "{case}");
         let shared = desk.rules.shared_rules().allows().await;
         assert!(shared.is_empty(), "{case}: {shared:?}");
@@ -503,7 +510,8 @@ async fn a_right_container_that_cant_count_yet_is_written_nowhere() {
 
 #[tokio::test]
 async fn a_permission_that_was_taken_away_and_one_for_a_deleted_fonso_dont_come_back() {
-    for (deleted, outcome) in [(true, "rules_unavailable"), (false, "grant_changed")] {
+    let unavailable = json!({"outcome": "rules_unavailable"});
+    for (deleted, refusal) in [(true, unavailable), (false, grant_changed())] {
         let desk = Desk::ready().await;
         let page = page_of(&desk);
         let container = signed(&page, &yes_to_boss()).await;
@@ -517,9 +525,34 @@ async fn a_permission_that_was_taken_away_and_one_for_a_deleted_fonso_dont_come_
             desk.deliver(&removal).await.unwrap();
         }
         let reply = page.save(request).await;
-        assert_eq!(reply, json!({"outcome": outcome}));
+        assert_eq!(reply, refusal);
         assert!(!desk.some_shared_one_counts().await);
     }
+}
+
+/// The person was told that it's removed, but there is no room to write that. To the
+/// library it's still in force.
+#[tokio::test]
+async fn a_permission_whose_removal_couldnt_be_written_doesnt_come_back_either() {
+    let mut desk = Desk::ready().await;
+    let page = page_of(&desk);
+    let container = signed(&page, &yes_to_boss()).await;
+    let request = with(&yes_to_boss(), &container);
+    let rules = rules_in(&page.save(request.clone()).await);
+    drop(page);
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    let id = rules[0]["id"].as_str().unwrap();
+    let removed = desk.grants.remove_shared_row(id).await.unwrap();
+    assert_eq!(removed.count, 1);
+    super::removal::fill_the_room_for_removals(&desk);
+    desk.restart();
+    desk.devices.say(|_| {});
+    desk.caught_up().await;
+    let before = desk.files();
+    assert_eq!(page_of(&desk).save(request).await, grant_changed());
+    assert_eq!(desk.files(), before);
+    assert!(!desk.some_shared_one_counts().await);
 }
 
 #[tokio::test]

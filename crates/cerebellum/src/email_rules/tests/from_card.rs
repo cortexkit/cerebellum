@@ -83,7 +83,15 @@ async fn an_accepted_signed_answer_closes_its_review_and_writes_no_rule() {
             let rules = store.lock_commit_rules(cutoff()).await.unwrap();
             let here = computer();
             let here = Some(&here);
-            Store::accept_signed_from_card(rules, scope(&zoe), &evaluation, here, drain, || live)
+            Store::accept_signed_from_card(
+                rules,
+                scope(&zoe),
+                &evaluation,
+                here,
+                drain,
+                None,
+                || live,
+            )
         };
         assert_eq!(accept(drain, live).await, first);
         if first != withdrawn() {

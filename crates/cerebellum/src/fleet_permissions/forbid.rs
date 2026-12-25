@@ -15,7 +15,8 @@ use crate::email_rules::RecipientScope;
 
 /// What became of a "Don't allow".
 pub(crate) enum Forbidden {
-    /// It counts on every computer. `None` if it was lifted again since.
+    /// It was written for every computer, or was there already. `None` if it has stopped
+    /// counting here since, for example because the person lifted it on their phone.
     Everywhere(Option<Box<SharedDeny>>),
     /// It can't be shared now, and nothing was written. A rule of this computer can still
     /// say it.
@@ -34,6 +35,10 @@ impl AgentGrants {
     /// Forbid this Fonso to send emails to these recipients, from every account and on
     /// every computer. If a shared "Don't allow" says the same already, that one is
     /// returned and nothing is written.
+    ///
+    /// One that counts on this computer alone isn't shared. A new one is written then, and
+    /// the old one goes in the same step. It stays only until the person's word reaches
+    /// further.
     ///
     /// `live` is asked right before the change. The caller waits for the emails that are
     /// being handed to Mail ([`Self::withdrawn_sends_ended`]).
@@ -54,12 +59,19 @@ impl AgentGrants {
                 return Ok(None);
             }
             let now = work.guard.recheck(&work.state, &work.env).in_effect;
-            let in_force = now.unwrap_or_default().denies;
-            let same = in_force.into_iter().find(|deny| {
-                *deny.payload.computers() == DenyComputers::Fleet
+            let mut now = now.unwrap_or_default();
+            let here_alone = work.here_alone(&now);
+            here_alone.apply(&mut now);
+            let again = here_alone.some_say(&row);
+            let same = now.denies.into_iter().find(|deny| {
+                !here_alone.has(&deny.id)
+                    && *deny.payload.computers() == DenyComputers::Fleet
                     && deny.payload.rows().iter().any(|there| says(there, &row))
             });
-            if let Some(same) = same {
+            // One from another computer would end here with the group, so it can't take the
+            // place of one that was said here.
+            if let Some(same) = same.filter(|_| !again) {
+                work.said_again(&same.id);
                 return Ok(Some(same.id));
             }
             let no = Forbid {
@@ -68,7 +80,11 @@ impl AgentGrants {
             };
             let mut random = random(work.random_failed);
             let step = work.guard.forbid(&work.state, no, &work.env, &mut random)?;
-            Ok(Some(work.take(step)))
+            let id = work.take(step);
+            if again {
+                work.end_here_alone(&here_alone, &row);
+            }
+            Ok(Some(id))
         });
         let id = match step.await {
             Ok(done) => match done.reply {
@@ -80,6 +96,8 @@ impl AgentGrants {
             Err(_) => return Forbidden::NotShared,
         };
         self.fleet.work.notify_one();
+        #[cfg(test)]
+        self.fleet.let_happen("after a no was said").await;
         let denies = self.fleet.mail().listed().await.denies;
         let mut denies = denies.into_iter();
         let said = denies.find(|deny| deny.deny_id == id && deny.says(&row));

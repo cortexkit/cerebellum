@@ -14,8 +14,10 @@ mod operations;
 mod outbox;
 mod records;
 mod removal;
+mod said_here;
 pub(crate) mod signed_mail;
 mod taps;
+mod unlisted;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,6 +52,9 @@ pub(super) const NOW: u64 = 1_800_000_000_000;
 pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
 pub(super) const CEDAR: &str = "agent-cedar";
 pub(super) const EXAMPLE: &str = "domain:example.com";
+
+/// See [`Fleet::let_happen`].
+pub(crate) type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")
@@ -248,6 +253,8 @@ pub(super) struct Devices {
     pub(super) takes: AtomicBool,
     /// Whether this computer's vault has refused for good to sign a "Don't allow".
     pub(super) never_signs: AtomicBool,
+    /// What it replies when it takes the question for everything over.
+    pub(super) resync: Mutex<Value>,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -262,6 +269,7 @@ impl Devices {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
             never_signs: AtomicBool::new(false),
+            resync: Mutex::new(json!({})),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
@@ -330,7 +338,7 @@ impl Carrier for Line {
                 carrier::SIGN_DENY if self.0.never_signs.load(Ordering::SeqCst) => {
                     Err(Failed::NeverSigned)
                 }
-                carrier::RESYNC if takes => Ok(json!({})),
+                carrier::RESYNC if takes => Ok(self.0.resync.lock().unwrap().clone()),
                 _ if takes => Ok(json!({"queued": true})),
                 _ => Err(Failed::NoAnswer),
             }

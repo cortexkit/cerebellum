@@ -893,9 +893,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fleet-guard"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f77cbf3d373f70f64d6a5de61e890fb3a2f1456f918bcb1d6b05273d9692e1c1"
+checksum = "1c667cc7a65f70b76e816a9f2f8f8f80e675f10ed8e334a36d31e0a7ad6dc964"
 dependencies = [
  "base64 0.22.1",
  "cingulate-grant",
@@ -1126,9 +1126,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-windows-program-info"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18a5d44ed91a5fe8bfbc1f879af600488ae4149d3f3461e0dd0eea0d7526c8c5"
+checksum = "7d351be12b12a42d7e71d01f909ba0e2344b4e50d3dfe260d282610664fbab7b"
 
 [[package]]
 name = "cpufeatures"
