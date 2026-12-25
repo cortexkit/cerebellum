@@ -45,6 +45,14 @@ pub(super) enum Rest {
     For(Duration),
 }
 
+/// What became of a record that was handed over for a signature.
+enum Handed {
+    TakenOver,
+    /// Nobody will ever sign it, so it counts on this computer alone.
+    NeverSigned,
+    NotYet,
+}
+
 /// Stops the work when the module ends.
 #[cfg(not(test))]
 pub(crate) struct Task(tokio::task::JoinHandle<()>);
@@ -127,15 +135,17 @@ impl AgentGrants {
             }
         }
         let mut signed = Vec::new();
+        let mut never_signed = Vec::new();
         for own in todo.own {
-            if self.hand_over(&own).await {
-                signed.push(own.id);
-            } else {
-                failed = true;
+            match self.hand_over(&own).await {
+                Handed::TakenOver => signed.push(own.id),
+                Handed::NeverSigned => never_signed.push(own.id),
+                Handed::NotYet => failed = true,
             }
         }
-        if !(taken.is_empty() && signed.is_empty()) {
-            failed |= self.note_taken_over(&taken, &signed).await.is_err();
+        if !(taken.is_empty() && signed.is_empty() && never_signed.is_empty()) {
+            let noted = self.note_taken_over(&taken, &signed, &never_signed).await;
+            failed |= noted.is_err();
         }
         if let Some(group) = todo.paused_in.as_ref() {
             if self.fleet.may_ask_for_all() {
@@ -220,17 +230,16 @@ impl AgentGrants {
         self.fleet.ask(carrier::REPORT, params).await
     }
 
-    /// Whether this record needn't be handed over again.
-    async fn hand_over(&self, own: &RecordToSign) -> bool {
+    async fn hand_over(&self, own: &RecordToSign) -> Handed {
         let Ok(record) = serde_json::from_slice::<Value>(&own.record) else {
-            return false;
+            return Handed::NotYet;
         };
         let mut params = json!({"record": record});
         let method = match own.kind {
             OwnKind::Deny => {
                 // The record names what it forbids only by a digest.
                 let Some(payload) = &own.payload else {
-                    return false;
+                    return Handed::NotYet;
                 };
                 params["payload_b64url"] = json!(URL_SAFE_NO_PAD.encode(payload));
                 carrier::SIGN_DENY
@@ -239,20 +248,30 @@ impl AgentGrants {
         };
         match self.fleet.call(method, params).await {
             // It goes on counting here, and nobody can carry it anywhere else.
-            Err(carrier::Failed::NeverSigned) => own.kind == OwnKind::Deny,
-            reply => taken_over(method, reply),
+            Err(carrier::Failed::NeverSigned) if own.kind == OwnKind::Deny => Handed::NeverSigned,
+            reply if taken_over(method, &reply) => Handed::TakenOver,
+            _ => Handed::NotYet,
         }
     }
 
-    async fn note_taken_over(&self, answers: &[Answer], signed: &[String]) -> Result<(), Problem> {
+    /// Neither what was taken over nor what is never signed is handed over again.
+    async fn note_taken_over(
+        &self,
+        answers: &[Answer],
+        signed: &[String],
+        never_signed: &[String],
+    ) -> Result<(), Problem> {
         let step = self.fleet_step(|work| {
             for answer in answers {
                 let step = work.guard.answered(&work.state, answer);
                 work.take(step);
             }
-            for id in signed {
+            for id in signed.iter().chain(never_signed) {
                 let step = work.guard.signed(&work.state, id);
                 work.take(step);
+            }
+            for id in never_signed {
+                work.is_never_signed(id);
             }
             Ok(())
         });
@@ -297,7 +316,7 @@ impl super::Fleet {
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {
-        taken_over(method, self.call(method, params).await)
+        taken_over(method, &self.call(method, params).await)
     }
 
     async fn call(&self, method: &'static str, params: Value) -> Result<Value, carrier::Failed> {
@@ -308,7 +327,8 @@ impl super::Fleet {
     }
 }
 
-fn taken_over(method: &str, reply: Result<Value, carrier::Failed>) -> bool {
+fn taken_over(method: &str, reply: &Result<Value, carrier::Failed>) -> bool {
+    let reply = reply.as_ref();
     reply.is_ok_and(|reply| method == carrier::RESYNC || reply["queued"] == true)
 }
 

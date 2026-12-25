@@ -22,6 +22,7 @@
 //!   answer.
 //! - [`email_card`]: the same for the card about one email.
 //! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
+//! - [`said_here`]: such a "Don't allow" when it counts on this computer alone.
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
 //! - [`key_book`]: which keys count and which group this computer is in, watched for
@@ -76,6 +77,7 @@ pub(crate) mod operations;
 mod outbox;
 mod removal;
 mod rules;
+mod said_here;
 mod store;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -105,14 +107,14 @@ use cortexkit_fleet_guard::{
 use crate::agent_grants::shared_rows::SharedRow;
 use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
-use crate::email_rules::shared::{Publisher, Shared, SharedRules};
+use crate::email_rules::shared::{Publisher, Said, Shared, SharedRules};
 use crate::email_rules::Store as EmailRules;
 use crate::mail_handoffs::Settlement;
 use approvals::Approvals;
 use carrier::Carrier;
 use health::Trouble;
 use rules::Known;
-use store::{Computer, Place, RequestedRemoval, Saved};
+use store::{Computer, Place, RequestedRemoval, SaidHere, Saved};
 
 /// The signed records of this computer. The default keeps them in memory only,
 /// for tests and probes that must not touch the person's data.
@@ -131,6 +133,9 @@ pub(crate) struct Fleet {
     reports: AtomicU64,
     /// Each [`Trouble`] that there is now. Health must not wait for a step.
     health: AtomicU16,
+    /// What a test lets happen between two locks, by the name of the place.
+    #[cfg(test)]
+    meanwhile: Mutex<BTreeMap<&'static str, tests::Meanwhile>>,
 }
 
 #[derive(Default)]
@@ -174,7 +179,8 @@ struct Records {
     /// A "Don't allow" is in force that is about something else than sending with
     /// Apple Mail, so nothing here applies it.
     deny_without_effect: bool,
-    /// There is a "Don't allow" of a group that this computer isn't in any more.
+    /// There is a "Don't allow" of a group that this computer isn't in any more, and it was
+    /// said on another computer. So it doesn't count here.
     deny_of_another_group: bool,
     /// A record is dated ahead and counts only when its time has come.
     dated_ahead: bool,
@@ -364,6 +370,14 @@ impl Fleet {
         self.mail.get_or_init(SharedRules::default)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn let_happen(&self, place: &'static str) {
+        let what = self.meanwhile.lock().unwrap().remove(place);
+        if let Some(what) = what {
+            what.await;
+        }
+    }
+
     /// The Fonsos whose website permission waits for the person's confirmation.
     pub(crate) fn agents_waiting(&self) -> Vec<String> {
         let records = self.records();
@@ -389,6 +403,7 @@ struct Work<'a> {
     /// Removals on all computers that were asked for before, and new ones.
     earlier_requests: Vec<RequestedRemoval>,
     requested: Vec<RequestedRemoval>,
+    said_here: Vec<SaidHere>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -448,25 +463,6 @@ impl Work<'_> {
         let record = self.guard.record(&self.state, id, &self.env)?;
         let container: serde_json::Value = serde_json::from_slice(&record.container).ok()?;
         container["record"]["issued_at_ms"].as_u64()
-    }
-
-    /// Whether the state holds a "Don't allow" that another group of computers gave
-    /// this one, and that would refuse emails here if this computer were still in it.
-    fn some_deny_of_another_group(&self, computer: &Computer) -> bool {
-        if self.state.usage().denies.records == 0 {
-            return false;
-        }
-        let mut groups = store::groups_of_denies(&self.state);
-        groups.retain(|group| Some(group) != computer.fleet_id.as_ref());
-        groups.iter().any(|group| {
-            // The library doesn't say what it holds of other groups. It answers for one
-            // when it's asked as if this computer were in it.
-            let env = Env::new(Some(group), &computer.id, None, self.env.now_ms);
-            let there = self.guard.recheck(&self.state, &env);
-            there
-                .in_effect
-                .is_some_and(|in_effect| mail::some_deny_is_applied(&in_effect))
-        })
     }
 
     fn recheck(&mut self) {
@@ -657,6 +653,7 @@ impl AgentGrants {
             answers: Vec::new(),
             earlier_requests: before.requested_removals.clone(),
             requested: Vec::new(),
+            said_here: before.said_here.clone(),
             random_failed: &failed,
         };
         if !records.opened {
@@ -671,23 +668,17 @@ impl AgentGrants {
             work.state.clone(),
             work.in_effect.clone(),
             work.answers.clone(),
+            work.said_here.clone(),
         );
         let reply = run(&mut work);
         if reply.is_err() {
-            (work.state, work.in_effect, work.answers) = before_run;
+            (work.state, work.in_effect, work.answers, work.said_here) = before_run;
             work.requested.clear();
         }
         if failed.get() {
             return Err(Problem::NotSaved);
         }
-        // Nothing of another group is taken in, so this changes only here.
-        let looks_at_groups = !records.opened || moved;
-        let deny_of_another_group =
-            looks_at_groups.then(|| work.some_deny_of_another_group(&computer));
         let stopped = self.save_and_publish(mail, records, before, computer.clone(), work)?;
-        if let Some(there_is_one) = deny_of_another_group {
-            records.deny_of_another_group = there_is_one;
-        }
         self.fleet.show_health(records);
         Ok(Stepped {
             reply: reply?,
@@ -701,16 +692,28 @@ impl AgentGrants {
         records: &mut Records,
         before: Saved,
         computer: Computer,
-        work: Work<'_>,
+        mut work: Work<'_>,
     ) -> Result<Vec<String>, Problem> {
         let paused = work.guard.paused(&work.state, &work.env);
+        // The library ends a "Don't allow" with its group. One that was said here must go
+        // on in this very step, so it's among what is saved and published below.
+        let mut in_effect = work.in_effect.take();
+        let here_alone = in_effect.as_mut().map(|in_effect| {
+            let here_alone = work.here_alone(in_effect);
+            here_alone.apply(in_effect);
+            here_alone
+        });
+        work.in_effect = in_effect;
+        let ends_here = here_alone
+            .as_ref()
+            .map(|here_alone| here_alone.one_from_elsewhere_ended);
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
-            let denied_at_ms = |id: &str| work.denied_at_ms(id);
-            (
-                websites,
-                Shared::new(allows, in_effect, denied_at_ms, paused),
-            )
+            let said = |id: &str| Said {
+                at_ms: work.denied_at_ms(id),
+                here_alone: here_alone.as_ref().is_some_and(|here| here.has(id)),
+            };
+            (websites, Shared::new(allows, in_effect, said, paused))
         });
         // With the value of a tap that this result came from.
         let waiting = work.in_effect.as_ref().map(|_| {
@@ -737,6 +740,7 @@ impl AgentGrants {
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
+            || before.said_here != work.said_here
             || !work.requested.is_empty();
         if changed {
             let mut next = before;
@@ -746,6 +750,7 @@ impl AgentGrants {
                 next.in_effect = serde_json::to_value(in_effect).map_err(|_| Problem::NotSaved)?;
             }
             next.requested_removals.extend(work.requested);
+            next.said_here = work.said_here;
             next.forget_old_requests(self.now_ms());
             if let Some(place) = &records.place {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;
@@ -760,6 +765,9 @@ impl AgentGrants {
         });
         if let Some(not_applied) = not_applied {
             (records.deny_unread, records.deny_without_effect) = not_applied;
+        }
+        if let Some(ends_here) = ends_here {
+            records.deny_of_another_group = ends_here;
         }
         if let Some(waiting) = waiting {
             (records.tap, records.waiting) = waiting;

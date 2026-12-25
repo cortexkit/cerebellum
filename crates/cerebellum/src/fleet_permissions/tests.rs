@@ -13,6 +13,7 @@ mod operations;
 mod outbox;
 mod records;
 mod removal;
+mod said_here;
 pub(crate) mod signed_mail;
 mod taps;
 
@@ -49,6 +50,9 @@ pub(super) const NOW: u64 = 1_800_000_000_000;
 pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
 pub(super) const CEDAR: &str = "agent-cedar";
 pub(super) const EXAMPLE: &str = "domain:example.com";
+
+/// See [`Fleet::let_happen`].
+pub(crate) type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")

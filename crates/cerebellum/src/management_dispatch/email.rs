@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use subc_protocol::Frame;
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::email_rules::{self, Add, DenialCheck, Effect, RecipientScope, ScopeError};
+use crate::email_rules::{self, Add, Effect, RecipientScope, ScopeError};
 use crate::fleet_permissions::Forbidden;
 use crate::{AcceptedBindFacts, ModuleError, Planes, TerminalArbiter};
 
@@ -142,9 +142,9 @@ impl Call<'_> {
             accounts = self.read(&mut reader).await?;
             accounts::check_reviewed(&params.accounts, &accounts)?;
         }
-        if params.effect == Effect::Block
-            && accounts::names_every_sender(&params.accounts, &accounts)
-        {
+        let no_from_any_account = params.effect == Effect::Block
+            && accounts::names_every_sender(&params.accounts, &accounts);
+        if no_from_any_account {
             let shared = self.forbid_everywhere(&params, &recipients);
             if let Some(reply) = Box::pin(shared).await? {
                 return Ok(reply);
@@ -170,12 +170,19 @@ impl Call<'_> {
                 email_rules::AddError::Normal(error) => Failure::from(error),
                 email_rules::AddError::SaveUnconfirmed => Failure::unconfirmed(),
             })?;
+        if no_from_any_account {
+            // Only now, so that there is no moment without either. If this fails, both stand.
+            let grants = self.planes.management.agent_grants();
+            let ended = grants.end_same_no_of_this_computer(params.agent_id, &recipients);
+            ended.await.map_err(|_| Failure::unconfirmed())?;
+        }
         Ok(json!({"result": {"rules": rules}}))
     }
 
     /// Say this "Don't allow" for every account and on all of the person's computers.
-    /// `None` when that can't be done now. Then nothing was written, and it becomes a rule
-    /// of this computer.
+    /// `None` when that can't be done now, or when it has already stopped counting here
+    /// again. Then the rule that it replaces is still there, and the "Don't allow" becomes a
+    /// rule of this computer in its place.
     async fn forbid_everywhere(
         &self,
         params: &params::AddParams<'_>,
@@ -193,23 +200,28 @@ impl Call<'_> {
         let row = match said {
             Forbidden::NotShared => return Ok(None),
             Forbidden::Stopped => return Err(Failure::Stopped),
-            Forbidden::Everywhere(row) => row,
+            // The person's word on this page is newer than whatever ended that one.
+            Forbidden::Everywhere(None) => return Ok(None),
+            Forbidden::Everywhere(Some(row)) => row,
         };
         // Only now, so that there is no moment without either. If this fails, both stand.
         if let Some(old) = params.replaces {
+            #[cfg(test)]
+            grants.fleet.let_happen("before a rule is replaced").await;
             let store = &self.planes.management.email_rules;
-            let removed = store.revoke_checked(old, DenialCheck::Device).await;
-            removed.map_err(|error| match error {
+            let removed = store.remove_replaced(old, &row.deny_id).await;
+            let removed = removed.map_err(|error| match error {
                 email_rules::Error::HandoffOutstanding => Failure::from(error),
                 _ => Failure::unconfirmed(),
             })?;
+            if removed.is_none() {
+                return Ok(None);
+            }
         }
         if !grants.withdrawn_sends_ended().await {
             return Err(email_rules::Error::HandoffOutstanding.into());
         }
-        let row = row
-            .as_deref()
-            .and_then(crate::permissions::describe_shared_deny);
+        let row = crate::permissions::describe_shared_deny(&row);
         let row = row.ok_or_else(Failure::unconfirmed)?;
         Ok(Some(json!({"result": {"rules": [row]}})))
     }

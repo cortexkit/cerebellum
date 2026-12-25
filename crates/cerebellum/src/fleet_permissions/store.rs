@@ -81,6 +81,16 @@ pub(super) struct SaidHere {
     pub(super) lifted: bool,
 }
 
+impl SaidHere {
+    pub(super) fn new(deny_id: &str) -> Self {
+        Self {
+            deny_id: deny_id.to_owned(),
+            never_signed: false,
+            lifted: false,
+        }
+    }
+}
+
 /// Approvals repeats a request daily until it's confirmed, and forgets a
 /// confirmed one after 30 days.
 const REQUESTS_KEPT_MS: u64 = 60 * 24 * 60 * 60 * 1_000;
@@ -96,8 +106,8 @@ pub(super) struct Saved {
     /// version, which an update can change, so each start works it out anew.
     pub(super) in_effect: serde_json::Value,
     pub(super) requested_removals: Vec<RequestedRemoval>,
-    /// Kept as it is. This version writes no "Don't allow" of its own, but the next one
-    /// does, and a computer can come back from it to this version.
+    /// What the library can't know about a "Don't allow" of this computer. `lifted` counts
+    /// only while that one counts here alone, see [`super::said_here`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) said_here: Vec<SaidHere>,
 }
@@ -151,20 +161,32 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
     }
 }
 
-/// Every "Don't allow" in this state, as its record.
+/// A "Don't allow" as it stands in the state.
+struct HeldDeny {
+    record: Value,
+    /// Whoever signed it, by the container's own word. `Null` for the text to sign of one
+    /// that was said here.
+    signer: Value,
+}
+
+/// Every "Don't allow" in this state.
 ///
 /// The library keeps each one that was delivered as the signed text that came, and each
 /// one that was said here as the text to sign. Both texts have a public form. Where they
 /// stand in the state is the library's own business, so this looks through all of it.
-fn denies(state: &State) -> Vec<Value> {
-    fn look(value: &Value, denies: &mut Vec<Value>) {
+fn denies(state: &State) -> Vec<HeldDeny> {
+    fn look(value: &Value, denies: &mut Vec<HeldDeny>) {
         match value {
             Value::Array(values) => values.iter().for_each(|value| look(value, denies)),
             Value::Object(members) => members.values().for_each(|value| look(value, denies)),
             Value::String(text) if text.contains(DENY_KIND) => {
                 let read: Value = serde_json::from_str(text).unwrap_or_default();
                 let records = [&read["record"], &read].into_iter();
-                denies.extend(records.filter(|one| one["kind"] == DENY_KIND).cloned());
+                let records = records.filter(|one| one["kind"] == DENY_KIND);
+                denies.extend(records.map(|record| HeldDeny {
+                    record: record.clone(),
+                    signer: read["signer"].clone(),
+                }));
             }
             _ => {}
         }
@@ -178,15 +200,31 @@ fn denies(state: &State) -> Vec<Value> {
 pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
     let denies = denies(state).into_iter();
     denies
-        .filter_map(|deny| deny["fleet_id"].as_str().map(str::to_owned))
+        .filter_map(|deny| deny.record["fleet_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The ids of each "Don't allow" that a person said on this computer: those that nobody has
+/// signed yet, and those with the signature of this computer.
+///
+/// A signature isn't checked here. So this says something only about one that the library
+/// lets count: of that one, the state holds no container that turned out to be false.
+pub(super) fn denies_said_on(state: &State, computer_id: &str) -> BTreeSet<String> {
+    let denies = denies(state).into_iter();
+    denies
+        .filter(|deny| {
+            let by_computer = deny.signer["key"] == "computer";
+            deny.signer.is_null() || (by_computer && deny.signer["box_id"] == computer_id)
+        })
+        .filter_map(|deny| deny.record["id"].as_str().map(str::to_owned))
         .collect()
 }
 
 /// When the person said this "Don't allow" on this computer.
 pub(super) fn denied_here_at_ms(state: &State, id: &str) -> Option<u64> {
     let denies = denies(state).into_iter();
-    let mut same = denies.filter(|deny| deny["id"] == id);
-    same.find_map(|deny| deny["issued_at_ms"].as_u64())
+    let mut same = denies.filter(|deny| deny.record["id"] == id);
+    same.find_map(|deny| deny.record["issued_at_ms"].as_u64())
 }
 
 /// Where both files are.

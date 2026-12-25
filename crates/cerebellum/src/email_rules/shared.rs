@@ -85,17 +85,24 @@ pub(crate) struct SharedDeny {
     /// When the person said it. `None` if that can't be read. Then it counts and can't be
     /// listed.
     pub(crate) denied_at_ms: Option<u64>,
+    /// It was said on this computer and counts on no other one, so the person removes it
+    /// here, as a rule of this computer.
+    pub(crate) here_alone: bool,
     /// A refusal with this row alone.
     alone: DenyPayload,
 }
 
+/// What the record of a "Don't allow" doesn't say by itself.
+#[derive(Clone, Copy)]
+pub(crate) struct Said {
+    /// When the person said it, if that can be read.
+    pub(crate) at_ms: Option<u64>,
+    /// See [`SharedDeny::here_alone`].
+    pub(crate) here_alone: bool,
+}
+
 impl SharedDeny {
-    fn new(
-        deny: &DenyInForce,
-        index: usize,
-        row: &DenyRow,
-        denied_at_ms: Option<u64>,
-    ) -> Option<Self> {
+    fn new(deny: &DenyInForce, index: usize, row: &DenyRow, said: Said) -> Option<Self> {
         let alone = DenyPayload::encode(DenyInput {
             deny_id: deny.id.clone(),
             issuer: deny.payload.issuer().to_owned(),
@@ -112,7 +119,8 @@ impl SharedDeny {
             id: row_id(&deny.id, index),
             deny_id: deny.id.clone(),
             record_digest: deny.digest.clone(),
-            denied_at_ms,
+            denied_at_ms: said.at_ms,
+            here_alone: said.here_alone,
             alone,
         })
     }
@@ -239,20 +247,20 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// `denied_at_ms` gives the time at which the person said a "Don't allow".
+    /// `said` answers for the id of a "Don't allow".
     pub(crate) fn new(
         allows: Vec<SharedAllow>,
         in_force: &InEffect,
-        denied_at_ms: impl Fn(&str) -> Option<u64>,
+        said: impl Fn(&str) -> Said,
         paused: bool,
     ) -> Self {
         let mut denies = InEffect::default();
         denies.denies.clone_from(&in_force.denies);
         let rows = |deny: &DenyInForce| {
-            let at_ms = denied_at_ms(&deny.id);
+            let said = said(&deny.id);
             let rows = deny.payload.rows().iter().enumerate();
             rows.filter(|(_, row)| enforced(row))
-                .filter_map(|(index, row)| SharedDeny::new(deny, index, row, at_ms))
+                .filter_map(|(index, row)| SharedDeny::new(deny, index, row, said))
                 .collect::<Vec<_>>()
         };
         Self {
@@ -287,6 +295,11 @@ impl Shared {
         scope: SendScope<'a>,
     ) -> impl Iterator<Item = &'a SharedAllow> {
         self.allows.iter().filter(move |allow| allow.covers(scope))
+    }
+
+    /// Whether the "Don't allow" of this record is in force here.
+    pub(super) fn has_deny(&self, deny_id: &str) -> bool {
+        self.deny_rows.iter().any(|deny| deny.deny_id == deny_id)
     }
 
     fn counts(&self, id: &str) -> bool {

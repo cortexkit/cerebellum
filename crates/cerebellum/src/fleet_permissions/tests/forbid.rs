@@ -17,12 +17,13 @@ use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccoun
 use crate::management_dispatch::email::tests::{Setup, AGENT};
 use crate::permissions::RECORD;
 
-const WORK: (&str, bool, &[&str]) = ("work", true, &["Ada@work.example", "team@work.example"]);
-const HOME: (&str, bool, &[&str]) = ("home", true, &["ada@home.example"]);
-const PRESS: &str = "press@example.com";
+pub(super) const WORK: (&str, bool, &[&str]) =
+    ("work", true, &["Ada@work.example", "team@work.example"]);
+pub(super) const HOME: (&str, bool, &[&str]) = ("home", true, &["ada@home.example"]);
+pub(super) const PRESS: &str = "press@example.com";
 
 /// The page of this computer, where Mail has two accounts.
-fn page_of(desk: &Desk) -> Setup {
+pub(super) fn page_of(desk: &Desk) -> Setup {
     page_with(desk, true)
 }
 
@@ -33,7 +34,7 @@ fn page_with(desk: &Desk, can_lift: bool) -> Setup {
 }
 
 /// "Don't allow", for these accounts.
-fn no_to(recipients: Value, accounts: &[(&str, bool, &[&str])]) -> Value {
+pub(super) fn no_to(recipients: Value, accounts: &[(&str, bool, &[&str])]) -> Value {
     let accounts = accounts
         .iter()
         .map(|(id, _, addresses)| json!({"mail_account_id": id, "addresses": addresses}));
@@ -43,11 +44,11 @@ fn no_to(recipients: Value, accounts: &[(&str, bool, &[&str])]) -> Value {
     })
 }
 
-fn no_to_press() -> Value {
+pub(super) fn no_to_press() -> Value {
     no_to(json!({"kind": "exact", "value": PRESS}), &[WORK, HOME])
 }
 
-fn one_row(reply: &Value) -> Value {
+pub(super) fn one_row(reply: &Value) -> Value {
     let rows = reply["result"]["rules"].as_array();
     let rows = rows.unwrap_or_else(|| panic!("no rules: {reply}"));
     assert_eq!(rows.len(), 1, "{reply}");
@@ -56,18 +57,18 @@ fn one_row(reply: &Value) -> Value {
 
 impl Desk {
     /// Whether an email to this recipient is refused, whatever else is allowed.
-    async fn refuses(&self, to: &str) -> bool {
+    pub(super) async fn refuses(&self, to: &str) -> bool {
         let listed = self.rules.shared_rules().listed().await;
         let recipient = RecipientScope::parse("exact", Some(to)).unwrap();
         listed.stopped_by(AGENT, &recipient).is_some()
     }
 
-    async fn rules_here(&self) -> Vec<Rule> {
+    pub(super) async fn rules_here(&self) -> Vec<Rule> {
         self.rules.list(None).await.unwrap()
     }
 
     /// A rule that was saved before, for one account.
-    async fn rule_here(&self, effect: Effect) -> Rule {
+    pub(super) async fn rule_here(&self, effect: Effect) -> Rule {
         let accounts = [ReviewedAccount {
             mail_account_id: "work".into(),
             addresses: vec!["Ada@work.example".into()],
@@ -84,7 +85,7 @@ impl Desk {
     }
 
     /// What Connected Devices was asked to sign, and the container that it makes of it.
-    async fn signed_no(&self) -> Vec<u8> {
+    pub(super) async fn signed_no(&self) -> Vec<u8> {
         self.outbox(false).await;
         let asked = self.devices.calls_of(carrier::SIGN_DENY);
         let [asked] = &asked[..] else {
@@ -410,28 +411,6 @@ fn only_the_vaults_last_word_ends_the_attempts() {
         let reason = crate::login_capture::vault_wire::error_frame_reason(refusal.as_bytes());
         let failed = Failed::because(reason.as_deref());
         assert_eq!(matches!(failed, Failed::NeverSigned), ends, "{refusal}");
-    }
-}
-
-/// It no longer counts there, and the person hears that, as of one that was delivered.
-#[tokio::test]
-async fn health_names_a_no_of_this_computer_that_belongs_to_another_group() {
-    let mut desk = Desk::ready().await;
-    one_row(&page_of(&desk).save(no_to_press()).await);
-    let before = desk.health();
-    desk.devices
-        .say(|book| book["fleet_id"] = json!("fleet-two"));
-    desk.hear().await;
-    assert!(!desk.refuses(PRESS).await);
-    for time in ["at once", "after a restart"] {
-        let said = desk.health();
-        let more: Vec<_> = said.iter().filter(|one| !before.contains(one)).collect();
-        assert!(
-            more.iter().any(|one| one.contains("isn't in that group")),
-            "{time}: {more:?}"
-        );
-        desk.restart();
-        desk.hear().await;
     }
 }
 

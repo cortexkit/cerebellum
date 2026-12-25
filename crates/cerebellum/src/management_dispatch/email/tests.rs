@@ -14,7 +14,7 @@ use super::{accounts::MailAccount, *};
 const CHANNEL: u16 = 19;
 const EPOCH: u32 = 1;
 pub(crate) const AGENT: &str = "settings-agent";
-const SELF_ID: &str = "11111111111111111111111111111111";
+pub(crate) const SELF_ID: &str = "11111111111111111111111111111111";
 const REVIEWED: &str = "Alias@example.org";
 
 pub(crate) struct Setup {
