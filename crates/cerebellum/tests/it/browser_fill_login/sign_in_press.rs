@@ -642,6 +642,14 @@ async fn a_site_that_the_person_said_no_to_asks() {
         fixture.page.lock().document += 1;
         fixture.fill_covers(false, "filled after the no").await;
         fixture.press_asks("filled after the no").await;
+
+        // Allowing the site takes the no back.
+        fixture
+            .carrier()
+            .queue(ScriptedAnswer::Answered(json!({"decision": "allow_30m"})));
+        fixture.click_named("Change password", login()).await;
+        fixture.page.lock().document += 1;
+        fixture.fill_covers(true, "filled after a yes").await;
     }
 }
 

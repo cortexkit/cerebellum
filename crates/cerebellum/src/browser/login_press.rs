@@ -7,9 +7,9 @@
 //! into the page before or after. Every other press asks as if it weren't there.
 //!
 //! It never stands above the ordinary authorization. `click` turns to it only
-//! after that found that an approval is missing, so a refusal for any other
-//! reason stands, and so does the person's no to the site ([`DeclinedSites`]).
-//! It's kept in memory only.
+//! after the ordinary authorization has refused for a missing approval, so a
+//! refusal for any other reason stands, and so does the person's no to the site
+//! ([`DeclinedSites`]). It's kept in memory only.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -180,7 +180,8 @@ impl LoginPress {
             && self.is_on(press.live)
             && press.read.loader_id == self.document.loader_id
             && self.form.is_sent_by(press.record)
-            // What the Fonso names can only ask for more than is needed.
+            // The severity in the call can be higher than the press needs. The
+            // login's approval covers sending a login and nothing above it.
             && Severity::new(authorization::MUTATE_DURABLE, true, false).covers(press.severity)
     }
 }
@@ -405,5 +406,30 @@ impl DeclinedSites {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, String)>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_no_lasts_until_the_site_is_allowed_or_the_conversation_ends() {
+        let sites = |names: &[&str]| {
+            names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let declined = DeclinedSites::default();
+        declined.note("one", &sites(&["https://a.example", "https://b.example"]));
+        declined.note("two", &sites(&["https://a.example"]));
+        declined.allowed("one", &sites(&["https://a.example"]));
+        assert!(!declined.contains("one", "https://a.example"));
+        assert!(declined.contains("one", "https://b.example"));
+        assert!(declined.contains("two", "https://a.example"));
+        declined.end_conversation("one");
+        assert!(!declined.contains("one", "https://b.example"));
+        assert!(declined.contains("two", "https://a.example"));
     }
 }

@@ -129,8 +129,7 @@ fn encode_request(request: &SecretUseRequest) -> Vec<u8> {
 }
 
 /// The member of a released login that says the person's permission was given for
-/// signing in. The vault's side of this name isn't settled yet; nothing else
-/// reads it.
+/// signing in. Only this constant knows its name.
 const SIGN_IN: &str = "sign_in";
 
 /// No material is deserialized through serde: its escape decoder uses an
@@ -791,7 +790,7 @@ mod tests {
         assert!(material.totp.is_none());
     }
 
-    /// These answers are made up: the vault's side of the member isn't settled.
+    /// These answers are made up, not samples that a vault has sent.
     #[test]
     fn sign_in_counts_only_as_true_and_never_keeps_the_login_back() {
         let login = r#"{"status":"released","kind":"site_login","username":"u","password":"p""#;
