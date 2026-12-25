@@ -557,6 +557,12 @@ impl AgentGrants {
         self.authorize_until_refused(holder, demand, eligible, None)
     }
 
+    /// Whether a row allows this at a public address. It lets nothing go ahead.
+    pub(crate) fn covers(&self, holder: &GrantHolder, demand: &GrantDemand) -> bool {
+        self.authorization_row(holder, demand, |row| self.reusable(row))
+            .is_some()
+    }
+
     /// A use that also ends when `refused` turns true. Whoever sets it calls
     /// [`Self::wake_running_uses`].
     pub(crate) fn authorize_until_refused(
@@ -699,8 +705,12 @@ fn specificity(subject: &GrantSubject) -> (u8, usize) {
     }
 }
 
+/// The most specific row is chosen, but one of this computer before any shared one:
+/// a shared row allows less where the network matters, and a second yes must not
+/// take away what the first one gave.
 fn compare_specificity(left: &AgentGrant, right: &AgentGrant) -> std::cmp::Ordering {
-    specificity(&left.subject)
-        .cmp(&specificity(&right.subject))
+    (!left.is_shared())
+        .cmp(&!right.is_shared())
+        .then_with(|| specificity(&left.subject).cmp(&specificity(&right.subject)))
         .then_with(|| right.id.cmp(&left.id))
 }

@@ -1,6 +1,7 @@
 //! A computer with its files, its clock and a stand-in for Connected Devices,
 //! and records that a made-up phone or computer really signed.
 
+mod addresses;
 mod durable;
 mod key_book;
 mod mail;

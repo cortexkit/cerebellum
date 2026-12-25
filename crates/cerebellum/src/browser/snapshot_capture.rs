@@ -42,7 +42,7 @@ impl BrowserPlane {
                 .map_err(|refusal| ability_reach::refuse_site(&refusals, refusal))?;
         }
         let (session_operation, source_document) = read?;
-        let baseline_read = self
+        let public_frames_only = self
             .authorize_read(identity, BrowserCapability::Snapshot, &source_document)
             .await?;
         let (mut session_operation, fill_mask) = self
@@ -97,9 +97,10 @@ impl BrowserPlane {
                 reason_code: "frame_document_changed",
             });
         }
-        // A person's top-page grant retains inherited frame access. Implicit
-        // public browsing is not approval to read embedded local/private content.
-        let readable_frames = if baseline_read {
+        // A person's top-page grant on this computer retains inherited frame access.
+        // Implicit public browsing and a grant from another computer are not
+        // approval to read embedded local/private content.
+        let readable_frames = if public_frames_only {
             public_read_frames(&frames)
         } else {
             frames.clone()

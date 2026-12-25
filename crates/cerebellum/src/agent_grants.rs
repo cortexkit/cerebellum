@@ -6,6 +6,7 @@
 //! temporary permissions, whether for a website, an app or the whole computer:
 //! they live only in memory.
 
+mod address_refusals;
 pub(crate) mod browser_answer;
 mod deleted;
 mod enforcement;
@@ -360,6 +361,9 @@ pub struct AgentGrants {
     /// Agents that no longer exist. Taken after `state`; no row is added for
     /// them, and a row they still have allows nothing.
     pub(crate) ended: crate::deleted_fonso::EndedAgents,
+    /// Read only by a Fonso's explicit request for a site, never by a check of an
+    /// action.
+    pub(crate) address_refusals: address_refusals::AddressRefusals,
     /// The signed records behind the second list of rows. Taken before `active`
     /// and `state`.
     pub(crate) fleet: crate::fleet_permissions::Fleet,
@@ -406,6 +410,7 @@ impl AgentGrants {
             revoke_drain: Default::default(),
             legacy: None,
             ended: Default::default(),
+            address_refusals: Default::default(),
             fleet: Default::default(),
         };
         store.begin_removals();

@@ -3025,6 +3025,7 @@ impl BrowserPlane {
 
     /// Authorize one page read against the page's live URL, recording a
     /// consent refusal in the refusal ring rather than the actuation journal.
+    /// Returns whether the read must leave out embedded pages of the local network.
     async fn authorize_read(
         &self,
         identity: &RouteIdentity,
@@ -3055,7 +3056,7 @@ impl BrowserPlane {
             Ok(decision) => {
                 if grants.commit(&decision).is_ok() {
                     self.remember_authorization(identity, &decision).await;
-                    return Ok(decision.is_public_web_baseline());
+                    return Ok(decision.reads_public_frames_only());
                 }
                 (
                     BrowserError::AuthorizationDenied { reason: "no_grant" },

@@ -1730,7 +1730,15 @@ impl ManagementPlane {
                 store.revoke_drain.wait().await;
             }
             authorized_origins.retain(|origin| {
-                if let Some(selected) = store.authorize(holder, demand(origin)) {
+                // The last refusal can have been about the address of the site. A
+                // row that needs a public one would be refused again.
+                let refused = store
+                    .address_refusals
+                    .contains((holder, conversation_key), origin);
+                let selected = store.authorize_filtered(holder, demand(origin), |row| {
+                    !(refused && row.needs_public_address())
+                });
+                if let Some(selected) = selected {
                     // Report only what every selected row allows on its site.
                     let row = selected.row();
                     let severity = row.browser_severity();

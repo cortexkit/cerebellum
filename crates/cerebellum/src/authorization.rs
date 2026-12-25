@@ -14,12 +14,15 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse};
+use crate::agent_grants::{
+    AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse,
+};
 use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::classification::{
     canonical_grant_origin, canonical_origin, NonTypeClassificationFingerprint,
     NonTypeClassificationRecord,
 };
+use crate::website_access::WebsiteAccessOffer;
 
 /// The start of the grant id of every decision made under a standing browser
 /// row rather than a conversation grant. The rest of the id is the row's key,
@@ -478,6 +481,17 @@ impl AuthorizationDecision {
         self.baseline
     }
 
+    /// Whether a read must leave out embedded pages of the local network. Only a
+    /// person's yes on this computer stands for those, too: whoever answered on
+    /// another computer was in another network.
+    pub(crate) fn reads_public_frames_only(&self) -> bool {
+        self.baseline
+            || self
+                .agent_grant
+                .as_ref()
+                .is_some_and(|used| used.row().is_shared())
+    }
+
     pub fn authorization_decision_id(&self) -> &str {
         &self.decision_id
     }
@@ -562,6 +576,40 @@ pub struct GrantStore {
 
 pub type AuthorizationStore = GrantStore;
 
+/// What is known about the address that a site is reached at here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SiteAddress {
+    Public,
+    NotPublic,
+    /// A form goes there from a page of another site. Only the page that comes back
+    /// is checked, and then the form is already sent.
+    NotCheckedYet,
+}
+
+impl SiteAddress {
+    fn of(public_document: bool) -> Self {
+        if public_document {
+            Self::Public
+        } else {
+            Self::NotPublic
+        }
+    }
+
+    /// Whether the row counts at this address for a demand of this kind.
+    fn admits(self, row: &AgentGrant, required: Severity, hazards: &BTreeSet<HazardClass>) -> bool {
+        match self {
+            Self::Public => true,
+            Self::NotPublic => !row.needs_public_address(),
+            // "Eligible public sites" never allows more than Edit. A shared row can,
+            // and would send the form into the network of this computer.
+            Self::NotCheckedYet => {
+                !row.is_shared()
+                    || (hazards.is_empty() && WebsiteAccessOffer::Edit.severity().covers(required))
+            }
+        }
+    }
+}
+
 impl GrantStore {
     pub fn with_agent_grants(mut self, grants: Arc<AgentGrants>) -> Self {
         self.agent_grants = Some(grants);
@@ -621,7 +669,7 @@ impl GrantStore {
         required: Severity,
         attempted_origin: &str,
         required_hazards: &BTreeSet<HazardClass>,
-        public_document: bool,
+        address: SiteAddress,
     ) -> Option<ActionGrant> {
         let caller = current_standing_caller()?;
         // The request names the agent it acts for; a scope set for another
@@ -632,16 +680,23 @@ impl GrantStore {
         }
         let origin = canonical_grant_origin(attempted_origin)?;
         if let Some(grants) = &self.agent_grants {
-            let used = grants.authorize_filtered(
-                &caller.holder,
-                GrantDemand::Browser {
-                    target: BrowserTarget::AgentProfile,
-                    origin: origin.clone(),
-                    severity: required,
-                    hazards: required_hazards.clone(),
-                },
-                |row| public_document || !row.needs_public_address(),
-            )?;
+            let demand = GrantDemand::Browser {
+                target: BrowserTarget::AgentProfile,
+                origin: origin.clone(),
+                severity: required,
+                hazards: required_hazards.clone(),
+            };
+            let conversation = (&caller.holder, request.conversation_key);
+            let used = grants.authorize_filtered(&caller.holder, demand.clone(), |row| {
+                address.admits(row, required, required_hazards)
+            });
+            let Some(used) = used else {
+                if address != SiteAddress::Public && grants.covers(&caller.holder, &demand) {
+                    grants.address_refusals.note(conversation, &origin);
+                }
+                return None;
+            };
+            grants.address_refusals.forget(conversation, &origin);
             let row = used.row();
             let mut grant = ActionGrant::new(
                 format!("{STANDING_GRANT_ID_PREFIX}{}", row.id),
@@ -665,7 +720,7 @@ impl GrantStore {
             required,
             required_hazards,
             standing.now_ms(),
-            public_document,
+            address != SiteAddress::NotPublic,
         )?;
         Some(
             ActionGrant::new(
@@ -720,7 +775,7 @@ impl GrantStore {
         site_floor: Severity,
         attempted_origin: &str,
         required_hazards: &BTreeSet<HazardClass>,
-        public_document: bool,
+        address: SiteAddress,
     ) -> Result<ActionGrant, AuthorizationError> {
         let site_required = required.maximum(site_floor);
         let baseline = || {
@@ -729,7 +784,7 @@ impl GrantStore {
                 required,
                 attempted_origin,
                 required_hazards,
-                public_document,
+                address != SiteAddress::NotPublic,
                 site_floor.tier == MUTATE_REVERSIBLE,
             )
         };
@@ -740,7 +795,7 @@ impl GrantStore {
                     site_required,
                     attempted_origin,
                     required_hazards,
-                    public_document,
+                    address,
                 )
                 .or_else(baseline)
                 .ok_or_else(|| AuthorizationError::NoGrantForAction {
@@ -765,7 +820,7 @@ impl GrantStore {
                     site_required,
                     attempted_origin,
                     required_hazards,
-                    public_document,
+                    address,
                 )
                 .or_else(baseline)
                 .ok_or(refusal),
@@ -1004,16 +1059,21 @@ impl GrantStore {
             site_floor,
             attempted_origin,
             &required_hazards,
-            public_document,
+            SiteAddress::of(public_document),
         )?;
         for destination in destinations.into_iter().flatten() {
+            let address = if destination == attempted_origin {
+                SiteAddress::of(public_document)
+            } else {
+                SiteAddress::NotCheckedYet
+            };
             self.select_conversation_or_standing(
                 &request,
                 effective,
                 site_floor,
                 destination,
                 &required_hazards,
-                destination != attempted_origin || public_document,
+                address,
             )?;
         }
         let baseline = self.signed_in.is_some() && grant.id == PUBLIC_WEB_BASELINE;
