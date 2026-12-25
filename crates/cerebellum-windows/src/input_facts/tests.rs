@@ -158,7 +158,7 @@ fn report_observed(event: RawInputEvent) {
         RawInputEvent::Mouse { tag, message, flags, injected, event_tick, .. } => writeln!(out,
             "S9 mouse message={message:#06x} flags={flags:#04x} injected={injected} time={event_tick} tag={tag:#x}"),
         RawInputEvent::Foreground { event_tick } => writeln!(out, "S9 WinEvent foreground time={event_tick}"),
-        RawInputEvent::Focus { event_tick } => writeln!(out, "S9 WinEvent focus time={event_tick}"),
+        RawInputEvent::Focus { event_tick, .. } => writeln!(out, "S9 WinEvent focus time={event_tick}"),
     }.unwrap();
 }
 

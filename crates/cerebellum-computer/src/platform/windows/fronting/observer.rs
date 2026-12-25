@@ -391,7 +391,12 @@ impl Record {
                 }
                 true
             }
-            RawInputEvent::Foreground { event_tick } | RawInputEvent::Focus { event_tick } => {
+            // In another window than the one that the piece is meant for.
+            RawInputEvent::Focus {
+                elsewhere: Some(window),
+                ..
+            } if window != self.route_hwnd.load(Acquire) => false,
+            RawInputEvent::Foreground { event_tick } | RawInputEvent::Focus { event_tick, .. } => {
                 let age = event_tick.wrapping_sub(self.route_start.load(Relaxed));
                 if self.watching_route.load(Acquire) && age < (1 << 31) {
                     #[cfg(all(feature = "desk-probe", debug_assertions))]
@@ -1165,6 +1170,24 @@ mod tests {
                     !up
                 );
             }
+        }
+    }
+
+    /// A Store app's window belongs to Windows, so a focus in there is known by
+    /// the window that the piece is meant for, not by the app's process.
+    #[test]
+    fn a_focus_in_the_addressed_window_ends_the_piece_whoever_owns_it() {
+        for (elsewhere, ends) in [(None, true), (Some(7), true), (Some(8), false)] {
+            let record = Record::new();
+            record.armed.store(true, Release);
+            record.route_hwnd.store(7, Release);
+            record.route_start.store(100, Relaxed);
+            record.watching_route.store(true, Release);
+            assert!(!record.observe(RawInputEvent::Focus {
+                event_tick: 101,
+                elsewhere,
+            }));
+            assert_eq!(record.route_changed.load(Acquire), ends, "{elsewhere:?}");
         }
     }
 

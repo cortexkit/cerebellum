@@ -33,7 +33,10 @@ use paths::helper_identifier;
 use paths::helper_requirement;
 
 /// Where one helper's executable belongs, given the module's own.
-#[cfg(any(all(target_os = "macos", macos_ability_readers_reviewed), test))]
+#[cfg(any(
+    all(target_os = "macos", macos_ability_readers_reviewed),
+    all(test, unix)
+))]
 pub(crate) fn helper_executable(module: &std::path::Path, kind: UnitKind) -> Option<PathBuf> {
     Some(helper_directory(module, kind)?.join(helper_identifier(kind)))
 }

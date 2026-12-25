@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
     lock, AgentGrant, AgentGrantStorage, AgentGrantStoreError, AgentGrantStoreState,
-    GrantWriteDirection, GrantWriteFailure, PendingGrantHealth, WebsiteDeadline, WebsiteLeases,
+    GrantWriteDirection, GrantWriteFailure, PendingGrantHealth, Removals, WebsiteDeadline,
+    WebsiteLeases,
 };
 
 pub(super) struct GrantCell {
@@ -34,6 +35,7 @@ pub(super) struct GrantState {
     after_recovery: Option<AgentGrantStoreState>,
     /// Readers may end a lease that has run out. Issuing one needs a writer.
     pub(super) websites: WebsiteLeases,
+    pub(super) removals: Removals,
 }
 
 impl GrantState {
@@ -59,6 +61,7 @@ impl GrantCell {
                 stored,
                 after_recovery: None,
                 websites: WebsiteLeases::default(),
+                removals: Removals::default(),
             }),
             publications: Mutex::new(0),
         }

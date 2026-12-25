@@ -25,7 +25,7 @@ pub(super) const WEB_LEVELS: usize = 70;
 
 /// Every row this section owes, in order. A row that is never written counts
 /// as failed, so a check that stops early can't pass.
-pub(super) const ROWS: [&str; 27] = [
+pub(super) const ROWS: [&str; 28] = [
     "I.front",
     "I.type.front",
     "I.type.behind.first",
@@ -36,6 +36,7 @@ pub(super) const ROWS: [&str; 27] = [
     "I.type.password",
     "I.type.password.behind",
     "I.type.window",
+    "I.type.window.inner",
     "I.keys",
     "I.keys.behind",
     "I.keys.refused",

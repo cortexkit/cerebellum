@@ -8,17 +8,20 @@ struct FakeElement {
     native: Option<u32>,
     runtime_id: i32,
     control_type: i32,
+    class_name: &'static str,
 }
 
 const NATIVE: FakeElement = FakeElement {
     native: Some(HWND),
     runtime_id: 1,
     control_type: 50032,
+    class_name: "",
 };
 const VIRTUAL: FakeElement = FakeElement {
     native: None,
     runtime_id: 2,
     control_type: 50004,
+    class_name: "",
 };
 const OUTSIDE: FakeElement = FakeElement {
     runtime_id: 3,
@@ -191,7 +194,7 @@ impl FocusScope for Provider {
             fingerprint: Fingerprint {
                 control_type: element.control_type,
                 automation_id: String::new(),
-                class_name: String::new(),
+                class_name: element.class_name.into(),
             },
         })
     }
@@ -755,18 +758,29 @@ fn a_window_that_says_nothing_of_its_fields_is_no_field() {
         runtime_id: 9,
         ..NATIVE
     };
+    // The window inside a Tk program's window, in which it draws its fields.
+    let drawn = FakeElement {
+        native: Some(HWND + 1),
+        runtime_id: 9,
+        control_type: 50033,
+        class_name: "TkChild",
+    };
     // A native field has a window of its own, and any other field has none.
     let field = FakeElement {
         native: Some(HWND + 1),
         runtime_id: 9,
         ..VIRTUAL
     };
+    let editor = FakeElement {
+        class_name: "Scintilla",
+        ..drawn
+    };
     for (takes_text, bare) in [(false, true), (true, false)] {
         provider.takes_text = takes_text;
-        for window in [NATIVE, content] {
+        for window in [NATIVE, content, drawn] {
             assert_eq!(is_bare_window(&provider, &window), Ok(bare));
         }
-        for field in [VIRTUAL, field] {
+        for field in [VIRTUAL, field, editor] {
             assert_eq!(is_bare_window(&provider, &field), Ok(false));
         }
     }

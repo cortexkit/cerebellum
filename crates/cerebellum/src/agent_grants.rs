@@ -11,6 +11,7 @@ mod deleted;
 mod enforcement;
 mod legacy;
 mod publication;
+mod removals;
 mod storage;
 mod store_version;
 mod website_lease;
@@ -49,7 +50,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) use cerebellum_core::clock::SystemClock as WebsiteClock;
 #[cfg(test)]
 pub(crate) type WebsiteClock = dyn cerebellum_core::clock::MonotonicClock + Send + Sync;
-#[cfg(any(windows, test))]
 use cerebellum_core::clock::MonoInstant;
 use serde::{Deserialize, Serialize};
 
@@ -64,6 +64,7 @@ mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
 pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 use publication::{GrantCell, GrantState, GrantWriter};
+use removals::Removals;
 use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
@@ -98,7 +99,7 @@ pub enum BrowserTarget {
     UserBrowser,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     content = "value",
@@ -433,7 +434,6 @@ impl AgentGrants {
 
     /// The time on the service's elapsed clock, which counts sleep. `None`
     /// without a clock or from one that can't be read. It takes no lock.
-    #[cfg(any(windows, test))]
     pub(crate) fn elapsed_now(&self) -> Option<MonoInstant> {
         #[cfg(not(test))]
         use cerebellum_core::clock::MonotonicClock;
@@ -517,7 +517,8 @@ impl AgentGrants {
 
     /// Save the person's answer about an app or the whole computer. One for 30
     /// minutes that have passed on the elapsed clock grants nothing, and neither
-    /// does one without a clock to measure them.
+    /// does one without a clock to measure them. An answer from before the same
+    /// permission was removed doesn't bring it back.
     pub(crate) fn upsert_app_answer(
         &self,
         row: AgentGrant,
@@ -532,6 +533,12 @@ impl AgentGrants {
         };
         let agent_id = row.holder.agent_id().to_owned();
         let mut state = self.state.write();
+        if !state
+            .removals
+            .permit(&row.holder, &row.subject, self.moment())
+        {
+            return Ok(());
+        }
         self.recover_for_write(&mut state)?;
         let deadline = if row.expires_at_ms.is_some() {
             let Some(deadline) = state.websites.sample(self).answer_deadline(&row) else {
@@ -653,6 +660,7 @@ impl AgentGrants {
         current.websites.refresh(self);
         let mut next = current.stored().as_ref().map_err(Clone::clone)?.clone();
         let mut removed = Vec::new();
+        let mut computer_subjects = Vec::new();
         // Write the exception first. A crash between the two files may
         // leave a grant to revoke again, but can't recreate a deleted grant.
         let mut retained = Vec::new();
@@ -683,6 +691,9 @@ impl AgentGrants {
                     }
                 }
                 removed.push(row.id);
+                if row.browser_target.is_none() {
+                    computer_subjects.push((row.holder, row.subject));
+                }
             } else {
                 retained.push(row);
             }
@@ -695,14 +706,17 @@ impl AgentGrants {
         } else {
             let result = self.publish(&mut current, next, now_ms, &[], None);
             let projection = current.stored().as_ref().ok().or(current.after_recovery());
-            if !removed.is_empty()
+            let applied = !removed.is_empty()
                 && projection.is_some_and(|projection| {
                     !projection.grants.iter().any(|row| {
                         self.machine_uuid.as_deref() == Some(row.machine_uuid.as_str())
                             && removed.contains(&row.id)
                     })
-                })
-            {
+                });
+            if applied {
+                // Also when the write failed and only memory lost the rows.
+                let at = self.moment();
+                current.removals.record(computer_subjects, at);
                 withdrawal_applied();
             }
             result?;

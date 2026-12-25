@@ -469,6 +469,11 @@ impl AppCode for RunningCode {
         Ok(read(&self.0)?.original_filename)
     }
 
+    fn has_console_window(&self) -> bool {
+        // If the windows can't be listed, it may be one.
+        cerebellum_windows::has_console_window(self.0.pid).unwrap_or(true)
+    }
+
     fn approved_process_alive(&self, expected: &ProcessGrant) -> bool {
         use cerebellum_windows::{retain_image_process, ProcessStartTime};
 

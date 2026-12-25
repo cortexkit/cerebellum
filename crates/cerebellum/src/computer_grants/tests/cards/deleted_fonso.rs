@@ -273,6 +273,23 @@ async fn a_call_that_was_allowed_once_ends_with_its_fonso() {
     }
 }
 
+/// The app is refused on another card while the call that was allowed runs.
+#[tokio::test]
+async fn an_app_that_was_allowed_once_ends_when_the_person_refuses_it() {
+    let [_, (grants, need)] = offered_once();
+    let admitted = allow_once(&grants, &need, || {}).await.unwrap();
+    for (conversation, ends) in [
+        ("another chat".into(), false),
+        (format!("chat of {GONE}"), true),
+    ] {
+        grants.remember_deny(&Subject::App {
+            conversation_key: conversation,
+            bundle_identity: PROCESS_BUNDLE.into(),
+        });
+        assert_eq!(!admitted.commit(), ends);
+    }
+}
+
 /// The removal must find it all the same.
 #[tokio::test]
 async fn an_approval_of_a_deleted_fonso_is_still_found_for_its_removal() {

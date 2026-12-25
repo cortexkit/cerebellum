@@ -53,7 +53,7 @@ fn helper_app(kind: UnitKind) -> &'static str {
 
 /// A helper by the names it can be signed with: its own as a plain program, and
 /// that of its app when a release packs it as one.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(super) fn helper_requirement(kind: UnitKind) -> String {
     let name = helper_identifier(kind);
     let app = name.trim_start_matches("ck-");

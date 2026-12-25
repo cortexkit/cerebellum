@@ -1336,7 +1336,10 @@ where
             display_name: target.bundle_identity.clone(),
             code: session.driver().app_code(&target),
         };
-        if !management.computer_grants().holds(caller, &need) {
+        if !management
+            .computer_grants()
+            .holds_for_pointer_dispatch(caller, &need)
+        {
             return Err(app_grant_required(&target));
         }
         Ok((target, action, window))

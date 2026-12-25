@@ -809,3 +809,50 @@ fn repeated_legacy_answers_choose_newest_in_either_order_and_new_ids_are_random(
         assert_ne!(first, second);
     }
 }
+
+/// The setting for signed apps gives no permission after the person removed one,
+/// until they allow the app again. An answer from before the removal doesn't
+/// count as that. For another Fonso nothing was removed.
+#[test]
+fn an_answer_from_before_a_removal_keeps_the_app_exception() {
+    use crate::cingulate_client::answer_time::{applying, AnswerTime};
+
+    let store = open(
+        Arc::new(InMemoryAgentGrantStorage::default()),
+        &empty_legacy(),
+    );
+    let mut setting = row();
+    setting.card_ref = Some(SETTING_APP_APPROVAL.into());
+    assert!(store.issue_from_app_setting(setting.clone(), NOW).unwrap());
+    store.revoke_matching(NOW, |_| true).unwrap();
+    let answer = |row: AgentGrant, uptime_ms| {
+        applying(AnswerTime::Unknown, Some(uptime_ms), || {
+            store.upsert_app_answer(row, NOW)
+        })
+        .unwrap();
+        store.live_rows(None, NOW).unwrap().len()
+    };
+    let removed_at = store.accepted_uptime_ms().unwrap();
+    assert_eq!(answer(row(), removed_at), 0);
+    assert!(!store.issue_from_app_setting(setting.clone(), NOW).unwrap());
+
+    let mut another = row();
+    another.holder = GrantHolder::Head {
+        agent_id: "another".into(),
+    };
+    assert_eq!(answer(another, removed_at), 1);
+    store.revoke_matching(NOW, |_| true).unwrap();
+
+    applying(AnswerTime::Answered(u64::MAX), None, || {
+        // A stamp from after now can't be compared with the removal either.
+        store.upsert_app_answer(row(), NOW)
+    })
+    .unwrap();
+    assert!(!store.issue_from_app_setting(setting.clone(), NOW).unwrap());
+
+    // An answer given now has no earlier time.
+    store.upsert_app_answer(row(), NOW).unwrap();
+    assert_eq!(store.live_rows(None, NOW).unwrap().len(), 1);
+    store.revoke_matching(NOW, |_| true).unwrap();
+    assert!(store.issue_from_app_setting(setting, NOW).unwrap());
+}
