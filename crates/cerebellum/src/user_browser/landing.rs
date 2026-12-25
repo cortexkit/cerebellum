@@ -13,9 +13,27 @@ pub(super) enum Seen {
     /// The top page was replaced, and its observer did not answer yet.
     Unobserved,
     /// The extension refused the action's own plan after sending its input,
-    /// because observation broke off. That is also how it answers when only
-    /// an embedded page was replaced.
+    /// with one of the reasons in [`can_follow_a_replaced_page`].
     Nothing,
+}
+
+/// Whether the extension refused a plan after sending its input, in a way that
+/// a page load caused by that input can explain.
+///
+/// The extension checks a plan again after each command and at its end: the
+/// frame it acted in, the focus of a pressed key, and the observer that saw the
+/// start. A page that was replaced fails whichever of these comes first, so the
+/// reason says nothing about the action. It proves no replacement either: a
+/// replaced embedded frame, or a page that moved the focus, gives the same
+/// reasons. Only [`replaced`] can tell.
+pub(super) fn can_follow_a_replaced_page(reply: &Value) -> bool {
+    reply["input_dispatched"] == true
+        && matches!(
+            reply["reason"].as_str(),
+            Some(
+                "observer_unavailable" | "frame_stale" | "frame_ambiguous" | "type_focus_not_ready"
+            )
+        )
 }
 
 /// The page that replaced `before`, once its observer answers. `None` if the

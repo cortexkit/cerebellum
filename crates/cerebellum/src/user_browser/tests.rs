@@ -493,6 +493,8 @@ impl Fixture {
                         let result =
                             if state.unpainted_input && click_regressions::focus_only(&command) {
                                 Err("viewport_not_ready".into())
+                            } else if let Some(reason) = state.after_click.refuses_unsent(&command) {
+                                Err(reason.into())
                             } else {
                                 navigation_guard::execute(&mut state, route, epoch, &command)
                             };

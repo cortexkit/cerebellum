@@ -17,6 +17,8 @@ pub(super) struct AfterClick {
     pub(super) child_replaced: bool,
     /// Refuse the click's plan with this reason although its input was sent.
     pub(super) refusal: Option<&'static str>,
+    /// Refuse that plan before it sends anything, so its input never happens.
+    unsent: bool,
     /// How long the extension takes to answer a plan that sent input.
     pub(super) reply_delay: Duration,
     /// Runs after the click's reply has been handed to the bridge.
@@ -62,6 +64,12 @@ impl AfterClick {
             && plan["commands"]
                 .as_array()
                 .is_some_and(|commands| self.follows(commands))
+    }
+
+    /// The reason for refusing `plan` before any of it runs.
+    pub(super) fn refuses_unsent(&self, plan: &Value) -> Option<&'static str> {
+        self.refusal
+            .filter(|_| self.unsent && self.refuses(plan))
     }
 
     pub(super) fn refuse(&self, state: &DoubleState) -> MessageBody {
