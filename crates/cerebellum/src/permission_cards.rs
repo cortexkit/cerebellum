@@ -197,6 +197,8 @@ pub(crate) mod website_subject {
     const OFFER: &str = ":website_access_v1=";
     const CHROME_DEMAND: &str = ":chrome_demand_v1=";
     const DEVICE_CHECK: &str = ":require_presence=true";
+    /// The lasting choice for all public sites asks for the device check by itself.
+    const PUBLIC_CHECK: &str = ":public_always_presence=true";
     /// Separates the per-choice scope digests from every other SHA-256 use.
     const CHOICE_SCOPE_CONTEXT: &[u8] = b"cerebellum website_access_v1 choice_scope\0";
 
@@ -295,6 +297,21 @@ pub(crate) mod website_subject {
         ))
     }
 
+    /// Add to a subject from [`encode`] whether the card asks for the device check on its
+    /// lasting choice for all public sites. A call that would ask for it must not join a
+    /// card that was filed without. The suffix for a check on the whole card comes after it.
+    pub(crate) fn with_public_check(mut subject: String, asks: bool) -> String {
+        if asks {
+            subject.push_str(PUBLIC_CHECK);
+        }
+        subject
+    }
+
+    fn without_checks(tail: &str) -> &str {
+        let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
+        tail.strip_suffix(PUBLIC_CHECK).unwrap_or(tail)
+    }
+
     /// Read terms for a selected option. `retained_site` is the frozen site
     /// terms from the raised card or the agent browser's pending record, not
     /// the waiting call's demand. The caller still binds the card to its holder
@@ -331,7 +348,7 @@ pub(crate) mod website_subject {
             return Err(InvalidFrozenWebsiteOffer);
         }
         let (origins, tail) = subject_tail(subject)?;
-        let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
+        let tail = without_checks(tail);
         if let Some(payload) = tail.strip_prefix(CHROME_DEMAND) {
             let [origin] = origins.as_slice() else {
                 return Err(InvalidFrozenWebsiteOffer);
@@ -403,7 +420,7 @@ pub(crate) mod website_subject {
         choice: BrowserGrantChoice,
     ) -> Result<(Vec<String>, WebsiteGrantTerms), InvalidFrozenWebsiteOffer> {
         let (origins, tail) = subject_tail(subject)?;
-        let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
+        let tail = without_checks(tail);
         let frozen = tail.strip_prefix(OFFER).ok_or(InvalidFrozenWebsiteOffer)?;
         let frozen: FrozenOffer =
             serde_json::from_str(frozen).map_err(|_| InvalidFrozenWebsiteOffer)?;

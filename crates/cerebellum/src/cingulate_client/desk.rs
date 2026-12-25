@@ -1590,6 +1590,12 @@ impl DeskSession<'_> {
         Ok(required)
     }
 
+    /// Whether Approvals can ask for the device check on one choice of a card. Without that
+    /// it might refuse the card, or take the choice without the check.
+    pub(crate) fn can_check_one_choice(&self) -> bool {
+        super::features::negotiated(self.route.features()).option_presence
+    }
+
     fn check_device_presence(&self, required: bool) -> Result<(), Ending> {
         if required && !super::features::negotiated(self.route.features()).card_picks {
             return Err(Ending::NoCard(NoCard::DeviceCheckUnsupported));
