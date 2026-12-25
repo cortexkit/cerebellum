@@ -358,3 +358,137 @@ async fn typing_and_selecting_are_reported_only_if_their_own_plan_confirmed_them
         }
     }
 }
+
+/// The reasons a click's own plan is refused with after its page was replaced.
+/// Which one it is depends only on the extension's check that ran next.
+const AFTER_THE_CLICK: [&str; 3] = ["frame_stale", "frame_ambiguous", "observer_unavailable"];
+
+/// A click on the point of a screenshot, in a claimed tab.
+async fn ready_point(fixture: &Fixture) -> Value {
+    let (tab, _, _) = ready(fixture).await;
+    let (image, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(image["outcome"], "ok", "{image}");
+    fixture.state.lock().unwrap().captures.clear();
+    json!({"browser":"user","action":"click_point","tab":tab,"snapshot_id":image["snapshot_id"],
+        "point":{"x":0,"y":0},"image_width_px":image["image_width_px"],
+        "image_height_px":image["image_height_px"],"intent":"click",
+        "severity":{"tier":2,"credential":false,"financial":false}})
+}
+
+#[tokio::test]
+async fn a_click_that_replaced_its_page_is_reported_whichever_check_noticed_it() {
+    for reason in AFTER_THE_CLICK {
+        for point in [false, true] {
+            for late in [0, 2] {
+                let case = format!("{reason}, by point: {point}, observer late by {late} reads");
+                let fixture = Fixture::new();
+                let request = if point {
+                    ready_point(&fixture).await
+                } else {
+                    ready(&fixture).await.2
+                };
+                replace(&fixture, Commit::DuringThePlan, NEXT, late);
+                fixture.state.lock().unwrap().after_click.refusal = Some(reason);
+                let (reply, _) = fixture.call(1, request, "allow_30m").await;
+                assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+                assert_landed(&reply, &case);
+                assert_only_reads_followed_the_click(&fixture);
+            }
+        }
+    }
+}
+
+/// The reasons prove nothing by themselves: a page that is still there keeps
+/// the reply unconfirmed, with the page as it is now.
+#[tokio::test]
+async fn the_same_refusals_without_a_new_page_stay_unconfirmed() {
+    for reason in AFTER_THE_CLICK {
+        for point in [false, true] {
+            let case = format!("{reason}, by point: {point}");
+            let fixture = Fixture::new();
+            let request = if point {
+                ready_point(&fixture).await
+            } else {
+                ready(&fixture).await.2
+            };
+            fixture.state.lock().unwrap().after_click.refusal = Some(reason);
+            let (reply, _) = fixture.call(1, request, "allow_30m").await;
+            assert_eq!(reply["reason"], reason, "{case}: {reply}");
+            assert_page(&reply);
+            assert_only_reads_followed_the_click(&fixture);
+        }
+    }
+}
+
+/// Without a sent click there is no action to report, even if the page was
+/// replaced meanwhile.
+#[tokio::test]
+async fn a_stale_frame_before_the_click_is_a_plain_refusal() {
+    let fixture = Fixture::new();
+    let (_, _, request) = ready(&fixture).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.refusal = Some("frame_stale");
+        state.after_click.unsent = true;
+    }
+    let (reply, _) = fixture.call(1, request, "allow_30m").await;
+    assert_eq!(reply["outcome"], "refused", "{reply}");
+    assert_eq!(reply["reason"], "frame_stale", "{reply}");
+    assert_eq!(reply["input_dispatched"], false, "{reply}");
+    assert!(fixture.state.lock().unwrap().inputs.is_empty(), "{reply}");
+}
+
+/// After a key the extension also reads back which field has the focus. That
+/// fails too once the field's page is gone.
+#[tokio::test]
+async fn a_key_that_replaced_its_page_is_reported_whichever_check_noticed_it() {
+    for reason in ["frame_stale", "frame_ambiguous", "type_focus_not_ready"] {
+        for replaced in [true, false] {
+            let case = format!("{reason}, page replaced: {replaced}");
+            let fixture = Fixture::new();
+            let (tab, page, _) = ready(&fixture).await;
+            {
+                let mut state = fixture.state.lock().unwrap();
+                state.after_click.step = Some("keyDown");
+                state.after_click.refusal = Some(reason);
+                state.press_key_submits = replaced;
+            }
+            let (reply, _) = fixture.call(1, enter(&tab, &page), "allow_30m").await;
+            if replaced {
+                assert_landed(&reply, &case);
+                assert_eq!(reply["page_changed"], true, "{case}: {reply}");
+            } else {
+                assert_eq!(reply["outcome"], "outcome_unknown", "{case}: {reply}");
+                assert_eq!(reply["reason"], reason, "{case}: {reply}");
+                assert_eq!(reply["input_dispatched"], true, "{case}: {reply}");
+            }
+        }
+    }
+}
+
+/// How much of a text went in stays open when its plan was refused, so a new
+/// page doesn't turn typing into `ok`.
+#[tokio::test]
+async fn typing_into_a_page_that_was_replaced_stays_unconfirmed() {
+    let fixture = Fixture::new();
+    let (tab, page, _) = ready(&fixture).await;
+    let request = json!({"browser":"user","action":"type","tab":tab,
+        "ref":reference(&page,"Message"),"text":"hello"});
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.after_click.step = Some("char");
+        state.after_click.refusal = Some("frame_stale");
+        state.after_click.then = Some(Box::new(move |state| {
+            state.tabs.get_mut(&tab).unwrap().loader += 1;
+        }));
+    }
+    let (reply, _) = fixture.call(1, request, "allow_30m").await;
+    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
+    assert_eq!(reply["reason"], "frame_stale", "{reply}");
+}

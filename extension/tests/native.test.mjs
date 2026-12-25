@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { NativeBridge, byteLength, chunks, CHUNK_BYTES, MAX_MESSAGE_BYTES } from "../native.mjs";
+import { DETACH_MS } from "../errors.mjs";
 import { EXTENSION_REVISION } from "../revision.mjs";
 import { BrowserEvents } from "../events.mjs";
 import { guardPolicy, setup, route, read, release, turn } from "./harness.mjs";
@@ -419,24 +420,76 @@ test("chunk splitter never splits astral Unicode or exceeds the UTF-8 cap", () =
 });
 
 
-test("native attach deadline reports unresolved detachment and drops the port", async t => {
+// A read whose attach Chrome hasn't answered when the 5 seconds for it end.
+async function lateAttach(t) {
   const f = await native(t);
-  const pause = deferred();
-  f.chrome.debugger.attach = () => pause.promise;
+  const answer = deferred();
+  f.chrome.debugger.attach = () => answer.promise;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   f.attach(1, f.cdp([read]));
   await turn();
   t.mock.timers.tick(5001);
   await turn();
-  const refusal = f.port.sent.find(frame => frame.message.body.type === "refused").message.body;
+  assert.equal(f.bridge.port, f.port, "the connection ended while Chrome could still answer");
+  assert.equal(f.port.sent.some(frame => ["refused", "cancelled"].includes(frame.message.body.type)), false);
+  return { ...f, answer };
+}
+
+const terminal = (f, type) => f.port.sent.find(frame => frame.message.body.type === type)?.message.body;
+
+test("native attach deadline reports unresolved detachment and drops the port after the wait for Chrome", async t => {
+  const f = await lateAttach(t);
+  t.mock.timers.tick(DETACH_MS);
+  await turn();
+  const refusal = terminal(f, "refused");
   assert.equal(JSON.parse(refusal.reason).reason, "attach_deadline");
   assert.equal(refusal.detached, false);
   assert.equal(f.bridge.port, null);
-  pause.resolve();
+  f.answer.resolve();
   await turn();
   assert.ok(f.chrome.calls.some(call => call[0] === "detach"));
   assert.equal(f.chrome.calls.some(call => call[0] === "cdp"), false);
 });
+
+for (const outcome of ["attaches", "rejects"]) for (const cancel of [false, true]) {
+  test(`native attach deadline keeps the port if Chrome ${outcome} late${cancel ? ", and a cancel gets its proof" : ""}`, async t => {
+    const f = await lateAttach(t);
+    if (cancel) f.send(1, { type: "cancel" });
+    t.mock.timers.tick(DETACH_MS - 1);
+    await turn();
+    if (outcome === "attaches") f.answer.resolve(); else f.answer.reject(new Error("Chrome answered late"));
+    await turn();
+    assert.equal((terminal(f, "refused") ?? terminal(f, "cancelled")).detached, true);
+    assert.equal(f.bridge.port, f.port);
+    assert.equal(f.bridge.entries.size, 0);
+    assert.equal(f.agent.active.size, 0);
+    assert.equal(f.chrome.calls.filter(call => call[0] === "detach").length, outcome === "attaches" ? 1 : 0);
+    assert.equal(f.chrome.calls.some(call => call[0] === "cdp"), false);
+  });
+}
+
+for (const finishes of [true, false]) {
+  test(`native cancellation waits for a slow detach${finishes ? "" : ", but not forever"}`, async t => {
+    const f = await native(t);
+    f.attach(1, f.cdp([read]));
+    await waitBody(f.port, "attached", 1);
+    const answer = deferred();
+    f.chrome.debugger.detach = () => answer.promise;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    f.send(1, { type: "cancel" });
+    await turn();
+    t.mock.timers.tick(DETACH_MS - 1);
+    await turn();
+    assert.equal(f.bridge.port, f.port);
+    assert.equal(terminal(f, "cancelled"), undefined, "the tab was reported free too early");
+    if (finishes) answer.resolve(); else t.mock.timers.tick(1);
+    await turn();
+    assert.equal(terminal(f, "cancelled")?.detached, finishes ? true : undefined);
+    assert.equal(f.bridge.port, finishes ? f.port : null);
+    answer.resolve();
+    await turn();
+  });
+}
 
 test("native dispatch deadline detaches without sending any command", async t => {
   const f = await native(t);

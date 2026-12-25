@@ -44,6 +44,9 @@ pub(crate) enum QueueRefusal {
     TargetBusy {
         /// The browser capability whose result vocabulary the reply uses.
         capability: &'static str,
+        /// What to do instead, where the browser isn't the Fonso browser: its
+        /// remedies name actions that don't exist in the person's Chrome.
+        remedy: Option<&'static str>,
         step: &'static str,
         /// `held_input_unconfirmed` for held-input quarantine; absent for
         /// execution quarantine.
@@ -74,6 +77,7 @@ impl QueueRefusal {
     pub(crate) fn remedy(&self) -> &'static str {
         match self {
             Self::WaitExpired => "An earlier action in this conversation is still running, so this call wasn't started. Wait a few seconds, then call again.",
+            Self::TargetBusy { remedy: Some(remedy), .. } => remedy,
             Self::TargetBusy { reason: Some(_), .. } => crate::browser_session::HELD_INPUT_REMEDY,
             Self::TargetBusy { reason: None, .. } => "An earlier action in this browser is still running, so this call wasn't started. Wait a few seconds, then call again. If it stays busy, call close and then launch.",
             Self::CapacityExhausted { .. } => "Too many browser calls are still running, so this one wasn't started. Wait a few seconds, then call again.",
@@ -100,6 +104,7 @@ impl QueueRefusal {
             step,
             reason,
             call,
+            ..
         } = self
         else {
             return None;
@@ -266,6 +271,7 @@ fn execution_quarantine(call: &SessionCall, planes: &Planes) -> Option<Quarantin
         } else {
             Quarantined::Refuse(QueueRefusal::TargetBusy {
                 capability: call.capability,
+                remedy: None,
                 step: "queue",
                 reason: None,
                 call: quarantine.call,
@@ -445,6 +451,7 @@ pub(crate) async fn enter(
         if !release_held_input(&call, planes).await {
             return Err(QueueRefusal::TargetBusy {
                 capability: call.capability,
+                remedy: None,
                 step: "preflight",
                 reason: Some(crate::browser_session::HELD_INPUT_UNCONFIRMED),
                 call: call.capability.to_string(),
@@ -650,6 +657,7 @@ mod tests {
             for reason in [None, Some(crate::browser_session::HELD_INPUT_UNCONFIRMED)] {
                 let refusal = QueueRefusal::TargetBusy {
                     capability,
+                    remedy: None,
                     step: "queue",
                     reason,
                     call: "Input.dispatchMouseEvent".into(),
@@ -720,6 +728,7 @@ mod tests {
                     } else {
                         Quarantined::Refuse(QueueRefusal::TargetBusy {
                             capability: crate::browser::NAVIGATE,
+                            remedy: None,
                             step: "queue",
                             reason: None,
                             call: "Page.navigate".into(),
