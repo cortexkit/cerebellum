@@ -2524,6 +2524,11 @@ mod tests {
             "reload or navigate the page itself before reading it again",
             json!({"reason_code": "filled_login_expired", "reason": "a filled password has been on this page for ten minutes"}),
         );
+        let came_back = refusal(
+            "authorization_denied",
+            "Open the page anew with `navigate`.",
+            json!({"reason_code": "filled_login_expired", "reason": "This page came back from the browser's history with a login that was filled in before, so it can't be read"}),
+        );
         let mut pending = crate::cingulate_client::desk::pending_reply("el_1");
         pending["context"] = context.clone();
         let cases = [
@@ -2621,6 +2626,13 @@ mod tests {
                 vec![
                     "Reload or navigate the page itself before reading it again.",
                     "Reason: a filled password has been on this page for ten minutes.",
+                ],
+            ),
+            (
+                came_back,
+                vec![
+                    "Open the page anew with `navigate`.",
+                    "Reason: This page came back from the browser's history with a login that was filled in before, so it can't be read.",
                 ],
             ),
         ];

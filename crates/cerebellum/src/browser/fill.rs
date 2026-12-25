@@ -378,6 +378,8 @@ pub enum FillRefusal {
     FilledPasswordOnPage,
     /// A read of a tab whose filled login has outlived its window.
     WindowExpired,
+    /// A read of a filled page that the tab had left and that Chrome brought back.
+    PageCameBack,
     /// The person's approval for using the login did not arrive. `asked`
     /// is false when the question could not be put to anyone.
     ApprovalNotGiven {
@@ -398,6 +400,7 @@ impl FillRefusal {
             | Self::LoginUnavailable { .. }
             | Self::FilledPasswordOnPage
             | Self::WindowExpired
+            | Self::PageCameBack
             | Self::ApprovalNotGiven { asked: true, .. } => "authorization_denied",
         }
     }
@@ -417,6 +420,7 @@ impl FillRefusal {
             Self::Aborted { insertion_attempted: true, .. } => "The login wasn't filled completely, and some of it may be on the page. Pictures of it are refused until you open the page again. Do that before you call fill_login again.",
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
+            Self::PageCameBack => "Open the page anew with `navigate`.",
             Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
             Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
@@ -449,6 +453,12 @@ impl FillRefusal {
             Self::WindowExpired => json!({
                 "reason_code": "filled_login_expired",
                 "reason": "a filled password has been on this page for ten minutes",
+            }),
+            // The remedy is the second half of this sentence, and a reply prints both.
+            // The code is the same as above: programs do the same about both.
+            Self::PageCameBack => json!({
+                "reason_code": "filled_login_expired",
+                "reason": "This page came back from the browser's history with a login that was filled in before, so it can't be read",
             }),
             Self::ApprovalNotGiven { decision, .. } => json!({
                 "reason_code": "login_approval_not_given",
@@ -492,6 +502,8 @@ pub(super) struct FillWindow {
     password: Arc<RedactionMaterial>,
     filled_at: Instant,
     cap: Duration,
+    /// Why reads are refused once the time is up.
+    refusal: FillRefusal,
 }
 
 type RedactionMaterial = StdMutex<Option<Vec<Zeroizing<String>>>>;
@@ -532,6 +544,7 @@ impl FillWindow {
             password,
             filled_at: Instant::now(),
             cap,
+            refusal: FillRefusal::WindowExpired,
         }
     }
 
@@ -544,6 +557,7 @@ impl FillWindow {
             password: Arc::default(),
             filled_at: Instant::now(),
             cap: Duration::ZERO,
+            refusal: FillRefusal::PageCameBack,
         }
     }
 
@@ -565,7 +579,7 @@ impl FillWindow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.timed_out() || guard.is_none() {
-            return Err(BrowserError::FillRefused(FillRefusal::WindowExpired));
+            return Err(BrowserError::FillRefused(self.refusal));
         }
         self.fields.extend(fields);
         guard
@@ -608,7 +622,7 @@ impl FillWindow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.timed_out() || guard.is_none() {
-            return Err(BrowserError::FillRefused(FillRefusal::WindowExpired));
+            return Err(BrowserError::FillRefused(self.refusal));
         }
         let result = use_redactor(&|text| {
             for secret in guard
@@ -621,7 +635,7 @@ impl FillWindow {
             }
         });
         if self.timed_out() {
-            return Err(BrowserError::FillRefused(FillRefusal::WindowExpired));
+            return Err(BrowserError::FillRefused(self.refusal));
         }
         Ok(result)
     }
@@ -842,7 +856,7 @@ impl super::ContextState {
     /// what an earlier fill left there.
     fn admit_fill(&self, document: &CommittedDocument) -> Result<(), BrowserError> {
         if self.filled_pages.contains(&document.loader_id) {
-            return Err(BrowserError::FillRefused(FillRefusal::WindowExpired));
+            return Err(BrowserError::FillRefused(FillRefusal::PageCameBack));
         }
         if let Some(window) = &self.fill_window {
             window.with_redactor(|_| ())?;
@@ -2356,6 +2370,7 @@ mod tests {
             },
             FillRefusal::FilledPasswordOnPage,
             FillRefusal::WindowExpired,
+            FillRefusal::PageCameBack,
             FillRefusal::ApprovalNotGiven {
                 decision: "declined",
                 asked: true,
@@ -2428,6 +2443,7 @@ mod tests {
             },
             FillRefusal::FilledPasswordOnPage,
             FillRefusal::WindowExpired,
+            FillRefusal::PageCameBack,
             FillRefusal::ApprovalNotGiven {
                 decision: "declined",
                 asked: true,

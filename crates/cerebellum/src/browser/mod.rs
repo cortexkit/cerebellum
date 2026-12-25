@@ -7335,6 +7335,7 @@ mod tests {
             },
             fill::FillRefusal::FilledPasswordOnPage,
             fill::FillRefusal::WindowExpired,
+            fill::FillRefusal::PageCameBack,
             fill::FillRefusal::ApprovalNotGiven {
                 decision: "declined",
                 asked: true,

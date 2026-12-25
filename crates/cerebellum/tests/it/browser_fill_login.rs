@@ -2220,6 +2220,10 @@ async fn reads_are_refused_after_the_window_runs_out_until_the_page_navigates() 
     assert_eq!(refused["outcome"], "authorization_denied", "{refused}");
     assert_eq!(reason_code(&refused), "filled_login_expired");
     assert_eq!(
+        refused["detail"]["reason"],
+        "a filled password has been on this page for ten minutes"
+    );
+    assert_eq!(
         reason_code(&fixture.screenshot().await),
         "filled_login_expired"
     );
@@ -2268,6 +2272,17 @@ async fn navigation_reply_releases_quarantine_only_after_main_loader_replacement
     );
 }
 
+/// The refusal of a filled page that Chrome brought back. It came back within seconds, so
+/// the reason isn't the one for a login that has been on the page for ten minutes.
+fn assert_came_back(refusal: &Value) {
+    assert_eq!(reason_code(refusal), "filled_login_expired", "{refusal}");
+    assert_eq!(
+        refusal["detail"]["reason"],
+        "This page came back from the browser's history with a login that was filled in before, so it can't be read"
+    );
+    assert_eq!(refusal["remedy"], "Open the page anew with `navigate`.");
+}
+
 /// Chrome keeps pages the tab has left and can show one again with its fields still
 /// filled. By then nothing knows what to mask, so the page isn't read at all.
 #[tokio::test]
@@ -2297,11 +2312,11 @@ async fn a_filled_page_that_comes_back_is_not_read_until_it_is_opened_anew() {
                 let read = fixture
                     .call("browser.snapshot", json!({"mode": mode}))
                     .await;
-                assert_eq!(reason_code(&read), "filled_login_expired", "{read}");
+                assert_came_back(&read);
                 assert!(!contains_password(&read), "{read}");
             }
             let picture = fixture.screenshot().await;
-            assert_eq!(reason_code(&picture), "filled_login_expired", "{picture}");
+            assert_came_back(&picture);
             // Leaving it frees the next page, however often that happens.
             fixture.page.navigate_away();
             assert_eq!(fixture.screenshot().await["outcome"], "ok");
@@ -2310,7 +2325,7 @@ async fn a_filled_page_that_comes_back_is_not_read_until_it_is_opened_anew() {
         if !by_the_fonso {
             fixture.page.go_back_to_filled_page();
             let refilled = fixture.call("browser.fill_login", old_refs).await;
-            assert_eq!(reason_code(&refilled), "filled_login_expired", "{refilled}");
+            assert_came_back(&refilled);
             assert_eq!(fixture.vault.requests().len(), asked);
         }
 
