@@ -68,8 +68,7 @@ impl AfterClick {
 
     /// The reason for refusing `plan` before any of it runs.
     pub(super) fn refuses_unsent(&self, plan: &Value) -> Option<&'static str> {
-        self.refusal
-            .filter(|_| self.unsent && self.refuses(plan))
+        self.refusal.filter(|_| self.unsent && self.refuses(plan))
     }
 
     pub(super) fn refuse(&self, state: &DoubleState) -> MessageBody {

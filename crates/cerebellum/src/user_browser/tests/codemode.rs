@@ -1253,7 +1253,7 @@ async fn a_run_is_held_back_by_a_quarantine_on_its_heads_tab() {
         .target()
         .execution(HEAD, "click", &args, budget);
     stuck.begin(true);
-    stuck.finish(false);
+    stuck.finish(true, false);
     // The head's own call on that tab is refused, and the run's call is
     // refused the same way.
     for (channel, corr) in [(HEAD.channel, 901), (RUN, 902), (2, 903)] {

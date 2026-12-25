@@ -672,6 +672,7 @@ async fn input_inner(
                 state
                     .claims
                     .insert(opened.tab.clone(), Arc::new(context.route));
+                state.opened.insert(opened.tab.clone());
                 // Chrome's _blank links are openerless by default. Opening a
                 // blank without an opener also lets the guarded first load run
                 // when Chrome cannot yet install a document observer.

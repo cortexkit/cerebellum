@@ -89,7 +89,10 @@ replay commands. Ignore stale epochs, ended invocation ids and duplicate dispatc
 Fixed deadlines: hello/attach/dispatch 5 seconds, whole reply 30 seconds, each
 chunk 5 seconds, detach/cancellation 2 seconds. The bridge owns its FIFO queue;
 overlapping extension invocations refuse as `action_busy` rather than forming a
-second hidden queue.
+second hidden queue. That includes an action that is still being cleaned up, so
+the bridge sends nothing after a `cancel` until `cancelled` or another detached
+terminal arrives. It answers its own caller after 2 seconds, and closes the
+connection if the acknowledgement hasn't come after 20.
 
 Attach rejections retain the `debugger_busy` machine code for compatibility;
 their `remedy` distinguishes another debugger, a missing tab, a restricted page,

@@ -1,6 +1,7 @@
 use super::*;
 
 pub(crate) mod click_regressions;
+mod late_proof;
 mod press_key;
 mod prompts;
 mod recorded_contracts;
@@ -250,6 +251,8 @@ pub(crate) struct DoubleState {
     hang_attach: bool,
     pause_flattened_reply: Option<website_reader::PauseFlattenedReply>,
     ignore_cancel: bool,
+    /// The action of the latest Cancel, for a proof that comes later.
+    last_cancelled: Option<u64>,
     stop_after_plan: Option<usize>,
     cancel_on_stop: bool,
     terminal: Option<Arc<crate::TerminalArbiter>>,
@@ -490,14 +493,15 @@ impl Fixture {
                                 })))
                             || state.hang_action == command["action"].as_str();
                         let inputs_before = state.inputs.len();
-                        let result =
-                            if state.unpainted_input && click_regressions::focus_only(&command) {
-                                Err("viewport_not_ready".into())
-                            } else if let Some(reason) = state.after_click.refuses_unsent(&command) {
-                                Err(reason.into())
-                            } else {
-                                navigation_guard::execute(&mut state, route, epoch, &command)
-                            };
+                        let result = if state.unpainted_input
+                            && click_regressions::focus_only(&command)
+                        {
+                            Err("viewport_not_ready".into())
+                        } else if let Some(reason) = state.after_click.refuses_unsent(&command) {
+                            Err(reason.into())
+                        } else {
+                            navigation_guard::execute(&mut state, route, epoch, &command)
+                        };
                         let input = result.as_ref().is_ok_and(|(_, input)| *input);
                         bridge.receive_for_policy_test(Message {
                             id: message.id,
@@ -612,6 +616,7 @@ impl Fixture {
                     }
                     MessageBody::Cancel => {
                         worker_state.lock().unwrap().cancels += 1;
+                        worker_state.lock().unwrap().last_cancelled = Some(message.id);
                         if worker_state.lock().unwrap().ignore_cancel {
                             continue;
                         }
@@ -4730,7 +4735,7 @@ async fn user_first_claim_keeps_quarantine_until_a_new_connection() {
     let next = clocked_reply(f.start_arbitrated(snapshot_args("handed")), 8).await;
     assert_eq!(next["outcome"], "target_busy", "{next}");
     assert!(next["detail"].get("reason").is_none(), "{next}");
-    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::time::advance(crate::user_browser_bridge::DETACH_PROOF_DEADLINE).await;
     until(|| f.planes.user_browser.connected_epoch().is_none()).await;
     let (epoch, _commands) = f.planes.user_browser.connect_for_policy_test();
     // A new extension connection has detached all work from the old one and

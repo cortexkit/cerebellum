@@ -31,10 +31,13 @@ impl Attempt<'_> {
     }
 
     fn invalidate(&self, state: &mut State) {
+        // The release may have ended this claim before the connection did.
+        state.forget_ended_claim(self.tab, *self.claim);
         if !self.is_current(state) {
             return;
         }
         state.claims.remove(self.tab);
+        state.opened.remove(self.tab);
         state.prompts.remove(self.tab);
         state.unobserved_blank.remove(self.tab);
         state.settlement_noted.remove(self.tab);
@@ -79,10 +82,9 @@ fn local_claim(context: &Context<'_>, tab: &str) -> Result<Arc<Route>, Value> {
         if state.connection != Some(context.connection) {
             return Err(static_refusal(refusal("not_connected")));
         }
-        let claim = state
-            .claims
-            .get(tab)
-            .ok_or_else(|| static_refusal(refusal("tab_not_claimed")))?;
+        let claim = state.claims.get(tab).ok_or_else(|| {
+            static_refusal(state.unclaimed(context.route, tab, "tab_not_claimed"))
+        })?;
         (
             Arc::clone(claim),
             state.ended_routes.contains(claim.as_ref()),
