@@ -33,6 +33,7 @@ impl Records {
 
     /// Take one message in. A step that follows has the new keys and the new group.
     fn hear(&mut self, message: &[u8]) {
+        self.no_book_since = None;
         let group = |records: &Self| records.book.fleet_id().map(str::to_owned);
         let before = group(self);
         let taken = Arc::make_mut(&mut self.book).take(message);
@@ -61,7 +62,7 @@ impl Records {
         self.group_known |= learned;
         // A computer that never shared anything has nothing to look at, and it gets no
         // file from a message alone.
-        let something_there = self.saved.is_some() || self.mark.is_some();
+        let something_there = self.saved.is_some() || self.something_was_shared;
         if (taken.changed() || learned) && something_there && self.computer().is_some() {
             self.look_again = true;
         }
@@ -70,7 +71,10 @@ impl Records {
 
 impl Fleet {
     pub(super) fn key_book_lost(&self) {
-        Arc::make_mut(&mut self.records().book).lost();
+        let mut records = self.records();
+        Arc::make_mut(&mut records.book).lost();
+        records.no_book_since.get_or_insert_with(Instant::now);
+        self.show_health(&records);
     }
 }
 
@@ -81,6 +85,8 @@ impl AgentGrants {
         loop {
             let opened = Instant::now();
             self.follow_key_book().await;
+            // Also when it never opened, so that health can say how long that lasts.
+            self.fleet.key_book_lost();
             // One that ends again at once is no reason to begin with the short pauses.
             if opened.elapsed() > LAST_PAUSE {
                 pause = FIRST_PAUSE;
@@ -104,7 +110,6 @@ impl AgentGrants {
             self.take_key_book(&message).await;
             next = watch.next().await;
         }
-        self.fleet.key_book_lost();
     }
 
     /// If the message changed something, every record is looked at again in the same

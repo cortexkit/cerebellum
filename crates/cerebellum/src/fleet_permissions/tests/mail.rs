@@ -975,6 +975,38 @@ async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_aga
     }
 }
 
+/// Without the mark a lost file looks as if nothing had ever been shared. The version of
+/// the email rules says that there was a "Don't allow".
+#[tokio::test]
+async fn a_lost_file_without_a_mark_doesnt_forget_that_the_person_forbade_something() {
+    let mut desk = Desk::new();
+    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    desk.caught_up().await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
+    desk.deliver(&boss).await.unwrap();
+    assert!(!desk.mark().exists());
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.devices.go_silent();
+    desk.restart();
+    assert!(matches!(
+        email_to(&desk, CEDAR, &[BOSS]).await,
+        Unavailable(_)
+    ));
+    assert_eq!(desk.health().len(), 1);
+    assert!(desk.grants.fleet.list_is_incomplete());
+
+    desk.devices.calls.lock().unwrap().clear();
+    desk.devices.say(|_| {});
+    desk.outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    desk.deliver(&boss).await.unwrap();
+    desk.caught_up().await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
+}
+
 /// The person has seen this one email, so a rule that may be out of date has no part
 /// in it.
 #[tokio::test]
@@ -1052,6 +1084,25 @@ async fn health_says_that_a_no_of_another_group_no_longer_counts() {
             assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, expected);
         }
     }
+}
+
+/// A later version keeps what a person said on this computer before anybody has signed it,
+/// and a computer can come back from it to this version.
+#[tokio::test]
+async fn health_also_names_the_former_group_for_a_no_that_nobody_has_signed() {
+    let mut desk = with(&[allow(1, ACME)]).await;
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(desk.file()).unwrap()).unwrap();
+    let unsigned = no(9, one(CEDAR), "exact:boss@acme.com").kept_unsigned();
+    saved["state"]["format"] = json!(2);
+    saved["state"]["own_denies"] = json!([unsigned]);
+    std::fs::write(desk.file(), saved.to_string()).unwrap();
+    desk.restart();
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    let health = desk.health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert!(health[0].contains("no longer counts on this computer"));
 }
 
 /// Several things can be wrong at once, and none hides another.

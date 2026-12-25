@@ -385,6 +385,11 @@ impl Publisher<'_> {
         self.rules.storage.keep_older_versions_out(&mut self.state)
     }
 
+    /// See [`Storage::a_shared_deny_was_there`].
+    pub(crate) fn a_shared_deny_was_there(&self) -> bool {
+        self.rules.storage.a_shared_deny_was_there()
+    }
+
     /// Put `next` in force in place of everything before. Call it only after the
     /// records behind it were saved.
     pub(crate) fn publish(&mut self, next: Shared) {

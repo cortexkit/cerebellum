@@ -216,6 +216,8 @@ pub(super) struct Devices {
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
+    /// What it replies when it takes the question for everything over.
+    pub(super) resync: Mutex<Value>,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -226,6 +228,7 @@ impl Devices {
         Self {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
+            resync: Mutex::new(json!({})),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
         }
@@ -280,7 +283,7 @@ impl Carrier for Line {
             }
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
-                carrier::RESYNC if takes => Ok(json!({})),
+                carrier::RESYNC if takes => Ok(self.0.resync.lock().unwrap().clone()),
                 _ if takes => Ok(json!({"queued": true})),
                 _ => Err(NoAnswer),
             }

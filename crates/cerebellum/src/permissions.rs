@@ -342,7 +342,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     } else {
         Vec::new()
     };
-    let all_shown = shown.len() == denies.len();
+    let mut all_shown = shown.len() == denies.len();
     grants.extend(shown);
     let shared = store.shared_rows();
     grants.extend(
@@ -351,9 +351,10 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
             .filter(|row| agent.is_none_or(|agent| agent == row.agent_id()))
             .map(describe_shared),
     );
+    // One that has begun to count since stands above.
+    waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
+    all_shown &= can_sign || waiting.is_empty();
     if can_sign {
-        // One that has begun to count since stands above.
-        waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
         grants.extend(waiting.iter().map(describe_waiting));
     }
     #[cfg(takeover_timed_approval_reviewed)]
@@ -362,7 +363,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let mut listed = json!({"grants": grants});
     if store.fleet.list_is_incomplete() || !all_shown {
         // Something is missing here: rows that can't be read or may not have come yet,
-        // or a "Don't allow" that counts and can't be shown.
+        // or one that can't be shown: a "Don't allow", or a permission that waits.
         listed["incomplete"] = json!(true);
     }
     Ok(listed)

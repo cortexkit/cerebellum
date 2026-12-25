@@ -21,7 +21,7 @@
 //! permissions pause until every removal was delivered again.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -152,31 +152,39 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
 }
 
 /// The groups of computers whose "Don't allow" this state holds.
-///
-/// The library keeps each record as the signed text that was delivered, and that
-/// text has a public form. Where it stands in the state is the library's own
-/// business, so this looks through all of it.
 pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
-    fn look(value: &Value, groups: &mut BTreeSet<String>) {
+    records_of(state, DENY_KIND).into_values().collect()
+}
+
+/// The records of this kind, by their ids, each with its group.
+///
+/// The library keeps each record as the signed text that was delivered, and one that
+/// this computer made and nobody has signed yet as the bare record. Both have a public
+/// form. Where they stand in the state is the library's own business, so this looks
+/// through all of it.
+fn records_of(state: &State, kind: &str) -> BTreeMap<String, String> {
+    fn look(value: &Value, kind: &str, found: &mut BTreeMap<String, String>) {
         match value {
-            Value::Array(values) => values.iter().for_each(|value| look(value, groups)),
-            Value::Object(members) => members.values().for_each(|value| look(value, groups)),
-            Value::String(text) if text.contains(DENY_KIND) => {
-                let container: Value = serde_json::from_str(text).unwrap_or_default();
-                let record = &container["record"];
-                if record["kind"] == DENY_KIND {
-                    groups.extend(record["fleet_id"].as_str().map(str::to_owned));
+            Value::Array(values) => values.iter().for_each(|value| look(value, kind, found)),
+            Value::Object(members) => members.values().for_each(|value| look(value, kind, found)),
+            Value::String(text) if text.contains(kind) => {
+                let read: Value = serde_json::from_str(text).unwrap_or_default();
+                let record = read.get("record").unwrap_or(&read);
+                let named = (record["id"].as_str(), record["fleet_id"].as_str());
+                if let (true, (Some(id), Some(group))) = (record["kind"] == kind, named) {
+                    found.insert(id.to_owned(), group.to_owned());
                 }
             }
             _ => {}
         }
     }
-    let mut groups = BTreeSet::new();
+    let mut found = BTreeMap::new();
     look(
         &serde_json::to_value(state).unwrap_or_default(),
-        &mut groups,
+        kind,
+        &mut found,
     );
-    groups
+    found
 }
 
 /// Where both files are.

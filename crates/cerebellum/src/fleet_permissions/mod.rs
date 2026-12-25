@@ -35,7 +35,8 @@
 //! sends no email and no reply meanwhile, as when the file of the email rules can't
 //! be read. The same holds from a start on until the records were looked at and
 //! saved. Without a file nothing was ever shared, and nothing changes, unless the
-//! mark says that there was one. Then no email leaves until the key book was read.
+//! mark or the email rules say that there was one. Then no email leaves until the key
+//! book was read.
 //!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
@@ -71,6 +72,7 @@ pub(crate) mod tests;
 
 pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
+pub(crate) use health::NOT_SAVED;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
 pub(crate) use removal::{EverywhereRequest, RemovalRecord};
@@ -129,6 +131,8 @@ struct Records {
     opened: bool,
     /// What the mark file says.
     mark: Option<Mark>,
+    /// Whether the mark or the email rules said at the start that something was shared.
+    something_was_shared: bool,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
     /// Which keys count and which group this computer is in, as Connected Devices last
@@ -142,6 +146,11 @@ struct Records {
     group_known: bool,
     /// A message changed the book, and no saved step has looked at the records since.
     look_again: bool,
+    /// Since when there is no key book. `None` while there is one, and before the first
+    /// try to get it.
+    no_book_since: Option<tokio::time::Instant>,
+    /// Delivered removals and "Don't allow" that couldn't be saved, as they came.
+    unsaved: Vec<Vec<u8>>,
     /// The last message had a device or a computer that this version can't check.
     signer_unread: bool,
     /// What a step uses that didn't ask Approvals: [`Tap::NeedsCheck`] if that was the
@@ -164,7 +173,9 @@ struct Records {
     dated_ahead: bool,
     /// Removals or a "Don't allow" may be missing, so the library pauses everything.
     paused: bool,
-    /// When Connected Devices was last asked to deliver everything again.
+    /// When Connected Devices was last asked to deliver everything again, or when the last
+    /// delivery after that came. Asking begins the delivery anew, so a slow one would
+    /// never reach its end if the time counted from the question.
     asked_for_all: Option<tokio::time::Instant>,
     /// The group for which Connected Devices took that question over, in this start and
     /// since this computer came into the group.
@@ -179,7 +190,7 @@ impl Records {
     /// Whether there are records, or were some, that the library hasn't looked at
     /// yet in this start.
     fn unopened(&self) -> bool {
-        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.mark.is_some())
+        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.something_was_shared)
     }
 }
 
@@ -284,8 +295,10 @@ impl Fleet {
         exclusion: Option<Box<dyn crate::login_capture::BackupExclusion>>,
     ) -> Self {
         let place = Place::new(module, exclusion);
+        let mark = place.load_mark();
         let mut records = Records {
-            mark: place.load_mark(),
+            something_was_shared: mark.is_some(),
+            mark,
             ..Records::default()
         };
         match place.load() {
@@ -542,6 +555,9 @@ impl AgentGrants {
             .lock_at_start()
             .expect("nobody uses the email rules before the module has started");
         let mut records = self.fleet.records();
+        // The mark isn't always there: it needs a folder that no backup holds.
+        records.something_was_shared |= mail.a_shared_deny_was_there();
+        self.fleet.show_health(&records);
         if let Some(unusable) = records.unusable {
             mail.hold_back(Problem::Unusable(unusable).no_email_leaves());
         } else if records.saved.is_some() {
@@ -551,8 +567,7 @@ impl AgentGrants {
             // outbox tries again.
             let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
         } else if records.unopened() {
-            // The mark says that something was shared, and a "Don't allow" may have
-            // been among it.
+            // Something was shared, and a "Don't allow" may have been among it.
             mail.hold_back(Problem::ConnectedDevicesSilent.no_email_leaves());
         }
         drop(records);
@@ -568,23 +583,15 @@ impl AgentGrants {
         &self,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
     ) -> Result<Stepped<T>, Problem> {
-        self.fleet_step_with(None, run).await
-    }
-
-    /// `asked` is what Approvals has just said about a tap, if this step needs that.
-    async fn fleet_step_with<T>(
-        &self,
-        asked: Option<Tap>,
-        run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
-    ) -> Result<Stepped<T>, Problem> {
         // The email rules first, then the records. See the module's description.
         let mut mail = self.fleet.mail().lock().await;
         crate::journal::off_worker(|| {
             let mut records = self.fleet.records();
-            self.fleet_step_locked(&mut mail, &mut records, asked, run)
+            self.fleet_step_locked(&mut mail, &mut records, None, run)
         })
     }
 
+    /// `asked` is what Approvals has just said about a tap, if this step needs that.
     fn fleet_step_locked<T>(
         &self,
         mail: &mut Publisher<'_>,
@@ -625,12 +632,12 @@ impl AgentGrants {
             requested: Vec::new(),
             random_failed: &failed,
         };
+        if records.group_changed && !moved {
+            work.leave_every_group();
+        }
         if !records.opened {
             work.opened(records.mark.as_ref());
         } else if moved || records.look_again {
-            if records.group_changed && !moved {
-                work.leave_every_group();
-            }
             work.recheck();
         }
         let before_run = (

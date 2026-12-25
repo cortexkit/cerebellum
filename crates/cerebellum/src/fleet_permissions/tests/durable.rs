@@ -581,6 +581,28 @@ async fn a_catch_up_that_this_start_didnt_ask_for_ends_no_pause() {
     assert!(desk.allows(SITE, COMPOSE));
 }
 
+/// Only the empty reply says that everything will come.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_was_answered_in_another_form_ends_no_pause() {
+    let desk = restored().await;
+    for other in [
+        json!({"outcome": "refused"}),
+        json!({"result": {}}),
+        Value::Null,
+    ] {
+        *desk.devices.resync.lock().unwrap() = other.clone();
+        desk.outbox(false).await;
+        says_caught_up(&desk).await;
+        assert!(!desk.allows(SITE, COMPOSE), "{other}");
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    }
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 3);
+    *desk.devices.resync.lock().unwrap() = json!({});
+    desk.outbox(false).await;
+    says_caught_up(&desk).await;
+    assert!(!desk.grants.fleet.records().paused);
+}
+
 /// What was asked for one group says nothing about another one.
 #[tokio::test(start_paused = true)]
 async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
@@ -650,6 +672,35 @@ async fn being_away_counts_although_it_couldnt_be_saved() {
     desk.devices.say(|_| {});
     desk.hear().await;
     assert!(!desk.allows(SITE, COMPOSE));
+    desk.outbox(false).await;
+    says_caught_up(&desk).await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+/// The same while the first look of a start couldn't be saved. The mark still fits then,
+/// so nothing else would start the pause.
+#[tokio::test]
+async fn being_away_counts_before_the_first_look_of_a_start_was_saved() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.deliver(&Permission::new(2, vec![site("agent-marble", EXAMPLE, "browse")]).sign())
+        .await
+        .unwrap();
+    // A Fonso that was deleted meanwhile gives the first look something to save.
+    desk.ended.insert("agent-marble");
+    let mut undo = None;
+    desk.reopen(|file| {
+        undo = Some(block(file));
+        Box::new(|| {})
+    });
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    undo.unwrap()();
+    desk.devices.say(|_| {});
+    desk.hear().await;
+    assert!(desk.grants.fleet.records().opened);
+    assert!(!desk.allows(SITE, COMPOSE), "a removal may be missing");
     desk.outbox(false).await;
     says_caught_up(&desk).await;
     assert!(desk.allows(SITE, COMPOSE));

@@ -15,7 +15,7 @@ use tokio::{sync::watch, time::Instant};
 
 use crate::{
     email_rules,
-    fleet_permissions::{EverywhereRequest, Problem, RemovalRecord},
+    fleet_permissions::{EverywhereRequest, Problem, RemovalRecord, NOT_SAVED},
     mail_handoffs::{Drain, Settlement},
     permissions, Planes,
 };
@@ -65,7 +65,7 @@ enum Why {
     /// The permission is removed, but Mail still has an email that it let go.
     EmailOutstanding,
     /// What happened to a removal of a shared permission.
-    Shared(&'static str),
+    Shared(Problem),
 }
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -151,14 +151,20 @@ impl FirstDrain {
     }
 
     /// What `ck health` says while no permission from a card is used, because a
-    /// removal that has to come first isn't finished.
+    /// removal that has to come first isn't finished. After that, only that a removal
+    /// of a shared permission couldn't be saved.
     pub(crate) fn health_message(&self) -> Option<String> {
         let held_by = self.held_by();
-        let unfinished = held_by.as_ref().filter(|_| self.draining())?;
-        Some(match unfinished.why {
+        let unfinished = held_by.as_ref()?;
+        if !self.draining() {
+            return matches!(unfinished.why, Why::Shared(Problem::NotSaved))
+                .then(|| NOT_SAVED.to_owned());
+        }
+        Some(match &unfinished.why {
             Why::EmailOutstanding => "What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(),
             Why::Shared(why) => format!(
-                "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {why}"
+                "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {}",
+                why.message()
             ),
         })
     }
@@ -369,7 +375,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 Err(problem) => {
                     let why = match problem {
                         Problem::SendOutstanding => Why::EmailOutstanding,
-                        problem => Why::Shared(problem.message()),
+                        problem => Why::Shared(problem),
                     };
                     store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(());
@@ -391,7 +397,7 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                     (permissions::RevokeOutcome::CheckRequired, None)
                 }
                 Err(permissions::StoreError::Shared(problem)) => {
-                    let why = Why::Shared(problem.message());
+                    let why = Why::Shared(problem);
                     store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(());
                 }
