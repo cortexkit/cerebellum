@@ -194,13 +194,14 @@ impl Kind for Reply {
     fn check_saved<A: Adapter>(
         &self,
         mail: &mut A,
+        message: &mut A::Message,
         budget: &mut Budget,
         left: Duration,
         draft: &MailDraft,
         check: &impl Fn() -> Result<(), Refusal>,
     ) -> Result<(), Refusal> {
         let before = self.drafts.as_ref().ok_or_else(place::not_checked)?;
-        before.check_new(mail, budget, left, draft, check)
+        before.check_new(mail, message, budget, left, draft, check)
     }
 
     fn card(&self) -> Card {

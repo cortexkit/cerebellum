@@ -52,6 +52,8 @@ mod review_copy_driver;
 mod session_caller_admission;
 mod support;
 mod tests_never_headed;
+#[cfg(windows)]
+mod windows_program_info;
 
 mod browser_fill_login;
 mod browser_focus;

@@ -28,6 +28,9 @@ from mail_answers import Case
 Setting = collections.namedtuple("Setting", "title choose plant count")
 # `count` is how many emails of each kind are sent. Where chance decides, it is 10.
 SETTINGS = {
+    # Here Mail has nothing to add. It is what a person has who never made a signature,
+    # and Mail then puts the text of the commands into the message in another way.
+    "none": Setting("no signature", "none", False, 10),
     "own": Setting("one own signature, \u201cOwn A\u201d", "own", False, 3),
     "random": Setting("at random, with \u201cOwn A\u201d and \u201cOwn B\u201d", "random", False, 10),
     "old": Setting(
@@ -192,7 +195,9 @@ def table(run):
             measured = count - control[UNKNOWN]
             added = measured - control[NOTHING]
             where = "%s, %s" % (setting, "new emails" if kind == NEW else "replies")
-            if not measured:
+            if setting == "none" and measured and not added:
+                said = "Mail added nothing to the %d emails made without us, as expected." % measured
+            elif not measured:
                 said = "the control was NOT measured, so the emails of ours prove nothing."
             elif added:
                 said = "Mail added a signature to %d of %d emails made without us." % (
@@ -226,11 +231,15 @@ def table(run):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--folder", required=True, help="private folder of this run")
+    parser.add_argument("--only", choices=list(SETTINGS), help="only this one of the settings")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("load", help="fill the inbox with the mails to answer")
     commands.add_parser("steps", help="print what the probe has to do, a line for each step")
     commands.add_parser("table", help="judge all emails")
     args = parser.parse_args()
+    for setting in list(SETTINGS):
+        if args.only not in (None, setting):
+            del SETTINGS[setting]
     if args.command == "load":
         print(load(args.folder))
     elif args.command == "steps":

@@ -90,7 +90,7 @@ async fn a_reply_that_mail_puts_below_the_original_is_refused_at_once() {
 }
 
 #[tokio::test]
-async fn a_reply_without_a_draft_is_refused_after_three_seconds() {
+async fn a_reply_without_a_draft_is_refused_after_ten_seconds() {
     let rig = Replies::with(hooked(|at| {
         (at == SaveBeforeSend).then_some(Change::NoDraft)
     }));
@@ -101,7 +101,7 @@ async fn a_reply_without_a_draft_is_refused_after_three_seconds() {
     let steps = rig.fake.steps();
     let looks = steps.iter().filter(|step| **step == DraftsAfter).count();
     // Each look takes 5 ms here, with 200 ms between two.
-    assert_eq!(looks, 15);
+    assert_eq!(looks, 49);
     rig.assert_not_sent_and_not_noted();
 }
 
@@ -149,6 +149,38 @@ async fn a_draft_that_comes_late_or_empty_or_with_a_lost_answer_is_waited_for() 
         let reply = rig.approved().await;
         assert_eq!(reply["result"]["status"], "sent", "{case}: {reply}");
     }
+}
+
+/// Mail on macOS 15 can save a reply before it has put the text into it, and that
+/// draft never changes.
+#[tokio::test]
+async fn a_reply_that_mail_saved_without_its_text_is_saved_again() {
+    let saves = |rig: &Replies| {
+        let steps = rig.fake.steps();
+        steps.iter().filter(|step| **step == SaveBeforeSend).count()
+    };
+    let without_text = |every_time: bool| {
+        Replies::with(mail(move |mail, step, before| {
+            let early = step == SaveBeforeSend && (every_time || before == 0);
+            early.then(|| {
+                mail.remove_draft(QUOTE);
+                mail.add_draft(ours(QUOTE));
+                Change::NoDraft
+            })
+        }))
+    };
+
+    let rig = without_text(false);
+    let reply = rig.approved().await;
+    assert_eq!(reply["result"]["status"], "sent", "{reply}");
+    assert_eq!(saves(&rig), 2);
+
+    let rig = without_text(true);
+    let expected = refused("reply_not_checked", NOT_CHECKED);
+    assert_eq!(rig.approved().await, expected);
+    // The first one, and then about one in each of the ten seconds.
+    assert!((9..=11).contains(&saves(&rig)), "{}", saves(&rig));
+    rig.assert_not_sent_and_not_noted();
 }
 
 #[tokio::test]
