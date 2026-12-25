@@ -9,9 +9,9 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 use super::*;
 use crate::authorization::COMPOSE;
 
-const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1-pretag/key-book.json");
+const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
-const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1-pretag/cases.json");
+const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1/cases.json");
 const REMOVED_SHA256: &str = "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3";
 const SITE: &str = "https://www.example.com";
 const MINUTE: Duration = Duration::from_secs(60);
