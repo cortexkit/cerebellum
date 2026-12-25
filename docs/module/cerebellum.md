@@ -9,6 +9,7 @@ Your Fonso, the AI partner you work with in Alfonso, can use a separate browser,
 - **Uses desktop apps.** It reads an app's window through the interface that the system offers to screen readers, and acts on it: pressing buttons and menu items, writing into fields, typing, sending key shortcuts, opening apps and waiting for something to appear. Most of this happens without bringing the app to the front.
 - **Takes over the mouse when you allow it.** For the few things that need the real pointer, a Fonso can move, click, drag and scroll where the platform supports it (see below). Once it sees you touch the mouse or keyboard, it sends nothing further.
 - **Reads your calendar, reminders, contacts, messages and mail on macOS**, when you turn that on for a Fonso and choose what it may read. It can't change anything there.
+- **Writes emails in Apple Mail on macOS**, when you turn that on for a Fonso: drafts, new emails, and replies to mail that came to one address you chose. You see each email on a card before it goes out, unless you always allow emails to that person.
 - **Hands sign-ins to and from the Credential Vault.** You can sign in to a site in a fresh, empty browser window and have the signed-in session saved in the vault, and a Fonso can fill a sign-in form in its own browser from a login saved in the vault without ever seeing the password.
 - **Keeps an audit journal** of every action, written before the action runs, without the text typed or shown on screen.
 
@@ -92,13 +93,15 @@ With **Ask by level**, the card asks for the level the action needs. If a later 
 - **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
 - **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443.
 - **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
-- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it covers every spelling that may reach the same mailbox: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, and the other domains of Gmail, iCloud and Proton.
+- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it also covers these other spellings of it: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, the dots and hyphens in a Yandex address, and the other domains of Gmail, iCloud, Proton and Yandex. Other providers may have more names for one mailbox.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
-An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so.
+An app card asks to **Allow access to** the app, for reading and acting inside it. Depending on who is asking, it offers **Use** the app **for 30 minutes** or **Allow this call once**, **Always allow** the app, the whole computer for 30 minutes or always (marked as risky), and **Don't allow**. If an app's code signature changes after you approved it, the card says so. A permission for 30 minutes also ends when Browser and Computer Use restarts.
 
-A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.
+Some programs run many different apps, such as Python, Java or Node. For those there's no **Always allow**, because one yes would count for every app that runs in them: on Windows the permission lasts until the program closes, on macOS 30 minutes. On Linux a Fonso can't use them as apps.
+
+A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is different, and so is a program in a console window of Windows, such as `ssh` or `wsl`: in it a Fonso can run any command as you. Its card says so and offers 30 minutes at most, for the terminal or for the whole computer. If you have already always allowed the whole computer, the card offers only the terminal. A terminal that you always allowed in an earlier version asks again. An editor with a terminal inside, such as VS Code, and an app that can run scripts, such as Shortcuts, count as ordinary apps.
 
 ### Approve a mouse takeover
 
@@ -121,13 +124,32 @@ This works on macOS. Each of the five is an ability that you turn on for one Fon
 1. In the Alfonso desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
 2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
 3. Press **Save** and confirm that it's you.
-4. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper program `ck-cerebellum-fda`; the app shows you where to turn it on.
+4. macOS asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper app **Mail and Messages for Fonsos**; Alfonso shows you where to turn it on.
 
 You can also just ask your Fonso for something in your calendar. It then sends you an approval card for the ability.
 
 A Fonso sees only what you chose. If you listed single people in Messages, it sees a group chat only when you listed everyone in it. It can read, but not send, change or delete. What it reads goes to the AI model it works with, like everything else it reads.
 
+To let a Fonso handle the mail to one address only, such as `billing@example.com`, turn on **Mail to one address** and type the address. It then reads only the mail in Mail's inboxes that has this address in To or Cc and isn't junk. This one asks Mail itself, so Mail has to be open, and nothing needs Full Disk Access for it. An automation can ask whether new mail came for this address. It gets the number, but no sender, subject or text.
+
 To stop it, untick the ability on the same page and save, or press **Revoke** beside it in the list **Permissions** on the page **Computers**.
+
+### Let a Fonso write emails in Apple Mail
+
+This works on macOS, with the accounts you set up in Mail.
+
+1. Turn on the ability for writing emails for one Fonso, in the same place as above.
+2. Keep Mail open. Alfonso doesn't open it by itself.
+3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
+
+Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can also allow or block addresses and whole domains yourself on the page **Permissions**. A **Don't allow** always wins.
+
+If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
+
+Two things are due to Apple Mail:
+
+- **An email's text stands in Mail's list of signatures for a moment**, under a name that begins with "Alfonso temporary text". If Mail quits just then, it can stay there; Alfonso removes it later, and `ck doctor` tells you as long as it may still be there.
+- **Mail stops answering programs after 63 emails made by programs**, until it's restarted. Alfonso stops before that. If an email you allowed is waiting and nobody has used the computer for five minutes, Alfonso quits Mail and opens it again. It doesn't do that while an email is open in Mail. Otherwise the Fonso asks you to restart Mail.
 
 ### Choose background or foreground app use
 
@@ -149,18 +171,20 @@ Platform availability:
 | | Fonso's own browser | Your Chrome | Desktop apps |
 | --- | --- | --- | --- |
 | macOS | Yes | Yes | Yes |
-| Windows | Yes | Yes | Not yet |
+| Windows | Yes | Yes | Mostly; see below |
 | Linux (X11) | Yes | Yes | Partly; see below |
 | Linux (Wayland) | Yes | Yes | Partly; see below |
+
+On a Mac, it needs macOS 15, 26 or 27.
 
 Where the platforms differ:
 
 - **Fonso's own browser** needs Google Chrome (the Stable version). Other browsers from the Chrome family don't work for it. On Linux, Chrome must come from Google's `.deb` or `.rpm` package, not from Snap or Flatpak, and it needs a desktop: on a server without one, a Fonso has no browser of its own.
 - **Saving a sign-in in the Credential Vault** works on macOS and Windows. It isn't available on Linux.
 - **Copying a sign-in from another browser on this computer** into the Fonso's browser works on macOS only, from Chrome, Chrome Canary, Brave, Edge, Chromium and Arc. Safari's sign-ins can't be copied. On Windows, Chrome protects saved sign-ins so that only Chrome can read them.
-- **Desktop apps on Windows** aren't available yet.
-- **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for `ck-cerebellum`, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
-- **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only; Calendar and Reminders need macOS 14 or later. Two small helper programs do the reading, `ck-cerebellum-pim` for the first three and `ck-cerebellum-fda` for Messages and Mail. They must sit beside `ck-cerebellum`, where the installer puts them. Give **Full Disk Access** (System Settings > Privacy & Security) only to `ck-cerebellum-fda`, not to `ck-cerebellum` or `ck-cerebellum-pim`. If you build from source, the readers stay off: only a release that passed their security review contains them.
+- **Desktop apps on Windows** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work; the app comes to the front for a moment and your app comes back. With your approval, a Fonso can move and scroll the real mouse. It can't click or drag with it yet: it presses buttons and menu items by name instead, or by their place in a picture. Apps from the Microsoft Store, such as Calculator, work after you have opened them; a Fonso can't open them. A program that runs as administrator can't be used. [Desktop apps on Windows](https://github.com/cortexkit/cerebellum/blob/main/docs/windows-desktop.md) has the details.
+- **Desktop apps on macOS** need the Accessibility, Screen Recording and Input Monitoring permissions for **Browser and Computer Use**, granted in System Settings > Privacy & Security. macOS 27 renamed the Accessibility pane to Device Control and Data Access; the module's refusals use the name your macOS shows. Reading, pressing, writing into fields and typing work with the app in the background. A shortcut (with Command, Control or Option) sent to an app in the background needs a mouse-and-keyboard takeover approval, which brings the app forward briefly.
+- **Reading Calendar, Reminders, Contacts, Messages and Mail** works on macOS only. Two small helper apps do the reading: **Calendars and Contacts for Fonsos** for the first three, and **Mail and Messages for Fonsos** for the other two. Setup puts them beside Browser and Computer Use; leave them there. Give **Full Disk Access** (System Settings > Privacy & Security) only to **Mail and Messages for Fonsos**, not to the other two. If you build from source, the readers stay off: only a release that passed their security review contains them.
 - **X11 and Wayland** are the two ways a Linux desktop puts windows on the screen. `echo $XDG_SESSION_TYPE` in a terminal prints which one yours uses.
 - **Desktop apps on Linux (X11)** can be listed and opened, read, pressed, written into, waited on, and pictured one app window at a time. Typing and shortcuts work and can bring a background app forward; returning to the previous window is conditional. Mouse takeover can move, click, drag and scroll with your approval. Clicking, scrolling or pressing at a screen position, and pictures of the whole screen, aren't available.
 - **Desktop apps on Linux (Wayland)** can read an app's contents, press, write into fields, list and open apps, and wait. Wayland doesn't let a program confirm where typed keys or pointer movements land, so typing, shortcuts and mouse takeover are refused, and pictures of windows aren't available.
@@ -184,13 +208,15 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
+- **To whom your Fonsos may send emails without asking, and to whom never**, with the addresses.
+- **Two short notes about Apple Mail**: that an email's text may still be among Mail's signatures, and that Alfonso is restarting Mail.
 - **Which emails your Fonsos answered** at the address you gave them, so that the card for a second answer can say so. Each entry is a time and a code that can't be turned back into the email: no address, subject or text. At most 5,000 entries are kept.
 - **Approval cards you haven't answered yet**, with the site or app each one is about.
 - **Installed abilities**, and working records without any content: which calls were answered (48 hours), rows waiting to be shown in the conversation (at most a day; each names the action, and the site or app), and how long apps took to start and to return to the front.
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
+CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed or blocked for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 
@@ -203,6 +229,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site.
 - **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
+- **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
 - **Bringing apps to the front** for foreground app use.
 - **Filling in a saved login** from the vault, which the vault asks you to approve.
@@ -220,7 +247,7 @@ No approval allows these:
   - Windows: Windows+L, Ctrl+Alt+Delete, Ctrl+Alt+End and Windows+X, even with other modifier keys held.
   - Linux: Alt+SysRq combinations, Super+L, a Super key tap on its own, Ctrl+Alt+L, Ctrl+Alt+Delete, Ctrl+Alt+Backspace, Ctrl+Alt+F1 to F12, and the power, sleep, suspend, hibernate, log-off and screensaver keys.
 - **Menu items that end or suspend your session or empty the Trash**, such as log out, restart, shut down, force quit, lock screen and sleep. On macOS that covers the whole Apple menu in every app, and any menu item whose keyboard shortcut is one of the refused key combinations, in any language. While an app on macOS shows an open menu, a Fonso can't send it any key except Esc, because arrow keys and Return would reach those items too.
-- **Typing into password and payment card fields** in a browser, and into password fields in an app (on macOS with one limit, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
+- **Typing into password and payment card fields** in a browser, and into password fields in an app (with limits on macOS and Windows, see [Known limits](#known-limits)). A Fonso asks you to enter those yourself, or hands you the sign-in page.
 - **The Alfonso desktop app** on every platform, iPhone Mirroring on macOS and Phone Link on Windows, because you confirm actions yourself there. Neither Fonsos nor their workers may read or act in them.
 - **Pages that aren't web pages**, such as `file://` and `chrome://` addresses.
 
@@ -236,6 +263,12 @@ Programs running under your own account are a different matter:
 This includes a Fonso's own shell commands, which run as you. On Windows and Linux, treat anything a Fonso can run as able to reach the sign-ins in its own browser. The real protection is running those commands in a sandbox, which CortexKit is building.
 
 **Password fields in apps on macOS.** A Fonso looks at the field before it types, and again after every Tab and new line in its text, and stops at a password field. It waits half a second for the app to move there. If a Tab hasn't left a field with one line by then, it types nothing more. If an app takes longer after a new line, or moves to a password field by itself while ordinary letters are typed, the rest of the Fonso's text can land in that field. The Fonso still can't read what's in it.
+
+**Password fields in apps on Windows.** A Fonso looks at the field before it types, after every Tab and new line, and at least every 32 characters, and stops at a password field. If an app moves to a password field by itself while ordinary letters are typed, up to 31 characters can still land there. Some programs draw their own fields and tell Windows nothing about them, as many Java programs, Tk programs and games do. In those a Fonso can't type at all.
+
+**Shortcuts of other programs on Windows.** A shortcut that another program has reserved with Windows isn't covered by the permission for the app: it needs the one for the whole computer. Windows doesn't tell about every such shortcut, so in rare cases a key can reach the other program.
+
+**An answer that a Fonso hasn't used yet.** If you answer a card after the Fonso has stopped waiting, the answer counts from its next call in that conversation on. Until then the permission isn't on the Permissions page, so you can't remove it there. Once you remove a permission, no answer you gave earlier brings it back.
 
 **Company networks.** Some networks reach the internet only through a proxy, or open encrypted connections with a certificate of their own. The Fonso's own browser is Google Chrome, and behaves there as yours does:
 
@@ -371,6 +404,8 @@ On macOS and Linux, `ck doctor` and `ck health cerebellum` tell you for seven da
 
 `ck doctor` also checks that its program is installed and that it runs healthy.
 
+On macOS, `ck doctor` tells you when the text of an email may be left in Mail's signatures. Open Mail, and Alfonso removes it if macOS lets it control Mail. You can also delete it in Mail's settings under Signatures.
+
 ### `ck health cerebellum`
 
 `ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has made no progress for more than 2 seconds, when an action has waited in line or run for more than 30 seconds, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
@@ -379,8 +414,9 @@ When an ability from the Catalog can't be installed because its package breaks a
 
 ### Common refusals
 
-- **A macOS permission is missing.** Desktop actions on macOS need Accessibility (called Device Control and Data Access from macOS 27), Screen Recording and Input Monitoring for `ck-cerebellum`. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
+- **A macOS permission is missing.** Desktop actions on macOS need Accessibility (called Device Control and Data Access from macOS 27), Screen Recording and Input Monitoring for **Browser and Computer Use**. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
 - **A Mail read failed.** The Mail reader needs its store files to be readable. Those files may not be readable while Mail is closed, so open Mail and try again.
+- **A Fonso can't write or read mail in Apple Mail.** Mail has to be open, and macOS has to allow Browser and Computer Use to control it: System Settings > Privacy & Security > Automation. If Mail has reached its limit for emails made by programs, quit it and open it again.
 - **The screen is locked.** Desktop actions are refused while the screen is locked. Unlock it and try again, or have the Fonso use the site's web version in its own browser, which works while the screen is locked. On Linux, only the desktop's own screen lock is recognised, not simple lockers such as i3lock or slock.
 - **No usable desktop session on Linux.** Desktop actions need an active desktop session that can be checked; use one.
 - **Typing, shortcuts or mouse takeover refused on Wayland.** Wayland doesn't allow them; the Fonso can still read, press and write into fields.

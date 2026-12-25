@@ -59,9 +59,9 @@ screen text.
 
 | | Fonso's own browser | Your Chrome | Desktop applications |
 | --- | --- | --- | --- |
-| macOS | Yes | Yes | Yes |
+| macOS 15, 26 and 27 | Yes | Yes | Yes |
 | Linux | Yes | Yes | Partly (see below) |
-| Windows | Yes | Yes | Not yet |
+| Windows | Yes | Yes | Mostly (see below) |
 
 The Fonso's own browser needs Google Chrome (the Stable version), and on Linux a
 desktop to open its window on. "Your Chrome" needs a Chrome that is installed
@@ -71,11 +71,14 @@ Linux 5.3 or newer) or `.rpm` package (with Linux 5.6 or newer). The
 to connect your own Chrome.
 
 On macOS, desktop control needs Accessibility, Screen Recording and Input
-Monitoring permission for `ck-cerebellum`, granted in System Settings.
+Monitoring permission for "Browser and Computer Use", granted in System Settings.
+A build of your own is listed there as `ck-cerebellum`.
 
-Windows desktop control is not enabled in release builds yet. In test builds
-that enable it, a Fonso can read, press and fill in packaged apps such as
-Settings or Calculator after you open them. It can't open them for you.
+On Windows, a Fonso can list and open apps, read an app's contents, press
+buttons and other controls, write into fields, take pictures of an app's
+windows, type, send shortcuts, and, with your approval, move and scroll the real
+mouse. It can't click or drag with the mouse yet. It can use packaged apps such
+as Settings or Calculator after you open them, but can't open them for you.
 Windows must report a healthy Store or System package, not a development
 registration. Browser and Computer Use checks that the running program was
 started from the registered install folder and refuses packages that declare
