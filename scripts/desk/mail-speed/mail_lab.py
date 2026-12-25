@@ -1032,12 +1032,12 @@ def field_addresses(mail, field):
 def copy_problems(wanted, mail, recipients):
     """What is wrong with Cc and Bcc of a mail that Mail was to copy as `wanted`, a
     result of `copies`, says. `recipients` is whom the server was asked to give it to,
-    or None for a draft."""
+    or None for a draft. When `wanted` names both fields, Mail uses only Cc."""
     problems = []
     for field in ("Cc", "Bcc"):
         there = field_addresses(mail, field)
         right = [[ADDRESS] if field.lower() in wanted else []]
-        if field == "Bcc" and recipients is not None:
+        if field == "Bcc" and (recipients is not None or "cc" in wanted):
             # A sent mail needn't name them. That it goes to them is what counts.
             right.append([])
         if there not in right:

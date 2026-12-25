@@ -306,8 +306,10 @@ before_cleanup() {
   [ "$texts_started" = yes ] || return 0
   if [ "$mail_checked" = yes ]; then
     if mail_runs; then
-      if [ -e "$scratch/case-running" ] || [ -e "$scratch/restart-mail" ] ||
-        ! probe reply-clean; then
+      # `reply-clean` closes the outgoing messages and fails while Mail still has any.
+      # Those of a run with --only product stay until Mail quits.
+      if [ "$product" = yes ] || [ -e "$scratch/case-running" ] ||
+        [ -e "$scratch/restart-mail" ] || ! probe reply-clean; then
         # Started once more, so that Mail also forgets the windows it had.
         end_mail && (open_mail fresh) && sleep 10
       fi

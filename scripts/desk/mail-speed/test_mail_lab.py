@@ -758,7 +758,26 @@ class ProductTest(unittest.TestCase):
             table = mail_lab.product_table(folder, "both")
             self.assertIn("20 of 20", table[0], "\n".join(table))
             self.assertEqual(table[2], "Mail puts the sender into Cc and Bcc of each.")
+            # With one setting on, the sender may not be in the other field as well. The
+            # sent mails name Cc only.
+            self.assertIn("10 of 20", mail_lab.product_table(folder, "cc")[0])
+            self.assertIn("0 of 20", mail_lab.product_table(folder, "bcc")[0])
+            # With both on, Mail uses only Cc. With Bcc alone a draft must have it there.
+            drafts = pathlib.Path(folder, "drafts")
+            for path in drafts.iterdir():
+                path.write_bytes(path.read_bytes().replace(b"Bcc: billing@example.com\r\n", b""))
+            self.assertIn("20 of 20", mail_lab.product_table(folder, "both")[0])
+            self.assertIn("20 of 20", mail_lab.product_table(folder, "cc")[0])
+            for path in drafts.iterdir():
+                path.write_bytes(path.read_bytes().replace(b"Cc:", b"X-Cc:"))
+            for asked, words in (
+                ("both", "Cc is empty, not billing@example.com"),
+                ("bcc", "Bcc is empty, not billing@example.com"),
+            ):
+                rows = mail_lab.product_table(folder, asked)
+                self.assertTrue(any(words in row for row in rows if "-draft" in row), asked)
             pathlib.Path(folder, "copies-set.json").write_text('{"cc": true, "bcc": true}')
+            table = mail_lab.product_table(folder, "both")
             self.assertEqual(mail_lab.product_table(folder), table)
             pathlib.Path(folder, "copies-set.json").unlink()
             self.assertIn("0 of 20", mail_lab.product_table(folder)[0])
