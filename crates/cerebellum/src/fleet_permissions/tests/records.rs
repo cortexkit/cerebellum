@@ -332,7 +332,7 @@ async fn a_record_that_means_nothing_here_is_refused_and_the_refusal_is_reported
             Some(("refused".into(), Some(reason.into()))),
             "{case}"
         );
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         let reported = desk.devices.calls_of(carrier::REPORT);
         assert_eq!(reported.len(), 1, "{case}");
         assert_eq!(reported[0]["state"], "refused", "{case}");

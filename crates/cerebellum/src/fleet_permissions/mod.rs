@@ -18,6 +18,9 @@
 //! - [`mail`]: the same for "Always allow emails to …".
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
+//! - [`key_book`]: which keys count and which group this computer is in, watched for
+//!   as long as the module runs.
+//! - [`approvals`]: whether a mere tap may allow something on this computer.
 //! - [`operations`]: the calls that Connected Devices makes here.
 //! - [`outbox`]: sends the answers and the removals until they are taken over.
 //! - [`health`]: what `ck health` says about all of it.
@@ -52,8 +55,10 @@
 //! An email that was being handed to Mail is waited for only once all of them are
 //! released.
 
+mod approvals;
 mod carrier;
 mod health;
+mod key_book;
 mod levels;
 mod mail;
 pub(crate) mod operations;
@@ -64,6 +69,7 @@ mod store;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
@@ -71,19 +77,23 @@ pub(crate) use removal::{EverywhereRequest, RemovalRecord};
 pub(crate) use store::{Unusable, FILE, FORMAT};
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use cortexkit_fleet_guard::{Answer, Env, Guard, InEffect, Mark, Refusal, State, Step};
+use cortexkit_fleet_guard::{
+    Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
+};
 
+use crate::agent_grants::shared_rows::SharedRow;
 use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
 use crate::email_rules::shared::{Publisher, Shared, SharedRules};
 use crate::email_rules::Store as EmailRules;
 use crate::mail_handoffs::Settlement;
-use carrier::{Book, Carrier, Group};
+use approvals::Approvals;
+use carrier::Carrier;
 use health::Trouble;
 use rules::Known;
 use store::{Computer, Place, RequestedRemoval, Saved};
@@ -98,6 +108,7 @@ pub(crate) struct Fleet {
     /// Where the part for Apple Mail is published. Set before the first step.
     mail: OnceLock<SharedRules>,
     carrier: OnceLock<Arc<dyn Carrier>>,
+    approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
     /// The running number of the reports since this start.
@@ -120,14 +131,27 @@ struct Records {
     mark: Option<Mark>,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
-    /// Records were looked at while the keys couldn't be read, and some of them
-    /// wait for those.
-    keys_missing: bool,
-    /// Whether a step in this start had the key book. It also says which group this
-    /// computer is in now.
-    book_read: bool,
-    /// The key book was read, there is no file, and this computer is in no group. So
-    /// it holds no shared permission, whatever the mark says.
+    /// Which keys count and which group this computer is in, as Connected Devices last
+    /// said. Every step takes both from here. A step holds on to the book while it
+    /// changes everything else.
+    book: Arc<CarrierBook>,
+    /// Which computer the book is for. `None` until a message in this start named it.
+    computer_id: Option<String>,
+    /// Whether the group in `book` was ever said, in this start or before. Otherwise
+    /// "none" means nothing.
+    group_known: bool,
+    /// A message changed the book, and no saved step has looked at the records since.
+    look_again: bool,
+    /// The last message had a device or a computer that this version can't check.
+    signer_unread: bool,
+    /// What a step uses that didn't ask Approvals: [`Tap::NeedsCheck`] if that was the
+    /// last answer, so that what waits for the person goes on saying so. Never
+    /// [`Tap::Allowed`]: only a new answer may let something count.
+    tap: Tap,
+    /// The website rows that count only once the person has confirmed them.
+    waiting: Vec<SharedRow>,
+    /// There is no file, and Connected Devices said that this computer is in no group.
+    /// So it holds no shared permission, whatever the mark says.
     nothing_shared: bool,
     /// A "Don't allow" is in force that only a later version can read.
     deny_unread: bool,
@@ -152,14 +176,6 @@ impl Records {
     fn unopened(&self) -> bool {
         !self.opened && !self.nothing_shared && (self.saved.is_some() || self.mark.is_some())
     }
-}
-
-/// What is known about the keys when a step begins.
-#[derive(Clone, Copy)]
-enum Keys<'a> {
-    Read(&'a Book),
-    /// Nobody answered, or this step doesn't need them.
-    Without,
 }
 
 /// Why a step did nothing.
@@ -268,7 +284,12 @@ impl Fleet {
             ..Records::default()
         };
         match place.load() {
-            Ok(saved) => records.saved = saved,
+            Ok(saved) => {
+                let group = saved.as_ref().map(|saved| saved.computer.fleet_id.clone());
+                records.group_known = group.is_some();
+                records.book = Arc::new(CarrierBook::new(group.flatten()));
+                records.saved = saved;
+            }
             Err(unusable) => records.unusable = Some(unusable),
         }
         records.place = Some(place);
@@ -281,6 +302,10 @@ impl Fleet {
 
     pub(crate) fn set_carrier(&self, carrier: Arc<dyn Carrier>) {
         let _ = self.carrier.set(carrier);
+    }
+
+    pub(crate) fn set_approvals(&self, approvals: Arc<dyn Approvals>) {
+        let _ = self.approvals.set(approvals);
     }
 
     /// Another step can hold the lock while it saves. While an async caller waits
@@ -318,18 +343,15 @@ impl Fleet {
         self.mail.get_or_init(SharedRules::default)
     }
 
-    async fn read_book(&self) -> Option<Book> {
-        let reply = self
-            .carrier
-            .get()?
-            .call(carrier::KEY_BOOK, serde_json::json!({}))
-            .await
-            .ok()?;
-        Book::decode(&reply)
+    /// The Fonsos whose website permission waits for the person's confirmation.
+    pub(crate) fn agents_waiting(&self) -> Vec<String> {
+        let records = self.records();
+        let waiting = records.waiting.iter();
+        waiting.map(|row| row.agent_id().to_owned()).collect()
     }
 
-    /// Whether no step can name this computer without asking first.
-    fn computer_unknown(&self) -> bool {
+    /// Whether nothing was ever shared here, as far as the file says.
+    fn nothing_saved(&self) -> bool {
         let records = self.records();
         records.saved.is_none() && records.unusable.is_none()
     }
@@ -346,7 +368,6 @@ struct Work<'a> {
     /// Removals on all computers that were asked for before, and new ones.
     earlier_requests: Vec<RequestedRemoval>,
     requested: Vec<RequestedRemoval>,
-    looked_without_keys: bool,
     random_failed: &'a Cell<bool>,
 }
 
@@ -390,7 +411,6 @@ impl Work<'_> {
             &self.env,
             &mut random(self.random_failed),
         );
-        self.looked_without_keys |= self.env.keys.is_none();
         self.take(step);
     }
 
@@ -423,8 +443,35 @@ impl Work<'_> {
 
     fn recheck(&mut self) {
         let step = self.guard.recheck(&self.state, &self.env);
-        self.looked_without_keys |= self.env.keys.is_none();
         self.take(step);
+    }
+
+    /// The website rows that a tap allowed and that this computer lets count only once
+    /// the person has confirmed them. Nothing else that waits can be confirmed. The
+    /// library says so only for a record whose signature was good.
+    fn waiting_for_the_person(&self, machine_uuid: Option<&str>) -> Vec<SharedRow> {
+        if self.env.tap != Tap::NeedsCheck {
+            return Vec::new();
+        }
+        let waiting = self.guard.waiting(&self.state, &self.env).into_iter();
+        let ids: BTreeSet<_> = waiting
+            .filter(|grant| grant.proven && grant.reason == "needs_check")
+            .map(|grant| grant.id)
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        // The library names whole records, also one of which a removal has taken some
+        // rows. What would be in force if a tap were enough has only the rows that are
+        // left. This look is thrown away.
+        let mut env = self.env;
+        env.tap = Tap::Allowed;
+        let confirmed = self.guard.recheck(&self.state, &env).in_effect;
+        let mut confirmed = confirmed.unwrap_or_default();
+        for row in &mut confirmed.rows {
+            row.grants.retain(|grant| ids.contains(&grant.id));
+        }
+        self.guard.rules().rows(&confirmed, machine_uuid).0
     }
 
     /// The records that allow this row, or still could, and that are dated now or
@@ -488,7 +535,7 @@ impl AgentGrants {
             // Works without asking anybody: what was proven once stays proven. If
             // the result can't be saved, nothing counts, no email leaves, and the
             // outbox tries again.
-            let _ = self.fleet_step_locked(&mut mail, &mut records, Keys::Without, |_| Ok(()));
+            let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
         } else if records.unopened() {
             // The mark says that something was shared, and a "Don't allow" may have
             // been among it.
@@ -505,14 +552,22 @@ impl AgentGrants {
     /// have to pause, but nothing of the refused change.
     async fn fleet_step<T>(
         &self,
-        keys: Keys<'_>,
+        run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
+    ) -> Result<Stepped<T>, Problem> {
+        self.fleet_step_with(None, run).await
+    }
+
+    /// `asked` is what Approvals has just said about a tap, if this step needs that.
+    async fn fleet_step_with<T>(
+        &self,
+        asked: Option<Tap>,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
     ) -> Result<Stepped<T>, Problem> {
         // The email rules first, then the records. See the module's description.
         let mut mail = self.fleet.mail().lock().await;
         crate::journal::off_worker(|| {
             let mut records = self.fleet.records();
-            self.fleet_step_locked(&mut mail, &mut records, keys, run)
+            self.fleet_step_locked(&mut mail, &mut records, asked, run)
         })
     }
 
@@ -520,39 +575,32 @@ impl AgentGrants {
         &self,
         mail: &mut Publisher<'_>,
         records: &mut Records,
-        keys: Keys<'_>,
+        asked: Option<Tap>,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
     ) -> Result<Stepped<T>, Problem> {
         if let Some(unusable) = records.unusable {
             return Err(Problem::Unusable(unusable));
         }
-        let known = records.saved.as_ref().map(|saved| &saved.computer);
-        let computer = computer_now(known, keys).ok_or(Problem::ConnectedDevicesSilent)?;
-        if records.saved.is_none() && computer.fleet_id.is_none() {
-            // Nothing is shared here, so nothing is written either.
-            records.nothing_shared = matches!(keys, Keys::Read(_));
-            if records.nothing_shared {
-                // The start may have held the emails back until this was known.
-                mail.publish(Shared::default());
-                self.fleet.show_health(records);
-            }
+        let computer = records.computer().ok_or(Problem::ConnectedDevicesSilent)?;
+        records.nothing_shared = records.saved.is_none() && computer.fleet_id.is_none();
+        if records.nothing_shared {
+            // So nothing is written either. The start may have held the emails back until
+            // this was known.
+            records.look_again = false;
+            mail.publish(Shared::default());
+            self.fleet.show_health(records);
             return Err(Refusal::NoCurrentFleet.into());
         }
+        let known = records.saved.as_ref().map(|saved| &saved.computer);
         let moved = known.is_some_and(|known| *known != computer);
         let before = records
             .saved
             .clone()
             .unwrap_or_else(|| Saved::new(computer.clone()));
         let failed = Cell::new(false);
-        let env = Env::new(
-            computer.fleet_id.as_deref(),
-            &computer.id,
-            match keys {
-                Keys::Read(book) => Some(book),
-                Keys::Without => None,
-            },
-            self.now_ms(),
-        );
+        let book = Arc::clone(&records.book);
+        let mut env = book.env(&computer.id, self.now_ms());
+        env.tap = asked.unwrap_or(records.tap);
         let mut work = Work {
             guard: Guard::new(Known::new(&self.ended)),
             env,
@@ -561,12 +609,11 @@ impl AgentGrants {
             answers: Vec::new(),
             earlier_requests: before.requested_removals.clone(),
             requested: Vec::new(),
-            looked_without_keys: false,
             random_failed: &failed,
         };
         if !records.opened {
             work.opened(records.mark.as_ref());
-        } else if moved || (env.keys.is_some() && records.keys_missing) {
+        } else if moved || records.look_again {
             work.recheck();
         }
         let before_run = (
@@ -614,6 +661,14 @@ impl AgentGrants {
                 Shared::new(allows, in_effect, denied_at_ms, paused),
             )
         });
+        // With the value of a tap that this result came from.
+        let waiting = work.in_effect.as_ref().map(|_| {
+            let tap = match work.env.tap {
+                Tap::NeedsCheck => Tap::NeedsCheck,
+                _ => Tap::Unknown,
+            };
+            (tap, work.waiting_for_the_person(self.machine_uuid()))
+        });
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
             (unread, mail::some_deny_has_no_effect(in_effect))
@@ -655,20 +710,18 @@ impl AgentGrants {
         if let Some(not_applied) = not_applied {
             (records.deny_unread, records.deny_without_effect) = not_applied;
         }
+        if let Some(waiting) = waiting {
+            (records.tap, records.waiting) = waiting;
+        }
         records.paused = paused;
-        records.book_read |= work.env.keys.is_some();
+        // Whoever comes here with that mark set has looked at every record.
+        records.look_again = false;
         if changed || !records.opened {
             self.save_mark(records);
         }
         records.opened = true;
         for answer in work.answers {
             records.answers.insert(answer.record_id.clone(), answer);
-        }
-        if let Some(saved) = &records.saved {
-            let usage = saved.state.usage();
-            records.keys_missing = work.env.keys.is_none()
-                && usage.unverified.records > 0
-                && (work.looked_without_keys || records.keys_missing);
         }
         Ok(stopped)
     }
@@ -682,6 +735,14 @@ impl AgentGrants {
                 records.mark = place.save_mark(next).is_ok().then(|| next.clone());
             }
         }
+    }
+
+    /// The website rows that wait for the person's confirmation on this computer. They
+    /// allow nothing.
+    pub(crate) fn waiting_rows(&self) -> Vec<SharedRow> {
+        let mut rows = self.fleet.records().waiting.clone();
+        rows.retain(|row| !self.has_ended(row.agent_id()));
+        rows
     }
 
     /// Wait for the emails that were handed to Mail before a removal or a "Don't
@@ -702,10 +763,10 @@ impl AgentGrants {
         let count =
             || async { self.shared_count(agent) + self.fleet.mail().lock().await.count_of(agent) };
         let before = count().await;
-        if self.fleet.computer_unknown() {
+        if self.fleet.nothing_saved() {
             return Ok(());
         }
-        let step = self.fleet_step(Keys::Without, |work| {
+        let step = self.fleet_step(|work| {
             work.recheck();
             Ok(())
         });
@@ -725,23 +786,4 @@ impl AgentGrants {
             }),
         }
     }
-}
-
-/// This computer and its group: what the key book says, and for what it doesn't
-/// say, what was known before.
-fn computer_now(known: Option<&Computer>, keys: Keys<'_>) -> Option<Computer> {
-    let Keys::Read(book) = keys else {
-        return known.cloned();
-    };
-    Some(Computer {
-        id: book
-            .computer_id
-            .clone()
-            .or_else(|| known.map(|known| known.id.clone()))?,
-        fleet_id: match &book.group {
-            Group::In(id) => Some(id.clone()),
-            Group::None => None,
-            Group::NotSaid => known?.fleet_id.clone(),
-        },
-    })
 }

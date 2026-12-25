@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::super::outbox::Rest;
+use super::key_book::runs;
 use super::*;
 use crate::authorization::COMPOSE;
 
@@ -18,13 +19,10 @@ async fn an_answer_is_repeated_until_it_is_taken_over_and_then_never_again() {
     desk.deliver(&permission(1).sign()).await.unwrap();
     desk.devices.takes.store(false, Ordering::SeqCst);
     for _ in 0..2 {
-        assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
+        assert_eq!(desk.outbox(false).await, Rest::Retry);
     }
     desk.devices.takes.store(true, Ordering::SeqCst);
-    assert_eq!(
-        desk.grants.clear_fleet_outbox(false).await,
-        Rest::UntilWoken
-    );
+    assert_eq!(desk.outbox(false).await, Rest::UntilWoken);
     let reports = desk.devices.calls_of(carrier::REPORT);
     assert_eq!(reports.len(), 3);
     let digest = desk.grants.shared_rows()[0].record().record_digest.clone();
@@ -35,31 +33,23 @@ async fn an_answer_is_repeated_until_it_is_taken_over_and_then_never_again() {
         );
     }
     let calls = desk.devices.calls.lock().unwrap().len();
-    assert_eq!(
-        desk.grants.clear_fleet_outbox(false).await,
-        Rest::UntilWoken
-    );
+    assert_eq!(desk.outbox(false).await, Rest::UntilWoken);
     assert_eq!(desk.devices.calls.lock().unwrap().len(), calls);
 }
 
-#[tokio::test]
-async fn an_ordinary_day_needs_one_look_at_the_keys_and_no_timer() {
+#[tokio::test(start_paused = true)]
+async fn an_ordinary_day_needs_one_watch_of_the_keys_and_no_timer() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1).sign()).await.unwrap();
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     desk.devices.calls.lock().unwrap().clear();
     desk.restart();
-    assert_eq!(
-        desk.grants.clear_fleet_outbox(false).await,
-        Rest::UntilWoken
-    );
+    let running = runs(&desk);
+    tokio::time::sleep(Duration::from_millis(DAY)).await;
     assert!(desk.allows(SITE, COMPOSE));
-    // Once after each start, to learn which group this computer is in now.
-    let calls = || desk.devices.calls.lock().unwrap().len();
     assert_eq!(desk.devices.calls_of(carrier::KEY_BOOK).len(), 1);
-    assert_eq!(calls(), 1);
-    desk.grants.clear_fleet_outbox(false).await;
-    assert_eq!(calls(), 1);
+    assert_eq!(desk.devices.calls.lock().unwrap().len(), 1);
+    running.abort();
 }
 
 /// Nobody delivers anything to a computer that has left its group, so no removal
@@ -78,21 +68,18 @@ async fn a_start_learns_that_the_computer_has_left_its_group() {
         )
         .await
         .unwrap();
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         desk.restart();
         // Nobody answers at first.
         desk.devices.go_silent();
-        assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
+        desk.outbox(false).await;
         assert!(desk.allows(SITE, COMPOSE));
 
         desk.devices.say(|book| book["fleet_id"] = group.clone());
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         assert!(!desk.allows(SITE, COMPOSE), "{group}");
         let emails = desk.rules.shared_rules().allows().await;
         assert!(emails.iter().all(|allow| allow.paused), "{group}");
-        let looks = desk.devices.calls_of(carrier::KEY_BOOK).len();
-        desk.grants.clear_fleet_outbox(false).await;
-        assert_eq!(desk.devices.calls_of(carrier::KEY_BOOK).len(), looks);
         desk.restart();
         assert!(!desk.allows(SITE, COMPOSE), "{group}");
     }
@@ -101,10 +88,7 @@ async fn a_start_learns_that_the_computer_has_left_its_group() {
 #[tokio::test]
 async fn a_computer_that_shares_nothing_asks_nobody_and_writes_nothing() {
     let desk = Desk::new();
-    assert_eq!(
-        desk.grants.clear_fleet_outbox(false).await,
-        Rest::UntilWoken
-    );
+    assert_eq!(desk.outbox(false).await, Rest::UntilWoken);
     assert!(desk.devices.calls.lock().unwrap().is_empty());
     assert!(!desk.file().exists() && !desk.mark().exists());
 }
@@ -113,7 +97,7 @@ async fn a_computer_that_shares_nothing_asks_nobody_and_writes_nothing() {
 async fn after_a_restore_it_asks_every_minute_until_it_has_caught_up() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1).sign()).await.unwrap();
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     std::fs::remove_file(desk.mark()).unwrap();
     desk.restart();
     let grants = desk.grants.clone();
@@ -147,8 +131,7 @@ async fn a_record_waits_for_the_keys_and_counts_when_they_can_be_read() {
         desk.answer(1),
         Some(("waiting".into(), Some("guard_unavailable".into())))
     );
-    let grants = desk.grants.clone();
-    let outbox = tokio::spawn(async move { grants.run_fleet_outbox().await });
+    let running = runs(&desk);
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert!(!desk.allows(SITE, COMPOSE));
     desk.devices.say(|_| {});
@@ -159,7 +142,7 @@ async fn a_record_waits_for_the_keys_and_counts_when_they_can_be_read() {
     let calls = desk.devices.calls.lock().unwrap().len();
     tokio::time::sleep(Duration::from_secs(3_600)).await;
     assert_eq!(desk.devices.calls.lock().unwrap().len(), calls);
-    outbox.abort();
+    running.abort();
 }
 
 #[tokio::test]
@@ -176,10 +159,7 @@ async fn a_signature_of_an_unknown_phone_allows_nothing() {
     );
     // The key book was read and doesn't know the phone, so asking again now
     // wouldn't help. Connected Devices delivers the record again once it does.
-    assert_eq!(
-        desk.grants.clear_fleet_outbox(false).await,
-        Rest::UntilWoken
-    );
+    assert_eq!(desk.outbox(false).await, Rest::UntilWoken);
 }
 
 /// Connected Devices keeps a record whose answer is `waiting`, and delivers it
@@ -191,7 +171,7 @@ async fn a_removal_whose_signer_was_unknown_counts_when_it_is_delivered_again() 
     desk.devices.say(|book| book["devices"] = json!([]));
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let report = desk.devices.calls_of(carrier::REPORT).pop().unwrap();
     assert_eq!(report["record_id"], id(20));
     assert_eq!(report["state"], "waiting");
@@ -199,7 +179,7 @@ async fn a_removal_whose_signer_was_unknown_counts_when_it_is_delivered_again() 
     desk.devices.say(|_| {});
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(!desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let reports = desk.devices.calls_of(carrier::REPORT);
     let applied = json!("applied");
     let of_the_removal = |report: &&Value| report["record_id"] == id(20);
@@ -214,9 +194,9 @@ async fn a_record_that_is_dated_ahead_counts_when_its_time_has_come() {
     ahead.issued_at_ms = NOW + 10 * 60 * 1_000;
     desk.deliver(&ahead.sign()).await.unwrap();
     assert!(!desk.allows(SITE, COMPOSE));
-    let rest = desk.grants.clear_fleet_outbox(false).await;
+    let rest = desk.outbox(false).await;
     assert_eq!(rest, Rest::For(Duration::from_secs(5 * 60)));
     desk.clock.advance_ms(5 * 60 * 1_000);
-    assert_eq!(desk.grants.clear_fleet_outbox(true).await, Rest::UntilWoken);
+    assert_eq!(desk.outbox(true).await, Rest::UntilWoken);
     assert!(desk.allows(SITE, COMPOSE));
 }

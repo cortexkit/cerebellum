@@ -2327,12 +2327,15 @@ fn prepare_module(
             config.connection_file_path.clone(),
             config.module_id.clone(),
         ));
-    planes.management.agent_grants().fleet.set_carrier(Arc::new(
-        fleet_permissions::ConnectedDevices::supervised(
-            config.connection_file_path.clone(),
-            config.module_id.clone(),
-        ),
-    ));
+    let fleet = &planes.management.agent_grants().fleet;
+    fleet.set_carrier(Arc::new(fleet_permissions::ConnectedDevices::supervised(
+        config.connection_file_path.clone(),
+        config.module_id.clone(),
+    )));
+    fleet.set_approvals(Arc::new(fleet_permissions::RunningApprovals::supervised(
+        config.connection_file_path.clone(),
+        config.module_id.clone(),
+    )));
     prepare(&mut planes);
     // Test entry points never bind the operator's runtime socket. Failure to
     // bind the extension listener leaves the Chrome extension disconnected;

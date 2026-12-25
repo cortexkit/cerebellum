@@ -80,6 +80,7 @@ fn delivery(container: &[u8]) -> Value {
 #[tokio::test]
 async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
     let desk = Desk::new();
+    desk.hear().await;
     let planes = planes(&desk);
     let ok = |reply: Value| (FrameType::Response, json!({"result": reply}));
     let container = permission(1);
@@ -93,7 +94,7 @@ async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
     let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
     assert_eq!(reply, ok(json!({})));
     assert!(!desk.allows(SITE, COMPOSE), "nobody has asked for it yet");
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
     assert_eq!(reply, ok(json!({})));
     assert!(desk.allows(SITE, COMPOSE));
@@ -186,6 +187,7 @@ async fn a_computer_without_paired_computers_refuses_by_name_and_saves_nothing()
             Some(fleet) => desk.devices.say(|book| book["fleet_id"] = fleet),
             None => desk.devices.go_silent(),
         }
+        desk.hear().await;
         let planes = planes(&desk);
         for (method, params) in [
             (DELIVER, delivery(&permission(1))),
@@ -473,7 +475,7 @@ async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
         assert_eq!(reply["outcome"], "nothing_to_revoke", "{case}");
 
         repair(&mut desk);
-        desk.grants.clear_fleet_outbox(false).await;
+        desk.outbox(false).await;
         for record in [permission(1), email.sign()] {
             desk.deliver(&record).await.unwrap();
         }
@@ -498,7 +500,7 @@ async fn a_computer_without_a_group_and_without_the_file_has_no_shared_permissio
     std::fs::remove_file(desk.file()).unwrap();
     desk.restart();
     desk.devices.say(|book| book["fleet_id"] = Value::Null);
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let planes = planes(&desk);
     let row = json!({"id": format!("fleet:{}:0", id(1))});
     let ask = |method, params| call(&planes, route("cingulate"), method, params);

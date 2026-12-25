@@ -13,7 +13,7 @@ async fn desk_with(numbers: &[u64]) -> Desk {
             .await
             .unwrap();
     }
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     desk
 }
 
@@ -34,13 +34,13 @@ async fn a_removal_here_counts_at_once_and_is_handed_over_with_the_same_record()
     assert!(!desk.allows(SITE, COMPOSE));
     assert_eq!(remove_here(&desk, &row).await.count, 0);
 
-    assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
+    assert_eq!(desk.outbox(false).await, Rest::Retry);
     desk.restart();
     assert!(!desk.allows(SITE, COMPOSE));
-    assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
+    assert_eq!(desk.outbox(false).await, Rest::Retry);
     desk.devices.takes.store(true, Ordering::SeqCst);
-    desk.grants.clear_fleet_outbox(false).await;
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
+    desk.outbox(false).await;
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     assert_eq!(asked.len(), 3, "never again once it was taken over");
     assert!(asked.iter().all(|call| *call == asked[0]));
@@ -92,7 +92,7 @@ async fn a_removal_everywhere_takes_the_earlier_permissions_for_the_site_along()
     );
 
     // The same request again, also after it was handed over, gets the same record.
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let again = desk
         .grants
         .remove_shared_everywhere(request())
@@ -224,7 +224,7 @@ async fn a_fonso_that_gives_up_its_access_loses_the_shared_one_here_only() {
     let remedy = reply["remedy"].as_str().unwrap();
     assert!(remedy.contains("on this computer only"), "{remedy}");
     assert!(!desk.allows(SITE, COMPOSE));
-    desk.grants.clear_fleet_outbox(false).await;
+    desk.outbox(false).await;
     let asked = desk.devices.calls_of(carrier::SIGN_REMOVAL);
     assert_eq!(asked[0]["record"]["computers"], json!([HERE]));
 }

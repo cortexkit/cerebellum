@@ -330,7 +330,11 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
         row
     }));
     let denies: Vec<_> = mail.denies.iter().filter(belongs).collect();
-    let shown: Vec<_> = if can_offer_a_lift(planes, &denies).await {
+    let mut waiting = store.waiting_rows();
+    waiting.retain(|row| agent.is_none_or(|agent| agent == row.agent_id()));
+    let nothing_to_sign = denies.is_empty() && waiting.is_empty();
+    let can_sign = nothing_to_sign || can_offer_a_signature(planes).await;
+    let shown: Vec<_> = if can_sign {
         denies
             .iter()
             .filter_map(|d| describe_shared_deny(d))
@@ -347,6 +351,11 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
             .filter(|row| agent.is_none_or(|agent| agent == row.agent_id()))
             .map(describe_shared),
     );
+    if can_sign {
+        // One that has begun to count since stands above.
+        waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
+        grants.extend(waiting.iter().map(describe_waiting));
+    }
     #[cfg(takeover_timed_approval_reviewed)]
     grants.extend(timed_takeover_rows(planes, agent));
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
@@ -359,12 +368,11 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     Ok(listed)
 }
 
-/// Whether Approvals can offer to lift a "Don't allow". If it can't, an app would offer
-/// an ordinary removal, which is refused.
-async fn can_offer_a_lift(planes: &Planes, denies: &[&SharedDeny]) -> bool {
-    if denies.is_empty() {
-        return true;
-    }
+/// Whether Approvals can have the person sign what a row needs: that a "Don't allow"
+/// ends, or that a waiting permission is confirmed. If it can't, an app would offer an
+/// ordinary removal for the first, which is refused, and show the second as if it
+/// counted.
+async fn can_offer_a_signature(planes: &Planes) -> bool {
     let features = planes.consent.peer_features().await;
     features.is_some_and(|features| features.permissions_sign)
 }
@@ -473,6 +481,15 @@ fn describe_shared(row: &SharedRow) -> Value {
     let mut described = describe(row.terms(), &BTreeMap::new());
     described["fleet"] = fleet_of(row.record());
     note_paused(&mut described, row.is_paused());
+    described
+}
+
+/// A permission that a tap gave on a computer that wants to know who it was. It allows
+/// nothing until the person has confirmed it.
+fn describe_waiting(row: &SharedRow) -> Value {
+    let mut described = describe(row.terms(), &BTreeMap::new());
+    described["fleet"] = fleet_of(row.record());
+    described["waiting"] = json!({"reason": "needs_check"});
     described
 }
 

@@ -10,6 +10,10 @@
 //! `email-rules.json`, which every older version refuses then, and with it every
 //! email.
 //!
+//! The first permission that a mere tap gave does something like it by itself. The
+//! library stores it in a newer form, and an older version of this program that knows
+//! this file then treats the whole file as one of a newer version.
+//!
 //! `journal/` is backed up as a whole. A journal that comes back from a backup
 //! brings back permissions that the person has removed since, and nothing inside
 //! it can tell. The mark file says which removals this computer knows. It's kept
@@ -45,6 +49,10 @@ pub(super) struct Computer {
     pub(super) id: String,
     /// `None` when it's in no group.
     pub(super) fleet_id: Option<String>,
+}
+
+pub(super) fn is_computer_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// A removal on all computers that the Permissions page asked for. The request

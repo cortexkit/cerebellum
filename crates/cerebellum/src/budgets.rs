@@ -168,7 +168,10 @@ pub const RECORD_COMPACT_MS: u64 = 2_000;
 pub const RECORD_SYNC_MS: u64 = 2_000;
 pub const STORE_MS: u64 = RECORD_WRITE_MS + RECORD_COMPACT_MS + RECORD_SYNC_MS;
 /// One call to Connected Devices about the permissions that computers share.
-pub const SHARED_KEY_BOOK_MS: u64 = 5_000;
+pub const SHARED_CALL_MS: u64 = 5_000;
+/// The question to Approvals whether a tap may give such a permission. A delivery waits
+/// for it, and it comes again when there was no answer.
+pub const SHARED_TAP_SETTING_MS: u64 = 1_000;
 /// Saving a change to those permissions. The first change after a start also asks
 /// macOS up to three times whether the folder of the mark file stays out of
 /// backups, and later ones do while it doesn't.
@@ -956,30 +959,23 @@ budget!(
     crate::permissions::RECORD,
     [("store", SHARED_STORE_MS, 1)]
 );
-// The key book is read once more when the record names another group.
 budget!(
     MANAGEMENT_SHARED_RECORD_DELIVER,
     crate::fleet_permissions::operations::DELIVER,
     [
-        ("key_book", SHARED_KEY_BOOK_MS, 2),
-        ("store", SHARED_STORE_MS, 2)
+        ("tap_setting", SHARED_TAP_SETTING_MS, 1),
+        ("store", SHARED_STORE_MS, 1)
     ]
 );
 budget!(
     MANAGEMENT_SHARED_RECORDS_HELD,
     crate::fleet_permissions::operations::HELD,
-    [
-        ("key_book", SHARED_KEY_BOOK_MS, 1),
-        ("store", SHARED_STORE_MS, 1)
-    ]
+    [("store", SHARED_STORE_MS, 1)]
 );
 budget!(
     MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
     crate::fleet_permissions::operations::CAUGHT_UP,
-    [
-        ("key_book", SHARED_KEY_BOOK_MS, 1),
-        ("store", SHARED_STORE_MS, 1)
-    ]
+    [("store", SHARED_STORE_MS, 1)]
 );
 // An in-memory lookup and a non-blocking pipe write; nothing is stored.
 budget!(
@@ -1662,16 +1658,10 @@ mod tests {
             (MANAGEMENT_PERMISSIONS_RECORD, SHARED_STORE_MS),
             (
                 MANAGEMENT_SHARED_RECORD_DELIVER,
-                2 * (SHARED_KEY_BOOK_MS + SHARED_STORE_MS),
+                SHARED_TAP_SETTING_MS + SHARED_STORE_MS,
             ),
-            (
-                MANAGEMENT_SHARED_RECORDS_HELD,
-                SHARED_KEY_BOOK_MS + SHARED_STORE_MS,
-            ),
-            (
-                MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
-                SHARED_KEY_BOOK_MS + SHARED_STORE_MS,
-            ),
+            (MANAGEMENT_SHARED_RECORDS_HELD, SHARED_STORE_MS),
+            (MANAGEMENT_SHARED_RECORDS_CAUGHT_UP, SHARED_STORE_MS),
             (MANAGEMENT_PRIVATE_CONTENT_QUERY, GRANT_LOOKUP_MS),
             (MANAGEMENT_DISPLAY_READ, 3_000 + GRANT_LOOKUP_MS),
             (MANAGEMENT_SESSION_TURN_ENDED, GRANT_LOOKUP_MS),

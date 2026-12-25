@@ -1,63 +1,316 @@
-//! The key book, as Connected Devices really answers. The file is one of its
-//! recorded samples and stays byte for byte as it was published.
+//! The key book, as Connected Devices really sends it, and the watch that brings it.
+//! The two files are recorded samples of it and stay byte for byte as they were
+//! published.
+
+use std::time::Duration;
 
 use cortexkit_fleet_guard::cortexkit_fleet_records::KeyBook as _;
 
-use super::super::carrier::{Book, Group};
 use super::*;
+use crate::authorization::COMPOSE;
 
 const SAMPLES: &str = include_str!("../../../tests/vectors/tap-key-v1-pretag/key-book.json");
 const SHA256: &str = "fe5cca73fdf4d8ffe41a84dbe09a71d0889451e4b03073288ba543e27136422e";
+const REMOVED: &str = include_str!("../../../tests/vectors/key-book-removed-v1-pretag/cases.json");
+const REMOVED_SHA256: &str = "7aeee9807363a7b45e78e3eb6df1ca5ac6c6f5cb9524de49d809da9f66cc8aa3";
+const SITE: &str = "https://www.example.com";
+const MINUTE: Duration = Duration::from_secs(60);
 
 fn samples() -> Value {
     assert_eq!(fingerprint(SAMPLES.as_bytes()), SHA256);
     serde_json::from_str(SAMPLES).unwrap()
 }
 
-#[test]
-fn the_group_is_named_absent_or_not_said() {
-    let samples = samples();
-    let read = |name: &str| {
-        let cases = samples["fleets"].as_array().unwrap();
-        let case = cases.iter().find(|case| case["name"] == name).unwrap();
-        Book::decode(&case["reply"]).unwrap().group
-    };
-    assert_eq!(read("the_vault_has_not_answered"), Group::NotSaid);
-    assert_eq!(read("no_group"), Group::None);
-    assert_eq!(read("in_a_group"), Group::In("fixture-fleet".into()));
+/// A computer that never shared anything, after this message.
+async fn after(reply: &Value) -> Desk {
+    let desk = Desk::new();
+    let message = reply.to_string();
+    desk.grants.take_key_book(message.as_bytes()).await;
+    desk
 }
 
-#[test]
-fn a_computer_keeps_its_keys_after_it_was_unpaired() {
+fn book_of(desk: &Desk) -> Arc<CarrierBook> {
+    Arc::clone(&desk.grants.fleet.records().book)
+}
+
+#[tokio::test]
+async fn the_group_is_named_absent_or_not_said() {
+    let samples = samples();
+    let cases = samples["fleets"].as_array().unwrap();
+    for (name, expected) in [
+        ("the_vault_has_not_answered", None),
+        ("no_group", Some(None)),
+        ("in_a_group", Some(Some("fixture-fleet".to_owned()))),
+    ] {
+        let case = cases.iter().find(|case| case["name"] == name).unwrap();
+        let desk = after(&case["reply"]).await;
+        let computer = desk.grants.fleet.records().computer();
+        assert_eq!(
+            computer.map(|computer| computer.fleet_id),
+            expected,
+            "{name}"
+        );
+        assert!(
+            !desk.file().exists(),
+            "{name}: a message alone saves nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_computer_keeps_its_keys_after_it_was_unpaired() {
     let samples = samples();
     for case in samples["computers"].as_array().unwrap() {
-        let book = Book::decode(&case["reply"]).unwrap();
-        assert_eq!(book.computer_id.as_deref(), Some(HERE));
+        let desk = after(&case["reply"]).await;
+        let named = desk.grants.fleet.records().computer_id.clone();
+        assert_eq!(named.as_deref(), Some(HERE));
+        let book = book_of(&desk);
         assert_eq!(book.computer(ELSEWHERE).len(), 1, "{}", case["name"]);
         assert!(book.computer(HERE).is_empty());
     }
 }
 
 /// A phone has two keys: one signs only after the person confirmed with their face,
-/// finger or code, the other after a mere tap. This version can't treat the two
-/// differently, so it doesn't ask for the second kind. If such keys come all the
-/// same, none of them is a signer it knows.
-#[test]
-fn a_key_that_signs_without_a_check_is_no_known_signer() {
+/// finger or code, the other after a mere tap. A record of the second one must never
+/// pass for one of the first.
+#[tokio::test]
+async fn a_key_that_signs_without_a_check_is_known_as_nothing_else() {
     let samples = samples();
     let mut taps = 0;
     for case in samples["cases"].as_array().unwrap() {
         let Some(reply) = case.get("reply") else {
-            assert!(Book::decode(&case["error"]).is_none());
+            let desk = after(&case["error"]).await;
+            assert_eq!(*book_of(&desk), CarrierBook::default());
             continue;
         };
-        let book = Book::decode(reply).unwrap();
+        let desk = after(reply).await;
+        assert!(desk.health().is_empty());
+        let book = book_of(&desk);
         let first = reply["devices"][0]["fingerprint"].as_str().unwrap();
         assert_eq!(fingerprint(&book.device(first).unwrap().public_key), first);
+        assert!(book.tap_device(first).is_none());
         for tap in reply["tap_devices"].as_array().into_iter().flatten() {
-            assert!(book.device(tap["fingerprint"].as_str().unwrap()).is_none());
+            let second = tap["fingerprint"].as_str().unwrap();
+            assert!(book.device(second).is_none());
+            assert!(book.tap_device(second).is_some());
             taps += 1;
         }
     }
     assert!(taps > 0);
+}
+
+/// What the module runs from its start to its stop.
+pub(super) fn runs(desk: &Desk) -> tokio::task::JoinHandle<()> {
+    let grants = desk.grants.clone();
+    tokio::spawn(async move {
+        tokio::join!(grants.run_fleet_outbox(), grants.run_key_book_watch());
+    })
+}
+
+async fn a_while() {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+async fn emails(desk: &Desk) -> usize {
+    let allows = desk.rules.shared_rules().allows().await;
+    allows.iter().filter(|allow| !allow.paused).count()
+}
+
+fn website(number: u64) -> Vec<u8> {
+    Permission::new(number, vec![site(CEDAR, EXAMPLE, "browse")]).sign()
+}
+
+fn email(number: u64) -> Vec<u8> {
+    let row = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
+    Permission::new(number, vec![row]).sign()
+}
+
+/// The person removes this computer from their account and signs in to it again. Nobody
+/// delivers anything to a computer without a group, so no removal can arrive there. Only
+/// the watch says that the shared permissions have ended.
+#[tokio::test(start_paused = true)]
+async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_at_once() {
+    const GROUP: &str = "fixture-fleet";
+    assert_eq!(fingerprint(REMOVED.as_bytes()), REMOVED_SHA256);
+    let recorded: Value = serde_json::from_str(REMOVED).unwrap();
+    let recorded = recorded["cases"].as_array().unwrap();
+    // The made-up phone of the recording.
+    let phone = SigningKey::from_slice(&[42; 32]).unwrap();
+    let signed = |number: u64, row: RowInput| {
+        let mut permission = Permission::new(number, vec![row]);
+        permission.fleet_id = GROUP.into();
+        permission.sign_with(&phone)
+    };
+    let website = signed(1, site(CEDAR, EXAMPLE, "browse"));
+    let email = signed(2, signed_mail::sending(CEDAR, "ada@work.example", "anyone"));
+
+    let mut desk = Desk::new();
+    let running = runs(&desk);
+    let says = |desk: &Desk, name: &str| {
+        let case = recorded.iter().find(|case| case["name"] == name).unwrap();
+        desk.devices.book.send_replace(Some(case["reply"].clone()));
+    };
+    let counts = async |desk: &Desk| (desk.allows(SITE, COMPOSE), emails(desk).await);
+    says(&desk, "before_the_removal");
+    a_while().await;
+    desk.deliver(&website).await.unwrap();
+    desk.deliver(&email).await.unwrap();
+    // The outbox has asked for everything by now, as after every first start.
+    a_while().await;
+    let caught_up = desk.grants.shared_caught_up(1, Some(GROUP));
+    caught_up.await.unwrap();
+    assert_eq!(counts(&desk).await, (true, 1));
+
+    says(&desk, "removed");
+    a_while().await;
+    assert_eq!(counts(&desk).await, (false, 0));
+    let refused = desk.deliver(&website).await.unwrap_err();
+    assert_eq!(refused.code(), "no_current_fleet");
+
+    says(&desk, "back_in_the_account");
+    a_while().await;
+    assert_eq!(counts(&desk).await, (true, 1), "the records were kept");
+
+    // After a stop, too, and before anybody has said it again.
+    says(&desk, "removed");
+    a_while().await;
+    running.abort();
+    desk.devices.go_silent();
+    desk.restart();
+    assert_eq!(counts(&desk).await, (false, 0));
+}
+
+/// What the old group shared must not count beside the records of the new one.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_joins_another_group_stops_counting_what_the_old_one_shared() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    desk.deliver(&email(2)).await.unwrap();
+    let running = runs(&desk);
+    a_while().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 1);
+
+    desk.devices
+        .say(|book| book["fleet_id"] = json!("fleet-two"));
+    a_while().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 0);
+    running.abort();
+    desk.devices.go_silent();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(emails(&desk).await, 0);
+}
+
+/// A message about another group comes only once. If the disk is full just then, the
+/// permissions of the old one must not go on counting for ever.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_couldnt_be_saved_is_looked_at_again() {
+    let desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    let running = runs(&desk);
+    a_while().await;
+    let unblock = super::durable::block(&desk.file());
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    a_while().await;
+    assert!(desk.allows(SITE, COMPOSE), "nothing changes without a save");
+    unblock();
+    tokio::time::sleep(MINUTE).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    running.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_watch_ends_and_comes_back() {
+    let desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    let running = runs(&desk);
+    a_while().await;
+    let watches = || desk.devices.calls_of(carrier::KEY_BOOK).len();
+    assert_eq!(watches(), 1);
+    // While it's open, nothing asks again.
+    tokio::time::sleep(60 * MINUTE).await;
+    desk.devices
+        .say(|book| book["devices"][0]["registered_at_ms"] = json!(2));
+    a_while().await;
+    assert_eq!(watches(), 1);
+
+    desk.devices.go_silent();
+    a_while().await;
+    assert!(desk.allows(SITE, COMPOSE), "what was proven stays");
+    let container = URL_SAFE_NO_PAD.encode(website(2));
+    desk.grants.deliver_shared(&container).await.unwrap();
+    let waits = Some(("waiting".into(), Some("guard_unavailable".into())));
+    assert_eq!(desk.answer(2), waits, "nobody can check it now");
+
+    // It tries again soon, then more and more rarely, but at least once a minute.
+    tokio::time::sleep(20 * MINUTE).await;
+    let tried = watches();
+    assert!((20..30).contains(&tried), "{tried}");
+    desk.devices.say(|_| {});
+    tokio::time::sleep(MINUTE).await;
+    assert_eq!(watches(), tried + 1);
+    let reported = desk.devices.calls_of(carrier::REPORT);
+    let last = reported.last().unwrap();
+    assert_eq!(
+        (&last["record_id"], &last["state"]),
+        (&json!(id(2)), &json!("applied"))
+    );
+
+    // After a long one it's opened again without much delay.
+    tokio::time::sleep(2 * MINUTE).await;
+    desk.devices.go_silent();
+    a_while().await;
+    desk.devices.say(|_| {});
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(watches(), tried + 2);
+    running.abort();
+}
+
+/// Connected Devices may send a device or a computer in a form of a later version. What
+/// the others signed goes on counting.
+#[tokio::test]
+async fn health_says_when_a_device_cant_be_checked() {
+    let desk = Desk::ready().await;
+    for list in ["devices", "tap_devices", "computers"] {
+        desk.devices.say(|book| {
+            let rows = book[list].as_array_mut().unwrap();
+            rows.push(json!({"fingerprint": "marble-phone", "box_id": "marble-desk"}));
+        });
+        desk.deliver(&website(1)).await.unwrap();
+        assert!(desk.allows(SITE, COMPOSE), "{list}");
+        let health = desk.health();
+        assert_eq!(health.len(), 1, "{list}: {health:?}");
+        assert!(
+            health[0].contains("can't check what it signs"),
+            "{health:?}"
+        );
+        assert!(health[0].contains("update Browser and Computer Use"));
+        assert!(!health[0].contains("marble"), "{health:?}");
+        desk.devices.say(|_| {});
+        desk.hear().await;
+        assert!(desk.health().is_empty(), "{list}");
+    }
+}
+
+/// "No group" and "the vault hasn't answered yet" look alike to the library while no
+/// group was ever known. Emails that a start holds back may leave only after the first.
+#[tokio::test]
+async fn a_start_without_the_file_waits_until_the_group_is_said() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&website(1)).await.unwrap();
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    desk.devices.say(|book| {
+        book.as_object_mut().unwrap().remove("fleet_id");
+    });
+    desk.hear().await;
+    let problem = desk.grants.fleet.unknown().unwrap();
+    assert_eq!(problem.code(), "connected_devices_unavailable");
+    assert_eq!(desk.health().len(), 1);
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    assert!(desk.grants.fleet.unknown().is_none());
+    assert!(desk.health().is_empty());
 }

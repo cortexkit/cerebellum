@@ -9,7 +9,7 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
 use cortexkit_fleet_guard::{Cancel, Class, OwnKind, Refusal, Scope};
 
 use super::store::RequestedRemoval;
-use super::{random, rules, Keys, Problem, Work};
+use super::{random, rules, Problem, Work};
 use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::AgentGrants;
 use crate::email_rules::shared::is_about_mail;
@@ -130,7 +130,7 @@ impl AgentGrants {
         if let Some(problem) = self.fleet.unknown() {
             return Err(problem);
         }
-        let rows = self.shared_rows().into_iter();
+        let rows = self.shared_rows().into_iter().chain(self.waiting_rows());
         let records = rows.filter(|row| pick(row)).map(|row| row.record().clone());
         self.remove_records_here(records.collect()).await
     }
@@ -167,7 +167,7 @@ impl AgentGrants {
                 stopping: false,
             });
         }
-        let step = self.fleet_step(Keys::Without, |work| {
+        let step = self.fleet_step(|work| {
             let rows = records.iter();
             for what in in_records(rows.map(|record| cancel(&record.grant_id, &record.row_key))) {
                 work.remove(what, Scope::ThisComputer)?;
@@ -207,12 +207,6 @@ impl AgentGrants {
         &self,
         request: EverywhereRequest<'_>,
     ) -> Result<(bool, Option<RemovalRecord>), Problem> {
-        // The request can come before this computer has seen any record.
-        let book = if self.fleet.computer_unknown() {
-            self.fleet.read_book().await
-        } else {
-            None
-        };
         let mail = self.fleet.mail();
         let denies = mail.listed().await.denies;
         if denies.iter().any(|deny| deny.deny_id == request.grant_id) {
@@ -226,7 +220,7 @@ impl AgentGrants {
                 action_id: None,
             }),
         );
-        let websites = self.shared_rows();
+        let websites = [self.shared_rows(), self.waiting_rows()].concat();
         let allows = mail.allows().await;
         let listed = websites
             .iter()
@@ -234,8 +228,7 @@ impl AgentGrants {
             .chain(allows.iter().map(|row| &row.record))
             .any(|record| record.row_key == request.row_key);
         let now = self.now_ms();
-        let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
-        let step = self.fleet_step(keys, |work| {
+        let step = self.fleet_step(|work| {
             if let Some(done) = work
                 .earlier_requests
                 .iter()

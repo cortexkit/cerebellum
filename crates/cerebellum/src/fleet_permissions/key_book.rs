@@ -1,0 +1,117 @@
+//! The key book of Connected Devices: whose signatures count, and which group this
+//! computer is in.
+//!
+//! It's watched for as long as the module runs. A computer that has left its group
+//! hears of it here and nowhere else, because nobody delivers anything to it any more.
+//! While there is no watch, nobody would hear that a device was removed, so no step has
+//! keys then: what was proven stays, and what comes waits.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::time::Instant;
+
+use super::store::{is_computer_id, Computer};
+use super::{carrier, Fleet, Records};
+use crate::agent_grants::AgentGrants;
+
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LAST_PAUSE: Duration = Duration::from_secs(60);
+
+impl Records {
+    /// This computer and its group, as far as Connected Devices has ever said. The
+    /// group stays known when the watch ends.
+    pub(super) fn computer(&self) -> Option<Computer> {
+        let saved = self.saved.as_ref().map(|saved| &saved.computer.id);
+        let id = self.computer_id.as_ref().or(saved)?;
+        self.group_known.then(|| Computer {
+            id: id.clone(),
+            fleet_id: self.book.fleet_id().map(str::to_owned),
+        })
+    }
+
+    /// Take one message in. A step that follows has the new keys and the new group.
+    fn hear(&mut self, message: &[u8]) {
+        let taken = Arc::make_mut(&mut self.book).take(message);
+        self.signer_unread = taken
+            .as_ref()
+            .map_or(true, |taken| !taken.unread.is_empty());
+        let Ok(taken) = taken else {
+            return;
+        };
+        // The library doesn't tell "in no group" from "not known yet" if it never knew
+        // a group, and it doesn't pass on which computer the book is for.
+        let message: Value = serde_json::from_slice(message).unwrap_or_default();
+        let named = message["box_id"].as_str().filter(|id| is_computer_id(id));
+        if let Some(id) = named {
+            self.computer_id = Some(id.to_owned());
+        }
+        let learned = !self.group_known && message.get("fleet_id").is_some();
+        self.group_known |= learned;
+        // A computer that never shared anything has nothing to look at, and it gets no
+        // file from a message alone.
+        let something_there = self.saved.is_some() || self.mark.is_some();
+        if (taken.changed() || learned) && something_there && self.computer().is_some() {
+            self.look_again = true;
+        }
+    }
+}
+
+impl Fleet {
+    pub(super) fn key_book_lost(&self) {
+        Arc::make_mut(&mut self.records().book).lost();
+    }
+}
+
+impl AgentGrants {
+    /// Follow the key book, and open the watch again whenever it has ended.
+    pub(super) async fn run_key_book_watch(&self) {
+        let mut pause = FIRST_PAUSE;
+        loop {
+            let opened = Instant::now();
+            self.follow_key_book().await;
+            // One that ends again at once is no reason to begin with the short pauses.
+            if opened.elapsed() > LAST_PAUSE {
+                pause = FIRST_PAUSE;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LAST_PAUSE);
+        }
+    }
+
+    async fn follow_key_book(&self) {
+        let Some(carrier) = self.fleet.carrier.get() else {
+            return;
+        };
+        let Ok(mut watch) = carrier.watch_key_book().await else {
+            return;
+        };
+        // The book comes at once. If it doesn't, nobody is there who would send it.
+        let first = tokio::time::timeout(carrier::LIMIT, watch.next()).await;
+        let mut next = first.ok().flatten();
+        while let Some(message) = next {
+            self.take_key_book(&message).await;
+            next = watch.next().await;
+        }
+        self.fleet.key_book_lost();
+    }
+
+    /// If the message changed something, every record is looked at again in the same
+    /// step, and a new group is saved with the result. A save that fails is tried again
+    /// by the outbox.
+    pub(super) async fn take_key_book(&self, message: &[u8]) {
+        // The email rules first, then the records, as for every step.
+        let mut mail = self.fleet.mail().lock().await;
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            records.hear(message);
+            if records.look_again {
+                let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
+            }
+            self.fleet.show_health(&records);
+        });
+        drop(mail);
+        self.fleet.work.notify_one();
+    }
+}
