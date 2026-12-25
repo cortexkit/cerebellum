@@ -871,7 +871,8 @@ jobs:
     if: needs.preflight.outputs.signing_required == 'true'
     environment: release-signing
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    # The tests and the release build take 25 to 60 minutes on Linux and Windows.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.preflight.outputs.signed_matrix) }}
@@ -941,7 +942,8 @@ jobs:
             > candidate/candidate-manifest.json
           jq '{run_id, source_revision, open_platforms, inventory}' candidate/candidate-manifest.json >> "$GITHUB_STEP_SUMMARY"
       # Publishing writes them again. Here they show before the review what will
-      # be missing: a sentence on the docs page, the changes, or the docs address.
+      # be missing: a sentence on the docs page or the changes. Whether the docs page
+      # is online is asked only when publishing: it can go online after this build.
       - name: Write the release's title and text
         uses: cortexkit/commons/.github/actions/release-text@fb38d47a94ec9b57926f247efc2aab981f929244 # untagged, 23 Dec 2026
         with:
@@ -951,6 +953,7 @@ jobs:
           manifest: candidate/assets/release-manifest.json
           first-version: ${{ env.FIRST_VERSION }}
           changes: .cortexkit/release-notes/v${{ needs.verify.outputs.version }}.md
+          check-docs: 'false'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-candidate-${{ github.run_attempt }}
