@@ -267,24 +267,52 @@ fn the_windows_keys_change_what_a_build_serves_on_windows_only() {
     }
 }
 
+/// Whoever starts it as administrator gets no Computer Use tool at all, not one
+/// that can only wait.
 #[test]
-fn the_release_script_binds_no_windows_desktop_key() {
-    let script = include_str!("../../../../scripts/release-build.sh");
-    for key in [
-        "APP_IDENTITY",
-        "APP_STATE",
-        "APP_LAUNCH",
-        "CAPTURE",
-        "ELEMENT_ADDRESSED",
-        "FRONTING",
-        "INPUT_BRACKET",
-        "TAKEOVER",
+fn a_module_with_administrator_rights_announces_no_computer_action() {
+    let keys = [release_keys(), KEYS.to_vec()].concat();
+    for elevation in [
+        WindowsElevation::ElevatedOrAboveMedium,
+        WindowsElevation::UnreadableOrBelowMedium,
     ] {
-        let name = format!("CEREBELLUM_WINDOWS_{key}_REVIEW_REVISION");
-        assert!(
-            !script.contains(&name),
-            "{name} opens Windows actions in a release build"
-        );
+        let mut context = context(&keys, "reviewed");
+        context.startup.windows_elevation = elevation;
+        assert!(blocked(&context, WAIT_ROW).is_some());
+        if cfg!(windows) {
+            assert!(announced(&context).0.is_empty());
+        }
+    }
+}
+
+/// The desktop code is reviewed as one piece, so a release has all of its keys, each
+/// naming the same commit, or none.
+#[test]
+fn the_release_script_binds_every_windows_desktop_key_or_none() {
+    let script = include_str!("../../../../scripts/release-build.sh");
+    let bound: std::collections::BTreeMap<_, _> = script
+        .lines()
+        .filter_map(|line| line.strip_prefix("export CEREBELLUM_WINDOWS_"))
+        .filter_map(|line| line.split_once("_REVIEW_REVISION=\""))
+        .filter(|(key, _)| !["ACTUATION", "AGENT_BROWSER"].contains(key))
+        .collect();
+    let Some((_, first)) = bound.first_key_value() else {
+        return;
+    };
+    let (_, commit) = first.split_once('@').expect("a key names its commit");
+    let expected = [
+        ("APP_IDENTITY", "app-identity"),
+        ("APP_LAUNCH", "app-launch"),
+        ("APP_STATE", "app-state"),
+        ("CAPTURE", "capture"),
+        ("ELEMENT_ADDRESSED", "element-addressed"),
+        ("FRONTING", "fronting"),
+        ("INPUT_BRACKET", "input-bracket"),
+        ("TAKEOVER", "takeover"),
+    ];
+    assert_eq!(bound.len(), expected.len(), "{bound:?}");
+    for (key, name) in expected {
+        assert_eq!(bound[key], format!("windows-{name}-review/v1@{commit}"));
     }
 }
 

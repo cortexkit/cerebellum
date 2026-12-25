@@ -113,6 +113,9 @@ cerebellum-linux = { path = "../cerebellum-linux" }
 cerebellum-windows = { path = "../cerebellum-windows" }
 cortexkit-doctor = "=0.6.0"
 
+[build-dependencies]
+cortexkit-windows-program-info = "=0.1.0"
+
 [dev-dependencies]
 cerebellum-native-host = { path = "../cerebellum-native-host" }
 cerebellum-core = { path = "../cerebellum-core", features = ["test-support"] }
@@ -139,7 +142,7 @@ subc-config = "=0.2.13"
 # discarded before it exists. Both crates are already in the graph via subc-daemon.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-cortexkit-test-support = "=0.1.16"
+cortexkit-test-support = "=0.1.19"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.6.0"
@@ -150,6 +153,7 @@ cerebellum-linux = { path = "../cerebellum-linux", features = ["atspi-test-suppo
 rustix = { version = "1.1.4", features = ["net"] }
 
 [target.'cfg(windows)'.dev-dependencies]
+cortexkit-windows-program-info = "=0.1.0"
 cerebellum-windows = { path = "../cerebellum-windows", features = ["picture-text-fixture", "spawn-test-fixtures"] }
 cortexkit-lease = { version = "=0.1.14", features = ["test-support"] }
 

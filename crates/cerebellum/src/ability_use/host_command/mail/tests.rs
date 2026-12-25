@@ -535,7 +535,7 @@ fn the_check_of_a_replys_draft_takes_no_time_from_anything_else() {
     let spare = |budget: Duration, reserve| budget.checked_sub(reserve).unwrap();
     let email = spare(ADAPTER_BUDGET, reserve::<Driver, NewEmail>(0));
     let budget = Work::<Driver, Reply>::BUDGET;
-    assert_eq!(budget, Duration::from_secs(35));
+    assert_eq!(budget, Duration::from_secs(42));
     assert_eq!(spare(budget, reserve::<Driver, Reply>(0)), email);
 }
 

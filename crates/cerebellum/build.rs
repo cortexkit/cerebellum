@@ -27,6 +27,7 @@ mod windows_program_linking;
 
 use std::collections::HashSet;
 
+use cortexkit_windows_program_info::{embed, module_name, Program};
 use readers_review_binding::Binding;
 
 const READERS_REVIEW_KEY: &str = readers_review_binding::READERS.key;
@@ -85,6 +86,12 @@ fn main() {
     bind_macos_ability_readers_review(&mac_reviews);
     bind_macos_picture_text_review(&mac_reviews);
 
+    // The name that Windows shows in its Task Manager and the firewall's question.
+    embed(&Program {
+        file: "ck-cerebellum",
+        description: module_name("cerebellum"),
+        version: env!("CARGO_PKG_VERSION"),
+    });
     build_provenance::bind();
 }
 

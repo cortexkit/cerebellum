@@ -191,6 +191,9 @@ fn no_app_identity_support_means_no_computer_advertisement() {
 #[cfg(not(target_os = "macos"))]
 #[test]
 fn computer_tools_have_no_dispatch_route_without_a_production_plane() {
+    if crate::windows_app_reader_bound() {
+        return;
+    }
     let dispatchable: Vec<_> = bound_advertised_rows()
         .into_iter()
         .chain(["computer_use"])

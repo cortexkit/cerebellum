@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use cerebellum::mail_address_desk::{notes, MailOfAddress};
 use cerebellum::mail_desk::{made_by_programs, CommandMessage, Email, Made, Replies};
-use cerebellum_macos::apple_mail::reply_probe::Change;
+use cerebellum_macos::apple_mail::{inbox_probe::Question, reply_probe::Change};
 use serde_json::json;
 
-use crate::answers::{Case, THROWN_AWAY};
+use crate::answers::{not_listed, Case, THROWN_AWAY};
 use crate::describe;
 use crate::guard::{self, ADDRESS};
 use crate::limit_case::{Asked, Seen, NEARLY};
@@ -67,7 +67,7 @@ impl Probe {
         let listed = listed.map_err(Stop::Failed)?.reply;
         let case = Case::read(name)?;
         let Some((id, _)) = case.find(&listed) else {
-            return failed(format!("the reader doesn't list the mail of case {name}"));
+            return Err(not_listed(name, &listed));
         };
         let calls = Calls {
             mail: &mail,
@@ -143,7 +143,14 @@ impl Probe {
                 self.wait_for_mail(Instant::now() + EVENT)?;
             }
         }
-        failed(format!("Mail made {MOST} messages and counts fewer"))
+        // Mail on macOS 15 and 26 doesn't keep a worker thread for each message.
+        let counted = self.made()?.messages;
+        if self.process.ask(Question::AppName, EVENT).result.is_err() {
+            return failed("Mail stopped answering");
+        }
+        failed(format!(
+            "Mail made {MOST} messages and still answers, and only {counted} of them count"
+        ))
     }
 
     fn make_until_silent(&mut self, end: Instant) -> Outcome<()> {

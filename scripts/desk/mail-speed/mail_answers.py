@@ -39,7 +39,7 @@ from mail_lab import ADDRESS
 
 PASSED, FAILED, UNKNOWN = "passed", "not passed", "not measured"
 # What Mail counts as time for one reply (`Work::BUDGET` in the module).
-SECONDS_FOR_MAIL = 35
+SECONDS_FOR_MAIL = 42
 LONG_BYTES = 200 * 1024
 OTHER_DESK = "other-desk@example.com"
 # The kit's own messages. The probe gives them these subjects.

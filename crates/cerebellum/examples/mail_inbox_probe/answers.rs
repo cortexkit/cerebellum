@@ -114,6 +114,25 @@ impl Case {
     }
 }
 
+/// The case's mail isn't in the reader's list, or it is there twice. The senders are
+/// made up, so the message can name them.
+pub fn not_listed(name: &str, listed: &Value) -> Stop {
+    let senders: Vec<_> = listed["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|item| item["from"]["address"].as_str().unwrap_or("?"))
+        .collect();
+    let mut rest = listed.clone();
+    if let Some(rest) = rest.as_object_mut() {
+        rest.remove("items");
+    }
+    Stop::Failed(format!(
+        "the reader doesn't list the mail of case {name}. It lists {} mails, from {senders:?}, and says {rest}",
+        senders.len()
+    ))
+}
+
 fn ask_server(request: &Value) -> Outcome<()> {
     let mut server = UnixStream::connect(private_folder()?.join("control"))?;
     server.set_read_timeout(Some(QUESTION))?;
@@ -197,7 +216,7 @@ impl Probe {
         for (name, seen) in names.iter().zip(&mut *seen) {
             let case = Case::read(name)?;
             let Some((id, number)) = case.find(&listed) else {
-                return failed(format!("the reader doesn't list the mail of case {name}"));
+                return Err(not_listed(name, &listed));
             };
             seen["read_before"] = self.read_state(number);
             cases.push((case, id, number));

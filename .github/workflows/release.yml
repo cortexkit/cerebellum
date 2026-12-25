@@ -22,10 +22,10 @@ concurrency:
 env:
   # The signing key's ID in CortexKit's signed key list, where it must be active.
   BRIDGE_PEER_KEY_ID: "cerebellum-peer-1"
-  # Oldest core that gives us the vault permissions of our manifest on a new
-  # computer; without them a captured sign-in can't be saved. Review this floor
-  # with the release.
-  REQUIRES_CORE: "0.25.19"
+  # Oldest core that installs a module's Mac apps; an older one would unpack them
+  # and link nothing. It also gives us the vault permissions of our manifest on a
+  # new computer. Review this floor with the release.
+  REQUIRES_CORE: "0.25.37"
   # The text of the first public version has no list of changes. Every later
   # version needs .cortexkit/release-notes/v<version>.md.
   FIRST_VERSION: "0.1.0"
@@ -512,7 +512,7 @@ jobs:
 
       - name: Pack the module as a macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           module-id: cerebellum
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum
@@ -527,7 +527,7 @@ jobs:
 
       - name: Pack the PIM reader as a macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           module-id: cerebellum-pim
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-pim
@@ -542,7 +542,7 @@ jobs:
 
       - name: Pack the FDA reader as a macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           module-id: cerebellum-fda
           program: ${{ env.RELEASE_BINARIES }}/ck-cerebellum-fda
@@ -696,7 +696,7 @@ jobs:
 
       - name: Check the module's macOS app
         if: runner.os == 'macOS'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           mode: check
           module-id: cerebellum
@@ -709,7 +709,7 @@ jobs:
 
       - name: Check the PIM reader's macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           mode: check
           module-id: cerebellum-pim
@@ -722,7 +722,7 @@ jobs:
 
       - name: Check the FDA reader's macOS app
         if: steps.shipped.outputs.readers == 'yes'
-        uses: cortexkit/commons/.github/actions/macos-module-app@5db5f8b186f6927203b2654dcbf17cdd814d1a7e # untagged, 24 Dec 2026
+        uses: cortexkit/commons/.github/actions/macos-module-app@43dd56f680310f2eef22b11b272d2497ef17caf0 # untagged, 25 Dec 2026
         with:
           mode: check
           module-id: cerebellum-fda

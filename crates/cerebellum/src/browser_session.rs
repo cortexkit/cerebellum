@@ -3825,15 +3825,17 @@ impl BrowserSessions {
                 return;
             }
             let now = Instant::now();
-            if !before_deadline(now, plan.deadline) {
-                return;
-            }
+            // Before the deadline is looked at: a computer that stalled may wake
+            // this thread only after it, and the browser has to end even then.
             if !killed && grace_remaining(Duration::MAX, now, plan.graceful_until).is_zero() {
                 drop(meta);
                 self.kill_cell(cell, false);
                 killed = true;
                 meta = recovered(cell.meta());
                 continue;
+            }
+            if !before_deadline(now, plan.deadline) {
+                return;
             }
             let until = if killed {
                 plan.deadline
@@ -7426,6 +7428,20 @@ mod tests {
 
     #[test]
     fn shutdown_cuts_another_terminalizers_huge_grace_and_joins_it() {
+        shutdown_cuts_another_terminalizer_within(short_budget());
+    }
+
+    /// A stalled computer can wake the shutdown only after its deadline.
+    #[test]
+    fn a_shutdown_that_is_already_too_late_still_ends_another_terminalizers_browser() {
+        shutdown_cuts_another_terminalizer_within(ShutdownBudget {
+            total: Duration::ZERO,
+            in_flight_wait_max: Duration::ZERO,
+            cleanup_reserve: Duration::ZERO,
+        });
+    }
+
+    fn shutdown_cuts_another_terminalizer_within(budget: ShutdownBudget) {
         let sessions = BrowserSessions::default();
         let mut clock = FakeClock::new();
         let switch = Arc::new(KillSwitch::default());
@@ -7450,7 +7466,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        let budget = short_budget();
         let sessions_for_shutdown = sessions.clone();
         let config_for_shutdown = config();
         let switch_for_timeout = Arc::clone(&switch);

@@ -6,17 +6,19 @@
 # account must already be in Mail, as `run-mail-speed.sh --keep-account` leaves it,
 # and mail_inbox_probe must already be allowed to control Mail.
 #
-# Usage: ./run-mail-signatures.sh [--remove-account]
+# Usage: ./run-mail-signatures.sh [--remove-account] [--only SETTING]
 #
 #   --remove-account  remove the made-up account afterwards; without this it stays
+#   --only SETTING    only one of the four: none, own, random or old
 #
-# In three settings (one own signature chosen; at random with two; at random with an
-# old temporary signature of ours in the list, too) it sends new emails and replies,
-# each made once by script without the commands and once by the commands' own code.
-# The settings are kept when Mail is started again in between, which the number of
-# messages needs. It takes about 45 minutes and ends after 90 in any case. It ends with a table, and
-# with status 0 only if every email of ours was right. Where Mail adds nothing to the
-# emails made without the commands, the table says that the others prove nothing.
+# In four settings (no signature chosen; one own signature; at random with two; at
+# random with an old temporary signature of ours in the list, too) it sends new
+# emails and replies, each made once by script without the commands and once by the
+# commands' own code. Mail is started again in between, because on macOS 27 it answers
+# no program after 63 messages; the settings are kept. All four take about an hour,
+# and it ends after 90 minutes in any case. It ends with a table, and with status 0
+# only if every email of ours was right. Where Mail adds nothing to the emails made
+# without the commands, the table says that the others prove nothing about signatures.
 # However the run ends, Mail's signatures and the choice between them are put back.
 # After a run that was killed, the next one puts them back first.
 #
@@ -35,12 +37,17 @@ loaded=no
 count=0
 table_printed=no
 watchdog=
+only=()
 # shellcheck source=mail-kit.sh
 source "$kit/mail-kit.sh" || exit 2
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --remove-account) keep_account=no ;;
+    --only)
+      only=(--only "${2:-}")
+      shift
+      ;;
     *) refuse "unknown option $1" ;;
   esac
   shift
@@ -52,7 +59,8 @@ done
 refuse_unless_ready
 start_report mail-signatures
 
-judge() { python3 -B "$kit/mail_signatures.py" --folder "$scratch" "$@"; }
+# An empty list counts as unset in macOS's own bash 3.2.
+judge() { python3 -B "$kit/mail_signatures.py" --folder "$scratch" ${only[@]+"${only[@]}"} "$@"; }
 
 start_watchdog() {
   (

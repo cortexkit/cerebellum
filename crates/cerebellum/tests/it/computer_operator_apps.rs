@@ -534,6 +534,10 @@ async fn an_unreadable_identity_is_refused_only_when_a_title_names_alfonso() {
         json!({"target": "Alfonso Preview"}),
     )
     .await;
+    // The scripted desk says that a name it doesn't know isn't running.
+    if crate::windows_app_reader_bound() {
+        return;
+    }
     let carrier = ScriptedCarrier::answering(&[]);
     let reply = serve(
         &rig,

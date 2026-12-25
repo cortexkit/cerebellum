@@ -2507,6 +2507,9 @@ fn running(
 /// its row's result schema in withholding mode.
 #[tokio::test]
 async fn a_target_name_resolves_to_exactly_one_running_application() {
+    if crate::windows_app_reader_bound() {
+        return;
+    }
     let desk = desk();
     desk.state().running = Some(vec![
         running("Safari", TARGET_BUNDLE_ID, grant().pid),

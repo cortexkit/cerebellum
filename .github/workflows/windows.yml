@@ -145,10 +145,20 @@ jobs:
           }
           exit 0
 
+      # The keys of the browser and of the desktop actions, as a release has them.
+      # Release builds refuse the first value and ignore the others.
       - name: Key bound workspace tests
         env:
           EXPECT_CHROME_TOOL_ADMISSION: agent-only
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION: desk-check-only/ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
           ./scripts/windows-cargo-test.ps1 -CargoArgs @('--locked', '--workspace', '--features', 'cerebellum-windows/spawn-test-fixtures') | Tee-Object (Join-Path $env:RUNNER_TEMP 'bound.log')
@@ -157,6 +167,14 @@ jobs:
       - name: Check executed Windows browser and native launch cases
         env:
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION: desk-check-only/ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: |
           if (-not (Test-Path -LiteralPath $env:CK_WINDOWS_BROWSER_CHROME -PathType Leaf)) {
@@ -295,6 +313,14 @@ jobs:
         env:
           CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/windows-spawn-clippy
           CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION: windows-browser-ci
+          CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_LAUNCH_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_APP_STATE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_CAPTURE_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_ELEMENT_ADDRESSED_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_FRONTING_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_INPUT_BRACKET_REVIEW_REVISION: desk-check-only/ci
+          CEREBELLUM_WINDOWS_TAKEOVER_REVIEW_REVISION: desk-check-only/ci
           CARGO_TARGET_DIR: ${{ github.workspace }}/target/windows-browser-key-bound
         run: cargo clippy --locked --workspace --all-targets --target ${{ matrix.target }} --features 'cerebellum-windows/spawn-test-fixtures' -- -D clippy::disallowed_methods
 

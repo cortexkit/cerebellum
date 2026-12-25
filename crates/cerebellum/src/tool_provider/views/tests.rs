@@ -357,6 +357,28 @@ fn versioned_views_match_each_supported_flat_schema_and_reuse_its_kept_reply() {
     assert_eq!(actual, expected);
 }
 
+/// The chat shows a call on Windows only if the definition there has a view.
+#[test]
+fn the_computer_actions_that_windows_serves_have_a_view() {
+    use crate::windows_desktop::{
+        ELEMENT_ROWS, KEYBOARD_ROWS, LAUNCH_ROW, POINTER_ROWS, STATE_ROWS,
+    };
+    let names: Vec<_> = STATE_ROWS
+        .into_iter()
+        .chain(ELEMENT_ROWS)
+        .chain(KEYBOARD_ROWS)
+        .chain(POINTER_ROWS)
+        .chain([LAUNCH_ROW, "computer.wait"])
+        .map(str::to_owned)
+        .collect();
+    let tool = flat_tools::computer_tool_on(&names, flat_tools::System::Windows).unwrap();
+    let digest = schema_digest(&tool.schema).unwrap();
+    let pin = SchemaPin::new(&tool.name, &digest, 1).encode().unwrap();
+    assert!(published().contains_key(&pin), "{pin}");
+    let versioned = ViewTool::new_versioned(&tool.name, tool.schema, INITIAL_TOOL_VERSION);
+    assert!(published().contains_key(&versioned.schema_pin().unwrap()));
+}
+
 #[test]
 fn filtered_browser_wait_publication_keeps_historical_pins() {
     assert_eq!(

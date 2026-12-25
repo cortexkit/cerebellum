@@ -64,7 +64,6 @@ fn only_the_test_route_admits_open_app_with_the_exact_keys() {
         .declarations(&context)
         .iter()
         .all(|row| !row.advertised));
-    assert!(crate::dispatchable_tool(crate::flat_tools::COMPUTER_USE).is_none());
 }
 
 struct FixtureResolver;

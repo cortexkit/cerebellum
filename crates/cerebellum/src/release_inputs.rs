@@ -260,9 +260,20 @@ mod tests {
             crate::computer_release_evidence(context).advertised_capabilities
         };
         if revision.is_some() {
-            assert_eq!(advertised(&context), ["computer.wait"]);
+            // Typing, shortcuts and the mouse need reviews that aren't bound here.
+            let mut rows = vec![
+                "computer.read_state",
+                "computer.press_element",
+                "computer.press_point",
+                "computer.write_text",
+                "computer.wait",
+                "computer.list_apps",
+                "computer.open_app",
+            ];
+            assert_eq!(advertised(&context), rows);
             context.inputs.windows_actuation_review_revision = None;
-            assert!(advertised(&context).is_empty());
+            rows.retain(|row| *row != "computer.wait");
+            assert_eq!(advertised(&context), rows);
         } else {
             let (rows, _) = crate::canonical_computer_declarations(&context);
             assert!(rows.iter().all(|row| row.suppression_reason.as_deref()

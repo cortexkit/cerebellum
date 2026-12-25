@@ -1235,15 +1235,24 @@ FOLDERS = (
 )
 
 
+def unused_number(now):
+    """The first mail's number for a server that starts now. The new validity alone
+    isn't enough: Mail on macOS 15 and 26 kept the mails it had cached under the
+    same numbers. Every ten seconds have a thousand numbers of their own, and it
+    takes months until they come again."""
+    return int(now) // 10 * 1000 % 2_000_000_000 + 1
+
+
 class Store:
     """All folders. Every method expects the caller to hold `lock`."""
 
-    def __init__(self, seed, now=None):
+    def __init__(self, seed, now=None, first_number=1):
         self.lock = threading.RLock()
         self.seed = seed
-        # Later than any value an earlier run used, so Mail never mistakes a
-        # new inbox for one it has cached.
+        # Later than any value an earlier run used, which tells Mail that a new
+        # inbox isn't the one it has cached.
         self.validity = int(time.time())
+        self.first_number = first_number
         self.version = 1
         self.boxes = {}
         # Raised when the folders were replaced: every connection must end,
@@ -1266,8 +1275,10 @@ class Store:
         version = self.changed()
         self.generation += 1
         self.moved = None
+        first = self.boxes["INBOX"].next_uid if self.boxes else self.first_number
         self.boxes = {name: Box(name, use, self._next_validity()) for name, use in FOLDERS}
         inbox = self.boxes["INBOX"]
+        inbox.next_uid = first
         for number in range(1, count + 1):
             inbox.put(Stored(plan_one(self.seed, number, count, now)), version)
         # Unwanted mail that is already in its own folder and must never show
@@ -2210,10 +2221,17 @@ class Tcp(socketserver.ThreadingTCPServer):
 class Lab:
     """Both servers and the control socket. Port 0 picks a free port."""
 
-    def __init__(self, folder, seed=DEFAULT_SEED, imap_port=IMAP_PORT, smtp_port=SMTP_PORT):
+    def __init__(
+        self,
+        folder,
+        seed=DEFAULT_SEED,
+        imap_port=IMAP_PORT,
+        smtp_port=SMTP_PORT,
+        first_number=1,
+    ):
         self.folder = folder
         self.log = os.path.join(folder, "server.log")
-        self.store = Store(seed)
+        self.store = Store(seed, first_number=first_number)
         self.sink = os.path.join(folder, "sent")
         self.drafts = os.path.join(folder, "drafts")
         for path in (self.sink, self.drafts, os.path.join(folder, "envelopes")):
@@ -2687,7 +2705,7 @@ def main():
     args = parser.parse_args()
     if args.command == "serve":
         os.umask(0o077)
-        lab = Lab(args.folder, args.seed)
+        lab = Lab(args.folder, args.seed, first_number=unused_number(time.time()))
         with lab.store.lock:
             lab.store.load(args.count)
         lab.start()

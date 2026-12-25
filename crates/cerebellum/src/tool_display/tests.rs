@@ -1704,6 +1704,11 @@ fn error_reasons_preserve_real_outcome_codes_and_unknown_dispatch_is_not_success
 async fn finder_target_records_its_resolved_bundle_id_not_its_display_name() {
     use cerebellum_computer::app_state::source::RunningApp;
     use cerebellum_computer::capture::InMemoryCaptureBackend;
+    // On Windows a build with the app identity reader resolves names from what
+    // runs on this computer, not from the list below.
+    if cfg!(windows) && crate::management::PlatformResolver::HAS_APP_IDENTITY_READER {
+        return;
+    }
     let desk = computer_support::Desk::new(vec![]);
     desk.state().running = Some(vec![RunningApp {
         name: "Finder".into(),
