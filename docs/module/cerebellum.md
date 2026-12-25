@@ -219,7 +219,9 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 
 CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed or blocked for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
 
-They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. So a permission that you removed after the backup doesn't come back.
+They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. So a permission that you removed after the backup doesn't come back, if its removal had left this computer: Connected Devices had taken it over before you restored the backup. A removal that only this computer knew is lost with the restore, and you have to remove the permission again.
+
+A computer that is off or offline keeps its shared permissions until it's on again and has heard of the removal.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 

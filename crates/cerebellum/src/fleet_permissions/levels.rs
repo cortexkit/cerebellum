@@ -60,7 +60,7 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         id: "full",
         name: "Full site access",
         text: "Read, click, fill in forms and make lasting changes. This includes saving, sending, posting and submitting sign-in forms, payment forms and forms the browser can't fully check.",
-        label: "Read, click, fill in forms and make lasting changes",
+        label: "Read, click, fill in forms, sign in, pay and make lasting changes",
         effect: Effect::Send,
         severity: WebsiteAccessOffer::Full.severity(),
         hazards: WebsiteAccessOffer::Full.hazards(),

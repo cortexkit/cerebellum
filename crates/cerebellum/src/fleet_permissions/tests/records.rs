@@ -427,8 +427,14 @@ fn todays_card_shows_the_words_of_the_newest_definitions() {
                 "value": definition.text,
             })
         );
+        // The person signs only the label. For full access the card's first sentence
+        // leaves out signing in and paying, which its second one says.
         let sentence = definition.text.split_inclusive('.').next().unwrap();
-        assert_eq!(definition.label, sentence.strip_suffix('.').unwrap());
+        let label = match level {
+            "full" => "Read, click, fill in forms, sign in, pay and make lasting changes",
+            _ => sentence.strip_suffix('.').unwrap(),
+        };
+        assert_eq!(definition.label, label);
         assert_eq!(definition.severity, offer.severity());
         assert_eq!(definition.hazards, offer.hazards());
     }
