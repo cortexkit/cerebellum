@@ -211,7 +211,10 @@ export class NativeBridge {
     await this.cleanup(entry);
     // Every completed result carries the contract revision; cerebellum checks
     // it before decoding anything else in the reply.
-    result = { ...result, extension_revision: entry.contract.answered };
+    const embedded = entry.state?.navigationGuard?.embedded;
+    await embedded?.verifyCustody();
+    if (entry.cancelled || entry.ended || this.epoch !== entry.epoch) return;
+    result = { ...result, ...embedded?.report(), extension_revision: entry.contract.answered };
     const metadata = { input_dispatched: entry.state?.input ?? false, detached: true };
     const body = { type: "completed", result, ...metadata };
     // Check the whole escaped JSON envelope, not just the unescaped payload.
@@ -219,6 +222,12 @@ export class NativeBridge {
     if (byteLength(frame) <= MAX_MESSAGE_BYTES) {
       if (entry.state?.plan.action === "release_tab") this.agent.guardReleasedTab(entry.state);
       else if (entry.state?.tabId !== undefined) await this.agent.guard(entry.state);
+      // The tab can have been taken back and handed over again meanwhile.
+      if (result.embedded_blocked) {
+        delete result.embedded_blocked;
+        delete result.embedded_blocked_more;
+        Object.assign(result, embedded.report());
+      }
       this.post(entry, body);
     } else {
       const text = JSON.stringify(result);

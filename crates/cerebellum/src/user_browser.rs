@@ -129,6 +129,7 @@ struct ExecutionState {
     release_permit: std::sync::Weak<tokio::sync::OwnedSemaphorePermit>,
     observer_continuity: Option<u64>,
     focus_hold: focus_hold::FocusHold,
+    embedded_blocks: embedded_blocks::EmbeddedBlocks,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -344,6 +345,10 @@ struct PlanReply {
     _download_observation: Option<String>,
     #[serde(default)]
     navigation_settled: bool,
+    #[serde(default)]
+    embedded_blocked: Vec<String>,
+    #[serde(default)]
+    embedded_blocked_more: u64,
 }
 
 #[derive(Deserialize)]
@@ -1711,6 +1716,8 @@ async fn plan(
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
+    embedded_blocks::note(reply.embedded_blocked, reply.embedded_blocked_more)
+        .map_err(|reply| prior_input(reply, maybe_sent))?;
     let mut results = Vec::new();
     if reply.results.len() > count {
         return Err(prior_input(
@@ -2074,6 +2081,7 @@ async fn serve_scoped(
     if POPUP_SEEN.with(Cell::get) {
         reply["popup_activated_briefly"] = json!(true);
     }
+    embedded_blocks::report(&mut reply);
     reply = dispatched_outcome(reply);
     if let Some(store) = planes.management.unified_agent_grants() {
         crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
@@ -4693,6 +4701,7 @@ mod chrome_errors;
 use chrome_errors::{cdp_error_detail, command_error, CdpError};
 mod document_peers;
 use document_peers::PeerScope;
+mod embedded_blocks;
 mod ended_claims;
 mod error_page;
 mod focus_hold;

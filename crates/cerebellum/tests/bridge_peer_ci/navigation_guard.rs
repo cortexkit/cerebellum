@@ -100,7 +100,7 @@ pub(super) async fn blocks_unapproved_document_requests(
     // On a busy test computer Chrome sometimes fails to connect to the child's
     // server and shows an error page in the frame. Nothing in it can start the
     // navigation then, so the check below would say nothing about the guard. A
-    // child that the guard itself blocks is no such case: that load is refused.
+    // child that the guard itself blocks is no such case: the reply names it.
     let mut tries = 0;
     while !coord.join("served-frame-child").exists() {
         tries += 1;
@@ -114,6 +114,8 @@ pub(super) async fn blocks_unapproved_document_requests(
         )
         .await;
         assert_eq!(loaded.terminal, Terminal::Completed, "{loaded:?}");
+        let loaded = loaded.result.unwrap();
+        assert!(loaded.get("embedded_blocked").is_none(), "{loaded}");
     }
     println!("the child frame was served after {tries} page load(s)");
     // A hidden tab can accept DOM.focus without delivering the page's focus
@@ -129,7 +131,11 @@ pub(super) async fn blocks_unapproved_document_requests(
         "interaction_epoch":fresh["interaction_epoch"],"observer_continuity":fresh["observer_continuity"],
         "commands":[{"method":"DOM.enable","params":{}},{"method":"DOM.focus","params":{"backendNodeId":backend}}]
     })).await;
-    assert_blocked("out-of-process frame redirect", focus, &denied, true, false);
+    // Only the frame's own page was stopped, so the action finishes.
+    assert_eq!(focus.terminal, Terminal::Completed, "{focus:?}");
+    assert_eq!(focus.input_dispatched, Some(true), "{focus:?}");
+    let focus = focus.result.unwrap();
+    assert_eq!(focus["embedded_blocked"], json!([denied]), "{focus}");
     println!(
         "blocks_unapproved_document_requests passed for main and out-of-process frame redirects"
     );

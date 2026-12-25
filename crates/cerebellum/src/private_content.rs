@@ -1147,6 +1147,9 @@ pub(crate) const BROWSER_METADATA_FIELDS: &[&str] = &[
     "truncated",
     "refs_truncated",
     "omitted_frames",
+    // Origins without a path or a query, and how many more there are.
+    "embedded_blocked.[]",
+    "embedded_blocked_more",
     "frame_note",
     "image.mime",
     "image.width_px",

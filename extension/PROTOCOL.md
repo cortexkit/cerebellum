@@ -199,7 +199,7 @@ For a new or changed plan, reply or refusal, or a behaviour cerebellum relies on
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
 | `release_focus` | required `tab` | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded", embedded_blocked?:[origin,...], embedded_blocked_more?:integer}` |
 
 `tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
 extension load and six random characters, all lowercase base32 (`a`-`z`,
@@ -602,6 +602,29 @@ destination Chrome blocked. A named `navigation_blocked` refusal also carries
 `approval`, the level the destination lacked: `load` or `action`. Chrome's
 navigation error has no method, so a rule block at a destination approved only
 for `load` reports `action`, and one at an unapproved destination reports `load`.
+
+From contract 43, a block doesn't end the plan if it stopped an embedded frame's
+request that only loads a page (`GET` or `HEAD`). The request stays blocked. The
+plan goes on, and its `completed` result names the sites in `embedded_blocked`:
+HTTP(S) origins, each once, at most eight. `embedded_blocked_more` counts the
+rest, if there are more. The condition for naming them is the one above; without
+it, both members are absent. An approved site that Chrome or another extension
+blocked is not named, because another approval wouldn't load it. Everything else
+stays a refusal: a block in the main frame of the tab or of a popup, and an
+embedded request with any other method, because it may have carried the action.
+
+The extension must be certain of both the frame and the method:
+
+- For a request paused by `Fetch`, a child session means an embedded frame. In
+  the tab's own session, its frame id must differ from the main frame's.
+- Chrome's navigation error names the frame, but not the method. It counts as a
+  page load if `webRequest.onErrorOccurred` reported a `GET` or `HEAD` for the
+  same tab, frame and address at most a second before. A request that the guard
+  stopped at `Fetch` doesn't reach `webRequest`; its error is recognized by the
+  address, once for each request stopped.
+
+Without that certainty the block is a refusal, as it is for every contract
+before 43.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
