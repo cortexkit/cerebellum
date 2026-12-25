@@ -225,7 +225,7 @@ The same goes for a **Don't allow** for emails that you gave for several compute
 
 If a computer leaves your group of computers, or joins another one, everything that was shared in the old group ends on it: the permissions, and each **Don't allow** as well. `ck health cerebellum` then tells you that a **Don't allow** no longer counts there. If it should, give it again on that computer.
 
-After the first **Don't allow** for several computers, an earlier version of Browser and Computer Use that doesn't know such rules can't send emails on this computer any more. It would send emails that you don't allow.
+After the first **Don't allow** for several computers, an earlier version of Browser and Computer Use that doesn't know such rules can't send emails on this computer any more. Otherwise it would send emails that you don't allow.
 
 A computer that is off or offline keeps its shared permissions until it's on again and has heard of the removal.
 
