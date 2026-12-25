@@ -1444,6 +1444,9 @@ struct ContextState {
     refs: refs::StableRefs,
     /// Set while a login filled into this tab is still on its page.
     fill_window: Option<fill::FillWindow>,
+    /// The loaders of the pages a login was filled into before. Chrome can bring such a
+    /// page back with its fields still filled, when the person or the page goes back.
+    filled_pages: std::collections::HashSet<String>,
 }
 
 /// 128 bits from the OS random source, drawn once per page context.
@@ -1496,6 +1499,7 @@ impl ContextState {
             snapshot_nonce: new_snapshot_nonce(),
             refs: refs::StableRefs::default(),
             fill_window: None,
+            filled_pages: Default::default(),
         }
     }
     fn snapshot_id(&mut self, kind: SnapshotKind) -> String {
@@ -2771,7 +2775,7 @@ impl BrowserPlane {
                     .as_ref()
                     .is_some_and(|window| window.main_document_replaced(live))
             }) {
-                context.fill_window = None;
+                context.end_fill_window();
             }
         }
         drive_result.map_err(map_navigation_drive_error)?;
