@@ -127,6 +127,32 @@ async fn a_stored_answer_with_the_id_of_a_shared_permission_makes_the_file_damag
     ));
 }
 
+/// A computer can come back to this version from the one that notes this.
+#[tokio::test]
+async fn what_a_later_version_noted_about_a_no_said_here_is_kept() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let read =
+        || -> Value { serde_json::from_slice(&std::fs::read(desk.file()).unwrap()).unwrap() };
+    let mut saved = read();
+    assert!(
+        saved.get("said_here").is_none(),
+        "nothing is written about it here"
+    );
+    let said = json!([
+        {"deny_id": id(9), "never_signed": true, "lifted": false},
+        {"deny_id": id(10), "never_signed": false, "lifted": true},
+    ]);
+    saved["said_here"] = said.clone();
+    std::fs::write(desk.file(), saved.to_string()).unwrap();
+    desk.restart();
+    desk.hear().await;
+    assert!(desk.allows(SITE, COMPOSE), "the file is still read");
+    desk.deliver(&permission(2)).await.unwrap();
+    let after: Value = serde_json::from_slice(&std::fs::read(desk.file()).unwrap()).unwrap();
+    assert_eq!(after["said_here"], said);
+}
+
 /// Storage that already holds a row of a record, as if something had copied it.
 struct Copied(AgentGrant);
 
