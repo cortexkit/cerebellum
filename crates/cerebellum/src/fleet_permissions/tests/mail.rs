@@ -111,6 +111,39 @@ fn no(number: u64, holder: DenyHolder, to: &str) -> No {
     No::new(number, vec![no_email(holder, Some(to))])
 }
 
+/// Where the person said no must make no difference to which spellings of an address
+/// it covers.
+#[tokio::test]
+async fn a_no_of_this_computer_and_a_shared_one_cover_the_same_spellings() {
+    let mut asked = 0;
+    for &(first, second, same) in crate::email_rules::SPELLINGS {
+        for (refused, to) in [(first, second), (second, first)] {
+            let Ok(scope) = RecipientScope::parse("exact", Some(refused)) else {
+                // Mail can list such a sender, but no email can go there.
+                assert!(refused.contains('&'), "{refused}");
+                continue;
+            };
+            let expected = if same { Refused } else { Asks };
+            // A record has the domain in lower case.
+            let (name, domain) = refused.rsplit_once('@').unwrap();
+            let key = format!("exact:{name}@{}", domain.to_ascii_lowercase());
+            let shared = no(1, DenyHolder::EveryAgent, &key);
+            let desk = with(&[shared.sign()]).await;
+            assert_eq!(email_to(&desk, CEDAR, &[to]).await, expected, "{key} {to}");
+            desk.deliver(&shared.lift(2)).await.unwrap();
+            assert_eq!(email_to(&desk, CEDAR, &[to]).await, Asks, "{key} {to}");
+            local(&desk, CEDAR, scope, Effect::Block).await;
+            assert_eq!(
+                email_to(&desk, CEDAR, &[to]).await,
+                expected,
+                "{refused} {to}"
+            );
+            asked += 1;
+        }
+    }
+    assert!(asked > 60, "{asked}");
+}
+
 #[tokio::test]
 async fn a_permission_for_emails_in_any_other_form_is_refused_for_good() {
     let row = || sending(CEDAR, ADA, ACME);

@@ -28,6 +28,8 @@ mod tests;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use computer::computer_self_on;
 pub(crate) use computer::{computer_self, ComputerReader};
+#[cfg(test)]
+pub(crate) use scope::SPELLINGS;
 pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
 #[cfg(all(test, unix))]
 pub(crate) use storage::fail_next_directory_sync;

@@ -1,4 +1,5 @@
 use cerebellum_ability::app_command::{address_eq, address_parts, valid_domain};
+use cingulate_grant::may_be_one_mailbox;
 use serde::{Deserialize, Serialize};
 
 use super::Effect;
@@ -79,50 +80,14 @@ impl RecipientScope {
 impl Effect {
     /// Whether an address of a rule with this effect names `address`. An Allow
     /// names only the address as the person saw it. A Block names every
-    /// spelling that may reach the same mailbox.
+    /// spelling that may reach the same mailbox, by the same rule as a "Don't
+    /// allow" that counts on several computers.
     pub(super) fn names(self, in_rule: &str, address: &str) -> bool {
         match self {
             Self::Allow => address_eq(in_rule, address),
             Self::Block => may_be_one_mailbox(in_rule, address),
         }
     }
-}
-
-#[rustfmt::skip]
-const YANDEX_DOMAINS: &[&str] = &[
-    "yandex.ru", "yandex.com", "ya.ru",
-    "yandex.az", "yandex.by", "yandex.co.il", "yandex.com.am", "yandex.com.ge",
-    "yandex.com.tr", "yandex.ee", "yandex.fr", "yandex.kg", "yandex.kz", "yandex.lt",
-    "yandex.lv", "yandex.md", "yandex.pl", "yandex.tj", "yandex.tm", "yandex.ua",
-    "yandex.uz",
-];
-
-/// Whether mail to both addresses may land in the same mailbox. Most mail systems
-/// ignore upper and lower case, and many deliver `ada+anything@` to `ada@`. Gmail
-/// also ignores dots before the `@` and has a second domain. iCloud delivers its
-/// three domains to one person, and so does Proton, which also ignores dots, hyphens
-/// and underscores before the `@`. Yandex does so with all of its domains and takes a dot
-/// and a hyphen for the same. A system without these rules may have two people
-/// here, and a "Don't allow" for one then also holds for the other.
-fn may_be_one_mailbox(first: &str, second: &str) -> bool {
-    let mailbox = |address: &str| {
-        let address = address.to_ascii_lowercase();
-        let (local, domain) = address.rsplit_once('@')?;
-        let local = local.split('+').next().unwrap_or_default();
-        Some(match domain {
-            "gmail.com" | "googlemail.com" => (local.replace('.', ""), "gmail.com".to_owned()),
-            "icloud.com" | "me.com" | "mac.com" => (local.to_owned(), "icloud.com".to_owned()),
-            "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me" => {
-                (local.replace(['.', '-', '_'], ""), "proton.me".to_owned())
-            }
-            _ if YANDEX_DOMAINS.contains(&domain) => {
-                (local.replace('.', "-"), "yandex.ru".to_owned())
-            }
-            _ => (local.to_owned(), domain.to_owned()),
-        })
-    };
-    first.eq_ignore_ascii_case(second)
-        || mailbox(first).is_some_and(|first| Some(first) == mailbox(second))
 }
 
 fn public_domain(domain: &str) -> bool {
@@ -132,6 +97,47 @@ fn public_domain(domain: &str) -> bool {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .any(|listed| listed == domain || Some(listed) == registered.as_deref())
 }
+
+/// Two addresses, and whether a "Don't allow" for one of them also holds for the
+/// other.
+#[cfg(test)]
+pub(crate) const SPELLINGS: &[(&str, &str, bool)] = &[
+    ("boss@example.org", "BOSS@Example.ORG", true),
+    ("boss@example.org", "boss+x@example.org", true),
+    ("Boss+first@example.org", "boss+x+y@example.org", true),
+    ("boss+first@example.org", "boss@example.org", true),
+    ("boss@example.org", "b.oss@example.org", false),
+    ("boss@example.org", "boss2+boss@example.org", false),
+    ("boss@example.org", "boss+x@mail.example.org", false),
+    ("b.oss@gmail.com", "bo.ss@gmail.com", true),
+    ("boss@gmail.com", "B.O.S.S+x@GoogleMail.com", true),
+    ("b.oss+x@googlemail.com", "boss@gmail.com", true),
+    ("boss@gmail.com", "bos@gmail.com", false),
+    ("boss@gmail.com", "boss@mail.gmail.com", false),
+    ("boss@gmail.com", "boss@example.org", false),
+    ("boss@icloud.com", "Boss@ME.com", true),
+    ("boss+x@mac.com", "boss@icloud.com", true),
+    ("boss@me.com", "boss@mac.com", true),
+    ("b.oss@icloud.com", "boss@me.com", false),
+    ("boss@icloud.com", "boss@example.org", false),
+    ("boss@icloud.com", "boss@proton.me", false),
+    ("bo.ss@proton.me", "B-o_ss+x@ProtonMail.com", true),
+    ("boss@pm.me", "b_oss@proton.me", true),
+    ("boss@protonmail.com", "bo-ss@pm.me", true),
+    ("boss@proton.me", "bos@pm.me", false),
+    ("boss@protonmail.ch", "bo.ss@proton.me", true),
+    ("boss@yandex.ru", "Boss+x@ya.ru", true),
+    ("boss@yandex.com", "boss@yandex.com.tr", true),
+    ("boss@yandex.kz", "boss@yandex.by", true),
+    ("the.boss@yandex.ru", "the-boss@ya.ru", true),
+    ("the.boss@yandex.ru", "theboss@yandex.ru", false),
+    ("the.boss@yandex.ru", "the_boss@yandex.ru", false),
+    ("boss@yandex.ru", "boss@yandex.example.org", false),
+    ("boss@yandex.ru", "boss@mail.yandex.ru", false),
+    ("bo-ss@example.org", "boss@example.org", false),
+    // Mail can also list a sender that no email can be sent to.
+    ("o&neil@example.org", "O&Neil+x@example.org", true),
+];
 
 #[cfg(test)]
 mod tests {
@@ -148,45 +154,9 @@ mod tests {
 
     #[test]
     fn only_a_block_names_every_spelling_of_a_mailbox() {
-        for (in_rule, address, same) in [
-            ("boss@example.org", "BOSS@Example.ORG", true),
-            ("boss@example.org", "boss+x@example.org", true),
-            ("Boss+first@example.org", "boss+x+y@example.org", true),
-            ("boss+first@example.org", "boss@example.org", true),
-            ("boss@example.org", "b.oss@example.org", false),
-            ("boss@example.org", "boss2+boss@example.org", false),
-            ("boss@example.org", "boss+x@mail.example.org", false),
-            ("b.oss@gmail.com", "bo.ss@gmail.com", true),
-            ("boss@gmail.com", "B.O.S.S+x@GoogleMail.com", true),
-            ("b.oss+x@googlemail.com", "boss@gmail.com", true),
-            ("boss@gmail.com", "bos@gmail.com", false),
-            ("boss@gmail.com", "boss@mail.gmail.com", false),
-            ("boss@gmail.com", "boss@example.org", false),
-            ("boss@icloud.com", "Boss@ME.com", true),
-            ("boss+x@mac.com", "boss@icloud.com", true),
-            ("boss@me.com", "boss@mac.com", true),
-            ("b.oss@icloud.com", "boss@me.com", false),
-            ("boss@icloud.com", "boss@example.org", false),
-            ("boss@icloud.com", "boss@proton.me", false),
-            ("bo.ss@proton.me", "B-o_ss+x@ProtonMail.com", true),
-            ("boss@pm.me", "b_oss@proton.me", true),
-            ("boss@protonmail.com", "bo-ss@pm.me", true),
-            ("boss@proton.me", "bos@pm.me", false),
-            ("boss@protonmail.ch", "bo.ss@proton.me", true),
-            ("boss@yandex.ru", "Boss+x@ya.ru", true),
-            ("boss@yandex.com", "boss@yandex.com.tr", true),
-            ("boss@yandex.kz", "boss@yandex.by", true),
-            ("the.boss@yandex.ru", "the-boss@ya.ru", true),
-            ("the.boss@yandex.ru", "theboss@yandex.ru", false),
-            ("the.boss@yandex.ru", "the_boss@yandex.ru", false),
-            ("boss@yandex.ru", "boss@yandex.example.org", false),
-            ("boss@yandex.ru", "boss@mail.yandex.ru", false),
-            ("bo-ss@example.org", "boss@example.org", false),
-            // Mail can also list a sender that no email can be sent to.
-            ("o&neil@example.org", "O&Neil+x@example.org", true),
-        ] {
+        for (in_rule, address, same) in SPELLINGS {
             for (one, other) in [(in_rule, address), (address, in_rule)] {
-                assert_eq!(Effect::Block.names(one, other), same, "{one} {other}");
+                assert_eq!(Effect::Block.names(one, other), *same, "{one} {other}");
                 assert!(!Effect::Allow.names(one, other), "{one} {other}");
             }
         }
