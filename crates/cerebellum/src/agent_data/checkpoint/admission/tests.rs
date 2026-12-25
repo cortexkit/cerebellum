@@ -225,7 +225,7 @@ fn prepare_and_export_reserve_only_the_unknown_serialized_growth() {
     let session = "a".repeat(32);
     let digest = "f".repeat(64);
     let prepare_item = json!({
-        "ref_kind":"agent", "ref":owner, "format":"cerebellum-marks/v1", "frozen":false,
+        "ref_kind":"agent", "ref":owner, "format":"cerebellum-flags/1", "frozen":false,
         "sessionRef":session, "stream":"reserved:cerebellum", "endOffset":end, "digest":digest,
     });
     let export_item = format!(r#"{{"sessionRef":"{session}","endOffset":{end}}}"#);

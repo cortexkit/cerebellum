@@ -3,7 +3,7 @@
 //! another write: only replacing that cut in the candidate frees those bytes.
 
 use super::{Cut, Document, Reply, Stage, SIZE_LIMIT, VERSION_3};
-use crate::agent_data::{unavailable, ErrorBody, Op, Payload, Source, Step, FORMAT, STREAM};
+use crate::agent_data::{unavailable, ErrorBody, Op, Payload, Source, Step, FLAGS_FORMAT, STREAM};
 use cortexkit_role_agent_data::refs::Refs;
 use serde::{ser::SerializeMap, Serialize};
 use serde_json::json;
@@ -258,7 +258,7 @@ pub(in crate::agent_data) fn prepare_growth(
         // The backup service must confirm the calculated offset, so its reply
         // cannot enlarge the saved item.
         let item = json!({
-            "ref_kind": "agent", "ref": owner, "format": FORMAT, "frozen": false,
+            "ref_kind": "agent", "ref": owner, "format": FLAGS_FORMAT, "frozen": false,
             "sessionRef": "0".repeat(32), "stream": STREAM, "endOffset": end,
             "digest": "0".repeat(64),
         });
