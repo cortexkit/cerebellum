@@ -147,14 +147,16 @@ impl Work<'_> {
         let mut kept = Vec::new();
         for group in &groups {
             // The library answers only about the group that the computer is in, so it's
-            // asked as if that were this one. It's also asked as if a tap were enough:
-            // then it names each row by itself. Nothing of this look is used otherwise.
+            // asked as if that were this one. It's also asked as if nobody knew whether a
+            // tap is enough: a permission that waits for a check then goes on waiting. If it
+            // counted in this look, the one that it takes the place of would be missing, and
+            // that one still counts. Nothing of this look is used otherwise.
             let mut env = if self.env.fleet_id == Some(group) {
                 self.env
             } else {
                 Env::new(Some(group), self.env.machine_id, None, self.env.now_ms)
             };
-            env.tap = Tap::Allowed;
+            env.tap = Tap::Unknown;
             let row = |grant_id: &str, row_key: &str, index, website| Kept {
                 fleet_id: group.clone(),
                 grant_id: grant_id.to_owned(),
