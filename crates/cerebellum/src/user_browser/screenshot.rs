@@ -328,7 +328,12 @@ fn paint_to_jpeg(
     }
     let without_alpha: Vec<u8>;
     let pixels = if info.color_type == png::ColorType::GrayscaleAlpha {
-        without_alpha = pixels.chunks_exact(2).map(|pixel| pixel[0]).collect();
+        without_alpha = pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect();
         &without_alpha
     } else {
         &*pixels

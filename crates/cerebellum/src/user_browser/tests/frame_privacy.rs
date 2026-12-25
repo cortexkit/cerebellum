@@ -670,7 +670,9 @@ fn jpeg_rows(jpeg: Vec<u8>) -> Vec<Vec<[u8; 3]>> {
         .bgra
         .chunks_exact(width as usize * 4)
         .map(|row| {
-            row.chunks_exact(4)
+            row.as_chunks::<4>()
+                .0
+                .iter()
                 .map(|bgra| [bgra[2], bgra[1], bgra[0]])
                 .collect()
         })
