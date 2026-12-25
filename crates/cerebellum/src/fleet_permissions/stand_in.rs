@@ -211,6 +211,7 @@ impl AgentGrants {
                         whole_row: false,
                         everywhere: false,
                         revoke_id: None,
+                        row_id: None,
                         at_ms: work.env.now_ms,
                     };
                     store::add_wish(&mut work.wishes, wish);

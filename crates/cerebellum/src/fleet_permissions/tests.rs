@@ -486,6 +486,7 @@ impl Desk {
             revoke_id: "rvk_1",
             grant_id: &id(grant),
             row_key,
+            row_id: "fleet:reviewed:0",
         };
         let done = self.grants.remove_shared_everywhere(request).await;
         let (removed, record) = done.unwrap();

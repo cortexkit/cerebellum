@@ -50,9 +50,10 @@
 //! **A removal is never answered with "not found" while the state holds a permission that
 //! can count,** also when no list shows it. One that this computer can't write now,
 //! because it isn't in the group of the permission, is kept as a wish in the file and
-//! carried out in the first step after it's back. While the records pause, the state may
-//! lack permissions, too, so one that it doesn't hold is answered with
-//! [`Problem::CatchingUp`] and not with "not found".
+//! carried out in the first step after it's back. If the person asked for a removal on all
+//! computers, the request is confirmed only then, because until then the others still have
+//! the permission. While the records pause, the state may lack permissions, too, so one that
+//! it doesn't hold is answered with [`Problem::CatchingUp`] and not with "not found".
 //!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
@@ -142,6 +143,9 @@ pub(crate) struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// Wakes the reader of removals when it has one to confirm that was carried out later
+    /// than it was asked for.
+    carried_out: tokio::sync::Notify,
     /// The running number of the reports since this start.
     reports: AtomicU64,
     /// Each [`Trouble`] that there is now. Health must not wait for a step.
@@ -810,6 +814,8 @@ impl AgentGrants {
             mail.keep_older_versions_out()
                 .map_err(|_| Problem::NotSaved)?;
         }
+        let mut requested = work.requested.iter();
+        let some_unconfirmed = requested.any(|request| request.unconfirmed.is_some());
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
@@ -831,6 +837,9 @@ impl AgentGrants {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;
             }
             records.saved = Some(next);
+        }
+        if some_unconfirmed {
+            self.fleet.carried_out.notify_one();
         }
         // From here on nothing can fail, so what is allowed for websites and what is
         // allowed for Apple Mail always come from the same records.

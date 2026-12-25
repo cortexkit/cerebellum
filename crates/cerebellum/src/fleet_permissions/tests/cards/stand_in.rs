@@ -125,6 +125,7 @@ async fn whatever_removes_the_signed_permission_ends_its_30_minutes() {
                     revoke_id: "rvk_1",
                     grant_id: &grant_id,
                     row_key: &key,
+                    row_id: "fleet:reviewed:0",
                 };
                 let done = desk.grants.remove_shared_everywhere(request).await;
                 assert!(done.unwrap().0);
@@ -441,6 +442,7 @@ async fn the_30_minutes_for_one_site_end_only_with_the_row_for_that_site() {
             revoke_id: "rvk_1",
             grant_id: &id(77),
             row_key: &key,
+            row_id: "fleet:reviewed:0",
         };
         desk.grants.remove_shared_everywhere(request).await.unwrap();
         assert!(left().is_empty(), "{case}");

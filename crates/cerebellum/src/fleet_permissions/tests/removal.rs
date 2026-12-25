@@ -70,6 +70,7 @@ async fn a_removal_everywhere_takes_the_earlier_permissions_for_the_site_along()
         revoke_id: "rvk_1",
         grant_id: &second,
         row_key: &key,
+        row_id: "fleet:reviewed:0",
     };
     let (removed, record) = desk
         .grants
@@ -133,6 +134,7 @@ async fn a_removal_everywhere_works_for_a_permission_that_never_came_here() {
             revoke_id: "rvk_1",
             grant_id: &grant_id,
             row_key: &key,
+            row_id: "fleet:reviewed:0",
         })
         .await
         .unwrap();
@@ -153,6 +155,7 @@ async fn a_request_with_ids_that_no_record_has_is_answered_and_removes_nothing()
             revoke_id: "rvk_1",
             grant_id: "not an id",
             row_key: "not a key",
+            row_id: "fleet:reviewed:0",
         })
         .await
         .unwrap();
@@ -425,6 +428,7 @@ async fn a_removal_without_room_says_that_the_permission_still_counts() {
         revoke_id: "rvk_1",
         grant_id: &first,
         row_key: &key,
+        row_id: "fleet:reviewed:0",
     });
     let everywhere = everywhere.await.map(|_| ());
     for refused in [here.map(|_| ()), everywhere] {
@@ -496,6 +500,7 @@ async fn a_removal_everywhere_isnt_confirmed_while_the_permission_still_counts()
         revoke_id: "rvk_1",
         grant_id: &first,
         row_key: &key,
+        row_id: "fleet:reviewed:0",
     };
     let problem = desk.grants.remove_shared_everywhere(request()).await;
     let problem = problem.unwrap_err();

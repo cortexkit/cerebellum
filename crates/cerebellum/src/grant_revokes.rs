@@ -340,6 +340,24 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         store.revoke_drain.finish();
         gauges.drained.fetch_add(1, Relaxed);
     }
+    if let Some(done) = store.unconfirmed_removal() {
+        // As for a request that is answered at once: nobody hears that the permission is
+        // gone while Mail still has an email that it let go.
+        if !store.withdrawn_sends_ended().await {
+            return Err(());
+        }
+        bounded(reader.confirm(&Confirmation {
+            revoke_id: done.revoke_id.clone(),
+            grant_id: done.row_id,
+            outcome: permissions::RevokeOutcome::Revoked,
+            applied_at_ms: store.now_ms(),
+            fleet_revoke: Some(done.record),
+        }))
+        .await?;
+        store.removal_confirmed(&done.revoke_id);
+        gauges.confirmed.fetch_add(1, Relaxed);
+        return Ok(());
+    }
     let delivery = if store.revoke_drain.draining() {
         // EventReader::next waits across empty pulls. Poll the server counts
         // again if the last acknowledgement has settled but no event follows it.
@@ -348,7 +366,10 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         };
         delivery?
     } else {
-        reader.next().await?
+        tokio::select! {
+            delivery = reader.next() => delivery?,
+            () = store.removal_carried_out() => return Ok(()),
+        }
     };
     let Some(event) = delivery.revoke() else {
         gauges.invalid.fetch_add(1, Relaxed);
@@ -367,8 +388,17 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 revoke_id: &event.revoke_id,
                 grant_id,
                 row_key,
+                row_id: &event.grant_id,
             };
             match store.remove_shared_everywhere(request).await {
+                // The other computers hear of it only when this one is back in their group.
+                // The file has the request now, so it needn't come again and holds up no other
+                // one. Its confirmation is sent from the file, see above. Until then the
+                // person reads that the removal is pending.
+                Ok((true, None)) => {
+                    store.revoke_drain.finished(&event.revoke_id);
+                    return bounded(delivery.ack()).await;
+                }
                 Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
                 Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
                 Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
@@ -411,14 +441,18 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
         }
     };
     store.revoke_drain.finished(&event.revoke_id);
-    bounded(reader.confirm(&Confirmation {
+    let confirmation = Confirmation {
         revoke_id: event.revoke_id,
         grant_id: event.grant_id,
         outcome,
         applied_at_ms: store.now_ms(),
         fleet_revoke,
-    }))
-    .await?;
+    };
+    bounded(reader.confirm(&confirmation)).await?;
+    if event.fleet.is_some() {
+        // It can have been carried out just before the same request came again.
+        store.removal_confirmed(&confirmation.revoke_id);
+    }
     bounded(delivery.ack()).await?;
     gauges.confirmed.fetch_add(1, Relaxed);
     Ok(())

@@ -24,12 +24,27 @@ struct BusState {
 }
 
 #[derive(Clone, Default)]
-struct FakeBus(Arc<Mutex<BusState>>, Arc<tokio::sync::Notify>);
+pub(crate) struct FakeBus(Arc<Mutex<BusState>>, Arc<tokio::sync::Notify>);
 
 impl FakeBus {
     fn set_offline(&self, offline: bool) {
         self.0.lock().unwrap().offline = offline;
         self.1.notify_one();
+    }
+
+    /// Put one removal into the queue of a running reader.
+    pub(crate) fn ask(&self, grant_id: &str, fleet: Option<Value>) {
+        self.0.lock().unwrap().body = Some(event_for(grant_id, fleet));
+        self.1.notify_one();
+    }
+
+    /// Whether the reader has taken it from the queue.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().body.is_none()
+    }
+
+    pub(crate) fn confirms(&self) -> Vec<Value> {
+        self.0.lock().unwrap().confirms.clone()
     }
 }
 
@@ -1065,7 +1080,48 @@ pub(crate) async fn comes_again(planes: &Planes, grant_id: &str, fleet: Option<V
     assert!(state.calls.is_empty() && state.confirms.is_empty() && state.body.is_some());
 }
 
+/// The same removal while this computer isn't in the group of the permission: it's taken from
+/// the queue, and nobody is told anything.
+pub(crate) async fn put_aside(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
+    let bus = asking_for(grant_id, fleet);
+    read_one(&mut bus.clone(), planes, &Gauges::default())
+        .await
+        .unwrap();
+    let state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["ack"]);
+    assert!(state.confirms.is_empty());
+}
+
+/// What the reader confirms while nothing is in the queue.
+pub(crate) async fn confirmed_by_itself(planes: &Planes) -> Vec<Value> {
+    let bus = FakeBus::default();
+    let reading = async {
+        loop {
+            read_one(&mut bus.clone(), planes, &Gauges::default())
+                .await
+                .unwrap();
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(50), reading).await;
+    bus.confirms()
+}
+
+/// The reader as it runs in the module, from its start on.
+pub(crate) fn running(planes: &Planes) -> (FakeBus, tokio::task::JoinHandle<()>) {
+    planes.management.agent_grants().revoke_drain.begin();
+    let bus = FakeBus::default();
+    let (reads, planes) = (bus.clone(), planes.clone());
+    let reader = tokio::spawn(async move { run(reads, planes, &Gauges::default()).await });
+    (bus, reader)
+}
+
 fn asking_for(grant_id: &str, fleet: Option<Value>) -> FakeBus {
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(event_for(grant_id, fleet));
+    bus
+}
+
+fn event_for(grant_id: &str, fleet: Option<Value>) -> Vec<u8> {
     let mut event = json!({
         "revoke_id": format!("rvk_{}", fleet.is_some()),
         "module": "cerebellum",
@@ -1075,7 +1131,5 @@ fn asking_for(grant_id: &str, fleet: Option<Value>) -> FakeBus {
     if let Some(fleet) = fleet {
         event["fleet"] = fleet;
     }
-    let bus = FakeBus::default();
-    bus.0.lock().unwrap().body = Some(event.to_string().into_bytes());
-    bus
+    event.to_string().into_bytes()
 }

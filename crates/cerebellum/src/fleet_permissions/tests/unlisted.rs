@@ -6,7 +6,9 @@ use super::mail_page::{ask, list, page, row_id};
 use super::*;
 use crate::authorization::COMPOSE;
 use crate::browser_standing_grants::RevokeTarget;
-use crate::grant_revokes::tests::{comes_again, confirmed};
+use crate::grant_revokes::tests::{
+    comes_again, confirmed, confirmed_by_itself, put_aside, running,
+};
 use crate::permissions::REVOKE;
 
 const SITE: &str = "https://www.example.com";
@@ -126,11 +128,10 @@ async fn each_row_of_an_unchecked_permission_is_removed_by_itself_and_only_once(
 /// told that the permission is gone, so it's removed when the computer comes back.
 #[tokio::test]
 async fn what_is_removed_outside_the_group_never_counts_again() {
-    #[derive(Clone, Copy, Debug, PartialEq)]
+    #[derive(Clone, Copy, Debug)]
     enum Way {
         Page,
         GivenUp,
-        AllComputers,
     }
     let two = json!("fleet-two");
     for (way, group) in [
@@ -138,7 +139,6 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
         (Way::Page, two.clone()),
         (Way::GivenUp, Value::Null),
         (Way::GivenUp, two),
-        (Way::AllComputers, Value::Null),
     ] {
         for restarts in [false, true] {
             let case = format!("{way:?} {group} {restarts}");
@@ -154,10 +154,7 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
             for _ in 0..2 {
                 let reply = match way {
                     Way::GivenUp => gives_up(&desk, "example.com").await,
-                    _ => {
-                        let fleet = everywhere().filter(|_| way == Way::AllComputers);
-                        confirmed(&page(&desk, true), &row_id(1, 0), fleet).await
-                    }
+                    Way::Page => confirmed(&page(&desk, true), &row_id(1, 0), None).await,
                 };
                 assert_eq!(reply["outcome"], "revoked", "{case}");
                 assert_eq!(reply.get("fleet_revoke"), None, "{case}");
@@ -186,11 +183,7 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
             desk.outbox(false).await;
             let removals = removals(&desk);
             assert_eq!(removals.len(), 1, "{case}");
-            let computers = match way {
-                Way::AllComputers => json!("fleet"),
-                _ => json!([HERE]),
-            };
-            assert_eq!(removals[0]["computers"], computers, "{case}");
+            assert_eq!(removals[0]["computers"], json!([HERE]), "{case}");
             // Not the time of coming back: what the person allowed since they removed it
             // is a new answer.
             assert_eq!(removals[0]["issued_at_ms"], NOW, "{case}");
@@ -198,12 +191,6 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
             later.issued_at_ms = NOW + 60_000;
             desk.deliver(&later.sign()).await.unwrap();
             assert!(desk.allows(SITE, COMPOSE), "{case}");
-            if way == Way::AllComputers {
-                // The same request again gets the removal that was made for it.
-                let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
-                assert_eq!(reply["fleet_revoke"]["id"], removals[0]["id"], "{case}");
-                assert!(desk.allows(SITE, COMPOSE), "{case}");
-            }
         }
     }
 }
@@ -394,4 +381,198 @@ async fn giving_up_everything_during_a_pause_removes_what_is_here() {
     assert_eq!(reply["reason"], "catching_up", "{reply}");
     desk.caught_up().await;
     assert!(!desk.allows(SITE, COMPOSE));
+}
+
+async fn moves_to(desk: &Desk, group: &Value) {
+    desk.devices.say(|book| book["fleet_id"] = group.clone());
+    desk.hear().await;
+}
+
+/// The other computers keep the permission until this one is back in the group and can write
+/// the removal. So the person reads that it's pending, and not that it's done.
+#[tokio::test]
+async fn a_removal_on_all_computers_outside_the_group_is_confirmed_after_the_return() {
+    for group in [Value::Null, json!("fleet-two")] {
+        for restarts in [false, true] {
+            let case = format!("{group} {restarts}");
+            let mut desk = Desk::ready().await;
+            for (number, key) in [(1, EXAMPLE), (2, OTHER)] {
+                desk.deliver(&permission(number, &[key]).sign())
+                    .await
+                    .unwrap();
+            }
+            desk.outbox(false).await;
+            moves_to(&desk, &group).await;
+            // Approvals asks again each day. That is the same wish, from the same moment.
+            for _ in 0..2 {
+                put_aside(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+                if restarts {
+                    desk.restart();
+                    desk.hear().await;
+                }
+                assert!(confirmed_by_itself(&page(&desk, true)).await.is_empty());
+                let wishes = saved(&desk)["wished_removals"].clone();
+                assert_eq!(wishes.as_array().unwrap().len(), 1, "{case}");
+                assert_eq!(wishes[0]["at_ms"], NOW, "{case}");
+                desk.clock.advance_ms(DAY);
+            }
+            assert!(removals(&desk).is_empty(), "{case}");
+
+            moves_to(&desk, &json!(FLEET)).await;
+            if restarts {
+                // It was carried out and not confirmed yet.
+                desk.restart();
+                desk.hear().await;
+            }
+            let planes = page(&desk, true);
+            let confirms = confirmed_by_itself(&planes).await;
+            assert_eq!(confirms.len(), 1, "{case}");
+            desk.outbox(false).await;
+            let removals = removals(&desk);
+            assert_eq!(removals.len(), 1, "{case}");
+            assert_eq!(removals[0]["computers"], "fleet", "{case}");
+            assert_eq!(removals[0]["issued_at_ms"], NOW, "{case}");
+            let record = cingulate_grant::canonicalize(removals[0].to_string().as_bytes());
+            assert_eq!(
+                confirms[0],
+                json!({
+                    "revoke_id": "rvk_true", "grant_id": row_id(1, 0), "outcome": "revoked",
+                    "applied_at_ms": confirms[0]["applied_at_ms"],
+                    "fleet_revoke": {
+                        "id": removals[0]["id"], "digest": fingerprint(&record.unwrap()),
+                    },
+                }),
+                "{case}"
+            );
+            assert!(confirmed_by_itself(&planes).await.is_empty(), "{case}");
+            desk.restart();
+            desk.hear().await;
+            let planes = page(&desk, true);
+            assert!(confirmed_by_itself(&planes).await.is_empty(), "{case}");
+
+            desk.caught_up().await;
+            assert!(!desk.allows(SITE, COMPOSE), "{case}");
+            assert!(desk.allows(OTHER_SITE, COMPOSE), "{case}");
+            // What the person has allowed since is a new answer, also if the same request
+            // comes once more.
+            let mut later = permission(3, &[EXAMPLE]);
+            later.issued_at_ms = NOW + 60_000;
+            desk.deliver(&later.sign()).await.unwrap();
+            let again = confirmed(&planes, &row_id(1, 0), everywhere()).await;
+            assert_eq!(again["fleet_revoke"], confirms[0]["fleet_revoke"], "{case}");
+            assert!(desk.allows(SITE, COMPOSE), "{case}");
+        }
+    }
+}
+
+/// The reader as the module runs it: after a start, what a person allowed on a card counts
+/// only once the queue is empty.
+#[tokio::test]
+async fn a_removal_that_waits_for_the_group_holds_up_nothing_else() {
+    let desk = Desk::ready().await;
+    for (number, key) in [(1, EXAMPLE), (2, OTHER)] {
+        desk.deliver(&permission(number, &[key]).sign())
+            .await
+            .unwrap();
+    }
+    moves_to(&desk, &Value::Null).await;
+    let planes = page(&desk, true);
+    let (queue, reader) = running(&planes);
+    let until = async |what: &dyn Fn() -> bool| {
+        let waiting = async {
+            while !what() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let limit = std::time::Duration::from_secs(20);
+        tokio::time::timeout(limit, waiting).await.unwrap();
+    };
+    queue.ask(&row_id(1, 0), everywhere());
+    until(&|| queue.is_empty() && desk.grants.revoke_drain.ready()).await;
+    assert!(queue.confirms().is_empty());
+    queue.ask(&row_id(2, 0), None);
+    until(&|| queue.confirms().len() == 1).await;
+    assert_eq!(queue.confirms()[0]["grant_id"], row_id(2, 0));
+
+    // Nothing else comes, and it's confirmed all the same.
+    moves_to(&desk, &json!(FLEET)).await;
+    until(&|| queue.confirms().len() == 2).await;
+    assert_eq!(queue.confirms()[1]["revoke_id"], "rvk_true");
+    reader.abort();
+}
+
+/// This computer has lost the permission meanwhile, or has removed it for itself before. The
+/// others still have it, and the wish knows what to name.
+#[tokio::test]
+async fn a_removal_on_all_computers_reaches_the_others_whatever_is_left_here() {
+    for lost in [true, false] {
+        let mut desk = Desk::ready().await;
+        desk.deliver(&permission(1, &[EXAMPLE]).sign())
+            .await
+            .unwrap();
+        if !lost {
+            confirmed(&page(&desk, true), &row_id(1, 0), None).await;
+            desk.outbox(false).await;
+            desk.devices.calls.lock().unwrap().clear();
+        }
+        moves_to(&desk, &Value::Null).await;
+        put_aside(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+        if lost {
+            let mut file = saved(&desk);
+            file["state"]["records"] = json!([]);
+            std::fs::write(desk.file(), file.to_string()).unwrap();
+            desk.restart();
+        }
+        moves_to(&desk, &json!(FLEET)).await;
+        let confirms = confirmed_by_itself(&page(&desk, true)).await;
+        assert_eq!(confirms.len(), 1, "lost {lost}");
+        desk.outbox(false).await;
+        let removals = removals(&desk);
+        assert_eq!(removals.len(), 1, "lost {lost}");
+        assert_eq!(removals[0]["computers"], "fleet");
+        assert_eq!(removals[0]["cancels"][0]["grant_id"], id(1));
+        assert_eq!(confirms[0]["fleet_revoke"]["id"], removals[0]["id"]);
+    }
+}
+
+/// The person removed the row. In the group that this computer is in now, that is done at
+/// once, but it says nothing about the group of the reviewed permission.
+#[tokio::test]
+async fn the_same_row_from_two_groups_is_confirmed_with_the_removal_for_the_reviewed_one() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1, &[EXAMPLE]).sign())
+        .await
+        .unwrap();
+    moves_to(&desk, &json!("fleet-two")).await;
+    let mut second = permission(2, &[EXAMPLE]);
+    second.fleet_id = "fleet-two".into();
+    let planes = page(&desk, true);
+    let container = URL_SAFE_NO_PAD.encode(second.sign());
+    desk.grants.deliver_shared(&container).await.unwrap();
+    assert_eq!(list(&planes, json!({})).await.len(), 1);
+    put_aside(&planes, &row_id(1, 0), everywhere()).await;
+    assert!(list(&planes, json!({})).await.is_empty());
+    assert!(confirmed_by_itself(&planes).await.is_empty());
+
+    moves_to(&desk, &json!(FLEET)).await;
+    let confirms = confirmed_by_itself(&planes).await;
+    assert_eq!(confirms.len(), 1);
+    desk.outbox(false).await;
+    let removals = removals(&desk);
+    let record = removals.iter().find(|record| record["fleet_id"] == FLEET);
+    assert_eq!(confirms[0]["fleet_revoke"]["id"], record.unwrap()["id"]);
+}
+
+/// Neither the permission nor a wish is here, for example because the file was lost, so this
+/// program can never write the removal. Approvals then says that it's not known whether the
+/// others heard of it, and lets the person ask again.
+#[tokio::test]
+async fn a_removal_that_can_never_be_written_is_confirmed_without_a_record() {
+    let desk = Desk::ready().await;
+    moves_to(&desk, &Value::Null).await;
+    let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+    assert_eq!(reply["outcome"], "not_found");
+    assert_eq!(reply.get("fleet_revoke"), None);
+    assert_eq!(reply.get("fleet_error"), None);
+    assert_eq!(saved(&desk).get("wished_removals"), None);
 }

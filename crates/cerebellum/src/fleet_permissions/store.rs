@@ -67,6 +67,11 @@ pub(super) struct RequestedRemoval {
     pub(super) record_digest: String,
     pub(super) removed: bool,
     pub(super) at_ms: u64,
+    /// The row that the request named, while nobody has been told yet that it was carried
+    /// out. An older version that doesn't know this member refuses the whole file. That is
+    /// the safe side: no shared permission counts there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unconfirmed: Option<String>,
 }
 
 /// A "Don't allow" that a person said on this computer and that now counts here alone.
@@ -102,29 +107,36 @@ impl SaidHere {
 #[serde(deny_unknown_fields)]
 pub(super) struct WishedRemoval {
     pub(super) fleet_id: String,
-    /// The permissions that gave the row when the person asked. The wish ends when the
-    /// state holds none of them any more.
+    /// The permissions that gave the row when the person asked. A wish for this computer
+    /// alone ends when the state holds none of them any more. One for all computers doesn't:
+    /// the others can still have them.
     pub(super) grant_ids: Vec<String>,
     pub(super) row_key: String,
     /// Whether the row goes whichever permission gives it, and not only these.
     pub(super) whole_row: bool,
     /// On all of the person's computers, and not only on this one.
     pub(super) everywhere: bool,
-    /// The request, if it can come again and must get the same answer then.
+    /// The request that is confirmed once this is carried out. It can come again before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) revoke_id: Option<String>,
+    /// The row that the request named. For an older version, the same holds as for
+    /// [`RequestedRemoval::unconfirmed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) row_id: Option<String>,
     /// When the person asked. The removal gets this date, so that a permission which
     /// they gave afterwards stays.
     pub(super) at_ms: u64,
 }
 
 impl WishedRemoval {
-    /// Whether both take the same thing away, so that one of them is enough.
+    /// Whether both take the same thing away, so that one of them is enough. Each request
+    /// needs a confirmation of its own.
     fn is_the_same_as(&self, other: &Self) -> bool {
         self.fleet_id == other.fleet_id
             && self.row_key == other.row_key
             && self.whole_row == other.whole_row
             && self.everywhere == other.everywhere
+            && self.revoke_id == other.revoke_id
             && (self.whole_row || self.grant_ids == other.grant_ids)
     }
 
@@ -138,8 +150,9 @@ impl WishedRemoval {
 ///
 /// Nothing limits their number, because a wish that found no room would be lost. But one
 /// is made only for a row of a permission that the state holds, and a second one for the
-/// same row joins the first. So there are never more than three for each held row, and
-/// the library limits the permissions.
+/// same row joins the first, unless a request of its own waits for each. Such a request comes
+/// from a person, and Approvals has only one at a time for a row. So the library's limit for
+/// the permissions limits the wishes as well.
 pub(super) fn add_wish(wishes: &mut Vec<WishedRemoval>, wish: WishedRemoval) {
     let known = wishes.iter_mut().find(|known| known.is_the_same_as(&wish));
     let Some(known) = known else {
@@ -151,7 +164,6 @@ pub(super) fn add_wish(wishes: &mut Vec<WishedRemoval>, wish: WishedRemoval) {
             known.grant_ids.push(id);
         }
     }
-    known.revoke_id = wish.revoke_id.or(known.revoke_id.take());
     known.at_ms = known.at_ms.max(wish.at_ms);
 }
 
