@@ -3852,7 +3852,7 @@ async fn handle_route_request(
     }
     if let Some(method) = permissions::refused_method(&frame, &facts) {
         return send_route_error(writer, ver, channel, epoch, corr, "principal_denied",
-            &format!("reserved:cingulate may call only permissions.list or permissions.revoke, not '{method}'"))
+            &format!("reserved:cingulate may call only permissions.list, permissions.revoke or permissions.record, not '{method}'"))
             .await;
     }
     if management_dispatch::ability_access::dispatch_before_session(&frame, &facts) {
