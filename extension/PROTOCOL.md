@@ -80,14 +80,16 @@ observer is missing, unacknowledged, or the tab has left the group, the matching
 release still goes to the original debugger target. Events without a valid mark
 count as the person's; the stopped plan never resumes.
 A late attach is detached, not replayed. If detachment cannot be
-established (including an unresolved attach), the port is closed rather than
+established in time (including an unresolved attach), the port is closed rather than
 acknowledging a false `detached:true`. `goodbye` has `{type:"goodbye",route}` and
 releases that route's claims without closing any tab. Connection loss clears
 claims/baselines and stops old work before reconnect. New connections never
 replay commands. Ignore stale epochs, ended invocation ids and duplicate dispatch.
 
 Fixed deadlines: hello/attach/dispatch 5 seconds, whole reply 30 seconds, each
-chunk 5 seconds, detach/cancellation 2 seconds. The bridge owns its FIFO queue;
+chunk 5 seconds. In a cleanup, Chrome gets 15 seconds to detach, and as long to
+answer an attach that is still running; the other steps of a cancellation get
+2 seconds. The bridge owns its FIFO queue;
 overlapping extension invocations refuse as `action_busy` rather than forming a
 second hidden queue. That includes an action that is still being cleaned up, so
 the bridge sends nothing after a `cancel` until `cancelled` or another detached

@@ -1,7 +1,7 @@
 import { commandRefusal, debuggerError } from "./command-errors.mjs";
 import { ServiceContract } from "./contract.mjs";
 import { observerUnavailable } from "./epochs.mjs";
-import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
+import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
 import { CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
@@ -586,6 +586,7 @@ export class Agent {
           if (state.cancelled && !state.attached) this.active.delete(state);
         });
         this.pendingAttaches.add(pending);
+        state.attaching = pending.then(() => !state.attached, () => !state.attached);
         try { await bounded(pending, "attach"); } catch (error) {
           state.cancelled = true;
           if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
@@ -599,6 +600,9 @@ export class Agent {
       if (plan.focus_hold && state.tabId !== undefined) await this.endFocus(state.tabId);
       try { await this.detach(state); } catch { /* Cleanup is unconfirmed; retain the state for disconnect cleanup. */ }
       error.detached = state.attachSettled !== false && !state.attached;
+      // Chrome may still answer. The plan is cancelled, so an attachment that
+      // comes now is given back at once; this says whether that worked.
+      if (state.attachSettled === false) error.attaching = state.attaching;
       if (error.detached) this.active.delete(state);
       throw error;
     }
@@ -657,7 +661,8 @@ export class Agent {
     if (!held) return;
     held.cancelled = true;
     // If Chrome keeps the attachment, the next attach takes back our own.
-    try { await this.detach(held); } catch { /* Nothing of the plan still runs. */ }
+    // The next plan waits for this, so it gets less time than other cleanups.
+    try { await bounded(this.detach(held), "cancel"); } catch { /* Nothing of the plan still runs. */ }
     finally { this.forgetFocus(held); }
   }
 
@@ -732,7 +737,7 @@ export class Agent {
             if (state.cancelled) this.active.delete(state);
             return state.navigationGuard?.close();
           });
-          await bounded(pending, "cancel");
+          await bounded(pending, "cancel", DETACH_MS);
         } finally { await state.navigationGuard?.close(); }
       }
     }).finally(() => { state.detaching = null; });
