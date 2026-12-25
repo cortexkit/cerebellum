@@ -3,6 +3,7 @@
 //! browser calls go through the real dispatcher.
 
 use std::net::IpAddr;
+use std::slice;
 
 use cingulate_grant::RecordFacts;
 
@@ -991,9 +992,9 @@ async fn a_new_permission_names_exactly_those_that_it_makes_pointless() {
     };
     let ids = |numbers: &[u64]| numbers.iter().map(|one| id(*one)).collect::<Vec<_>>();
     let (com, org) = (domain("example.com"), domain("example.org"));
-    assert_eq!(replaces(&[com.clone()], Browse), ids(&[1, 10]));
-    assert_eq!(replaces(&[com.clone()], Edit), ids(&[1, 2, 10]));
-    assert_eq!(replaces(&[com.clone()], Full), ids(&[1, 2, 3, 10]));
+    assert_eq!(replaces(slice::from_ref(&com), Browse), ids(&[1, 10]));
+    assert_eq!(replaces(slice::from_ref(&com), Edit), ids(&[1, 2, 10]));
+    assert_eq!(replaces(slice::from_ref(&com), Full), ids(&[1, 2, 3, 10]));
     assert_eq!(replaces(&[com, org], Edit), ids(&[1, 2, 4, 5, 10]));
     assert_eq!(replaces(&[GrantSubject::AllSites], Edit), ids(&[7]));
 }
@@ -1018,7 +1019,10 @@ async fn each_level_allows_the_same_signed_or_not() {
         let desk = Desk::ready().await;
         let computers = [HERE.to_owned(), ELSEWHERE.to_owned()];
         let choice = choice(CEDAR, &[domain("example.com")], offer);
-        let offers = desk.grants.offers(&[choice.clone()], &computers).unwrap();
+        let offers = desk
+            .grants
+            .offers(slice::from_ref(&choice), &computers)
+            .unwrap();
         let containers = [enclosed(&signed_by_the_phone(&offers[0]))];
         let taken = desk
             .grants
