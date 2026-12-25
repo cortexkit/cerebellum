@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use super::matching::{SendHandoff, SendScope};
 use super::storage::Storage;
 use super::{settle, Effect, Error, RecipientScope, Removal, State, Store};
-use crate::agent_grants::shared_rows::{row_id, RecordOf};
+use crate::agent_grants::shared_rows::{row_id, RecordOf, ID_PREFIX};
 use crate::mail_handoffs::{Drain, Registry};
 use crate::mail_leftovers::Leftovers;
 
@@ -34,6 +34,12 @@ pub(crate) const ABILITY: &str = "apple-mail";
 /// How the subject of a permission begins. The address that the emails are sent
 /// from follows, in lower case.
 pub(crate) const ACCOUNT_PREFIX: &str = "apple-mail:";
+
+/// The record that the row with this id belongs to. `None` for a rule of this computer.
+fn record_of(id: &str) -> Option<&str> {
+    let (record, _) = id.strip_prefix(ID_PREFIX)?.rsplit_once(':')?;
+    Some(record)
+}
 
 /// Whether this is the key of a permission to send emails.
 pub(crate) fn is_about_mail(row_key: &str) -> bool {
@@ -434,6 +440,28 @@ impl Publisher<'_> {
         }
     }
 
+    /// The records of the permissions that came with an approved email and that couldn't
+    /// count yet.
+    pub(crate) fn tied_records(&self) -> Vec<String> {
+        let ids = self.state.tied_to();
+        ids.filter_map(|id| Some(record_of(id)?.to_owned()))
+            .collect()
+    }
+
+    /// These records can't count any more, so the emails that were approved with them stop.
+    /// Call it only after that was saved.
+    pub(crate) fn end_tied(&mut self, records: &[String]) {
+        let state = &mut *self.state;
+        let gone = |id: &str| {
+            let record = record_of(id);
+            records.iter().any(|gone| record == Some(gone))
+        };
+        let ids: Vec<_> = state.tied_to().filter(|id| gone(id)).collect();
+        let ids: Vec<_> = ids.into_iter().map(str::to_owned).collect();
+        state.end_tied(gone);
+        state.taken_back.extend(ids);
+    }
+
     pub(crate) fn count_of(&self, agent: &str) -> usize {
         let allows = self.state.shared.allows.iter();
         allows.filter(|allow| allow.agent_id == agent).count()
@@ -443,8 +471,12 @@ impl Publisher<'_> {
     /// would refuse them. It follows from what is in force and not from the last
     /// change, so whoever asks again waits for the same ones.
     pub(crate) fn withdrawn_sends(&self) -> Drain {
-        let shared = &self.state.shared;
-        self.rules.handoffs.sends(|send| shared.withdraws(send))
+        let State {
+            shared, taken_back, ..
+        } = &*self.state;
+        self.rules.handoffs.sends(|send| {
+            shared.withdraws(send) || send.tied_to().is_some_and(|id| taken_back.contains(id))
+        })
     }
 }
 

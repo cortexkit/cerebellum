@@ -186,6 +186,14 @@ pub(crate) struct Phone {
 #[cfg(mail_reviewed)]
 impl Phone {
     pub(crate) async fn paired_with(management: &crate::management::ManagementPlane) -> Self {
+        let phone = Self::first_paired_with(management).await;
+        phone.caught_up().await;
+        phone
+    }
+
+    /// Connected Devices has said which group this computer is in and nothing more. So the
+    /// first record that comes begins with a pause.
+    pub(crate) async fn first_paired_with(management: &crate::management::ManagementPlane) -> Self {
         let grants = management.agent_grants();
         // The start of the module joins the two. A test may have built its own plane.
         grants.fleet.publish_mail_to(&management.email_rules);
@@ -194,13 +202,18 @@ impl Phone {
             .fleet
             .set_carrier(Arc::new(Line(Arc::clone(&devices))));
         grants.take_key_book(book().to_string().as_bytes()).await;
-        grants.fleet.ask_for_all(FLEET).await;
-        grants.shared_caught_up(1, Some(FLEET)).await.unwrap();
         Self {
             now_ms: grants.now_ms(),
             grants: Arc::clone(grants),
             devices,
         }
+    }
+
+    /// Everything was delivered, so a pause ends.
+    pub(crate) async fn caught_up(&self) {
+        self.grants.fleet.ask_for_all(FLEET).await;
+        let caught_up = self.grants.shared_caught_up(1, Some(FLEET));
+        caught_up.await.unwrap();
     }
 
     /// Connected Devices doesn't answer any more, so no signature can be checked.
@@ -253,6 +266,12 @@ impl Phone {
 
     pub(crate) async fn remove_everywhere(&self, number: u64, grant: u64) {
         self.deliver(&removal_at(number, grant, self.now_ms)).await;
+    }
+
+    /// The phone removes the permission that this row belongs to, on every computer.
+    pub(crate) async fn remove(&self, number: u64, row_id: &str) {
+        let grant = row_id.split(':').nth(1).unwrap();
+        self.deliver(&removal_of(number, grant, self.now_ms)).await;
     }
 
     /// Let the outbox run once, and return the ids of the records that it has

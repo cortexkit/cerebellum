@@ -545,6 +545,13 @@ impl Work<'_> {
                 .any(|grant| grant.id == id)
     }
 
+    /// Whether this permission was here and can't count any more, for example because the
+    /// person removed it.
+    fn was_taken_away(&self, id: &str) -> bool {
+        let known = self.guard.record(&self.state, id, &self.env).is_some();
+        known && !self.can_count(id)
+    }
+
     /// Whether this row still allows something, or would without the pause.
     fn has_row(&self, row_key: &str) -> bool {
         let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
@@ -723,6 +730,11 @@ impl AgentGrants {
             };
             (tap, work.waiting_for_the_person(self.machine_uuid()))
         });
+        let mut taken_away = Vec::new();
+        if work.in_effect.is_some() {
+            taken_away = mail.tied_records();
+            taken_away.retain(|id| work.was_taken_away(id));
+        }
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
             (unread, mail::some_deny_has_no_effect(in_effect))
@@ -761,6 +773,7 @@ impl AgentGrants {
         // allowed for Apple Mail always come from the same records.
         let stopped = published.map_or_else(Vec::new, |(websites, shared)| {
             mail.publish(shared);
+            mail.end_tied(&taken_away);
             self.publish_shared(websites)
         });
         if let Some(not_applied) = not_applied {

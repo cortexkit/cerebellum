@@ -18,6 +18,8 @@ pub(crate) struct SendScope<'a> {
 /// The scope of one Send at its last permission check. A Block that matches it
 /// governs the Send even if the person approved it once, so every Send carries
 /// a scope; `allows` is empty when an approval, not a rule, let it go ahead.
+/// `tied_to` is the permission that the person gave with that approval and that
+/// couldn't let the email go by itself.
 pub(crate) struct SendHandoff {
     agent_id: String,
     computer: ComputerId,
@@ -25,6 +27,7 @@ pub(crate) struct SendHandoff {
     sender: String,
     recipients: Vec<String>,
     allows: Vec<String>,
+    tied_to: Option<String>,
 }
 
 impl SendHandoff {
@@ -37,6 +40,7 @@ impl SendHandoff {
             sender: rule.account.address.clone(),
             recipients: vec!["right@example.net".into()],
             allows: allows.iter().map(|id| (*id).into()).collect(),
+            tied_to: None,
         }
     }
 
@@ -44,8 +48,14 @@ impl SendHandoff {
         !self.allows.is_empty()
     }
 
+    /// Whether the removal of this permission would have stopped the email.
     pub(crate) fn relies_on(&self, rule_id: &str) -> bool {
-        self.allows.iter().any(|id| id == rule_id)
+        let mut ids = self.allows.iter().chain(&self.tied_to);
+        ids.any(|id| id == rule_id)
+    }
+
+    pub(super) fn tied_to(&self) -> Option<&str> {
+        self.tied_to.as_deref()
     }
 
     pub(super) fn agent_id(&self) -> &str {
@@ -134,6 +144,10 @@ pub(super) struct PendingReview {
     sender: String,
     recipients: Vec<String>,
     pub(super) state: watch::Sender<ReviewState>,
+    /// The permission that came with the approval, by its id on the Permissions page.
+    /// The email goes by the approval, because the permission can't count yet, but only as
+    /// long as the person doesn't take the permission back.
+    tied_to: Option<String>,
 }
 
 impl PendingReview {
@@ -156,6 +170,29 @@ impl State {
                 && review.mail_account_id == changed.account.mail_account_id
             {
                 review.withdraw();
+            }
+        }
+        self.end_tied(|id| id == changed.rule_id);
+    }
+
+    /// Let the approval of this review end with this permission.
+    pub(super) fn tie(&mut self, review_id: &str, permission: String) {
+        if let Some(review) = self.reviews.get_mut(review_id) {
+            review.tied_to = Some(permission);
+        }
+    }
+
+    /// The permissions that an approved email goes with, without counting themselves.
+    pub(super) fn tied_to(&self) -> impl Iterator<Item = &str> {
+        let reviews = self.reviews.values();
+        reviews.filter_map(|review| review.tied_to.as_deref())
+    }
+
+    /// Stop the approved emails that go only as long as one of these permissions stays.
+    pub(super) fn end_tied(&self, gone: impl Fn(&str) -> bool) {
+        for review in self.reviews.values() {
+            if review.tied_to.as_deref().is_some_and(&gone) {
+                review.state.send_replace(ReviewState::Withdrawn);
             }
         }
     }
@@ -193,6 +230,7 @@ impl State {
             sender: scope.sender.into(),
             recipients: scope.recipients.to_vec(),
             state,
+            tied_to: None,
         });
         Ok(Review {
             id,
@@ -374,8 +412,13 @@ impl Store {
         }
     }
 
-    pub(crate) async fn remove_review(&self, review: &Review) {
-        self.state.lock().await.reviews.remove(review.id());
+    /// Returns whether the person took back the permission that this approval was tied to.
+    pub(crate) async fn remove_review(&self, review: &Review) -> bool {
+        let removed = self.state.lock().await.reviews.remove(review.id());
+        // Only [`State::end_tied`] withdraws an approved review.
+        removed.is_some_and(|review| {
+            review.tied_to.is_some() && *review.state.borrow() == ReviewState::Withdrawn
+        })
     }
 
     /// Keep the email rules and review fixed while the worker checks the call
@@ -544,6 +587,7 @@ impl CommitRules<'_> {
         current_self: Option<&ComputerId>,
     ) -> Result<SendHandoff, Refusal> {
         let allows = self.live_allows(scope, &marked.computer, current_self)?;
+        let mut tied_to = None;
         let allows = match &marked.path {
             MarkedPath::Covered(before) => {
                 let allows: Vec<_> = allows
@@ -562,6 +606,7 @@ impl CommitRules<'_> {
                 {
                     return Err(Refusal::Withdrawn);
                 }
+                tied_to.clone_from(&pending.tied_to);
                 Vec::new()
             }
         };
@@ -572,6 +617,7 @@ impl CommitRules<'_> {
             sender: scope.sender.into(),
             recipients: scope.recipients.to_vec(),
             allows,
+            tied_to,
         })
     }
 

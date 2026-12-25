@@ -18,6 +18,9 @@ pub(crate) struct SavedRule {
     pub(crate) id: String,
     /// False when the same rule was there already.
     pub(crate) created: bool,
+    /// False while the shared records pause: no permission lets an email go then, not even
+    /// one of this computer. So the answer itself has to, and it stays tied to the rule.
+    pub(crate) counts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,16 +136,25 @@ impl Store {
     /// itself, so they are released here. What is withdrawn or forbidden from then on
     /// stops the email in the checks before the send.
     ///
+    /// `permission` is the id that the signed one will have on the Permissions page. If it
+    /// can't count yet, the approval lets this email go, until the person takes the
+    /// permission back. That is noted here and not once it was taken in, so that no removal
+    /// can come in between.
+    ///
     /// `live` is the caller's last check, as for [`Self::save_from_card`].
     pub(crate) fn accept_signed_from_card(
-        rules: CommitRules<'_>,
+        mut rules: CommitRules<'_>,
         scope: SendScope<'_>,
         evaluation: &Evaluation,
         current_self: Option<&ComputerId>,
         drain: &FirstDrain,
+        permission: Option<String>,
         live: impl FnOnce() -> bool,
     ) -> Result<(), NotSaved> {
         rules.accept(scope, evaluation, current_self, drain)?;
+        if let (Path::Review(review), Some(permission)) = (&evaluation.path, permission) {
+            rules.state.tie(review.id(), permission);
+        }
         live().then_some(()).ok_or(NotSaved::Stopped)
     }
 
@@ -171,9 +183,20 @@ impl Store {
             .find(|row| exact.is(row, computer))
             .map(|row| row.rule_id.clone());
         let live = || drain.ready() && live();
+        let counts = !rules.state.shared.paused();
+        let tie = |state: &mut super::State, id: &str| {
+            if let (false, Path::Review(review)) = (counts, &evaluation.path) {
+                state.tie(review.id(), id.to_owned());
+            }
+        };
         if let Some(id) = existing {
             return if live() {
-                Ok(SavedRule { id, created: false })
+                tie(&mut rules.state, &id);
+                Ok(SavedRule {
+                    id,
+                    created: false,
+                    counts,
+                })
             } else {
                 Err(NotSaved::Stopped)
             };
@@ -190,6 +213,9 @@ impl Store {
             },
             live,
         );
+        if let Ok(([rule], _)) = saved.as_ref().map(|(created, drain)| (&created[..], drain)) {
+            tie(&mut rules.state, &rule.rule_id);
+        }
         drop(rules);
         let (created, handoffs) = saved.map_err(|error| match error {
             AddError::Normal(Error::Stopped) => NotSaved::Stopped,
@@ -203,6 +229,7 @@ impl Store {
         Ok(SavedRule {
             id: rule.rule_id.clone(),
             created: true,
+            counts,
         })
     }
 }

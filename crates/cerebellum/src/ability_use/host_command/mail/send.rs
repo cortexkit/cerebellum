@@ -73,6 +73,25 @@ enum Approval {
     Save(rule::Answer),
 }
 
+impl Approval {
+    /// The email isn't sent, for this reason. A permission that came with the approval may
+    /// still count.
+    async fn without_the_email(
+        self,
+        context: &Context,
+        services: &Services,
+        why: Refusal,
+    ) -> Refusal {
+        match self {
+            Self::Granted => why,
+            Self::Save(answer) => {
+                let told = answer.without_the_email(context, services, why, rule::as_it_is);
+                told.await
+            }
+        }
+    }
+}
+
 impl Services {
     pub(in super::super) fn new(call: &super::super::super::Call<'_>) -> Self {
         let live = if call.facts.flow_id.is_none() {
@@ -458,7 +477,9 @@ async fn prepare_and_send<R: Request, A: Adapter>(
         Err(refusal) => Outcome::MailRefused(refusal),
     };
     if let Path::Review(review) = &evaluation.path {
-        services.management.email_rules.remove_review(review).await;
+        if services.management.email_rules.remove_review(review).await {
+            context.terminal.rule_save.taken_back();
+        }
     }
     outcome
 }
@@ -503,7 +524,8 @@ async fn make<A: Adapter, K: Kind>(
         _ = &mut *stop => Err(stopped(context)),
         looked = work.kind.look_again(cutoff) => looked,
     };
-    if let Err(refusal) = looked {
+    if let Err(why) = looked {
+        let refusal = approval.without_the_email(context, services, why).await;
         return Made::Ended(work.give_up(refusal));
     }
     let prepare_context = Arc::clone(context);
@@ -549,13 +571,20 @@ async fn make<A: Adapter, K: Kind>(
                 _ => Approval::Granted,
             };
             if at_the_limit {
-                Made::AtTheLimit(work, approval)
-            } else {
-                Made::Tried(work, accounts)
+                return Made::AtTheLimit(work, approval);
             }
+            let accounts = match accounts {
+                Err(why) => Err(approval.without_the_email(context, services, why).await),
+                read => read,
+            };
+            Made::Tried(work, accounts)
         }
-        (Err(_), rule::Saved::NotReached(_)) => {
-            Made::Ended(Outcome::MailRefused(Refusal::new("rule_not_saved")))
+        (Err(_), rule::Saved::NotReached(answer)) => {
+            // The worker had to wait for the save, so it can't have made anything.
+            let why = Refusal::new("mail_failed");
+            let unsaved = |_| Refusal::new("rule_not_saved");
+            let refusal = answer.without_the_email(context, services, why, unsaved);
+            Made::Ended(Outcome::MailRefused(refusal.await))
         }
         (Err(_), rule::Saved::Refused(refusal)) => Made::Ended(Outcome::MailRefused(refusal)),
         // The blocking worker owned the message. A JoinError cannot establish
@@ -607,7 +636,8 @@ async fn construct_and_send<A: Adapter, K: Kind>(
             services.still_allowed(context, &work.draft, &sender, evaluation, cutoff).await
         } => restarted,
     };
-    if let Err(refusal) = restarted {
+    if let Err(why) = restarted {
+        let refusal = approval.without_the_email(context, services, why).await;
         return work.give_up(refusal);
     }
     let made = make(context, services, work, &sender, evaluation, approval, stop).await;
@@ -616,7 +646,11 @@ async fn construct_and_send<A: Adapter, K: Kind>(
         Made::Tried(work, accounts) => {
             send_made(context, services, *work, sender, evaluation, accounts, stop).await
         }
-        Made::AtTheLimit(work, _) => work.give_up(Refusal::restart_needed()),
+        Made::AtTheLimit(work, approval) => {
+            let why = Refusal::restart_needed();
+            let refusal = approval.without_the_email(context, services, why).await;
+            work.give_up(refusal)
+        }
     };
     Outcome::AfterRestart(Box::new(outcome))
 }

@@ -254,6 +254,9 @@ struct State {
     /// Ids of the rules removed while a Send they allowed was outstanding. Rule
     /// ids are never reused, so an id stays true for as long as this process.
     removed_during_send: HashSet<String>,
+    /// The signed permissions that the person took back before they could count, while an
+    /// email that they had approved with them was on its way.
+    taken_back: HashSet<String>,
     /// Agents that no longer exist. No rule is saved for them, and none that
     /// they still have allows an email.
     ended: crate::deleted_fonso::EndedAgents,
