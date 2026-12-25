@@ -103,7 +103,7 @@ pub(super) fn recipients_in(key: &str) -> Option<RecipientScope> {
         Some((kind, value)) => (kind, Some(value)),
         None => (key, None),
     };
-    RecipientScope::parse(kind, value).ok()
+    RecipientScope::parse(kind, value)
 }
 
 /// The opposite of [`recipients_in`]. `None` for an address that a record can't have,

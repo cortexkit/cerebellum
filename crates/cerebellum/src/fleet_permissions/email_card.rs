@@ -30,7 +30,7 @@ impl MailChoice {
     pub(crate) fn new(agent_id: &str, sender: &str, recipient: &str) -> Option<Self> {
         let sender = sender.to_ascii_lowercase();
         sender_in(&format!("{ACCOUNT_PREFIX}{sender}"))?;
-        let recipient = RecipientScope::parse("exact", Some(recipient)).ok()?;
+        let recipient = RecipientScope::parse("exact", Some(recipient))?;
         let email = resource_for(&recipient)?;
         Some(Self {
             agent_id: agent_id.to_owned(),

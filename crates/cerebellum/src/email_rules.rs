@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cerebellum_ability::app_command::{address_eq, address_parts};
+use cerebellum_ability::app_command::address_parts;
 use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -12,6 +12,13 @@ use crate::mail_leftovers::Leftovers;
 use crate::mail_replies::MailReplies;
 use crate::mail_restart::MailRestarts;
 
+#[cfg_attr(
+    not(any(mail_command_worker, all(test, mail_reviewed))),
+    allow(
+        dead_code,
+        reason = "only the Mail commands ask which computer this is"
+    )
+)]
 mod computer;
 mod deleted;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
@@ -27,10 +34,12 @@ mod tests;
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use computer::computer_self_on;
-pub(crate) use computer::{computer_self, ComputerReader};
+pub(crate) use computer::ComputerReader;
+#[cfg(any(test, app_commands_test_support))]
+pub(crate) use computer::Fixture as ComputerFixture;
 #[cfg(test)]
 pub(crate) use scope::SPELLINGS;
-pub(crate) use scope::{ComputerId, RecipientScope, ScopeError};
+pub(crate) use scope::{ComputerId, RecipientScope};
 #[cfg(all(test, unix))]
 pub(crate) use storage::fail_next_directory_sync;
 use storage::Storage;
@@ -43,6 +52,7 @@ use storage::Storage;
 /// builds, until the first such "Don't allow" is saved.
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("email-rules", 2);
 const FIRST_VERSION: u64 = 1;
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) const AUTOMATION_PERMISSION_REMEDY: &str = "Alfonso needs permission to control Mail. If macOS asks, choose Allow. Otherwise, check System Settings → Privacy & Security → Automation. If Mail is listed under Browser and Computer Use or ck-cerebellum, turn it on.";
 pub(crate) const FILE: &str = "email-rules.json";
 const PREFIX: &str = "email_rule_";
@@ -79,12 +89,8 @@ async fn settle(drain: Drain) -> Result<(), Error> {
 
 /// Whether a rule lets an agent send or blocks it.
 ///
-/// A rule's effect never changes once the rule is written: `Store::add` only
-/// writes rows under fresh random ids (an id already present is refused), a
-/// replacement removes the old row and writes new ids, and nothing else
-/// rewrites a stored row. So a rule id names one effect for its whole life,
-/// and a check that reads the effect of an id stays true for as long as that
-/// id is present. Code that edits a stored row in place would break this.
+/// Nothing saves a Block any more. A file that the first public version wrote can
+/// hold one, and it goes on refusing emails until the person removes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Effect {
@@ -166,7 +172,6 @@ pub(crate) enum Removal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Error {
     Unavailable,
-    RuleUnknown,
     Stopped,
     /// The change is saved and refuses new sends, but a Send it withdraws is
     /// still being handed to Apple Mail, or that call has just timed out.
@@ -200,48 +205,13 @@ pub(crate) struct ReviewedAccount {
     pub(crate) addresses: Vec<String>,
 }
 
-/// One of the accounts Mail has right now.
-#[derive(Clone, Copy)]
-pub(crate) struct LiveAccount<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) enabled: bool,
-    pub(crate) addresses: &'a [String],
-}
-
-impl ReviewedAccount {
-    /// The reviewed addresses a rule can't be saved for any more: the account
-    /// is gone, disabled or no longer has the address, or another account has
-    /// it too. Every way to save a rule makes this one comparison.
-    pub(crate) fn changed_addresses<'a>(&'a self, accounts: &[LiveAccount<'_>]) -> Vec<&'a String> {
-        let has = |account: &LiveAccount<'_>, address: &str| {
-            account
-                .addresses
-                .iter()
-                .any(|candidate| address_eq(address, candidate))
-        };
-        self.addresses
-            .iter()
-            .filter(|address| {
-                let owned = accounts
-                    .iter()
-                    .find(|account| account.id == self.mail_account_id && account.enabled)
-                    .is_some_and(|account| has(account, address));
-                !owned
-                    || accounts
-                        .iter()
-                        .any(|account| account.id != self.mail_account_id && has(account, address))
-            })
-            .collect()
-    }
-}
-
 pub(crate) struct Add<'a> {
     pub(crate) agent_id: &'a str,
     pub(crate) computer: &'a ComputerId,
     pub(crate) accounts: &'a [ReviewedAccount],
     pub(crate) recipients: &'a RecipientScope,
+    /// A card saves an Allow. Only tests write a Block, as the first public version did.
     pub(crate) effect: Effect,
-    pub(crate) replaces: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -386,66 +356,28 @@ impl Store {
         }
     }
 
-    pub(crate) async fn replacement_effect(
-        &self,
-        agent_id: &str,
-        id: &str,
-    ) -> Result<Effect, Error> {
-        self.list(Some(agent_id))
-            .await?
-            .into_iter()
-            .find(|row| row.rule_id == id)
-            .map(|row| row.effect)
-            .ok_or(Error::RuleUnknown)
-    }
-
     #[cfg(any(test, app_commands_test_support))]
     pub(crate) async fn add(
         &self,
         add: Add<'_>,
         request_live: impl FnOnce() -> bool,
     ) -> Result<Vec<Rule>, Error> {
-        self.add_for_settings(add, request_live)
-            .await
+        let mut state = self.state.lock().await;
+        self.add_locked(&mut state, add, request_live)
             .map_err(AddError::ordinary)
     }
 
-    pub(crate) async fn add_for_settings(
-        &self,
-        add: Add<'_>,
-        request_live: impl FnOnce() -> bool,
-    ) -> Result<Vec<Rule>, AddError> {
-        let mut state = self.state.lock().await;
-        let (created, drain) = self.add_locked(&mut state, add, request_live)?;
-        drop(state);
-        settle(drain).await?;
-        Ok(created)
-    }
-
-    /// Save the rules of `add` while the caller holds the store's lock. The
-    /// caller releases the lock before it waits for the returned handoffs.
+    /// Save the rules of `add` while the caller holds the store's lock.
     fn add_locked(
         &self,
         state: &mut State,
         add: Add<'_>,
         request_live: impl FnOnce() -> bool,
-    ) -> Result<(Vec<Rule>, Drain), AddError> {
-        let (mut rows, present) = self.storage.load(state, request_live)?;
+    ) -> Result<Vec<Rule>, AddError> {
+        let (before, present) = self.storage.load(state, request_live)?;
         if state.ended.contains(add.agent_id) {
             return Err(Error::Unavailable.into());
         }
-        // The caller read the replaced rule's effect before this lock (to
-        // decide which confirmation to ask for). Checking here only that the
-        // id is still present is enough, because a rule id's effect never
-        // changes once written (see `Effect`).
-        let replaced = add
-            .replaces
-            .map(|id| {
-                rows.iter()
-                    .position(|row| row.rule_id == id && row.agent_id == add.agent_id)
-                    .ok_or(Error::RuleUnknown)
-            })
-            .transpose()?;
         let mut addresses = HashSet::new();
         let mut accounts = HashSet::new();
         if add.accounts.is_empty()
@@ -475,7 +407,7 @@ impl Store {
                 created_at,
             };
             if !row.valid()
-                || rows
+                || before
                     .iter()
                     .chain(&created)
                     .any(|existing| existing.rule_id == row.rule_id)
@@ -484,42 +416,13 @@ impl Store {
             }
             created.push(row);
         }
-        let safe = rows
-            .iter()
-            .enumerate()
-            .filter(|(index, row)| Some(*index) != replaced || row.effect == Effect::Block)
-            .map(|(_, row)| row)
-            .chain(created.iter().filter(|row| row.effect == Effect::Block))
-            .cloned()
-            .collect();
-        let replaced = replaced.map(|index| rows.remove(index));
-        rows.extend(created.iter().cloned());
-        let saved = self.storage.write(state, safe, rows, present);
+        let after = before.iter().chain(&created).cloned().collect();
+        // If the edit is interrupted, the new rules aren't there.
+        self.storage.write(state, before, after, present)?;
         for row in &created {
-            if saved.is_ok()
-                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Block)
-            {
-                state.withdraw_reviews(row);
-            }
+            state.withdraw_reviews(row);
         }
-        if let Some(row) = &replaced {
-            if saved.is_ok()
-                || (saved == Err(AddError::SaveUnconfirmed) && row.effect == Effect::Allow)
-            {
-                state.withdraw_reviews(row);
-                self.keep_listed(state, row);
-            }
-        }
-        saved?;
-        let drain = self.handoffs.for_rule_save(
-            add.agent_id,
-            replaced
-                .as_ref()
-                .filter(|row| row.effect == Effect::Allow)
-                .map(|row| row.rule_id.as_str()),
-            &created,
-        );
-        Ok((created, drain))
+        Ok(created)
     }
 
     /// Remove one rule. The effect is checked under the same lock as the

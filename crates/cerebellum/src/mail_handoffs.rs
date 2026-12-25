@@ -53,15 +53,6 @@ pub(crate) fn unconfirmed_withdrawal() -> Value {
 pub(crate) const ACCESS_IS_OFF: &str =
     "Access is off. Apple Mail may still finish an email or draft that was already handed to it.";
 
-/// The settings reply for a saved rule that is not settled. The person added a
-/// "Don't allow" rule or narrowed an Allow, so some access may still be on.
-pub(crate) fn unconfirmed_rule() -> Value {
-    json!({
-        "outcome": "save_unconfirmed",
-        "message": "The rule is saved. Apple Mail may still finish an email or draft that was already handed to it.",
-    })
-}
-
 /// The `permissions.revoke` reply for a removed rule that is not settled.
 /// Another rule may still allow the same email, so it doesn't say that access
 /// is off.
@@ -279,20 +270,6 @@ impl Registry {
         self.snapshot(None, |entry| entry.send.as_ref().is_some_and(&matches))
     }
 
-    pub(crate) fn for_rule_save(
-        &self,
-        agent: &str,
-        replaced_allow: Option<&str>,
-        created: &[Rule],
-    ) -> Drain {
-        self.snapshot(Some(agent), |entry| {
-            entry.send.as_ref().is_some_and(|send| {
-                replaced_allow.is_some_and(|id| send.relies_on(id))
-                    || created.iter().any(|rule| send.blocked_by(rule))
-            })
-        })
-    }
-
     /// Every Send that went ahead under an Allow. A Send the person approved
     /// once relies on no Allow, so withdrawing Allows doesn't wait for it.
     pub(crate) fn covered(&self) -> Drain {
@@ -392,11 +369,7 @@ mod tests {
     #[test]
     fn every_unconfirmed_message_is_one_that_approvals_passes_on() {
         let bidirectional = |c: char| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        for reply in [
-            unconfirmed_rule_removal(),
-            unconfirmed_withdrawal(),
-            unconfirmed_rule(),
-        ] {
+        for reply in [unconfirmed_rule_removal(), unconfirmed_withdrawal()] {
             let message = reply["message"].as_str().unwrap();
             assert!((1..=200).contains(&message.chars().count()), "{message}");
             assert_eq!(message.trim(), message);

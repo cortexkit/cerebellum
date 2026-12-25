@@ -38,7 +38,6 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use crate::{
-    email_rules::{LiveAccount, ReviewedAccount},
     mail_handoffs::Token,
     mail_restart::UnderWay,
     mail_rule_save,
@@ -323,24 +322,17 @@ impl Sender {
         Ok(sender)
     }
 
-    /// The comparison that the Permissions page makes before it saves a rule.
+    /// Asked before the card's answer saves a rule.
     /// It is stricter than the one for a send: no other account may have the
     /// address, not even a disabled one.
     fn may_have_rule(&self, accounts: &[Account]) -> bool {
-        let live: Vec<_> = accounts
-            .iter()
-            .map(|account| LiveAccount {
-                id: &account.id,
-                enabled: account.enabled,
-                addresses: &account.addresses,
-            })
-            .collect();
-        ReviewedAccount {
-            mail_account_id: self.account_id.clone(),
-            addresses: vec![self.address.clone()],
-        }
-        .changed_addresses(&live)
-        .is_empty()
+        let mut owners = accounts.iter().filter(|account| {
+            let mut addresses = account.addresses.iter();
+            addresses.any(|address| address_eq(&self.address, address))
+        });
+        let owner = owners.next();
+        owner.is_some_and(|account| account.enabled && account.id == self.account_id)
+            && owners.next().is_none()
     }
 
     fn check(&self, accounts: &[Account]) -> Result<(), Refusal> {

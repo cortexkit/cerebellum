@@ -25,7 +25,6 @@ async fn rule_permissions_merge_and_revoke_without_needing_a_review_key() {
         accounts: &reviewed,
         recipients: &RecipientScope::Anyone {},
         effect: Effect::Allow,
-        replaces: None,
     };
     let rows = planes
         .management
@@ -114,7 +113,6 @@ async fn block_rules_are_listed_as_standing_denials_and_allow_rules_carry_no_eff
                     accounts: &reviewed,
                     recipients: &RecipientScope::Anyone {},
                     effect,
-                    replaces: None,
                 },
                 || true,
             )
@@ -183,7 +181,6 @@ async fn direct_block_revoke(
                 accounts: &reviewed,
                 recipients: &RecipientScope::Anyone {},
                 effect: Effect::Block,
-                replaces: None,
             },
             || true,
         )

@@ -20,6 +20,7 @@ mod app_names;
 mod durable;
 mod email_rules;
 mod labels;
+mod mail_withdrawals;
 mod retained;
 mod routes;
 #[cfg(takeover_timed_approval_reviewed)]

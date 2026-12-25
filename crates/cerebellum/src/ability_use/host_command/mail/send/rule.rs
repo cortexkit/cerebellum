@@ -1,8 +1,8 @@
 //! The card's answer that saves a rule for this sender and recipient, and then
 //! sends the email.
 //!
-//! The rule widens what the agent may do later, so it is saved only when it
-//! could also be saved on the Permissions page at that moment. It is saved
+//! The rule widens what the agent may do later, so it is saved only if Mail still has
+//! this sender and no other account has the address, and nothing forbids it. It is saved
 //! before the message is made. From then on the send relies on the rule and no
 //! longer on the card: whatever ends the rule also stops this email.
 //!

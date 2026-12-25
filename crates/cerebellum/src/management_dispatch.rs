@@ -2,7 +2,6 @@ use super::*;
 
 pub(crate) mod ability_access;
 pub(crate) mod browser_detect;
-pub(crate) mod email;
 pub(crate) mod operator_confirmation;
 mod permission_status;
 #[cfg(any(test, all(target_os = "macos", permission_notice_reviewed)))]
@@ -20,7 +19,6 @@ pub fn dispatchable_management_operation(name: &str) -> bool {
         || permissions::is_operation(name)
         || fleet_permissions::operations::is_operation(name)
         || ability_access::is_operation(name)
-        || email::is_operation(name)
         || name == management::DETECT_BROWSER
         || name == permission_status::METHOD
         || is_permission_windows(name)
@@ -334,9 +332,6 @@ pub(super) async fn handle_management_request_observed(
             &frame, writer, facts, planes, method, object,
         ))
         .await;
-    }
-    if email::is_operation(method) {
-        return Box::pin(email::handle(&frame, writer, facts, planes, method, object)).await;
     }
     if ability_access::is_paired_device(facts) {
         return send_route_error(

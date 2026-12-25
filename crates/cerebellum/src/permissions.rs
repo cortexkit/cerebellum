@@ -25,11 +25,6 @@ pub(crate) const REVOKE: &str = "permissions.revoke";
 /// Hands the signed record behind a listed row to Approvals, so that the person's
 /// device can sign the same permission anew.
 pub(crate) const RECORD: &str = "permissions.record";
-/// The operation name the daemon sees when the person must pass the device
-/// check before a "Don't allow" rule is removed. Approvals uses the same name
-/// for this check. It must never appear in the manifest's
-/// `confirm_operations`, so the daemon always asks the person.
-pub(crate) const UNBLOCK: &str = "permissions.unblock";
 
 /// Why a listed row doesn't count now: a removal or a "Don't allow" may still be on
 /// its way here, so it waits until all of them were delivered. Approvals shows the
@@ -533,19 +528,6 @@ fn email_rule_labels(effect: email_rules::Effect) -> (&'static str, &'static str
         email_rules::Effect::Allow => ("Send email", "Send email from this account"),
         email_rules::Effect::Block => ("Block email", "Block email from this account"),
     }
-}
-
-/// The device check summary for removing a Block email rule. It uses the
-/// wording Approvals uses when it removes a denial (`Remove the "Don't allow"
-/// rule "<scope_label>" in <module>`), so this module's own prompt and
-/// Approvals' prompt for the same row read alike. The listed holder has no
-/// label, so the summary names no holder.
-pub(crate) fn email_rule_unblock_summary() -> String {
-    let (_, scope_label) = email_rule_labels(email_rules::Effect::Block);
-    format!(
-        "Remove the \"Don't allow\" rule \"{scope_label}\" in {}",
-        crate::manifest::DISPLAY_NAME
-    )
 }
 
 fn describe_email_rule(row: &email_rules::Rule) -> Value {

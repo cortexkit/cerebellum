@@ -235,7 +235,7 @@ standalone_sources = {
     # and an app-commands review revision, which scripts/lib/test-support-gate.sh
     # supplies.
     "mail_privacy": (
-        "lib.rs", "management_dispatch/email*", "email_rules*", "ability/*", "ability_use/*",
+        "lib.rs", "email_rules*", "ability/*", "ability_use/*",
         "ability_runtime/*", "cingulate_client/*", "test_support*",
     ),
     "manifest_flag": (

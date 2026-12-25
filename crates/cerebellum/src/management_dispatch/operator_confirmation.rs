@@ -81,14 +81,6 @@ pub(crate) struct Subject<'a> {
 /// The operation named in both journal lines of a grant.
 const OPERATION: &str = super::ability_access::GRANT;
 
-/// What a confirmation is journaled as.
-#[derive(Clone, Copy)]
-struct Request<'a> {
-    operation: &'static str,
-    /// Set only for a grant, which also journals its result.
-    grant: Option<Subject<'a>>,
-}
-
 /// Ask the operator, and journal the answer before returning it. After
 /// `Confirmed`, the caller journals what came of it with [`record_result`].
 pub(crate) async fn confirm(
@@ -98,51 +90,6 @@ pub(crate) async fn confirm(
     planes: &Planes,
     subject: Subject<'_>,
     summary: &str,
-) -> Check {
-    let request = Request {
-        operation: OPERATION,
-        grant: Some(subject),
-    };
-    run(frame, writer, facts, planes, request, summary, None).await
-}
-
-/// Like [`confirm`], for a request that turns on no ability. `operation` names
-/// it in the journal. `daemon_operation`, when given, is the operation the
-/// daemon sees with kind `operation`. Without it the daemon sees neither and
-/// never skips its prompt.
-pub(crate) async fn confirm_as(
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
-    operation: &'static str,
-    summary: &str,
-    daemon_operation: Option<&'static str>,
-) -> Check {
-    let request = Request {
-        operation,
-        grant: None,
-    };
-    run(
-        frame,
-        writer,
-        facts,
-        planes,
-        request,
-        summary,
-        daemon_operation,
-    )
-    .await
-}
-
-async fn run(
-    frame: &Frame,
-    writer: &mpsc::Sender<Frame>,
-    facts: &AcceptedBindFacts,
-    planes: &Planes,
-    request: Request<'_>,
-    summary: &str,
-    daemon_operation: Option<&'static str>,
 ) -> Check {
     let route = (frame.header.channel, frame.header.epoch);
     let terminal = TerminalArbiter::current();
@@ -163,8 +110,7 @@ async fn run(
                 writer: writer.clone(),
                 route,
             };
-            match operator_confirm::confirm_operation(Some(&call), summary, daemon_operation).await
-            {
+            match operator_confirm::confirm(Some(&call), summary).await {
                 Ok(()) => Outcome::Confirmed,
                 Err(cause) => Outcome::from_cause(cause),
             }
@@ -183,9 +129,9 @@ async fn run(
     if let Some(reason) = outcome.reason() {
         detail["reason"] = json!(reason);
     }
-    let audit = record(facts, planes, request, detail).await;
+    let audit = record(facts, planes, subject, detail).await;
     if stopped || terminal.is_some_and(|terminal| terminal.gate.stopped()) {
-        if let (Outcome::Confirmed, Ok(()), Some(subject)) = (outcome, &audit, request.grant) {
+        if let (Outcome::Confirmed, Ok(())) = (outcome, &audit) {
             // The request stopped after the operator confirmed it.
             let refused = Err(stopped_code(planes, route));
             record_result(facts, planes, subject, refused).await;
@@ -222,24 +168,18 @@ pub(crate) async fn record_result(
         detail["outcome"] = json!("refused");
         detail["code"] = json!(code);
     }
-    let request = Request {
-        operation: OPERATION,
-        grant: Some(subject),
-    };
-    let _ = record(facts, planes, request, detail).await;
+    let _ = record(facts, planes, subject, detail).await;
 }
 
 async fn record(
     facts: &AcceptedBindFacts,
     planes: &Planes,
-    request: Request<'_>,
+    subject: Subject<'_>,
     mut detail: Value,
 ) -> Result<(), JournalError> {
-    detail["operation"] = json!(request.operation);
-    if let Some(subject) = request.grant {
-        detail["agent_id"] = json!(subject.agent_id);
-        detail["abilities"] = json!(subject.abilities);
-    }
+    detail["operation"] = json!(OPERATION);
+    detail["agent_id"] = json!(subject.agent_id);
+    detail["abilities"] = json!(subject.abilities);
 
     planes
         .browser

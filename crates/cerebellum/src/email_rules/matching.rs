@@ -22,9 +22,6 @@ pub(crate) struct SendScope<'a> {
 /// couldn't let the email go by itself.
 pub(crate) struct SendHandoff {
     agent_id: String,
-    computer: ComputerId,
-    mail_account_id: String,
-    sender: String,
     recipients: Vec<String>,
     allows: Vec<String>,
     tied_to: Option<String>,
@@ -35,9 +32,6 @@ impl SendHandoff {
     pub(crate) fn for_test(rule: &Rule, allows: &[&str]) -> Self {
         Self {
             agent_id: rule.agent_id.clone(),
-            computer: rule.computer.clone(),
-            mail_account_id: rule.account.mail_account_id.clone(),
-            sender: rule.account.address.clone(),
             recipients: vec!["right@example.net".into()],
             allows: allows.iter().map(|id| (*id).into()).collect(),
             tied_to: None,
@@ -70,14 +64,6 @@ impl SendHandoff {
     pub(super) fn shared_allows(&self) -> impl Iterator<Item = &str> {
         let allows = self.allows.iter().map(String::as_str);
         allows.filter(|id| id.starts_with(ID_PREFIX))
-    }
-
-    pub(crate) fn blocked_by(&self, rule: &Rule) -> bool {
-        rule.effect == Effect::Block
-            && rule.computer == self.computer
-            && rule.account.mail_account_id == self.mail_account_id
-            && rule.is_for_sender(&self.sender)
-            && self.recipients.iter().any(|to| rule.is_for_recipient(to))
     }
 }
 
@@ -641,9 +627,6 @@ impl CommitRules<'_> {
         };
         Ok(SendHandoff {
             agent_id: scope.agent_id.into(),
-            computer: marked.computer.clone(),
-            mail_account_id: scope.mail_account_id.into(),
-            sender: scope.sender.into(),
             recipients: scope.recipients.to_vec(),
             allows,
             tied_to,

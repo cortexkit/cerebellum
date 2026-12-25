@@ -89,7 +89,6 @@ pub(super) async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: 
         accounts: &accounts,
         recipients: &to,
         effect,
-        replaces: None,
     };
     let created = desk.rules.add(add, || true).await.unwrap();
     created[0].rule_id.clone()
@@ -118,7 +117,7 @@ async fn a_no_of_this_computer_and_a_shared_one_cover_the_same_spellings() {
     let mut asked = 0;
     for &(first, second, same) in crate::email_rules::SPELLINGS {
         for (refused, to) in [(first, second), (second, first)] {
-            let Ok(scope) = RecipientScope::parse("exact", Some(refused)) else {
+            let Some(scope) = RecipientScope::parse("exact", Some(refused)) else {
                 // Mail can list such a sender, but no email can go there.
                 assert!(refused.contains('&'), "{refused}");
                 continue;
