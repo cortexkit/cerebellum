@@ -236,6 +236,34 @@ async fn a_permission_that_a_waiting_one_would_replace_can_be_removed() {
     }
 }
 
+/// While a tap is enough, the page shows only the newer permission. Its removal is meant
+/// for the site, so the older one must not count again when a tap is no longer enough.
+#[tokio::test]
+async fn a_permission_that_was_replaced_doesnt_come_back_after_the_removal() {
+    for by_the_fonso in [false, true] {
+        let desk = Desk::ready().await;
+        desk.setting.say("tap");
+        desk.deliver(&permission(1, &[EXAMPLE]).sign())
+            .await
+            .unwrap();
+        let mut newer = permission(2, &[EXAMPLE]);
+        newer.replaces = vec![id(1)];
+        desk.deliver(&newer.sign_with(&tap_key())).await.unwrap();
+        assert!(desk.allows(SITE, COMPOSE));
+        if by_the_fonso {
+            assert_eq!(gives_up(&desk, "example.com").await["outcome"], "revoked");
+        } else {
+            let row = json!({"id": row_id(2, 0)});
+            let reply = ask(&page(&desk, true), REVOKE, row).await.1;
+            assert_eq!(reply, json!({"outcome": "revoked"}));
+        }
+        assert!(!desk.allows(SITE, COMPOSE), "by the Fonso {by_the_fonso}");
+        desk.setting.say("tap_and_check");
+        desk.hear().await;
+        assert!(!desk.allows(SITE, COMPOSE), "by the Fonso {by_the_fonso}");
+    }
+}
+
 /// A permission for emails has the same id form, and only its removal waits for Mail.
 #[tokio::test]
 async fn a_permission_for_emails_is_removed_outside_the_group_as_well() {
@@ -466,6 +494,12 @@ async fn a_removal_on_all_computers_outside_the_group_is_confirmed_after_the_ret
             desk.caught_up().await;
             assert!(!desk.allows(SITE, COMPOSE), "{case}");
             assert!(desk.allows(OTHER_SITE, COMPOSE), "{case}");
+            // The person removed the site, so an older permission for it that comes only now
+            // doesn't count either.
+            let mut earlier = permission(4, &[EXAMPLE]);
+            earlier.issued_at_ms = NOW - 1_000;
+            desk.deliver(&earlier.sign()).await.unwrap();
+            assert!(!desk.allows(SITE, COMPOSE), "{case}");
             // What the person has allowed since is a new answer, also if the same request
             // comes once more.
             let mut later = permission(3, &[EXAMPLE]);
