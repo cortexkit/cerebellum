@@ -2632,6 +2632,10 @@ async fn serve_browser_with_consent_inner(
     let approvals = planes.approval_settings();
     let timing = browser_consent::WebsiteTiming::InCall;
     let raised = async {
+        let reach = planes
+            .management
+            .decide_reach(&mut question, session.features());
+        Box::pin(reach).await;
         planes
             .management
             .freeze_browser_offer(&mut question, &session, timing, approvals)?;

@@ -2,6 +2,7 @@
 //! and records that a made-up phone or computer really signed.
 
 mod addresses;
+mod cards;
 mod durable;
 mod key_book;
 mod mail;
@@ -33,7 +34,9 @@ use super::approvals::Approvals;
 use super::carrier::{Answered, KeyBookWatch, Later, NoAnswer};
 use super::levels::DEFINITIONS;
 use super::*;
-use crate::agent_grants::{FilesystemAgentGrantStorage, GrantDemand, GrantHolder};
+use crate::agent_grants::{
+    FilesystemAgentGrantStorage, GrantDemand, GrantHolder, TestWebsiteClock,
+};
 use crate::browser_standing_grants::ManualWallClock;
 use crate::login_capture::{BackupExclusion, ToolError};
 
@@ -217,6 +220,9 @@ pub(super) struct Devices {
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
+    /// What it says when it's asked for the names of the computers. `None` is no answer,
+    /// ever.
+    pub(super) computers: Mutex<Option<Value>>,
 }
 
 impl Devices {
@@ -225,6 +231,10 @@ impl Devices {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
             calls: Mutex::default(),
+            computers: Mutex::new(Some(json!({
+                "self": {"machine_id": HERE, "fingerprint": "f1", "name": "Desk"},
+                "computers": [{"machine_id": ELSEWHERE, "fingerprint": "f2", "name": "Laptop"}],
+            }))),
         }
     }
 
@@ -274,6 +284,13 @@ impl Carrier for Line {
             self.0.calls.lock().unwrap().push((method, params));
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
+                super::offer::COMPUTERS => {
+                    let computers = self.0.computers.lock().unwrap().clone();
+                    match computers {
+                        Some(computers) => Ok(computers),
+                        None => std::future::pending().await,
+                    }
+                }
                 carrier::RESYNC if takes => Ok(json!({})),
                 _ if takes => Ok(json!({"queued": true})),
                 _ => Err(NoAnswer),
@@ -361,6 +378,7 @@ pub(super) struct Desk {
     _scratch: cortexkit_test_support::ScratchDir,
     module: PathBuf,
     pub(super) clock: Arc<ManualWallClock>,
+    pub(super) uptime: Arc<TestWebsiteClock>,
     pub(super) devices: Arc<Devices>,
     pub(super) setting: Arc<Setting>,
     pub(super) time_machine: Arc<TimeMachine>,
@@ -378,13 +396,21 @@ impl Desk {
         let module = scratch.path().join("cortexkit").join("cerebellum");
         cerebellum_core::private_fs::create_dir_all(&module.join("journal")).unwrap();
         let clock = Arc::new(ManualWallClock::at(NOW));
+        let uptime = TestWebsiteClock::new();
         let devices = Arc::new(Devices::new());
         let ended = EndedAgents::default();
         let time_machine = Arc::new(TimeMachine {
             leaves_out: AtomicBool::new(true),
             asked: AtomicUsize::new(0),
         });
-        let (grants, rules) = start(&module, &clock, &devices, &ended, &time_machine, || {});
+        let (grants, rules) = start(
+            &module,
+            (&clock, &uptime),
+            &devices,
+            &ended,
+            &time_machine,
+            || {},
+        );
         let setting = Arc::new(Setting::default());
         let approvals = Arc::new(Settings(Arc::clone(&setting)));
         grants.fleet.set_approvals(approvals);
@@ -393,6 +419,7 @@ impl Desk {
             _scratch: scratch,
             module,
             clock,
+            uptime,
             devices,
             time_machine,
             ended,
@@ -446,7 +473,7 @@ impl Desk {
         let mut after: Box<dyn FnOnce()> = Box::new(|| {});
         (self.grants, self.rules) = start(
             &self.module,
-            &self.clock,
+            (&self.clock, &self.uptime),
             &self.devices,
             &self.ended,
             &self.time_machine,
@@ -532,7 +559,7 @@ impl Desk {
 
 fn start(
     module: &Path,
-    clock: &Arc<ManualWallClock>,
+    (clock, uptime): (&Arc<ManualWallClock>, &Arc<TestWebsiteClock>),
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
@@ -547,6 +574,7 @@ fn start(
     between();
     let grants = AgentGrants::open_filesystem(storage, Some("machine".into()))
         .with_clock(clock.clone())
+        .with_lease_clock(uptime.clone())
         .with_ended_agents(ended.clone())
         .with_fleet(fleet, &rules);
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));

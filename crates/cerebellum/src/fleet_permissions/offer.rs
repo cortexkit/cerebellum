@@ -1,0 +1,210 @@
+//! Offers a lasting choice of a card as a permission for all of a person's computers,
+//! and takes in what their device signed for it.
+//!
+//! Nothing is saved when a card is filed. Approvals may keep the records of an earlier
+//! filing, so an answer is compared with the choice on the card and never with the
+//! bytes that were filed.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cingulate_grant::{GrantPayload, RecordFacts};
+use cortexkit_fleet_guard::{Class, Draft};
+use serde_json::{json, Value};
+
+use super::operations::is_permission;
+use super::rules::{WebsiteChoice, BROWSER, BROWSER_NAME};
+use super::store::is_computer_id;
+use super::*;
+use crate::agent_grants::AgentGrant;
+
+pub(super) const COMPUTERS: &str = "callosum.computers_read";
+/// A card waits for the answer, once.
+const COMPUTERS_LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_COMPUTERS_MS);
+
+/// The library refuses a record that replaces more. The others stay beside it.
+const MAX_REPLACED: usize = 16;
+
+/// What became of the signed permission that came with an answer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Enclosed {
+    /// It counts, and these are its rows.
+    InForce(Vec<AgentGrant>),
+    /// It's the right one, but it can't count yet, and a call waits. The person has
+    /// allowed that call's action, so the choice counts for 30 minutes here.
+    ThirtyMinutes,
+    /// The same, but nothing waits. Connected Devices brings the permission again.
+    Later,
+    /// It says something else than the choice, or it can never count here.
+    Refused,
+}
+
+impl Records {
+    /// Whether a permission that is signed now would count here at once, as far as
+    /// that can be known before. A computer that never held a record isn't paused.
+    fn can_offer(&self) -> bool {
+        let keys = |computer: Computer| self.book.env(&computer.id, 0).keys.is_some();
+        self.unusable.is_none()
+            && !self.unopened()
+            && !self.paused
+            && self.group().is_some()
+            && self.computer().is_some_and(keys)
+    }
+
+    fn group(&self) -> Option<String> {
+        self.computer()?.fleet_id
+    }
+}
+
+impl AgentGrants {
+    /// Whether this computer shares permissions with others, so that a card has to say
+    /// where a choice counts.
+    pub(crate) fn in_a_group(&self) -> bool {
+        self.fleet.records().group().is_some()
+    }
+
+    /// The computers that a new permission is for: this one and every paired one.
+    /// `None` when it can't be offered now, or when Connected Devices doesn't name them.
+    pub(crate) async fn computers_to_offer(&self) -> Option<Vec<String>> {
+        if self.machine_uuid().is_none() || !self.fleet.records().can_offer() {
+            return None;
+        }
+        let asked = self.fleet.carrier.get()?.call(COMPUTERS, json!({}));
+        let reply = tokio::time::timeout(COMPUTERS_LIMIT, asked).await.ok()?;
+        let reply = reply.ok()?;
+        let others = reply["computers"].as_array()?.iter();
+        others
+            .chain([&reply["self"]])
+            .map(|computer| {
+                let id = computer["machine_id"].as_str();
+                id.filter(|id| is_computer_id(id)).map(str::to_owned)
+            })
+            .collect::<Option<BTreeSet<_>>>()
+            .map(|ids| ids.into_iter().collect())
+    }
+
+    /// What each of these choices carries on the card, for a person's device to sign.
+    /// `None` when one of them can't be a record. Then none of them is.
+    pub(crate) fn offers(
+        &self,
+        choices: &[WebsiteChoice],
+        computers: &[String],
+    ) -> Option<Vec<Value>> {
+        let drafts = choices
+            .iter()
+            .map(|choice| {
+                let replaces = self.made_pointless_by(choice);
+                Some(Draft::new(choice.rows()?, computers.to_vec(), replaces))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let records = self.fleet.records();
+        let computer = records.computer()?;
+        if !records.can_offer() || !computers.contains(&computer.id) {
+            return None;
+        }
+        let env = records.book.env(&computer.id, self.now_ms());
+        let guard = Guard::new(Known::new(&self.ended));
+        let failed = Cell::new(false);
+        let offers = drafts
+            .into_iter()
+            .map(|draft| {
+                let prepared = guard.prepare(draft, &env, &mut random(&failed)).ok()?;
+                Some(json!({
+                    "record_b64url": URL_SAFE_NO_PAD.encode(&prepared.record),
+                    "payload_b64url": URL_SAFE_NO_PAD.encode(&prepared.payload),
+                    "subject_names": {BROWSER: BROWSER_NAME},
+                }))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        (!failed.get()).then_some(offers)
+    }
+
+    /// The shared permissions of this Fonso that allow nothing more once this one
+    /// counts: each of their sites stands in it, with the same or a higher level.
+    fn made_pointless_by(&self, choice: &WebsiteChoice) -> Vec<String> {
+        let mut pointless = BTreeMap::new();
+        let rows = self.shared_rows().into_iter().chain(self.waiting_rows());
+        for row in rows.filter(|row| row.agent_id() == choice.agent_id) {
+            let terms = row.terms();
+            let covered = choice.sites.contains(&terms.subject)
+                && choice.severity.covers(terms.browser_severity())
+                && terms.hazards.iter().all(|one| choice.hazards.contains(one));
+            *pointless
+                .entry(row.record().grant_id.clone())
+                .or_insert(true) &= covered;
+        }
+        let ids = pointless.into_iter().filter(|(_, pointless)| *pointless);
+        ids.map(|(id, _)| id).take(MAX_REPLACED).collect()
+    }
+
+    /// Take in the containers of an approved answer. `choice` is what the person was
+    /// shown, or `None` if nothing on the card could be signed. `waits` says whether a
+    /// call still waits for the answer.
+    pub(crate) async fn take_in_answer(
+        &self,
+        containers: &[Value],
+        choice: Option<&WebsiteChoice>,
+        waits: bool,
+    ) -> Enclosed {
+        let ([enclosed], Some(choice)) = (containers, choice) else {
+            return Enclosed::Refused;
+        };
+        let Some((id, container)) = said_by(enclosed, choice) else {
+            return Enclosed::Refused;
+        };
+        match self.take_in_shared(&container).await {
+            Ok(true) => {}
+            Ok(false) => return Enclosed::Refused,
+            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => {
+                return Enclosed::Refused
+            }
+            Err(_) => return Enclosed::later(waits),
+        }
+        let mut rows = self.shared_rows();
+        rows.retain(|row| row.record().grant_id == id && !row.is_paused());
+        // After a start, no permission is used until the removals from before were
+        // looked at, except one that this very answer wrote for the call that waits.
+        // A shared one can't be told from an old one there.
+        if rows.is_empty() || (waits && !self.revoke_drain.ready()) {
+            return Enclosed::later(waits);
+        }
+        Enclosed::InForce(rows.iter().map(|row| row.terms().clone()).collect())
+    }
+}
+
+impl Enclosed {
+    fn later(waits: bool) -> Self {
+        if waits {
+            Self::ThirtyMinutes
+        } else {
+            Self::Later
+        }
+    }
+}
+
+/// The id and the container if the permission in it is exactly this choice. Nobody has
+/// checked the signature yet.
+fn said_by(enclosed: &Value, choice: &WebsiteChoice) -> Option<(String, Vec<u8>)> {
+    let container = URL_SAFE_NO_PAD
+        .decode(enclosed["container_b64url"].as_str()?)
+        .ok()?;
+    let read: Value = serde_json::from_slice(&container).ok()?;
+    let record = &read["record"];
+    let id = record["id"].as_str()?;
+    if !is_permission(record) || enclosed["grant_id"] != id {
+        return None;
+    }
+    let computers: Vec<String> = serde_json::from_value(record["computers"].clone()).ok()?;
+    let facts = RecordFacts {
+        id,
+        computers: &computers,
+        payload_digest: record["payload_digest"].as_str()?,
+        issued_at_ms: record["issued_at_ms"].as_i64()?,
+    };
+    let payload = URL_SAFE_NO_PAD.decode(read["payload"].as_str()?).ok()?;
+    let payload = GrantPayload::decode(&payload, facts).ok()?;
+    choice
+        .is_said_by(&payload)
+        .then(|| (id.to_owned(), container))
+}

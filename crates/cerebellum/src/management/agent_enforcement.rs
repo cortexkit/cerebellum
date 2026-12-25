@@ -15,8 +15,9 @@ use crate::cingulate_client::answer_time::THIRTY_MINUTES_MS;
 use crate::cingulate_client::desk::{ConsentDesk, Ending, RaisedCard, WebsiteEffect};
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
+use crate::fleet_permissions::{Enclosed, WebsiteChoice};
 use crate::permission_cards::website_subject::{
-    answer_terms, WebsiteAnswerTerms, WebsiteGrantTerms,
+    answer_terms, frozen_terms, WebsiteAnswerTerms, WebsiteGrantTerms,
 };
 
 impl Question {
@@ -186,13 +187,41 @@ impl Site {
     }
 }
 
-fn sites(pending: &PendingBrowserGrant, choice: BrowserGrantChoice) -> Vec<Site> {
+/// The lasting choice with this option id on a card that was raised for an agent's own
+/// browser. `None` if the card has none that could be signed.
+pub(crate) fn lasting_choice_on(card: &RaisedCard, option_id: &str) -> Option<WebsiteChoice> {
+    let choice = [
+        BrowserGrantChoice::OriginAlways,
+        BrowserGrantChoice::AllSitesAlways,
+    ]
+    .into_iter()
+    .find(|choice| choice.option_id() == option_id)?;
+    let agent = card.lifecycle.agent_id.as_deref()?;
+    lasting_choice(agent, &card.subject, &card.grant_ids, choice)
+}
+
+pub(super) fn lasting_choice(
+    agent_id: &str,
+    subject: &str,
+    grant_ids: &[String],
+    choice: BrowserGrantChoice,
+) -> Option<WebsiteChoice> {
+    let (origins, terms) = frozen_terms(subject, grant_ids, choice).ok()?;
+    let sites = sites(&origins, choice);
+    Some(WebsiteChoice {
+        agent_id: agent_id.to_owned(),
+        sites: sites.iter().map(Site::subject).collect(),
+        severity: terms.severity,
+        hazards: terms.hazards,
+    })
+}
+
+fn sites(origins: &[String], choice: BrowserGrantChoice) -> Vec<Site> {
     if choice.all_sites() {
         return vec![Site::AllPublic];
     }
     let mut seen = HashSet::new();
-    pending
-        .authorized_origins
+    origins
         .iter()
         .map(|origin| {
             if choice == BrowserGrantChoice::OriginAlways {
@@ -312,7 +341,7 @@ impl ManagementPlane {
             if pending.terms(subject, grant_ids, choice).is_none() {
                 return Err(Ending::DeliveryFailed);
             }
-            for site in sites(pending, choice) {
+            for site in sites(&pending.authorized_origins, choice) {
                 if observed.contains_key(&site) {
                     continue;
                 }
@@ -410,11 +439,14 @@ impl ManagementPlane {
                 reason: "agent_not_attested",
             };
         };
-        let always = matches!(
-            choice,
-            BrowserGrantChoice::OriginAlways | BrowserGrantChoice::AllSitesAlways
-        );
-        if always && matches!(holder, GrantHolder::Worker { .. }) {
+        // A signed permission that can't count yet: the person has allowed the action all
+        // the same, so this computer allows what the card offers for 30 minutes.
+        let granted = match answer.record.enclosed {
+            Some(Enclosed::ThirtyMinutes) => choice.for_thirty_minutes(),
+            _ => choice,
+        };
+        let always = granted.lasting();
+        if choice.lasting() && matches!(holder, GrantHolder::Worker { .. }) {
             return BrowserGrantSettlement::UnrecognizedAnswer;
         }
         let store = self.agent_grants();
@@ -479,6 +511,15 @@ impl ManagementPlane {
         {
             return BrowserGrantSettlement::NotGranted;
         }
+        match &record.enclosed {
+            Some(Enclosed::InForce(_)) => return BrowserGrantSettlement::Granted(choice),
+            Some(Enclosed::ThirtyMinutes) => {}
+            Some(Enclosed::Later) => return BrowserGrantSettlement::NotGranted,
+            None if record.grant_containers().is_none() => {}
+            // What was signed is never replaced by a permission of this computer, or
+            // that one would stay when the person removes the other.
+            None | Some(Enclosed::Refused) => return BrowserGrantSettlement::UnrecognizedAnswer,
+        }
         let answered_too_late = answered_at.is_some_and(|at| at > now && !elapsed_verified);
         if answered_too_early || answered_too_late {
             // The checks above ruled out a replay, so nothing was ever written
@@ -528,7 +569,7 @@ impl ManagementPlane {
             return storage_failure;
         }
         let mut selected = Vec::new();
-        for site in sites(pending, choice) {
+        for site in sites(&pending.authorized_origins, granted) {
             let Some(prior) = observed.sites.get(&site) else {
                 return BrowserGrantSettlement::NotGranted;
             };
@@ -569,7 +610,7 @@ impl ManagementPlane {
             let row = AgentGrant {
                 id: String::new(),
                 holder: holder.clone(),
-                hazards: if choice.all_sites() {
+                hazards: if granted.all_sites() {
                     vec![]
                 } else {
                     terms.hazards.iter().copied().collect()
@@ -640,7 +681,7 @@ impl ManagementPlane {
             answer.desk.note_website_effect(&current, effect);
         }
         match result {
-            Ok(BrowserAnswerWrite::Applied(_)) => BrowserGrantSettlement::Granted(choice),
+            Ok(BrowserAnswerWrite::Applied(_)) => BrowserGrantSettlement::Granted(granted),
             Ok(_) => BrowserGrantSettlement::NotGranted,
             Err(_) => storage_failure,
         }

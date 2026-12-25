@@ -791,6 +791,8 @@ pub(crate) struct PendingBrowserGrant {
     /// that grant anything.
     choices: Vec<BrowserGrantChoice>,
     frozen_subject: Option<String>,
+    /// On which computers the card's lasting choices count, for its words.
+    reach: website_offer::Reach,
     /// The attested agent standing rows are recorded for, present only when
     /// the card offered a standing option.
     standing_agent: Option<String>,
@@ -814,6 +816,19 @@ pub enum BrowserGrantChoice {
 impl BrowserGrantChoice {
     pub(crate) const fn all_sites(self) -> bool {
         matches!(self, Self::AllSitesThirtyMinutes | Self::AllSitesAlways)
+    }
+
+    pub(crate) const fn lasting(self) -> bool {
+        matches!(self, Self::OriginAlways | Self::AllSitesAlways)
+    }
+
+    /// The choice for 30 minutes that stands beside this one on every card.
+    pub(crate) const fn for_thirty_minutes(self) -> Self {
+        if self.all_sites() {
+            Self::AllSitesThirtyMinutes
+        } else {
+            Self::SiteThirtyMinutes
+        }
     }
 
     /// The option id on the card. The phone app renders these ids and
@@ -1812,6 +1827,7 @@ impl ManagementPlane {
             severity,
             choices: choices.clone(),
             frozen_subject: None,
+            reach: website_offer::Reach::Unsaid,
             standing_agent: standing_agent.map(str::to_string),
         };
         let question = Question {
@@ -4426,7 +4442,7 @@ mod tests {
 }
 
 mod agent_enforcement;
-pub(crate) use agent_enforcement::WebsiteAnswer;
+pub(crate) use agent_enforcement::{lasting_choice_on, WebsiteAnswer};
 mod existing_profiles;
 pub(crate) mod retained_browser_ops;
 #[cfg(test)]

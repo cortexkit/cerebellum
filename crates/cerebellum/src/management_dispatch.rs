@@ -1118,6 +1118,10 @@ pub(super) async fn handle_management_request_observed(
                 .map_err(|error| cingulate_client::desk::Ending::of_refusal(&error))?;
             let approvals = planes.approval_settings();
             let timing = browser_consent::WebsiteTiming::InAdvance;
+            let reach = planes
+                .management
+                .decide_reach(&mut question, session.features());
+            Box::pin(reach).await;
             planes
                 .management
                 .freeze_browser_offer(&mut question, &session, timing, approvals)?;

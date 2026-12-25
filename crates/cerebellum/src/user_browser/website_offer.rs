@@ -12,7 +12,7 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Scope, Target, TargetKind, Urgency,
 };
 use crate::management::website_offer::{
-    always_site_label, exact_site_label, website_access_copy, website_option, Subdomains,
+    always_site_label, exact_site_label, website_access_copy, website_option, Counts, Subdomains,
 };
 use crate::management::BrowserGrantChoice;
 use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
@@ -164,16 +164,17 @@ fn site_question(
             .iter()
             .map(|&choice| match choice {
                 BrowserGrantChoice::SiteThirtyMinutes => {
-                    website_option(choice, exact, subdomains, site)
+                    website_option(choice, exact, subdomains, site, Counts::Unsaid)
                 }
                 BrowserGrantChoice::OriginAlways => {
-                    website_option(choice, &always, subdomains, site)
+                    website_option(choice, &always, subdomains, site, Counts::Unsaid)
                 }
                 _ => website_option(
                     choice,
                     "",
                     Subdomains::None,
                     public.expect("offered public terms"),
+                    Counts::Unsaid,
                 ),
             })
             .collect(),

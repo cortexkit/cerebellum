@@ -11,11 +11,14 @@ use tokio::sync::watch;
 
 use crate::cingulate_client::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use crate::cingulate_client::desk::{
-    Apply, ApplyFailed, DeskSession, Ending, InCall, LetGo, NoCard, RaisedCard,
+    agent_website_kind, Apply, ApplyFailed, ConsentDesk, DeskSession, Ending, InCall, LetGo,
+    NoCard, RaisedCard, WebsiteEffect,
 };
 use crate::cingulate_client::live_call::LiveCall;
-use crate::cingulate_client::wire::Record;
+use crate::cingulate_client::route::BoxFuture;
+use crate::cingulate_client::wire::{CardState as State, Record};
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
+use crate::fleet_permissions::Enclosed;
 use crate::management::{
     BrowserGrantSettlement, ManagementPlane, PreparedConsent, Question, WebsiteAnswer,
 };
@@ -357,6 +360,42 @@ pub(crate) async fn raise(
     Ok((ask_id, completion))
 }
 
+/// Take in the permission that the person's device signed with this answer, if there is
+/// one, and note in the record what became of it.
+async fn take_in(
+    management: &ManagementPlane,
+    desk: &ConsentDesk,
+    card: &RaisedCard,
+    record: &mut Record,
+    waits: bool,
+) {
+    let answer = record.answered_choice_id.as_ref();
+    let Some(choice) = answer.filter(|id| card.grant_ids.contains(id)) else {
+        return;
+    };
+    if record.state != State::Answered || !agent_website_kind(card.kind) {
+        return;
+    }
+    let Some(containers) = record.grant_containers() else {
+        return;
+    };
+    let offered = crate::management::lasting_choice_on(card, choice);
+    let enclosed = management
+        .agent_grants()
+        .take_in_answer(containers, offered.as_ref(), waits)
+        .await;
+    let effect = match &enclosed {
+        Enclosed::InForce(rows) => WebsiteEffect::applied(rows),
+        Enclosed::Refused | Enclosed::Later => Some(WebsiteEffect::NotApplied),
+        // Applying the answer writes that permission for 30 minutes, and notes it then.
+        Enclosed::ThirtyMinutes => None,
+    };
+    if let Some(effect) = effect {
+        desk.note_website_effect(card, effect);
+    }
+    record.enclosed = Some(enclosed);
+}
+
 fn settle(
     management: &ManagementPlane,
     kind: CardKind,
@@ -439,6 +478,15 @@ pub(crate) async fn park(
         result = session.park_recording(id, limit, cancelled) => Some(result),
         _ = done.wait_for(|done| *done) => None,
     };
+    let result = match (result, planes.consent.raised(id)) {
+        (Some((InCall::Settled(_), Some(mut record))), Some(card)) => {
+            let desk = &planes.consent;
+            Box::pin(take_in(&planes.management, desk, &card, &mut record, true)).await;
+            let ending = Ending::of_record(&record, &card).unwrap_or(Ending::NoAnswer);
+            Some((InCall::Settled(ending), Some(record)))
+        }
+        (result, _) => result,
+    };
     match result {
         Some((InCall::Settled(ref ending), record)) => loop {
             let serialization = session.settlement_lock();
@@ -470,6 +518,10 @@ pub(crate) async fn park(
                         {
                             Some(ExecutionReason::RefusedAtDispatch)
                         }
+                        Some((
+                            Ending::Declined { .. },
+                            BrowserGrantSettlement::UnrecognizedAnswer,
+                        )) => Some(ExecutionReason::RefusedAtDispatch),
                         _ => None,
                     };
                     if let Some(reason) = refusal {
@@ -565,6 +617,18 @@ impl ConsentEffects for BrowserEffects {
             }
             let state = management.browser_consent.state.lock().unwrap();
             state.creating.contains(&card.subject) || state.open.contains_key(&card.elicitation_id)
+        })
+    }
+    fn take_in<'a>(
+        &'a self,
+        card: &'a RaisedCard,
+        record: &'a mut Record,
+        waits: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if let (Some(management), Some(desk)) = (self.0.upgrade(), self.1.upgrade()) {
+                take_in(&management, &desk, card, record, waits).await;
+            }
         })
     }
     fn apply(

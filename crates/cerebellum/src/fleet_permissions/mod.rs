@@ -6,7 +6,8 @@
 //! The answer then travels as a record that a device of the person signed. This
 //! module takes such records in, keeps them, and publishes what they put in force
 //! here: website permissions to `AgentGrants`, and everything about Apple Mail to
-//! the store of the email rules. It makes none itself.
+//! the store of the email rules. It also builds the ones that a card about websites
+//! offers, and nobody but the person's device can sign them.
 //!
 //! `cortexkit-fleet-guard` decides about the records: signatures, addresses,
 //! replacements, removals and the pause after a restore. It keeps nothing and
@@ -16,6 +17,7 @@
 //!   that gives.
 //! - [`levels`]: what "Browse", "Edit" and "Full site access" mean in a record.
 //! - [`mail`]: the same for "Always allow emails to …".
+//! - [`offer`]: the record behind a lasting choice of a card, and its answer.
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
 //! - [`key_book`]: which keys count and which group this computer is in, watched for
@@ -61,6 +63,7 @@ mod health;
 mod key_book;
 mod levels;
 mod mail;
+mod offer;
 pub(crate) mod operations;
 mod outbox;
 mod removal;
@@ -71,9 +74,11 @@ pub(crate) mod tests;
 
 pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
+pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
 pub(crate) use removal::{EverywhereRequest, RemovalRecord};
+pub(crate) use rules::{WebsiteChoice, BROWSER, BROWSER_NAME};
 pub(crate) use store::{Unusable, FILE, FORMAT};
 
 use std::cell::Cell;
@@ -499,6 +504,17 @@ impl Work<'_> {
             signed_at_ms.is_none_or(|at_ms| at_ms >= self.env.now_ms)
         });
         ids
+    }
+
+    /// Whether this permission counts, or can count later without being signed again.
+    fn can_count(&self, id: &str) -> bool {
+        let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
+        rows.any(|row| row.grants.iter().any(|grant| grant.id == id))
+            || self
+                .guard
+                .waiting(&self.state, &self.env)
+                .iter()
+                .any(|grant| grant.id == id)
     }
 
     /// Whether this row still allows something, or would without the pause.

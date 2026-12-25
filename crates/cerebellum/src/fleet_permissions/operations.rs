@@ -66,10 +66,9 @@ pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, DELIVER | HELD | CAUGHT_UP)
 }
 
-/// Whether this is a permission, by its own word. Nobody has checked it yet.
-fn is_permission(container: &[u8]) -> bool {
-    let container = serde_json::from_slice::<Value>(container).unwrap_or_default();
-    container["record"]["kind"] == PERMISSION
+/// Whether this record is a permission, by its own word. Nobody has checked it yet.
+pub(super) fn is_permission(record: &Value) -> bool {
+    record["kind"] == PERMISSION
 }
 
 /// A bind classified as the record carrier is admitted to this module's
@@ -208,9 +207,24 @@ impl AgentGrants {
             // The same text can never be read, so it needn't come again.
             return Ok(json!({}));
         };
+        match self.take_in_shared(&container).await {
+            Ok(_) => Ok(json!({})),
+            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
+            // Also when the record overtook the message about a new group: Connected
+            // Devices delivers it again.
+            Err(problem) => Err(problem),
+        }
+    }
+
+    /// Check one signed container, save it, put it in force and have it answered,
+    /// whichever way it came here. Returns whether it's a permission that counts or
+    /// still can.
+    pub(super) async fn take_in_shared(&self, container: &[u8]) -> Result<bool, Problem> {
+        let read = serde_json::from_slice::<Value>(container).unwrap_or_default();
+        let record = &read["record"];
         // A removal or a "Don't allow" counts whatever that setting says, so it must not
         // wait for Approvals.
-        let asked = if is_permission(&container) {
+        let asked = if is_permission(record) {
             Some(self.fleet.ask_whether_a_tap_is_enough().await)
         } else {
             None
@@ -218,20 +232,13 @@ impl AgentGrants {
         let step = self.fleet_step_with(asked, |work| {
             let step = work
                 .guard
-                .record_deliver(&work.state, &container, &work.env)?;
+                .record_deliver(&work.state, container, &work.env)?;
             work.take(step);
-            Ok(())
+            Ok(work.can_count(record["id"].as_str().unwrap_or_default()))
         });
-        match step.await {
-            Ok(_) => {
-                self.fleet.work.notify_one();
-                Ok(json!({}))
-            }
-            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
-            // Also when the record overtook the message about a new group: Connected
-            // Devices delivers it again.
-            Err(problem) => Err(problem),
-        }
+        let can_count = step.await?.reply;
+        self.fleet.work.notify_one();
+        Ok(can_count)
     }
 
     pub(super) async fn held_shared(&self, cursor: Option<&str>) -> Result<Value, Problem> {

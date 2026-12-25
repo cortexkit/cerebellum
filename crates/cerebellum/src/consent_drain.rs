@@ -9,11 +9,14 @@ use std::sync::{Arc, Mutex};
 
 use crate::cingulate_client::card::CardKind;
 use crate::cingulate_client::desk::{
-    AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Ending, RaisedCard, RegistryStore,
+    AbilityAnswers, Apply, ApplyFailed, ConsentDesk, DrainReport, Enclosures, Ending, RaisedCard,
+    RegistryStore,
 };
 use crate::cingulate_client::live_call::{LiveCall, NotLive, SessionKey};
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::cingulate_client::wire::Record;
+use crate::fleet_permissions::Enclosed;
+use crate::journal::call_records::CallRecords;
 use crate::{AcceptedBindFacts, BoundRoute, Frame, Planes};
 
 /// An elected settlement, whose completion cannot be announced until the desk
@@ -45,6 +48,36 @@ pub trait ConsentEffects: Send + Sync {
         record: &Record,
         ending: &Ending,
     ) -> Result<AppliedSettlement, ApplyFailed>;
+    /// Take in a signed permission that came with the answer and write down in the
+    /// record what became of it. Called before [`Self::apply`], also when no pending
+    /// record is left. `waits` says whether a call still waits for this answer.
+    fn take_in<'a>(
+        &'a self,
+        _card: &'a RaisedCard,
+        _record: &'a mut Record,
+        _waits: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The signed permissions of one pass over the answers feed.
+struct Pass<'a> {
+    effects: &'a HashMap<CardKind, Arc<dyn ConsentEffects>>,
+    desk: &'a ConsentDesk,
+    calls: Option<&'a CallRecords>,
+}
+
+impl Enclosures for Pass<'_> {
+    fn take_in<'a>(&'a self, card: &'a RaisedCard, record: &'a mut Record) -> BoxFuture<'a, ()> {
+        let id = &card.elicitation_id;
+        let waits =
+            self.desk.waited_on(id) || self.calls.is_some_and(|calls| calls.holds_consent(id));
+        match self.effects.get(&card.kind) {
+            Some(adapter) => adapter.take_in(card, record, waits),
+            None => Box::pin(async {}),
+        }
+    }
 }
 
 /// Late login answers need no memory-only pending record: the desk records the
@@ -213,7 +246,11 @@ impl ConsentDrain {
                         ApplyFailed("the card's flow has not registered a consent adapter".into())
                     })?;
                     if !card.kind.single_use() && !adapter.has_pending(card) {
-                        return Ok(Apply::NoRecord);
+                        // A signed permission needs nothing from before a restart.
+                        return Ok(match record.enclosed {
+                            Some(Enclosed::InForce(_)) => Apply::Applied,
+                            _ => Apply::NoRecord,
+                        });
                     }
                     let applied = adapter.apply(card, record, ending)?;
                     if let Some(completion) = applied.completion {
@@ -242,6 +279,11 @@ impl ConsentDrain {
                     Ok(())
                 },
                 ability,
+                Some(&Pass {
+                    effects: &effects,
+                    desk,
+                    calls,
+                }),
             )
             .await;
         // A caller that lost the settlement election may now use the stored

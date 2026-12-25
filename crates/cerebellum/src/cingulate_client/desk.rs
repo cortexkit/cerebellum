@@ -37,6 +37,7 @@ use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
+use crate::fleet_permissions::Enclosed;
 use crate::journal::call_records::ConsentEnding;
 
 mod program;
@@ -71,7 +72,8 @@ pub enum Ending {
     /// The operator chose one of the card's granting options.
     Granted { choice_id: String },
     /// The operator chose the decline, or a choice this card did not offer as
-    /// a grant (read as not consent).
+    /// a grant (read as not consent). An approval counts as the latter, too, if
+    /// the signed permission that came with it doesn't fit it or never counts here.
     Declined { choice_id: String },
     /// The card expired unanswered, or is no longer retained.
     NoAnswer,
@@ -269,7 +271,10 @@ impl Ending {
         Some(match record.state {
             CardState::Pending => return None,
             CardState::Answered => match record.answered_choice_id.clone() {
-                Some(choice_id) if card.grant_ids.contains(&choice_id) => {
+                Some(choice_id)
+                    if card.grant_ids.contains(&choice_id)
+                        && record.enclosed != Some(Enclosed::Refused) =>
+                {
                     Self::Granted { choice_id }
                 }
                 Some(choice_id) => Self::Declined { choice_id },
@@ -752,6 +757,12 @@ pub(crate) trait AbilityAnswers: Sync {
     fn non_allow(&self, card: &RaisedCard) -> Result<(), ApplyFailed>;
 
     fn acknowledged(&self, id: &str);
+}
+
+/// Takes in the signed permission that came with an answer. Checking one can wait for
+/// other programs, and applying the answer can't, so it happens before.
+pub(crate) trait Enclosures: Sync {
+    fn take_in<'a>(&'a self, card: &'a RaisedCard, record: &'a mut Record) -> BoxFuture<'a, ()>;
 }
 
 /// What applying one settlement from the answers feed did.
@@ -1604,6 +1615,11 @@ impl DeskSession<'_> {
         Ok(record)
     }
 
+    /// What Approvals offers, as far as this route could read it.
+    pub(crate) fn features(&self) -> Option<super::features::CingulateFeatures> {
+        self.route.features()
+    }
+
     pub(crate) fn supports_secret_use_approval(&self) -> bool {
         super::features::negotiated(self.route.features()).secret_use_approval
     }
@@ -2297,7 +2313,8 @@ impl DeskSession<'_> {
         apply: &mut (dyn FnMut(&RaisedCard, &Record, &Ending) -> Result<Apply, ApplyFailed> + Send),
         stored: &mut (dyn FnMut(&RaisedCard, &Ending) -> Result<(), ApplyFailed> + Send),
     ) -> Result<DrainReport, Ending> {
-        self.drain_answers_with_ability(apply, stored, None).await
+        self.drain_answers_with_ability(apply, stored, None, None)
+            .await
     }
 
     pub(crate) async fn drain_answers_with_ability(
@@ -2305,6 +2322,7 @@ impl DeskSession<'_> {
         apply: &mut (dyn FnMut(&RaisedCard, &Record, &Ending) -> Result<Apply, ApplyFailed> + Send),
         stored: &mut (dyn FnMut(&RaisedCard, &Ending) -> Result<(), ApplyFailed> + Send),
         ability: Option<&dyn AbilityAnswers>,
+        enclosures: Option<&dyn Enclosures>,
     ) -> Result<DrainReport, Ending> {
         let mut report = DrainReport::default();
         let mut seen = Vec::new();
@@ -2314,7 +2332,7 @@ impl DeskSession<'_> {
         let mut website_records = Vec::new();
         let mut final_cursor = None;
         let cursor = loop {
-            let records = if final_cursor.is_some() {
+            let mut records = if final_cursor.is_some() {
                 std::mem::take(&mut website_records)
             } else {
                 let raw = self
@@ -2357,7 +2375,7 @@ impl DeskSession<'_> {
                 other
             };
             let applying_websites = final_cursor.is_some() && website_records.is_empty();
-            for record in &records {
+            for record in &mut records {
                 let card = self
                     .desk
                     .raised(&record.elicitation_id)
@@ -2417,6 +2435,12 @@ impl DeskSession<'_> {
                     }
                     continue;
                 }
+                if let Some(enclosures) =
+                    enclosures.filter(|_| website && !website_walk.duplicate(&card.elicitation_id))
+                {
+                    enclosures.take_in(&card, record).await;
+                }
+                let record = &*record;
                 let Some(ending) = Ending::of_record(record, &card) else {
                     continue;
                 };

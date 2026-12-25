@@ -395,6 +395,24 @@ pub(crate) mod website_subject {
         Ok(WebsiteAnswerTerms::Frozen(terms))
     }
 
+    /// The sites that a card asked about and the terms of one of its choices, from
+    /// nothing but the subject that the card is recorded under. That outlives a restart.
+    pub(crate) fn frozen_terms(
+        subject: &str,
+        grant_ids: &[String],
+        choice: BrowserGrantChoice,
+    ) -> Result<(Vec<String>, WebsiteGrantTerms), InvalidFrozenWebsiteOffer> {
+        let (origins, tail) = subject_tail(subject)?;
+        let tail = tail.strip_suffix(DEVICE_CHECK).unwrap_or(tail);
+        let frozen = tail.strip_prefix(OFFER).ok_or(InvalidFrozenWebsiteOffer)?;
+        let frozen: FrozenOffer =
+            serde_json::from_str(frozen).map_err(|_| InvalidFrozenWebsiteOffer)?;
+        match answer_terms(subject, grant_ids, choice, frozen.site)? {
+            WebsiteAnswerTerms::Frozen(terms) => Ok((origins, terms)),
+            WebsiteAnswerTerms::Legacy(_) => Err(InvalidFrozenWebsiteOffer),
+        }
+    }
+
     fn check_scopes(
         scopes: &[String],
         grant_ids: &[String],

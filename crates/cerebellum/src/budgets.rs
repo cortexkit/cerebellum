@@ -172,6 +172,8 @@ pub const SHARED_CALL_MS: u64 = 5_000;
 /// The question to Approvals whether a tap may give such a permission. A delivery waits
 /// for it, and it comes again when there was no answer.
 pub const SHARED_TAP_SETTING_MS: u64 = 1_000;
+/// The question to Connected Devices which computers a new one is for, before a card.
+pub const SHARED_COMPUTERS_MS: u64 = 2_000;
 /// Saving a change to those permissions. The first change after a start also asks
 /// macOS up to three times whether the folder of the mark file stays out of
 /// backups, and later ones do while it doesn't.
@@ -855,6 +857,7 @@ budget!(
     management::OPEN_GRANT,
     [
         ("preflight", PREFLIGHT_MS, 1),
+        ("shared_computers", SHARED_COMPUTERS_MS, 1),
         ("store", STORE_MS, 1),
         ("journal", STORE_MS, 1),
     ]
@@ -1616,7 +1619,10 @@ mod tests {
                 MANAGEMENT_OPEN_TARGET,
                 RESOLUTION_LIMIT_MS + PREFLIGHT_MS + CODE_IDENTITY_MS + STORE_MS,
             ),
-            (MANAGEMENT_OPEN_GRANT, PREFLIGHT_MS + 2 * STORE_MS),
+            (
+                MANAGEMENT_OPEN_GRANT,
+                PREFLIGHT_MS + SHARED_COMPUTERS_MS + 2 * STORE_MS,
+            ),
             (
                 MANAGEMENT_PRESENT,
                 PREFLIGHT_MS + ATTACHMENT_MS + 4 * CDP_STEP_MS + 2 * STORE_MS,

@@ -506,7 +506,7 @@ async fn long_site_lists_stay_complete_on_the_choice_that_grants_them() {
 
 #[test]
 fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
-    use crate::management::website_offer::{website_option, Subdomains};
+    use crate::management::website_offer::{website_option, Counts, Subdomains};
     use crate::management::BrowserGrantChoice;
     use crate::website_access::WebsiteAccessOffer;
     for (choice, prefix, suffix, note) in [
@@ -523,7 +523,8 @@ fn website_choice_uses_the_whole_label_budget_before_moving_scope_to_detail() {
                 choice,
                 scopes,
                 Subdomains::None,
-                WebsiteAccessOffer::Browse
+                WebsiteAccessOffer::Browse,
+                Counts::Unsaid,
             ))
         };
         let scope = "é".repeat(200 - prefix.len() - suffix.len());

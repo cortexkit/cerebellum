@@ -11,6 +11,8 @@
 //! test compares each digest with what the code says today and fails when the
 //! two part ways.
 
+use std::collections::BTreeSet;
+
 use cingulate_grant::{canonicalize, Action, Effect};
 use serde_json::json;
 
@@ -85,12 +87,35 @@ impl Definition {
         cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint(&canonical)
     }
 
+    /// The level as a record names it.
+    pub(super) fn action(&self) -> Action {
+        Action {
+            id: self.id.into(),
+            definition_digest: self.digest.into(),
+            label: self.label.into(),
+            effect: self.effect,
+        }
+    }
+
     /// Whether the digest still says what the code allows. If somebody changed
     /// a level and overlooked the failing test, its records are refused instead
     /// of being given the new meaning.
     fn holds(&self) -> bool {
         self.digest == self.computed_digest()
     }
+}
+
+/// The definition of what a card allows, for a new record.
+pub(super) fn definition_of(
+    severity: Severity,
+    hazards: &BTreeSet<HazardClass>,
+) -> Option<&'static Definition> {
+    DEFINITIONS.iter().find(|definition| {
+        definition.severity == severity
+            && definition.hazards.len() == hazards.len()
+            && definition.hazards.iter().all(|one| hazards.contains(one))
+            && definition.holds()
+    })
 }
 
 /// The definition that this action names, if this version knows exactly it: the

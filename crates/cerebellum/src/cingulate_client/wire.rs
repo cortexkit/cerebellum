@@ -228,9 +228,21 @@ pub struct Record {
     /// record parsed anywhere else, and never filled in later.
     pub(crate) received_uptime_ns: Option<u64>,
     answered_uptime_ms: Option<u64>,
+    /// What became of the signed permission that came with the answer. Not part of the
+    /// wire format either: it's set by whoever took it in, before the answer is applied.
+    pub(crate) enclosed: Option<crate::fleet_permissions::Enclosed>,
 }
 
 impl Record {
+    /// The signed permissions that came with the answer. `None` means that the choice
+    /// counts on this computer only. Anything unreadable counts as something that came.
+    pub(crate) fn grant_containers(&self) -> Option<&[Value]> {
+        let containers = self.raw.get("grant_containers")?;
+        let containers = containers.as_array().map_or(&[][..], Vec::as_slice);
+        let none = self.raw["grant_containers"].is_array() && containers.is_empty();
+        (!none).then_some(containers)
+    }
+
     /// The choice a person made in the Alfonso app on this computer.
     ///
     /// That app asks the vault first and answers the card afterwards, so its
@@ -342,6 +354,7 @@ impl Record {
             raw: value,
             received_uptime_ns: None,
             answered_uptime_ms: None,
+            enclosed: None,
         })
     }
 

@@ -61,7 +61,7 @@ fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&CallRecords>) ->
 }
 
 impl ConsentDesk {
-    #[cfg(test)]
+    /// Whether a call waits in place on this card.
     pub(crate) fn waited_on(&self, id: &str) -> bool {
         lock(&self.waiting).contains_key(id)
     }

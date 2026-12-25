@@ -13,7 +13,7 @@ use crate::agent_grants::{AgentGrant, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE, OBSERVE};
 use crate::email_rules::shared::{self, Listed, SharedAllow, SharedDeny};
 use crate::email_rules::{self, RecipientScope};
-use crate::fleet_permissions::Problem;
+use crate::fleet_permissions::{Problem, BROWSER, BROWSER_NAME};
 use crate::management::website_offer::{access_name, exact_site_label};
 use crate::management::StoredApp;
 use crate::website_access::WebsiteAccessOffer;
@@ -412,7 +412,7 @@ fn subject_names(container: &[u8]) -> Value {
         let name = match id.strip_prefix(shared::ACCOUNT_PREFIX) {
             Some(address) => mail_account_name(address),
             None if id == shared::ABILITY => "Apple Mail".to_owned(),
-            None if id == "browser" => "the Fonso's own browser".to_owned(),
+            None if id == BROWSER => BROWSER_NAME.to_owned(),
             None => return None,
         };
         Some((id.to_owned(), json!(name)))

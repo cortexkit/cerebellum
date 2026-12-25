@@ -11,15 +11,19 @@
 //! counts whatever this version knows.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use cingulate_grant::{valid_row_key, Decision, Holder, Resource, ResourceKind, Row, SubjectKind};
+use cingulate_grant::{
+    resource_label, valid_row_key, Decision, GrantPayload, Holder, Resource, ResourceKind, Row,
+    RowInput, Subject, SubjectKind,
+};
 use cortexkit_fleet_guard::{Grant, InEffect, Review, Rules};
 
-use super::levels::{definition, Definition};
+use super::levels::{definition, definition_of, Definition};
 use super::mail::{self, MailRow};
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow, SharedTerms};
 use crate::agent_grants::GrantSubject;
+use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{domain_scope, origin_is_public, MAX_ALL_SITES_LEVEL};
 use crate::classification::canonical_grant_origin;
 use crate::deleted_fonso::EndedAgents;
@@ -29,11 +33,13 @@ use crate::email_rules::shared::{SharedAllow, ACCOUNT_PREFIX};
 pub(super) const ISSUER: &str = "cerebellum";
 
 /// The subject of every website permission.
-const BROWSER: &str = "browser";
+pub(crate) const BROWSER: &str = "browser";
+/// What a person reads for it.
+pub(crate) const BROWSER_NAME: &str = "the Fonso's own browser";
 
 /// More sites than one card asks about. The sending addresses of one computer are
 /// fewer.
-const MAX_ROWS: usize = 16;
+pub(super) const MAX_ROWS: usize = 16;
 
 // These words travel in the signed answer about a record, and the apps turn them
 // into sentences. They say nothing about the site or the Fonso.
@@ -245,6 +251,88 @@ fn read_website(row: &Row) -> Result<Allows, &'static str> {
         return Err(TERMS_UNSUPPORTED);
     }
     Ok(Allows::Website { subject, level })
+}
+
+/// One lasting choice on a card about websites: which Fonso may do what, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WebsiteChoice {
+    pub(crate) agent_id: String,
+    /// Each of them once.
+    pub(crate) sites: Vec<GrantSubject>,
+    pub(crate) severity: Severity,
+    pub(crate) hazards: BTreeSet<HazardClass>,
+}
+
+impl WebsiteChoice {
+    /// The choice as the rows of a record. `None` if [`read_website`] would refuse
+    /// one of them, so nothing is offered that no computer would take in.
+    pub(super) fn rows(&self) -> Option<Vec<RowInput>> {
+        let level = definition_of(self.severity, &self.hazards)?;
+        if !(1..=MAX_ROWS).contains(&self.sites.len()) {
+            return None;
+        }
+        self.sites
+            .iter()
+            .map(|site| {
+                let key = website_key(site)?;
+                let website = Resource {
+                    kind: ResourceKind::Website,
+                    label: resource_label(ResourceKind::Website, &key)?,
+                    key,
+                };
+                (public_subject(&website).as_ref() == Some(site)).then(|| RowInput {
+                    holder: Holder::Agent {
+                        agent_id: self.agent_id.clone(),
+                        workers: None,
+                    },
+                    subject: Subject {
+                        kind: SubjectKind::Ability,
+                        id: BROWSER.into(),
+                        destination: None,
+                    },
+                    resource: Some(website),
+                    actions: vec![level.action()],
+                    groups: Vec::new(),
+                    methods: None,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether a signed permission says exactly this and nothing else.
+    pub(super) fn is_said_by(&self, payload: &GrantPayload) -> bool {
+        let Some(level) = definition_of(self.severity, &self.hazards) else {
+            return false;
+        };
+        let mut said = Vec::new();
+        for row in payload.rows() {
+            match read_row(row) {
+                Ok(ReadRow {
+                    agent_id,
+                    allows:
+                        Allows::Website {
+                            subject,
+                            level: other,
+                        },
+                }) if agent_id == self.agent_id && other.id == level.id => said.push(subject),
+                _ => return false,
+            }
+        }
+        payload.decision() == Decision::Use
+            && payload.expires_at_ms().is_none()
+            && said.len() == self.sites.len()
+            && self.sites.iter().all(|site| said.contains(site))
+    }
+}
+
+/// The opposite of [`public_subject`].
+fn website_key(site: &GrantSubject) -> Option<String> {
+    match site {
+        GrantSubject::AllSites => Some("public".into()),
+        GrantSubject::Domain(domain) => Some(format!("domain:{domain}")),
+        GrantSubject::Origin(origin) => Some(format!("site:{origin}")),
+        GrantSubject::App(_) | GrantSubject::WholeComputer => None,
+    }
 }
 
 /// The subject of the rows with this key, as a removal names it. `None` for a key
