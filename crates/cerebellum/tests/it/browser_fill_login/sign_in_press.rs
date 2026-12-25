@@ -312,8 +312,12 @@ async fn something_typed_before_the_fill_leaves_the_question() {
     assert_eq!(fixture.type_into_email().await["outcome"], "ok");
     fixture.fill_covers(false, "typed before").await;
     fixture.press_asks("typed before").await;
+}
 
-    // What was typed belongs to that page only.
+#[tokio::test]
+async fn something_typed_into_an_earlier_page_doesnt_matter() {
+    let fixture = fixture(sign_in_page(), vault()).await;
+    assert_eq!(fixture.type_into_email().await["outcome"], "ok");
     fixture.page.lock().document += 1;
     fixture.fill_covers(true, "a new page").await;
     fixture.press_goes_through("a new page").await;
@@ -572,7 +576,7 @@ async fn a_form_changed_between_the_read_and_the_press_is_not_sent() {
         change(&mut fixture.page.lock());
         let reply = fixture.click_on(&snapshot, "Sign in", login()).await;
         assert_eq!(reply["outcome"], "stale_snapshot", "{case}: {reply}");
-        assert_eq!(fixture.presses(), [], "{case}");
+        assert!(fixture.presses().is_empty(), "{case}");
         fixture.press_asks(case).await;
     }
 }
@@ -596,19 +600,16 @@ async fn a_page_that_left_and_came_back_asks() {
 }
 
 #[tokio::test]
-async fn a_login_filled_too_long_ago_asks() {
+async fn a_login_filled_too_long_ago_isnt_sent() {
     let fixture = fixture_with_window(sign_in_page(), vault(), Duration::from_millis(1_500)).await;
     fixture.fill_covers(true, "time").await;
-    // The page can't be read any more once the time is up.
+    // Once the time is up, every reply about the page says only that it can't be
+    // read any more, and so does the refusal of this press.
     let snapshot = fixture.snapshot("ax").await;
     tokio::time::sleep(Duration::from_millis(1_600)).await;
-    fixture
-        .carrier()
-        .queue(ScriptedAnswer::Answered(json!({"decision": "deny"})));
     let reply = fixture.click_on(&snapshot, "Sign in", login()).await;
-    assert_eq!(reply["detail"]["decision"], "declined", "{reply}");
-    assert_eq!(fixture.questions(), 1);
-    assert_eq!(fixture.presses(), []);
+    assert_eq!(reason_code(&reply), "filled_login_expired", "{reply}");
+    assert!(fixture.presses().is_empty());
 }
 
 /// The person says no to something else on the site after the login was filled.
@@ -696,7 +697,7 @@ async fn handing_the_browser_to_the_person_brings_the_question_back() {
     let presented = fixture
         .call("browser_use", json!({"action": "present", "origin": SITE}))
         .await;
-    assert_eq!(presented["outcome"], "login_pending", "{presented}");
+    assert_eq!(presented["outcome"], "presented", "{presented}");
     fixture
         .call("browser_use", json!({"action": "resume"}))
         .await;
@@ -713,9 +714,9 @@ async fn a_severity_below_the_floor_is_refused_as_before_and_uses_nothing_up() {
             json!({"tier": 1, "credential": false, "financial": false}),
         )
         .await;
-    assert_eq!(reply["outcome"], "severity_below_floor", "{reply}");
+    assert_eq!(reason_code(&reply), "severity_below_floor", "{reply}");
     assert_eq!(fixture.questions(), 0);
-    assert_eq!(fixture.presses(), []);
+    assert!(fixture.presses().is_empty());
     fixture.press_goes_through("the right severity").await;
 }
 
@@ -733,7 +734,7 @@ async fn a_severity_that_names_more_than_a_login_asks() {
         )
         .await;
     assert_eq!(fixture.questions(), 1, "{reply}");
-    assert_eq!(fixture.presses(), []);
+    assert!(fixture.presses().is_empty());
 }
 
 #[tokio::test]

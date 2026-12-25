@@ -782,22 +782,24 @@ impl OwnedBrowserProcess for Process {
                     value: None,
                     reference: Some(reference.clone()),
                 });
+                let frame = in_frame
+                    .then(|| frames.iter().find(|f| f.frame_id == LOGIN_FRAME).cloned())
+                    .flatten();
                 observation.refs.push(RefRecord {
-                    frame_document: in_frame
-                        .then(|| frames.iter().find(|f| f.frame_id == LOGIN_FRAME).cloned())
-                        .flatten(),
                     captured: SnapshotRef::new(&reference, role, element.name, 0).unwrap(),
                     frame_path: vec![frame_id.into()],
+                    // A frame's elements are classified for the frame's own site.
                     classification: classify_flattened_document(
                         &dom,
                         &identity,
                         document_epoch,
-                        current_origin,
+                        frame.as_ref().map_or(current_origin, |frame| &frame.origin),
                     )
                     .map(Box::new),
                     backend_identity: Some(identity),
                     raw_role: Some(role.into()),
                     raw_name: Some(element.name.into()),
+                    frame_document: frame,
                 });
             }
         }

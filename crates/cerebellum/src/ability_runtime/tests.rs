@@ -108,6 +108,56 @@ fn planes() -> Planes {
     Planes::new(Arc::new(HealthState::new())).with_synthetic_browser_dispatch()
 }
 
+/// The approval of a saved login covers a press only for the Fonso itself. An
+/// ability's call, an automation, an old-style program run and a helper that the
+/// Fonso started get none.
+#[tokio::test]
+async fn only_a_fonso_acts_in_its_own_chat() {
+    use crate::browser::login_press::in_own_chat;
+    let principal = crate::session_caller_principal_for_test().unwrap();
+    let agent = "fixture-ability-agent";
+    let own = AcceptedBindFacts::from_bind(
+        &BindIdentity::new(agent, OUTER),
+        Some(principal.clone()),
+        Some(&json!({"agentProjectId":agent,"sessionKind":"primary","effectiveCapabilityScope":["*"]})),
+        None,
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(Some(
+        ScopeStamp::new(principal, PARENT, 1, ScopeKind::Head)
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into()))),
+    ));
+    assert!(in_own_chat(&own));
+
+    let mut automation = own.clone();
+    automation.flow_id = Some("fixture-flow".into());
+    assert!(!in_own_chat(&automation));
+
+    let mut run = own.clone();
+    run.call_mode = subc_protocol::call_mode::CallMode::Codemode;
+    assert!(!in_own_chat(&run));
+    assert!(
+        in_own_chat(&run.with_codemode_head(&own)),
+        "a program that the Fonso runs in its own chat"
+    );
+
+    let mut helper = own.clone();
+    helper.scope.as_mut().unwrap().kind = ScopeKind::Worker;
+    assert!(!in_own_chat(&helper));
+
+    let planes = planes();
+    let cancel = planes.cancellations.register(REQUEST);
+    crate::grant_enforcement::scope(cancel.handle.clone(), async {
+        assert!(in_own_chat(&own));
+        crate::grant_enforcement::track_invocation(&guard());
+        assert!(!in_own_chat(&own), "an ability's call");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn only_the_direct_computer_carrier_takes_late_reply_custody() {
     let planes = planes();

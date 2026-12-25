@@ -20,6 +20,7 @@ const ORIGIN: &str = "https://127.0.0.1";
 const USERNAME: &str = "windows-fixture@example.test";
 const PASSWORD: &str = "ck-windows-fill-fixture-only-4f90baf5";
 const LOGIN: &str = "fixture-login-with-approval";
+const SIGN_IN_LOGIN: &str = "fixture-login-for-signing-in";
 const DECLINED_LOGIN: &str = "fixture-login-declined";
 const OTHER_ORIGIN_LOGIN: &str = "fixture-login-for-a-different-site";
 const OTHER_ORIGIN: &str = "https://not-the-fixture.example.test";
@@ -44,22 +45,23 @@ impl LoginMaterialSource for Vault {
             })
         };
         let answer = match (request.name.as_str(), request.origin.as_str()) {
-            (LOGIN, ORIGIN) if self.approved.load(Ordering::SeqCst) => released(),
+            (LOGIN, ORIGIN) if self.approved.load(Ordering::SeqCst) => released(false),
+            (SIGN_IN_LOGIN, ORIGIN) => released(true),
             (LOGIN, ORIGIN) => approval(APPROVED_REQUEST),
             (DECLINED_LOGIN, ORIGIN) => approval(DECLINED_REQUEST),
-            (OTHER_ORIGIN_LOGIN, OTHER_ORIGIN) => released(),
+            (OTHER_ORIGIN_LOGIN, OTHER_ORIGIN) => released(false),
             _ => SecretUseAnswer::Refused { reason: None },
         };
         Box::pin(async move { Ok(answer) })
     }
 }
 
-fn released() -> SecretUseAnswer {
+fn released(sign_in: bool) -> SecretUseAnswer {
     SecretUseAnswer::Released(LoginMaterial {
         username: Zeroizing::new(USERNAME.into()),
         password: Zeroizing::new(PASSWORD.into()),
         totp: None,
-        sign_in: false,
+        sign_in,
     })
 }
 
@@ -525,6 +527,104 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
         "{screenshot}"
     );
     inspect_fields(&mut fixture, &pin, "Formless fields filled 3").await;
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
+/// The approval of a login for signing in covers one press of the form's button. A
+/// real form in a real Chrome arrives once, and the second press asks the person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_sends_the_filled_form_once() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(Arc::new(Vault::default()))),
+    );
+    let pin = schema_pin();
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let navigated = call(
+        &mut fixture,
+        &pin,
+        "navigate",
+        json!({
+            "url": format!("{ORIGIN}/fill-sign-in"), "wait": "settle",
+            "intent": "open the synthetic sign-in form",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        }),
+    )
+    .await;
+    assert_ok(&navigated);
+    let snapshot = call(&mut fixture, &pin, "snapshot", json!({})).await;
+    let filled = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        json!({
+            "snapshot_id": snapshot["snapshot_id"],
+            "username_ref": element_ref(&snapshot, "textbox", "Sign-in username"),
+            "password_ref": element_ref(&snapshot, "textbox", "Sign-in password"),
+            "secret": SIGN_IN_LOGIN,
+        }),
+    )
+    .await;
+    assert_ok(&filled);
+    assert_eq!(
+        filled["note"],
+        crate::browser::login_press::COVERS_ONE_PRESS,
+        "{filled}"
+    );
+
+    for (press, allowed) in [("first", true), ("second", false)] {
+        let snapshot = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        let pressed = call(
+            &mut fixture,
+            &pin,
+            "click",
+            json!({
+                "ref": element_ref(&snapshot, "button", "Sign in to the fixture"),
+                "snapshot_id": snapshot["snapshot_id"],
+                "intent": "sign in to the synthetic fixture",
+                "severity": {"tier":4, "credential":true, "financial":false},
+            }),
+        )
+        .await;
+        if allowed {
+            assert_ok(&pressed);
+        } else {
+            assert!(
+                pressed.pointer("/detail/grant_request").is_some(),
+                "the {press} press needs an approval: {pressed}"
+            );
+        }
+        page_saying(&mut fixture, &pin, press, "Fixture forms received: 1").await;
+    }
     let closed = call(
         &mut fixture,
         &pin,
