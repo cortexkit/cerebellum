@@ -1,0 +1,39 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-relscripts"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-relscripts
+  cancel-in-progress: true
+jobs:
+  check:
+    name: relscripts
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "fae426ae29e962a73f14cd2fccbc282980eab10f"
+          rc=0; for t in scripts/test-stage-release-output.sh scripts/test-reader-review-key-cache.sh; do echo "######## $t"; /bin/bash $t 2>&1 | tail -25; s=${PIPESTATUS[0]}; echo "exit $s"; [ $s = 0 ] || rc=1; done; exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
