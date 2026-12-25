@@ -254,6 +254,9 @@ struct State {
     /// Ids of the rules removed while a Send they allowed was outstanding. Rule
     /// ids are never reused, so an id stays true for as long as this process.
     removed_during_send: HashSet<String>,
+    /// The signed permissions that the person took back before they could count, while an
+    /// email that they had approved with them was on its way.
+    taken_back: HashSet<String>,
     /// Agents that no longer exist. No rule is saved for them, and none that
     /// they still have allows an email.
     ended: crate::deleted_fonso::EndedAgents,
@@ -526,7 +529,31 @@ impl Store {
         id: &str,
         check: DenialCheck,
     ) -> Result<Removal, Error> {
-        let mut state = self.state.lock().await;
+        self.revoke_locked(self.state.lock().await, id, check).await
+    }
+
+    /// Remove a rule that a shared "Don't allow" has taken the place of, as if the person
+    /// passed the device check. `None`, and the rule stays, if that one has stopped counting
+    /// here meanwhile. Both are looked at under one lock, so one of them always counts.
+    pub(crate) async fn remove_replaced(
+        &self,
+        id: &str,
+        by_deny_id: &str,
+    ) -> Result<Option<Removal>, Error> {
+        let state = self.state.lock().await;
+        if !state.shared.has_deny(by_deny_id) {
+            return Ok(None);
+        }
+        let removed = self.revoke_locked(state, id, DenialCheck::Device).await;
+        removed.map(Some)
+    }
+
+    async fn revoke_locked(
+        &self,
+        mut state: tokio::sync::MutexGuard<'_, State>,
+        id: &str,
+        check: DenialCheck,
+    ) -> Result<Removal, Error> {
         let (mut rows, present) = self.storage.load(&mut state, || true)?;
         let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
             if present {
