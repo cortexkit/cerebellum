@@ -98,9 +98,9 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
-    // Chrome shows a page anew when it kept no copy of it, and can then put back what
-    // the fields held. An unload handler rules a copy out, but Chrome ignores such a
-    // handler unless the page's Permissions-Policy header asks for it.
+    // Chrome loads a page anew when it kept no copy of it, and then puts back the user
+    // name, but not the password. An unload handler rules a copy out, but Chrome
+    // ignores such a handler unless the page's Permissions-Policy header asks for it.
     // Each load says how the page was shown and how much each field held, and empties
     // the fields, so that no value leaves the page.
     private const string RestoredPage = @"<!doctype html>
