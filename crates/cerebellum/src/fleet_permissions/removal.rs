@@ -451,18 +451,21 @@ impl AgentGrants {
     /// removal counts at once, but it's reported only when no email that relied on
     /// the permission is still being handed to Mail.
     ///
-    /// `LiftRequired` for the id of a "Don't allow", and an error while it isn't
-    /// known which permissions there are.
+    /// `LiftRequired` for the id of a "Don't allow", also of a group that this computer isn't
+    /// in now, and an error while it isn't known which permissions there are.
     pub(crate) async fn remove_shared_row(&self, id: &str) -> Result<Removed, Problem> {
         let mail = self.fleet.mail();
         if mail.listed().await.denies.iter().any(|deny| deny.id == id) {
             return Err(Problem::LiftRequired);
         }
+        let record = record_of(id).unwrap_or_default();
         let removed = self.remove_here(|work| {
+            if work.is_no_of_another_group(record) {
+                return Ok((0, Some(Problem::LiftRequired)));
+            }
             let picked = work.kept(|row| row_id(&row.grant_id, row.index) == id);
             let count = work.take_away_here(picked, false, None)?;
-            let held = || record_of(id).is_some_and(|record| store::holds(&work.state, record));
-            let unknown = work.is_paused() && !held();
+            let unknown = work.is_paused() && !store::holds(&work.state, record);
             Ok((count, unknown.then_some(Problem::CatchingUp)))
         });
         let removed = removed.await?;
@@ -545,18 +548,21 @@ impl AgentGrants {
                     id: done.record_id.clone(),
                     digest: done.record_digest.clone(),
                 };
-                return Ok(Some((done.removed, Some(record))));
+                return Ok(Ok((done.removed, Some(record))));
+            }
+            if work.is_no_of_another_group(request.grant_id) {
+                return Ok(Err(Problem::LiftRequired));
             }
             // It came again while it waits. The wish keeps its date: what the person has
             // allowed since then is a new answer.
             let waits = |wish: &WishedRemoval| wish.revoke_id.as_deref() == Some(request.revoke_id);
             if work.wishes.iter().any(waits) {
-                return Ok(Some((true, None)));
+                return Ok(Ok((true, None)));
             }
             let there = work.kept(|row| row.row_key == request.row_key);
             let removed = !there.is_empty();
             if work.wish_everywhere(&request, there)? {
-                return Ok(Some((true, None)));
+                return Ok(Ok((true, None)));
             }
             let mut later = work.given_from_now_on(request.row_key);
             later.retain(|id| id != request.grant_id);
@@ -570,7 +576,7 @@ impl AgentGrants {
                     && !named.contains(&row.cancel())
             };
             if !work.kept(left).is_empty() {
-                return Ok(None);
+                return Ok(Err(Problem::StillCounts));
             }
             work.requested.push(RequestedRemoval {
                 revoke_id: request.revoke_id.to_owned(),
@@ -580,7 +586,7 @@ impl AgentGrants {
                 at_ms: now,
                 unconfirmed: None,
             });
-            Ok(Some((removed, Some(record))))
+            Ok(Ok((removed, Some(record))))
         });
         match step.await {
             Ok(done) => {
@@ -588,7 +594,7 @@ impl AgentGrants {
                 if is_about_mail(request.row_key) && !self.withdrawn_sends_ended().await {
                     return Err(Problem::SendOutstanding);
                 }
-                done.reply.ok_or(Problem::StillCounts)
+                done.reply
             }
             // No other computer has the permission through this one's group, and
             // here nothing is kept that gives the row.

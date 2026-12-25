@@ -499,6 +499,16 @@ impl Work<'_> {
         there.collect()
     }
 
+    /// Whether this is a "Don't allow" of a group that this computer isn't in now. Only a
+    /// signature ends it.
+    fn is_no_of_another_group(&self, id: &str) -> bool {
+        let there = self.in_other_groups();
+        there.iter().any(|in_effect| {
+            in_effect.denies.iter().any(|deny| deny.id == id)
+                || in_effect.unread_denies.iter().any(|unread| unread == id)
+        })
+    }
+
     /// When a permission or a "Don't allow" of the current group was signed.
     fn signed_at_ms(&self, id: &str) -> Option<u64> {
         issued_at_ms(&self.guard.record(&self.state, id, &self.env)?.container)
