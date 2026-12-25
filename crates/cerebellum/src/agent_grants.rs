@@ -361,7 +361,7 @@ impl AgentGrants {
                 });
                 Ok(state)
             });
-        Self {
+        let mut store = Self {
             machine_uuid,
             state: GrantCell::new(storage, state),
             app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
@@ -378,7 +378,9 @@ impl AgentGrants {
             revoke_drain: Default::default(),
             legacy: None,
             ended: Default::default(),
-        }
+        };
+        store.begin_removals();
+        store
     }
 
     pub fn open_durable(machine_uuid: Option<String>) -> Result<Self, AgentGrantStoreError> {
@@ -429,6 +431,7 @@ impl AgentGrants {
             self.state.clear_websites();
         }
         self.lease_clock = Some(clock);
+        self.begin_removals();
         self
     }
 
@@ -517,8 +520,8 @@ impl AgentGrants {
 
     /// Save the person's answer about an app or the whole computer. One for 30
     /// minutes that have passed on the elapsed clock grants nothing, and neither
-    /// does one without a clock to measure them. An answer from before the same
-    /// permission was removed doesn't bring it back.
+    /// does one without a clock to measure them. An answer from before this
+    /// permission or one that includes it was removed doesn't bring it back.
     pub(crate) fn upsert_app_answer(
         &self,
         row: AgentGrant,

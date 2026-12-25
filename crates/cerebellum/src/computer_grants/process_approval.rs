@@ -198,8 +198,18 @@ impl ProcessApproval {
 
     fn is_live(&self) -> bool {
         self.in_force()
+            && !self.became_terminal()
             && self.code.approved_process_alive(&(&self.process).into())
             && self.in_force()
+    }
+
+    /// Whether the app can be used as a terminal by now, for example because it
+    /// opened a console window, and the person was asked about it as an ordinary
+    /// app. The next call then asks as for a terminal. This can read the process
+    /// and the windows of the desktop, so no lock may be held.
+    fn became_terminal(&self) -> bool {
+        self.lease.is_none()
+            && super::terminal_apps::is_terminal(self.process.bundle(), self.code.as_ref())
     }
 }
 
@@ -396,20 +406,15 @@ impl ComputerGrants {
         process: &ProcessScope,
     ) -> Option<ProcessApprovalUse> {
         let scope = caller.scope.as_ref()?;
-        let state = lock(&self.state);
-        let approval = state.process_approvals.get(&(
+        let approval = Arc::clone(lock(&self.state).process_approvals.get(&(
             scope.clone(),
             caller.conversation_key.clone(),
             process.bundle.clone(),
-        ))?;
-        if caller.holder.as_ref() != Some(&approval.holder)
-            || *process != approval.process
-            || !approval.in_force()
-        {
-            return None;
-        }
-        Some(ProcessApprovalUse {
-            approval: approval.clone(),
-        })
+        ))?);
+        (caller.holder.as_ref() == Some(&approval.holder)
+            && *process == approval.process
+            && approval.in_force()
+            && !approval.became_terminal())
+        .then_some(ProcessApprovalUse { approval })
     }
 }

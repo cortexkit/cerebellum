@@ -116,11 +116,25 @@ release_env_allows() {
 # makes Git look at another folder, a replaced commit shows another tree, and a
 # program named as fsmonitor says which files changed. Git looks for its own
 # directory from the current one upwards, also through the .git file of a linked
-# worktree, and no setting changes that.
-checkout_git() {
-  local git_dir
-  git_dir=$(git rev-parse --absolute-git-dir) || return 1
+# worktree. No setting changes that, but a variable such as GIT_DIR does.
+checkout_git() (
+  unset "${!GIT_@}"
+  git_dir=$(git rev-parse --absolute-git-dir) || exit 1
   git --git-dir="$git_dir" --work-tree=. --no-replace-objects -c core.fsmonitor=false "$@"
+)
+
+# Everything in which the checkout differs from its commit, one line each. Call it
+# at the root of the checkout. Git's status alone says nothing about a file that
+# is marked in the index as not to be looked at, nor about a new one that is
+# ignored, which .git/info/exclude can do. The second only matters where Cargo or
+# the packing of the extension could take it.
+checkout_changes() {
+  local listed
+  listed=$(checkout_git ls-files -v) || return 1
+  sed '/^H /d' <<<"$listed"
+  checkout_git status --porcelain --untracked-files=all --ignore-submodules=none || return 1
+  listed=$(checkout_git status --porcelain --untracked-files=all --ignored=matching -- crates extension) || return 1
+  sed -n -e '/\/\.DS_Store$/d' -e '/^!! /p' <<<"$listed"
 }
 
 release_env_program_files_x86() {

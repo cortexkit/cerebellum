@@ -138,6 +138,23 @@ pub(crate) fn answered_after(removed: Moment, now: Moment) -> bool {
     }
 }
 
+/// Whether the answer being applied at `now` was given before this module started
+/// at `started`. One of unknown time doesn't count as that, because otherwise the
+/// person would be asked again and again.
+pub(crate) fn answered_before(started: Moment, now: Moment) -> bool {
+    let Some(answer) = APPLYING.with(Cell::get) else {
+        return false;
+    };
+    let answered = now.uptime_ms.and_then(|now| answer.placed_at(now));
+    if let (Some(answered), Some(started)) = (answered, started.uptime_ms) {
+        return answered < started;
+    }
+    match answer.time {
+        AnswerTime::Answered(at) | AnswerTime::RaisedNoEarlierThan(at) => at < started.wall_ms,
+        AnswerTime::Unknown => false,
+    }
+}
+
 /// The start and end of a 30-minute grant being written at `now_ms`, or `None`
 /// when its 30 minutes have already passed and nothing may be granted.
 ///

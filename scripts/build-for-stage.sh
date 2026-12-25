@@ -18,7 +18,7 @@ if [ "$#" -ne 1 ] || [[ "$out" != /* ]] || [ ! -d "$out" ] || [ -n "$(ls -A "$ou
   echo "usage: $0 <absolute path of an empty directory>" >&2
   exit 2
 fi
-worktree_status="$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)"
+worktree_status="$(checkout_changes)"
 if [ -n "$worktree_status" ]; then
   echo "REFUSING TO BUILD: the tree has uncommitted changes." >&2
   exit 1

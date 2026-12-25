@@ -1,6 +1,6 @@
 //! An answer that allows one call is saved nowhere, so no removal can find it.
 //! The call keeps whose it is and asks before each step whether that agent
-//! still exists, and whether the person has refused the app since.
+//! still exists, and whether the person has refused it since.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ struct Answer {
     holder: GrantHolder,
     /// Knows which agents no longer exist.
     agents: Arc<AgentGrants>,
-    /// See [`super::ComputerGrants::app_refusal`].
+    /// See [`super::ComputerGrants::refusal`].
     refused: Option<Arc<AtomicBool>>,
     /// When the person gave it, as far as that is known.
     #[cfg(takeover_timed_approval_reviewed)]

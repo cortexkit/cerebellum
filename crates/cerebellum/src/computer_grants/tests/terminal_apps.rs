@@ -442,9 +442,14 @@ const MINUTE: u64 = 60 * 1000;
 struct Changeable {
     app: &'static str,
     open: AtomicBool,
+    /// Whether it has a console window.
+    console: AtomicBool,
 }
 
 impl AppCode for Changeable {
+    fn has_console_window(&self) -> bool {
+        self.console.load(Ordering::SeqCst)
+    }
     fn identity(&self) -> Result<AppIdentity, AppIdentityUnreadable> {
         SignedByFixtureTeam.identity()
     }
@@ -489,6 +494,7 @@ impl Session {
         let code = Arc::new(Changeable {
             app,
             open: AtomicBool::new(true),
+            console: AtomicBool::new(false),
         });
         let service = CardService::new();
         Self {
@@ -580,6 +586,22 @@ async fn an_ordinary_app_approved_for_one_run_stays_approved_until_it_closes() {
     assert!(admitted.commit() && session.allowed());
     session.code.open.store(false, Ordering::SeqCst);
     assert!(!admitted.commit() && !session.allowed());
+}
+
+/// The person was asked about it as an ordinary app.
+#[tokio::test]
+async fn an_app_that_opens_a_console_window_later_asks_again_as_a_terminal() {
+    let session = Session::new(EDITOR);
+    let (admitted, _) = session.approve().await;
+    let console = &session.code.console;
+    console.store(true, Ordering::SeqCst);
+    assert!(!admitted.commit() && !session.allowed());
+
+    let (again, card) = session.approve().await;
+    assert_eq!(card["options"][0]["label"], "Use Ghostty for 30 minutes");
+    assert!(again.commit() && session.allowed());
+    session.uptime.advance_ms(30 * MINUTE);
+    assert!(!again.commit() && !session.allowed());
 }
 
 #[tokio::test]
@@ -864,6 +886,7 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
 async fn a_late_answer_that_is_saved_counts_from_when_it_was_given() {
     for (minutes_ago, left) in [(20, 10), (30, 0)] {
         let mut clocks = Clocks::new();
+        clocks.pass(minutes_ago * MINUTE);
         clocks.consent.park_limit = Duration::ZERO;
         let asked = clocks
             .grants
@@ -874,7 +897,7 @@ async fn a_late_answer_that_is_saved_counts_from_when_it_was_given() {
         };
         let answered = clocks.uptime.now_ms() - minutes_ago * MINUTE;
         // The wall clock was set back since the answer.
-        let time = AnswerTime::Answered(START + 60 * MINUTE);
+        let time = AnswerTime::Answered(START + 120 * MINUTE);
         let yes = CardEnding::Granted {
             choice_id: ALLOW_30M.into(),
         };
@@ -940,26 +963,26 @@ async fn an_answer_from_before_a_removal_does_not_bring_the_permission_back() {
     }
 }
 
+/// A yes for the whole computer includes every app, so an older one would give
+/// back a removed app, and an older one for an app a part of the removed whole.
 #[tokio::test]
-async fn a_removal_holds_back_older_answers_for_the_same_subject_only() {
+async fn a_removal_holds_back_older_answers_that_would_give_any_of_it_back() {
     const OTHER: &str = "com.example.Other";
     let app = |app: &str| GrantSubject::App(app.into());
     for (removed, kept) in [
-        (app(EDITOR), [app(OTHER), GrantSubject::WholeComputer]),
-        (GrantSubject::WholeComputer, [app(EDITOR), app(OTHER)]),
+        (app(EDITOR), vec![app(OTHER)]),
+        (GrantSubject::WholeComputer, vec![]),
     ] {
         let clocks = Clocks::new();
         let mut older = Vec::new();
-        for (need, choice, subject) in [
-            (need(EDITOR), ALLOW_30M, app(EDITOR)),
-            (need(OTHER), ALLOW_30M, app(OTHER)),
-            (
-                GrantNeed::Takeover,
-                COMPUTER_30M,
-                GrantSubject::WholeComputer,
-            ),
+        for (conversation, need, choice) in [
+            ("first", need(EDITOR), ALLOW_30M),
+            ("first", need(OTHER), ALLOW_30M),
+            // An app's card gives the whole computer, too.
+            ("second", need(EDITOR), COMPUTER_ALWAYS),
+            ("first", GrantNeed::Takeover, COMPUTER_30M),
         ] {
-            older.push((clocks.ask("first", &need).await, choice, subject));
+            older.push((clocks.ask(conversation, &need).await, choice));
         }
         let (wall, uptime) = (clocks.wall.now_ms(), clocks.uptime.now_ms());
         let store = clocks.grants.agent_grants();
@@ -969,11 +992,36 @@ async fn a_removal_holds_back_older_answers_for_the_same_subject_only() {
         store.seed_grant(newer, START).unwrap();
         clocks.pass(MINUTE);
         clocks.remove();
-        for (ask_id, choice, _) in &older {
+        for (ask_id, choice) in &older {
             clocks.apply(ask_id, choice, AnswerTime::Answered(wall), Some(uptime));
         }
         let rows: Vec<_> = clocks.rows().into_iter().map(|row| row.subject).collect();
         assert_eq!(rows, kept, "after {removed:?} was removed");
+    }
+}
+
+/// The cards are saved and what was removed isn't, so nobody knows after a restart
+/// whether the permission of such an answer was removed in between.
+#[tokio::test]
+async fn an_answer_from_before_the_start_gives_no_app_permission() {
+    use AnswerTime::{Answered, RaisedNoEarlierThan, Unknown};
+    const UPTIME: u64 = 1000 * MINUTE;
+    for (time, uptime_ms, counts) in [
+        // The elapsed clock decides, whatever the wall clock was set to.
+        (Answered(START + 1), Some(UPTIME - 1), false),
+        (Answered(START - 1), Some(UPTIME), true),
+        // The computer was started again since the answer, too.
+        (Answered(START - 1), Some(UPTIME + 2 * MINUTE), false),
+        (Answered(START - 1), None, false),
+        (Answered(START), None, true),
+        (RaisedNoEarlierThan(START - 1), None, false),
+        (Unknown, None, true),
+    ] {
+        let clocks = Clocks::new();
+        let ask_id = clocks.ask("first", &need(EDITOR)).await;
+        clocks.pass(MINUTE);
+        clocks.apply(&ask_id, ALLOW_ALWAYS, time, uptime_ms);
+        assert_eq!(!clocks.rows().is_empty(), counts, "{time:?} {uptime_ms:?}");
     }
 }
 
@@ -1208,6 +1256,35 @@ async fn dont_allow_stops_a_running_call_for_that_app_in_that_conversation_only(
             let remove = || clocks.remove();
             assert!(stopped_by(&clocks, (uses, app, conversation), remove).await);
         }
+    }
+}
+
+/// The same for the mouse and keyboard, which a yes for the whole computer gives,
+/// too: the running call ends, and the next one isn't admitted.
+#[tokio::test]
+async fn dont_allow_for_the_mouse_counts_under_a_yes_for_the_whole_computer() {
+    for (conversation, stops) in [("conversation", true), ("another", false)] {
+        let clocks = Clocks::new();
+        let older = clocks.ask("conversation", &GrantNeed::Takeover).await;
+        clocks.approve(COMPUTER_30M).await;
+        let mut consent = clocks.consent.clone();
+        consent.caller.conversation_key = conversation.into();
+        let ask = async || {
+            let cancel = CancelHandle::pending();
+            let call = clocks
+                .grants
+                .require(&GrantNeed::Takeover, &consent, &cancel);
+            tokio::time::timeout(HANG_GUARD, call).await.unwrap()
+        };
+        let running = ask().await.unwrap();
+        let time = AnswerTime::Answered(START);
+        clocks.apply(&older, DENY, time, Some(clocks.uptime.now_ms()));
+        assert_eq!(running.commit(), !stops, "{conversation}");
+        assert_eq!(ask().await.is_ok(), !stops, "{conversation}");
+        let held = clocks.grants.holds(&consent.caller, &GrantNeed::Takeover);
+        assert_eq!(held, !stops, "{conversation}");
+        assert_eq!(clocks.rows().len(), 1, "the wider yes stays");
+        assert!(clocks.grants.holds(&consent.caller, &need(EDITOR)));
     }
 }
 

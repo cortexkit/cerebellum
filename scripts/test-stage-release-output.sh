@@ -159,4 +159,39 @@ if [[ $status != 1 || $output != *'REFUSING TO BUILD: the tree has uncommitted c
   exit 1
 fi
 echo 'Stage clean tree: a new file is seen although core.worktree hides it'
+git config --unset core.worktree
+rm new-file
+
+# Status says nothing about a file with such a mark, nor about an ignored one.
+refuses_change() {
+  local wanted=$1 output status
+  shift
+  output=$("$@" 2>&1) && status=0 || status=$?
+  if [[ $status != 1 || $output != *'REFUSING TO STAGE: the tree has uncommitted changes.'*"$wanted"* ||
+        -e $scratch/home/ck-stage ]]; then
+    printf 'stage missed the change "%s" (exit %s):\n%s\n' "$wanted" "$status" "$output" >&2
+    exit 1
+  fi
+}
+for flag in skip-worktree assume-unchanged; do
+  git update-index --"$flag" .gitignore
+  printf '# hidden edit\n' >> .gitignore
+  [[ -z $(git status --porcelain) ]] || { echo "this fixture does not hide the edit ($flag)" >&2; exit 1; }
+  refuses_change ' .gitignore' stage
+  git update-index --"no-$flag" .gitignore
+  git restore -- .gitignore
+done
+mkdir crates
+printf 'new\n' > crates/build.rs
+printf 'crates/build.rs\n' >> .git/info/exclude
+[[ -z $(git status --porcelain) ]] || { echo 'this fixture does not hide the ignored file' >&2; exit 1; }
+refuses_change '!! crates/' stage
+rm -r crates
+# A variable must not send the question to another repository.
+git clone -q . "$scratch/other"
+printf 'new\n' > new-file
+refuses_change '?? new-file' env GIT_DIR="$scratch/other/.git" GIT_WORK_TREE="$scratch/other" \
+  HOME="$scratch/home" PATH="$scratch/bin:$PATH" CARGO_TARGET_DIR="$scratch/earlier" \
+  XDG_DATA_HOME="$scratch/data" bash scripts/stage.sh
+echo 'Stage clean tree: marked, ignored and redirected changes are seen'
 finished=1

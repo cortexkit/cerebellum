@@ -137,7 +137,7 @@ MAIL_EVENTS_BOUND="$(release_build --mail-events-bound)"
 # reports would name a commit that does not contain them. Refused here rather
 # than noted, because the whole point of the artifact check below is that the
 # reported rev means something.
-worktree_status="$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)"
+worktree_status="$(checkout_changes)"
 if [ -n "$worktree_status" ]; then
   echo "REFUSING TO STAGE: the tree has uncommitted changes." >&2
   echo "The staged bytes would report a commit that does not contain them." >&2

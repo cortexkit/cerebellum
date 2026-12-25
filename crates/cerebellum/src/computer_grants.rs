@@ -1359,9 +1359,10 @@ struct GrantState {
     #[cfg(takeover_timed_approval_reviewed)]
     timed_takeover: timed_takeover::Approvals,
     conversation_app_denies: HashSet<(String, String)>,
-    /// For each conversation and app that a call uses: what ends that call once
-    /// the person refuses the app there. See [`ComputerGrants::app_refusal`].
-    apps_in_use: HashMap<(String, String), Weak<AtomicBool>>,
+    /// For each conversation and app that a call uses, or no app for the mouse and
+    /// keyboard: what ends that call once the person refuses it there. See
+    /// [`ComputerGrants::refusal`].
+    in_use: HashMap<(String, Option<String>), Weak<AtomicBool>>,
     #[cfg(any(windows, test))]
     process_approvals: HashMap<
         (crate::scope_watch::ScopeKey, String, String),
@@ -1500,40 +1501,40 @@ impl ComputerGrants {
             caller.holder.as_ref()?,
             crate::agent_grants::GrantDemand::computer(need),
             |_| true,
-            self.app_refusal(caller, need),
+            self.refusal(caller, need),
         )
     }
 
-    /// What turns true when the person refuses this app in the caller's
-    /// conversation. A call can use the app under a wider yes, such as one for
-    /// the whole computer, when the person answers an older card for the app
-    /// with "Don't allow". That refusal removes no row, so the call checks this
-    /// before each step.
+    /// What turns true when the person refuses this app, or the mouse and
+    /// keyboard, in the caller's conversation. A call can use them under a wider
+    /// yes, such as one for the whole computer, when the person answers an older
+    /// card with "Don't allow". That refusal removes no row, so the call checks
+    /// this before each step.
     ///
     /// It is a flag, not a question to the grants, because the check also runs
     /// where their lock is held and at a launch's last step, which can't wait.
-    fn app_refusal(&self, caller: &GrantCaller, need: &GrantNeed) -> Option<Arc<AtomicBool>> {
-        let GrantNeed::App {
-            bundle_identity, ..
-        } = need
-        else {
-            return None;
-        };
+    fn refusal(&self, caller: &GrantCaller, need: &GrantNeed) -> Option<Arc<AtomicBool>> {
         if caller.conversation_key.is_empty() {
             return None;
         }
-        let key = (caller.conversation_key.clone(), bundle_identity.clone());
         let mut state = lock(&self.state);
-        if state.conversation_app_denies.contains(&key) {
+        if state.refuses(caller, need) {
             return Some(Arc::new(AtomicBool::new(true)));
         }
-        state.apps_in_use.retain(|_, app| app.strong_count() > 0);
-        if let Some(app) = state.apps_in_use.get(&key).and_then(Weak::upgrade) {
-            return Some(app);
+        let app = match need {
+            GrantNeed::App {
+                bundle_identity, ..
+            } => Some(bundle_identity.clone()),
+            GrantNeed::Takeover => None,
+        };
+        let key = (caller.conversation_key.clone(), app);
+        state.in_use.retain(|_, used| used.strong_count() > 0);
+        if let Some(used) = state.in_use.get(&key).and_then(Weak::upgrade) {
+            return Some(used);
         }
-        let app = Arc::new(AtomicBool::new(false));
-        state.apps_in_use.insert(key, Arc::downgrade(&app));
-        Some(app)
+        let used = Arc::new(AtomicBool::new(false));
+        state.in_use.insert(key, Arc::downgrade(&used));
+        Some(used)
     }
 
     pub fn store_error(&self) -> Option<GrantStoreError> {
@@ -1624,18 +1625,10 @@ impl ComputerGrants {
     }
 
     fn standing(&self, caller: &GrantCaller, need: &GrantNeed, unattended: bool) -> Standing {
-        if let GrantNeed::App {
-            bundle_identity, ..
-        } = need
-        {
-            let key = (caller.conversation_key.clone(), bundle_identity.clone());
-            // A deny given in this conversation holds even over an older
-            // standing answer: the person said no to this conversation.
-            if !caller.conversation_key.is_empty()
-                && lock(&self.state).conversation_app_denies.contains(&key)
-            {
-                return Standing::Denied;
-            }
+        // A deny given in this conversation holds even over an older standing
+        // answer: the person said no to this conversation.
+        if lock(&self.state).refuses(caller, need) {
+            return Standing::Denied;
         }
         #[cfg(any(windows, test))]
         match process_approval::read(need) {
@@ -1659,7 +1652,7 @@ impl ComputerGrants {
                     holder,
                     crate::agent_grants::GrantDemand::computer(need),
                     |row| !unattended || !row.setting_issued(),
-                    self.app_refusal(caller, need),
+                    self.refusal(caller, need),
                 )
             })
         {
@@ -1721,9 +1714,6 @@ impl ComputerGrants {
             // person trusts the agent inside one application; it says nothing
             // about handing over the pointer they are using.
             GrantNeed::Takeover => {
-                if state.takeover_denies.contains(&caller.conversation_key) {
-                    return Standing::Denied;
-                }
                 match state
                     .open_by_subject
                     .get(&(subject.clone(), false))
@@ -2032,7 +2022,7 @@ impl ComputerGrants {
                 }
                 let holder = caller.holder.clone();
                 let once = holder.map(|holder| {
-                    let refused = self.app_refusal(caller, need);
+                    let refused = self.refusal(caller, need);
                     once::OnceUse::new(
                         holder,
                         &self.agent_grants,
@@ -2868,8 +2858,8 @@ impl ComputerGrants {
     }
 
     /// A refusal suppresses repeated questions in this conversation, without
-    /// changing the holder's independently revocable grants. A call that uses the
-    /// refused app in this conversation ends as if its grant had been removed.
+    /// changing the holder's independently revocable grants. A call that uses what
+    /// was refused in this conversation ends as if its grant had been removed.
     fn remember_deny(&self, subject: &Subject) {
         let mut state = lock(&self.state);
         match subject {
@@ -2878,20 +2868,16 @@ impl ComputerGrants {
                 conversation_key,
                 process,
                 ..
-            } => refuse_app(&mut state, conversation_key, process.bundle()),
+            } => state.refuse_app(conversation_key, process.bundle()),
             Subject::App {
                 conversation_key,
                 bundle_identity,
-            } => refuse_app(&mut state, conversation_key, bundle_identity),
-            Subject::Takeover { conversation_key } => {
-                state.takeover_denies.insert(conversation_key.clone());
-            }
+            } => state.refuse_app(conversation_key, bundle_identity),
+            Subject::Takeover { conversation_key } => state.refuse_takeover(conversation_key),
             #[cfg(takeover_timed_approval_reviewed)]
             Subject::TimedTakeover {
                 conversation_key, ..
-            } => {
-                state.takeover_denies.insert(conversation_key.clone());
-            }
+            } => state.refuse_takeover(conversation_key),
             Subject::Login { .. } => {}
         }
         drop(state);
@@ -3005,23 +2991,51 @@ impl ComputerGrants {
     }
 }
 
-/// Refuse the app for the conversation and end what uses it there now.
-fn refuse_app(state: &mut GrantState, conversation: &str, app: &str) {
-    let key = (conversation.to_owned(), app.to_owned());
-    if let Some(in_use) = state.apps_in_use.remove(&key).and_then(|app| app.upgrade()) {
-        in_use.store(true, Ordering::Release);
-    }
-    #[cfg(any(windows, test))]
-    state
-        .process_approvals
-        .retain(|(_, conversation, app), approval| {
-            let refused = *conversation == key.0 && *app == key.1;
-            if refused {
-                approval.revoke();
+impl GrantState {
+    /// Whether the person refused this in the caller's conversation.
+    fn refuses(&self, caller: &GrantCaller, need: &GrantNeed) -> bool {
+        let conversation = &caller.conversation_key;
+        match need {
+            GrantNeed::App {
+                bundle_identity, ..
+            } => {
+                !conversation.is_empty()
+                    && self
+                        .conversation_app_denies
+                        .contains(&(conversation.clone(), bundle_identity.clone()))
             }
-            !refused
-        });
-    state.conversation_app_denies.insert(key);
+            GrantNeed::Takeover => self.takeover_denies.contains(conversation),
+        }
+    }
+
+    /// Refuse the app for the conversation and end what uses it there now.
+    fn refuse_app(&mut self, conversation: &str, app: &str) {
+        self.end_uses(conversation, Some(app));
+        #[cfg(any(windows, test))]
+        self.process_approvals
+            .retain(|(_, of, approved), approval| {
+                let refused = of == conversation && approved == app;
+                if refused {
+                    approval.revoke();
+                }
+                !refused
+            });
+        self.conversation_app_denies
+            .insert((conversation.to_owned(), app.to_owned()));
+    }
+
+    /// The same for the mouse and keyboard.
+    fn refuse_takeover(&mut self, conversation: &str) {
+        self.end_uses(conversation, None);
+        self.takeover_denies.insert(conversation.to_owned());
+    }
+
+    fn end_uses(&mut self, conversation: &str, app: Option<&str>) {
+        let key = (conversation.to_owned(), app.map(str::to_owned));
+        if let Some(used) = self.in_use.remove(&key).and_then(|used| used.upgrade()) {
+            used.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// Subscribe before awaiting so a competing holder or drain can finish first.

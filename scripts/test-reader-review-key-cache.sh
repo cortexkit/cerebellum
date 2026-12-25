@@ -500,6 +500,14 @@ expect_tree() {
   fi
 }
 expect_tree clean 'a committed tree'
+# No review key covers this file, so only `tree=dirty` in the program can show it.
+host_source=crates/cerebellum-native-host/src/main.rs
+git update-index --skip-worktree "$host_source"
+printf '\n// hidden edit\n' >> "$host_source"
+expect_hidden_from_status 'skip-worktree'
+expect_tree dirty 'an edit that a mark in the index hides'
+git update-index --no-skip-worktree "$host_source"
+git restore -- "$host_source"
 printf '#!/bin/sh\nprintf "token\\0"\n' > "$scratch/no-change"
 chmod +x "$scratch/no-change"
 git config core.fsmonitor "$scratch/no-change"

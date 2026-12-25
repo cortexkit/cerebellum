@@ -147,8 +147,9 @@ struct GrantUseState {
     demand: GrantDemand,
     issuance: Option<Arc<super::WebsiteDeadline>>,
     permanent: Option<Arc<()>>,
-    /// Turns true when the person refuses the app in the conversation that uses
-    /// it. The row may be a wider yes, which stands for other apps.
+    /// Turns true when the person refuses the app, or the mouse and keyboard, in
+    /// the conversation that uses them. The row may be a wider yes, which stands
+    /// for everything else.
     refused: Option<Arc<AtomicBool>>,
 }
 
@@ -412,7 +413,7 @@ impl GrantUse {
     }
 
     /// Whether every proved row is still unexpired by its store's clocks, its
-    /// agent still exists and the person hasn't refused its app since. The last
+    /// agent still exists and the person hasn't refused it since. The last
     /// grant check before a launch's irreversible step.
     pub(crate) fn proven_rows_unexpired(uses: &[GrantUse], proven: &[LaunchRowProof]) -> bool {
         uses.len() == proven.len()
@@ -460,6 +461,7 @@ impl AgentGrants {
 
     pub fn with_clock(mut self, clock: Arc<dyn WallClock>) -> Self {
         self.clock = clock;
+        self.begin_removals();
         self
     }
 

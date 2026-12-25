@@ -88,13 +88,17 @@ impl GrantCell {
         self.storage.pending_health()
     }
 
-    /// End every temporary website permission. The caller owns the whole
-    /// store, so no launch or other writer can be running.
-    pub(super) fn clear_websites(&mut self) {
+    /// The state without a lock. The caller owns the whole store, so no launch or
+    /// other writer can be running.
+    pub(super) fn get_mut(&mut self) -> &mut GrantState {
         self.state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .websites = WebsiteLeases::default();
+    }
+
+    /// End every temporary website permission.
+    pub(super) fn clear_websites(&mut self) {
+        self.get_mut().websites = WebsiteLeases::default();
     }
 
     /// The publication count that goes with `_state`, which the caller has

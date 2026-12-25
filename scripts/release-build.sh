@@ -575,7 +575,7 @@ if [[ $'\n'$cargo_version$'\n' != *$'\n'"release: $REVIEWED_RUST_VERSION"$'\n'* 
   exit 1
 fi
 
-worktree_status=$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)
+worktree_status=$(checkout_changes)
 if [[ -n $worktree_status ]]; then
   echo 'error: release builds require a clean Git worktree.' >&2
   exit 1
