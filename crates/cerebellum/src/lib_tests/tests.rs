@@ -4237,7 +4237,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert!(declarations.remove("callosum").is_some());
         assert!(declarations.is_empty());
         // The pins predate the permissions that count on several computers: the
-        // role that Connected Devices looks for, one capability and three
+        // role that Connected Devices looks for, one capability and four
         // operations.
         assert_eq!(
             fields.remove("role_declarations"),
@@ -4326,7 +4326,8 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                     !matches!(
                         op["name"].as_str(),
                         Some(
-                            "fleet.record_deliver"
+                            "permissions.record"
+                                | "fleet.record_deliver"
                                 | "fleet.records_held"
                                 | "fleet.records_caught_up"
                         )
@@ -4396,7 +4397,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 6 + mail_rules);
         assert_eq!(removed_tools, 1);
         assert_eq!(removed_detect, 1);
-        assert_eq!(removed_shared, 3);
+        assert_eq!(removed_shared, 4);
         assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
         let manifest = {

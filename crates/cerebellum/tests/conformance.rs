@@ -990,6 +990,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         "browser.revoke_access",
         "permissions.list",
         "permissions.revoke",
+        "permissions.record",
         "fleet.record_deliver",
         "fleet.records_held",
         "fleet.records_caught_up",

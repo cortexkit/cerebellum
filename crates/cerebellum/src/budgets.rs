@@ -950,6 +950,12 @@ budget!(
     crate::permissions::REVOKE,
     [("store", SHARED_STORE_MS, 1)]
 );
+// It changes nothing, but it can be the first look at the records after a start.
+budget!(
+    MANAGEMENT_PERMISSIONS_RECORD,
+    crate::permissions::RECORD,
+    [("store", SHARED_STORE_MS, 1)]
+);
 // The key book is read once more when the record names another group.
 budget!(
     MANAGEMENT_SHARED_RECORD_DELIVER,
@@ -1050,7 +1056,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 27] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 28] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1071,6 +1077,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 27] = [
     MANAGEMENT_REVOKE_ACCESS,
     MANAGEMENT_PERMISSIONS_LIST,
     MANAGEMENT_PERMISSIONS_REVOKE,
+    MANAGEMENT_PERMISSIONS_RECORD,
     MANAGEMENT_SHARED_RECORD_DELIVER,
     MANAGEMENT_SHARED_RECORDS_HELD,
     MANAGEMENT_SHARED_RECORDS_CAUGHT_UP,
@@ -1240,7 +1247,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 27] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 28] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1281,6 +1288,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 27] = [
     management_limits(MANAGEMENT_REVOKE_ACCESS, BROWSER_QUEUE_WAIT_LIMIT_MS, 0),
     management_limits(MANAGEMENT_PERMISSIONS_LIST, 0, 0),
     management_limits(MANAGEMENT_PERMISSIONS_REVOKE, 0, 0),
+    management_limits(MANAGEMENT_PERMISSIONS_RECORD, 0, 0),
     management_limits(MANAGEMENT_SHARED_RECORD_DELIVER, 0, 0),
     management_limits(MANAGEMENT_SHARED_RECORDS_HELD, 0, 0),
     management_limits(MANAGEMENT_SHARED_RECORDS_CAUGHT_UP, 0, 0),
@@ -1640,6 +1648,7 @@ mod tests {
             (MANAGEMENT_DETECT_BROWSER, 10_000),
             (MANAGEMENT_PERMISSIONS_LIST, STORE_MS + RESOLUTION_LIMIT_MS),
             (MANAGEMENT_PERMISSIONS_REVOKE, SHARED_STORE_MS),
+            (MANAGEMENT_PERMISSIONS_RECORD, SHARED_STORE_MS),
             (
                 MANAGEMENT_SHARED_RECORD_DELIVER,
                 2 * (SHARED_KEY_BOOK_MS + SHARED_STORE_MS),
@@ -1878,6 +1887,7 @@ mod tests {
             (management::DETECT_BROWSER, 0, 0),
             (crate::permissions::LIST, 0, 0),
             (crate::permissions::REVOKE, 0, 0),
+            (crate::permissions::RECORD, 0, 0),
             (crate::fleet_permissions::operations::DELIVER, 0, 0),
             (crate::fleet_permissions::operations::HELD, 0, 0),
             (crate::fleet_permissions::operations::CAUGHT_UP, 0, 0),

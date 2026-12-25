@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 
 use crate::agent_grants::shared_rows::{self, SharedRow};
@@ -19,6 +20,9 @@ use crate::{AcceptedBindFacts, Frame, ModuleError, Planes};
 pub(crate) const CAPABILITY: &str = "permissions/v1";
 pub(crate) const LIST: &str = "permissions.list";
 pub(crate) const REVOKE: &str = "permissions.revoke";
+/// Hands the signed record behind a listed row to Approvals, so that the person's
+/// device can sign the same permission anew.
+pub(crate) const RECORD: &str = "permissions.record";
 /// The operation name the daemon sees when the person must pass the device
 /// check before a "Don't allow" rule is removed. Approvals uses the same name
 /// for this check. It must never appear in the manifest's
@@ -40,7 +44,7 @@ pub(crate) enum RevokeOutcome {
 }
 
 pub(crate) fn is_operation(method: &str) -> bool {
-    matches!(method, LIST | REVOKE)
+    matches!(method, LIST | REVOKE | RECORD)
 }
 
 pub(crate) fn bind_admitted(
@@ -65,7 +69,7 @@ pub(crate) fn refused_method(frame: &Frame, facts: &AcceptedBindFacts) -> Option
     // Processing pending consent answers can mint grants before an operation's
     // handler runs. Reject unrelated names before that processing or any other
     // handler's grant lookup, even if the handler would eventually refuse.
-    // Anything that isn't plainly one of the two operations is refused,
+    // Anything that isn't plainly one of the three operations is refused,
     // including a body that doesn't parse or names no method, so a request
     // shape this check doesn't recognise can't slip past it.
     let request: Option<Value> = serde_json::from_slice(&frame.body).ok();
@@ -156,6 +160,28 @@ pub(crate) async fn handle(
     };
     let result = if method == LIST {
         list(planes, value).await
+    } else if method == RECORD {
+        let id = value.expect("record requires an id");
+        match planes.management.agent_grants().shared_record(id) {
+            Ok(Some(container)) => Ok(json!({
+                "container_b64url": URL_SAFE_NO_PAD.encode(container),
+                // The record names the browser only by an id.
+                "subject_names": {"browser": "the Fonso's own browser"},
+            })),
+            Ok(None) => {
+                return crate::send_route_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    "not_found",
+                    "No permission with this id counts on several computers. Read the list of permissions again.",
+                )
+                .await
+            }
+            Err(problem) => Err(StoreError::Shared(problem)),
+        }
     } else {
         let id = value.expect("revoke requires an id");
         // Only Approvals (reserved:cingulate, checked above) reaches this

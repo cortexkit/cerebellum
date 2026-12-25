@@ -864,6 +864,7 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("fleet.records_caught_up", "principal_denied"),
         ("permissions.list", "permissions_operator_required"),
         ("permissions.revoke", "permissions_operator_required"),
+        ("permissions.record", "permissions_operator_required"),
         (
             cortexkit_role_tool_display::DISPLAY_READ,
             cortexkit_role_tool_display::DISPLAY_READ_DENIED,

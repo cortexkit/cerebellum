@@ -148,6 +148,24 @@ async fn invalid(
 }
 
 impl AgentGrants {
+    /// The signed record behind the listed row with this id, byte for byte as it
+    /// came, also long after its delivery time. `None` for a row that has none.
+    pub(crate) fn shared_record(&self, row_id: &str) -> Result<Option<Vec<u8>>, Problem> {
+        let rows = self.shared_rows();
+        let Some(row) = rows.iter().find(|row| row.id() == row_id) else {
+            return Ok(None);
+        };
+        let (record, _) = self.fleet_step(Keys::Without, |work| {
+            let id = &row.record().grant_id;
+            Ok(work.guard.record(&work.state, id, &work.env))
+        })?;
+        // A record that nobody has checked is only somebody's claim. It has no
+        // row, and it isn't handed out as one that the person signed either.
+        Ok(record
+            .filter(|record| record.proven && record.digest == row.record().record_digest)
+            .map(|record| record.container))
+    }
+
     pub(super) async fn deliver_shared(&self, container: &str) -> Result<Value, Problem> {
         let Ok(container) = URL_SAFE_NO_PAD.decode(container) else {
             // The same text can never be read, so it needn't come again.

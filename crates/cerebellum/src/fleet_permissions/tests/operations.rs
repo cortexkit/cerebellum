@@ -290,6 +290,91 @@ async fn the_permissions_page_lists_a_shared_row_and_removes_it() {
 }
 
 #[tokio::test]
+async fn approvals_gets_the_signed_record_of_a_shared_row_as_it_came() {
+    use crate::agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+    use crate::permissions::RECORD;
+    let mut desk = Desk::ready().await;
+    let container = permission(1);
+    desk.deliver(&container).await.unwrap();
+    let local = desk
+        .grants
+        .upsert(
+            AgentGrant {
+                id: String::new(),
+                holder: cedar(),
+                subject: GrantSubject::Domain("example.org".into()),
+                browser_target: Some(BrowserTarget::AgentProfile),
+                machine_uuid: "machine".into(),
+                granted_at_ms: NOW,
+                expires_at_ms: None,
+                card_ref: Some("card".into()),
+                max_level: COMPOSE,
+                hazards: Vec::new(),
+                team_id: None,
+                designated_requirement: None,
+            },
+            NOW,
+        )
+        .unwrap();
+    // Its delivery time ended long ago, and there is nobody to ask for keys.
+    desk.clock.advance_ms(30 * DAY);
+    desk.devices.go_silent();
+    desk.restart();
+    let planes = planes(&desk);
+    let row = format!("fleet:{}:0", id(1));
+    let ask = |module: &str, id: &str| call(&planes, route(module), RECORD, json!({"id": id}));
+    assert_eq!(
+        ask("cingulate", &row).await,
+        (
+            FrameType::Response,
+            json!({
+                "container_b64url": URL_SAFE_NO_PAD.encode(&container),
+                "subject_names": {"browser": "the Fonso's own browser"},
+            })
+        )
+    );
+    for unknown in [local, id(1), format!("fleet:{}:1", id(1))] {
+        let (kind, reply) = ask("cingulate", &unknown).await;
+        assert_eq!(
+            (kind, &reply["code"]),
+            (FrameType::Error, &json!("not_found")),
+            "{unknown}"
+        );
+    }
+    for module in ["prefrontal", "plexus"] {
+        let (kind, reply) = ask(module, &row).await;
+        assert_eq!(kind, FrameType::Error);
+        assert_eq!(reply["code"], "permissions_operator_required", "{module}");
+    }
+    // The removal is signed, too, and its signature needs the keys.
+    desk.devices.say(|_| {});
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert_eq!(ask("cingulate", &row).await.1["code"], "not_found");
+}
+
+/// Approvals knows one reason for a row that waits: it needs the person's check
+/// again. None of these records waits for that, so none is listed. What an
+/// unchecked one says is only the claim of whoever sent it.
+#[tokio::test]
+async fn a_record_that_doesnt_count_yet_is_neither_listed_nor_handed_out() {
+    let desk = Desk::ready().await;
+    let planes = planes(&desk);
+    let mut ahead = Permission::new(1, vec![site(CEDAR, EXAMPLE, "browse")]);
+    ahead.issued_at_ms = NOW + 10 * 60 * 1_000;
+    desk.deliver(&ahead.sign()).await.unwrap();
+    desk.devices.go_silent();
+    desk.deliver(&permission(2)).await.unwrap();
+    let approvals = || route("cingulate");
+    let listed = call(&planes, approvals(), crate::permissions::LIST, json!({})).await;
+    assert_eq!(listed, (FrameType::Response, json!({"grants": []})));
+    for number in [1, 2] {
+        let row = json!({"id": format!("fleet:{}:0", id(number))});
+        let (_, reply) = call(&planes, approvals(), crate::permissions::RECORD, row).await;
+        assert_eq!(reply["code"], "not_found", "{number}");
+    }
+}
+
+#[tokio::test]
 async fn a_list_says_when_shared_permissions_couldnt_be_read() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
