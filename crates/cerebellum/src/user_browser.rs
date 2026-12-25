@@ -1971,7 +1971,7 @@ fn collect_frames(
             remote_ip_address: mapping
                 .filter(|mapping| reason.is_none() && mapping.document_id.is_some())
                 .and_then(|mapping| mapping.remote_ip_address.as_deref())
-                .and_then(|address| address.parse().ok()),
+                .and_then(crate::browser::document_network::peer_address),
             private_origin_seen: false,
         },
         navigation_revision: 0,

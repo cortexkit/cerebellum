@@ -55,11 +55,16 @@ fn connected_private_document_refuses_snapshot_and_click_without_site_grant() {
     for address in [
         "192.168.1.1",
         "127.0.0.1",
-        "::1",
-        "::ffff:192.168.1.1",
+        // Chrome writes an IPv6 address in brackets.
+        "[::1]",
+        "[::ffff:192.168.1.1]",
         "100.64.0.1",
         "169.254.1.2",
-        "fd00::1",
+        "[fd00::1]",
+        "[fe80::1]",
+        "::1",
+        "[64:ff9b::c0a8:101]",
+        "an address of a new kind",
         "0.0.0.0",
         "224.0.0.1",
         "192.0.2.1",
@@ -118,13 +123,20 @@ fn store_with_site_grant() -> GrantStore {
 
 #[test]
 fn connected_public_document_keeps_the_public_baseline() {
-    let mut driver = attached_driver(document_frames(1, "public", Some("93.184.216.34")));
-    let document = driver
-        .committed_document_with_clock("route-own", 100, &mut FakeClock::new())
-        .unwrap();
-    assert!(authorize_snapshot(&baseline(), &document)
-        .unwrap()
-        .is_public_web_baseline());
+    // The last one is an IPv4 site in a network that translates it.
+    for address in ["93.184.216.34", "[2606:4700::1111]", "[64:ff9b::5db8:d822]"] {
+        let mut driver = attached_driver(document_frames(1, "public", Some(address)));
+        let document = driver
+            .committed_document_with_clock("route-own", 100, &mut FakeClock::new())
+            .unwrap();
+        assert!(document.network.remote_ip_address.is_some(), "{address}");
+        assert!(
+            authorize_snapshot(&baseline(), &document)
+                .unwrap()
+                .is_public_web_baseline(),
+            "{address}"
+        );
+    }
 }
 
 #[test]
@@ -544,6 +556,7 @@ fn only_embedded_pages_of_the_local_network_are_counted() {
     assert_eq!(seen(vec![response("child", "ad", public)]), 0);
     assert_eq!(seen(vec![response("child", "ad", None)]), 0);
     assert!(seen(vec![response("child", "ad", Some("192.168.1.1"))]) > 0);
+    assert!(seen(vec![response("child", "ad", Some("[fd00::1]"))]) > 0);
     assert!(seen(vec![named("child", "http://wiki.corp/", public)]) > 0);
     assert!(seen(vec![named("child", "http://router.lan/", None)]) > 0);
     assert_eq!(seen(vec![named("child", "http://8.8.8.8/", public)]), 0);

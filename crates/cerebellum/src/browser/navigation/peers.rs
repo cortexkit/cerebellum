@@ -1,5 +1,7 @@
 use super::*;
-use crate::browser::document_network::{address_is_public, frame_site, DocumentNetwork};
+use crate::browser::document_network::{
+    address_is_public, frame_site, peer_address, DocumentNetwork,
+};
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     /// How often an embedded page of the local network has loaded in this tab. A page can
@@ -70,7 +72,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let address = response
             .get("remoteIPAddress")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
+            .and_then(peer_address);
         let origin = response
             .get("url")
             .and_then(Value::as_str)
