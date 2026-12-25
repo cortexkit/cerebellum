@@ -38,6 +38,7 @@ use crate::computer_grants::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::computer_grants::{AppIdentity, AppIdentityUnreadable};
+use crate::fleet_permissions::Enclosed;
 use crate::launch_recovery::{ClearFailure, ClearPreview, LaunchRecoveryRegistry};
 #[cfg(any(not(windows), test))]
 use crate::profile::RebindReport;
@@ -889,6 +890,10 @@ pub enum BrowserGrantSettlement {
     NotGranted,
     /// An answer naming no option the card offered. It grants nothing.
     UnrecognizedAnswer,
+    /// The person chose a granting option, and since the card was filed they removed a
+    /// permission for one of its sites. The removal is the newer word, so it grants
+    /// nothing.
+    RemovedSince,
     /// A granting option was chosen and its grant could not be recorded;
     /// `reason` says why.
     NotRecorded { reason: &'static str },
@@ -1932,7 +1937,13 @@ impl ManagementPlane {
             return Ok(BrowserGrantSettlement::NotGranted);
         }
         if !matches!(ending, Some(Ending::Granted { .. })) {
-            return Ok(BrowserGrantSettlement::UnrecognizedAnswer);
+            let enclosed = answer
+                .as_ref()
+                .and_then(|answer| answer.record.enclosed.as_ref());
+            return Ok(match enclosed {
+                Some(Enclosed::RemovedSince) => BrowserGrantSettlement::RemovedSince,
+                _ => BrowserGrantSettlement::UnrecognizedAnswer,
+            });
         }
         let Some(choice) = pending
             .choices

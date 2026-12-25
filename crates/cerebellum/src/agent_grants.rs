@@ -710,8 +710,11 @@ impl AgentGrants {
         let mut retained = Vec::new();
         for row in std::mem::take(&mut next.grants) {
             // A temporary website row can be withdrawn while its elapsed
-            // lease lasts, whatever the wall clock says.
-            let revocable = if self.temporary_here(&row) {
+            // lease lasts, whatever the wall clock says. One that counts in the place
+            // of a signed permission goes only together with that one.
+            let revocable = if current.websites.is_stand_in(&row) {
+                false
+            } else if self.temporary_here(&row) {
                 // Exact withdrawal also removes the expired predecessor.
                 // Publication checks the exact row under this same lock, so
                 // a pending answer cannot reuse the revoked identity.

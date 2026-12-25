@@ -247,6 +247,7 @@ impl ConsentDrain {
                     })?;
                     if !card.kind.single_use() && !adapter.has_pending(card) {
                         // A signed permission needs nothing from before a restart.
+                        crate::browser_consent::note_enclosed(desk, record);
                         return Ok(match record.enclosed {
                             Some(Enclosed::InForce(_)) => Apply::Applied,
                             _ => Apply::NoRecord,

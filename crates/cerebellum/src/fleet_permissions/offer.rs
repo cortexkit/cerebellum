@@ -14,8 +14,8 @@ use cingulate_grant::{GrantPayload, RecordFacts};
 use cortexkit_fleet_guard::{Class, Draft};
 use serde_json::{json, Value};
 
-use super::operations::is_permission;
-use super::rules::{WebsiteChoice, BROWSER, BROWSER_NAME};
+use super::operations::{is_permission, Taken};
+use super::rules::{sites_of, WebsiteChoice, BROWSER, BROWSER_NAME};
 use super::store::is_computer_id;
 use super::*;
 use crate::agent_grants::AgentGrant;
@@ -32,6 +32,8 @@ pub(super) enum TakenIn {
     /// It's saved under this id and counts, unless something pauses it.
     Saved(String),
     Later,
+    /// The person has removed it meanwhile, or something that it's a part of.
+    Removed,
     Refused,
 }
 
@@ -41,10 +43,14 @@ pub(crate) enum Enclosed {
     /// It counts, and these are its rows.
     InForce(Vec<AgentGrant>),
     /// It's the right one, but it can't count yet, and a call waits. The person has
-    /// allowed that call's action, so the choice counts for 30 minutes here.
-    ThirtyMinutes,
+    /// allowed that call's action, so the choice counts for 30 minutes here, in the place
+    /// of this permission.
+    ThirtyMinutes(Arc<SignedPermission>),
     /// The same, but nothing waits. Connected Devices brings the permission again.
     Later,
+    /// The person removed a permission for one of the sites after the card was filed. That
+    /// takes away what was given before it, and a permission is as old as its card.
+    RemovedSince,
     /// It says something else than the choice, or it can never count here.
     Refused,
 }
@@ -148,12 +154,8 @@ impl AgentGrants {
         let mut pointless = BTreeMap::new();
         let rows = self.shared_rows().into_iter().chain(self.waiting_rows());
         for row in rows {
-            let terms = row.terms();
             // A record is replaced as a whole, also what it allows another Fonso.
-            let covered = row.agent_id() == choice.agent_id
-                && choice.sites.contains(&terms.subject)
-                && choice.severity.covers(terms.browser_severity())
-                && terms.hazards.iter().all(|one| choice.hazards.contains(one));
+            let covered = choice.covers(row.terms());
             *pointless
                 .entry(row.record().grant_id.clone())
                 .or_insert(true) &= covered;
@@ -173,7 +175,8 @@ impl AgentGrants {
         let is_said_by = |payload: &_| choice.is_some_and(|choice| choice.is_said_by(payload));
         let id = match self.take_in_choice(containers, is_said_by).await {
             TakenIn::Saved(id) => id,
-            TakenIn::Later => return Enclosed::later(waits),
+            TakenIn::Later => return Enclosed::later(containers, waits),
+            TakenIn::Removed => return Enclosed::RemovedSince,
             TakenIn::Refused => return Enclosed::Refused,
         };
         let mut rows = self.shared_rows();
@@ -182,7 +185,7 @@ impl AgentGrants {
         // looked at, except one that this very answer wrote for the call that waits.
         // A shared one can't be told from an old one there.
         if rows.is_empty() || (waits && !self.revoke_drain.ready()) {
-            return Enclosed::later(waits);
+            return Enclosed::later(containers, waits);
         }
         Enclosed::InForce(rows.iter().map(|row| row.terms().clone()).collect())
     }
@@ -201,8 +204,9 @@ impl AgentGrants {
             return TakenIn::Refused;
         };
         match self.take_in_shared(&container).await {
-            Ok(true) => TakenIn::Saved(id),
-            Ok(false) => TakenIn::Refused,
+            Ok(Taken::CanCount) => TakenIn::Saved(id),
+            Ok(Taken::Removed) => TakenIn::Removed,
+            Ok(Taken::Never) => TakenIn::Refused,
             Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => TakenIn::Refused,
             Err(_) => TakenIn::Later,
         }
@@ -216,21 +220,41 @@ pub(super) fn chosen(records: BTreeMap<String, bool>) -> Vec<String> {
 }
 
 impl Enclosed {
-    fn later(waits: bool) -> Self {
-        if waits {
-            Self::ThirtyMinutes
-        } else {
-            Self::Later
+    /// For containers that were found to be the choice.
+    fn later(containers: &[Value], waits: bool) -> Self {
+        if !waits {
+            return Self::Later;
         }
+        let signed = containers.first().and_then(read);
+        signed.map_or(Self::Refused, |signed| {
+            Self::ThirtyMinutes(Arc::new(SignedPermission {
+                grant_id: signed.id,
+                fleet_id: signed.fleet_id,
+                rows: sites_of(&signed.payload),
+                container: signed.container,
+            }))
+        })
     }
 }
 
-/// The id and the container if the permission in it is exactly the choice. Nobody has
-/// checked the signature yet.
+/// A permission as it stands in its container. Nobody has checked the signature yet.
+struct Read {
+    id: String,
+    fleet_id: String,
+    payload: GrantPayload,
+    container: Vec<u8>,
+}
+
+/// The id and the container if the permission in it is exactly the choice.
 fn said_by(
     enclosed: &Value,
     is_choice: impl Fn(&GrantPayload) -> bool,
 ) -> Option<(String, Vec<u8>)> {
+    let read = read(enclosed)?;
+    is_choice(&read.payload).then_some((read.id, read.container))
+}
+
+fn read(enclosed: &Value) -> Option<Read> {
     let container = URL_SAFE_NO_PAD
         .decode(enclosed["container_b64url"].as_str()?)
         .ok()?;
@@ -249,5 +273,10 @@ fn said_by(
     };
     let payload = URL_SAFE_NO_PAD.decode(read["payload"].as_str()?).ok()?;
     let payload = GrantPayload::decode(&payload, facts).ok()?;
-    is_choice(&payload).then(|| (id.to_owned(), container))
+    Some(Read {
+        id: id.to_owned(),
+        fleet_id: record["fleet_id"].as_str()?.to_owned(),
+        payload,
+        container,
+    })
 }

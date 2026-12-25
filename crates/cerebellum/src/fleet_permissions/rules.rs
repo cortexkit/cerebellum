@@ -22,7 +22,7 @@ use cortexkit_fleet_guard::{Grant, InEffect, Review, Rules};
 use super::levels::{definition, definition_of, Definition};
 use super::mail::{self, MailRow};
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow, SharedTerms};
-use crate::agent_grants::GrantSubject;
+use crate::agent_grants::{AgentGrant, GrantSubject};
 use crate::authorization::{HazardClass, Severity};
 use crate::browser_standing_grants::{domain_scope, origin_is_public, MAX_ALL_SITES_LEVEL};
 use crate::classification::canonical_grant_origin;
@@ -304,6 +304,15 @@ impl WebsiteChoice {
             .collect()
     }
 
+    /// Whether this row allows its Fonso nothing more than the choice does: it's for one of
+    /// the same sites, with the same or a lower level.
+    pub(super) fn covers(&self, row: &AgentGrant) -> bool {
+        row.holder.agent_id() == self.agent_id
+            && self.sites.contains(&row.subject)
+            && self.severity.covers(row.browser_severity())
+            && row.hazards.iter().all(|one| self.hazards.contains(one))
+    }
+
     /// Whether a signed permission says exactly this and nothing else.
     pub(super) fn is_said_by(&self, payload: &GrantPayload) -> bool {
         let Some(level) = definition_of(self.severity, &self.hazards) else {
@@ -328,6 +337,17 @@ impl WebsiteChoice {
             && said.len() == self.sites.len()
             && self.sites.iter().all(|site| said.contains(site))
     }
+}
+
+/// What each row of a signed permission allows, and the row's key. Only for one that is a
+/// choice about websites.
+pub(super) fn sites_of(payload: &GrantPayload) -> Vec<(GrantSubject, String)> {
+    let rows = payload.rows().iter();
+    rows.filter_map(|row| match read_row(row).ok()?.allows {
+        Allows::Website { subject, .. } => Some((subject, row.row_key().to_owned())),
+        Allows::Mail(_) => None,
+    })
+    .collect()
 }
 
 /// The opposite of [`public_subject`].

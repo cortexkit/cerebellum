@@ -10,6 +10,7 @@
 
 use super::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::authorization::{HazardClass, Severity};
+use crate::fleet_permissions::SignedRow;
 
 /// How the id of every such row starts. No row of this computer has it: those
 /// ids start with `grt_`.
@@ -127,27 +128,39 @@ impl AgentGrants {
         state.shared().iter().filter(of_agent).count()
     }
 
-    /// Put these rows in force in place of the ones before, and wake every
-    /// action whose row is gone. Returns the ids that are gone but were in use.
+    /// Every row of this computer that counts in the place of a signed permission, also
+    /// one whose time is over.
+    pub(crate) fn stand_ins(&self) -> Vec<(AgentGrant, SignedRow)> {
+        self.state.lock().websites.stand_ins()
+    }
+
+    /// Put these rows in force in place of the ones before (`None` leaves them as they
+    /// are), end the stand-ins with these ids, and wake every action whose row is gone.
+    /// Returns the ids that are gone but were in use.
     ///
     /// Call it only after the records behind them were saved.
-    pub(crate) fn publish_shared(&self, rows: Vec<SharedRow>) -> Vec<String> {
+    pub(crate) fn publish_shared(
+        &self,
+        rows: Option<Vec<SharedRow>>,
+        stand_ins: &[String],
+    ) -> Vec<String> {
         // The same order as a person's removal: first the registry of running
         // uses, so that none is registered under a row that is going.
         let active = super::lock(&self.active);
         let mut state = self.state.write();
-        let gone: Vec<String> = state
-            .shared()
-            .iter()
-            .filter(|old| old.counting().is_some())
-            .filter(|old| {
+        let mut gone = state.end_stand_ins(stand_ins);
+        let mut changed = !gone.is_empty();
+        if let Some(rows) = rows {
+            let old = state.shared().iter();
+            let counted = old.filter(|old| old.counting().is_some()).filter(|old| {
                 !rows
                     .iter()
                     .any(|row| row.id() == old.id() && row.counting().is_some())
-            })
-            .map(|old| old.id().to_owned())
-            .collect();
-        if !state.install_shared(rows) {
+            });
+            gone.extend(counted.map(|old| old.id().to_owned()));
+            changed |= state.install_shared(rows);
+        }
+        if !changed {
             return Vec::new();
         }
         drop(state);

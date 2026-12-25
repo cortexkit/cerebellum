@@ -20,6 +20,7 @@
 //! - [`mail`]: the same for "Always allow emails to …".
 //! - [`offer`]: the record behind a lasting choice of a card about websites, and its
 //!   answer.
+//! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.
 //! - [`email_card`]: the same for the card about one email.
 //! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
 //! - [`store`]: the file, and the mark that stays out of backups.
@@ -76,6 +77,7 @@ pub(crate) mod operations;
 mod outbox;
 mod removal;
 mod rules;
+mod stand_in;
 mod store;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -90,6 +92,7 @@ pub(crate) use offer::Enclosed;
 pub(crate) use outbox::start;
 pub(crate) use removal::{EverywhereRequest, RemovalRecord};
 pub(crate) use rules::{WebsiteChoice, BROWSER, BROWSER_NAME};
+pub(crate) use stand_in::{SignedPermission, SignedRow};
 pub(crate) use store::{Unusable, FILE, FORMAT};
 
 use std::cell::Cell;
@@ -98,6 +101,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use cortexkit_fleet_guard::cortexkit_fleet_records::result::State as AnswerState;
 use cortexkit_fleet_guard::{
     Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
 };
@@ -389,6 +393,8 @@ struct Work<'a> {
     /// Removals on all computers that were asked for before, and new ones.
     earlier_requests: Vec<RequestedRemoval>,
     requested: Vec<RequestedRemoval>,
+    /// Rows for 30 minutes that the person takes back in this step.
+    taken_back: Vec<String>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -549,6 +555,12 @@ impl Work<'_> {
                 .any(|grant| grant.id == id)
     }
 
+    /// Whether this step has answered that a removal took this permission away.
+    fn is_removed(&self, id: &str) -> bool {
+        let mut answers = self.answers.iter();
+        answers.any(|answer| answer.record_id == id && answer.state == AnswerState::Removed)
+    }
+
     /// Whether this row still allows something, or would without the pause.
     fn has_row(&self, row_key: &str) -> bool {
         let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
@@ -657,6 +669,7 @@ impl AgentGrants {
             answers: Vec::new(),
             earlier_requests: before.requested_removals.clone(),
             requested: Vec::new(),
+            taken_back: Vec::new(),
             random_failed: &failed,
         };
         if !records.opened {
@@ -676,6 +689,7 @@ impl AgentGrants {
         if reply.is_err() {
             (work.state, work.in_effect, work.answers) = before_run;
             work.requested.clear();
+            work.taken_back.clear();
         }
         if failed.get() {
             return Err(Problem::NotSaved);
@@ -704,6 +718,7 @@ impl AgentGrants {
         work: Work<'_>,
     ) -> Result<Vec<String>, Problem> {
         let paused = work.guard.paused(&work.state, &work.env);
+        let ended = work.ended_stand_ins(self.stand_ins());
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
             let denied_at_ms = |id: &str| work.denied_at_ms(id);
@@ -754,10 +769,11 @@ impl AgentGrants {
         }
         // From here on nothing can fail, so what is allowed for websites and what is
         // allowed for Apple Mail always come from the same records.
-        let stopped = published.map_or_else(Vec::new, |(websites, shared)| {
+        let websites = published.map(|(websites, shared)| {
             mail.publish(shared);
-            self.publish_shared(websites)
+            websites
         });
+        let stopped = self.publish_shared(websites, &ended);
         if let Some(not_applied) = not_applied {
             (records.deny_unread, records.deny_without_effect) = not_applied;
         }

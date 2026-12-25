@@ -61,6 +61,13 @@ fn unheld(desk: &ConsentDesk, card: &RaisedCard, calls: Option<&CallRecords>) ->
 }
 
 impl ConsentDesk {
+    /// Count as waiting in place on this card until the result is dropped. A call whose
+    /// answer has come keeps it until the answer is settled: until then no other call may
+    /// take it that nobody waits.
+    pub(crate) fn wait_in_place(&self, id: &str) -> impl Sized + '_ {
+        Waiting::enter(self, id)
+    }
+
     /// Whether a call waits in place on this card.
     pub(crate) fn waited_on(&self, id: &str) -> bool {
         lock(&self.waiting).contains_key(id)

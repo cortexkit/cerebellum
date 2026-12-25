@@ -361,10 +361,10 @@ pub(crate) async fn raise(
 }
 
 /// Take in the permission that the person's device signed with this answer, if there is
-/// one, and note in the record what became of it.
+/// one, and write down in the record what became of it. The card's own history gets it from
+/// [`note_enclosed`], once the answer is settled.
 async fn take_in(
     management: &ManagementPlane,
-    desk: &ConsentDesk,
     card: &RaisedCard,
     record: &mut Record,
     waits: bool,
@@ -384,16 +384,22 @@ async fn take_in(
         .agent_grants()
         .take_in_answer(containers, offered.as_ref(), waits)
         .await;
-    let effect = match &enclosed {
-        Enclosed::InForce(rows) => WebsiteEffect::applied(rows),
-        Enclosed::Refused | Enclosed::Later => Some(WebsiteEffect::NotApplied),
-        // Applying the answer writes that permission for 30 minutes, and notes it then.
-        Enclosed::ThirtyMinutes => None,
-    };
-    if let Some(effect) = effect {
-        desk.note_website_effect(card, effect);
-    }
     record.enclosed = Some(enclosed);
+}
+
+/// Note with the card what the signed permission of a settled answer did. A card keeps the
+/// first note, so only whoever settles the answer may make it.
+pub(crate) fn note_enclosed(desk: &ConsentDesk, record: &Record) {
+    let effect = match &record.enclosed {
+        Some(Enclosed::InForce(rows)) => WebsiteEffect::applied(rows),
+        Some(Enclosed::Refused | Enclosed::RemovedSince) => Some(WebsiteEffect::NotApplied),
+        // The rows for 30 minutes are noted where they are written. A permission that only
+        // waits can come into force at any moment, so nothing is known of it here.
+        Some(Enclosed::ThirtyMinutes(_) | Enclosed::Later) | None => None,
+    };
+    if let Some((effect, card)) = effect.zip(desk.raised(&record.elicitation_id)) {
+        desk.note_website_effect(&card, effect);
+    }
 }
 
 fn settle(
@@ -456,8 +462,18 @@ fn elect(
         }
         *applying = true;
     }
+    let enclosed = answer.as_ref().map(|answer| (answer.desk, answer.record));
     let result = settle(management, kind, id, ending, answer);
     if let Ok(result) = &result {
+        match enclosed {
+            Some((desk, record)) if *result == BrowserGrantSettlement::RemovedSince => {
+                if let Some(card) = desk.raised(&record.elicitation_id) {
+                    desk.note_website_effect(&card, WebsiteEffect::NotApplied);
+                }
+            }
+            Some((desk, record)) => note_enclosed(desk, record),
+            None => {}
+        }
         *completion.result.lock().unwrap() = Some((ending.clone(), result.clone()));
     }
     *completion.applying.lock().unwrap() = false;
@@ -474,14 +490,16 @@ pub(crate) async fn park(
 ) -> (InCall, BrowserGrantSettlement) {
     let end = tokio::time::Instant::now() + limit;
     let mut done = completion.done.subscribe();
+    // Longer than the wait itself: the answer is only settled below, and taking in what the
+    // person signed can take a second.
+    let _waiting = planes.consent.wait_in_place(id);
     let result = tokio::select! {
         result = session.park_recording(id, limit, cancelled) => Some(result),
         _ = done.wait_for(|done| *done) => None,
     };
     let result = match (result, planes.consent.raised(id)) {
         (Some((InCall::Settled(_), Some(mut record))), Some(card)) => {
-            let desk = &planes.consent;
-            Box::pin(take_in(&planes.management, desk, &card, &mut record, true)).await;
+            Box::pin(take_in(&planes.management, &card, &mut record, true)).await;
             let ending = Ending::of_record(&record, &card).unwrap_or(Ending::NoAnswer);
             Some((InCall::Settled(ending), Some(record)))
         }
@@ -520,7 +538,8 @@ pub(crate) async fn park(
                         }
                         Some((
                             Ending::Declined { .. },
-                            BrowserGrantSettlement::UnrecognizedAnswer,
+                            BrowserGrantSettlement::UnrecognizedAnswer
+                            | BrowserGrantSettlement::RemovedSince,
                         )) => Some(ExecutionReason::RefusedAtDispatch),
                         _ => None,
                     };
@@ -626,8 +645,8 @@ impl ConsentEffects for BrowserEffects {
         waits: bool,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            if let (Some(management), Some(desk)) = (self.0.upgrade(), self.1.upgrade()) {
-                take_in(&management, &desk, card, record, waits).await;
+            if let Some(management) = self.0.upgrade() {
+                take_in(&management, card, record, waits).await;
             }
         })
     }
@@ -705,8 +724,14 @@ impl ConsentEffects for BrowserEffects {
                 completion.result.lock().unwrap().as_ref(),
                 Some((_, BrowserGrantSettlement::Granted(_)))
             );
+        let removed_since = matches!(
+            completion.result.lock().unwrap().as_ref(),
+            Some((_, BrowserGrantSettlement::RemovedSince))
+        );
         Ok(AppliedSettlement {
-            effect: if failed_website {
+            effect: if removed_since {
+                Apply::RemovedSince
+            } else if failed_website {
                 Apply::NoRecord
             } else {
                 Apply::Applied

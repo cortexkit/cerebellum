@@ -162,6 +162,16 @@ async fn invalid(
     refuse(writer, route, "invalid_params", &message).await
 }
 
+/// What a container brought that was taken in.
+pub(super) enum Taken {
+    /// A permission that counts or still can.
+    CanCount,
+    /// A permission that a removal has taken away.
+    Removed,
+    /// Something else: a permission that can never count here, or no permission.
+    Never,
+}
+
 impl AgentGrants {
     /// The signed record behind the listed row with this id, byte for byte as it
     /// came, also long after its delivery time. `None` for a row that has none, and
@@ -217,9 +227,8 @@ impl AgentGrants {
     }
 
     /// Check one signed container, save it, put it in force and have it answered,
-    /// whichever way it came here. Returns whether it's a permission that counts or
-    /// still can.
-    pub(super) async fn take_in_shared(&self, container: &[u8]) -> Result<bool, Problem> {
+    /// whichever way it came here.
+    pub(super) async fn take_in_shared(&self, container: &[u8]) -> Result<Taken, Problem> {
         let read = serde_json::from_slice::<Value>(container).unwrap_or_default();
         let record = &read["record"];
         // A removal or a "Don't allow" counts whatever that setting says, so it must not
@@ -234,11 +243,18 @@ impl AgentGrants {
                 .guard
                 .record_deliver(&work.state, container, &work.env)?;
             work.take(step);
-            Ok(work.can_count(record["id"].as_str().unwrap_or_default()))
+            let id = record["id"].as_str().unwrap_or_default();
+            Ok(if work.can_count(id) {
+                Taken::CanCount
+            } else if work.is_removed(id) {
+                Taken::Removed
+            } else {
+                Taken::Never
+            })
         });
-        let can_count = step.await?.reply;
+        let taken = step.await?.reply;
         self.fleet.work.notify_one();
-        Ok(can_count)
+        Ok(taken)
     }
 
     pub(super) async fn held_shared(&self, cursor: Option<&str>) -> Result<Value, Problem> {

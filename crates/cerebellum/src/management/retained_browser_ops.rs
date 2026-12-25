@@ -5,6 +5,7 @@ use crate::agent_grants::{
     AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
 };
 use crate::browser_standing_grants::RevokeTarget;
+use crate::fleet_permissions::Problem;
 use serde_json::{json, Value};
 
 fn reason(error: &AgentGrantStoreError) -> &'static str {
@@ -52,7 +53,23 @@ pub(crate) async fn revoke_rows(
             return json!({"outcome":"revoke_failed","revoked":0,"reason":reason(&error),"remedy":remedy});
         }
     };
-    let local = ids.len();
+    // A row for 30 minutes in the place of a signed permission goes only together with that
+    // one.
+    // The rows of this computer alone are gone. Each refusal has its own way out, so it
+    // isn't reported as a failed write.
+    let not_removed = |local: usize, problem: Problem| {
+        json!({
+            "outcome":"revoke_failed",
+            "revoked":local,
+            "reason":problem.code(),
+            "remedy":problem.message(),
+        })
+    };
+    let stand_ins = match store.remove_stand_ins(matches).await {
+        Ok(removed) => removed.count,
+        Err(problem) => return not_removed(ids.len(), problem),
+    };
+    let local = ids.len() + stand_ins;
     let of_this_computer = || match local {
         0 => json!({"outcome":"nothing_to_revoke","revoked":0}),
         _ => json!({"outcome":"revoked","revoked":local}),
@@ -64,19 +81,12 @@ pub(crate) async fn revoke_rows(
     // The Fonso gives up what it may do here. What the person allowed on their other
     // computers stays.
     match store.remove_shared_here(|row| matches(row.terms())).await {
-        Ok(shared) if shared.count > 0 => json!({
+        Ok(shared) if shared.count + stand_ins > 0 => json!({
             "outcome":"revoked",
             "revoked":local + shared.count,
             "remedy": OTHER_COMPUTERS_REMAIN,
         }),
         Ok(_) => of_this_computer(),
-        // The rows of this computer alone are gone. Each refusal has its own way out,
-        // so it isn't reported as a failed write.
-        Err(problem) => json!({
-            "outcome":"revoke_failed",
-            "revoked":local,
-            "reason":problem.code(),
-            "remedy":problem.message(),
-        }),
+        Err(problem) => not_removed(local, problem),
     }
 }

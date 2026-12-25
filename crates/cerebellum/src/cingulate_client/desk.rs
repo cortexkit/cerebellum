@@ -273,7 +273,10 @@ impl Ending {
             CardState::Answered => match record.answered_choice_id.clone() {
                 Some(choice_id)
                     if card.grant_ids.contains(&choice_id)
-                        && record.enclosed != Some(Enclosed::Refused) =>
+                        && !matches!(
+                            record.enclosed,
+                            Some(Enclosed::Refused | Enclosed::RemovedSince)
+                        ) =>
                 {
                     Self::Granted { choice_id }
                 }
@@ -775,6 +778,9 @@ pub enum Apply {
     /// settlement is still acknowledged, so it is not read again, and no
     /// grant is ever made from it.
     NoRecord,
+    /// The person removed a permission after the card was filed, so the answer allows
+    /// nothing.
+    RemovedSince,
     /// The flow consumed the answer but refused to perform the approved operation.
     #[cfg(any(windows, test))]
     RefusedAtDispatch,
@@ -2483,6 +2489,15 @@ impl DeskSession<'_> {
                     // Not acknowledged: the next call reads it again.
                     Err(ApplyFailed(_)) => return Ok(report),
                 };
+                // Whoever waits for this answer hears that it allows nothing, whether the
+                // removal was found before the answer was applied or only then.
+                let (applied, ending) = match (applied, ending) {
+                    (Apply::RemovedSince, Ending::Granted { choice_id }) => {
+                        (Apply::NoRecord, Ending::Declined { choice_id })
+                    }
+                    (Apply::RemovedSince, ending) => (Apply::NoRecord, ending),
+                    unchanged => unchanged,
+                };
                 let failed_agent_website = agent_website_kind(card.kind)
                     && applied == Apply::NoRecord
                     && matches!(ending, Ending::Granted { .. });
@@ -2582,7 +2597,9 @@ impl DeskSession<'_> {
                 }
                 match applied {
                     Apply::Applied => report.applied.push(card.elicitation_id.clone()),
-                    Apply::NoRecord => report.without_effect.push(card.elicitation_id.clone()),
+                    Apply::NoRecord | Apply::RemovedSince => {
+                        report.without_effect.push(card.elicitation_id.clone())
+                    }
                     #[cfg(any(windows, test))]
                     Apply::RefusedAtDispatch => {
                         report.without_effect.push(card.elicitation_id.clone())

@@ -632,18 +632,32 @@ pub(crate) async fn revoke(
             return Ok((timed, false));
         }
     }
-    store
-        .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
-            // Withdrawing whole-computer permission also withdraws all timed
-            // approvals for that agent, even when the durable revoke had to be
-            // recovered and is still reported as failed.
-            #[cfg(takeover_timed_approval_reviewed)]
-            planes
-                .management
-                .computer_grants()
-                .revoke_timed_takeover_for_agent(_agent);
-        })
-        .map_err(StoreError::Agent)
+    loop {
+        let with_signed = store.remove_stand_ins(|row| row.id == id).await;
+        let with_signed = with_signed.map_err(StoreError::Shared)?;
+        if with_signed.count != 0 {
+            return Ok((RevokeOutcome::Revoked, with_signed.stopping));
+        }
+        let removed = store
+            .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
+                // Withdrawing whole-computer permission also withdraws all timed
+                // approvals for that agent, even when the durable revoke had to be
+                // recovered and is still reported as failed.
+                #[cfg(takeover_timed_approval_reviewed)]
+                planes
+                    .management
+                    .computer_grants()
+                    .revoke_timed_takeover_for_agent(_agent);
+            })
+            .map_err(StoreError::Agent)?;
+        // An answer can have written the row as one that goes only together with a signed
+        // permission, just after the first look.
+        let written_since = removed.0 == RevokeOutcome::NotFound
+            && store.stand_ins().iter().any(|(row, _)| row.id == id);
+        if !written_since {
+            return Ok(removed);
+        }
+    }
 }
 
 fn rule_outcome(removal: email_rules::Removal, requested_at_ms: Option<u64>) -> RevokeOutcome {

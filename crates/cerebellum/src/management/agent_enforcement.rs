@@ -441,9 +441,13 @@ impl ManagementPlane {
         };
         // A signed permission that can't count yet: the person has allowed the action all
         // the same, so this computer allows what the card offers for 30 minutes.
-        let granted = match answer.record.enclosed {
-            Some(Enclosed::ThirtyMinutes) => choice.for_thirty_minutes(),
-            _ => choice,
+        let signed = match &answer.record.enclosed {
+            Some(Enclosed::ThirtyMinutes(signed)) => Some(signed),
+            _ => None,
+        };
+        let granted = match signed {
+            Some(_) => choice.for_thirty_minutes(),
+            None => choice,
         };
         let always = granted.lasting();
         if choice.lasting() && matches!(holder, GrantHolder::Worker { .. }) {
@@ -513,20 +517,29 @@ impl ManagementPlane {
         }
         match &record.enclosed {
             Some(Enclosed::InForce(_)) => return BrowserGrantSettlement::Granted(choice),
-            Some(Enclosed::ThirtyMinutes) => {}
+            Some(Enclosed::ThirtyMinutes(_)) => {}
+            Some(Enclosed::RemovedSince) => return BrowserGrantSettlement::RemovedSince,
             Some(Enclosed::Later) => return BrowserGrantSettlement::NotGranted,
             None if record.grant_containers().is_none() => {}
             // What was signed is never replaced by a permission of this computer, or
             // that one would stay when the person removes the other.
             None | Some(Enclosed::Refused) => return BrowserGrantSettlement::UnrecognizedAnswer,
         }
+        // Without a row for 30 minutes the signed permission can still count, or already
+        // does. So nothing is written down then: it isn't true that nothing came of the
+        // answer.
+        let nothing_applied = || {
+            if signed.is_none() {
+                answer
+                    .desk
+                    .note_website_effect(&current, WebsiteEffect::NotApplied);
+            }
+        };
         let answered_too_late = answered_at.is_some_and(|at| at > now && !elapsed_verified);
         if answered_too_early || answered_too_late {
             // The checks above ruled out a replay, so nothing was ever written
             // for this answer and Approvals can say so.
-            answer
-                .desk
-                .note_website_effect(&current, WebsiteEffect::NotApplied);
+            nothing_applied();
             return BrowserGrantSettlement::NotGranted;
         }
         let Some(terms) = pending.terms(&current.subject, &current.grant_ids, choice) else {
@@ -552,12 +565,15 @@ impl ManagementPlane {
         let deadline = if always {
             None
         } else {
-            observed.before_request.deadline(
-                &settled,
-                record.received_uptime_ns,
-                start,
-                record.answered_uptime_ms(),
-            )
+            observed
+                .before_request
+                .deadline(
+                    &settled,
+                    record.received_uptime_ns,
+                    start,
+                    record.answered_uptime_ms(),
+                )
+                .map(|deadline| deadline.standing_for(signed))
         };
         // The rows show the elapsed deadline as a wall time at settlement.
         // Only the elapsed deadline decides whether they are live.
@@ -601,9 +617,7 @@ impl ManagementPlane {
                             .is_some_and(|receipt| receipt.card == card_ref)
                 });
                 if !replay {
-                    answer
-                        .desk
-                        .note_website_effect(&current, WebsiteEffect::NotApplied);
+                    nothing_applied();
                 }
                 return BrowserGrantSettlement::NotGranted;
             }
@@ -633,17 +647,27 @@ impl ManagementPlane {
         // deadline before and after the save.
         let expired = !always && deadline.is_none();
         let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
-        let result = if expired {
-            Ok(BrowserAnswerWrite::NotApplied)
-        } else if answered_at.is_some() {
-            store.apply_browser_answer(batch, answered_at, publish_now, deadline.as_ref())
-        } else {
-            store.insert_legacy_browser_answers(
-                batch.into_iter().map(|(row, _)| row).collect(),
-                start,
-                publish_now,
-                deadline.as_ref(),
-            )
+        let write = || {
+            if expired {
+                Ok(BrowserAnswerWrite::NotApplied)
+            } else if answered_at.is_some() {
+                store.apply_browser_answer(batch, answered_at, publish_now, deadline.as_ref())
+            } else {
+                store.insert_legacy_browser_answers(
+                    batch.into_iter().map(|(row, _)| row).collect(),
+                    start,
+                    publish_now,
+                    deadline.as_ref(),
+                )
+            }
+        };
+        let result = match signed {
+            // The person can have removed the permission since it was taken in.
+            Some(signed) => match store.while_it_can_count(signed, write) {
+                Some(result) => result,
+                None => return BrowserGrantSettlement::RemovedSince,
+            },
+            None => write(),
         };
         if (expired && answered_at.is_some())
             || !matches!(
@@ -670,7 +694,8 @@ impl ManagementPlane {
         let effect = match &result {
             Ok(BrowserAnswerWrite::Applied(_)) => WebsiteEffect::applied(&installed),
             Ok(BrowserAnswerWrite::NotApplied | BrowserAnswerWrite::ExpiredDuringSave) | Err(_) => {
-                Some(WebsiteEffect::NotApplied)
+                nothing_applied();
+                None
             }
             Ok(BrowserAnswerWrite::AlreadyApplied) => None,
         };
