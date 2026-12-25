@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use super::{lock, GrantHolder};
+use super::{lock, AgentGrant, GrantHolder};
 
 /// Whose address stood in the way. A card says more, and offers less, once an address
 /// is known to be a local one.
@@ -52,6 +52,10 @@ pub(crate) struct AddressRefusals(Mutex<VecDeque<Note>>);
 
 impl AddressRefusals {
     /// A row covered everything that was asked for, except at this address.
+    ///
+    /// A page can remove the local page it embeds before the person is asked, and a yes
+    /// for the site still shows it when it comes back. So a note about one outlasts a
+    /// later look that finds nothing known to be local.
     pub(crate) fn note(
         &self,
         conversation: Conversation<'_>,
@@ -59,6 +63,13 @@ impl AddressRefusals {
         address: RefusedAddress,
     ) {
         let mut notes = lock(&self.0);
+        if address == RefusedAddress::NotKnown
+            && notes.iter().any(|note| {
+                note.address == RefusedAddress::EmbeddedPage && note.is(conversation, origin)
+            })
+        {
+            return;
+        }
         notes.retain(|note| !note.is(conversation, origin));
         if notes.len() == MAX_NOTES {
             notes.pop_front();
@@ -71,9 +82,14 @@ impl AddressRefusals {
         });
     }
 
-    /// The site was used, so its address no longer stands in the way.
-    pub(crate) fn forget(&self, conversation: Conversation<'_>, origin: &str) {
-        lock(&self.0).retain(|note| !note.is(conversation, origin));
+    /// The site was used, so its address no longer stands in the way. A permission that
+    /// counts only for public addresses says nothing about a local page that the site
+    /// embeds, so using it leaves a note about one.
+    pub(crate) fn forget(&self, conversation: Conversation<'_>, origin: &str, used: &AgentGrant) {
+        lock(&self.0).retain(|note| {
+            !note.is(conversation, origin)
+                || (note.address == RefusedAddress::EmbeddedPage && used.needs_public_address())
+        });
     }
 
     pub(crate) fn get(

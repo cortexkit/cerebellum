@@ -98,6 +98,53 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
+    // Chrome shows a page anew when it kept no copy of it, and can then put back what
+    // the fields held. An unload handler rules a copy out, but Chrome ignores such a
+    // handler unless the page's Permissions-Policy header asks for it.
+    // Each load says how the page was shown and how much each field held, and empties
+    // the fields, so that no value leaves the page.
+    private const string RestoredPage = @"<!doctype html>
+<label for=username>Restored username</label><input type=text name=username id=username>
+<label for=password>Restored password</label><input type=FIRST-TYPE name=password id=password>
+<p id=report>Fixture load not reported</p>
+<p id=shown>Fixture password hidden</p>
+<script>
+  const user = document.querySelector('#username');
+  const pass = document.querySelector('#password');
+  const held = { username: 0, password: 0 };
+  const sample = () => {
+    held.username = Math.max(held.username, user.value.length);
+    held.password = Math.max(held.password, pass.value.length);
+    user.value = '';
+    pass.value = '';
+  };
+  sample();
+  pass.type = 'password';
+  document.addEventListener('DOMContentLoaded', sample);
+  addEventListener('unload', () => {});
+  addEventListener('pageshow', event => {
+    sample();
+    setTimeout(() => {
+      sample();
+      const load = performance.getEntriesByType('navigation')[0];
+      const amount = length => length ? length + ' characters' : 'empty';
+      document.querySelector('#report').textContent = 'Fixture load ' + load.type +
+        (event.persisted ? ' from a kept copy' : ' anew') +
+        ', username ' + amount(held.username) + ', password ' + amount(held.password) + '.';
+      if (SHOWS-PASSWORD) pass.addEventListener('change', () => setTimeout(() => {
+        pass.type = 'text';
+        document.querySelector('#shown').textContent = 'Fixture password shown';
+      }, 200));
+    }, 500);
+  });
+</script>";
+
+    // The page this many steps further on, given after the question mark. Chrome keeps
+    // only a handful of the pages that a tab has left, so the first one is dropped.
+    private const string OnwardPage = @"<!doctype html>
+<p>Fixture page further on</p>
+<button type=button onclick='history.go(-Number(location.search.slice(1)))'>Go back</button>";
+
     private const string AwayPage = @"<!doctype html>
 <p>Fixture page in between</p>
 <button type=button onclick='history.back()'>Go back</button>";
@@ -177,6 +224,20 @@ public static class CaptureLoginHttpsFixture
                             body = FormlessPage;
                             cache = "no-cache";
                         }
+                        else if (request.StartsWith("GET /fill-restored", StringComparison.Ordinal))
+                        {
+                            // Some pages show the password on request, and some send the
+                            // field as plain text and hide it only by script.
+                            bool plain = request.StartsWith("GET /fill-restored-plain-text ", StringComparison.Ordinal);
+                            bool shown = plain || request.StartsWith("GET /fill-restored-shown ", StringComparison.Ordinal);
+                            body = RestoredPage.Replace("FIRST-TYPE", plain ? "text" : "password")
+                                .Replace("SHOWS-PASSWORD", shown ? "true" : "false");
+                            if (!request.StartsWith("GET /fill-restored-unstored ", StringComparison.Ordinal))
+                                cache = "no-cache";
+                            extra = "Permissions-Policy: unload=(self)\r\n";
+                        }
+                        else if (request.StartsWith("GET /onward?", StringComparison.Ordinal))
+                            body = OnwardPage;
                         else if (request.StartsWith("GET /away ", StringComparison.Ordinal))
                             body = AwayPage;
                         else status = "404 Not Found";

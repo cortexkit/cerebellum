@@ -11,6 +11,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         self.local_frames_seen
     }
 
+    /// How many embedded frames have got a session of their own since the frames were last
+    /// listed. Only that list asks for a session's events, so what such a frame loads until
+    /// then is in no count.
+    pub fn unheard_frames(&self) -> u64 {
+        self.unheard_frames
+    }
+
     fn count_local_frame(&mut self, frame: &str, site: &str, network: DocumentNetwork) {
         let main = self
             .attachment

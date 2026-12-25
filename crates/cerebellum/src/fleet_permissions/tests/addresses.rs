@@ -267,6 +267,27 @@ async fn eligible_public_sites_need_a_card_after_such_a_refusal_as_well() {
     assert_eq!(used, "granted");
 }
 
+/// Only a permission that covers local pages settles that the site embeds one.
+#[tokio::test]
+async fn using_a_site_forgets_an_embedded_local_page_only_with_a_yes_that_covers_it() {
+    let desk = Desk::new();
+    let store = GrantStore::default().with_agent_grants(desk.grants.clone());
+    let use_site = || as_cedar(|| store.authorize_document(read(), PAGE, true).unwrap());
+    let notes = &desk.grants.address_refusals;
+    let known = || notes.get((&cedar(), HERE_AND_NOW), PAGE);
+    as_cedar(|| {
+        store.note_address_refusal(HERE_AND_NOW, PAGE, RefusedAddress::EmbeddedPage);
+    })
+    .await;
+    answered_here(&desk, GrantSubject::AllSites, WebsiteAccessOffer::Edit);
+    use_site().await;
+    assert_eq!(known(), Some(RefusedAddress::EmbeddedPage));
+    let site = GrantSubject::Origin(PAGE.into());
+    answered_here(&desk, site, WebsiteAccessOffer::Full);
+    use_site().await;
+    assert_eq!(known(), None);
+}
+
 #[tokio::test]
 async fn a_refusal_for_another_reason_changes_no_request() {
     let (desk, store) = with_both("browse").await;

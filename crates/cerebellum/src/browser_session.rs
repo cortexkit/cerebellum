@@ -768,6 +768,10 @@ pub trait OwnedBrowserProcess: Send {
     fn local_frames_seen(&mut self) -> Result<u64, NavigationDriveError> {
         Ok(0)
     }
+    /// See [`crate::browser::navigation::CdpNavigationDriver::unheard_frames`].
+    fn unheard_frames(&mut self) -> Result<u64, NavigationDriveError> {
+        Ok(0)
+    }
     fn set_read_frames(
         &mut self,
         frames: Vec<crate::snapshot_store::FrameDocument>,

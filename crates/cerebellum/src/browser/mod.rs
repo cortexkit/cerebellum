@@ -2296,7 +2296,8 @@ impl BrowserPlane {
         // Every reply about a tab in a fill window loses the filled password,
         // whichever page text it carries.
         if let Err(error) = self.redact_filled_password(identity, &mut reply).await {
-            reply = self.result(identity, Err(error)).await;
+            self.withhold_page(identity, capability, &mut reply, error)
+                .await;
         }
         reply
     }
@@ -7335,6 +7336,7 @@ mod tests {
             },
             fill::FillRefusal::FilledPasswordOnPage,
             fill::FillRefusal::WindowExpired,
+            fill::FillRefusal::PageCameBack,
             fill::FillRefusal::ApprovalNotGiven {
                 decision: "declined",
                 asked: true,

@@ -538,8 +538,9 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
 /// with what its fields held, instead of loading it. It is expected to do so here: the
 /// page allows storing, uses nothing that rules this out, and the tab goes to another page
 /// of its site and back within seconds. The page has the loader it had before, and that is
-/// how it is recognized. If Chrome loaded the page anew instead, its fields would be empty
-/// and reading it would be allowed, and this test fails to say so.
+/// how it is recognized. If Chrome loaded the page anew instead, it would get a new loader
+/// and reading it would be allowed, and this test fails to say so. Its fields needn't be
+/// empty then, because Chrome can put back what they held; the next test looks at that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
@@ -641,6 +642,158 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
     )
     .await;
     assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
+/// Going back to a page that Chrome kept no copy of loads it anew, with a new loader, so
+/// nothing recognizes it as the filled one and it can be read. Chrome can then put back
+/// what its fields held. This says for which fields it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloaded_page() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    let vault = Arc::new(Vault::default());
+    vault.approved.store(true, Ordering::SeqCst);
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(vault)),
+    );
+    let pin = schema_pin();
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let open = |path: &str| {
+        json!({
+            "url": format!("{ORIGIN}/{path}"), "wait": "settle",
+            "intent": "open a page of the synthetic login fixture",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        })
+    };
+
+    // How many pages the tab goes on, which is more than Chrome keeps copies of.
+    const ONWARD: usize = 8;
+    let mut seen = Vec::new();
+    for page in ["password", "unstored", "shown", "plain-text"] {
+        let assert_step = |reply: &Value, step: &str| {
+            assert_eq!(reply["outcome"], "ok", "{page}, {step}: {reply}");
+        };
+        let path = format!("fill-restored-{page}");
+        let opened = call(&mut fixture, &pin, "navigate", open(&path)).await;
+        assert_step(&opened, "open");
+        let snapshot = page_saying(&mut fixture, &pin, page, "Fixture load navigate anew").await;
+        assert!(
+            state_text(&snapshot).contains("username empty, password empty."),
+            "{page}: {snapshot}"
+        );
+        let fields = json!({
+            "snapshot_id": snapshot["snapshot_id"],
+            "username_ref": element_ref(&snapshot, "textbox", "Restored username"),
+            "password_ref": element_ref(&snapshot, "textbox", "Restored password"),
+            "secret": LOGIN,
+        });
+        let filled = call(&mut fixture, &pin, "fill_login", fields).await;
+        assert_step(&filled, "fill");
+        if matches!(page, "shown" | "plain-text") {
+            page_saying(&mut fixture, &pin, page, "Fixture password shown").await;
+        }
+        for step in 1..=ONWARD {
+            let onward = open(&format!("onward?{step}"));
+            let onward = call(&mut fixture, &pin, "navigate", onward).await;
+            assert_step(&onward, "go on");
+        }
+        let away = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        assert_step(&away, "read the last page");
+        let back = json!({
+            "ref": element_ref(&away, "button", "Go back"),
+            "snapshot_id": away["snapshot_id"],
+            "intent": "go back to the page with the login fields",
+            "severity": {"tier":2, "credential":false, "financial":false},
+        });
+        let clicked = call(&mut fixture, &pin, "click", back).await;
+        // The page says below how it was shown, so the click needn't have waited for it.
+        assert!(
+            matches!(clicked["outcome"].as_str(), Some("ok" | "not_settled")),
+            "{page}, go back: {clicked}"
+        );
+        let shown = how_it_came_back(&mut fixture, &pin).await;
+        seen.push(format!("{page}: {shown}"));
+    }
+    let user = USERNAME.len();
+    let password = PASSWORD.len();
+    assert_eq!(
+        seen,
+        [
+            format!("password: anew, username {user} characters, password empty"),
+            format!("unstored: anew, username {user} characters, password empty"),
+            format!("shown: anew, username {user} characters, password empty"),
+            format!("plain-text: anew, username {user} characters, password {password} characters"),
+        ]
+    );
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
+/// Read this variant of the page until it says this, for a page that needs a moment for it.
+async fn page_saying(fixture: &mut BrowserFixture, pin: &str, page: &str, expected: &str) -> Value {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = call(fixture, pin, "snapshot", json!({})).await;
+        if snapshot["state_text"]
+            .as_str()
+            .is_some_and(|text| text.contains(expected))
+        {
+            return snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "{page}: missing {expected}: {snapshot}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What the page says about itself after the tab went back to it. It never panics, so that
+/// one variant that behaves differently doesn't hide what the others do.
+async fn how_it_came_back(fixture: &mut BrowserFixture, pin: &str) -> String {
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let read = call(fixture, pin, "snapshot", json!({})).await;
+        let text = read["state_text"].as_str().unwrap_or_default();
+        if let Some((_, said)) = text.split_once("Fixture load back_forward ") {
+            return said.split('.').next().unwrap_or_default().to_owned();
+        }
+        // Only a page that kept its loader is refused for the login filled into it.
+        if read["detail"]["reason_code"] == "filled_login_expired" {
+            return "shown from the copy that Chrome kept".into();
+        }
+        if tokio::time::Instant::now() >= end {
+            return format!("said nothing about its load: {read}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn assert_approval_requests(vault: &Vault, cingulate: &ScriptedConsent) {

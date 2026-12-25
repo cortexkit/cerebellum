@@ -138,6 +138,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             self.collect_frame_documents(root, parent.as_deref(), &session, &mut documents)
                 .map_err(|error| error.at_step("Page.getFrameTree"))?;
         }
+        self.unheard_frames = 0;
         // The parent tree need not name descendants of out-of-process iframes.
         // Keep omitted identities as unread metadata until fresh discovery.
         for frame in self
@@ -348,6 +349,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                     params.get("sessionId").and_then(Value::as_str),
                 ) {
                     self.frame_sessions.insert(frame.into(), session.into());
+                    self.unheard_frames = self.unheard_frames.saturating_add(1);
                 }
             }
             "Target.detachedFromTarget" => {

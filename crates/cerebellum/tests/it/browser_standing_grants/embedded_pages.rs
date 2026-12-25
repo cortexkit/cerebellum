@@ -201,6 +201,35 @@ async fn only_a_local_page_changes_the_next_card() {
     }
 }
 
+/// A page can take the local page out before the person is asked and put it back after
+/// the yes, so a later look without it doesn't take the fact off the card.
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
+async fn a_local_page_that_is_gone_again_stays_on_the_card() {
+    for all_sites in [false, true] {
+        let mut fixture = Fixture::new();
+        if all_sites {
+            fixture.seed(AGENT, GrantSubject::AllSites, 3, &[]);
+        }
+        let session = Session::primary("c-gone-again", AGENT).asking();
+        let route = opened(&mut fixture, session).await;
+        let read = json!({"mode": "actionable"});
+        // With the router, then only with an advertisement, then with nothing at all.
+        for pages in [
+            &[(ROUTER, "http://192.168.1.1/")][..],
+            &[("null", "https://ads.example.net/banner")],
+            &[],
+        ] {
+            embeds(&fixture, pages);
+            let snapshot = fixture.call(&route, "browser.snapshot", read.clone()).await;
+            assert_authorized(&snapshot, "the public page");
+        }
+        let card = card_for(&fixture, &route).await;
+        assert!(says_so(&card), "all sites: {all_sites}: {card}");
+        assert_eq!(option_ids(&card), WITHOUT_ALL_SITES, "{all_sites}");
+    }
+}
+
 /// A person who answers a card without the fact hasn't been told of the local page, so
 /// that card must not be shared by a request that has to say it.
 #[tokio::test]
@@ -288,7 +317,11 @@ async fn a_public_name_at_a_local_address_loses_all_sites_without_the_fact() {
 #[derive(Default)]
 pub(super) struct Pipe {
     during_first_picture: Vec<Value>,
+    /// New frames appear and are gone again during each picture up to this one.
+    new_frames_until: usize,
     pictures: usize,
+    /// The methods of all commands so far.
+    commands: Arc<Mutex<Vec<String>>>,
     reads: VecDeque<Vec<u8>>,
 }
 
@@ -305,7 +338,9 @@ impl Pipe {
 impl CdpPipeIo for Pipe {
     fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let command: Value = serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap();
-        let result = match command["method"].as_str().unwrap() {
+        let method = command["method"].as_str().unwrap();
+        self.commands.lock().unwrap().push(method.to_owned());
+        let result = match method {
             "Target.createTarget" => json!({"targetId": "target"}),
             "Target.attachToTarget" => json!({"sessionId": "session"}),
             "Page.getFrameTree" => json!({"frameTree": {"frame": {
@@ -322,6 +357,11 @@ impl CdpPipeIo for Pipe {
                     self.queue(event);
                 }
                 self.pictures += 1;
+                if self.pictures <= self.new_frames_until {
+                    for event in unheard_frame() {
+                        self.queue(event);
+                    }
+                }
                 if self.pictures == 1 {
                     json!({"data": "A".repeat(2_000)})
                 } else {
@@ -424,5 +464,73 @@ async fn a_local_page_shown_only_during_a_picture_refuses_it() {
             assert_eq!(picture["image"].is_object(), !refused, "{case}");
             assert_eq!(cards, usize::from(refused), "{case}");
         }
+    }
+}
+
+/// A frame in a process of its own appears and is gone again. What it loads in between
+/// comes in its own session, which Chrome says nothing about until it is asked to.
+fn unheard_frame() -> Vec<Value> {
+    let event = |method: &str, params: Value| json!({"method": method, "sessionId": "session", "params": params});
+    vec![
+        event(
+            "Target.attachedToTarget",
+            json!({"sessionId": "child-session", "waitingForDebugger": false,
+                "targetInfo": {"targetId": "child", "type": "iframe"}}),
+        ),
+        event(
+            "Target.detachedFromTarget",
+            json!({"sessionId": "child-session", "targetId": "child"}),
+        ),
+    ]
+}
+
+/// Nobody knows whether such a frame went on to a local page while the picture was taken,
+/// so that picture isn't used. But no local page was seen either, so there is no card that
+/// says the page shows one.
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
+async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
+    // The first picture is always too heavy, so the first try takes two and each further
+    // one takes one. A page that is still loading its advertisements adds frames during
+    // two tries in a row, and it gets its picture with the third. One that goes on beyond
+    // that is refused.
+    for (case, new_frames_until, permitted, pictures, shown) in [
+        ("no new frame", 0, false, 2, true),
+        ("during the first try", 1, false, 3, true),
+        ("during the first two tries", 3, false, 4, true),
+        ("always", usize::MAX, false, 4, false),
+        ("always, with a yes for the site", usize::MAX, true, 2, true),
+    ] {
+        let mut fixture = Fixture::new();
+        if permitted {
+            fixture.seed(AGENT, GrantSubject::Origin(PUBLIC.into()), 2, &[]);
+        }
+        let session = Session::primary("c-unheard", AGENT).asking();
+        let route = opened(&mut fixture, session).await;
+        let commands = Arc::default();
+        let pipe = Pipe {
+            new_frames_until,
+            commands: Arc::clone(&commands),
+            ..Pipe::default()
+        };
+        let driver = Driver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default());
+        *fixture.browser.driver.lock().unwrap() = Some(driver);
+        let mut cards = 0;
+        let decline = json!({"decision": "deny"});
+        let limit = json!({"max_bytes": 1_000});
+        let picture = fixture
+            .call_answering(&route, "browser.screenshot", limit, decline, |_| cards += 1)
+            .await;
+        let case = format!("{case}: {picture}");
+        assert_eq!(picture["image"].is_object(), shown, "{case}");
+        if !shown {
+            assert_eq!(picture["outcome"], "invalid_coordinates", "{case}");
+        }
+        assert_eq!(cards, 0, "{case}");
+        let taken = commands.lock().unwrap();
+        let taken = taken
+            .iter()
+            .filter(|name| *name == "Page.captureScreenshot");
+        assert_eq!(taken.count(), pictures, "{case}");
     }
 }
