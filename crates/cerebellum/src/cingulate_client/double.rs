@@ -133,6 +133,7 @@ impl ScriptedCingulate {
             answer_uptime: false,
             card_check_setting: false,
             permissions_sign: false,
+            option_grant: false,
         }));
         service
     }

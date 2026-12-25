@@ -116,6 +116,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     answer_uptime: false,
                     card_check_setting: false,
                     permissions_sign: false,
+                    option_grant: false,
                 });
                 assert_eq!(serde_json::to_vec(&card.params).unwrap(), expected);
             }

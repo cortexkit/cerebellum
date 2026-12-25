@@ -28,6 +28,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         answer_uptime: false,
         card_check_setting: false,
         permissions_sign: false,
+        option_grant: false,
     }
 }
 fn saved_card(kind: CardKind) -> RaisedCard {

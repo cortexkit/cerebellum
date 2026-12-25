@@ -31,6 +31,9 @@ pub struct CingulateFeatures {
     /// The Permissions page can lift a "Don't allow" that counts on several
     /// computers. Without it such a row must not be listed.
     pub permissions_sign: bool,
+    /// A choice of a consent card can carry a permission that the person's
+    /// device signs. Older versions refuse such a card.
+    pub option_grant: bool,
 }
 
 impl CingulateFeatures {
@@ -76,6 +79,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         answer_uptime: provides("answer-uptime/v1"),
         card_check_setting: provides("card-check-setting/v1"),
         permissions_sign: provides("permissions-sign/v1"),
+        option_grant: provides("option-grant/v1"),
     })
 }
 
@@ -201,6 +205,19 @@ mod tests {
         assert!(!read("cingulate", &["card-check-setting/v2"]));
         assert!(!read("cingulate", &["card-presence/v1"]));
         assert!(!read("unrelated", &["card-check-setting/v1"]));
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_takes_a_permission_behind_a_choice() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides))
+                .unwrap()
+                .option_grant
+        };
+        assert!(read("cingulate", &["other/v1", "option-grant/v1"]));
+        assert!(!read("cingulate", &["option-grant/v10"]));
+        assert!(!read("cingulate", &["option-presence/v1"]));
+        assert!(!read("unrelated", &["option-grant/v1"]));
     }
 
     #[test]

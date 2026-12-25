@@ -37,6 +37,12 @@ pub(crate) struct ConsentOption {
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<&'static str>,
+    /// The label for an app that can't have `grant` signed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_label: Option<String>,
+    /// A permission that the person's device signs when they take this choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -54,7 +60,15 @@ impl ConsentOption {
             effect: Effect::Grant,
             detail: None,
             group: None,
+            local_label: None,
+            grant: None,
         }
+    }
+    /// Offer the choice as a signed permission. Approvals takes the two only together.
+    pub fn signed(mut self, grant: Value, local_label: impl Into<String>) -> Self {
+        self.grant = Some(grant);
+        self.local_label = Some(local_label.into());
+        self
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
@@ -1181,6 +1195,7 @@ mod every_card_kind {
                         answer_uptime: false,
                         card_check_setting: false,
                         permissions_sign: false,
+                        option_grant: false,
                     });
             let params = &negotiated.params;
             assert_eq!(params["expires_in_ms"], 1_800_000, "{kind}: expires_in_ms");

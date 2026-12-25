@@ -100,6 +100,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         answer_uptime: false,
                         card_check_setting: false,
                         permissions_sign: false,
+                        option_grant: false,
                     },
                 );
                 result.push((
