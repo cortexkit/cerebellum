@@ -14,7 +14,6 @@ members = [
     "crates/cerebellum-native-host",
     "crates/cerebellum-windows",
 ]
-exclude = ["third_party"]
 
 # ck-cerebellum — the browser/computer-use motor-execution organ for the
 # CortexKit fleet. Spec A (this slice) stands up the subc wire seam: wire-v2
@@ -36,8 +35,8 @@ subc-daemon = "=0.68.25"
 subc-jsonc = "=0.1.5"
 cortexkit-store-types = "=0.2.4"
 cortexkit-role-agent-data = "=0.5.1"
-cortexkit-fleet-guard = "=0.1.0"
-cortexkit-fleet-records = "=0.2.3"
+cortexkit-fleet-guard = "=0.2.0"
+cortexkit-fleet-records = "=0.2.4"
 cingulate-grant = "=0.6.1"
 cortexkit-resource-busy = { git = "https://github.com/cortexkit/commons", rev = "067701f1ab61cd2c81aa58fb66b0cb65fbaef9e7" }
 
@@ -60,10 +59,3 @@ opt-level = 3
 # files over 512 MiB. Keep source locations without full DWARF in test builds.
 [profile.test]
 debug = "line-tables-only"
-
-# Temporary. The published 0.1.0 reads permission texts with cingulate-grant 0.4,
-# which doesn't know websites and refuses every such permission. The copy differs
-# in that one dependency. Remove this table, the `exclude` above and the folder
-# once a published version uses cingulate-grant 0.6.
-[patch.crates-io]
-cortexkit-fleet-guard = { path = "third_party/cortexkit-fleet-guard" }
