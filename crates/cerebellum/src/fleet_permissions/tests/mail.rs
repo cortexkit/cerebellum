@@ -1060,7 +1060,8 @@ async fn health_says_everything_the_most_serious_first() {
     let mut browser = no_email(one(CEDAR), None);
     browser.subject.id = "browser".into();
     let mut ahead = no(11, one(CEDAR), "exact:boss@acme.com");
-    ahead.issued_at_ms = NOW + 10 * 60 * 1_000;
+    // Up to 48 hours ahead it would count at once.
+    ahead.issued_at_ms = NOW + 3 * 24 * 60 * 60 * 1_000;
     let mut desk = with(&[
         no(9, one(CEDAR), ACME).sign_in_a_later_form(),
         No::new(10, vec![browser]).sign(),
@@ -1085,8 +1086,8 @@ async fn health_says_everything_the_most_serious_first() {
     let said = super::operations::health(&super::operations::planes(&desk));
     assert!(health.iter().all(|text| said.contains(text)), "{said}");
 
-    // Its time has come.
-    desk.clock.advance_ms(5 * 60 * 1_000);
+    // Its time comes 48 hours before its date.
+    desk.clock.advance_ms(24 * 60 * 60 * 1_000);
     desk.outbox(true).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
     assert_eq!(desk.health().len(), parts.len() - 1);
