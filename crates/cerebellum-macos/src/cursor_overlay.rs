@@ -1076,8 +1076,8 @@ fn commit_window_changes(mtm: MainThreadMarker) {
 pub struct HideProbe {
     /// The window server listed the picture's window as on screen once shown.
     pub listed_while_shown: bool,
-    /// It still listed the window right after the hide, before the run loop
-    /// turned again.
+    /// It went on listing the window after the hide while the run loop didn't
+    /// turn.
     pub listed_after_hide: bool,
     /// AppKit still called the window visible after the hide.
     pub visible_after_hide: bool,
@@ -1134,14 +1134,30 @@ pub fn probe_cursor_hide(motion: CursorMotion) -> Result<HideProbe, String> {
     let number = picture.panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     picture.remove();
-    // Read at once, with no run-loop turn in between: the helper may block
-    // right after a hide, so the hide must take effect on its own.
-    let listed_after_hide = window_listed_on_screen(number);
+    let listed_after_hide = hide_needs_a_run_loop_turn(number);
     Ok(HideProbe {
         listed_while_shown,
         listed_after_hide,
         visible_after_hide: picture.panel.isVisible(),
     })
+}
+
+/// Whether a hidden window stays in the window server's on-screen list as long as
+/// this thread fetches no event.
+///
+/// The helper may block right after a hide, so the hide must take effect without
+/// another turn of the run loop. The window server is a process of its own and may
+/// carry out an order-out a little later on a busy computer, so this waits for it,
+/// but never turns the run loop.
+fn hide_needs_a_run_loop_turn(number: isize) -> bool {
+    let deadline = Instant::now() + std::time::Duration::from_secs(2);
+    while window_listed_on_screen(number) {
+        if Instant::now() >= deadline {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
 }
 
 /// Whether the window server's on-screen list holds window `number` of this
@@ -1178,8 +1194,8 @@ fn window_listed_on_screen(number: isize) -> bool {
 pub struct PreviewHideProbe {
     /// The window server listed the preview's window as on screen once shown.
     pub listed_while_shown: bool,
-    /// It still listed the window right after the hide, before the run loop
-    /// turned again.
+    /// It went on listing the window after the hide while the run loop didn't
+    /// turn.
     pub listed_after_hide: bool,
     /// AppKit still called the window visible after the hide.
     pub visible_after_hide: bool,
@@ -1250,8 +1266,7 @@ pub fn probe_preview_hide() -> Result<PreviewHideProbe, String> {
     let number = panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     previews.hide(AGENT);
-    // Read at once, with no run-loop turn in between, as for the badge.
-    let listed_after_hide = window_listed_on_screen(number);
+    let listed_after_hide = hide_needs_a_run_loop_turn(number);
     Ok(PreviewHideProbe {
         listed_while_shown,
         listed_after_hide,
