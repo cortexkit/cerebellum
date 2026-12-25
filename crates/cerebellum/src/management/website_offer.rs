@@ -13,9 +13,7 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
-use crate::permission_cards::website_subject::{
-    encode, with_local_page, with_public_check, WebsiteGrantTerms,
-};
+use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
 use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
 use serde_json::{json, Value};
@@ -183,17 +181,11 @@ impl ManagementPlane {
             hazards: site.hazards().iter().copied().collect(),
         };
         let ids = pending.grant_ids();
-        let checks = session.can_check_one_choice();
         let render = |pending: &PendingBrowserGrant, ids: &[String], offers: Offers| {
             let public = all_public_offer(terms.severity, &terms.hazards, ids)
                 .map_err(|_| Ending::DeliveryFailed)?;
             Ok(render_question(
-                pending,
-                site,
-                public,
-                (urgency, checks),
-                escalation,
-                offers,
+                pending, site, public, urgency, escalation, offers,
             ))
         };
         let candidate = render(pending, &ids, Offers::new())?;
@@ -230,8 +222,6 @@ impl ManagementPlane {
         )
         .map(|subject| with_local_page(subject, pending.embedded_local_page))
         .map_err(|_| Ending::DeliveryFailed)?;
-        let asks = checks && pending.choices.iter().any(|one| one.asks_for_the_check());
-        let subject = with_public_check(subject, asks);
         if pending.reach != Reach::Unsaid {
             // The subject says what each choice means, for the answer as well.
             let offers = pending.offers(store, &subject, &delivered);
@@ -453,25 +443,6 @@ pub(crate) fn website_access_copy(
     (prompt, facts)
 }
 
-impl BrowserGrantChoice {
-    /// Always allowing all public sites reaches too far for a tap, also where the person has
-    /// switched the check off for everyday permissions. A signed permission for it never
-    /// counts after a tap.
-    pub(crate) fn asks_for_the_check(self) -> bool {
-        self == Self::AllSitesAlways
-    }
-
-    /// The option of this choice. `checks` says whether Approvals can ask for the device
-    /// check on one choice.
-    pub(crate) fn checked(self, option: ConsentOption, checks: bool) -> ConsentOption {
-        if checks && self.asks_for_the_check() {
-            option.with_check()
-        } else {
-            option
-        }
-    }
-}
-
 /// One granting choice of a website card. `scopes` names the sites the
 /// choice covers, and `subdomains` says which of an Always choice's entries
 /// cover a whole domain; public-sites choices ignore both.
@@ -550,12 +521,11 @@ pub(crate) fn website_option(
     }
 }
 
-/// `checks` says whether Approvals can ask for the device check on one choice.
 fn render_question(
     pending: &PendingBrowserGrant,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
-    (urgency, checks): (Urgency, bool),
+    urgency: Urgency,
     escalation: bool,
     mut offers: Offers,
 ) -> Value {
@@ -595,7 +565,7 @@ fn render_question(
             .map(|&choice| {
                 let offer = offers.iter().position(|(offered, _)| *offered == choice);
                 let counts = offer.map_or(Counts::Unsaid, |at| offers.swap_remove(at).1);
-                let option = if choice.all_sites() {
+                if choice.all_sites() {
                     website_option(
                         choice,
                         "",
@@ -610,8 +580,7 @@ fn render_question(
                         &domain_scopes
                     };
                     website_option(choice, scopes, subdomains, site, counts)
-                };
-                choice.checked(option, checks)
+                }
             })
             .collect(),
         decline: ConsentOption::decline(super::BROWSER_GRANT_DECLINE, "Don't allow"),

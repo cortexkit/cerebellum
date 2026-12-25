@@ -15,7 +15,7 @@ use crate::management::website_offer::{
     always_site_label, exact_site_label, website_access_copy, website_option, Counts, Subdomains,
 };
 use crate::management::BrowserGrantChoice;
-use crate::permission_cards::website_subject::{encode, with_public_check, WebsiteGrantTerms};
+use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
 use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
 use serde_json::{json, Value};
@@ -65,13 +65,7 @@ impl Context<'_> {
                 .collect::<Vec<_>>();
             let public = all_public_offer(site_terms.severity, &site_terms.hazards, &ids)
                 .map_err(|_| delivery_failed())?;
-            let body = site_question(
-                &grant.origin,
-                site,
-                public,
-                (choices, session.can_check_one_choice()),
-                escalation,
-            );
+            let body = site_question(&grant.origin, site, public, choices, escalation);
             Ok(GrantCardRequest::user_browser_site(
                 &body,
                 CONSENT_DEADLINE,
@@ -99,12 +93,9 @@ impl Context<'_> {
             &subject::user_browser_site(&grant.origin),
             grant_ids.clone(),
             site_terms.clone(),
-            false,
+            device_check,
         )
         .map_err(|_| delivery_failed())?;
-        let asks = session.can_check_one_choice()
-            && choices.iter().any(|choice| choice.asks_for_the_check());
-        let subject = subject::with_device_check(with_public_check(subject, asks), device_check);
         let intent = UserBrowserGrant {
             holder,
             origin: grant.origin.clone(),
@@ -149,7 +140,7 @@ fn site_question(
     origin: &str,
     site: WebsiteAccessOffer,
     public: Option<WebsiteAccessOffer>,
-    (choices, checks): (&[BrowserGrantChoice], bool),
+    choices: &[BrowserGrantChoice],
     escalation: bool,
 ) -> Value {
     let (prompt, access_facts) = website_access_copy("Your Chrome", site, public, escalation);
@@ -171,23 +162,20 @@ fn site_question(
         facts,
         grants: choices
             .iter()
-            .map(|&choice| {
-                let option = match choice {
-                    BrowserGrantChoice::SiteThirtyMinutes => {
-                        website_option(choice, exact, subdomains, site, Counts::Unsaid)
-                    }
-                    BrowserGrantChoice::OriginAlways => {
-                        website_option(choice, &always, subdomains, site, Counts::Unsaid)
-                    }
-                    _ => website_option(
-                        choice,
-                        "",
-                        Subdomains::None,
-                        public.expect("offered public terms"),
-                        Counts::Unsaid,
-                    ),
-                };
-                choice.checked(option, checks)
+            .map(|&choice| match choice {
+                BrowserGrantChoice::SiteThirtyMinutes => {
+                    website_option(choice, exact, subdomains, site, Counts::Unsaid)
+                }
+                BrowserGrantChoice::OriginAlways => {
+                    website_option(choice, &always, subdomains, site, Counts::Unsaid)
+                }
+                _ => website_option(
+                    choice,
+                    "",
+                    Subdomains::None,
+                    public.expect("offered public terms"),
+                    Counts::Unsaid,
+                ),
             })
             .collect(),
         decline: ConsentOption::decline(SITE_DENY, "Don't allow"),

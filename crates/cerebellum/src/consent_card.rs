@@ -37,9 +37,6 @@ pub(crate) struct ConsentOption {
     detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     group: Option<&'static str>,
-    /// Taking this choice needs the person's device check, whatever the card itself says.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    require_presence: bool,
     /// The label for an app that can't have `grant` signed.
     #[serde(skip_serializing_if = "Option::is_none")]
     local_label: Option<String>,
@@ -63,7 +60,6 @@ impl ConsentOption {
             effect: Effect::Grant,
             detail: None,
             group: None,
-            require_presence: false,
             local_label: None,
             grant: None,
         }
@@ -80,10 +76,6 @@ impl ConsentOption {
     }
     pub fn danger(mut self) -> Self {
         self.group = Some("danger");
-        self
-    }
-    pub fn with_check(mut self) -> Self {
-        self.require_presence = true;
         self
     }
     pub fn decline(id: impl Into<String>, label: impl Into<String>) -> DeclineOption {

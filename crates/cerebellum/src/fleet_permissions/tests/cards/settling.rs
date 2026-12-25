@@ -275,8 +275,9 @@ async fn the_signed_choice_counts_also_when_the_older_one_cant_be_removed() {
     undo.unwrap()();
 }
 
+/// The person decides in the settings whether a tap is enough, also for the widest choice.
 #[tokio::test]
-async fn only_always_for_all_public_sites_asks_for_the_check_by_itself() {
+async fn always_for_all_public_sites_leaves_the_check_to_the_setting() {
     let mut features = approvals();
     features.option_presence = true;
     for signed in [true, false] {
@@ -284,48 +285,10 @@ async fn only_always_for_all_public_sites_asks_for_the_check_by_itself() {
         let desk = Desk::ready().await;
         let module = module_with(&desk, ScriptedConsent::new(), features).await;
         let card = module.card_for(&[SITE], 3).await;
-        for choice in card["options"].as_array().unwrap() {
-            let public = choice["id"] == PUBLIC;
-            let asks = choice.get("require_presence");
-            assert_eq!(asks, public.then_some(&json!(true)), "{choice}");
-            let lasting = public || choice["id"] == ALWAYS;
-            assert_eq!(choice.get("grant").is_some(), signed && lasting);
-        }
-        // The card as a whole leaves it to the person's setting.
+        assert_eq!(option(&card, PUBLIC).get("grant").is_some(), signed);
         assert_eq!(card["everyday"], true);
-        assert!(card.get("require_presence").is_none());
-
-        // The answer is read as on every other card.
-        desk.pass(2);
-        let answer = if signed {
-            desk.signed(&card, PUBLIC)
-        } else {
-            desk.chosen(PUBLIC, None)
-        };
-        module.consent.feed(json!([answer]));
-        module.opens_without_a_card("https://example.org").await;
+        for part in std::iter::once(&card).chain(card["options"].as_array().unwrap()) {
+            assert!(part.get("require_presence").is_none(), "{part}");
+        }
     }
-}
-
-/// A person who allows all public sites on a card that was filed without the check isn't
-/// asked for it. So a call that would ask for it needs a card of its own.
-#[tokio::test]
-async fn a_card_without_the_check_isnt_taken_for_one_with_it() {
-    let desk = Desk::ready().await;
-    let module = module(&desk).await;
-    module.card_for(&[SITE], 3).await;
-    let subject = |id: &str| module.planes.consent.raised(id).unwrap().subject;
-    let without = subject(CARD);
-    let mut features = approvals();
-    features.option_presence = true;
-    module.consent.script.report_features(Some(features));
-    // The next call reads the answers first, and there is none.
-    module.consent.feed(json!([]));
-    let card = module.card_for_as("with-the-check", &[SITE], 3).await;
-    assert_eq!(option(&card, PUBLIC)["require_presence"], true);
-    assert_eq!(module.consent.cards().len(), 2);
-    assert_eq!(
-        subject("with-the-check"),
-        format!("{without}:public_always_presence=true")
-    );
 }
