@@ -68,6 +68,19 @@ pub(super) struct RequestedRemoval {
     pub(super) at_ms: u64,
 }
 
+/// A "Don't allow" that a person said on this computer and that now counts here alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SaidHere {
+    pub(super) deny_id: String,
+    /// The vault refused to sign it, so no other computer gets it.
+    #[serde(default)]
+    pub(super) never_signed: bool,
+    /// The person removed it on this computer.
+    #[serde(default)]
+    pub(super) lifted: bool,
+}
+
 /// Approvals repeats a request daily until it's confirmed, and forgets a
 /// confirmed one after 30 days.
 const REQUESTS_KEPT_MS: u64 = 60 * 24 * 60 * 60 * 1_000;
@@ -83,6 +96,10 @@ pub(super) struct Saved {
     /// version, which an update can change, so each start works it out anew.
     pub(super) in_effect: serde_json::Value,
     pub(super) requested_removals: Vec<RequestedRemoval>,
+    /// Kept as it is. This version writes no "Don't allow" of its own, but the next one
+    /// does, and a computer can come back from it to this version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) said_here: Vec<SaidHere>,
 }
 
 impl Saved {
@@ -93,6 +110,7 @@ impl Saved {
             state: State::default(),
             in_effect: serde_json::Value::Null,
             requested_removals: Vec::new(),
+            said_here: Vec::new(),
         }
     }
 
