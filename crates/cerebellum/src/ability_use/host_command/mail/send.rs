@@ -201,7 +201,7 @@ impl Services {
         stop: &mut oneshot::Receiver<()>,
         answer_by: &AnswerBy,
     ) -> Result<Approval, Refusal> {
-        let Evaluation { computer, path } = evaluation;
+        let Evaluation { computer, path, .. } = evaluation;
         let Path::Review(review) = path else {
             return Ok(Approval::Granted);
         };
@@ -476,7 +476,11 @@ async fn prepare_and_send<R: Request, A: Adapter>(
         }
         Err(refusal) => Outcome::MailRefused(refusal),
     };
-    if let Path::Review(review) = &evaluation.path {
+    let review = match &evaluation.path {
+        Path::Review(review) => Some(review),
+        _ => evaluation.answered.as_ref(),
+    };
+    if let Some(review) = review {
         if services.management.email_rules.remove_review(review).await {
             context.terminal.rule_save.taken_back();
         }

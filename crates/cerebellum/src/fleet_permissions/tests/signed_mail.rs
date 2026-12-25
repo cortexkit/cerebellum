@@ -216,6 +216,18 @@ impl Phone {
         caught_up.await.unwrap();
     }
 
+    /// This computer leaves its group and comes back. It may have missed something, so the
+    /// records pause.
+    pub(crate) async fn begin_a_pause(&self) {
+        let mut away = book();
+        away["fleet_id"] = Value::Null;
+        for book in [away, book()] {
+            let book = book.to_string();
+            self.grants.take_key_book(book.as_bytes()).await;
+        }
+        assert!(self.grants.fleet.list_is_incomplete());
+    }
+
     /// Connected Devices doesn't answer any more, so no signature can be checked.
     pub(crate) fn keys_are_gone(&self) {
         self.grants.fleet.key_book_lost();
