@@ -764,6 +764,10 @@ pub trait OwnedBrowserProcess: Send {
     ) -> Result<Vec<crate::snapshot_store::FrameDocument>, NavigationDriveError> {
         Ok(Vec::new())
     }
+    /// See [`crate::browser::navigation::CdpNavigationDriver::local_frames_seen`].
+    fn local_frames_seen(&mut self) -> Result<u64, NavigationDriveError> {
+        Ok(0)
+    }
     fn set_read_frames(
         &mut self,
         frames: Vec<crate::snapshot_store::FrameDocument>,
@@ -2207,16 +2211,6 @@ impl OperationGuard {
         )
     }
 
-    pub(crate) fn frame_documents(
-        &mut self,
-        context: &str,
-        deadline_ms: u64,
-    ) -> Result<Vec<crate::snapshot_store::FrameDocument>, NavigationDriveError> {
-        self.drive(
-            |e| e,
-            |process| process.frame_documents(context, deadline_ms),
-        )
-    }
     pub(crate) fn set_read_frames(
         &mut self,
         frames: Vec<crate::snapshot_store::FrameDocument>,

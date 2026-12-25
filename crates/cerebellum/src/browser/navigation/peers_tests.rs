@@ -493,3 +493,58 @@ fn child_session_peer_survives_an_unpaused_frame_process_swap() {
     );
     assert!(network.is_public(ORIGIN));
 }
+
+/// A sandboxed frame has no origin of its own, so what was seen before about the site it
+/// comes from is looked up by its address.
+#[test]
+fn a_sandboxed_frame_keeps_the_history_of_the_site_it_comes_from() {
+    let mut driver = attached_driver([response("target-own", "earlier", Some("192.168.1.1"))]);
+    driver.enable_connection_service();
+    while driver.service_connection().unwrap() {}
+    let tree = |url: String| {
+        json!({
+            "frame":{"id":"target-own","loaderId":"main","url":"https://other.example/","securityOrigin":"https://other.example"},
+            "childFrames":[{"frame":{"id":"child","parentId":"target-own","loaderId":"child-loader","url":url,"securityOrigin":"null"}}]
+        })
+    };
+    for (url, seen) in [
+        (format!("{ORIGIN}/frame"), true),
+        ("https://ads.example.net/frame".to_owned(), false),
+        ("data:text/html,hello".to_owned(), false),
+    ] {
+        let mut documents = Vec::new();
+        driver
+            .collect_frame_documents(&tree(url.clone()), None, "session-own", &mut documents)
+            .unwrap();
+        assert_eq!(documents[1].origin, "null");
+        assert_eq!(documents[1].network.private_origin_seen, seen, "{url}");
+        assert!(!documents[1].network.is_public("null"), "{url}");
+    }
+}
+
+#[test]
+fn only_embedded_pages_of_the_local_network_are_counted() {
+    let seen = |events: Vec<Value>| {
+        let mut driver = attached_driver(events);
+        driver.enable_connection_service();
+        while driver.service_connection().unwrap() {}
+        driver.local_frames_seen()
+    };
+    let named = |frame: &str, url: &str, address: Option<&str>| {
+        let mut event = response(frame, "loader", address);
+        event["params"]["response"]["url"] = json!(url);
+        event
+    };
+    // The page itself is checked on its own, whatever its address.
+    assert_eq!(
+        seen(vec![response("target-own", "main", Some("192.168.1.1"))]),
+        0
+    );
+    let public = Some("93.184.216.34");
+    assert_eq!(seen(vec![response("child", "ad", public)]), 0);
+    assert_eq!(seen(vec![response("child", "ad", None)]), 0);
+    assert!(seen(vec![response("child", "ad", Some("192.168.1.1"))]) > 0);
+    assert!(seen(vec![named("child", "http://wiki.corp/", public)]) > 0);
+    assert!(seen(vec![named("child", "http://router.lan/", None)]) > 0);
+    assert_eq!(seen(vec![named("child", "http://8.8.8.8/", public)]), 0);
+}

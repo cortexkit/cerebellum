@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_grants::{
-    AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse,
+    AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse, RefusedAddress,
 };
 use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::classification::{
@@ -482,14 +482,15 @@ impl AuthorizationDecision {
     }
 
     /// Whether a read must leave out embedded pages of the local network. Only a
-    /// person's yes on this computer stands for those, too: whoever answered on
-    /// another computer was in another network.
+    /// person's yes on this computer for this site stands for those, too. Whoever
+    /// answered on another computer was in another network, and a yes for all public
+    /// sites names no local one.
     pub(crate) fn reads_public_frames_only(&self) -> bool {
         self.baseline
             || self
                 .agent_grant
                 .as_ref()
-                .is_some_and(|used| used.row().is_shared())
+                .is_some_and(|used| used.row().needs_public_address())
     }
 
     pub fn authorization_decision_id(&self) -> &str {
@@ -659,7 +660,12 @@ impl GrantStore {
 
     /// Remember that a permission for this site wasn't enough because of an address
     /// in the local network, so that a request for the site raises a card.
-    pub(crate) fn note_address_refusal(&self, conversation_key: &str, origin: &str) {
+    pub(crate) fn note_address_refusal(
+        &self,
+        conversation_key: &str,
+        origin: &str,
+        address: RefusedAddress,
+    ) {
         if let (Some(caller), Some(grants), Some(origin)) = (
             current_standing_caller(),
             &self.agent_grants,
@@ -667,7 +673,7 @@ impl GrantStore {
         ) {
             grants
                 .address_refusals
-                .note((&caller.holder, conversation_key), &origin);
+                .note((&caller.holder, conversation_key), &origin, address);
         }
     }
 
@@ -706,7 +712,11 @@ impl GrantStore {
             });
             let Some(used) = used else {
                 if address != SiteAddress::Public && grants.covers(&caller.holder, &demand) {
-                    grants.address_refusals.note(conversation, &origin);
+                    let refused = match address {
+                        SiteAddress::NotPublic => RefusedAddress::Page,
+                        _ => RefusedAddress::NotKnown,
+                    };
+                    grants.address_refusals.note(conversation, &origin, refused);
                 }
                 return None;
             };

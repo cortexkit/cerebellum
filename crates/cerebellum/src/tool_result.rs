@@ -2587,7 +2587,7 @@ mod tests {
             (
                 refusal(
                     "stale_snapshot",
-                    "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
+                    "The login wasn't filled completely, and some of it may be on the page. Pictures of it are refused until you open the page again. Do that before you call fill_login again.",
                     json!({"reason_code": "document_changed"}),
                 ),
                 vec!["Stale snapshot.", "Reason: document changed."],

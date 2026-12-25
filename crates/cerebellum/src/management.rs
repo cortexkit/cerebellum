@@ -794,6 +794,8 @@ pub(crate) struct PendingBrowserGrant {
     /// The attested agent standing rows are recorded for, present only when
     /// the card offered a standing option.
     standing_agent: Option<String>,
+    /// The page shows one of the person's own network, and the card says so.
+    embedded_local_page: bool,
 }
 
 /// One granting option of the browser site-access card, and what answering
@@ -1734,7 +1736,8 @@ impl ManagementPlane {
                 // row that needs a public one would be refused again.
                 let refused = store
                     .address_refusals
-                    .contains((holder, conversation_key), origin);
+                    .get((holder, conversation_key), origin)
+                    .is_some();
                 let selected = store.authorize_filtered(holder, demand(origin), |row| {
                     !(refused && row.needs_public_address())
                 });
@@ -1813,6 +1816,8 @@ impl ManagementPlane {
             choices: choices.clone(),
             frozen_subject: None,
             standing_agent: standing_agent.map(str::to_string),
+            // Looked up when the card is filed, once its holder is settled.
+            embedded_local_page: false,
         };
         let question = Question {
             prepared: PreparedConsent::Browser(pending),

@@ -7,6 +7,7 @@
 //! they live only in memory.
 
 mod address_refusals;
+pub(crate) use address_refusals::RefusedAddress;
 pub(crate) mod browser_answer;
 mod deleted;
 mod enforcement;

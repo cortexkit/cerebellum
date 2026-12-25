@@ -218,6 +218,18 @@ impl Shared {
         page.copied_text = None;
     }
 
+    /// Chrome brings the first page back as it was left, with what its fields held.
+    fn go_back_to_filled_page(&self) {
+        let mut page = self.lock();
+        page.document = 1;
+        page.main_url = format!("{SITE}/signin");
+        page.form_removed = false;
+        // The page had shown the password in plain text before.
+        page.password_type = "text".into();
+        page.values.insert(USERNAME_NODE, USERNAME.into());
+        page.values.insert(PASSWORD_NODE, PASSWORD.into());
+    }
+
     fn value(&self, node: u64) -> String {
         self.lock().values.get(&node).cloned().unwrap_or_default()
     }
@@ -2254,6 +2266,62 @@ async fn navigation_reply_releases_quarantine_only_after_main_loader_replacement
             .fill_window_open_for_test(&identity())
             .await
     );
+}
+
+/// Chrome keeps pages the tab has left and can show one again with its fields still
+/// filled. By then nothing knows what to mask, so the page isn't read at all.
+#[tokio::test]
+#[cfg(not(windows))] // Needs Windows fill_login.
+async fn a_filled_page_that_comes_back_is_not_read_until_it_is_opened_anew() {
+    let open = |url: String| json!({"url":url,"intent":"navigate the test page","wait":"none","read_page":false,"severity":{"tier":1,"credential":false,"financial":false}});
+    for by_the_fonso in [true, false] {
+        let fixture = fixture(Page::default(), VaultState::default()).await;
+        let old_refs = fixture.fill_arguments(false).await;
+        assert_eq!(fixture.fill(false).await["outcome"], "ok");
+        let asked = fixture.vault.requests().len();
+        if by_the_fonso {
+            let left = fixture
+                .call("browser.navigate", open(format!("{SITE}/home")))
+                .await;
+            assert_eq!(left["outcome"], "ok", "{left}");
+        } else {
+            fixture.page.navigate_away();
+        }
+        // The page in between is an ordinary one.
+        assert_eq!(fixture.screenshot().await["outcome"], "ok");
+        assert_eq!(fixture.snapshot("ax").await["outcome"], "ok");
+
+        for _ in 0..2 {
+            fixture.page.go_back_to_filled_page();
+            for mode in ["actionable", "ax", "dom_full"] {
+                let read = fixture
+                    .call("browser.snapshot", json!({"mode": mode}))
+                    .await;
+                assert_eq!(reason_code(&read), "filled_login_expired", "{read}");
+                assert!(!contains_password(&read), "{read}");
+            }
+            let picture = fixture.screenshot().await;
+            assert_eq!(reason_code(&picture), "filled_login_expired", "{picture}");
+            // Leaving it frees the next page, however often that happens.
+            fixture.page.navigate_away();
+            assert_eq!(fixture.screenshot().await["outcome"], "ok");
+        }
+
+        if !by_the_fonso {
+            fixture.page.go_back_to_filled_page();
+            let refilled = fixture.call("browser.fill_login", old_refs).await;
+            assert_eq!(reason_code(&refilled), "filled_login_expired", "{refilled}");
+            assert_eq!(fixture.vault.requests().len(), asked);
+        }
+
+        fixture.page.go_back_to_filled_page();
+        let anew = fixture
+            .call("browser.navigate", open(format!("{SITE}/signin")))
+            .await;
+        assert_eq!(anew["outcome"], "ok", "{anew}");
+        assert_eq!(fixture.snapshot("ax").await["outcome"], "ok");
+        assert_eq!(fixture.screenshot().await["outcome"], "ok");
+    }
 }
 
 // ---------------------------------------------------------------------------
