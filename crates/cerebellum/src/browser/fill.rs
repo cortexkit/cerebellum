@@ -177,6 +177,7 @@ pub enum SecretUseRefusalReason {
     UnknownName,
     OtherDestination,
     NoFonso,
+    ComputerRemoved,
 }
 
 impl SecretUseRefusalReason {
@@ -186,6 +187,7 @@ impl SecretUseRefusalReason {
             "unknown_name" => Some(Self::UnknownName),
             "other_destination" => Some(Self::OtherDestination),
             "no_fonso" => Some(Self::NoFonso),
+            "computer_removed" => Some(Self::ComputerRemoved),
             _ => None,
         }
     }
@@ -196,6 +198,7 @@ impl SecretUseRefusalReason {
             Self::UnknownName => "unknown_name",
             Self::OtherDestination => "other_destination",
             Self::NoFonso => "no_fonso",
+            Self::ComputerRemoved => "computer_removed",
         }
     }
 }
@@ -405,6 +408,7 @@ impl FillRefusal {
                 Some(SecretUseRefusalReason::UnknownName) => "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.",
                 Some(SecretUseRefusalReason::OtherDestination) => "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
                 Some(SecretUseRefusalReason::NoFonso) => "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
+                Some(SecretUseRefusalReason::ComputerRemoved) => "This computer isn't in the person's CortexKit account any more, so what they allowed for all their computers doesn't count here. Tell them. It counts again once they sign in to the same account on this computer.",
                 None => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
             },
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
@@ -1839,6 +1843,11 @@ mod tests {
                 "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
                 json!({"reason_code": "login_unavailable", "reason": "no_fonso"}),
             ),
+            (
+                Some(SecretUseRefusalReason::ComputerRemoved),
+                "This computer isn't in the person's CortexKit account any more, so what they allowed for all their computers doesn't count here. Tell them. It counts again once they sign in to the same account on this computer.",
+                json!({"reason_code": "login_unavailable", "reason": "computer_removed"}),
+            ),
         ];
         for (reason, remedy, detail) in cases {
             let refusal = FillRefusal::LoginUnavailable { reason };
@@ -2224,6 +2233,9 @@ mod tests {
             FillRefusal::LoginUnavailable {
                 reason: Some(SecretUseRefusalReason::NoFonso),
             },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::ComputerRemoved),
+            },
             FillRefusal::VaultUnavailable,
             FillRefusal::Aborted {
                 reason_code: "document_changed",
@@ -2292,6 +2304,9 @@ mod tests {
             },
             FillRefusal::LoginUnavailable {
                 reason: Some(SecretUseRefusalReason::NoFonso),
+            },
+            FillRefusal::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::ComputerRemoved),
             },
             FillRefusal::VaultUnavailable,
             FillRefusal::Aborted {

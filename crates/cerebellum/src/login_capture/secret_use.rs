@@ -633,13 +633,13 @@ mod tests {
             .expect("SHA256SUMS lists samples.json");
         assert_eq!(
             listed,
-            "20cf994b026a171d0527548da00d0ea823bcb573558be508ad3c817a6bb4f45f"
+            "218fcc82aa7910e371810d5ef2212cb3eebbf333c57f311c7fcf620f59f68e83"
         );
         assert_eq!(format!("{:x}", Sha256::digest(SAMPLES)), listed);
 
         let samples: serde_json::Value = serde_json::from_slice(SAMPLES).unwrap();
         let samples = samples.as_array().unwrap();
-        assert_eq!(samples.len(), 7);
+        assert_eq!(samples.len(), 9);
         let mut seen = Vec::new();
         for sample in samples {
             let caller = sample["caller"].as_str().unwrap();
@@ -654,6 +654,9 @@ mod tests {
                 ("reserved:aft" | "reserved:cerebellum", "no_fonso") => {
                     Some(SecretUseRefusalReason::NoFonso)
                 }
+                ("reserved:aft" | "reserved:cerebellum", "computer_removed") => {
+                    Some(SecretUseRefusalReason::ComputerRemoved)
+                }
                 ("reserved:cingulate", "another_caller") => None,
                 other => panic!("unaccounted pre-tag sample: {other:?}"),
             };
@@ -663,7 +666,7 @@ mod tests {
         }
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 7, "all seven pre-tag cases are exercised once");
+        assert_eq!(seen.len(), 9, "all nine pre-tag cases are exercised once");
     }
 
     #[test]
@@ -675,6 +678,10 @@ mod tests {
                 Some(SecretUseRefusalReason::OtherDestination),
             ),
             ("no_fonso", Some(SecretUseRefusalReason::NoFonso)),
+            (
+                "computer_removed",
+                Some(SecretUseRefusalReason::ComputerRemoved),
+            ),
         ] {
             let body = format!(
                 r#"{{"error":{{"code":"not_found","class":"permanent","reason":"{word}"}}}}"#
