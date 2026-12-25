@@ -1268,6 +1268,7 @@ mod tests {
             expected["callosum"]["phone_operations"].as_array_mut().unwrap().extend([
                 json!({"surface": "management", "name": "email_senders.list", "audience": ["phone", "app"]}),
                 json!({"surface": "management", "name": "email_rules.add", "audience": ["phone", "app"]}),
+                json!({"surface": "management", "name": "email_rules.prepare", "audience": ["phone", "app"]}),
             ]);
         }
         assert_eq!(
