@@ -40,10 +40,13 @@ const MSVC_PROGRAM_LINK_ARGS: &[&str] = &[
     "delayimp.lib",
     // Not a mistake when a program uses only some of these DLLs.
     "/IGNORE:4199",
-    // Windows ignores a manifest file beside a program that embeds its own.
-    // The linker's default manifest asks for `asInvoker` and nothing else, so
-    // DPI awareness, long paths and the code page stay as they are without one.
-    "/MANIFEST:EMBED",
+    // Windows ignores a manifest file beside a program that embeds its own. Ours
+    // comes from `cortexkit_windows_program_info::embed`, together with the name
+    // and the icon: a program has one directory of resources, so a manifest that
+    // the linker embeds beside that one is never found. It asks for `asInvoker`
+    // and nothing else, so DPI awareness, long paths and the code page stay as
+    // they are without one.
+    "/MANIFEST:NO",
 ];
 
 /// The options for the target being built. Empty unless Microsoft's linker (or
