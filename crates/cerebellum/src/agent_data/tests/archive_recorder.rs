@@ -26,7 +26,7 @@ use subc_protocol::FrameType::{Error, Response};
 const OUTPUT: &str = "CEREBELLUM_AGENT_DATA_ARCHIVE_RECORDING_OUTPUT";
 
 /// The cerebellum commit whose agent-data behaviour the README describes.
-const RECORDED_AT: &str = "8af0c0419";
+const RECORDED_AT: &str = "42508e087";
 
 /// Samples by name, each `{name, frame, request, reply}`.
 #[derive(Default)]
