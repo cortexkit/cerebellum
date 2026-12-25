@@ -16,7 +16,7 @@ use crate::email_rules::RecipientScope;
 /// What became of a "Don't allow".
 pub(crate) enum Forbidden {
     /// It counts on every computer. `None` if it was lifted again since.
-    Everywhere(Option<SharedDeny>),
+    Everywhere(Option<Box<SharedDeny>>),
     /// It can't be shared now, and nothing was written. A rule of this computer can still
     /// say it.
     NotShared,
@@ -82,6 +82,7 @@ impl AgentGrants {
         self.fleet.work.notify_one();
         let denies = self.fleet.mail().listed().await.denies;
         let mut denies = denies.into_iter();
-        Forbidden::Everywhere(denies.find(|deny| deny.deny_id == id && deny.says(&row)))
+        let said = denies.find(|deny| deny.deny_id == id && deny.says(&row));
+        Forbidden::Everywhere(said.map(Box::new))
     }
 }

@@ -208,7 +208,7 @@ impl Call<'_> {
             return Err(email_rules::Error::HandoffOutstanding.into());
         }
         let row = row
-            .as_ref()
+            .as_deref()
             .and_then(crate::permissions::describe_shared_deny);
         let row = row.ok_or_else(Failure::unconfirmed)?;
         Ok(Some(json!({"result": {"rules": [row]}})))

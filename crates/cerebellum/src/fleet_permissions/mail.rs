@@ -130,8 +130,8 @@ pub(super) fn resource_for(recipients: &RecipientScope) -> Option<Resource> {
 /// Read a row that is about a connected account.
 pub(super) fn read_row(row: &Row) -> Result<MailRow, &'static str> {
     let subject = row.subject();
-    let sender = Some(&subject.id)
-        .filter(|_| subject.kind == SubjectKind::Connection)
+    let sender = (subject.kind == SubjectKind::Connection)
+        .then_some(&subject.id)
         .and_then(|id| sender_in(id))
         .ok_or(SUBJECT_UNSUPPORTED)?;
     let email = row
