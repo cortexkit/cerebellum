@@ -12,7 +12,7 @@ use cerebellum::mail_desk::{made_by_programs, CommandMessage, Email, Made, Repli
 use cerebellum_macos::apple_mail::reply_probe::Change;
 use serde_json::json;
 
-use crate::answers::{Case, THROWN_AWAY};
+use crate::answers::{not_listed, Case, THROWN_AWAY};
 use crate::describe;
 use crate::guard::{self, ADDRESS};
 use crate::limit_case::{Asked, Seen, NEARLY};
@@ -67,7 +67,7 @@ impl Probe {
         let listed = listed.map_err(Stop::Failed)?.reply;
         let case = Case::read(name)?;
         let Some((id, _)) = case.find(&listed) else {
-            return failed(format!("the reader doesn't list the mail of case {name}"));
+            return Err(not_listed(name, &listed));
         };
         let calls = Calls {
             mail: &mail,

@@ -22,10 +22,10 @@ concurrency:
 env:
   # The signing key's ID in CortexKit's signed key list, where it must be active.
   BRIDGE_PEER_KEY_ID: "cerebellum-peer-1"
-  # Oldest core that gives us the vault permissions of our manifest on a new
-  # computer; without them a captured sign-in can't be saved. Review this floor
-  # with the release.
-  REQUIRES_CORE: "0.25.19"
+  # Oldest core that installs a module's Mac apps; an older one would unpack them
+  # and link nothing. It also gives us the vault permissions of our manifest on a
+  # new computer. Review this floor with the release.
+  REQUIRES_CORE: "0.25.36"
   # The text of the first public version has no list of changes. Every later
   # version needs .cortexkit/release-notes/v<version>.md.
   FIRST_VERSION: "0.1.0"

@@ -15,7 +15,7 @@ use cerebellum_macos::apple_mail::{
 };
 use serde_json::json;
 
-use crate::answers::{Case as Mail, THROWN_AWAY};
+use crate::answers::{not_listed, Case as Mail, THROWN_AWAY};
 use crate::guard::{self, ADDRESS};
 use crate::limit_case::NEARLY;
 use crate::reply::{arrived, Outgoing};
@@ -69,7 +69,7 @@ impl Probe {
         let listed = listed.map_err(Stop::Failed)?.reply;
         let answered = Mail::read(name)?;
         let Some((id, _)) = answered.find(&listed) else {
-            return failed(format!("the reader doesn't list the mail of case {name}"));
+            return Err(not_listed(name, &listed));
         };
 
         self.make_until(end, |made| made.messages >= NEARLY)?;
