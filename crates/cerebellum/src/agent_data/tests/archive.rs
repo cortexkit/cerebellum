@@ -147,6 +147,12 @@ async fn restore_on_a_new_computer_imports_archived_flags_through_the_door() {
     let door = Arc::new(FakeDoor::default());
     let writer = planes(&door);
     let prepared = archive(&writer, &door, &[Source::PersonBrowser]).await;
+    // Entorhinal refuses the archive if an item names another format than `describe`.
+    let describe = call(&writer, "agent_data.describe", json!({})).await;
+    assert_eq!(
+        prepared["items"][0]["format"],
+        describe["formats"]["writes"]["agent"]
+    );
     let fresh = planes(&door);
     assert_eq!(
         call(&fresh, "agent_data.diverged", cut(RESTORE_CUT)).await,

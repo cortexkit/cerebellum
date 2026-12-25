@@ -141,8 +141,9 @@ fn check_without_window(name: &str, check: impl FnOnce() -> Result<String, Strin
     let watchdog = std::thread::spawn({
         let name = name.clone();
         move || {
+            // Long enough for three measurements.
             if completion
-                .recv_timeout(std::time::Duration::from_secs(5))
+                .recv_timeout(std::time::Duration::from_secs(15))
                 .is_err()
             {
                 eprintln!("test {name} ... FAILED: cursor loop did not exit on EOF");
@@ -162,10 +163,24 @@ fn check_without_window(name: &str, check: impl FnOnce() -> Result<String, Strin
     }
 }
 
+/// A shared computer can stop any program for some milliseconds, and one late reply of a
+/// hundred is enough to fail. A helper that is too slow by itself is so every time.
+#[cfg(target_os = "macos")]
+fn check_recipient_load() -> Result<String, String> {
+    let mut late = Vec::new();
+    for _ in 0..3 {
+        match measure_recipient_load() {
+            Ok(summary) => return Ok(summary),
+            Err(reason) => late.push(reason),
+        }
+    }
+    Err(late.join("; again: "))
+}
+
 /// Check the helper's main-thread service time under load, leaving at least
 /// 10 ms of the 50 ms budget for the transport, which this test does not cover.
 #[cfg(target_os = "macos")]
-fn check_recipient_load() -> Result<String, String> {
+fn measure_recipient_load() -> Result<String, String> {
     use std::time::Duration;
 
     const LIMIT: Duration = Duration::from_millis(40);

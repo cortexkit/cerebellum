@@ -41,9 +41,10 @@ pub const CHECKPOINT_READ_FORMAT: DurableFormat = DurableFormat::new("agent-data
 /// The legacy checkpoint version used until an import parks new data or an
 /// activation makes a legacy stage effective in the checkpoint.
 const CHECKPOINT_WRITE_FORMAT: DurableFormat = DurableFormat::new("agent-data-cuts", 2);
-const FORMAT: &str = "cerebellum-marks/v1";
-/// The format `describe` names for the agent ref kind, so entorhinal can check
-/// that a receiving computer reads what this one writes.
+const STORE: &str = "cerebellum-marks/v1";
+/// The format of an agent's labels. `describe` names it, so that entorhinal can check
+/// whether a receiving computer reads what this one writes, and every prepared item
+/// has to name it, too: entorhinal refuses to archive an item in another format.
 const FLAGS_FORMAT: &str = "cerebellum-flags/1";
 const STREAM: &str = "reserved:cerebellum";
 
@@ -246,7 +247,7 @@ impl Participant {
             // Projects 0.1.161 or later).
             return Ok(json!({
                 "ref_kinds":["agent"],
-                "stores":[{"name":FORMAT,"sync_class":"shared_merged"}],
+                "stores":[{"name":STORE,"sync_class":"shared_merged"}],
                 "external":false,
                 "archive":true,
                 "formats":{"writes":{"agent":FLAGS_FORMAT},"reads":[FLAGS_FORMAT]},
@@ -418,7 +419,7 @@ impl Participant {
                     let fields = value.as_object_mut().unwrap();
                     fields.insert("ref_kind".into(), json!("agent"));
                     fields.insert("ref".into(), json!(r.r#ref));
-                    fields.insert("format".into(), json!(FORMAT));
+                    fields.insert("format".into(), json!(FLAGS_FORMAT));
                     fields.insert("frozen".into(), json!(false));
                     items.push(value);
                 }

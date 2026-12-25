@@ -78,7 +78,7 @@ pub(super) fn decode_payload(bytes: &[u8]) -> Result<Payload, ErrorBody> {
         detailed(
             RefusalCode::IncompatibleVersion,
             "unsupported marks payload",
-            json!({"found":"unknown","required":FORMAT}),
+            json!({"found":"unknown","required":FLAGS_FORMAT}),
         )
     })?;
     if payload.v != 1 {
