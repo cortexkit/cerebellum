@@ -220,6 +220,10 @@ impl State {
     /// A "Don't allow" that counts on several computers is asked about first, and
     /// for each recipient, also when the person has just approved the email. Only a
     /// device of the person can lift it.
+    ///
+    /// While one of those may be missing, no Allow counts, not even one of this
+    /// computer: the person may have refused exactly this email since. An email that
+    /// they approve on its card needs none.
     fn matching_allows(
         &self,
         rows: &[Rule],
@@ -232,6 +236,7 @@ impl State {
         if self.shared.denied(scope.agent_id, scope.recipients) {
             return Err(Refusal::Blocked);
         }
+        let asks = self.shared.paused();
         let mut allows = Vec::new();
         for row in rows.iter().filter(|row| {
             row.agent_id == scope.agent_id
@@ -244,7 +249,8 @@ impl State {
                     return Err(Refusal::Blocked);
                 }
                 Effect::Allow
-                    if !self.ended.contains(&row.agent_id)
+                    if !asks
+                        && !self.ended.contains(&row.agent_id)
                         && !scope.recipients.is_empty()
                         && scope.recipients.iter().all(|to| row.is_for_recipient(to)) =>
                 {
@@ -256,7 +262,7 @@ impl State {
         allows.extend(
             self.shared
                 .allows(scope)
-                .filter(|allow| !self.ended.contains(&allow.agent_id))
+                .filter(|allow| !asks && !self.ended.contains(&allow.agent_id))
                 .map(|allow| allow.id.clone()),
         );
         Ok(allows)

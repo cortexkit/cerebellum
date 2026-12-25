@@ -31,9 +31,13 @@ pub(crate) const RECORD: &str = "permissions.record";
 /// `confirm_operations`, so the daemon always asks the person.
 pub(crate) const UNBLOCK: &str = "permissions.unblock";
 
-/// Why a listed row doesn't count now: a removal of it may still be on its way here,
-/// so it waits until all of them were delivered.
-const CATCHING_UP: &str = "catching_up";
+/// Why a listed row doesn't count now: a removal or a "Don't allow" may still be on
+/// its way here, so it waits until all of them were delivered. Approvals shows the
+/// text as it is.
+const CATCHING_UP: (&str, &str) = (
+    "catching_up",
+    "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -301,21 +305,41 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
         .map_err(|_| StoreError::EmailRules)?;
     let names = app_names(planes, &rows).await;
     let mut grants: Vec<_> = rows.iter().map(|row| describe(row, &names)).collect();
-    let mail = shared_mail(planes, agent).await;
+    let mail = planes.management.email_rules.shared_rules().listed().await;
     grants.extend(rules.iter().map(|rule| {
         let mut row = describe_email_rule(rule);
         if rule.effect == email_rules::Effect::Allow {
+            note_paused(&mut row, mail.paused);
             note_stopped(&mut row, &mail, &rule.agent_id, &rule.recipients);
         }
         row
     }));
-    grants.extend(mail.allows.iter().map(|allow| {
+    // As for every holder that isn't one Fonso: a "Don't allow" for all of them isn't
+    // in the list of one, although it counts for it.
+    let belongs = |deny: &&SharedDeny| {
+        agent.is_none_or(
+            |agent| matches!(deny.holder(), DenyHolder::Agent { agent_id } if agent_id == agent),
+        )
+    };
+    let allows = mail.allows.iter();
+    let allows = allows.filter(|allow| agent.is_none_or(|agent| allow.agent_id == agent));
+    grants.extend(allows.map(|allow| {
         let mut row = describe_shared_allow(allow);
         note_paused(&mut row, allow.paused);
         note_stopped(&mut row, &mail, &allow.agent_id, &allow.recipients);
         row
     }));
-    grants.extend(mail.denies.iter().map(describe_shared_deny));
+    let denies: Vec<_> = mail.denies.iter().filter(belongs).collect();
+    let shown: Vec<_> = if can_offer_a_lift(planes, &denies).await {
+        denies
+            .iter()
+            .filter_map(|d| describe_shared_deny(d))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let all_shown = shown.len() == denies.len();
+    grants.extend(shown);
     let shared = store.shared_rows();
     grants.extend(
         shared
@@ -327,47 +351,36 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     grants.extend(timed_takeover_rows(planes, agent));
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let mut listed = json!({"grants": grants});
-    if store.fleet.unknown().is_some() {
-        // Some permissions are missing here, and none of the missing ones applies.
+    if store.fleet.list_is_incomplete() || !all_shown {
+        // Something is missing here: rows that can't be read or may not have come yet,
+        // or a "Don't allow" that counts and can't be shown.
         listed["incomplete"] = json!(true);
     }
     Ok(listed)
 }
 
-/// What signed records allow and refuse for Apple Mail, as far as it belongs into
-/// this list.
-async fn shared_mail(planes: &Planes, agent: Option<&str>) -> Listed {
-    let mut mail = planes.management.email_rules.shared_rules().listed().await;
-    if let Some(agent) = agent {
-        // As for every holder that isn't one Fonso: its rows aren't in the list of
-        // one, although they count for it.
-        mail.denies.retain(
-            |deny| matches!(deny.holder(), DenyHolder::Agent { agent_id } if agent_id == agent),
-        );
-        mail.allows.retain(|allow| allow.agent_id == agent);
+/// Whether Approvals can offer to lift a "Don't allow". If it can't, an app would offer
+/// an ordinary removal, which is refused.
+async fn can_offer_a_lift(planes: &Planes, denies: &[&SharedDeny]) -> bool {
+    if denies.is_empty() {
+        return true;
     }
-    // Without this capability Approvals can't offer to lift one, and an app would
-    // offer an ordinary removal, which is refused.
-    if !mail.denies.is_empty()
-        && !planes
-            .consent
-            .peer_features()
-            .await
-            .is_some_and(|features| features.permissions_sign)
-    {
-        mail.denies.clear();
-    }
-    mail
+    let features = planes.consent.peer_features().await;
+    features.is_some_and(|features| features.permissions_sign)
 }
 
-/// Say that this permission allows nothing until every removal was delivered.
+/// Say that this permission allows nothing until every removal was delivered. It isn't
+/// `waiting`: Approvals would leave such a row out, and the person couldn't remove it.
 fn note_paused(row: &mut Value, paused: bool) {
     if paused {
-        row["waiting"] = json!({"reason": CATCHING_UP});
+        let (reason, text) = CATCHING_UP;
+        row["problem"] = json!({"reason": reason, "text": text});
     }
 }
 
-/// Say that this permission allows nothing now, and because of which listed row.
+/// Say that this permission allows nothing now, and because of which "Don't allow".
+/// That one may be missing in this list: it can be for every Fonso while the list is
+/// for one, or Approvals can't show it.
 fn note_stopped(row: &mut Value, mail: &Listed, agent: &str, recipients: &RecipientScope) {
     if let Some(deny) = mail.stopped_by(agent, recipients) {
         row["stopped_by"] = json!(deny);
@@ -425,7 +438,8 @@ fn describe_shared_allow(allow: &SharedAllow) -> Value {
     })
 }
 
-fn describe_shared_deny(deny: &SharedDeny) -> Value {
+/// `None` for one that has no signed record yet. Nobody can lift it before.
+fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
     let to = deny
         .recipients()
         .map_or_else(String::new, |to| format!(" to {to}"));
@@ -437,7 +451,7 @@ fn describe_shared_deny(deny: &SharedDeny) -> Value {
         "subject_label": "Block email",
         "scope": "email_send",
         "scope_label": format!("Block email{to} with Apple Mail, from any account"),
-        "granted_at_ms": deny.denied_at_ms,
+        "granted_at_ms": deny.denied_at_ms?,
         // `deny_id` stands in the place of a permission's id, so that nobody can
         // name it in an ordinary removal.
         "fleet": {
@@ -450,7 +464,7 @@ fn describe_shared_deny(deny: &SharedDeny) -> Value {
     if let DenyHolder::Agent { agent_id } = deny.holder() {
         described["agent_id"] = json!(agent_id);
     }
-    described
+    Some(described)
 }
 
 /// A permission that counts on several computers. It reads like the same

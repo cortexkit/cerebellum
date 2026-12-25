@@ -5,6 +5,11 @@
 //! so for it these permissions don't exist and the Fonso asks again. It raises no
 //! format floor for the same reason: going back to that version stays possible.
 //!
+//! For a "Don't allow" that isn't the safe side: an older version would send what a
+//! rule of this computer allows. So the first one raises the version of
+//! `email-rules.json`, which every older version refuses then, and with it every
+//! email.
+//!
 //! `journal/` is backed up as a whole. A journal that comes back from a backup
 //! brings back permissions that the person has removed since, and nothing inside
 //! it can tell. The mark file says which removals this computer knows. It's kept
@@ -12,12 +17,14 @@
 //! permissions pause until every removal was delivered again.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use cerebellum_core::format_floor::DurableFormat;
 use cortexkit_fleet_guard::{Mark, State, MARK_FILE};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::agent_grants::save_private_atomic;
 use crate::login_capture::BackupExclusion;
@@ -27,6 +34,8 @@ pub(crate) const FILE: &str = "fleet-permissions.json";
 
 /// Beside `journal/`. The backup catalog names it as left out.
 pub(super) const MARK_FOLDER: &str = "fleet-guard";
+
+const DENY_KIND: &str = "fleet-deny/v1";
 
 /// Which computer this is, and its group, as Connected Devices last said.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +123,34 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
         }
         _ => Err(Unusable::Damaged),
     }
+}
+
+/// The groups of computers whose "Don't allow" this state holds.
+///
+/// The library keeps each record as the signed text that was delivered, and that
+/// text has a public form. Where it stands in the state is the library's own
+/// business, so this looks through all of it.
+pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
+    fn look(value: &Value, groups: &mut BTreeSet<String>) {
+        match value {
+            Value::Array(values) => values.iter().for_each(|value| look(value, groups)),
+            Value::Object(members) => members.values().for_each(|value| look(value, groups)),
+            Value::String(text) if text.contains(DENY_KIND) => {
+                let container: Value = serde_json::from_str(text).unwrap_or_default();
+                let record = &container["record"];
+                if record["kind"] == DENY_KIND {
+                    groups.extend(record["fleet_id"].as_str().map(str::to_owned));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut groups = BTreeSet::new();
+    look(
+        &serde_json::to_value(state).unwrap_or_default(),
+        &mut groups,
+    );
+    groups
 }
 
 /// Where both files are.

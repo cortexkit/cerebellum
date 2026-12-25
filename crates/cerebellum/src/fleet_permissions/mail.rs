@@ -4,7 +4,7 @@
 //! is refused for good: to the library it would be an ordinary permission, and here
 //! it would mean "send to anybody".
 
-use cingulate_grant::{canonicalize, Action, Effect, ResourceKind, Row, SubjectKind};
+use cingulate_grant::{canonicalize, Action, DenyRow, Effect, ResourceKind, Row, SubjectKind};
 use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
 use cortexkit_fleet_guard::InEffect;
 use serde_json::json;
@@ -112,10 +112,19 @@ pub(super) fn read_row(row: &Row) -> Result<MailRow, &'static str> {
     })
 }
 
-/// Whether there is a "Don't allow" that this version doesn't apply: it can't read
-/// it, or it's about something else than sending with Apple Mail.
-pub(super) fn some_deny_is_not_applied(in_effect: &InEffect) -> bool {
-    let mut denies = in_effect.denies.iter();
-    !in_effect.unread_denies.is_empty()
-        || denies.any(|deny| deny.payload.rows().iter().any(|row| !enforced(row)))
+/// Whether a "Don't allow", or a part of one, is about something else than sending
+/// with Apple Mail. Nothing here applies that.
+pub(super) fn some_deny_has_no_effect(in_effect: &InEffect) -> bool {
+    let mut rows = deny_rows(in_effect);
+    rows.any(|row| !enforced(row))
+}
+
+/// Whether there is a "Don't allow" that refuses emails here.
+pub(super) fn some_deny_is_applied(in_effect: &InEffect) -> bool {
+    deny_rows(in_effect).any(enforced)
+}
+
+fn deny_rows(in_effect: &InEffect) -> impl Iterator<Item = &DenyRow> {
+    let denies = in_effect.denies.iter();
+    denies.flat_map(|deny| deny.payload.rows())
 }

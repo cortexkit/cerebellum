@@ -78,7 +78,7 @@ async fn email_to(desk: &Desk, agent: &str, to: &[&str]) -> Verdict {
 }
 
 /// A rule that the person saved on this computer alone.
-async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: Effect) -> String {
+pub(super) async fn local(desk: &Desk, agent: &str, to: RecipientScope, effect: Effect) -> String {
     let accounts = [ReviewedAccount {
         mail_account_id: "account".into(),
         addresses: vec![ADA.into()],
@@ -526,10 +526,10 @@ async fn a_no_ends_only_with_a_lift_that_a_device_of_the_person_signed() {
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
 }
 
-/// After a restore a removal may be missing, so no permission counts. A "Don't
-/// allow" from before can only be too strict.
+/// After a restore a removal or a "Don't allow" may be missing, so no permission
+/// counts. A "Don't allow" from before can only be too strict.
 #[tokio::test]
-async fn while_the_records_pause_a_shared_no_counts_and_a_shared_permission_does_not() {
+async fn while_the_records_pause_a_shared_no_counts_and_no_permission_does() {
     let mut desk = with(&[
         allow(1, "anyone"),
         no(9, one(CEDAR), "exact:boss@acme.com").sign(),
@@ -539,10 +539,7 @@ async fn while_the_records_pause_a_shared_no_counts_and_a_shared_permission_does
     std::fs::remove_file(desk.mark()).unwrap();
     desk.restart();
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
-    // The rule of this computer goes on.
-    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
-    let rule = desk.rules.list(None).await.unwrap().remove(0);
-    desk.rules.revoke(&rule.rule_id).await.unwrap();
+    // Another "Don't allow" may be missing, so a rule of this computer doesn't count.
     assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Asks);
     // One that comes during the pause counts at once, too.
     let eve = no(10, one(CEDAR), "exact:eve@acme.com");
@@ -620,7 +617,7 @@ async fn the_files_of_the_version_before_this_one_open() {
     assert!(desk.allows("https://www.example.com", COMPOSE));
     assert!(!desk.allows("https://example.org", COMPOSE));
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    assert_eq!(desk.grants.fleet.health_message(), None);
+    assert!(desk.health().is_empty());
     assert_eq!(std::fs::read(desk.file()).unwrap(), FILE);
     // It goes on from there, and reads what it saves itself.
     desk.devices.say(|_| {});
@@ -734,6 +731,8 @@ async fn an_email_waits_until_the_records_of_a_start_were_saved() {
     // The outbox tries again.
     desk.grants.clear_fleet_outbox(true).await;
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Asks);
+    desk.caught_up().await;
     assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
 }
 
@@ -755,17 +754,20 @@ async fn health_names_a_no_that_is_not_applied_here_without_saying_about_whom() 
         change(&mut row);
         No::new(9, vec![row]).sign()
     };
-    for (case, record, applied) in [
-        ("for Mail", other(|_| {}), true),
+    const FINE: Option<&str> = None;
+    const UPDATE: Option<&str> = Some("update Browser and Computer Use");
+    const NO_EFFECT: Option<&str> = Some("has no effect on this computer");
+    for (case, record, says) in [
+        ("for Mail", other(|_| {}), FINE),
         (
             "for sending with Mail",
             other(|row| row.actions = Some(vec![deny_action("send")])),
-            true,
+            FINE,
         ),
         (
             "in a later form",
             no(9, one(CEDAR), "exact:boss@acme.com").sign_in_a_later_form(),
-            false,
+            UPDATE,
         ),
         (
             "for one account",
@@ -773,7 +775,7 @@ async fn health_names_a_no_that_is_not_applied_here_without_saying_about_whom() 
                 row.subject.kind = SubjectKind::Connection;
                 row.subject.id = "apple-mail:ada@work.example".into();
             }),
-            false,
+            NO_EFFECT,
         ),
         (
             "for the browser",
@@ -781,12 +783,12 @@ async fn health_names_a_no_that_is_not_applied_here_without_saying_about_whom() 
                 row.subject.id = "browser".into();
                 row.resource = site(CEDAR, EXAMPLE, "browse").resource;
             }),
-            false,
+            NO_EFFECT,
         ),
         (
             "for another action",
             other(|row| row.actions = Some(vec![deny_action("draft")])),
-            false,
+            NO_EFFECT,
         ),
         (
             "for Mail and the browser",
@@ -796,27 +798,23 @@ async fn health_names_a_no_that_is_not_applied_here_without_saying_about_whom() 
                 let mail = no_email(one(CEDAR), Some("exact:boss@acme.com"));
                 No::new(9, vec![mail, second]).sign()
             },
-            false,
+            NO_EFFECT,
         ),
     ] {
         let mut desk = with(&[allow(1, ACME), record]).await;
         for start in ["now", "after a restart"] {
-            let health = desk.grants.fleet.health_message();
-            assert_eq!(health.is_none(), applied, "{case} {start}: {health:?}");
-            if let Some(health) = health {
+            let health = desk.health();
+            assert_eq!(health.len(), usize::from(says.is_some()), "{case} {start}");
+            for health in health {
+                assert!(health.contains(says.unwrap()), "{case} {start}: {health}");
                 assert!(health.contains("Don't allow"), "{health}");
-                assert!(
-                    health.contains("update Browser and Computer Use"),
-                    "{health}"
-                );
-                assert_eq!(health.matches('.').count(), 1, "one sentence: {health}");
                 for part in ["boss", "acme", "example", CEDAR] {
                     assert!(!health.contains(part), "{health}");
                 }
             }
             desk.restart();
         }
-        let refused = applied || case == "for Mail and the browser";
+        let refused = says.is_none() || case == "for Mail and the browser";
         let expected = if refused { Refused } else { Goes };
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, expected, "{case}");
     }
@@ -894,4 +892,237 @@ async fn what_waited_for_its_signer_counts_when_it_is_delivered_again() {
         let last = reports.iter().rev().find(mine).unwrap();
         assert_eq!(last["state"], "applied", "{case}");
     }
+}
+
+/// The person forbade one address after the backup, and a rule of this computer allows
+/// everybody. The mark knows that something is missing.
+#[tokio::test]
+async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_again() {
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
+    for lost in [false, true] {
+        let mut desk = Desk::ready().await;
+        local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+        let backup = std::fs::read(desk.file()).unwrap();
+        desk.deliver(&boss).await.unwrap();
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+        if lost {
+            std::fs::remove_file(desk.file()).unwrap();
+        } else {
+            std::fs::write(desk.file(), backup).unwrap();
+        }
+        desk.devices.go_silent();
+        desk.restart();
+        for pass in ["before the outbox ran", "while nobody answers"] {
+            let email = email_to(&desk, CEDAR, &[BOSS]).await;
+            if lost {
+                // Nobody can tell whether the computer is still in its group.
+                let Unavailable(why) = email else {
+                    panic!("{pass}: {email:?}");
+                };
+                assert!(why.contains("Connected Devices"), "{why}");
+            } else {
+                assert_eq!(email, Asks, "{pass}");
+            }
+            let health = desk.health();
+            assert_eq!(health.len(), 1, "{pass}: {health:?}");
+            assert!(desk.grants.fleet.list_is_incomplete(), "{pass}");
+            desk.grants.clear_fleet_outbox(false).await;
+        }
+
+        desk.devices.say(|_| {});
+        desk.grants.clear_fleet_outbox(false).await;
+        assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks, "{lost}");
+        assert!(!desk.health().is_empty());
+        desk.deliver(&boss).await.unwrap();
+        desk.caught_up().await;
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused, "{lost}");
+        assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
+        assert!(desk.health().is_empty());
+    }
+}
+
+/// The person has seen this one email, so a rule that may be out of date has no part
+/// in it.
+#[tokio::test]
+async fn an_email_that_the_person_approves_on_its_card_goes_during_the_pause() {
+    let mut desk = Desk::ready().await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    std::fs::remove_file(desk.mark()).unwrap();
+    desk.restart();
+    let to = strings(&[BOSS]);
+    let scope = scope(CEDAR, ADA, &to);
+    let drain = FirstDrain::default();
+    let evaluated = desk
+        .rules
+        .evaluate(scope, || ready(Some(here())), &drain, cutoff());
+    let evaluation = evaluated.await.unwrap();
+    let Way::Review(review) = &evaluation.path else {
+        panic!("the person must be asked");
+    };
+    desk.rules.approve(review, cutoff()).await.unwrap();
+    let rules = desk.rules.lock_commit_rules(cutoff()).await.unwrap();
+    let marked = rules
+        .authorize(scope, &evaluation, Some(&here()), &drain)
+        .unwrap();
+    assert!(rules.authorize_issue(scope, &marked, Some(&here())).is_ok());
+}
+
+/// Without a group there is nobody who could deliver anything, so nothing waits.
+#[tokio::test]
+async fn a_lost_file_holds_no_email_back_once_the_computer_is_known_to_be_in_no_group() {
+    let mut desk = with(&[allow(1, ACME)]).await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    assert!(matches!(
+        email_to(&desk, CEDAR, &[BOSS]).await,
+        Unavailable(_)
+    ));
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.grants.clear_fleet_outbox(false).await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
+    assert!(desk.health().is_empty());
+    assert!(!desk.grants.fleet.list_is_incomplete());
+}
+
+#[tokio::test]
+async fn health_says_that_a_no_of_another_group_no_longer_counts() {
+    const ENDED: &str = "no longer counts on this computer";
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com");
+    for group in [Value::Null, json!("fleet-two")] {
+        for lifted in [false, true] {
+            let mut desk = with(&[boss.sign()]).await;
+            if lifted {
+                desk.deliver(&boss.lift(12)).await.unwrap();
+            }
+            desk.grants.clear_fleet_outbox(false).await;
+            assert!(desk.health().is_empty());
+            desk.devices.say(|book| book["fleet_id"] = group.clone());
+            desk.restart();
+            desk.grants.clear_fleet_outbox(false).await;
+            for start in ["the one that learned it", "the next one"] {
+                let health = desk.health();
+                let says = health.iter().filter(|text| text.contains(ENDED));
+                assert_eq!(says.count(), usize::from(!lifted), "{start} {health:?}");
+                for part in ["boss", "acme", CEDAR, FLEET] {
+                    assert!(!health.concat().contains(part), "{health:?}");
+                }
+                desk.restart();
+            }
+            // It counts again where it was given.
+            desk.devices.say(|_| {});
+            desk.grants.clear_fleet_outbox(false).await;
+            desk.caught_up().await;
+            assert!(desk.health().is_empty());
+            let expected = if lifted { Asks } else { Refused };
+            assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, expected);
+        }
+    }
+}
+
+/// Several things can be wrong at once, and none hides another.
+#[tokio::test]
+async fn health_says_everything_the_most_serious_first() {
+    let mut browser = no_email(one(CEDAR), None);
+    browser.subject.id = "browser".into();
+    let mut ahead = no(11, one(CEDAR), "exact:boss@acme.com");
+    ahead.issued_at_ms = NOW + 10 * 60 * 1_000;
+    let mut desk = with(&[
+        no(9, one(CEDAR), ACME).sign_in_a_later_form(),
+        No::new(10, vec![browser]).sign(),
+        ahead.sign(),
+    ])
+    .await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    std::fs::remove_file(desk.mark()).unwrap();
+    desk.restart();
+    desk.grants.clear_fleet_outbox(false).await;
+    let health = desk.health();
+    let parts = [
+        "update Browser and Computer Use",
+        "its date lies ahead",
+        "has no effect on this computer",
+        "delivered every removal",
+    ];
+    assert_eq!(health.len(), parts.len(), "{health:?}");
+    for (text, part) in health.iter().zip(parts) {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let said = super::operations::health(&super::operations::planes(&desk));
+    assert!(health.iter().all(|text| said.contains(text)), "{said}");
+
+    // Its time has come.
+    desk.clock.advance_ms(5 * 60 * 1_000);
+    desk.grants.clear_fleet_outbox(true).await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    assert_eq!(desk.health().len(), parts.len() - 1);
+}
+
+fn rules_version(desk: &Desk) -> (u64, u64) {
+    let saved: Value = serde_json::from_slice(&std::fs::read(desk.rules_file()).unwrap()).unwrap();
+    let floor = desk
+        .rules_file()
+        .with_file_name(cerebellum_core::format_floor::FORMAT_FLOOR_FILE);
+    let floors = cerebellum_core::format_floor::read_floors(&floor).unwrap();
+    (saved["version"].as_u64().unwrap(), floors["email-rules"])
+}
+
+/// A version that knows no shared "Don't allow" reads version 1 only. It would send
+/// what a rule of this computer allows.
+#[tokio::test]
+async fn the_first_shared_no_keeps_older_versions_from_sending() {
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com");
+    for with_a_rule in [true, false] {
+        let mut desk = with(&[allow(1, ACME)]).await;
+        if with_a_rule {
+            local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+            assert_eq!(rules_version(&desk), (1, 1), "an Allow keeps nobody out");
+        } else {
+            assert!(!desk.rules_file().exists());
+        }
+        let before = desk.rules.list(None).await.unwrap();
+        desk.deliver(&boss.sign()).await.unwrap();
+        assert_eq!(rules_version(&desk), (2, 2));
+        assert_eq!(desk.rules.list(None).await.unwrap(), before);
+
+        // It stays, also when nothing is refused any more.
+        let saved = std::fs::read(desk.rules_file()).unwrap();
+        desk.deliver(&boss.lift(12)).await.unwrap();
+        desk.restart();
+        assert_eq!(std::fs::read(desk.rules_file()).unwrap(), saved);
+        local(&desk, MARBLE, RecipientScope::Anyone {}, Effect::Allow).await;
+        assert_eq!(rules_version(&desk), (2, 2));
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
+    }
+}
+
+/// The rules can come back from a backup of their own, and the records that were
+/// saved by a version without this protection have none yet.
+#[tokio::test]
+async fn a_start_with_a_shared_no_also_keeps_older_versions_out() {
+    let mut desk = Desk::ready().await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    let rules = std::fs::read(desk.rules_file()).unwrap();
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com");
+    desk.deliver(&boss.sign()).await.unwrap();
+    std::fs::write(desk.rules_file(), rules).unwrap();
+    desk.restart();
+    assert_eq!(rules_version(&desk), (2, 2));
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
+}
+
+#[tokio::test]
+async fn a_no_isnt_taken_in_while_older_versions_cant_be_kept_out() {
+    let desk = Desk::ready().await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    let floor = desk.rules_file().with_file_name("format-floor.json");
+    std::fs::write(&floor, b"damaged").unwrap();
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
+    let problem = desk.deliver(&boss).await.unwrap_err();
+    assert_eq!(problem.code(), "shared_permissions_not_saved");
+    std::fs::remove_file(&floor).unwrap();
+    desk.deliver(&boss).await.unwrap();
+    assert_eq!(rules_version(&desk), (2, 2));
 }

@@ -543,10 +543,10 @@ pub(super) fn health_report(
         if let Some(message) = &held {
             degrade_health(&mut report, message);
         }
-        // The first message often ends with the second one.
+        // The message about cards often ends with one of these.
         let said = |message: &str| held.as_ref().is_some_and(|held| held.contains(message));
-        let shared = grants.fleet.health_message();
-        if let Some(message) = shared.filter(|message| !said(message)) {
+        let shared = grants.fleet.health_messages();
+        for message in shared.filter(|message| !said(message)) {
             degrade_health(&mut report, message);
         }
         if planes.deleted_fonsos.has_browser_left() {

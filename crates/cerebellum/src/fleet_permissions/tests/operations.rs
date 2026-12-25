@@ -89,8 +89,12 @@ async fn connected_devices_delivers_reads_back_and_ends_the_pause() {
         !desk.allows(SITE, COMPOSE),
         "a new guard has to catch up first"
     );
-    let caught_up = json!({"through": 43, "fleet_id": FLEET});
-    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up).await;
+    let caught_up = || json!({"through": 43, "fleet_id": FLEET});
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
+    assert_eq!(reply, ok(json!({})));
+    assert!(!desk.allows(SITE, COMPOSE), "nobody has asked for it yet");
+    desk.grants.clear_fleet_outbox(false).await;
+    let reply = call(&planes, route("callosum"), CAUGHT_UP, caught_up()).await;
     assert_eq!(reply, ok(json!({})));
     assert!(desk.allows(SITE, COMPOSE));
     let reply = call(&planes, route("callosum"), HELD, json!({})).await;
@@ -504,7 +508,7 @@ async fn a_computer_without_a_group_and_without_the_file_has_no_shared_permissio
     assert_eq!(listed, json!({"grants": []}));
 }
 
-fn health(planes: &Planes) -> String {
+pub(super) fn health(planes: &Planes) -> String {
     let state = crate::HealthState::default();
     let report = crate::control::health_report(&state, &planes.routes, Some(planes));
     let subc_protocol::session::ModuleControlResponse::HealthCheck { detail, .. } = report else {
@@ -547,37 +551,61 @@ async fn health_says_that_permissions_from_cards_wait_and_why() {
 
 #[tokio::test]
 async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
+    use crate::email_rules::{Effect, RecipientScope};
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let email = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
     desk.deliver(&Permission::new(2, vec![email]).sign())
         .await
         .unwrap();
-    let waiting = |desk: &Desk| {
+    // Each email asks meanwhile, whatever this computer alone allows.
+    for effect in [Effect::Allow, Effect::Block] {
+        super::mail::local(&desk, CEDAR, RecipientScope::Anyone {}, effect).await;
+    }
+    let listed = |desk: &Desk| {
         let planes = planes(desk);
         async move {
             let approvals = route("cingulate");
             let listed = call(&planes, approvals, crate::permissions::LIST, json!({})).await;
-            let rows = listed.1["grants"].as_array().unwrap().clone();
-            rows.iter().map(|row| row["waiting"].clone()).collect()
+            listed.1
         }
     };
-    let neither: Vec<Value> = waiting(&desk).await;
-    assert_eq!(neither, [Value::Null, Value::Null]);
-    assert_eq!(desk.grants.fleet.health_message(), None);
+    let problems = |listed: &Value| -> Vec<Value> {
+        let rows = listed["grants"].as_array().unwrap();
+        assert!(rows.iter().all(|row| row.get("waiting").is_none()));
+        let shared = rows.iter().filter(|row| row.get("fleet").is_some());
+        let allowed = rows
+            .iter()
+            .filter(|row| row.get("fleet").is_none() && row.get("effect").is_none());
+        let refused = rows.iter().filter(|row| row["effect"] == "deny");
+        let all: Vec<_> = shared.chain(allowed).chain(refused).collect();
+        all.iter().map(|row| row["problem"].clone()).collect()
+    };
+    let before = listed(&desk).await;
+    assert_eq!(problems(&before), vec![Value::Null; 4]);
+    assert_eq!(before.get("incomplete"), None);
+    assert!(desk.health().is_empty());
 
     std::fs::remove_file(desk.mark()).unwrap();
     desk.restart();
-    let both: Vec<Value> = waiting(&desk).await;
-    let catching_up = json!({"reason": "catching_up"});
-    assert_eq!(both, [catching_up.clone(), catching_up]);
-    let health = desk.grants.fleet.health_message().unwrap();
-    assert!(health.contains("delivered every removal"), "{health}");
+    let during = listed(&desk).await;
+    let catching_up = json!({
+        "reason": "catching_up",
+        "text": "Doesn't count yet: this computer is still catching up with your other computers. Until then, you're asked.",
+    });
+    let mut expected = vec![catching_up; 3];
+    expected.push(Value::Null);
+    assert_eq!(problems(&during), expected);
+    assert_eq!(during["incomplete"], true);
+    let health = desk.health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert!(health[0].contains("delivered every removal"), "{health:?}");
 
     desk.caught_up().await;
-    let neither: Vec<Value> = waiting(&desk).await;
-    assert_eq!(neither, [Value::Null, Value::Null]);
-    assert_eq!(desk.grants.fleet.health_message(), None);
+    let after = listed(&desk).await;
+    assert_eq!(problems(&after), vec![Value::Null; 4]);
+    assert_eq!(after.get("incomplete"), None);
+    assert!(desk.health().is_empty());
 }
 
 /// Nothing that this program says about a problem names a site, a Fonso or a

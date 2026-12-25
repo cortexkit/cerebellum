@@ -13,7 +13,7 @@ mod removal;
 pub(crate) mod signed_mail;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cingulate_grant::{
@@ -207,7 +207,7 @@ pub(super) fn signed_by_this_computer(record: &Value) -> Vec<u8> {
 pub(super) struct Devices {
     /// What it says about the group, or that nobody answers.
     pub(super) book: Mutex<Option<Value>>,
-    /// Whether it takes answers and removals over.
+    /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
 }
@@ -264,7 +264,7 @@ impl Carrier for Line {
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
                 carrier::KEY_BOOK => self.0.book.lock().unwrap().clone().ok_or(NoAnswer),
-                carrier::RESYNC => Ok(json!({})),
+                carrier::RESYNC if takes => Ok(json!({})),
                 _ if takes => Ok(json!({"queued": true})),
                 _ => Err(NoAnswer),
             }
@@ -336,6 +336,7 @@ impl Desk {
     pub(super) async fn ready() -> Self {
         let desk = Self::new();
         desk.caught_up().await;
+        desk.devices.calls.lock().unwrap().clear();
         desk
     }
 
@@ -344,6 +345,7 @@ impl Desk {
         let desk = Self::new();
         desk.devices.say(|book| book["box_id"] = json!(ELSEWHERE));
         desk.caught_up().await;
+        desk.devices.calls.lock().unwrap().clear();
         desk
     }
 
@@ -390,7 +392,12 @@ impl Desk {
             .await
     }
 
+    /// Connected Devices has delivered everything, and this start has asked for it.
     pub(super) async fn caught_up(&self) {
+        let asked = self.grants.fleet.records().asked_about.is_some();
+        if !asked {
+            self.grants.fleet.ask_for_all(FLEET).await;
+        }
         self.grants.shared_caught_up(1, Some(FLEET)).await.unwrap();
     }
 
@@ -415,6 +422,10 @@ impl Desk {
         self.grants
             .authorize(&cedar(), browse(origin, tier))
             .is_some()
+    }
+
+    pub(super) fn health(&self) -> Vec<&'static str> {
+        self.grants.fleet.health_messages().collect()
     }
 
     /// The last answer about this record that is still to be reported.

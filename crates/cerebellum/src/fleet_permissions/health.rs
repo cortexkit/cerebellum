@@ -1,0 +1,107 @@
+//! What `ck health` says about the shared permissions: plain sentences without a
+//! name, an address or a site.
+
+use std::sync::atomic::Ordering;
+
+use super::{Fleet, Problem, Records, Unusable};
+
+/// Something that a person should know. Several can hold at once, and none of them
+/// hides another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Trouble {
+    Damaged,
+    Newer,
+    NotOpened,
+    FileMissing,
+    DenyUnread,
+    DenyOfAnotherGroup,
+    DatedAhead,
+    DenyWithoutEffect,
+    Paused,
+    NearlyFull,
+}
+
+impl Trouble {
+    /// The most serious first: no email can leave, then something that the person
+    /// refused or removed doesn't count, then the rest.
+    const ALL: [Self; 10] = [
+        Self::Damaged,
+        Self::Newer,
+        Self::NotOpened,
+        Self::FileMissing,
+        Self::DenyUnread,
+        Self::DenyOfAnotherGroup,
+        Self::DatedAhead,
+        Self::DenyWithoutEffect,
+        Self::Paused,
+        Self::NearlyFull,
+    ];
+
+    fn bit(self) -> u16 {
+        1 << self as u16
+    }
+
+    fn holds(self, records: &Records) -> bool {
+        let unopened = records.unusable.is_none() && records.unopened();
+        match self {
+            Self::Damaged => records.unusable == Some(Unusable::Damaged),
+            Self::Newer => records.unusable == Some(Unusable::Newer),
+            Self::NotOpened => unopened && records.saved.is_some(),
+            Self::FileMissing => unopened && records.saved.is_none(),
+            Self::DenyUnread => records.deny_unread,
+            Self::DenyOfAnotherGroup => records.deny_of_another_group,
+            Self::DatedAhead => records.dated_ahead,
+            Self::DenyWithoutEffect => records.deny_without_effect,
+            Self::Paused => records.paused,
+            Self::NearlyFull => nearly_full(records),
+        }
+    }
+
+    pub(super) fn all_of(records: &Records) -> u16 {
+        let holding = Self::ALL.iter().filter(|trouble| trouble.holds(records));
+        holding.fold(0, |all, trouble| all | trouble.bit())
+    }
+
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Damaged => Problem::Unusable(Unusable::Damaged).message(),
+            Self::Newer => Problem::Unusable(Unusable::Newer).message(),
+            Self::NotOpened => Problem::NotOpened.message(),
+            Self::FileMissing if cfg!(target_os = "macos") => "The file with the permissions shared between your computers is missing, so none of them applies here, and your Fonsos can't send emails with Apple Mail. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
+            Self::FileMissing => "The file with the permissions shared between your computers is missing, so none of them applies here. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
+            Self::DenyUnread => "A \"Don't allow\" that you gave for several computers isn't applied on this computer, because this version of Browser and Computer Use can't read it: update Browser and Computer Use.",
+            Self::DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this computer, because this computer isn't in that group of computers any more. If it should still count here, give it again on this computer, on the Permissions page.",
+            Self::DatedAhead => "A permission, a removal or a \"Don't allow\" that you gave for several computers doesn't count on this computer yet, because its date lies ahead. It counts by itself once that time has come. Check that the clocks of your computers and phones are right.",
+            Self::DenyWithoutEffect => "A \"Don't allow\" that you gave for several computers has no effect on this computer, or only in part. For several computers, only sending emails with Apple Mail can be refused here, and only from all accounts at once.",
+            Self::Paused if cfg!(target_os = "macos") => "This computer may not know everything yet that you removed or don't allow on several computers. Until it does, permissions shared between them don't count here, and your Fonsos ask before every email. This ends by itself once Connected Devices has delivered every removal. If it lasts longer than a few minutes, check that this computer is online.",
+            Self::Paused => "Permissions shared between your computers don't count here at the moment, so your Fonsos ask again. They count again by themselves once Connected Devices has delivered every removal. If this lasts longer than a few minutes, check that this computer is online.",
+            Self::NearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
+        }
+    }
+}
+
+fn nearly_full(records: &Records) -> bool {
+    let Some(saved) = &records.saved else {
+        return false;
+    };
+    let usage = saved.state.usage();
+    let parts = [usage.grants, usage.removals, usage.denies, usage.unverified];
+    parts.iter().any(|part| {
+        part.records >= part.max_records / 4 * 3 || part.bytes >= part.max_bytes / 4 * 3
+    })
+}
+
+impl Fleet {
+    pub(super) fn show_health(&self, records: &Records) {
+        self.health
+            .store(Trouble::all_of(records), Ordering::Release);
+    }
+
+    /// Everything that is wrong now, the most serious first. Never waits.
+    pub(crate) fn health_messages(&self) -> impl Iterator<Item = &'static str> {
+        let holding = self.health.load(Ordering::Acquire);
+        let all = Trouble::ALL.into_iter();
+        all.filter(move |trouble| holding & trouble.bit() != 0)
+            .map(Trouble::message)
+    }
+}

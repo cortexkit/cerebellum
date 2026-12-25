@@ -242,6 +242,7 @@ async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again(
         "both can still be removed"
     );
     // Only the group of this computer ends the pause.
+    desk.grants.clear_fleet_outbox(false).await;
     desk.grants
         .shared_caught_up(9, Some("fleet-two"))
         .await
@@ -386,8 +387,9 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
         );
         assert_eq!(std::fs::read(desk.file()).unwrap(), bytes, "{case}");
         assert!(desk.grants.fleet.unknown().is_some(), "{case}");
-        let health = desk.grants.fleet.health_message().unwrap();
-        assert!(health.contains(advice), "{case}: {health}");
+        let health = desk.health();
+        assert_eq!(health.len(), 1, "{case}: {health:?}");
+        assert!(health[0].contains(advice), "{case}: {health:?}");
     }
 }
 
@@ -501,4 +503,114 @@ async fn another_group_pauses_the_records_and_no_group_ends_them_here() {
     let refused = desk.deliver(&permission(3)).await.unwrap_err();
     assert_eq!(refused.code(), "no_current_fleet");
     assert!(!desk.allows(SITE, COMPOSE));
+}
+
+/// Two permissions, and the removal of the first one is lost with a restore.
+async fn restored() -> Desk {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let backup = std::fs::read(desk.file()).unwrap();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    std::fs::write(desk.file(), &backup).unwrap();
+    desk.restart();
+    desk
+}
+
+async fn says_caught_up(desk: &Desk) {
+    let reply = desk.grants.shared_caught_up(7, Some(FLEET)).await.unwrap();
+    assert_eq!(reply, json!({}));
+}
+
+/// Connected Devices doesn't know of the restore before this start has asked: by its
+/// own books this computer has everything, the lost removal included.
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_that_this_start_didnt_ask_for_ends_no_pause() {
+    let desk = restored().await;
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE), "it came before the outbox ran");
+
+    // A question that nobody has taken over is none.
+    let minute = std::time::Duration::from_secs(60);
+    desk.devices.takes.store(false, Ordering::SeqCst);
+    desk.grants.clear_fleet_outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE), "the question got lost");
+
+    desk.devices.takes.store(true, Ordering::SeqCst);
+    desk.grants.clear_fleet_outbox(false).await;
+    let asked = desk.devices.calls_of(carrier::RESYNC).len();
+    assert_eq!(asked, 1, "not again within a minute");
+    tokio::time::advance(minute).await;
+    desk.grants.clear_fleet_outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 2);
+
+    desk.devices.go_silent();
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE), "nobody could read the keys");
+
+    desk.devices.say(|_| {});
+    says_caught_up(&desk).await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+/// What was asked for one group says nothing about another one.
+#[tokio::test(start_paused = true)]
+async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
+    let desk = Desk::ready().await;
+    desk.devices
+        .say(|book| book["fleet_id"] = json!("fleet-two"));
+    let paused = || desk.grants.fleet.records().paused;
+    let caught_up = || desk.grants.shared_caught_up(1, Some("fleet-two"));
+    caught_up().await.unwrap();
+    assert!(paused());
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    desk.grants.clear_fleet_outbox(false).await;
+    caught_up().await.unwrap();
+    assert!(!paused());
+}
+
+/// The removal was acknowledged, so it doesn't come again. It has to count before
+/// the permissions do.
+#[tokio::test]
+async fn a_removal_that_waits_for_the_keys_counts_in_the_step_that_ends_the_pause() {
+    let desk = restored().await;
+    desk.grants.clear_fleet_outbox(false).await;
+    desk.devices.go_silent();
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert_eq!(desk.grants.shared_rows().len(), 1, "nobody has checked it");
+
+    desk.devices.say(|_| {});
+    says_caught_up(&desk).await;
+    assert!(!desk.grants.fleet.records().paused);
+    assert!(desk.grants.shared_rows().is_empty());
+    assert!(!desk.allows(SITE, COMPOSE));
+}
+
+/// Its answer is final, so nothing would ever end a pause that waits for it.
+#[tokio::test]
+async fn a_record_of_a_removed_device_doesnt_keep_the_pause_alive() {
+    let desk = restored().await;
+    desk.grants.clear_fleet_outbox(false).await;
+    let old_phone = SigningKey::from_slice(&[8; 32]).unwrap();
+    let public = public_key(&old_phone);
+    desk.devices.say(|book| {
+        book["devices"].as_array_mut().unwrap().push(json!({
+            "fingerprint": fingerprint(&public),
+            "public_key_b64url": URL_SAFE_NO_PAD.encode(&public),
+            "registered_at_ms": 1,
+            "removed_after": NOW,
+        }));
+    });
+    let late = Permission::new(5, vec![site(CEDAR, EXAMPLE, "browse")]).sign_with(&old_phone);
+    desk.deliver(&late).await.unwrap();
+    assert_eq!(
+        desk.answer(5),
+        Some(("refused".into(), Some("signer_removed".into())))
+    );
+    desk.deliver(&permission(2)).await.unwrap();
+    says_caught_up(&desk).await;
+    assert!(desk.allows(SITE, COMPOSE));
 }
