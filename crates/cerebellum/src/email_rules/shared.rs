@@ -36,7 +36,7 @@ pub(crate) const ABILITY: &str = "apple-mail";
 pub(crate) const ACCOUNT_PREFIX: &str = "apple-mail:";
 
 /// The record that the row with this id belongs to. `None` for a rule of this computer.
-fn record_of(id: &str) -> Option<&str> {
+pub(crate) fn record_of(id: &str) -> Option<&str> {
     let (record, _) = id.strip_prefix(ID_PREFIX)?.rsplit_once(':')?;
     Some(record)
 }

@@ -1206,14 +1206,9 @@ async fn revoke_own_browser_access(
         (None, Some(domain)) => RevokeTarget::Domain(domain),
         (None, None) => RevokeTarget::Everything,
     };
-    if let Some(store) = planes.management.unified_agent_grants() {
-        return Ok(management::retained_browser_ops::revoke_rows(
-            store,
-            agent_grants::BrowserTarget::AgentProfile,
-            &target,
-            |row_holder| Some(row_holder) == holder.as_ref(),
-        )
-        .await);
+    if let Some((store, holder)) = planes.management.unified_agent_grants().zip(holder) {
+        let own = management::retained_browser_ops::revoke_own_rows(store, &target, &holder);
+        return Ok(own.await);
     }
     Ok(planes
         .management

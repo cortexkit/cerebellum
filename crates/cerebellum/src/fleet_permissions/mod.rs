@@ -50,7 +50,9 @@
 //! **A removal is never answered with "not found" while the state holds a permission that
 //! can count,** also when no list shows it. One that this computer can't write now,
 //! because it isn't in the group of the permission, is kept as a wish in the file and
-//! carried out in the first step after it's back.
+//! carried out in the first step after it's back. While the records pause, the state may
+//! lack permissions, too, so one that it doesn't hold is answered with
+//! [`Problem::CatchingUp`] and not with "not found".
 //!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
@@ -246,6 +248,9 @@ pub(crate) enum Problem {
     Refused(Refusal),
     /// A removal was refused, so the permission still counts.
     NotRemoved(Refusal),
+    /// The records pause, and it can't be said that a permission isn't there: Connected
+    /// Devices may deliver it again before the pause ends.
+    CatchingUp,
     /// A shared "Don't allow" ends only when a device of the person signs that.
     LiftRequired,
     /// The removal is saved, but it couldn't name every record that allows this
@@ -269,6 +274,7 @@ impl Problem {
             Self::ConnectedDevicesSilent => "connected_devices_unavailable",
             Self::NotSaved | Self::NotOpened => "shared_permissions_not_saved",
             Self::Refused(refusal) | Self::NotRemoved(refusal) => refusal.code(),
+            Self::CatchingUp => "catching_up",
             Self::LiftRequired => "lift_required",
             Self::StillCounts | Self::SendOutstanding => "save_unconfirmed",
         }
@@ -285,6 +291,7 @@ impl Problem {
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
             Self::NotOpened if cfg!(target_os = "macos") => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Check that the disk has free space. Saving is tried again by itself.",
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
+            Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
             Self::StillCounts => "Only a part of this permission could be removed at once, so it still counts. The rest is removed by itself in a moment.",
             Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",

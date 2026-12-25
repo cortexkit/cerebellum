@@ -419,7 +419,7 @@ async fn a_removal_without_room_says_that_the_permission_still_counts() {
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
 
-    let here = desk.grants.remove_shared_here(|_, _| true).await;
+    let here = desk.grants.remove_shared_here(|_, _| true, None).await;
     let (first, key) = (id(1), row_key(CEDAR, EXAMPLE));
     let everywhere = desk.grants.remove_shared_everywhere(EverywhereRequest {
         revoke_id: "rvk_1",

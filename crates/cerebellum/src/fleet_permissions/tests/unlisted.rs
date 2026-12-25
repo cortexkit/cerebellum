@@ -6,7 +6,7 @@ use super::mail_page::{ask, list, page, row_id};
 use super::*;
 use crate::authorization::COMPOSE;
 use crate::browser_standing_grants::RevokeTarget;
-use crate::grant_revokes::tests::confirmed;
+use crate::grant_revokes::tests::{comes_again, confirmed};
 use crate::permissions::REVOKE;
 
 const SITE: &str = "https://www.example.com";
@@ -20,13 +20,11 @@ fn permission(number: u64, sites: &[&str]) -> Permission {
 
 /// What the Fonso does with `browser.revoke_access`.
 async fn gives_up(desk: &Desk, domain: &str) -> Value {
-    crate::management::retained_browser_ops::revoke_rows(
-        &desk.grants,
-        crate::agent_grants::BrowserTarget::AgentProfile,
-        &RevokeTarget::Domain(domain.into()),
-        |holder| *holder == cedar(),
-    )
-    .await
+    gives_up_as(desk, &cedar(), &RevokeTarget::Domain(domain.into())).await
+}
+
+async fn gives_up_as(desk: &Desk, holder: &GrantHolder, target: &RevokeTarget) -> Value {
+    crate::management::retained_browser_ops::revoke_own_rows(&desk.grants, target, holder).await
 }
 
 /// "On all computers", for the first permission.
@@ -306,4 +304,94 @@ async fn a_wish_that_finds_no_room_still_keeps_its_permission_from_counting() {
     assert!(!desk.allows(SITE, COMPOSE));
     assert!(desk.allows(OTHER_SITE, COMPOSE));
     assert!(saved(&desk).get("wished_removals").is_some());
+}
+
+/// The file was lost, and with it a permission. Connected Devices delivers it again, so it
+/// isn't gone.
+#[tokio::test]
+async fn during_a_pause_nobody_hears_that_an_unknown_permission_is_gone() {
+    let mut desk = Desk::ready().await;
+    let first = permission(1, &[EXAMPLE]).sign();
+    desk.deliver(&first).await.unwrap();
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    desk.hear().await;
+
+    let planes = page(&desk, true);
+    let row = json!({"id": row_id(1, 0)});
+    let (kind, reply) = ask(&planes, REVOKE, row.clone()).await;
+    assert_eq!(kind, subc_protocol::FrameType::Error, "{reply}");
+    assert_eq!(reply["code"], "permissions_unavailable");
+    let message = reply["message"].as_str().unwrap();
+    assert!(message.contains("still catching up"), "{message}");
+    comes_again(&planes, &row_id(1, 0), None).await;
+
+    // What has come can be removed, and is known to be gone afterwards.
+    desk.deliver(&first).await.unwrap();
+    for outcome in ["revoked", "not_found"] {
+        let reply = confirmed(&planes, &row_id(1, 0), None).await;
+        assert_eq!(reply["outcome"], outcome);
+    }
+    desk.caught_up().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    let reply = ask(&planes, REVOKE, json!({"id": row_id(5, 0)})).await.1;
+    assert_eq!(reply, json!({"outcome": "not_found"}), "now it's known");
+}
+
+#[tokio::test]
+async fn a_site_that_a_fonso_gives_up_during_a_pause_is_closed_for_what_is_on_its_way() {
+    let mut desk = Desk::ready().await;
+    let sites = permission(1, &[EXAMPLE, OTHER]).sign();
+    desk.deliver(&sites).await.unwrap();
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    desk.hear().await;
+
+    let nothing = json!({"outcome": "nothing_to_revoke", "revoked": 0});
+    assert_eq!(gives_up(&desk, "example.com").await, nothing);
+    // Nobody can share a private address, so nothing about it can come.
+    let private = RevokeTarget::Origin("http://192.168.1.2".into());
+    assert_eq!(gives_up_as(&desk, &cedar(), &private).await, nothing);
+    let worker = GrantHolder::Worker {
+        agent_id: CEDAR.into(),
+        scope_ref: "one".into(),
+    };
+    let everything = RevokeTarget::Everything;
+    assert_eq!(gives_up_as(&desk, &worker, &everything).await, nothing);
+    desk.outbox(false).await;
+    let removals = removals(&desk);
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0]["computers"], json!([HERE]));
+    assert_eq!(
+        removals[0]["cancels"],
+        json!([{"subject": "ability:browser", "row_key": row_key(CEDAR, EXAMPLE)}])
+    );
+
+    // "Everything" can't be written down for what nobody has seen.
+    let reply = gives_up_as(&desk, &cedar(), &everything).await;
+    assert_eq!(reply["outcome"], "revoke_failed", "{reply}");
+    assert_eq!(reply["reason"], "catching_up");
+    desk.deliver(&sites).await.unwrap();
+    desk.caught_up().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert!(desk.allows(OTHER_SITE, COMPOSE), "it was never named");
+    assert_eq!(
+        gives_up_as(&desk, &cedar(), &everything).await["outcome"],
+        "revoked"
+    );
+    assert!(!desk.allows(OTHER_SITE, COMPOSE));
+}
+
+/// What is here goes at once, although more may come.
+#[tokio::test]
+async fn giving_up_everything_during_a_pause_removes_what_is_here() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1, &[EXAMPLE]).sign())
+        .await
+        .unwrap();
+    super::durable::goes_away_and_comes_back(&desk).await;
+    let reply = gives_up_as(&desk, &cedar(), &RevokeTarget::Everything).await;
+    assert_eq!(reply["reason"], "catching_up", "{reply}");
+    desk.caught_up().await;
+    assert!(!desk.allows(SITE, COMPOSE));
 }

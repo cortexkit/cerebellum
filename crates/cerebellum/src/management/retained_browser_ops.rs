@@ -23,11 +23,33 @@ fn reason(error: &AgentGrantStoreError) -> &'static str {
 /// Added when some of the access also counts on the person's other computers.
 const OTHER_COMPUTERS_REMAIN: &str = "This access is removed on this computer only. The person can remove it on their other computers under Permissions.";
 
+/// What `own` gives up in the browser that agents have for themselves. The holder is known by
+/// name, so a site can be closed for it also while nobody can say what is shared for the site.
+pub(crate) async fn revoke_own_rows(
+    store: &AgentGrants,
+    target: &RevokeTarget,
+    own: &GrantHolder,
+) -> Value {
+    let mine = |holder: &GrantHolder| holder == own;
+    revoke(store, BrowserTarget::AgentProfile, target, mine, Some(own)).await
+}
+
 pub(crate) async fn revoke_rows(
     store: &AgentGrants,
     browser_target: BrowserTarget,
     target: &RevokeTarget,
     holder: impl Fn(&GrantHolder) -> bool,
+) -> Value {
+    revoke(store, browser_target, target, holder, None).await
+}
+
+/// `own` is the holder, if it's one that can be named.
+async fn revoke(
+    store: &AgentGrants,
+    browser_target: BrowserTarget,
+    target: &RevokeTarget,
+    holder: impl Fn(&GrantHolder) -> bool,
+    own: Option<&GrantHolder>,
 ) -> Value {
     if let Some(error) = store.store_error() {
         let remedy = store.pending_recovery_remedy().unwrap_or(
@@ -76,13 +98,20 @@ pub(crate) async fn revoke_rows(
         0 => json!({"outcome":"nothing_to_revoke","revoked":0}),
         _ => json!({"outcome":"revoked","revoked":local}),
     };
-    if browser_target == BrowserTarget::UserBrowser {
-        // No shared permission is about the person's own browser.
+    let of_a_worker = matches!(own, Some(GrantHolder::Worker { .. }));
+    if browser_target == BrowserTarget::UserBrowser || of_a_worker {
+        // No shared permission is about the person's own browser or for a worker.
         return of_this_computer();
     }
+    let site = match target {
+        RevokeTarget::Everything => None,
+        RevokeTarget::Origin(origin) => Some(GrantSubject::Origin(origin.clone())),
+        RevokeTarget::Domain(domain) => Some(GrantSubject::Domain(domain.clone())),
+    };
+    let only = own.map(GrantHolder::agent_id).zip(site.as_ref());
     // The Fonso gives up what it may do here. What the person allowed on their other
     // computers stays.
-    match store.remove_shared_here(given_up).await {
+    match store.remove_shared_here(given_up, only).await {
         Ok(shared) if shared.count + stand_ins > 0 => json!({
             "outcome":"revoked",
             "revoked":local + shared.count,

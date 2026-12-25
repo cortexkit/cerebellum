@@ -279,6 +279,15 @@ pub(super) fn permissions(state: &State) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Whether this state holds the permission or the "Don't allow" with this id. Also one that
+/// ended or that nobody has checked.
+pub(super) fn holds(state: &State, id: &str) -> bool {
+    [PERMISSION_KIND, DENY_KIND].into_iter().any(|kind| {
+        let records = records_of(state, kind);
+        records.iter().any(|held| held.record["id"] == id)
+    })
+}
+
 /// The groups of computers whose "Don't allow" this state holds.
 pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
     let denies = records_of(state, DENY_KIND).into_iter();
