@@ -1,0 +1,38 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-names"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-names
+  cancel-in-progress: true
+jobs:
+  check:
+    name: names
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "80f6446430d1ce2d4cfec25b2831e97dad5ba491"
+          cargo clippy --locked -p cerebellum -p cerebellum-native-host --all-targets -- -D warnings; cargo test --locked -p cerebellum --test it -- windows_program_info no_runtime; cargo test --locked -p cerebellum-native-host
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
