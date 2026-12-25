@@ -273,7 +273,7 @@ fn a_reply_without_usable_image_bytes_mints_nothing() {
         json!({"outcome": "completed"}),
         json!({"image": {"mime": "image/png"}}),
         json!({"image": {"mime": "image/png", "data_b64": ""}}),
-        json!({"image": {"mime": "image/webp", "data_b64": "AAAA"}}),
+        json!({"image": {"mime": "image/gif", "data_b64": "AAAA"}}),
         json!({"image": {"mime": "image/png", "data_b64": "%%%not base64%%%"}}),
         json!({"image": "not an object"}),
     ] {
@@ -282,14 +282,16 @@ fn a_reply_without_usable_image_bytes_mints_nothing() {
 }
 
 #[test]
-fn a_jpeg_read_state_image_mints_a_jpeg_handle() {
-    let store = ImageHandles::default();
-    let reply = json!({"outcome": "completed", "image": {"image_id": "image-1", "mime": "image/jpeg", "data_b64": "AAECAw=="}});
-    let handle = store.mint(&reply, &capture("scope", 0)).unwrap();
-    let answer = store.resolve_for_test(&handle, &["scope"], 0).unwrap();
-    let (head, image) = split_resolve(&answer.body);
-    assert_eq!(head["content_type"], "image/jpeg");
-    assert_eq!(image, [0u8, 1, 2, 3]);
+fn a_handle_names_the_type_the_reply_gave() {
+    for mime in ["image/jpeg", "image/webp"] {
+        let store = ImageHandles::default();
+        let reply = json!({"outcome": "completed", "image": {"image_id": "image-1", "mime": mime, "data_b64": "AAECAw=="}});
+        let handle = store.mint(&reply, &capture("scope", 0)).unwrap();
+        let answer = store.resolve_for_test(&handle, &["scope"], 0).unwrap();
+        let (head, image) = split_resolve(&answer.body);
+        assert_eq!(head["content_type"], mime);
+        assert_eq!(image, [0u8, 1, 2, 3]);
+    }
 }
 
 /// A capture made on a route with a scope stamp leaves the handle beside the

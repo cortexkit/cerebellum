@@ -1,6 +1,6 @@
 # `image.resolve`, v2
 
-Model Runner can retrieve the exact PNG or JPEG that a program received by
+Model Runner can retrieve the exact PNG, JPEG or WebP that a program received by
 handle. Only `reserved:broca` on the `cerebellum` management surface can call
 this operation. Other callers get `principal_denied` before a session lookup.
 
@@ -54,10 +54,10 @@ Success is one binary `Response` frame (`FLAG_BINARY`). Its body is:
 u32 big-endian head length | head JSON | encoded image bytes
 ```
 
-The head has exactly `content_type` (`image/png` or `image/jpeg`), `sha256`
-(64 lowercase hexadecimal digits) and `length` (an integer). Both the digest
-and length describe only the following image bytes. The image is not resized
-or re-encoded. See the [binary sample](../../crates/cerebellum/tests/vectors/image-resolve-v2/success.bin).
+The head has exactly `content_type` (`image/png`, `image/jpeg` or
+`image/webp`), `sha256` (64 lowercase hexadecimal digits) and `length` (an
+integer). Both the digest and length describe only the following image bytes.
+The image is not resized or re-encoded. See the [binary sample](../../crates/cerebellum/tests/vectors/image-resolve-v2/success.bin).
 
 `IMAGE_HANDLE_MAX_BYTES` matches Model Runner's `MAX_REFERENCE_IMAGE_BYTES`:
 **4,128,768 bytes**. This leaves 65,536 of the supervisor's 4,194,304 bytes

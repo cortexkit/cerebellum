@@ -584,7 +584,8 @@ async fn assert_picture_not_retained(fixture: &Fixture, channel: u16, call: &Val
     let before = requests(fixture);
     let retry = request(fixture, channel, call.clone()).await;
     assert_eq!(retry["code"], "call_result_not_retained", "{retry}");
-    assert!(!retry.to_string().contains("iVBOR"));
+    // A covered picture leaves as JPEG, whose base64 starts like this.
+    assert!(!retry.to_string().contains("/9j/"));
     let key = call["call_key"].as_str().unwrap();
     let withdrawn = request(
         fixture,
@@ -771,7 +772,7 @@ async fn covered_screenshot_from_resumed_consent_has_only_a_durable_late_result(
         &json!({"outcome":"outcome_unknown"}),
         "the late result uses the existing content-free fallback"
     );
-    assert!(!late.to_string().contains("iVBOR"));
+    assert!(!late.to_string().contains("/9j/"));
     assert!(!late.to_string().contains("image_handle"));
     assert_eq!(fixture.planes.image_handles.held(), 0);
     let call = json!({"name":"browser_use","call_key":key,"arguments":args});

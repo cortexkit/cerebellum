@@ -813,13 +813,16 @@ pub trait OwnedBrowserProcess: Send {
         context: &str,
         epoch: u64,
         deadline: u64,
-        options: (bool, usize),
+        options: (bool, Option<usize>),
         region: Option<crate::browser::screenshot_frame::CaptureRegion>,
     ) -> Result<crate::browser::navigation::BrowserImageFrame, NavigationDriveError> {
         if region.is_some() {
             return Err(NavigationDriveError::Unavailable);
         }
-        let image = self.screenshot(context, epoch, deadline, options.0, options.1)?;
+        let max_bytes = options
+            .1
+            .unwrap_or(crate::coordinate::MAX_ENCODED_IMAGE_BYTES);
+        let image = self.screenshot(context, epoch, deadline, options.0, max_bytes)?;
         let viewport = image.before;
         Ok((image, (viewport, None)))
     }

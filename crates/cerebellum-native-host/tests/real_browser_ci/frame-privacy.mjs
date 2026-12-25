@@ -173,10 +173,10 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   const visibility = () => send("Runtime.evaluate", { expression: "document.visibilityState", returnByValue: true });
   assert.equal((await visibility()).result.value, "hidden", "the screenshot tab must be unselected");
   const expected = { frames: mapping.mappings.map(frame => [frame.frame_id, frame.loader_id]), hidden: [child.frame_id] };
-  const capture = async (label, clip) => {
+  const capture = async (label, clip, encoding = { format: "png" }) => {
     const start = performance.now();
     try {
-      return (await send("Page.captureScreenshot", { format: "png", fromSurface: true, captureBeyondViewport: false, clip })).data;
+      return (await send("Page.captureScreenshot", { ...encoding, fromSurface: true, captureBeyondViewport: false, clip })).data;
     } finally {
       t.diagnostic(`${label} Page.captureScreenshot: ${(performance.now() - start).toFixed(1)} ms`);
     }
@@ -196,6 +196,9 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   const hiddenRect = [[20, 20, 70, 70]];
   const { image: whole } = await bracketCapture("hidden whole", label => shot(label, 0, 0, 100), hiddenRect);
   const { image: region } = await bracketCapture("hidden region", label => shot(label, 45, 45, 50), hiddenRect);
+  // A picture without a hidden frame leaves as Chrome encoded it, so the Rust
+  // test needs a real one to check against.
+  const webp = await capture("lossless WebP", { x: 0, y: 0, width: 100, height: 100, scale: 1 }, { format: "webp", quality: 100 });
   assert.equal((await visibility()).result.value, "hidden", "capture must not select the tab");
   await chrome.selectFixture();
   assert.equal((await visibility()).result.value, "visible");
@@ -262,5 +265,5 @@ test("Chrome masks hidden frames in an unselected tab and handles a panned touch
   await send("Runtime.evaluate", { expression: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))", awaitPromise: true });
   await shot("moving iframe", 0, 0, 150);
   assert.deepEqual((await screenshotFrameRects(frames, expected)).rects, ["full_capture"]);
-  await writeFile(fixture, JSON.stringify({ whole, region, panned, pannedViewport, pannedRects: pannedBefore.rects }));
+  await writeFile(fixture, JSON.stringify({ whole, region, webp, panned, pannedViewport, pannedRects: pannedBefore.rects }));
 });

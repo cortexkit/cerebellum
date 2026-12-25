@@ -647,10 +647,48 @@ pub(super) fn red_png(size: u32) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+/// The colours of a JPEG, as rows of RGB pixels.
+fn jpeg_rows(jpeg: Vec<u8>) -> Vec<Vec<[u8; 3]>> {
+    use cerebellum_computer::app_state::image::{jpeg_dimensions, ImageMapping, ReleasedImage};
+    let (width, height) = jpeg_dimensions(&jpeg).unwrap();
+    let window = (f64::from(width), f64::from(height));
+    let picture = ReleasedImage {
+        window_id: "picture".into(),
+        window_frame: [0.0, 0.0, window.0, window.1],
+        jpeg,
+        width_px: width,
+        height_px: height,
+        mapping: ImageMapping::for_window((0.0, 0.0), window, (width, height), (width, height))
+            .unwrap(),
+    };
+    let decoded =
+        cerebellum_computer::app_state::picture_text::PictureTextInput::from_released(&picture)
+            .unwrap()
+            .decode()
+            .unwrap();
+    decoded
+        .bgra
+        .chunks_exact(width as usize * 4)
+        .map(|row| {
+            row.chunks_exact(4)
+                .map(|bgra| [bgra[2], bgra[1], bgra[0]])
+                .collect()
+        })
+        .collect()
+}
+
 pub(super) fn pixel(reply: &Value, x: usize, y: usize) -> [u8; 3] {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(reply["image"]["data_b64"].as_str().unwrap())
         .unwrap();
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        // JPEG rounds: pure red comes back as [254, 0, 0].
+        return jpeg_rows(bytes)[y][x].map(|channel| match channel {
+            0..=8 => 0,
+            247.. => 255,
+            between => between,
+        });
+    }
     let mut reader = png::Decoder::new(bytes.as_slice()).read_info().unwrap();
     let mut bytes = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut bytes).unwrap();
@@ -796,6 +834,46 @@ async fn whole_capture_blackout_covers_a_panned_scaled_viewport_and_region() {
         let h = image["image_height_px"].as_u64().unwrap() as usize;
         for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
             assert_eq!(pixel(&image, x, y), [0, 0, 0], "pixel at {x},{y}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_picture_with_a_covered_part_leaves_as_a_jpeg_black_up_to_the_edge() {
+    let fixture = Fixture::new();
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some(CHILD_URL.into());
+        state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
+        state.screenshot_images = [red_png(100)].into();
+    }
+    let tab = fixture.claim(1).await;
+    let (reply, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(reply["image"]["mime"], "image/jpeg");
+    assert_eq!(
+        image_frames::attempts(&fixture),
+        [("png".to_owned(), None, 1.0)]
+    );
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(reply["image"]["data_b64"].as_str().unwrap())
+        .unwrap();
+    // The extension reports the frame at 20 to 70 pixels. The cover reaches one
+    // pixel further, and JPEG may shift colours a little next to that edge.
+    for (y, row) in jpeg_rows(bytes).into_iter().enumerate() {
+        for (x, [red, green, blue]) in row.into_iter().enumerate() {
+            let (inside, near) = (20..70, 18..72);
+            if inside.contains(&x) && inside.contains(&y) {
+                assert!(red.max(green).max(blue) <= 40, "{x},{y} shows {red}");
+            } else if !near.contains(&x) || !near.contains(&y) {
+                assert!(red >= 215 && green.max(blue) <= 40, "{x},{y} lost its red");
+            }
         }
     }
 }

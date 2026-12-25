@@ -683,7 +683,7 @@ impl OwnedBrowserProcess for Process {
             TransformInputs::from_values(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
         );
         Ok(BrowserScreenshotObservation {
-            image_png_b64: ONE_BY_ONE_PNG_B64.into(),
+            image_b64: ONE_BY_ONE_PNG_B64.into(),
             before: viewport,
             after: viewport,
             invalidation_observed: false,

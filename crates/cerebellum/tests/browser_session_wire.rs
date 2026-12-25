@@ -963,7 +963,7 @@ impl OwnedBrowserProcess for RecordingProcess {
             TransformInputs::from_values(0.0, 0.0, 1.0, 1.0, 1.0, 1.0),
         );
         let observation = BrowserScreenshotObservation {
-            image_png_b64: ONE_BY_ONE_PNG_B64.into(),
+            image_b64: ONE_BY_ONE_PNG_B64.into(),
             before: viewport,
             after: viewport,
             invalidation_observed: false,
@@ -4372,7 +4372,7 @@ impl OwnedBrowserProcess for CdpClickProcess {
             TransformInputs::from_values(0.0, 0.0, 1280.0, 713.0, 1.0, 1.0),
         );
         Ok(BrowserScreenshotObservation {
-            image_png_b64: ONE_BY_ONE_PNG_B64.into(),
+            image_b64: ONE_BY_ONE_PNG_B64.into(),
             before: viewport,
             after: viewport,
             invalidation_observed: false,
