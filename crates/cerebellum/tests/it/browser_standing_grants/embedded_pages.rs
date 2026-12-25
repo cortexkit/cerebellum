@@ -201,6 +201,35 @@ async fn only_a_local_page_changes_the_next_card() {
     }
 }
 
+/// A page can take the local page out before the person is asked and put it back after
+/// the yes, so a later look without it doesn't take the fact off the card.
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
+async fn a_local_page_that_is_gone_again_stays_on_the_card() {
+    for all_sites in [false, true] {
+        let mut fixture = Fixture::new();
+        if all_sites {
+            fixture.seed(AGENT, GrantSubject::AllSites, 3, &[]);
+        }
+        let session = Session::primary("c-gone-again", AGENT).asking();
+        let route = opened(&mut fixture, session).await;
+        let read = json!({"mode": "actionable"});
+        // With the router, then only with an advertisement, then with nothing at all.
+        for pages in [
+            &[(ROUTER, "http://192.168.1.1/")][..],
+            &[("null", "https://ads.example.net/banner")],
+            &[],
+        ] {
+            embeds(&fixture, pages);
+            let snapshot = fixture.call(&route, "browser.snapshot", read.clone()).await;
+            assert_authorized(&snapshot, "the public page");
+        }
+        let card = card_for(&fixture, &route).await;
+        assert!(says_so(&card), "all sites: {all_sites}: {card}");
+        assert_eq!(option_ids(&card), WITHOUT_ALL_SITES, "{all_sites}");
+    }
+}
+
 /// A person who answers a card without the fact hasn't been told of the local page, so
 /// that card must not be shared by a request that has to say it.
 #[tokio::test]

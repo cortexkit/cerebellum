@@ -720,8 +720,8 @@ impl GrantStore {
                 }
                 return None;
             };
-            grants.address_refusals.forget(conversation, &origin);
             let row = used.row();
+            grants.address_refusals.forget(conversation, &origin, row);
             let mut grant = ActionGrant::new(
                 format!("{STANDING_GRANT_ID_PREFIX}{}", row.id),
                 row.granted_at_ms.max(1),
