@@ -14,13 +14,13 @@ use cerebellum_ability::{
     package::{
         builtin_guide, builtin_manifest, parse_builtin, Package, PackageError, HOST_BUILTINS,
     },
-    Platform,
 };
 use cerebellum_core::identity::{PairedBind, PairedDevice};
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
+use crate::ability::AbilityPlane;
 use crate::ability_catalog::{reconcile, wording::refusal_text};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
@@ -348,13 +348,14 @@ fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
         .then_some((scope, package))
 }
 
-pub(crate) fn builtins(platform: Platform) -> impl Iterator<Item = Package> {
-    builtins_with_guides(platform).map(|(package, _)| package)
+pub(crate) fn builtins(abilities: &AbilityPlane) -> impl Iterator<Item = Package> {
+    builtins_with_guides(abilities).map(|(package, _)| package)
 }
 
-fn builtins_with_guides(platform: Platform) -> impl Iterator<Item = (Package, &'static str)> {
-    platform
-        .tokens()
+fn builtins_with_guides(abilities: &AbilityPlane) -> impl Iterator<Item = (Package, &'static str)> {
+    let platform = abilities.platform;
+    abilities
+        .offered()
         .iter()
         .map(|&token| (builtin_manifest(token), builtin_guide(token)))
         .chain(HOST_BUILTINS.iter().filter_map(move |builtin| {
@@ -414,7 +415,7 @@ pub(crate) fn resolve_package(
     name: &str,
 ) -> Result<Option<ResolvedPackage>, ResolutionError> {
     if reconcile::builtin(name) {
-        return Ok(builtins(planes.management.abilities.platform)
+        return Ok(builtins(&planes.management.abilities)
             .find(|package| package.manifest()["name"] == name)
             .map(ResolvedPackage::Local));
     }
@@ -432,9 +433,8 @@ pub(crate) fn resolve_local(planes: &Planes, name: &str) -> Result<Option<Packag
     let Some((scope, _package)) = ability_name_parts(name) else {
         return Ok(None);
     };
-    let platform = planes.management.abilities.platform;
     if reconcile::builtin(name) {
-        return Ok(builtins(platform).find(|p| p.manifest()["name"] == name));
+        return Ok(builtins(&planes.management.abilities).find(|p| p.manifest()["name"] == name));
     }
     #[cfg(test)]
     if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
@@ -442,6 +442,7 @@ pub(crate) fn resolve_local(planes: &Planes, name: &str) -> Result<Option<Packag
     }
     #[cfg(feature = "test-support")]
     if let Some(folder) = &planes.management.ability_package_folder {
+        let platform = planes.management.abilities.platform;
         return packaged::resolve(folder, scope, _package, platform);
     }
     let _ = scope;

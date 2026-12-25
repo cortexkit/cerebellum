@@ -160,3 +160,34 @@ async fn withdrawing_a_hidden_mail_commands_permission_keeps_another_agents() {
     let kept = save(&f, other);
     assert_revoke_removes_only_the_named_row(&f, MAIL_DRAFTS, kept).await;
 }
+
+/// The packages of the readers name Windows, but no reader is connected there yet.
+#[tokio::test]
+async fn only_abilities_with_a_reader_are_offered() {
+    let on_macos = ["calendar", "contacts", "mail", "messages", "reminders"];
+    let on_linux = ["calendar", "contacts", "reminders"];
+    for (platform, readers) in [
+        (Platform::MacOs, &on_macos[..]),
+        (Platform::Linux, &on_linux[..]),
+        (Platform::Windows, &[]),
+    ] {
+        let mut f = Fixture::new();
+        Arc::get_mut(&mut f.planes.management).unwrap().abilities =
+            crate::ability::AbilityPlane::as_built_for(platform);
+        let listed = call(&f.planes, LIST, json!({"agent_id": AGENT})).await;
+        let listed: Vec<_> = listed["result"]["abilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| crate::ability::host_builtin(row["ability"].as_str().unwrap()).is_none())
+            .map(|row| row["namespace"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(listed, readers, "{platform:?}");
+        let calendar = call(&f.planes, GET, params(GET)).await;
+        if platform == Platform::Windows {
+            assert_eq!(calendar, refusal("ability_unknown"));
+        } else {
+            assert_eq!(calendar, json!({"result": {"state": "none"}}));
+        }
+    }
+}

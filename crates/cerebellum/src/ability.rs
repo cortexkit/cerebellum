@@ -74,10 +74,19 @@ pub(crate) const fn platform() -> Platform {
     }
 }
 
+/// What this build has a reader for. Windows is to read from Outlook, but that
+/// reader isn't connected yet, and an ability that can never work isn't offered.
+fn readable_tokens(platform: Platform) -> &'static [Token] {
+    match platform {
+        Platform::Windows => &[],
+        platform => platform.tokens(),
+    }
+}
+
 /// The manifest declares a build's potential, not the person's current access.
 /// Catalog tokens and supervisor capability identifiers use different spellings.
 pub(crate) fn manifest_capabilities() -> impl Iterator<Item = String> {
-    platform().tokens().iter().map(|token| {
+    readable_tokens(platform()).iter().map(|token| {
         map_capability(token.as_str()).expect("declared ability token has a manifest form")
     })
 }
@@ -199,6 +208,8 @@ impl Source for StatusAdapter {
 
 pub(crate) struct AbilityPlane {
     pub(crate) platform: Platform,
+    /// The built-in abilities that people and Fonsos can see.
+    offered: &'static [Token],
     macos_14_or_newer: bool,
     units: SourceUnits,
     source: Arc<StatusAdapter>,
@@ -270,7 +281,7 @@ impl Default for AbilityPlane {
         let version_supported = macos_14_or_newer(cerebellum_macos::macos_major_version());
         #[cfg(not(target_os = "macos"))]
         let version_supported = true;
-        let plane = Self::new(platform(), source, version_supported);
+        let plane = Self::with_readers(platform(), source, version_supported);
         #[cfg(target_os = "macos")]
         let plane = Self {
             helpers: Some(helper::Helpers::at_startup(
@@ -292,11 +303,25 @@ impl AbilityPlane {
         )
     }
 
+    /// Offers only what this build has a reader for.
+    fn with_readers(platform: Platform, source: Arc<dyn StatusSource>, macos_14: bool) -> Self {
+        Self {
+            offered: readable_tokens(platform),
+            ..Self::new(platform, source, macos_14)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_built_for(platform: Platform) -> Self {
+        Self::with_readers(platform, Arc::new(UnavailableSource(platform)), true)
+    }
+
     // The platform adapter supplies the OS-version decision once, without
     // asking a helper or opening a source during request admission.
     fn new(platform: Platform, source: Arc<dyn StatusSource>, macos_14_or_newer: bool) -> Self {
         Self {
             platform,
+            offered: platform.tokens(),
             macos_14_or_newer,
             units: SourceUnits::new(platform),
             source: Arc::new(StatusAdapter(source)),
@@ -308,6 +333,10 @@ impl AbilityPlane {
             #[cfg(test)]
             after_reserve: None,
         }
+    }
+
+    pub(crate) const fn offered(&self) -> &'static [Token] {
+        self.offered
     }
 
     fn os_unsupported(&self, token: Token) -> bool {

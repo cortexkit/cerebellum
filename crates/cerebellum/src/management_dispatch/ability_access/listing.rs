@@ -27,7 +27,7 @@ pub(crate) fn listed_abilities(
     let rows = store.rows_for_agent(agent)?;
     let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
     let mut entries = BTreeMap::new();
-    for package in builtins(planes.management.abilities.platform) {
+    for package in builtins(&planes.management.abilities) {
         let version = AbilityVersion::from_package(&package);
         let row = covering(rows.get(version.ability.as_str()).copied(), &version);
         let manifest = package.manifest();
@@ -107,7 +107,7 @@ pub(crate) fn turned_on_guides(
     let rows = store.rows_for_agent(agent)?;
     let rows: BTreeMap<_, _> = rows.iter().map(|row| (row.ability.as_str(), row)).collect();
     let mut guides = BTreeMap::new();
-    for (package, guide) in builtins_with_guides(planes.management.abilities.platform) {
+    for (package, guide) in builtins_with_guides(&planes.management.abilities) {
         let version = AbilityVersion::from_package(&package);
         if covering(rows.get(version.ability.as_str()).copied(), &version).is_none() {
             continue;
