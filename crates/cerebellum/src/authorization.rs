@@ -14,7 +14,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse};
+use crate::agent_grants::{
+    AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantSubject, GrantUse,
+};
 use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::classification::{
     canonical_grant_origin, canonical_origin, NonTypeClassificationFingerprint,
@@ -478,6 +480,17 @@ impl AuthorizationDecision {
         self.baseline
     }
 
+    /// Whether a read must leave out embedded pages of the local network. Only a
+    /// person's yes for this site stands for those, too: a yes for all public sites
+    /// names no local one.
+    pub(crate) fn reads_public_frames_only(&self) -> bool {
+        self.baseline
+            || self
+                .agent_grant
+                .as_ref()
+                .is_some_and(|used| used.row().subject == GrantSubject::AllSites)
+    }
+
     pub fn authorization_decision_id(&self) -> &str {
         &self.decision_id
     }
@@ -640,7 +653,7 @@ impl GrantStore {
                     severity: required,
                     hazards: required_hazards.clone(),
                 },
-                |row| public_document || row.subject != crate::agent_grants::GrantSubject::AllSites,
+                |row| public_document || row.subject != GrantSubject::AllSites,
             )?;
             let row = used.row();
             let mut grant = ActionGrant::new(
@@ -1558,6 +1571,49 @@ mod tests {
             let selected = grants.authorize_document(interaction(&option), ORIGIN, false).unwrap();
             assert!(grants.commit(&selected).is_ok());
         }).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_under_all_public_sites_leaves_embedded_private_pages_out() {
+        use crate::agent_grants::AgentGrant;
+        const ORIGIN: &str = "https://example.com";
+        let holder = GrantHolder::Head {
+            agent_id: "agent".into(),
+        };
+        let rows = Arc::new(AgentGrants::in_memory(Some("device".into())));
+        let allow = |subject: GrantSubject| {
+            let row = AgentGrant {
+                id: String::new(),
+                holder: holder.clone(),
+                subject,
+                browser_target: Some(BrowserTarget::AgentProfile),
+                machine_uuid: "device".into(),
+                granted_at_ms: rows.now_ms(),
+                expires_at_ms: None,
+                card_ref: Some("card".into()),
+                max_level: MUTATE_REVERSIBLE,
+                hazards: vec![],
+                team_id: None,
+                designated_requirement: None,
+            };
+            rows.upsert(row, rows.now_ms()).unwrap();
+        };
+        let grants = GrantStore::default().with_agent_grants(rows.clone());
+        let caller = StandingCaller {
+            holder: holder.clone(),
+        };
+        with_standing_caller(Some(caller), async {
+            let read = || {
+                let request = AuthorizationRequest::snapshot("conversation", ORIGIN, "agent");
+                grants.authorize_document(request, ORIGIN, true).unwrap()
+            };
+            allow(GrantSubject::AllSites);
+            assert!(!read().is_public_web_baseline());
+            assert!(read().reads_public_frames_only());
+            allow(GrantSubject::Origin(ORIGIN.into()));
+            assert!(!read().reads_public_frames_only());
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -3055,7 +3055,7 @@ impl BrowserPlane {
             Ok(decision) => {
                 if grants.commit(&decision).is_ok() {
                     self.remember_authorization(identity, &decision).await;
-                    return Ok(decision.is_public_web_baseline());
+                    return Ok(decision.reads_public_frames_only());
                 }
                 (
                     BrowserError::AuthorizationDenied { reason: "no_grant" },
