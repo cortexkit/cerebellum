@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 mod always;
 mod busy_permissions;
 mod by_itself;
+mod copy;
 mod leftovers;
 mod order;
 mod races;

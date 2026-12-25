@@ -3,7 +3,7 @@
   "name": "@cortexkit/ability-mail-drafts",
   "namespace": "mail_drafts",
   "version": "1.0.0",
-  "title": "Apple Mail commands",
+  "title": "Writing in Apple Mail",
   "operations": [
     {
       "name": "create_draft",
@@ -23,7 +23,10 @@
       },
       "output": {
         "type": "object",
-        "properties": {"status": {"type": "string", "enum": ["created", "uncertain"]}},
+        "properties": {
+          "status": {"type": "string", "enum": ["created", "uncertain"]},
+          "copy_to_sender": {"type": "boolean"}
+        },
         "required": ["status"],
         "additionalProperties": false
       }
@@ -46,7 +49,10 @@
       },
       "output": {
         "type": "object",
-        "properties": {"status": {"type": "string", "enum": ["sent", "uncertain"]}},
+        "properties": {
+          "status": {"type": "string", "enum": ["sent", "uncertain"]},
+          "copy_to_sender": {"type": "boolean"}
+        },
         "required": ["status"],
         "additionalProperties": false
       }

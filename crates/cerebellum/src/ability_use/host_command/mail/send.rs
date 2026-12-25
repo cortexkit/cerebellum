@@ -878,7 +878,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
                 .mail_took_an_email();
         }
         match result {
-            Ok(true) => Outcome::Sent,
+            Ok(true) => self.with_copy(Outcome::Sent, sender),
             _ => Outcome::SendUncertain,
         }
     }

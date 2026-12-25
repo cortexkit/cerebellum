@@ -7,12 +7,18 @@
 # in Mail, as `run-mail-speed.sh --keep-account` leaves it, and mail_inbox_probe must
 # already be allowed to control Mail.
 #
-# Usage: ./run-mail-answers.sh [--signature-below] [--remove-account]
+# Usage: ./run-mail-answers.sh [--signature-below | --copy-to-sender cc|bcc|both]
+#                              [--remove-account]
 #
 #   --signature-below  start Mail as if its setting "Place signature above quoted text"
 #                      were off. That holds for this run only and changes no setting.
 #                      Mail then puts each reply below the original, so a case passes
 #                      when messages.reply refused it and nothing was sent
+#   --copy-to-sender X start Mail as if it were set to put the person into Cc, into Bcc or
+#                      into both of every message. That holds for this run only, too. A
+#                      case passes when the copy went out with the reply and
+#                      messages.reply says so. The same is expected without this option
+#                      when Mail itself is set so
 #   --remove-account   remove the made-up account afterwards; without this it stays
 #
 # It takes about 10 minutes and ends after 40 in any case. It ends with a table of all
@@ -36,8 +42,9 @@ loaded=no
 count=0
 table_printed=no
 watchdog=
-# The option for the judge.
+# The options for the judge.
 below=()
+copied=()
 # shellcheck source=mail-kit.sh
 source "$kit/mail-kit.sh" || exit 2
 
@@ -45,7 +52,12 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --signature-below)
       below=(--signature-below)
-      mail_arguments=(-SignaturePlacedAboveQuotedText NO)
+      mail_arguments+=(-SignaturePlacedAboveQuotedText NO)
+      ;;
+    --copy-to-sender)
+      copy_to_sender "${2:-}"
+      copied=(--copy-to-sender "$2")
+      shift
       ;;
     --remove-account) keep_account=no ;;
     *) refuse "unknown option $1" ;;
@@ -138,7 +150,7 @@ print_table() {
     judge mails
   } >>"$report"
   # In macOS's bash an empty list counts as unset.
-  judge table ${below[@]+"${below[@]}"} >"$scratch/table"
+  judge table ${below[@]+"${below[@]}"} ${copied[@]+"${copied[@]}"} >"$scratch/table"
   result=$?
   {
     printf '\nmessages.reply in Apple Mail, on macOS %s\n\n' "$(sw_vers -productVersion)"
@@ -162,6 +174,7 @@ before_cleanup() {
 progress "Results go to $report"
 note "messages.reply with the real Mail, started $(date '+%Y-%m-%d %H:%M'). Made-up mail only."
 [ "${#below[@]}" = 0 ] || note "Mail puts signatures below the quoted text in this run."
+[ "${#copied[@]}" = 0 ] || note "Mail puts the sender into every message in this run: ${copied[1]}."
 start_watchdog
 start_server 0
 open_mail

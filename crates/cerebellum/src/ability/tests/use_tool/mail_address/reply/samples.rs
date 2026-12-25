@@ -61,6 +61,16 @@ async fn replies_and_their_cards_match_the_recorded_samples() {
     filed("reply.card", shown.card.clone());
     finish("sent", &mut shown.choose("approve")).await;
 
+    // Mail is set to add the sender to Cc of every message.
+    let rig = Sampled::new(hooked(|at| {
+        matches!(at, ReadBack | FinalReadBack).then_some(Change::Added {
+            cc: Some(&[OWN]),
+            bcc: Some(&[]),
+        })
+    }));
+    let shown = rig.shown().await;
+    finish("sent.copy-to-sender", &mut shown.choose("approve")).await;
+
     // The same email once more, now with everything a card can say.
     let rig = Sampled::new(hooked(|at| (at == Send).then_some(Change::LostReply)));
     rig.0.mail.set_quoted(true);

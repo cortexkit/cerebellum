@@ -156,7 +156,8 @@
         "additionalProperties": false,
         "required": ["status"],
         "properties": {
-          "status": {"type": "string", "enum": ["sent", "uncertain"]}
+          "status": {"type": "string", "enum": ["sent", "uncertain"]},
+          "copy_to_sender": {"type": "boolean"}
         }
       }
     }

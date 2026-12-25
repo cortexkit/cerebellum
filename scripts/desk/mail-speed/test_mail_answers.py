@@ -38,8 +38,13 @@ ROOT = HERE.parents[2]
 PROBE = ROOT / "crates/cerebellum/examples/mail_inbox_probe/answers.rs"
 ADAPTER = ROOT / "crates/cerebellum/src/ability_use/host_command/mail/desk/message.rs"
 SENT = {"result": {"status": "sent"}}
+COPIED = {
+    "result": {"status": "sent", "copy_to_sender": True},
+    "message": "Mail's settings add a copy for the sender, so one also went to billing@example.com.",
+}
 BELOW = {"outcome": "reply_below_original", "residual_message": True}
 BELOW_ARGUMENTS = "--args -SignaturePlacedAboveQuotedText NO"
+CC_ARGUMENTS, BCC_ARGUMENTS = "-ReplyToSelf YES", "-BccSelf YES"
 
 
 # ---------------------------------------------------------------------------
@@ -84,6 +89,8 @@ class Mail:
     refuses each reply and leaves its draft."""
 
     below = False
+    # Where this Mail puts the sender in every message.
+    copies = ()
 
     def __init__(self, folder, imap_port=mail_lab.IMAP_PORT, smtp_port=mail_lab.SMTP_PORT):
         self.folder, self.imap_port, self.smtp_port = folder, imap_port, smtp_port
@@ -118,7 +125,7 @@ class Mail:
 
     def send(self, reply, to=None):
         with smtplib.SMTP("127.0.0.1", self.smtp_port, timeout=20) as client:
-            to = to or [reply["To"]]
+            to = to or [reply["To"], *("billing@example.com" for _ in self.copies)]
             client.sendmail("billing@example.com", to, reply.as_bytes())
 
     def draft(self, reply):
@@ -131,6 +138,8 @@ class Mail:
         """A right answer. `more` replaces what the probe writes down."""
         case = self.read("answer-%s.json" % name)
         reply = reply_to(self.original(name), case["text"])
+        if "cc" in self.copies:
+            reply["Cc"] = "Billing Example <Billing@example.com>"
         if self.below:
             self.draft(reply)
             more = dict({"reply": BELOW}, **more)
@@ -141,7 +150,7 @@ class Mail:
     def fine(self, name):
         read = mail_answers.CASES[name].read
         return {
-            "reply": SENT, "took_ms": 3200, "mail_ms": 1400, "files": 0, "kit": None,
+            "reply": COPIED if self.copies else SENT, "took_ms": 3200, "mail_ms": 1400, "files": 0, "kit": None,
             "read_before": read, "read_after": read,
         }
 
@@ -162,7 +171,7 @@ class Mail:
     def end(self):
         paths = pathlib.Path(self.folder).glob("seen-*.json")
         seen = [json.loads(path.read_text(encoding="utf-8")) for path in paths]
-        self.keep("end", {"left": 0, "noted": sum(s.get("reply") == SENT for s in seen)})
+        self.keep("end", {"left": 0, "noted": sum(s.get("reply") in (SENT, COPIED) for s in seen)})
 
 
 class JudgeTest(unittest.TestCase):
@@ -187,14 +196,14 @@ class JudgeTest(unittest.TestCase):
         for step in mail_answers.STEPS:
             self.mail.step(*step)
 
-    def judged(self, name, below=False):
+    def judged(self, name, below=False, copied=None):
         contents = mail_lab.ask(self.folder, {"command": "contents"})
         with open(os.path.join(self.folder, "answers-after.json"), "w", encoding="utf-8") as file:
             json.dump(contents, file)
-        return mail_answers.judge(mail_answers.Run(self.folder, below), name)
+        return mail_answers.judge(mail_answers.Run(self.folder, below, copied), name)
 
-    def check(self, name, verdict, *words, below=False):
-        found, why = self.judged(name, below)
+    def check(self, name, verdict, *words, below=False, copied=None):
+        found, why = self.judged(name, below, copied)
         self.assertEqual(found, verdict, why)
         for word in words:
             self.assertIn(word, why)
@@ -218,6 +227,48 @@ class JudgeTest(unittest.TestCase):
         shown = "\n".join(mail_answers.describe(mail_answers.Run(self.folder)))
         self.assertIn("Email 12 of 12", shown)
         self.assertIn("To: answer-long@example.com", shown)
+
+    # -- a run in which Mail puts the sender into every message
+
+    def test_replies_with_a_copy_pass_when_mail_is_set_to_add_one(self):
+        for copies, asked in ((("cc",), "cc"), (("bcc",), "bcc"), (("cc", "bcc"), "both")):
+            with self.subTest(asked):
+                self.forget()
+                self.mail.copies = copies
+                self.all_right()
+                self.mail.end()
+                self.check("plain", PASSED, "messages.reply says so", copied=asked)
+                lines, right = mail_answers.table(mail_answers.Run(self.folder, False, asked))
+                self.assertTrue(right, "\n".join(lines))
+                # The settings as the probe read them say the same as the option.
+                with open(os.path.join(self.folder, "copies-set.json"), "w") as file:
+                    json.dump({field: field in copies for field in ("cc", "bcc")}, file)
+                self.check("plain", PASSED)
+                os.unlink(os.path.join(self.folder, "copies-set.json"))
+                self.check("plain", FAILED, "wrong about a copy for the sender")
+
+    def test_a_missing_or_wrong_copy_is_named(self):
+        self.mail.answer("plain")
+        why = self.check("plain", FAILED, "no copy went to the sender", copied="bcc")
+        self.assertIn("wrong about a copy for the sender", why)
+        self.check("plain", FAILED, "Cc is empty, not billing@example.com", copied="cc")
+
+        self.forget()
+        self.mail.copies = ("bcc",)
+        self.mail.answer("plain")
+        self.check("plain", PASSED, copied="bcc")
+        # Either half of what the command says alone is wrong.
+        for reply in (SENT, dict(COPIED, message="Sent."), dict(SENT, message=COPIED["message"])):
+            self.mail.keep("plain", dict(self.mail.fine("plain"), reply=reply))
+            self.check("plain", FAILED, "wrong about a copy for the sender", copied="bcc")
+
+        self.forget()
+        original = self.mail.original("plain")
+        reply = reply_to(original, mail_answers.answer("plain"))
+        self.mail.send(reply, [reply["To"], "billing@example.com", "carol@example.com"])
+        self.mail.keep("plain", self.mail.fine("plain"))
+        words = "the recipient is answer-plain@example.com, carol@example.com"
+        self.check("plain", FAILED, words, copied="bcc")
 
     # -- a run in which Mail puts signatures below the original
 
@@ -611,6 +662,8 @@ def stand_in(args):
     # As the arguments of its last start say.
     opened = pathlib.Path(os.environ["STAND_IN"], "opened").read_text(encoding="utf-8")
     mail.below = opened.splitlines()[-1].endswith(BELOW_ARGUMENTS)
+    arguments = {"cc": CC_ARGUMENTS, "bcc": BCC_ARGUMENTS}
+    mail.copies = [field for field, words in arguments.items() if words in opened.splitlines()[-1]]
     # A Mail that runs reads new mails from the server by itself.
     mails = mail.inbox()
     if command[0].startswith("wait-"):
@@ -705,6 +758,15 @@ class ScriptTest(unittest.TestCase):
         (report,) = self.desk.iterdir()
         self.assertIn("The server got no email.", report.read_text(encoding="utf-8"))
 
+    def test_a_copy_for_the_sender_is_an_argument_of_each_start_of_mail(self):
+        code, screen = self.start("--copy-to-sender", "both")
+        self.assertEqual(code, 0, screen)
+        self.assertIn("14 passed, 0 not passed, 0 not measured", screen)
+        self.assertIn("the sender has a copy, and messages.reply says so", screen)
+        opened = (self.folder / "opened").read_text(encoding="utf-8").splitlines()
+        wanted = "-g -b com.apple.mail --args %s %s" % (CC_ARGUMENTS, BCC_ARGUMENTS)
+        self.assertEqual(opened, [wanted] * 2)
+
     def test_a_case_that_ends_early_is_not_measured_and_fails_the_run(self):
         code, screen = self.start(STAND_IN_FAULT="file")
         self.assertEqual(code, 1, screen)
@@ -723,6 +785,8 @@ class ScriptTest(unittest.TestCase):
 
     def test_it_refuses_a_real_computer_and_unknown_options(self):
         self.assertEqual(self.start("--more")[0], 2)
+        self.assertEqual(self.start("--copy-to-sender")[0], 2)
+        self.assertEqual(self.start("--copy-to-sender", "to")[0], 2)
         self.program(self.folder / "bin" / "sysctl", "echo 0")
         code, screen = self.start()
         self.assertEqual(code, 2)

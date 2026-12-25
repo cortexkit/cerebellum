@@ -64,8 +64,8 @@ impl Probe {
     /// One text of `mail_lab.py product-texts`, sent, or saved when the name
     /// ends in `-draft`.
     pub fn product_case(&mut self, name: &str) -> Outcome<()> {
-        let mut named = SignatureNamed::NotRead;
-        let result = self.whole_product_case(name, &mut named);
+        let (mut named, mut copy) = (SignatureNamed::NotRead, false);
+        let result = self.whole_product_case(name, &mut named, &mut copy);
         let signature = match named {
             SignatureNamed::NotRead => "not read".to_owned(),
             SignatureNamed::None => "none".to_owned(),
@@ -85,13 +85,19 @@ impl Probe {
         let seen = serde_json::json!({
             "why": why,
             "signature": signature,
+            "copy_to_sender": copy,
             "left": left.ok(),
         });
         std::fs::write(path, seen.to_string())?;
         result
     }
 
-    fn whole_product_case(&mut self, name: &str, named: &mut SignatureNamed) -> Outcome<()> {
+    fn whole_product_case(
+        &mut self,
+        name: &str,
+        named: &mut SignatureNamed,
+        copy: &mut bool,
+    ) -> Outcome<()> {
         self.line(format!("\nCase {name}"))?;
         let text = std::fs::read_to_string(private_folder()?.join(format!("text-{name}.txt")))?;
         let end = Instant::now() + CASE;
@@ -101,6 +107,7 @@ impl Probe {
         let (message, ready) = self.command_message(&subject(name), &text, send);
         if let Some(Outgoing::Product { message, .. }) = &message {
             *named = message.signature_after_deletion();
+            *copy = message.copy_to_sender();
         }
         ready?;
         let Some(mut message) = message else {

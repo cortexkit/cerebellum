@@ -96,6 +96,8 @@ impl Step {
     }
 }
 
+pub(crate) type Added = Option<&'static [&'static str]>;
+
 #[derive(Clone, Copy)]
 #[cfg_attr(
     not(test),
@@ -113,8 +115,14 @@ pub(crate) enum Change {
     Content,
     ExtraTo,
     ReorderTo,
+    /// Somebody else is in Cc.
     Cc,
     Bcc,
+    /// These are in Cc and Bcc. `None` when Mail doesn't say who it is.
+    Added {
+        cc: Added,
+        bcc: Added,
+    },
     Attachment,
     /// The signature holds another text than the one that was set.
     OtherText,
@@ -675,6 +683,10 @@ impl Driver {
     }
 }
 
+fn owned(addresses: &[&str]) -> Vec<String> {
+    addresses.iter().map(|&address| address.into()).collect()
+}
+
 fn failure(change: Option<Change>) -> Result<(), MailError> {
     match change {
         Some(Change::LostReply) => Err(MailError::Failed),
@@ -794,8 +806,8 @@ impl Adapter for Driver {
             data: super::ReadBack {
                 sender: String::new(),
                 to: Vec::new(),
-                cc_count: 0,
-                bcc_count: 0,
+                cc: Some(Vec::new()),
+                bcc: Some(Vec::new()),
                 attachment_count: 0,
                 subject: String::new(),
                 content: Some(String::new()),
@@ -815,8 +827,8 @@ impl Adapter for Driver {
             data: super::ReadBack {
                 sender: "chosen-by-mail@example.net".into(),
                 to: vec![writer.unwrap_or(WRITER).into()],
-                cc_count: 0,
-                bcc_count: 0,
+                cc: Some(Vec::new()),
+                bcc: Some(Vec::new()),
                 attachment_count: 0,
                 subject: "AW: chosen by Mail".into(),
                 content: None,
@@ -1015,8 +1027,8 @@ impl Adapter for Driver {
         let mut read = super::ReadBack {
             sender: data.sender.clone(),
             to: data.to.clone(),
-            cc_count: 0,
-            bcc_count: 0,
+            cc: Some(Vec::new()),
+            bcc: Some(Vec::new()),
             attachment_count: 0,
             subject: data.subject.clone(),
             content: data.content.clone(),
@@ -1026,8 +1038,12 @@ impl Adapter for Driver {
             Some(Change::Content) => read.content = Some("x".into()),
             Some(Change::ExtraTo) => read.to.push("extra@example.net".into()),
             Some(Change::ReorderTo) => read.to.reverse(),
-            Some(Change::Cc) => read.cc_count = 1,
-            Some(Change::Bcc) => read.bcc_count = 1,
+            Some(Change::Cc) => read.cc = Some(owned(&["extra@example.net"])),
+            Some(Change::Bcc) => read.bcc = Some(owned(&["extra@example.net"])),
+            Some(Change::Added { cc, bcc }) => {
+                read.cc = cc.map(owned);
+                read.bcc = bcc.map(owned);
+            }
             Some(Change::Attachment) => read.attachment_count = 1,
             Some(Change::Subject) => read.subject.push('!'),
             Some(Change::SenderDisplayName) => read.sender = "Name <From@EXAMPLE.NET>".into(),

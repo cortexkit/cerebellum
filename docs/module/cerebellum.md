@@ -138,11 +138,11 @@ To stop it, untick the ability on the same page and save, or press **Revoke** be
 
 This works on macOS, with the accounts you set up in Mail.
 
-1. Turn on the ability for writing emails for one Fonso, in the same place as above.
+1. Turn on **Writing in Apple Mail** for one Fonso, in the same place as above.
 2. Keep Mail open. Alfonso doesn't open it by itself.
 3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
-Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can remove it again on the page **Permissions**.
+Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can remove it again on the page **Permissions**. If Mail is set to add a copy to yourself to every message, that copy goes along, although the card doesn't list it. If Mail copies to another address of yours than the one that sends, the Fonso can't send.
 
 If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
 

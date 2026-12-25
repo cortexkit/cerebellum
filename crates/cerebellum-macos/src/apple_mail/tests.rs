@@ -282,12 +282,18 @@ fn account_reads_use_ids_and_recipients_are_scoped_to_the_message() {
         assert_eq!(account.get(code(b"from")).unwrap().kind(), code(b"null"));
     }
 
-    let to = wire::all(wire::message(SECOND).unwrap(), wire::TO).unwrap();
-    let read = wire::read(PID, wire::property(to, wire::ADDRESS).unwrap()).unwrap();
-    assert_message(
-        &assert_all(&assert_property(&direct_object(&read), b"radd"), b"trcp"),
-        SECOND,
-    );
+    for (class, expected) in [
+        (wire::TO, b"trcp"),
+        (wire::CC, b"crcp"),
+        (wire::BCC, b"brcp"),
+    ] {
+        let read = wire::recipient_addresses(PID, SECOND, class).unwrap();
+        assert_event(&read, b"core", b"getd");
+        assert_message(
+            &assert_all(&assert_property(&direct_object(&read), b"radd"), expected),
+            SECOND,
+        );
+    }
     for (class, expected) in [
         (wire::CC, b"crcp"),
         (wire::BCC, b"brcp"),
@@ -961,6 +967,47 @@ fn a_question_about_every_signature_is_answered_with_none_when_there_is_none() {
     let names = Desc::list(&[work(), work()]).unwrap();
     assert_eq!(texts(Ok(reply_with(names))), Ok(vec!["Work".to_owned(); 2]));
     assert_eq!(texts(Ok(reply_with(work()))), Err(MailError::BadReply));
+}
+
+#[test]
+fn added_recipients_count_as_read_only_with_an_address_for_each_one() {
+    // What a list that came back from Mail becomes, as in the read-back.
+    let read = |items: &[Desc]| {
+        let mut reply = Desc::event(PID, code(b"aevt"), code(b"ansr")).unwrap();
+        reply
+            .put(code(b"----"), &Desc::list(items).unwrap())
+            .unwrap();
+        wire::text_list(&direct(&reply).unwrap()).ok_or(MailError::BadReply)
+    };
+    let me = || Desc::text("me@example.com").unwrap();
+    let missing = || Desc::tagged(code(b"type"), code(b"msng")).unwrap();
+    let mine = "me@example.com".to_owned();
+    assert_eq!(added(1, read(&[me()])), Ok(Some(vec![mine.clone()])));
+    assert_eq!(added(2, read(&[me(), me()])), Ok(Some(vec![mine; 2])));
+    // Another number than was counted, or one without an address.
+    for (count, items) in [
+        (1, vec![]),
+        (1, vec![me(), me()]),
+        (2, vec![me()]),
+        (1, vec![missing()]),
+        (2, vec![me(), missing()]),
+    ] {
+        assert_eq!(added(count, read(&items)), Ok(None), "{count}");
+    }
+    // Mail answered with an error about the recipients.
+    for error in [MailError::ObjectGone, MailError::Reply(-1700)] {
+        assert_eq!(added(1, Err(error)), Ok(None));
+    }
+    // These say nothing about the recipients, so the call ends as it does when
+    // any other question about the message fails.
+    for error in [
+        MailError::Transport(-1712),
+        MailError::Reply(-1743),
+        MailError::Expired,
+        MailError::IdentityChanged,
+    ] {
+        assert_eq!(added(1, Err(error)), Err(error));
+    }
 }
 
 #[test]

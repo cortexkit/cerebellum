@@ -1016,14 +1016,51 @@ def product_problems(case, mail):
     return problems, cells
 
 
+def copies(folder, asked=None):
+    """In which of Cc and Bcc Mail puts the sender of every message: where its
+    settings say so, as the probe read them, and where the script started Mail so."""
+    found = _read_json(os.path.join(folder, "copies-set.json"), {})
+    return [field for field in ("cc", "bcc") if found.get(field) or asked in (field, "both")]
+
+
+def field_addresses(mail, field):
+    """Every address in a field, in small letters."""
+    values = [str(value) for value in mail.get_all(field) or []]
+    return [address.lower() for _, address in email.utils.getaddresses(values)]
+
+
+def copy_problems(wanted, mail, recipients):
+    """What is wrong with Cc and Bcc of a mail that Mail was to copy as `wanted`, a
+    result of `copies`, says. `recipients` is whom the server was asked to give it to,
+    or None for a draft."""
+    problems = []
+    for field in ("Cc", "Bcc"):
+        there = field_addresses(mail, field)
+        right = [[ADDRESS] if field.lower() in wanted else []]
+        if field == "Bcc" and recipients is not None:
+            # A sent mail needn't name them. That it goes to them is what counts.
+            right.append([])
+        if there not in right:
+            names = [", ".join(one) or "empty" for one in (there, right[0])]
+            problems.append("%s is %s, not %s" % (field, *names))
+    if wanted and recipients is not None and ADDRESS not in map(str.lower, recipients):
+        problems.append("no copy went to the sender")
+    return problems
+
+
 def product_mails(folder, name):
-    """The mails in one of the server's folders, by subject, oldest first."""
+    """The mails in one of the server's folders, by subject, oldest first, each with
+    its recipients. They are None for a draft."""
     path, found = os.path.join(folder, name), {}
     entries = [e for e in os.listdir(path) if e.endswith(".eml")] if os.path.isdir(path) else []
     for entry in sorted(entries, key=lambda e: (os.stat(os.path.join(path, e)).st_mtime_ns, e)):
         with open(os.path.join(path, entry), "rb") as file:
             mail = email.message_from_bytes(file.read())
-        found.setdefault(str(mail["Subject"]).strip(), []).append(mail)
+        recipients = None
+        if name == "sent":
+            envelope = _read_json(envelope_path(path, entry[: -len(".eml")]), {})
+            recipients = envelope.get("recipients", [])
+        found.setdefault(str(mail["Subject"]).strip(), []).append((mail, recipients))
     return found
 
 
@@ -2560,8 +2597,10 @@ def product_left(folder):
     return left
 
 
-def product_table(folder):
-    """The first screen of the report: one line for each email and draft."""
+def product_table(folder, asked=None):
+    """The first screen of the report: one line for each email and draft. `asked` is
+    where the script started Mail to put the sender."""
+    wanted = copies(folder, asked)
     columns = "%-24s %-7s %-12s %-12s %-10s %-5s %s"
     rows, right = [], 0
     for cases, box in ((PRODUCT_CASES, "sent"), (PRODUCT_DRAFTS, "drafts")):
@@ -2571,7 +2610,11 @@ def product_table(folder):
             found = mails.get(product_subject(case), [])
             if found:
                 # Mail may save a draft several times. The last one counts.
-                problems, cells = product_problems(case, found[-1])
+                mail, recipients = found[-1]
+                problems, cells = product_problems(case, mail)
+                problems += copy_problems(wanted, mail, recipients)
+                if (seen or {}).get("copy_to_sender", False) != bool(wanted):
+                    problems.append("the command's reply is wrong about a copy for the sender")
                 if box == "sent" and len(found) > 1:
                     problems.append("%d emails arrived" % len(found))
             else:
@@ -2590,6 +2633,7 @@ def product_table(folder):
             verdict = "no" if problems else "yes"
             cells = (*cells, signature, left_over)
             rows.append((columns % (case, verdict, *cells, "; ".join(problems))).rstrip())
+    fields = " and ".join(field.title() for field in wanted)
     left = _read_json(os.path.join(folder, "product-left.json"), None)
     if left is None:
         drafts = "Drafts left from the sent emails: not looked"
@@ -2599,6 +2643,7 @@ def product_table(folder):
     return [
         "%d of %d texts arrived as normal text, unchanged and alone." % (right, len(rows)),
         drafts,
+        *(["Mail puts the sender into %s of each." % fields] if wanted else []),
         "",
         columns % ("text", "right", "plain part", "HTML part", "signature", "left", "what is wrong"),
         *rows,
@@ -2691,7 +2736,11 @@ def main():
     commands.add_parser("product-drafts", help="print the names of the drafts they save")
     commands.add_parser("product-texts", help="write the texts of both into the folder")
     commands.add_parser("product-left", help="note which sent emails still have a draft")
-    commands.add_parser("product-table", help="print the table of what the commands did")
+    judging = commands.add_parser("product-table", help="print the table of what the commands did")
+    judging.add_argument(
+        "--copy-to-sender", choices=("cc", "bcc", "both"),
+        help="Mail was started so that it puts the sender there in every message",
+    )
     commands.add_parser("clear-sent", help="empty the folder of sent mails")
     smtp = commands.add_parser("smtp", help="switch the SMTP side, or refuse a recipient")
     smtp.add_argument("state", choices=("on", "off", "refuse", "accept"))
@@ -2740,7 +2789,7 @@ def main():
         product_left(args.folder)
         return 0
     if args.command == "product-table":
-        print("\n".join(product_table(args.folder)))
+        print("\n".join(product_table(args.folder, args.copy_to_sender)))
         return 0
     if args.command == "text-result":
         lines, row = text_result(args.folder, args.name)

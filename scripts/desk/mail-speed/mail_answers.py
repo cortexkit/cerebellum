@@ -17,6 +17,10 @@ the results. A case is only ever passed when everything it looks at was measured
 With `--signature-below`, `table` judges a run in which Mail put signatures below the
 quoted original. Then no reply may go out.
 
+Mail can be set to put the sender into Cc or Bcc of every message. When the probe read
+that in Mail's settings, or `--copy-to-sender` says that Mail was started so, each reply
+has to go to the sender as well, and the command has to say it.
+
 Needs Python 3.9 or later and nothing outside the standard library.
 """
 
@@ -281,9 +285,11 @@ def sent_mails(folder):
 class Run:
     """Everything that is known after the last reply."""
 
-    def __init__(self, folder, below=False):
+    def __init__(self, folder, below=False, copied=None):
         # Whether Mail puts signatures below the quoted original in this run.
         self.below = below
+        # Where Mail puts the sender in each message.
+        self.copies = mail_lab.copies(folder, copied)
 
         def read(name):
             return _read(os.path.join(folder, name))
@@ -364,10 +370,7 @@ def decoded(value):
     return str(email.header.make_header(email.header.decode_header(flat))).strip()
 
 
-def addresses(mail, field):
-    """Every address in a field, in small letters."""
-    values = [str(value) for value in mail.get_all(field) or []]
-    return [address.lower() for _, address in email.utils.getaddresses(values)]
+addresses = mail_lab.field_addresses
 
 
 def texts(mail):
@@ -458,12 +461,15 @@ def mail_problems(run, name, sent):
         if found != wanted:
             problems.append("%s is %s, not %s" % (what, _brief(found), _brief(wanted)))
 
-    expect("the recipient", [a.lower() for a in sent.envelope["recipients"]], [sender(name)])
+    recipients = [a.lower() for a in sent.envelope["recipients"]]
+    if run.copies:
+        # Mail may ask the server for the same address once for each field.
+        recipients = sorted(set(recipients) - {ADDRESS})
+    expect("the recipient", recipients, [sender(name)])
     expect("the sender", (sent.envelope["sender"] or "").lower(), ADDRESS)
     expect("To", addresses(mail, "To"), [sender(name)])
     expect("From", addresses(mail, "From"), [ADDRESS])
-    for field in ("Cc", "Bcc"):
-        expect(field, addresses(mail, field), [])
+    problems += mail_lab.copy_problems(run.copies, mail, sent.envelope["recipients"])
     expect("the subject", decoded(mail["Subject"]), case.answer_subject)
     problems += text_problems(name, mail) + additional_problems(name, mail)
 
@@ -498,6 +504,14 @@ def _brief(value):
     if isinstance(value, list):
         return ", ".join(value) or "empty"
     return "\u201c%s\u201d" % value
+
+
+def said_copy(reply):
+    """Whether the reply says that the sender has a copy, in its result and in its
+    text. None when only one of them does."""
+    marked = reply["result"].get("copy_to_sender") is True
+    text = "so one also went to %s." % ADDRESS in reply.get("message", "")
+    return marked if marked == text else None
 
 
 def refusal(reply):
@@ -546,6 +560,10 @@ def reply_problems(run, name):
         return problems, notes
     if status != "sent":
         problems.append(told(reply))
+    elif said_copy(reply) != bool(run.copies):
+        problems.append("messages.reply is wrong about a copy for the sender")
+    elif run.copies:
+        notes.append("the sender has a copy, and messages.reply says so")
     if not sent:
         problems.append("no email arrived")
     if len(sent) > 1:
@@ -765,6 +783,10 @@ def main():
         "--signature-below", action="store_true",
         help="Mail put signatures below the original, so no reply may have gone out",
     )
+    judging.add_argument(
+        "--copy-to-sender", choices=("cc", "bcc", "both"),
+        help="Mail was started so that it puts the sender there in every message",
+    )
     args = parser.parse_args()
     if args.command == "load":
         load(args.folder)
@@ -776,7 +798,7 @@ def main():
     elif args.command == "mails":
         print("\n".join(describe(Run(args.folder))))
     else:
-        lines, right = table(Run(args.folder, args.signature_below))
+        lines, right = table(Run(args.folder, args.signature_below, args.copy_to_sender))
         print("\n".join(lines))
         return 0 if right else 1
     return 0

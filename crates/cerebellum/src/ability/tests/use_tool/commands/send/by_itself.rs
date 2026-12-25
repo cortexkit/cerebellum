@@ -132,6 +132,22 @@ async fn an_email_with_a_rule_restarts_mail_and_goes_out_once() {
 }
 
 #[tokio::test]
+async fn a_copy_for_the_sender_is_told_beside_the_restart() {
+    let mut fake = Fake::default();
+    fake.hook = Some(Arc::new(|step| {
+        matches!(step, ReadBack | FinalReadBack).then_some(Change::Added {
+            cc: Some(&["From@example.net"]),
+            bcc: Some(&[]),
+        })
+    }));
+    let office = Office::allowed(fake, |_| {}).await;
+    let reply = send(&office.f, SEND).await;
+    assert_eq!(reply["result"]["copy_to_sender"], true, "{reply}");
+    let copied = "Mail's settings add a copy for the sender, so one also went to From@example.net.";
+    assert_eq!(reply["message"], format!("{copied} {FIRST}"));
+}
+
+#[tokio::test]
 async fn a_cards_yes_restarts_mail_and_sends_exactly_this_email_once() {
     let office = Office::new(Fake::default(), |_| {});
     let (waiting, approval) = scripted_file(&office.f);
