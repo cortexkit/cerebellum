@@ -58,6 +58,36 @@ async fn tool_catalog_vectors_match_production_and_checksums() {
     );
 }
 
+/// The catalog is recorded and compared on macOS only. A changed guide is noticed on
+/// every system here, so that nobody learns it from a Mac at the end.
+#[test]
+fn the_recorded_catalog_has_the_guides_as_they_are_now() {
+    use cortexkit_role_tool_provider::catalog::CatalogAnswer;
+    use serde_json::Value;
+
+    let recorded = fs::read(directory(V2).join("browser-and-computer-direct.json")).unwrap();
+    let recorded: Value = serde_json::from_slice(&recorded).unwrap();
+    let body = recorded["reply"]["body_utf8"].as_str().unwrap();
+    let answer: CatalogAnswer = serde_json::from_str(body).unwrap();
+    let guides = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/capability_guides");
+    for (tag, folder) in [
+        ("browser.use/v1", "browser"),
+        ("computer.use/v1", "computer"),
+    ] {
+        let guide = &answer.capability_guides[tag];
+        let sections = guide.sections.iter().map(|section| section.text.as_str());
+        let recorded: Vec<_> = std::iter::once(guide.guide.as_str())
+            .chain(sections)
+            .collect();
+        let now = ["main.md", "codemode.md", "classify.md"]
+            .map(|file| fs::read_to_string(guides.join(folder).join(file)).unwrap());
+        assert!(
+            recorded == now,
+            "a guide of {tag} has changed; record the catalog again on macOS with {WRITE_VECTORS}=1"
+        );
+    }
+}
+
 #[test]
 fn legacy_tool_catalog_vectors_keep_their_checksums_and_decode() {
     use cortexkit_role_tool_provider::call::VersionedSchemaPin;
