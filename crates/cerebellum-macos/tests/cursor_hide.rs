@@ -6,8 +6,7 @@
 //! the AppKit run loop not turning again. A hide that only takes effect on
 //! the next run-loop turn therefore leaves the badge on screen, frozen at
 //! whatever opacity was last committed. So this test asks the window server,
-//! not AppKit's own bookkeeping, and asks immediately after the hide, before
-//! anything turns the run loop.
+//! not AppKit's own bookkeeping, and turns the run loop no more after the hide.
 //!
 //! WHY THIS TARGET HAS NO TEST HARNESS. AppKit windows must be created on a
 //! process's main thread, and the standard harness runs every test on a

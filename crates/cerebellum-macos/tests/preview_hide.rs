@@ -9,7 +9,7 @@
 //! run time; otherwise it is the older blur. And when its agent is done the
 //! helper hides it, often blocking on its event channel straight afterwards,
 //! so the hide must reach the window server without another run-loop turn:
-//! this test asks the window server right after the hide.
+//! this test asks the window server without turning the run loop again.
 //!
 //! WHY THIS TARGET HAS NO TEST HARNESS. AppKit windows must be created on a
 //! process's main thread, and the standard harness runs every test on a
