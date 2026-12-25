@@ -30,6 +30,17 @@ edition = "2021"
 desk-probe = []
 [lib]
 path = "fixture.rs"
+[build-dependencies]
+cortexkit-windows-program-info = { path = "../program-info-stand-in" }
+EOF
+mkdir -p crates/program-info-stand-in
+cat > crates/program-info-stand-in/Cargo.toml <<'EOF'
+[package]
+name = "cortexkit-windows-program-info"
+version = "0.0.0"
+edition = "2021"
+[lib]
+path = "../../scripts/lib/windows-program-info-stand-in.rs"
 EOF
 cat > crates/cerebellum/fixture.rs <<'EOF'
 #[cfg(not(macos_ability_readers_reviewed))]

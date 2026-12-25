@@ -19,7 +19,12 @@ TEST_SUPPORT_BATCH=200
 
 run_cerebellum_build_script_tests() {
   local root="$1" binary="$2/cerebellum-build-script-tests"
-  rustc --edition=2021 --test "$root/crates/cerebellum/build.rs" -o "$binary" || return $?
+  local info="$2/libcortexkit_windows_program_info.rlib"
+  rustc --edition=2021 --crate-type=rlib --crate-name=cortexkit_windows_program_info \
+    "$root/scripts/lib/windows-program-info-stand-in.rs" -o "$info" || return $?
+  # Cargo sets the version for a build script; plain rustc doesn't.
+  CARGO_PKG_VERSION=0.0.0 rustc --edition=2021 --test "$root/crates/cerebellum/build.rs" \
+    --extern "cortexkit_windows_program_info=$info" -o "$binary" || return $?
   "$binary"
 }
 
