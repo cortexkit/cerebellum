@@ -1,15 +1,15 @@
 // Separate binary: uses harness = false to open AppKit on the main thread.
 //! The background-mode preview's window is the kind the helper promises, and
-//! hiding it takes it off the screen with the same turn of the helper's loop.
+//! hiding it takes it off the screen at once.
 //!
 //! The preview is shown beside the person's own windows, so it must never
 //! take focus or clicks: it is a non-activating panel that refuses to become
 //! key or main, ignores the mouse and floats above normal windows. On a macOS
 //! with Liquid Glass (macOS 26 and later) its pane is that view, looked up at
 //! run time; otherwise it is the older blur. And when its agent is done the
-//! helper hides it and often sleeps until the next message, so the turn that
-//! hides it must also take it off the screen: this test finishes that one turn
-//! the way the helper does and then asks the window server.
+//! helper hides it, often blocking on its event channel straight afterwards,
+//! so the hide must reach the window server without another run-loop turn:
+//! this test asks the window server without turning the run loop again.
 //!
 //! WHY THIS TARGET HAS NO TEST HARNESS. AppKit windows must be created on a
 //! process's main thread, and the standard harness runs every test on a
@@ -163,8 +163,8 @@ fn main() {
     } else {
         if probe.listed_after_hide {
             failures.push(
-                "the window server still lists the hidden preview's window as on screen after \
-                 the turn that hid it, and a sleeping helper takes no other",
+                "the window server still lists the hidden preview's window as on screen: the \
+                 hide waits for a run-loop turn that a blocked helper never takes",
             );
         }
         if probe.visible_after_hide {

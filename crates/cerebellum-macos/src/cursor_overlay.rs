@@ -1056,9 +1056,16 @@ impl Picture {
 /// AppKit sends window ordering, placement and opacity changes to the window
 /// server when the main thread next fetches an event. In particular, a panel
 /// can still be in the window server's on-screen list immediately after an
-/// order-out. Fetch without waiting, so that a change usually arrives before the
-/// caller continues. [`end_turn`] makes sure of it.
+/// order-out. Fetch without waiting so a hide reaches the window server before
+/// the caller continues, without relying on the next turn of the event loop.
 fn commit_window_changes(mtm: MainThreadMarker) {
+    // On macOS 15 the fetch below alone often leaves a hidden window on the screen.
+    // Sending the pending Core Animation changes always took it off.
+    if let Some(transactions) = objc2::runtime::AnyClass::get(c"CATransaction") {
+        // SAFETY: `+[CATransaction flush]` takes and returns nothing. The marker
+        // shows that this is the main thread, whose changes it sends.
+        let _: () = unsafe { objc2::msg_send![transactions, flush] };
+    }
     // A date in the past never waits, and nothing is dequeued: an event that
     // is waiting stays queued for the helper's loop to handle as usual.
     let _ = NSApplication::sharedApplication(mtm).nextEventMatchingMask_untilDate_inMode_dequeue(
@@ -1069,18 +1076,6 @@ fn commit_window_changes(mtm: MainThreadMarker) {
     );
 }
 
-/// Finish one turn of the helper's loop: hand the last draw or hide to the window
-/// server, then sleep until an event or `deadline`.
-///
-/// The sleep belongs to it. On macOS 15 fetching an event isn't always enough to
-/// take a hidden window off the screen, but AppKit always does it before the run
-/// loop sleeps. So the helper must never wait for its messages in another way.
-fn end_turn(mtm: MainThreadMarker, app: &NSApplication, deadline: &NSDate) {
-    app.updateWindows();
-    commit_window_changes(mtm);
-    event_loop::pump(app, deadline);
-}
-
 /// What the window server reported around one hide, for the macOS test that
 /// checks a hidden picture's window is really gone.
 #[doc(hidden)]
@@ -1088,7 +1083,8 @@ fn end_turn(mtm: MainThreadMarker, app: &NSApplication, deadline: &NSDate) {
 pub struct HideProbe {
     /// The window server listed the picture's window as on screen once shown.
     pub listed_while_shown: bool,
-    /// It still listed the window after the turn of the loop that hid it.
+    /// It went on listing the window after the hide while the run loop didn't
+    /// turn again.
     pub listed_after_hide: bool,
     /// AppKit still called the window visible after the hide.
     pub visible_after_hide: bool,
@@ -1145,7 +1141,7 @@ pub fn probe_cursor_hide(motion: CursorMotion) -> Result<HideProbe, String> {
     let number = picture.panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     picture.remove();
-    let listed_after_hide = listed_after_the_turn(mtm, &app, number);
+    let listed_after_hide = stays_listed_without_a_turn(number);
     Ok(HideProbe {
         listed_while_shown,
         listed_after_hide,
@@ -1153,13 +1149,13 @@ pub fn probe_cursor_hide(motion: CursorMotion) -> Result<HideProbe, String> {
     })
 }
 
-/// Whether a hidden window is still in the window server's on-screen list after
-/// the turn of the loop that hid it.
+/// Whether a hidden window stays in the window server's on-screen list although
+/// it was given time.
 ///
-/// The window server is a process of its own and may be a moment behind on a busy
-/// computer, so this waits for it, but gives the hide no second turn.
-fn listed_after_the_turn(mtm: MainThreadMarker, app: &NSApplication, number: isize) -> bool {
-    end_turn(mtm, app, &NSDate::dateWithTimeIntervalSinceNow(0.05));
+/// The helper may sleep right after a hide, so the hide must take effect on its
+/// own: nothing here turns the run loop. The window server is a process of its own
+/// and carries the hide out some milliseconds later, more on a busy computer.
+fn stays_listed_without_a_turn(number: isize) -> bool {
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
     while window_listed_on_screen(number) {
         if Instant::now() >= deadline {
@@ -1204,7 +1200,8 @@ fn window_listed_on_screen(number: isize) -> bool {
 pub struct PreviewHideProbe {
     /// The window server listed the preview's window as on screen once shown.
     pub listed_while_shown: bool,
-    /// It still listed the window after the turn of the loop that hid it.
+    /// It went on listing the window after the hide while the run loop didn't
+    /// turn again.
     pub listed_after_hide: bool,
     /// AppKit still called the window visible after the hide.
     pub visible_after_hide: bool,
@@ -1275,7 +1272,7 @@ pub fn probe_preview_hide() -> Result<PreviewHideProbe, String> {
     let number = panel.windowNumber();
     let listed_while_shown = window_listed_on_screen(number);
     previews.hide(AGENT);
-    let listed_after_hide = listed_after_the_turn(mtm, &app, number);
+    let listed_after_hide = stays_listed_without_a_turn(number);
     Ok(PreviewHideProbe {
         listed_while_shown,
         listed_after_hide,
@@ -1521,7 +1518,10 @@ fn run_cursor_loop(
                 });
             }
             let deadline = event_loop::deadline(wait, batch_full);
-            end_turn(mtm, &app, &deadline);
+            // Flush the final draw or orderOut before sleeping.
+            app.updateWindows();
+            commit_window_changes(mtm);
+            event_loop::pump(&app, &deadline);
             true
         });
         if !connected {
