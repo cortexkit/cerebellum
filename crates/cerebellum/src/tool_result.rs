@@ -2504,6 +2504,13 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_page_that_kept_changing_reads_as_that_and_not_as_wrong_coordinates() {
+        const REMEDY: &str = "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.";
+        let refused = decoded(json!({"outcome": "not_settled", "remedy": REMEDY}));
+        assert_eq!(texts(&refused), [format!("Not settled.\n{REMEDY}")]);
+    }
+
     /// Every reply `browser.fill_login` gives, and the refusals and reads of a
     /// tab in its fill window, reach the model as plain lines: no JSON, no
     /// generic fallback, and the facts the next call needs written out.
