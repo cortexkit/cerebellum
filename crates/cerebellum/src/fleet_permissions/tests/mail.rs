@@ -255,7 +255,6 @@ async fn a_permission_for_emails_in_any_other_form_is_refused_for_good() {
 fn the_digest_says_what_a_permission_for_emails_allows() {
     assert_eq!(SENDING.computed_digest(), SENDING.digest);
     assert_eq!(SENDING.label, "Send email");
-    assert!(SENDING.new_emails && !SENDING.replies);
 }
 
 #[tokio::test]

@@ -523,7 +523,8 @@ impl AgentGrants {
             }
             records.saved = Some(next);
         }
-        // From here on nothing can fail, so the two never say different things.
+        // From here on nothing can fail, so what is allowed for websites and what is
+        // allowed for Apple Mail always come from the same records.
         let stopped = published.map_or_else(Vec::new, |(websites, shared)| {
             mail.publish(shared);
             self.publish_shared(websites)

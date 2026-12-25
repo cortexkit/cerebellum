@@ -90,7 +90,7 @@ pub(crate) enum Refusal {
     DeviceUnavailable,
     RulesUnavailable,
     /// The permissions and refusals that count on several computers can't be
-    /// read. The sentence says why and what helps.
+    /// read. The text is what the Fonso is told: why no email left, and what helps.
     SharedUnavailable(&'static str),
     Withdrawn,
     Expired,

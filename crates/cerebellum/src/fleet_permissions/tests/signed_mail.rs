@@ -174,13 +174,16 @@ fn by_computer(record: &Record, payload: Option<&[u8]>) -> Vec<u8> {
     encode_container(record, &signer, &signature.to_bytes(), payload).unwrap()
 }
 
-/// Connected Devices for a running module, whose clock is the real one.
+/// Connected Devices for a running module, whose clock is the real one. Only a
+/// build that can send emails has tests that need it.
+#[cfg(mail_reviewed)]
 pub(crate) struct Phone {
     grants: Arc<AgentGrants>,
     devices: Arc<Devices>,
     now_ms: u64,
 }
 
+#[cfg(mail_reviewed)]
 impl Phone {
     pub(crate) async fn paired_with(management: &crate::management::ManagementPlane) -> Self {
         let grants = management.agent_grants();

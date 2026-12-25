@@ -207,7 +207,8 @@ pub(crate) struct Shared {
     denies: InEffect,
     listed_denies: Vec<SharedDeny>,
     /// There are records that nobody could read yet, and a "Don't allow" may be
-    /// among them. No email leaves then. The sentence says why and what helps.
+    /// among them. No email leaves then. The text is what the Fonso is told: why, and
+    /// what helps.
     unavailable: Option<&'static str>,
 }
 
