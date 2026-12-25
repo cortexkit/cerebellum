@@ -20,6 +20,7 @@
 //! - [`mail`]: the same for "Always allow emails to …".
 //! - [`offer`]: the record behind a lasting choice of a card about websites, and its
 //!   answer.
+//! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.
 //! - [`email_card`]: the same for the card about one email.
 //! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
 //! - [`said_here`]: such a "Don't allow" when it counts on this computer alone.
@@ -84,6 +85,7 @@ mod outbox;
 mod removal;
 mod rules;
 mod said_here;
+mod stand_in;
 mod store;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -99,6 +101,7 @@ pub(crate) use offer::Enclosed;
 pub(crate) use outbox::start;
 pub(crate) use removal::{EverywhereRequest, RemovalRecord};
 pub(crate) use rules::{WebsiteChoice, BROWSER, BROWSER_NAME};
+pub(crate) use stand_in::{SignedPermission, SignedRow};
 pub(crate) use store::{Unusable, FILE, FORMAT};
 
 use std::cell::Cell;
@@ -107,6 +110,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use cortexkit_fleet_guard::cortexkit_fleet_records::result::State as AnswerState;
 use cortexkit_fleet_guard::{
     Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
 };
@@ -424,6 +428,8 @@ struct Work<'a> {
     said_here: Vec<SaidHere>,
     /// Removals that wait until this computer is back in the group of the permission.
     wishes: Vec<WishedRemoval>,
+    /// Rows for 30 minutes that the person takes back in this step.
+    taken_back: Vec<String>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -573,6 +579,12 @@ impl Work<'_> {
         self.wishes.iter().any(wished) || (known && !self.can_count(id))
     }
 
+    /// Whether this step has answered that a removal took this permission away.
+    fn is_removed(&self, id: &str) -> bool {
+        let mut answers = self.answers.iter();
+        answers.any(|answer| answer.record_id == id && answer.state == AnswerState::Removed)
+    }
+
     /// These calls mean nothing on a computer that is in no group.
     fn in_a_group(&self) -> Result<(), Refusal> {
         match self.env.fleet_id {
@@ -671,6 +683,7 @@ impl AgentGrants {
             requested: Vec::new(),
             said_here: before.said_here.clone(),
             wishes: before.wished_removals.clone(),
+            taken_back: Vec::new(),
             random_failed: &failed,
         };
         if records.group_changed && !moved {
@@ -700,6 +713,7 @@ impl AgentGrants {
                 work.wishes,
                 work.said_here,
             ) = before_run;
+            work.taken_back.clear();
         }
         if failed.get() {
             return Err(Problem::NotSaved);
@@ -739,6 +753,7 @@ impl AgentGrants {
             let mut wishes = work.wishes.iter();
             wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
         };
+        let ended = work.ended_stand_ins(self.stand_ins());
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (mut websites, mut allows) =
                 work.guard.rules().rows(in_effect, self.machine_uuid());
@@ -803,11 +818,12 @@ impl AgentGrants {
         }
         // From here on nothing can fail, so what is allowed for websites and what is
         // allowed for Apple Mail always come from the same records.
-        let stopped = published.map_or_else(Vec::new, |(websites, shared)| {
+        let websites = published.map(|(websites, shared)| {
             mail.publish(shared);
             mail.end_tied(&taken_away);
-            self.publish_shared(websites)
+            websites
         });
+        let stopped = self.publish_shared(websites, &ended);
         if let Some(not_applied) = not_applied {
             (records.deny_unread, records.deny_without_effect) = not_applied;
         }

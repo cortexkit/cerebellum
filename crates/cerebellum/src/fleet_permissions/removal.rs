@@ -39,7 +39,7 @@ pub(crate) struct RemovalRecord {
     pub(crate) digest: String,
 }
 
-fn cancel(grant_id: &str, row_key: &str) -> Cancel {
+pub(super) fn cancel(grant_id: &str, row_key: &str) -> Cancel {
     Cancel::Grant {
         grant_id: grant_id.to_owned(),
         row_key: Some(row_key.to_owned()),
@@ -74,7 +74,7 @@ fn fill(record: &mut Vec<Cancel>, more: impl Iterator<Item = Cancel>) {
 
 /// As few removals as these rows fit into. A row's key can be so long that far
 /// fewer than [`MAX_CANCELS`] of them fit into one record.
-fn in_records(cancels: impl Iterator<Item = Cancel>) -> Vec<Vec<Cancel>> {
+pub(super) fn in_records(cancels: impl Iterator<Item = Cancel>) -> Vec<Vec<Cancel>> {
     let mut records: Vec<Vec<Cancel>> = Vec::new();
     let mut bytes = 0;
     for cancel in cancels {
@@ -94,7 +94,7 @@ fn in_records(cancels: impl Iterator<Item = Cancel>) -> Vec<Vec<Cancel>> {
 }
 
 /// A refusal of a removal means that the permission still counts.
-fn not_removed(problem: Problem) -> Problem {
+pub(super) fn not_removed(problem: Problem) -> Problem {
     match problem {
         Problem::Refused(refusal) => Problem::NotRemoved(refusal),
         problem => problem,
@@ -274,7 +274,11 @@ impl Work<'_> {
         }
     }
 
-    fn remove(&mut self, what: Vec<Cancel>, scope: Scope) -> Result<RemovalRecord, Refusal> {
+    pub(super) fn remove(
+        &mut self,
+        what: Vec<Cancel>,
+        scope: Scope,
+    ) -> Result<RemovalRecord, Refusal> {
         let step = self.guard.remove(
             &self.state,
             what,

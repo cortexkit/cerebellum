@@ -130,7 +130,7 @@ impl AgentGrants {
         let id = match self.take_in_choice(containers, is_said_by).await {
             TakenIn::Saved(id) => id,
             TakenIn::Later => return EnclosedMail::Later,
-            TakenIn::Refused => return EnclosedMail::Refused,
+            TakenIn::Removed | TakenIn::Refused => return EnclosedMail::Refused,
         };
         let allows = self.fleet.mail().allows().await.into_iter();
         let ids: Vec<_> = allows

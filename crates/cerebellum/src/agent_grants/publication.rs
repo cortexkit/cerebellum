@@ -193,6 +193,31 @@ impl GrantWriter<'_> {
         true
     }
 
+    /// End those of these rows that count in the place of a signed permission. No file has
+    /// them, so nothing is saved. Returns the ones that ended.
+    pub(super) fn end_stand_ins(&mut self, ids: &[String]) -> Vec<String> {
+        let state = &mut *self.state;
+        let (stored, websites) = (&mut state.stored, &mut state.websites);
+        let held = stored.as_mut().ok().or(state.after_recovery.as_mut());
+        let mut ended = Vec::new();
+        if let Some(held) = held {
+            held.grants.retain(|row| {
+                let ends = ids.contains(&row.id) && websites.is_stand_in(row);
+                if ends {
+                    ended.push(row.id.clone());
+                }
+                !ends
+            });
+        }
+        for id in &ended {
+            websites.end_stand_in(id);
+        }
+        if !ended.is_empty() {
+            self.changed.set(true);
+        }
+        ended
+    }
+
     pub(super) fn issue_websites(
         &mut self,
         rows: &[AgentGrant],

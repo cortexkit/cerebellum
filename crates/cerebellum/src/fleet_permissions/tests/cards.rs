@@ -2,6 +2,9 @@
 //! computers: what the card carries, and what each way of answering it does. The
 //! browser calls go through the real dispatcher.
 
+mod settling;
+pub(super) mod stand_in;
+
 use std::net::IpAddr;
 use std::slice;
 
@@ -810,7 +813,10 @@ fn domain(name: &str) -> GrantSubject {
 async fn a_permission_that_can_never_count_allows_nothing() {
     let container = |desk: &Desk| permission(vec![site(CEDAR, EXAMPLE, "edit")], desk.clock_now());
     let choice = choice(CEDAR, &[domain("example.com")], Edit);
-    for case in ["the Fonso was deleted", "the person removed it"] {
+    for (case, because) in [
+        ("the Fonso was deleted", Enclosed::Refused),
+        ("the person removed it", Enclosed::RemovedSince),
+    ] {
         let desk = Desk::ready().await;
         if case == "the Fonso was deleted" {
             desk.ended.insert(CEDAR);
@@ -822,7 +828,7 @@ async fn a_permission_that_can_never_count_allows_nothing() {
             .grants
             .take_in_answer(&containers, Some(&choice), true)
             .await;
-        assert_eq!(taken, Enclosed::Refused, "{case}");
+        assert_eq!(taken, because, "{case}");
         assert!(desk.grants.shared_rows().is_empty(), "{case}");
     }
 }

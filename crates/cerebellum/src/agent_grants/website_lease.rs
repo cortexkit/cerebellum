@@ -12,6 +12,7 @@
 use super::publication::HeldPublications;
 use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
 use crate::cingulate_client::answer_time::{thirty_minutes_left, THIRTY_MINUTES_MS};
+use crate::fleet_permissions::{SignedPermission, SignedRow};
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
 use std::{
@@ -99,6 +100,7 @@ impl WebsiteTime {
             wall_ms: settled.wall_ms.checked_add(left_ms)?,
             uptime_ns,
             epoch: Arc::clone(settled.epoch.as_ref()?),
+            stands_for: None,
         })
     }
 
@@ -115,6 +117,7 @@ impl WebsiteTime {
             wall_ms: row.expires_at_ms?,
             uptime_ns: uptime_ms.checked_add(left_ms)?.checked_mul(NANOS_PER_MS)?,
             epoch: self.epoch.clone()?,
+            stands_for: None,
         })
     }
 
@@ -132,6 +135,7 @@ impl WebsiteTime {
                     .checked_mul(NANOS_PER_MS)?,
             )?,
             epoch: self.epoch.clone()?,
+            stands_for: None,
         })
     }
 
@@ -157,9 +161,16 @@ pub(crate) struct WebsiteDeadline {
     pub(super) wall_ms: u64,
     uptime_ns: u64,
     epoch: Arc<()>,
+    /// The signed permission in whose place the rows of this answer count.
+    stands_for: Option<Arc<SignedPermission>>,
 }
 
 impl WebsiteDeadline {
+    pub(crate) fn standing_for(mut self, permission: Option<&Arc<SignedPermission>>) -> Self {
+        self.stands_for = permission.cloned();
+        self
+    }
+
     /// The wall expiry the permission's row shows when it is written. Only a
     /// label: the elapsed deadline decides whether the permission is live.
     pub(crate) fn wall_ms(&self) -> u64 {
@@ -186,6 +197,10 @@ pub(super) struct WebsiteLeases {
     // A call checking the page holds a token for that grant. Dropping this weak
     // reference on each rewrite lets the call detect even an identical replacement.
     permanent: HashMap<String, Weak<()>>,
+    /// The rows that count in the place of a signed permission. One is kept as long as its
+    /// row is, also after the lease: whoever removes the row a moment too late means the
+    /// signed permission as well.
+    stand_ins: HashMap<String, (AgentGrant, SignedRow)>,
 }
 
 impl WebsiteLeases {
@@ -234,6 +249,22 @@ impl WebsiteLeases {
         (issued == row).then_some(deadline)
     }
 
+    pub(super) fn stand_ins(&self) -> Vec<(AgentGrant, SignedRow)> {
+        self.stand_ins.values().cloned().collect()
+    }
+
+    /// Whether exactly this row counts in the place of a signed permission.
+    pub(super) fn is_stand_in(&self, row: &AgentGrant) -> bool {
+        self.stand_ins
+            .get(&row.id)
+            .is_some_and(|(written, _)| written == row)
+    }
+
+    pub(super) fn end_stand_in(&mut self, id: &str) {
+        self.stand_ins.remove(id);
+        self.rows.remove(id);
+    }
+
     pub(super) fn permanent_witness(&mut self, row: &AgentGrant) -> Arc<()> {
         self.permanent
             .retain(|_, witness| witness.strong_count() != 0);
@@ -269,12 +300,18 @@ impl WebsiteLeases {
         });
         self.rows
             .retain(|id, (issued, _)| !written.contains(id) && rows.contains(issued));
+        self.stand_ins
+            .retain(|id, (row, _)| !written.contains(id) && rows.contains(row));
         if let Some(deadline) = deadline {
             for row in rows.iter().filter(|row| {
                 row.expires_at_ms.is_some()
                     && written.contains(&row.id)
                     && machine == Some(row.machine_uuid.as_str())
             }) {
+                let signed = deadline.stands_for.as_ref();
+                if let Some(signed) = signed.and_then(|signed| signed.row_for(&row.subject)) {
+                    self.stand_ins.insert(row.id.clone(), (row.clone(), signed));
+                }
                 self.rows
                     .insert(row.id.clone(), (row.clone(), Arc::new(deadline.clone())));
             }

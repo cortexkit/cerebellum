@@ -110,6 +110,43 @@ async fn your_chrome_cards_leave_the_device_check_to_approvals_when_it_decides()
     }
 }
 
+/// The person is signed in there, so the choice reaches even further than in the Fonso's own
+/// browser.
+#[tokio::test]
+async fn always_for_all_public_sites_asks_for_the_check_in_your_chrome_as_well() {
+    let mut without = None;
+    for can_check_one_choice in [false, true] {
+        let fixture = Fixture::new();
+        {
+            let mut settings = fixture.planes.approvals.write().unwrap();
+            settings.user_browser_all_sites = true;
+            let mut features = fixture.site.features.lock().unwrap();
+            features.option_group = true;
+            features.option_presence = can_check_one_choice;
+        }
+        let tab = fixture.claim(1).await;
+        fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
+        let (reply, cards) = fixture.snapshot(1, &tab, "allow_all_sites_always").await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_eq!(rows(&fixture)[0].subject, GrantSubject::AllSites);
+        assert!(cards[0].get("require_presence").is_none());
+        for option in cards[0]["options"].as_array().unwrap() {
+            let asks = can_check_one_choice && option["id"] == "allow_all_sites_always";
+            let asked = option.get("require_presence");
+            assert_eq!(asked, asks.then_some(&json!(true)), "{option}");
+        }
+        // The two are never taken for one card.
+        let subject = fixture.planes.consent.raised("el_site_1").unwrap().subject;
+        let without = without.get_or_insert_with(|| subject.clone());
+        let suffix = if can_check_one_choice {
+            ":public_always_presence=true"
+        } else {
+            ""
+        };
+        assert_eq!(subject, format!("{without}{suffix}"));
+    }
+}
+
 #[tokio::test]
 async fn a_peer_without_option_groups_keeps_only_the_legacy_site_choices() {
     for (choice, granted) in [("allow_30m", true), ("allow_all_sites_30m", false)] {
