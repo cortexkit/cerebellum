@@ -1,5 +1,6 @@
-//! Offers a lasting choice of a card as a permission for all of a person's computers,
-//! and takes in what their device signed for it.
+//! Offers a lasting choice of a card about websites as a permission for all of a person's
+//! computers, and takes in what their device signed for it. [`super::email_card`] does the
+//! same for a card about an email, with the parts from here that both need.
 //!
 //! Nothing is saved when a card is filed. Approvals may keep the records of an earlier
 //! filing, so an answer is compared with the choice on the card and never with the
@@ -26,7 +27,15 @@ const COMPUTERS_LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_C
 /// The library refuses a record that replaces more. The others stay beside it.
 const MAX_REPLACED: usize = 16;
 
-/// What became of the signed permission that came with an answer.
+/// What became of the container in an answer, before anybody has looked for its rows.
+pub(super) enum TakenIn {
+    /// It's saved under this id and counts, unless something pauses it.
+    Saved(String),
+    Later,
+    Refused,
+}
+
+/// What became of the signed permission that came with an answer about websites.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Enclosed {
     /// It counts, and these are its rows.
@@ -41,15 +50,20 @@ pub(crate) enum Enclosed {
 }
 
 impl Records {
-    /// Whether a permission that is signed now would count here at once, as far as
-    /// that can be known before. A computer that never held a record isn't paused.
-    fn can_offer(&self) -> bool {
+    /// Whether this computer is in a group, can read what the group shares, and hears from
+    /// Connected Devices. A computer that never held a record can read all of it.
+    pub(super) fn connected(&self) -> bool {
         let keys = |computer: Computer| self.book.env(&computer.id, 0).keys.is_some();
         self.unusable.is_none()
             && !self.unopened()
-            && !self.paused
             && self.group().is_some()
             && self.computer().is_some_and(keys)
+    }
+
+    /// Whether a permission that is signed now would count here at once, as far as
+    /// that can be known before.
+    fn can_offer(&self) -> bool {
+        self.connected() && !self.paused
     }
 
     fn group(&self) -> Option<String> {
@@ -91,13 +105,21 @@ impl AgentGrants {
         choices: &[WebsiteChoice],
         computers: &[String],
     ) -> Option<Vec<Value>> {
-        let drafts = choices
-            .iter()
-            .map(|choice| {
-                let replaces = self.made_pointless_by(choice);
-                Some(Draft::new(choice.rows()?, computers.to_vec(), replaces))
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let drafts = choices.iter().map(|choice| {
+            let replaces = self.made_pointless_by(choice);
+            let draft = Draft::new(choice.rows()?, computers.to_vec(), replaces);
+            Some((draft, json!({BROWSER: BROWSER_NAME})))
+        });
+        self.to_sign(drafts.collect::<Option<_>>()?, computers)
+    }
+
+    /// Each draft in the form in which a choice of a card carries it, with the names of
+    /// what it's about.
+    pub(super) fn to_sign(
+        &self,
+        drafts: Vec<(Draft, Value)>,
+        computers: &[String],
+    ) -> Option<Vec<Value>> {
         let records = self.fleet.records();
         let computer = records.computer()?;
         if !records.can_offer() || !computers.contains(&computer.id) {
@@ -108,12 +130,12 @@ impl AgentGrants {
         let failed = Cell::new(false);
         let offers = drafts
             .into_iter()
-            .map(|draft| {
+            .map(|(draft, names)| {
                 let prepared = guard.prepare(draft, &env, &mut random(&failed)).ok()?;
                 Some(json!({
                     "record_b64url": URL_SAFE_NO_PAD.encode(&prepared.record),
                     "payload_b64url": URL_SAFE_NO_PAD.encode(&prepared.payload),
-                    "subject_names": {BROWSER: BROWSER_NAME},
+                    "subject_names": names,
                 }))
             })
             .collect::<Option<Vec<_>>>()?;
@@ -136,8 +158,7 @@ impl AgentGrants {
                 .entry(row.record().grant_id.clone())
                 .or_insert(true) &= covered;
         }
-        let ids = pointless.into_iter().filter(|(_, pointless)| *pointless);
-        ids.map(|(id, _)| id).take(MAX_REPLACED).collect()
+        chosen(pointless)
     }
 
     /// Take in the containers of an approved answer. `choice` is what the person was
@@ -149,20 +170,12 @@ impl AgentGrants {
         choice: Option<&WebsiteChoice>,
         waits: bool,
     ) -> Enclosed {
-        let ([enclosed], Some(choice)) = (containers, choice) else {
-            return Enclosed::Refused;
+        let is_said_by = |payload: &_| choice.is_some_and(|choice| choice.is_said_by(payload));
+        let id = match self.take_in_choice(containers, is_said_by).await {
+            TakenIn::Saved(id) => id,
+            TakenIn::Later => return Enclosed::later(waits),
+            TakenIn::Refused => return Enclosed::Refused,
         };
-        let Some((id, container)) = said_by(enclosed, choice) else {
-            return Enclosed::Refused;
-        };
-        match self.take_in_shared(&container).await {
-            Ok(true) => {}
-            Ok(false) => return Enclosed::Refused,
-            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => {
-                return Enclosed::Refused
-            }
-            Err(_) => return Enclosed::later(waits),
-        }
         let mut rows = self.shared_rows();
         rows.retain(|row| row.record().grant_id == id && !row.is_paused());
         // After a start, no permission is used until the removals from before were
@@ -173,6 +186,33 @@ impl AgentGrants {
         }
         Enclosed::InForce(rows.iter().map(|row| row.terms().clone()).collect())
     }
+
+    /// Take in the one container of an approved answer if the permission in it is the
+    /// choice that the person was shown.
+    pub(super) async fn take_in_choice(
+        &self,
+        containers: &[Value],
+        is_said_by: impl Fn(&GrantPayload) -> bool,
+    ) -> TakenIn {
+        let [enclosed] = containers else {
+            return TakenIn::Refused;
+        };
+        let Some((id, container)) = said_by(enclosed, is_said_by) else {
+            return TakenIn::Refused;
+        };
+        match self.take_in_shared(&container).await {
+            Ok(true) => TakenIn::Saved(id),
+            Ok(false) => TakenIn::Refused,
+            Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => TakenIn::Refused,
+            Err(_) => TakenIn::Later,
+        }
+    }
+}
+
+/// The records of which every row was found to be replaceable.
+pub(super) fn chosen(records: BTreeMap<String, bool>) -> Vec<String> {
+    let ids = records.into_iter().filter(|(_, whole)| *whole);
+    ids.map(|(id, _)| id).take(MAX_REPLACED).collect()
 }
 
 impl Enclosed {
@@ -185,9 +225,12 @@ impl Enclosed {
     }
 }
 
-/// The id and the container if the permission in it is exactly this choice. Nobody has
+/// The id and the container if the permission in it is exactly the choice. Nobody has
 /// checked the signature yet.
-fn said_by(enclosed: &Value, choice: &WebsiteChoice) -> Option<(String, Vec<u8>)> {
+fn said_by(
+    enclosed: &Value,
+    is_choice: impl Fn(&GrantPayload) -> bool,
+) -> Option<(String, Vec<u8>)> {
     let container = URL_SAFE_NO_PAD
         .decode(enclosed["container_b64url"].as_str()?)
         .ok()?;
@@ -206,7 +249,5 @@ fn said_by(enclosed: &Value, choice: &WebsiteChoice) -> Option<(String, Vec<u8>)
     };
     let payload = URL_SAFE_NO_PAD.decode(read["payload"].as_str()?).ok()?;
     let payload = GrantPayload::decode(&payload, facts).ok()?;
-    choice
-        .is_said_by(&payload)
-        .then(|| (id.to_owned(), container))
+    is_choice(&payload).then(|| (id.to_owned(), container))
 }

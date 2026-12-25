@@ -372,7 +372,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
 /// ends, or that a waiting permission is confirmed. If it can't, an app would offer an
 /// ordinary removal for the first, which is refused, and show the second as if it
 /// counted.
-async fn can_offer_a_signature(planes: &Planes) -> bool {
+pub(crate) async fn can_offer_a_signature(planes: &Planes) -> bool {
     let features = planes.consent.peer_features().await;
     features.is_some_and(|features| features.permissions_sign)
 }
@@ -420,7 +420,7 @@ fn subject_names(container: &[u8]) -> Value {
     Value::Object(names.collect())
 }
 
-fn mail_account_name(address: &str) -> String {
+pub(crate) fn mail_account_name(address: &str) -> String {
     format!("Apple Mail ({address})")
 }
 
@@ -446,8 +446,10 @@ fn describe_shared_allow(allow: &SharedAllow) -> Value {
     })
 }
 
-/// `None` for one that has no signed record yet. Nobody can lift it before.
-fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
+/// One that was said on this computer is listed before anybody has signed it. Until then
+/// its record can't be read, and nobody can lift it. `None` when it can't be read when it
+/// was said.
+pub(crate) fn describe_shared_deny(deny: &SharedDeny) -> Option<Value> {
     let to = deny
         .recipients()
         .map_or_else(String::new, |to| format!(" to {to}"));

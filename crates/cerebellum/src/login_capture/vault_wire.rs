@@ -223,6 +223,14 @@ pub fn error_frame_code(body: &[u8]) -> Option<String> {
         .filter(|code| code.len() <= MAX_CODE_BYTES && code.split('.').all(is_code))
 }
 
+/// The reason that an Error frame gives beside its code, in `detail.reason`, when it is
+/// shaped like a code itself.
+pub(crate) fn error_frame_reason(body: &[u8]) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let reason = body["detail"]["reason"].as_str()?;
+    is_code(reason).then(|| reason.to_owned())
+}
+
 /// Whether `text` reads as a code (`not_found`, `capability_forbidden`, …):
 /// lowercase ASCII letters, digits and underscores, at most
 /// [`MAX_CODE_BYTES`]. Codes are passed on to the caller verbatim, so anything

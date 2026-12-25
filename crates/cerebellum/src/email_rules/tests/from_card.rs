@@ -63,6 +63,39 @@ async fn the_same_rule_is_used_again_and_not_saved_twice() {
     );
 }
 
+/// The signed permission is taken in without the lock of the rules, so nothing else may
+/// use this answer meanwhile, and no rule is written for it.
+#[tokio::test]
+async fn an_accepted_signed_answer_closes_its_review_and_writes_no_rule() {
+    let zoe = ["zoe@example.org".to_owned()];
+    let ready = FirstDrain::default();
+    let busy = FirstDrain::default();
+    busy.begin();
+    let withdrawn = || Err(NotSaved::Refused(Refusal::Withdrawn));
+    for (drain, live, first) in [
+        (&ready, true, Ok(())),
+        (&ready, false, Err(NotSaved::Stopped)),
+        (&busy, true, withdrawn()),
+    ] {
+        let store = Store::default();
+        let evaluation = evaluate(&store, scope(&zoe), &ready).await;
+        let accept = async |drain, live| {
+            let rules = store.lock_commit_rules(cutoff()).await.unwrap();
+            let here = computer();
+            let here = Some(&here);
+            Store::accept_signed_from_card(rules, scope(&zoe), &evaluation, here, drain, || live)
+        };
+        assert_eq!(accept(drain, live).await, first);
+        if first != withdrawn() {
+            assert_eq!(accept(&ready, true).await, withdrawn(), "it's spent");
+        }
+        let saved = save(&store, &zoe, &evaluation, &ready, true).await;
+        assert_eq!(saved.is_ok(), first == withdrawn());
+        let rules = store.list(None).await.unwrap().len();
+        assert_eq!(rules, usize::from(first == withdrawn()));
+    }
+}
+
 /// A rule that differs in one part doesn't cover the email, so relying on it
 /// would tell the person that something was saved that isn't there.
 #[tokio::test]

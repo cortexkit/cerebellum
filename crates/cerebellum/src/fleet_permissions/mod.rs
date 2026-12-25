@@ -6,8 +6,9 @@
 //! The answer then travels as a record that a device of the person signed. This
 //! module takes such records in, keeps them, and publishes what they put in force
 //! here: website permissions to `AgentGrants`, and everything about Apple Mail to
-//! the store of the email rules. It also builds the ones that a card about websites
-//! offers, and nobody but the person's device can sign them.
+//! the store of the email rules. It also builds the ones that a card about websites or
+//! about an email offers, and nobody but the person's device can sign them. A "Don't
+//! allow" that the person says on this computer is written here, too.
 //!
 //! `cortexkit-fleet-guard` decides about the records: signatures, addresses,
 //! replacements, removals and the pause after a restore. It keeps nothing and
@@ -17,14 +18,18 @@
 //!   that gives.
 //! - [`levels`]: what "Browse", "Edit" and "Full site access" mean in a record.
 //! - [`mail`]: the same for "Always allow emails to …".
-//! - [`offer`]: the record behind a lasting choice of a card, and its answer.
+//! - [`offer`]: the record behind a lasting choice of a card about websites, and its
+//!   answer.
+//! - [`email_card`]: the same for the card about one email.
+//! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
 //! - [`key_book`]: which keys count and which group this computer is in, watched for
 //!   as long as the module runs.
 //! - [`approvals`]: whether a mere tap may allow something on this computer.
 //! - [`operations`]: the calls that Connected Devices makes here.
-//! - [`outbox`]: sends the answers and the removals until they are taken over.
+//! - [`outbox`]: sends the answers, the removals and each new "Don't allow" until they
+//!   are taken over.
 //! - [`health`]: what `ck health` says about all of it.
 //!
 //! **Every change has one order:** a step of the library, save the file, publish
@@ -59,6 +64,9 @@
 
 mod approvals;
 mod carrier;
+#[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
+mod email_card;
+mod forbid;
 mod health;
 mod key_book;
 mod levels;
@@ -74,6 +82,9 @@ pub(crate) mod tests;
 
 pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
+#[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+pub(crate) use email_card::{EnclosedMail, MailChoice};
+pub(crate) use forbid::Forbidden;
 pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
@@ -419,6 +430,13 @@ impl Work<'_> {
         self.take(step);
     }
 
+    /// When a "Don't allow" was said. One of this computer counts and is listed before it
+    /// has a signed form.
+    fn denied_at_ms(&self, id: &str) -> Option<u64> {
+        let own = || store::denied_here_at_ms(&self.state, id);
+        self.signed_at_ms(id).or_else(own)
+    }
+
     /// When a permission or a "Don't allow" was signed. `None` for one that has no
     /// signed form yet.
     fn signed_at_ms(&self, id: &str) -> Option<u64> {
@@ -671,7 +689,7 @@ impl AgentGrants {
         let paused = work.guard.paused(&work.state, &work.env);
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
-            let denied_at_ms = |id: &str| work.signed_at_ms(id);
+            let denied_at_ms = |id: &str| work.denied_at_ms(id);
             (
                 websites,
                 Shared::new(allows, in_effect, denied_at_ms, paused),
@@ -764,7 +782,7 @@ impl AgentGrants {
     /// Wait for the emails that were handed to Mail before a removal or a "Don't
     /// allow" stopped them. `false` when Mail may still send one of them: then
     /// nobody may be told yet that it can't happen any more.
-    async fn withdrawn_sends_ended(&self) -> bool {
+    pub(crate) async fn withdrawn_sends_ended(&self) -> bool {
         let sends = self.fleet.mail().lock().await.withdrawn_sends();
         sends.wait().await == Settlement::Settled
     }

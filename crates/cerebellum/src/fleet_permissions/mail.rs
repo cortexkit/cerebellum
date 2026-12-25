@@ -1,16 +1,21 @@
-//! What "Always allow emails to …" in Apple Mail means in a signed record.
+//! What "Always allow emails to …" in Apple Mail means in a signed record, and how one
+//! is written. A "Don't allow" of this computer gets its row here as well.
 //!
-//! Exactly one form is known. A row for a sending address that names no recipients
+//! Exactly one form of a permission is known. A row for a sending address that names no recipients
 //! is refused for good: to the library it would be an ordinary permission, and here
 //! it would mean "send to anybody".
 
-use cingulate_grant::{canonicalize, Action, DenyRow, Effect, ResourceKind, Row, SubjectKind};
+use cerebellum_ability::app_command::address_parts;
+use cingulate_grant::{
+    canonicalize, resource_label, Action, DenyHolder, DenyRow, DenyRowInput, DenySubject, Effect,
+    Resource, ResourceKind, Row, SubjectKind,
+};
 use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
 use cortexkit_fleet_guard::InEffect;
 use serde_json::json;
 
 use super::rules::{ACTION_UNKNOWN, SUBJECT_UNSUPPORTED, TERMS_UNSUPPORTED};
-use crate::email_rules::shared::{enforced, ACCOUNT_PREFIX, SEND};
+use crate::email_rules::shared::{enforced, ABILITY, ACCOUNT_PREFIX, SEND};
 use crate::email_rules::RecipientScope;
 
 /// The longest id that a subject can have in a record.
@@ -54,6 +59,15 @@ impl Sending {
         fingerprint(&canonical)
     }
 
+    pub(super) fn action(&self) -> Action {
+        Action {
+            id: SEND.into(),
+            definition_digest: self.digest.into(),
+            label: self.label.into(),
+            effect: self.effect,
+        }
+    }
+
     /// Whether the action names exactly this meaning. The digest is worked out
     /// again, so that a changed meaning refuses the old records instead of giving
     /// them the new one.
@@ -66,25 +80,59 @@ impl Sending {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MailRow {
     /// In lower case.
     pub(super) sender: String,
     pub(super) recipients: RecipientScope,
 }
 
+/// The sending address in the id of a connected account, if it's one that a record can
+/// have.
+pub(super) fn sender_in(id: &str) -> Option<&str> {
+    id.strip_prefix(ACCOUNT_PREFIX).filter(|address| {
+        id.len() <= MAX_SUBJECT_BYTES
+            && !address.bytes().any(|byte| byte.is_ascii_uppercase())
+            && address_parts(address).is_some()
+    })
+}
+
+/// The recipients that the key of a record names. A domain where anybody can have an
+/// address isn't one, as for a rule of this computer.
+pub(super) fn recipients_in(key: &str) -> Option<RecipientScope> {
+    let (kind, value) = match key.split_once(':') {
+        Some((kind, value)) => (kind, Some(value)),
+        None => (key, None),
+    };
+    RecipientScope::parse(kind, value).ok()
+}
+
+/// The opposite of [`recipients_in`]. `None` for an address that a record can't have,
+/// for example one with letters outside ASCII before the `@`.
+pub(super) fn resource_for(recipients: &RecipientScope) -> Option<Resource> {
+    let key = match recipients {
+        RecipientScope::Exact { value } => {
+            // A record has one spelling for each address. Names of domains are the same in
+            // capitals, and every check here compares them so.
+            let (local, domain) = address_parts(value)?;
+            format!("exact:{local}@{}", domain.to_ascii_lowercase())
+        }
+        RecipientScope::Domain { value } => format!("domain:{value}"),
+        RecipientScope::Anyone {} => "anyone".into(),
+    };
+    Some(Resource {
+        kind: ResourceKind::Email,
+        label: resource_label(ResourceKind::Email, &key)?,
+        key,
+    })
+}
+
 /// Read a row that is about a connected account.
 pub(super) fn read_row(row: &Row) -> Result<MailRow, &'static str> {
     let subject = row.subject();
-    let sender = subject
-        .id
-        .strip_prefix(ACCOUNT_PREFIX)
-        .filter(|address| {
-            subject.kind == SubjectKind::Connection
-                && subject.id.len() <= MAX_SUBJECT_BYTES
-                && !address.bytes().any(|byte| byte.is_ascii_uppercase())
-                && cerebellum_ability::app_command::address_parts(address).is_some()
-        })
+    let sender = (subject.kind == SubjectKind::Connection)
+        .then_some(&subject.id)
+        .and_then(|id| sender_in(id))
         .ok_or(SUBJECT_UNSUPPORTED)?;
     let email = row
         .resource()
@@ -99,16 +147,26 @@ pub(super) fn read_row(row: &Row) -> Result<MailRow, &'static str> {
     if !SENDING.is(action) {
         return Err(ACTION_UNKNOWN);
     }
-    let (kind, value) = match email.key.split_once(':') {
-        Some((kind, value)) => (kind, Some(value)),
-        None => (email.key.as_str(), None),
-    };
-    // It also refuses a domain where anybody can have an address, as for a rule of
-    // this computer.
-    let recipients = RecipientScope::parse(kind, value).map_err(|_| TERMS_UNSUPPORTED)?;
+    let recipients = recipients_in(&email.key).ok_or(TERMS_UNSUPPORTED)?;
     Ok(MailRow {
         sender: sender.to_owned(),
         recipients,
+    })
+}
+
+/// "Don't allow emails to …" for this Fonso, from every account and on every computer.
+/// `None` when no record can say it.
+pub(super) fn no_emails(agent_id: &str, recipients: &RecipientScope) -> Option<DenyRowInput> {
+    Some(DenyRowInput {
+        holder: DenyHolder::Agent {
+            agent_id: agent_id.to_owned(),
+        },
+        subject: DenySubject {
+            kind: SubjectKind::Ability,
+            id: ABILITY.into(),
+        },
+        resource: Some(resource_for(recipients)?),
+        actions: None,
     })
 }
 

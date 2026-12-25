@@ -223,7 +223,7 @@ fn bytes(text: &Value) -> Vec<u8> {
 }
 
 /// What stands behind a choice, as the library reads it.
-fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
+pub(super) fn read(grant: &Value) -> (GrantRecord, GrantPayload) {
     let Ok(Record::Grant(record)) = Record::decode(&bytes(&grant["record_b64url"])) else {
         panic!("not a permission: {grant}");
     };
@@ -245,11 +245,11 @@ fn signed_with(grant: &Value, key: &SigningKey) -> Vec<u8> {
     by_device(&record, key, Some(&bytes(&grant["payload_b64url"])))
 }
 
-fn signed_by_the_phone(grant: &Value) -> Vec<u8> {
+pub(super) fn signed_by_the_phone(grant: &Value) -> Vec<u8> {
     signed_with(grant, &phone())
 }
 
-fn enclosed(container: &[u8]) -> Value {
+pub(super) fn enclosed(container: &[u8]) -> Value {
     let read: Value = serde_json::from_slice(container).unwrap();
     json!({
         "grant_id": read["record"]["id"],
@@ -265,7 +265,7 @@ fn permission(rows: Vec<RowInput>, now_ms: u64) -> Vec<u8> {
 }
 
 /// The keys and labels of the rows, with the level of each.
-fn rows_of(payload: &GrantPayload) -> Vec<(String, String)> {
+pub(super) fn rows_of(payload: &GrantPayload) -> Vec<(String, String)> {
     let rows = payload.rows().iter();
     rows.map(|row| (row.row_key().to_owned(), row.actions()[0].id.clone()))
         .collect()

@@ -13,12 +13,12 @@ use super::{accounts::MailAccount, *};
 
 const CHANNEL: u16 = 19;
 const EPOCH: u32 = 1;
-const AGENT: &str = "settings-agent";
+pub(crate) const AGENT: &str = "settings-agent";
 const SELF_ID: &str = "11111111111111111111111111111111";
 const REVIEWED: &str = "Alias@example.org";
 
-struct Setup {
-    planes: Planes,
+pub(crate) struct Setup {
+    pub(crate) planes: Planes,
     accounts: Arc<Mutex<Result<Vec<MailAccount>, &'static str>>>,
     reads: Arc<AtomicUsize>,
     /// For each reading, whether macOS was allowed to ask the person.
@@ -27,7 +27,13 @@ struct Setup {
 
 impl Setup {
     fn new(reviewed: Option<bool>, computer: bool) -> Self {
-        let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
+        let planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
+        Self::on(planes, reviewed, computer)
+    }
+
+    /// The page of a module that a test has set up. `planes` may have no clone, because
+    /// Mail's accounts are put into it here.
+    pub(crate) fn on(mut planes: Planes, reviewed: Option<bool>, computer: bool) -> Self {
         let accounts = Arc::new(Mutex::new(Ok(vec![account(
             "a",
             true,
@@ -75,6 +81,26 @@ impl Setup {
         )
         .await
         .unwrap();
+    }
+
+    /// What Mail has now: the id of each account, whether it's switched on, and its
+    /// addresses.
+    pub(crate) fn has_accounts(&self, accounts: &[(&str, bool, &[&str])]) {
+        let accounts = accounts.iter();
+        let accounts = accounts.map(|(id, enabled, addresses)| account(id, *enabled, addresses));
+        *self.accounts.lock().unwrap() = Ok(accounts.collect());
+    }
+
+    pub(crate) async fn save(&self, params: Value) -> Value {
+        self.call(RULES_ADD, params).await
+    }
+
+    /// Save a rule in place of a "Don't allow" of this computer. The person confirms it.
+    pub(crate) async fn save_over_a_no(&self, params: Value) -> Value {
+        let (writer, mut outgoing) = mpsc::channel(8);
+        self.start(&writer, RULES_ADD, params).await;
+        self.approve(unblock_confirmation(&mut outgoing).await);
+        reply(&mut outgoing).await
     }
 
     async fn call(&self, method: &str, params: Value) -> Value {

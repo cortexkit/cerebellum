@@ -82,8 +82,8 @@ pub(crate) struct SharedDeny {
     pub(crate) id: String,
     pub(crate) deny_id: String,
     pub(crate) record_digest: String,
-    /// `None` for one that has no signed form yet. It counts, but nobody can lift
-    /// it, so it isn't listed.
+    /// When the person said it. `None` if that can't be read. Then it counts and can't be
+    /// listed.
     pub(crate) denied_at_ms: Option<u64>,
     /// A refusal with this row alone.
     alone: DenyPayload,
@@ -119,6 +119,11 @@ impl SharedDeny {
 
     fn row(&self) -> &DenyRow {
         &self.alone.rows()[0]
+    }
+
+    /// See [`says`].
+    pub(crate) fn says(&self, no: &DenyRowInput) -> bool {
+        says(self.row(), no)
     }
 
     pub(crate) fn row_key(&self) -> &str {
@@ -187,6 +192,15 @@ pub(crate) fn enforced(row: &DenyRow) -> bool {
             .is_none_or(|actions| actions.iter().any(|action| action.id == SEND))
 }
 
+/// Whether this row already refuses every email that `no` would, in the same words. A row
+/// that only covers it, such as one for every Fonso, doesn't: it can be lifted by itself.
+pub(crate) fn says(row: &DenyRow, no: &DenyRowInput) -> bool {
+    enforced(row)
+        && *row.holder() == no.holder
+        && *row.subject() == no.subject
+        && row.resource() == no.resource.as_ref()
+}
+
 /// Ask about an email to this recipient. The question names no folder, because no
 /// call says which project its agent works in. A refusal for a project therefore
 /// counts for every agent.
@@ -225,7 +239,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// `denied_at_ms` gives the time of a "Don't allow", if it has a signed record.
+    /// `denied_at_ms` gives the time at which the person said a "Don't allow".
     pub(crate) fn new(
         allows: Vec<SharedAllow>,
         in_force: &InEffect,

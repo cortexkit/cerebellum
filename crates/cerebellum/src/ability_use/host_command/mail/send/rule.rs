@@ -14,17 +14,25 @@
 //!
 //! The thread that has the turn asks Mail and makes the message
 //! ([`BeforeMake`]). The task of the call saves the rule meanwhile ([`Save`]).
+//!
+//! If the person's device signed the answer for all of their computers, that permission
+//! takes the place of the rule, and no rule is written. Everything else is the same.
 
 use std::sync::Arc;
 
-use tokio::{sync::oneshot, time::Instant};
+use serde_json::Value;
+use tokio::{
+    sync::oneshot,
+    time::{timeout_at, Instant},
+};
 
 use crate::{
     email_rules::{
         from_card::NotSaved,
         matching::{Evaluation, Path, SendScope},
-        ComputerId,
+        ComputerId, Store,
     },
+    fleet_permissions::{EnclosedMail, MailChoice},
     mail_threads::RESTART_NEEDED,
 };
 
@@ -36,7 +44,7 @@ use super::{
 };
 
 pub(super) struct Offer {
-    pub(super) label: String,
+    pub(super) always: card::Always,
     /// The answer must come by then. This is earlier than for a card without
     /// the offer, because Mail's accounts are read once more before the save.
     pub(super) cutoff: Instant,
@@ -47,13 +55,14 @@ impl Services {
     /// without it, so anything unreadable or too slow ends here.
     ///
     /// The caller has a live call to file the card for, which an automation
-    /// never has.
+    /// never has. `can_be_signed` says whether Approvals can have a choice signed.
     pub(super) async fn offer_rule(
         &self,
         draft: &MailDraft,
         sender: &Sender,
         computer: &ComputerId,
         cutoff: Option<Instant>,
+        can_be_signed: bool,
     ) -> Option<Offer> {
         let cutoff = cutoff?;
         let [recipient] = draft.to() else {
@@ -65,18 +74,69 @@ impl Services {
         let label = card::always_label(recipient)?;
         let store = &self.management.email_rules;
         let rules = store.lock_commit_rules(cutoff).await.ok()?;
-        let current_self = tokio::time::timeout_at(cutoff, self.computer())
-            .await
-            .ok()?;
-        store
-            .can_save_from_card(
-                &rules,
-                self.scope(sender, draft),
-                computer,
-                current_self.as_ref(),
-            )
-            .then_some(Offer { label, cutoff })
+        let current_self = timeout_at(cutoff, self.computer()).await.ok()?;
+        let can_save = store.can_save_from_card(
+            &rules,
+            self.scope(sender, draft),
+            computer,
+            current_self.as_ref(),
+        );
+        // Whoever looks at the shared permissions takes this lock again.
+        drop(rules);
+        if !can_save {
+            return None;
+        }
+        let grants = self.management.agent_grants();
+        if !grants.in_a_group() {
+            let everywhere = None;
+            let always = card::Always { label, everywhere };
+            return Some(Offer { always, cutoff });
+        }
+        // The card then says where each answer counts, or doesn't have it.
+        let here = card::always_here_label(recipient)?;
+        let everywhere = if can_be_signed {
+            let everywhere = self.for_every_computer(sender, recipient, &here);
+            timeout_at(cutoff, everywhere).await.ok()?
+        } else {
+            None
+        };
+        let label = if everywhere.is_some() { label } else { here };
+        let always = card::Always { label, everywhere };
+        Some(Offer { always, cutoff })
     }
+
+    /// The answer as a permission for all of the person's computers, if it can be one now.
+    async fn for_every_computer(
+        &self,
+        sender: &Sender,
+        recipient: &str,
+        local_label: &str,
+    ) -> Option<card::Everywhere> {
+        let grants = self.management.agent_grants();
+        let choice = MailChoice::new(&self.agent, &sender.address, recipient)?;
+        let computers = grants.computers_to_offer().await?;
+        Some(card::Everywhere {
+            grant: grants.offer_emails(&choice, &computers).await?,
+            local_label: local_label.to_owned(),
+            choice,
+            grants: Arc::clone(grants),
+        })
+    }
+}
+
+/// The card's answer that saves a permission.
+pub(super) struct Answer {
+    /// What the person's device signed for all of their computers. Without it, the answer
+    /// is a rule of this computer.
+    pub(super) signed: Option<Signed>,
+    /// Says that the answer was applied.
+    pub(super) applied: oneshot::Sender<()>,
+}
+
+pub(super) struct Signed {
+    pub(super) containers: Vec<Value>,
+    /// What the card offered for a signature, if it did.
+    pub(super) choice: Option<MailChoice>,
 }
 
 /// Mail's own refusal names why the rule wasn't saved, but the outcome is that
@@ -120,27 +180,21 @@ pub(super) struct Save {
     recipients: Vec<String>,
     accounts: oneshot::Receiver<Vec<Account>>,
     saved: oneshot::Sender<()>,
-    /// Says that the card's answer was applied.
-    applied: oneshot::Sender<()>,
+    answer: Answer,
 }
 
 pub(super) enum Saved {
     /// The card's answer asked for no rule.
     NotAsked,
     /// The other thread ended before the save. It has the reason, unless it
-    /// panicked. The channel says that the card's answer was applied, for a call
-    /// that tries once more.
-    NotReached(oneshot::Sender<()>),
+    /// panicked. The answer is for a call that tries once more.
+    NotReached(Answer),
     Refused(Refusal),
     Done,
 }
 
 /// The two sides of one save.
-pub(super) fn steps(
-    recipients: &[String],
-    sender: &Sender,
-    applied: oneshot::Sender<()>,
-) -> (BeforeMake, Save) {
+pub(super) fn steps(recipients: &[String], sender: &Sender, answer: Answer) -> (BeforeMake, Save) {
     let (read, accounts) = oneshot::channel();
     let (done, saved) = oneshot::channel();
     let before_make = BeforeMake {
@@ -152,7 +206,7 @@ pub(super) fn steps(
         recipients: recipients.to_vec(),
         accounts,
         saved: done,
-        applied,
+        answer,
     };
     (before_make, save)
 }
@@ -169,7 +223,7 @@ impl Save {
         cutoff: Instant,
     ) -> Saved {
         let Ok(accounts) = self.accounts.await else {
-            return Saved::NotReached(self.applied);
+            return Saved::NotReached(self.answer);
         };
         let scope = SendScope {
             agent_id: &services.agent,
@@ -177,15 +231,24 @@ impl Save {
             sender: &self.sender.address,
             recipients: &self.recipients,
         };
-        let checked = check_accounts(&self.sender, &accounts);
-        let saved = match checked {
-            Ok(()) => save(context, services, scope, evaluation, cutoff).await,
-            Err(refusal) => Err(refusal),
+        if let Err(refusal) = check_accounts(&self.sender, &accounts) {
+            return Saved::Refused(refusal);
+        }
+        let Answer { signed, applied } = self.answer;
+        let saved = match &signed {
+            None => save(context, services, scope, evaluation, cutoff).await,
+            Some(signed) => take_in(context, services, scope, evaluation, cutoff, signed).await,
         };
         if let Err(refusal) = saved {
             return Saved::Refused(refusal);
         }
-        let _ = self.applied.send(());
+        let _ = applied.send(());
+        if signed.is_some() {
+            // Taking it in can wait for other programs.
+            if let Err(refusal) = still_live(context, cutoff) {
+                return Saved::Refused(refusal);
+            }
+        }
         let _ = self.saved.send(());
         Saved::Done
     }
@@ -221,11 +284,7 @@ async fn save(
                 // Before the check: a stop that arrives between the two then
                 // answers that the rule may be saved, never that it isn't.
                 rule_save.begin();
-                refused = context
-                    .check_before_write()
-                    .and_then(|()| context.check_pre_make())
-                    .and_then(|()| check_cutoff(cutoff))
-                    .err();
+                refused = still_live(context, cutoff).err();
                 refused.is_none()
             },
         )
@@ -235,23 +294,96 @@ async fn save(
         Err(NotSaved::Unconfirmed) => return Err(Refusal::new("save_unconfirmed")),
         Err(why) => {
             rule_save.failed();
-            return Err(match why {
-                NotSaved::Refused(why) => rule_refusal(why),
-                NotSaved::Stopped => refused.unwrap_or_else(|| Refusal::new("withdrawn")),
-                NotSaved::Failed | NotSaved::Unconfirmed => Refusal::new("rule_not_saved"),
-            });
+            return Err(why_not(why, refused));
         }
     };
-    rule_save.saved();
     let source = if rule.created {
         "card_answer"
     } else {
         "already_saved"
     };
-    let _ = services.card.rule.set((rule.id.clone(), source));
-    let answered = std::mem::replace(&mut evaluation.path, Path::Covered(vec![rule.id]));
+    rely_on(context, services, evaluation, vec![rule.id], source).await;
+    Ok(())
+}
+
+/// `refused` is what the call's own last check said.
+fn why_not(why: NotSaved, refused: Option<Refusal>) -> Refusal {
+    match why {
+        NotSaved::Refused(why) => rule_refusal(why),
+        NotSaved::Stopped => refused.unwrap_or_else(|| Refusal::new("withdrawn")),
+        NotSaved::Failed | NotSaved::Unconfirmed => Refusal::new("rule_not_saved"),
+    }
+}
+
+/// From here on the email needs one of these permissions and no longer the card.
+async fn rely_on(
+    context: &Context,
+    services: &Services,
+    evaluation: &mut Evaluation,
+    permissions: Vec<String>,
+    source: &'static str,
+) {
+    context.terminal.rule_save.saved();
+    if let Some(first) = permissions.first() {
+        let _ = services.card.rule.set((first.clone(), source));
+    }
+    let answered = std::mem::replace(&mut evaluation.path, Path::Covered(permissions));
     if let Path::Review(review) = answered {
         services.management.email_rules.remove_review(&review).await;
+    }
+}
+
+/// Whether the call may still make the message.
+fn still_live(context: &Context, cutoff: Instant) -> Result<(), Refusal> {
+    context
+        .check_before_write()
+        .and_then(|()| context.check_pre_make())
+        .and_then(|()| check_cutoff(cutoff))
+}
+
+/// Take in what the person's device signed, in place of saving a rule.
+///
+/// If it's the right permission but can't count yet, this email goes as after "Send": the
+/// person has read it and approved it. `evaluation` then keeps the answered review.
+async fn take_in(
+    context: &Arc<Context>,
+    services: &Services,
+    scope: SendScope<'_>,
+    evaluation: &mut Evaluation,
+    cutoff: Instant,
+    signed: &Signed,
+) -> Result<(), Refusal> {
+    let rule_save = &context.terminal.rule_save;
+    let (rules, current_self) = services.lock_rules(context, cutoff).await?;
+    let mut refused = None;
+    let grants = services.management.agent_grants();
+    let accepted = Store::accept_signed_from_card(
+        rules,
+        scope,
+        evaluation,
+        current_self.as_ref(),
+        &grants.revoke_drain,
+        || {
+            // Before the check, as in `save`.
+            rule_save.begin();
+            refused = still_live(context, cutoff).err();
+            refused.is_none()
+        },
+    );
+    if let Err(why) = accepted {
+        rule_save.failed();
+        return Err(why_not(why, refused));
+    }
+    let taken = grants.take_in_mail_answer(&signed.containers, signed.choice.as_ref());
+    match Box::pin(taken).await {
+        EnclosedMail::InForce(ids) => {
+            rely_on(context, services, evaluation, ids, "card_answer").await;
+        }
+        EnclosedMail::Later => rule_save.failed(),
+        EnclosedMail::Refused => {
+            rule_save.failed();
+            return Err(Refusal::new("rule_not_saved"));
+        }
     }
     Ok(())
 }

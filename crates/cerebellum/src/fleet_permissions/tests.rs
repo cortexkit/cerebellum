@@ -4,6 +4,8 @@
 mod addresses;
 mod cards;
 mod durable;
+mod email_card;
+mod forbid;
 mod key_book;
 mod mail;
 mod mail_page;
@@ -31,7 +33,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
 
 use super::approvals::Approvals;
-use super::carrier::{Answered, KeyBookWatch, Later, NoAnswer};
+use super::carrier::{Answered, Failed, KeyBookWatch, Later, NoAnswer};
 use super::levels::DEFINITIONS;
 use super::*;
 use crate::agent_grants::{
@@ -182,13 +184,17 @@ pub(super) fn removal(number: u64, grant: u64) -> Vec<u8> {
 }
 
 fn removal_at(number: u64, grant: u64, issued_at_ms: u64) -> Vec<u8> {
+    removal_of(number, &id(grant), issued_at_ms)
+}
+
+pub(super) fn removal_of(number: u64, grant_id: &str, issued_at_ms: u64) -> Vec<u8> {
     let record = Record::Revoke(Revoke {
         id: id(number),
         fleet_id: FLEET.into(),
         issuer: "cerebellum".into(),
         computers: Computers::Fleet,
         cancels: vec![Cancel::Grant {
-            grant_id: id(grant),
+            grant_id: grant_id.to_owned(),
             row_key: None,
             action_id: None,
         }],
@@ -219,6 +225,8 @@ pub(super) struct Devices {
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
+    /// Whether this computer's vault has refused for good to sign a "Don't allow".
+    pub(super) never_signs: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
     /// What it says when it's asked for the names of the computers. `None` is no answer,
     /// ever.
@@ -230,6 +238,7 @@ impl Devices {
         Self {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
+            never_signs: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
                 "self": {"machine_id": HERE, "fingerprint": "f1", "name": "Desk"},
@@ -291,9 +300,12 @@ impl Carrier for Line {
                         None => std::future::pending().await,
                     }
                 }
+                carrier::SIGN_DENY if self.0.never_signs.load(Ordering::SeqCst) => {
+                    Err(Failed::NeverSigned)
+                }
                 carrier::RESYNC if takes => Ok(json!({})),
                 _ if takes => Ok(json!({"queued": true})),
-                _ => Err(NoAnswer),
+                _ => Err(Failed::NoAnswer),
             }
         })
     }
