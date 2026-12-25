@@ -131,6 +131,12 @@ pub(super) fn read_text(pid: i32, subject: Desc) -> Result<Desc, i32> {
     Ok(ae)
 }
 
+/// The addresses of all recipients of one class that an outgoing message has. A
+/// name that Mail shows beside an address isn't in the answer.
+pub(super) fn recipient_addresses(pid: i32, id: i32, class: Code) -> Result<Desc, i32> {
+    read(pid, property(all(message(id)?, class)?, ADDRESS)?)
+}
+
 pub(super) fn count(pid: i32, subject: Desc, class: Code) -> Result<Desc, i32> {
     let mut ae = subject_event(pid, CORE, COUNT, subject)?;
     ae.put(OBJECT_CLASS, &Desc::tagged(TYPE, class)?)?;

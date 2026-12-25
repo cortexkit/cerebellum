@@ -87,6 +87,23 @@ fn change(store: &AbilityGrants, address: Option<&str>) {
     }
 }
 
+/// From now on the route reads tool-result/v1.
+fn declare_tool_result_reader(f: &Fixture) {
+    let scope = f.planes.routes.get(CHANNEL, 1).unwrap().scope;
+    let mut facts = AcceptedBindFacts::from_bind(
+        &BindIdentity::new("ability-use-fixture", "session"),
+        principal("prefrontal"),
+        None,
+        Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()]),
+        &RouteTarget::ToolProvider {
+            module_id: "cerebellum".into(),
+        },
+    )
+    .with_scope(scope);
+    facts.effective_capability_scope = Some(vec![ABILITY_USE_CAPABILITY.into()]);
+    f.planes.routes.insert(CHANNEL, 1, facts);
+}
+
 impl Rig {
     fn new() -> Option<Self> {
         option_env!("CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION")
@@ -112,23 +129,6 @@ impl Rig {
         let (ty, reply) = self.f.call(CHANNEL, MAIL_ADDRESS, action, input, key).await;
         assert_eq!(ty, FrameType::Response, "{reply}");
         reply
-    }
-
-    /// From now on the route reads tool-result/v1.
-    fn declare_tool_result_reader(&self) {
-        let scope = self.f.planes.routes.get(CHANNEL, 1).unwrap().scope;
-        let mut facts = AcceptedBindFacts::from_bind(
-            &BindIdentity::new("ability-use-fixture", "session"),
-            principal("prefrontal"),
-            None,
-            Some(&[cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.to_string()]),
-            &RouteTarget::ToolProvider {
-                module_id: "cerebellum".into(),
-            },
-        )
-        .with_scope(scope);
-        facts.effective_capability_scope = Some(vec![ABILITY_USE_CAPABILITY.into()]);
-        self.f.planes.routes.insert(CHANNEL, 1, facts);
     }
 
     async fn list(&self) -> Value {
@@ -203,7 +203,7 @@ async fn a_program_gets_the_result_object_of_both_operations() {
 async fn a_direct_call_shows_only_done_and_keeps_the_result_for_programs() {
     let Some(rig) = Rig::new() else { return };
     let plain = rig.list().await;
-    rig.declare_tool_result_reader();
+    declare_tool_result_reader(&rig.f);
 
     let id = plain["result"]["items"][0]["id"].clone();
     for (action, input) in [
@@ -263,7 +263,7 @@ async fn a_list_of_the_largest_mails_never_becomes_too_large_a_result() {
             })
             .collect(),
     );
-    rig.declare_tool_result_reader();
+    declare_tool_result_reader(&rig.f);
     let mut numbers = Vec::new();
     let mut input = json!({"limit": 50});
     loop {

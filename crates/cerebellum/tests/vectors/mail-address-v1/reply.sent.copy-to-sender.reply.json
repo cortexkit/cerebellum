@@ -1,0 +1,1 @@
+{"ability":"@cortexkit/ability-mail-address","action":"messages.reply","message":"Mail's settings add a copy for the sender, so one also went to From@example.net.","result":{"copy_to_sender":true,"status":"sent"},"version":"1.0.0"}

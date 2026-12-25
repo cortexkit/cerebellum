@@ -84,6 +84,7 @@ answer and never sends a second email.
 | File | What it shows |
 | --- | --- |
 | `reply.sent` | The person approved it, and Mail took it. |
+| `reply.sent.copy-to-sender` | The same when Mail is set to add a copy for the sender to every message. `result` has `copy_to_sender: true` only if there was one, and `message` says so. `send` and `create_draft` in Mail Drafts say it in the same way; for a draft, `message` ends in "so the draft also names" the address. |
 | `reply.uncertain` | Mail got the reply but didn't say whether it sent it. Don't send it again. |
 | `reply.recipient-unclear` | The email doesn't name one clear sender. Nobody was asked. |
 | `reply.recipient-unsupported` | The same outcome for a clear sender whose address has characters that no email can be sent to from here. Only `message` differs. |

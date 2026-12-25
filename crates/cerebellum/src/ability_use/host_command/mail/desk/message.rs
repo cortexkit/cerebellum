@@ -233,13 +233,17 @@ impl Adapter for Logged {
         let content = content.map_or("not looked at".to_owned(), |text| {
             format!("{} characters", text.chars().count())
         });
+        let count = |added: &Option<Vec<String>>| match added {
+            Some(addresses) => addresses.len().to_string(),
+            None => "unreadable".to_owned(),
+        };
         let mut seen = self.seen();
         seen.files = Some(read.attachment_count);
         seen.events.push(format!(
             "  it has {} To, {} Cc, {} Bcc, {} files; content: {content}",
             read.to.len(),
-            read.cc_count,
-            read.bcc_count,
+            count(&read.cc),
+            count(&read.bcc),
             read.attachment_count
         ));
         drop(seen);
@@ -431,6 +435,12 @@ impl CommandMessage {
             })
             .and_then(|()| work.check_before_commit(sender))
             .map_err(why)
+    }
+
+    /// Whether the message had a copy for the sender at the last look at it. The
+    /// command says so in its reply.
+    pub fn copy_to_sender(&self) -> bool {
+        self.work.copied
     }
 
     /// Which signature the message named after ours was deleted.

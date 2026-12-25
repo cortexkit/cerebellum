@@ -18,6 +18,17 @@ account_asked=no
 # sourced this file.
 mail_arguments=()
 
+# Start Mail as if the person had set it to put them into Cc, Bcc or both of every
+# message. That holds for this run only and changes no setting.
+copy_to_sender() {
+  case "$1" in
+    cc) mail_arguments+=(-ReplyToSelf YES) ;;
+    bcc) mail_arguments+=(-BccSelf YES) ;;
+    both) mail_arguments+=(-ReplyToSelf YES -BccSelf YES) ;;
+    *) refuse "--copy-to-sender needs cc, bcc or both" ;;
+  esac
+}
+
 refuse() {
   printf 'REFUSED: %s\n' "$*" >&2
   exit 2

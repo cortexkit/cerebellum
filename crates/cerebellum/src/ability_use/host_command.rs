@@ -91,6 +91,13 @@ pub(crate) enum Outcome {
     SendUncertain,
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     MailRefused(mail::Refusal),
+    /// Mail's settings added the sender to the Cc or Bcc of the email that was
+    /// sent or saved.
+    #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+    Copied {
+        outcome: Box<Outcome>,
+        sender: String,
+    },
     /// The call ended with `outcome`, and the text of its email may still be in
     /// Mail's list of signatures under the name `signature`. Without a name, it
     /// is the text of an earlier email.
@@ -116,7 +123,9 @@ impl Outcome {
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::MailRefused(refusal) => refusal.code,
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-            Self::TextMayRemain { outcome, .. } | Self::AfterRestart(outcome) => outcome.code(),
+            Self::Copied { outcome, .. }
+            | Self::TextMayRemain { outcome, .. }
+            | Self::AfterRestart(outcome) => outcome.code(),
         }
     }
 
@@ -124,7 +133,9 @@ impl Outcome {
         #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
         match self {
             Self::MailRefused(refusal) => return refusal.residual_message(),
-            Self::TextMayRemain { outcome, .. } | Self::AfterRestart(outcome) => {
+            Self::Copied { outcome, .. }
+            | Self::TextMayRemain { outcome, .. }
+            | Self::AfterRestart(outcome) => {
                 return outcome.residual_message();
             }
             _ => {}
@@ -154,6 +165,12 @@ impl Outcome {
             ),
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::MailRefused(refusal) => (refusal.reply(), true),
+            #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
+            Self::Copied { outcome, sender } => {
+                let (mut reply, refused) = outcome.body();
+                mail::add_copy(&mut reply, code, &sender);
+                (reply, refused)
+            }
             #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
             Self::TextMayRemain { outcome, signature } => {
                 let (mut reply, refused) = outcome.body();

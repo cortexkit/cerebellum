@@ -30,7 +30,8 @@ const REQUIREMENT: &str = "identifier \"com.apple.mail\" and anchor apple";
 
 /// Maximum cumulative event time for one account reading, regardless of account count.
 pub const ACCOUNTS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Maximum cumulative event time for one message read-back (seven reads).
+/// Maximum cumulative event time for one message read-back: seven reads, and one
+/// more each for Cc and Bcc if the message has such recipients.
 pub const READ_BACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Timeout for one read or write that has no limit of its own. Mail answers in
 /// a few milliseconds, but slowly on a busy computer, and a call that stops
@@ -127,8 +128,10 @@ pub struct MailAccount {
 pub struct ReadBack {
     pub sender: String,
     pub to: Vec<String>,
-    pub cc_count: u32,
-    pub bcc_count: u32,
+    /// The addresses in Cc and Bcc, empty when there are none. `None` when there
+    /// are some and Mail didn't give the address of each one.
+    pub cc: Option<Vec<String>>,
+    pub bcc: Option<Vec<String>>,
     pub attachment_count: u32,
     pub subject: String,
     /// None for a reply. Mail can show the quoted original there, so it proves
@@ -482,19 +485,9 @@ impl MailProcess {
         window: &mut EventWindow,
     ) -> Result<ReadBack, MailError> {
         let sender = self.message_text(message, window, wire::SENDER)?;
-        let to_reply = self.message_exchange(
-            message,
-            window,
-            EVENT_TIMEOUT,
-            |id| {
-                let recipients = wire::all(wire::message(id)?, wire::TO)?;
-                wire::read(self.pid, wire::property(recipients, wire::ADDRESS)?)
-            },
-            || Ok(|| Ok(())),
-        )?;
-        let to = wire::text_list(&direct(&to_reply)?).ok_or(MailError::BadReply)?;
-        let cc_count = self.element_count(message, window, wire::CC)?;
-        let bcc_count = self.element_count(message, window, wire::BCC)?;
+        let to = self.recipient_addresses(message, window, wire::TO)?;
+        let cc = self.added_addresses(message, window, wire::CC)?;
+        let bcc = self.added_addresses(message, window, wire::BCC)?;
         let attachment_count = self.element_count(message, window, wire::ATTACHMENT)?;
         let subject = self.message_text(message, window, wire::SUBJECT)?;
         let content = if message.is_reply {
@@ -505,12 +498,50 @@ impl MailProcess {
         Ok(ReadBack {
             sender,
             to,
-            cc_count,
-            bcc_count,
+            cc,
+            bcc,
             attachment_count,
             subject,
             content,
         })
+    }
+
+    fn recipient_addresses(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+        class: Code,
+    ) -> Result<Vec<String>, MailError> {
+        let reply = self.message_exchange(
+            message,
+            window,
+            EVENT_TIMEOUT,
+            |id| wire::recipient_addresses(self.pid, id, class),
+            || Ok(|| Ok(())),
+        )?;
+        wire::text_list(&direct(&reply)?).ok_or(MailError::BadReply)
+    }
+
+    /// The addresses of recipients that only Mail itself can have added. Almost
+    /// no message has any, so the addresses are asked for only after a count that
+    /// isn't 0.
+    fn added_addresses(
+        &self,
+        message: &mut OutgoingMessage,
+        window: &mut EventWindow,
+        class: Code,
+    ) -> Result<Option<Vec<String>>, MailError> {
+        let count = self.element_count(message, window, class)?;
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let addresses = self.recipient_addresses(message, window, class);
+        if addresses == Err(MailError::ObjectGone) {
+            // The recipient may be gone and not the message. The next question
+            // about the message finds out.
+            message.gone = false;
+        }
+        added(count, addresses)
     }
 
     fn message_text(
@@ -671,6 +702,22 @@ impl MailProcess {
         let reply = reply?;
         wire::reply_status(&reply)?;
         Ok(reply)
+    }
+}
+
+/// What Mail said about the addresses of `count` recipients. `None` when it
+/// answered, but not with one address for each of them.
+fn added(
+    count: u32,
+    addresses: Result<Vec<String>, MailError>,
+) -> Result<Option<Vec<String>>, MailError> {
+    match addresses {
+        Ok(addresses) => Ok(Some(addresses).filter(|all| all.len() == count as usize)),
+        // macOS refused the question (errAEEventNotPermitted and
+        // errAEEventWouldRequireUserConsent), so this says nothing about Cc.
+        Err(error @ MailError::Reply(-1743 | -1744)) => Err(error),
+        Err(MailError::Reply(_) | MailError::BadReply | MailError::ObjectGone) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

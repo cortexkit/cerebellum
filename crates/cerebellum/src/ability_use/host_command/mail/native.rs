@@ -243,8 +243,8 @@ impl Adapter for Native {
         Ok(ReadBack {
             sender: result.sender,
             to: result.to,
-            cc_count: result.cc_count,
-            bcc_count: result.bcc_count,
+            cc: result.cc,
+            bcc: result.bcc,
             attachment_count: result.attachment_count,
             subject: result.subject,
             content: result.content,

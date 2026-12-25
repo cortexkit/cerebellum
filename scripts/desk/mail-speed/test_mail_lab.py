@@ -739,6 +739,36 @@ class ProductTest(unittest.TestCase):
             self.assertEqual(table[0], "20 of 20 texts arrived as normal text, unchanged and alone.")
             self.assertIn("not looked", table[1])
 
+            # With a copy for the sender every line is wrong, until it is there and
+            # the command says so.
+            for asked in ("cc", "bcc", "both"):
+                self.assertIn("0 of 20", mail_lab.product_table(folder, asked)[0])
+            copied = b"Cc: Billing <Billing@example.com>\r\nBcc: billing@example.com\r\n"
+            os.mkdir(os.path.join(folder, "envelopes"))
+            for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
+                box = "drafts" if case.endswith("-draft") else "sent"
+                head = copied if box == "drafts" else copied.split(b"\r\n")[0] + b"\r\n"
+                mail = pathlib.Path(folder, box, case + ".eml")
+                mail.write_bytes(head + mail.read_bytes())
+                envelope = {"recipients": ["ada@example.com", "billing@example.com"]}
+                pathlib.Path(folder, "envelopes", case + ".json").write_text(json.dumps(envelope))
+                pathlib.Path(folder, "seen-%s.json" % case).write_text(
+                    '{"why": "", "signature": "none", "left": 0, "copy_to_sender": true}'
+                )
+            table = mail_lab.product_table(folder, "both")
+            self.assertIn("20 of 20", table[0], "\n".join(table))
+            self.assertEqual(table[2], "Mail puts the sender into Cc and Bcc of each.")
+            pathlib.Path(folder, "copies-set.json").write_text('{"cc": true, "bcc": true}')
+            self.assertEqual(mail_lab.product_table(folder), table)
+            pathlib.Path(folder, "copies-set.json").unlink()
+            self.assertIn("0 of 20", mail_lab.product_table(folder)[0])
+            for case in mail_lab.PRODUCT_CASES + mail_lab.PRODUCT_DRAFTS:
+                box = "drafts" if case.endswith("-draft") else "sent"
+                pathlib.Path(folder, box, case + ".eml").write_bytes(product_mail(case))
+                pathlib.Path(folder, "seen-%s.json" % case).write_text(
+                    '{"why": "", "signature": "none", "left": 0}'
+                )
+
             pathlib.Path(folder, "sent", "new-tab.eml").unlink()
             pathlib.Path(folder, "sent", "twice.eml").write_bytes(product_mail("new-euro"))
             seen = pathlib.Path(folder, "seen-new-emoji-draft.json")

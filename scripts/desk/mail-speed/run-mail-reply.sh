@@ -8,6 +8,7 @@
 # be allowed to control Mail.
 #
 # Usage: ./run-mail-reply.sh [--only replies|text|product] [--remove-account]
+#                            [--copy-to-sender cc|bcc|both]
 #
 #   --only replies    only how Mail sends a reply
 #   --only text       only the ways of putting a text into a message; this brings
@@ -15,6 +16,11 @@
 #   --only product    only the commands' own code: ten emails and ten drafts with
 #                     different texts, 25 minutes at most. A run without --only
 #                     leaves this out
+#   --copy-to-sender X  only with --only product: start Mail as if it were set to put
+#                     the person into Cc, into Bcc or into both of every message. That
+#                     holds for this run only and changes no setting. An email or draft
+#                     is right when it has the copy. The same is expected without this
+#                     option when Mail itself is set so
 #   --remove-account  remove the made-up account afterwards; without this it stays
 #
 # mail-kit.sh, the probe, its launcher and mail_lab.py must lie next to this
@@ -41,6 +47,8 @@ product_limit=25
 seconds_after_last=40
 texts_started=no
 table=text-table
+# The option for the table of the commands' own code.
+copied=()
 watchdog=
 # shellcheck source=mail-kit.sh
 source "$kit/mail-kit.sh" || exit 2
@@ -62,11 +70,19 @@ while [ "$#" -gt 0 ]; do
       esac
       shift
       ;;
+    --copy-to-sender)
+      copy_to_sender "${2:-}"
+      copied=(--copy-to-sender "$2")
+      shift
+      ;;
     --remove-account) keep_account=no ;;
     *) refuse "unknown option $1" ;;
   esac
   shift
 done
+
+[ "${#copied[@]}" = 0 ] || [ "$product" = yes ] ||
+  refuse "--copy-to-sender needs --only product"
 
 refuse_unless_ready
 start_report mail-reply
@@ -270,7 +286,8 @@ put_table_first() {
   {
     printf 'How a text gets into a message of Apple Mail, on macOS %s\n\n' \
       "$(sw_vers -productVersion)"
-    lab "$table"
+    # In macOS's bash an empty list counts as unset.
+    lab "$table" ${copied[@]+"${copied[@]}"}
     printf '\nDetails\n-------\n\n'
     cat "$report"
   } >"$scratch/whole" && mv -- "$scratch/whole" "$report"
