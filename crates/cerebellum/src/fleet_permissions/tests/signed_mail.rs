@@ -117,6 +117,18 @@ impl No {
         by_device(&record, &phone(), Some(payload.canonical_bytes()))
     }
 
+    /// The same, said on this computer, as a state keeps it before anybody has signed it.
+    pub(crate) fn kept_unsigned(&self) -> Value {
+        let payload = self.payload();
+        let record = self.record(payload.payload_digest());
+        let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+        json!({
+            "record": text(&record.canonical_bytes().unwrap()),
+            "payload": text(payload.canonical_bytes()),
+            "signed": false,
+        })
+    }
+
     /// The same, said on this computer and signed by it.
     pub(crate) fn sign_here(&self) -> Vec<u8> {
         let payload = self.payload();
@@ -200,6 +212,15 @@ impl Phone {
             now_ms: grants.now_ms(),
             grants: Arc::clone(grants),
             devices,
+        }
+    }
+
+    /// The computer leaves its group and comes back, so a "Don't allow" may be missing.
+    pub(crate) async fn pause(&self) {
+        let mut away = book();
+        away["fleet_id"] = Value::Null;
+        for book in [away, book()] {
+            self.grants.take_key_book(book.to_string().as_bytes()).await;
         }
     }
 

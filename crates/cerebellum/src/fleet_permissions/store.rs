@@ -21,7 +21,7 @@
 //! permissions pause until every removal was delivered again.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -40,6 +40,7 @@ pub(crate) const FILE: &str = "fleet-permissions.json";
 pub(super) const MARK_FOLDER: &str = "fleet-guard";
 
 const DENY_KIND: &str = "fleet-deny/v1";
+const PERMISSION_KIND: &str = "fleet-grant/v1";
 
 /// Which computer this is, and its group, as Connected Devices last said.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,69 @@ pub(super) struct SaidHere {
     pub(super) lifted: bool,
 }
 
+/// A removal that the person asked for while this computer wasn't in the group of the
+/// permission. The library can write no removal for another group, so the wish waits here
+/// and is carried out in the first step after the computer has come back.
+///
+/// Without it the permission would count again then, although the person was told that
+/// it's removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WishedRemoval {
+    pub(super) fleet_id: String,
+    /// The permissions that gave the row when the person asked. The wish ends when the
+    /// state holds none of them any more.
+    pub(super) grant_ids: Vec<String>,
+    pub(super) row_key: String,
+    /// Whether the row goes whichever permission gives it, and not only these.
+    pub(super) whole_row: bool,
+    /// On all of the person's computers, and not only on this one.
+    pub(super) everywhere: bool,
+    /// The request, if it can come again and must get the same answer then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) revoke_id: Option<String>,
+    /// When the person asked. The removal gets this date, so that a permission which
+    /// they gave afterwards stays.
+    pub(super) at_ms: u64,
+}
+
+impl WishedRemoval {
+    /// Whether both take the same thing away, so that one of them is enough.
+    fn is_the_same_as(&self, other: &Self) -> bool {
+        self.fleet_id == other.fleet_id
+            && self.row_key == other.row_key
+            && self.whole_row == other.whole_row
+            && self.everywhere == other.everywhere
+            && (self.whole_row || self.grant_ids == other.grant_ids)
+    }
+
+    /// Whether this permission gives the row that is to go.
+    pub(super) fn names(&self, grant_id: &str, row_key: &str) -> bool {
+        self.row_key == row_key && self.grant_ids.iter().any(|id| id == grant_id)
+    }
+}
+
+/// Add a wish.
+///
+/// Nothing limits their number, because a wish that found no room would be lost. But one
+/// is made only for a row of a permission that the state holds, and a second one for the
+/// same row joins the first. So there are never more than three for each held row, and
+/// the library limits the permissions.
+pub(super) fn add_wish(wishes: &mut Vec<WishedRemoval>, wish: WishedRemoval) {
+    let known = wishes.iter_mut().find(|known| known.is_the_same_as(&wish));
+    let Some(known) = known else {
+        wishes.push(wish);
+        return;
+    };
+    for id in wish.grant_ids {
+        if !known.grant_ids.contains(&id) {
+            known.grant_ids.push(id);
+        }
+    }
+    known.revoke_id = wish.revoke_id.or(known.revoke_id.take());
+    known.at_ms = known.at_ms.max(wish.at_ms);
+}
+
 /// Approvals repeats a request daily until it's confirmed, and forgets a
 /// confirmed one after 30 days.
 const REQUESTS_KEPT_MS: u64 = 60 * 24 * 60 * 60 * 1_000;
@@ -100,6 +164,9 @@ pub(super) struct Saved {
     /// does, and a computer can come back from it to this version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) said_here: Vec<SaidHere>,
+    /// Removals that are carried out once this computer is back in their group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) wished_removals: Vec<WishedRemoval>,
 }
 
 impl Saved {
@@ -111,6 +178,7 @@ impl Saved {
             in_effect: serde_json::Value::Null,
             requested_removals: Vec::new(),
             said_here: Vec::new(),
+            wished_removals: Vec::new(),
         }
     }
 
@@ -152,31 +220,45 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
 }
 
 /// The groups of computers whose "Don't allow" this state holds.
-///
-/// The library keeps each record as the signed text that was delivered, and that
-/// text has a public form. Where it stands in the state is the library's own
-/// business, so this looks through all of it.
 pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
-    fn look(value: &Value, groups: &mut BTreeSet<String>) {
+    records_of(state, DENY_KIND).into_values().collect()
+}
+
+/// Every permission that this state holds, by its id, and the group that it's of. Also
+/// one that ended or that nobody has checked.
+pub(super) fn permissions(state: &State) -> BTreeMap<String, String> {
+    records_of(state, PERMISSION_KIND)
+}
+
+/// The records of this kind, by their ids, each with its group.
+///
+/// The library keeps each record as the signed text that was delivered, and one that
+/// this computer made and nobody has signed yet as the bare record. Both have a public
+/// form. Where they stand in the state is the library's own business, so this looks
+/// through all of it.
+fn records_of(state: &State, kind: &str) -> BTreeMap<String, String> {
+    fn look(value: &Value, kind: &str, found: &mut BTreeMap<String, String>) {
         match value {
-            Value::Array(values) => values.iter().for_each(|value| look(value, groups)),
-            Value::Object(members) => members.values().for_each(|value| look(value, groups)),
-            Value::String(text) if text.contains(DENY_KIND) => {
-                let container: Value = serde_json::from_str(text).unwrap_or_default();
-                let record = &container["record"];
-                if record["kind"] == DENY_KIND {
-                    groups.extend(record["fleet_id"].as_str().map(str::to_owned));
+            Value::Array(values) => values.iter().for_each(|value| look(value, kind, found)),
+            Value::Object(members) => members.values().for_each(|value| look(value, kind, found)),
+            Value::String(text) if text.contains(kind) => {
+                let read: Value = serde_json::from_str(text).unwrap_or_default();
+                let record = read.get("record").unwrap_or(&read);
+                let named = (record["id"].as_str(), record["fleet_id"].as_str());
+                if let (true, (Some(id), Some(group))) = (record["kind"] == kind, named) {
+                    found.insert(id.to_owned(), group.to_owned());
                 }
             }
             _ => {}
         }
     }
-    let mut groups = BTreeSet::new();
+    let mut found = BTreeMap::new();
     look(
         &serde_json::to_value(state).unwrap_or_default(),
-        &mut groups,
+        kind,
+        &mut found,
     );
-    groups
+    found
 }
 
 /// Where both files are.

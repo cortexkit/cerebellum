@@ -93,8 +93,10 @@ async fn a_computer_that_shares_nothing_asks_nobody_and_writes_nothing() {
     assert!(!desk.file().exists() && !desk.mark().exists());
 }
 
+/// Each question begins the delivery anew, so a slow one would never reach its end if it
+/// were asked again while records still come.
 #[tokio::test(start_paused = true)]
-async fn after_a_restore_it_asks_every_minute_until_it_has_caught_up() {
+async fn after_a_restore_it_asks_again_a_minute_after_the_last_delivery() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1).sign()).await.unwrap();
     desk.outbox(false).await;
@@ -102,20 +104,62 @@ async fn after_a_restore_it_asks_every_minute_until_it_has_caught_up() {
     desk.restart();
     let grants = desk.grants.clone();
     let outbox = tokio::spawn(async move { grants.run_fleet_outbox().await });
+    let asked = || desk.devices.calls_of(carrier::RESYNC).len();
     for second in 0..150 {
-        // What comes as the answer wakes the outbox and starts nothing anew.
         if second % 10 == 5 {
             desk.deliver(&permission(2 + second).sign()).await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let asked = desk.devices.calls_of(carrier::RESYNC).len();
-    assert!((2..=3).contains(&asked), "{asked}");
+    assert_eq!(asked(), 1, "a delivery is running");
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    assert_eq!(asked(), 2, "it broke off");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(asked(), 3, "nothing comes");
     desk.caught_up().await;
     tokio::time::sleep(Duration::from_secs(600)).await;
-    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), asked);
+    assert_eq!(asked(), 3);
     assert!(desk.allows(SITE, COMPOSE));
     outbox.abort();
+}
+
+/// Connected Devices is told that it couldn't be saved. But nobody else is, and until it's
+/// saved, what the person removed or refused goes on.
+#[tokio::test(start_paused = true)]
+async fn a_no_or_a_removal_that_couldnt_be_saved_is_tried_every_minute_and_health_says_so() {
+    let no = signed_mail::No::new(
+        20,
+        vec![signed_mail::no_email(signed_mail::one(CEDAR), None)],
+    );
+    for (case, record) in [("removal", removal(20, 1)), ("no", no.sign())] {
+        let desk = Desk::ready().await;
+        desk.deliver(&permission(1).sign()).await.unwrap();
+        let running = runs(&desk);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let unblock = super::durable::block(&desk.file());
+        let problem = desk.deliver(&record).await.unwrap_err();
+        assert_eq!(problem.code(), "shared_permissions_not_saved", "{case}");
+        // A permission that couldn't be saved takes nothing away.
+        desk.deliver(&permission(2).sign()).await.unwrap_err();
+        tokio::time::sleep(Duration::from_secs(40 * 60)).await;
+        assert_eq!(
+            desk.health(),
+            ["A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full."],
+            "{case}"
+        );
+        assert!(desk.allows(SITE, COMPOSE), "{case}");
+
+        // It doesn't take another delivery.
+        unblock();
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        assert!(desk.health().is_empty(), "{case}");
+        assert_eq!(desk.allows(SITE, COMPOSE), case == "no");
+        let reports = desk.devices.calls_of(carrier::REPORT);
+        let applied =
+            |report: &Value| report["record_id"] == id(20) && report["state"] == "applied";
+        assert!(reports.iter().any(applied), "{case}");
+        running.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]

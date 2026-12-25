@@ -2,8 +2,15 @@
 //! name, an address or a site.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use super::{Fleet, Problem, Records, Unusable};
+
+/// What the person removed or refused, and what couldn't be saved.
+pub(crate) const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
+
+/// Connected Devices may restart or be updated. That's no reason to say anything.
+const SILENT_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// Something that a person should know. Several can hold at once, and none of them
 /// hides another.
@@ -13,7 +20,9 @@ pub(super) enum Trouble {
     Newer,
     NotOpened,
     FileMissing,
+    NotSaved,
     DenyUnread,
+    KeyBookGone,
     SignerUnread,
     DenyOfAnotherGroup,
     DatedAhead,
@@ -25,12 +34,14 @@ pub(super) enum Trouble {
 impl Trouble {
     /// The most serious first: no email can leave, then something that the person
     /// refused or removed doesn't count, then the rest.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::Damaged,
         Self::Newer,
         Self::NotOpened,
         Self::FileMissing,
+        Self::NotSaved,
         Self::DenyUnread,
+        Self::KeyBookGone,
         Self::SignerUnread,
         Self::DenyOfAnotherGroup,
         Self::DatedAhead,
@@ -50,7 +61,15 @@ impl Trouble {
             Self::Newer => records.unusable == Some(Unusable::Newer),
             Self::NotOpened => unopened && records.saved.is_some(),
             Self::FileMissing => unopened && records.saved.is_none(),
+            Self::NotSaved => {
+                let couldnt_save = records.look_again || !records.unsaved.is_empty();
+                records.unusable.is_none() && !unopened && couldnt_save
+            }
             Self::DenyUnread => records.deny_unread,
+            Self::KeyBookGone => {
+                let since = records.no_book_since;
+                since.is_some_and(|since| since.elapsed() >= SILENT_FOR) && something_kept(records)
+            }
             Self::SignerUnread => records.signer_unread,
             Self::DenyOfAnotherGroup => records.deny_of_another_group,
             Self::DatedAhead => records.dated_ahead,
@@ -72,7 +91,9 @@ impl Trouble {
             Self::NotOpened => Problem::NotOpened.message(),
             Self::FileMissing if cfg!(target_os = "macos") => "The file with the permissions shared between your computers is missing, so none of them applies here, and your Fonsos can't send emails with Apple Mail. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
             Self::FileMissing => "The file with the permissions shared between your computers is missing, so none of them applies here. This ends by itself once Connected Devices has answered. If it lasts longer than a few minutes, restart Connected Devices.",
+            Self::NotSaved => NOT_SAVED,
             Self::DenyUnread => "A \"Don't allow\" that you gave for several computers isn't applied on this computer, because this version of Browser and Computer Use can't read it: update Browser and Computer Use.",
+            Self::KeyBookGone => "Connected Devices hasn't answered for a while, so this computer doesn't hear what you allow, don't allow or remove on your other computers. If this lasts, restart Connected Devices.",
             Self::SignerUnread => "What you allow, don't allow or remove with one of your phones or computers may not count on this computer yet, because this version of Browser and Computer Use can't check what it signs: update Browser and Computer Use.",
             Self::DenyOfAnotherGroup => "A \"Don't allow\" that you gave for several computers no longer counts on this computer, because this computer isn't in that group of computers any more. If it should still count here, give it again on this computer, on the Permissions page.",
             Self::DatedAhead => "A permission, a removal or a \"Don't allow\" that you gave for several computers doesn't count on this computer yet, because its date lies ahead. It counts by itself once that time has come. Check that the clocks of your computers and phones are right.",
@@ -82,6 +103,17 @@ impl Trouble {
             Self::NearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
         }
     }
+}
+
+/// Whether this computer is in a group and holds a permission or a "Don't allow" of one.
+/// Outside a group there are no other computers to hear from.
+fn something_kept(records: &Records) -> bool {
+    let usage = records.saved.as_ref().map(|saved| saved.state.usage());
+    records.book.fleet_id().is_some()
+        && usage.is_some_and(|usage| {
+            let parts = [usage.grants, usage.denies, usage.unverified];
+            parts.iter().any(|part| part.records > 0)
+        })
 }
 
 fn nearly_full(records: &Records) -> bool {

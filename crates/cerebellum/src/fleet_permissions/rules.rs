@@ -71,6 +71,24 @@ impl Allows {
     }
 }
 
+impl ReadRow {
+    /// The Fonso and the site, for a website.
+    fn website(&self) -> Option<Website> {
+        match &self.allows {
+            Allows::Website { subject, .. } => Some((self.agent_id.clone(), subject.clone())),
+            Allows::Mail(_) => None,
+        }
+    }
+}
+
+/// The Fonso and the site of a website permission.
+pub(super) type Website = (String, GrantSubject);
+
+/// The same for a row of a permission that doesn't count, if this version can read it.
+pub(super) fn website_of(row: &Row) -> Option<Website> {
+    read_row(row).ok()?.website()
+}
+
 /// What the library's list of rows in effect leaves out.
 struct ReadGrant {
     issued_at_ms: u64,
@@ -150,6 +168,13 @@ impl<'a> Known<'a> {
             }
         }
         (websites, mail)
+    }
+
+    /// The place of this row in a permission that counts, and what it's about.
+    pub(super) fn place_of(&self, grant_id: &str, key: &str) -> Option<(usize, Option<Website>)> {
+        let read = self.read.borrow();
+        let (index, row) = read.get(grant_id)?.rows.get(key)?;
+        Some((*index, row.website()))
     }
 
     fn read_grant(&self, grant: &Grant) -> Result<ReadGrant, &'static str> {

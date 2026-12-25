@@ -2,10 +2,10 @@
 //! everything over.
 //!
 //! On an ordinary day this waits without a timer. A record that came or a
-//! removal wakes it. It tries again after a while only when a call failed, and
-//! after a restore it asks every minute until every removal was delivered. A record
-//! whose signer isn't known yet needs nothing here: every record is looked at again
-//! when the key book changes.
+//! removal wakes it. It tries again after a while only when a call or a save failed, and
+//! after a restore it asks until every removal was delivered, whenever a minute has
+//! passed without a delivery. A record whose signer isn't known yet needs nothing here:
+//! every record is looked at again when the key book changes.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -18,6 +18,9 @@ use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
+/// The longest wait while something that takes away couldn't be saved: what the person
+/// removed or refused still counts here.
+const LAST_SAVE_RETRY: Duration = Duration::from_secs(60);
 /// While the shared permissions are paused, the Fonsos ask for each of them.
 const PAUSED_RETRY: Duration = Duration::from_secs(60);
 
@@ -40,6 +43,8 @@ pub(super) enum Rest {
     UntilWoken,
     /// A call failed. The waits grow.
     Retry,
+    /// Something couldn't be saved. The waits grow as well, but only up to a minute.
+    RetrySave,
     For(Duration),
 }
 
@@ -68,8 +73,11 @@ impl AgentGrants {
         loop {
             let rest = self.clear_fleet_outbox(due).await;
             let wait = match rest {
-                Rest::Retry => {
-                    let wait = retry;
+                Rest::Retry | Rest::RetrySave => {
+                    let wait = match rest {
+                        Rest::RetrySave => retry.min(LAST_SAVE_RETRY),
+                        _ => retry,
+                    };
                     retry = (retry * 2).min(LAST_RETRY);
                     Some(wait)
                 }
@@ -93,22 +101,29 @@ impl AgentGrants {
     /// because the time for one of them may have come.
     pub(super) async fn clear_fleet_outbox(&self, due: bool) -> Rest {
         let mut failed = false;
+        let mut unsaved = false;
+        for container in self.fleet.unsaved() {
+            unsaved |= matches!(
+                self.take_in(&container, None, false).await,
+                Err(Problem::NotSaved)
+            );
+        }
         if due || self.fleet_todo().await.is_some_and(|todo| todo.look_again) {
             match self.look_at_shared_again().await {
                 Ok(()) => {}
                 // A computer without a group has nothing to tell anybody.
                 Err(Problem::Refused(_) | Problem::Unusable(_)) => return Rest::UntilWoken,
-                Err(_) => failed = true,
+                Err(_) => unsaved = true,
             }
         }
         let Some(todo) = self.fleet_todo().await else {
-            return if failed {
-                Rest::Retry
+            return if unsaved {
+                Rest::RetrySave
             } else {
                 Rest::UntilWoken
             };
         };
-        failed |= todo.look_again;
+        unsaved |= todo.look_again;
 
         // "Applied" and "removed" tell the person that something no longer happens
         // here. That isn't so yet while an email that it stops is being handed to
@@ -140,7 +155,9 @@ impl AgentGrants {
                 self.fleet.ask_for_all(group).await;
             }
         }
-        if failed {
+        if unsaved {
+            Rest::RetrySave
+        } else if failed {
             Rest::Retry
         } else if todo.paused_in.is_some() {
             Rest::For(PAUSED_RETRY)
@@ -164,7 +181,7 @@ impl AgentGrants {
                 return None;
             }
             if !records.opened {
-                // Without a file there is nothing to do. If its mark says that there was
+                // Without a file there is nothing to do. If something says that there was
                 // one, the message that names the group of this computer comes first.
                 return (records.saved.is_some() || records.look_again).then(|| Todo {
                     look_again: true,
@@ -254,8 +271,14 @@ impl AgentGrants {
 }
 
 impl super::Fleet {
-    /// At most once a minute. The records that come as the answer wake the outbox
-    /// one by one, and none of them may start the delivery from the beginning.
+    /// Delivered removals and "Don't allow" that couldn't be saved.
+    fn unsaved(&self) -> Vec<Vec<u8>> {
+        self.records().unsaved.clone()
+    }
+
+    /// Only when a minute has passed since the last question and the last delivery. The
+    /// records that come as the answer wake the outbox one by one, and none of them may
+    /// start the delivery from the beginning.
     fn may_ask_for_all(&self) -> bool {
         let mut records = self.records();
         let may = records
@@ -286,7 +309,10 @@ impl super::Fleet {
             return false;
         };
         match carrier.call(method, params).await {
-            Ok(reply) => method == carrier::RESYNC || reply["queued"] == true,
+            // An empty reply says that everything will come. Anything else isn't known
+            // to say so, and the pause must not end on it.
+            Ok(reply) if method == carrier::RESYNC => reply == json!({}),
+            Ok(reply) => reply["queued"] == true,
             Err(carrier::NoAnswer) => false,
         }
     }

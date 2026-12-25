@@ -18,10 +18,7 @@ async fn desk_with(numbers: &[u64]) -> Desk {
 }
 
 async fn remove_here(desk: &Desk, id: &str) -> super::super::removal::Removed {
-    desk.grants
-        .remove_shared_here(|row| row.id() == id)
-        .await
-        .unwrap()
+    desk.grants.remove_shared_row(id).await.unwrap()
 }
 
 #[tokio::test]
@@ -375,7 +372,7 @@ async fn a_fonso_can_give_up_everything_whatever_the_names_of_the_sites() {
 }
 
 /// Fill the room for removals, as if they had come over the years.
-fn fill_the_room_for_removals(desk: &Desk) {
+pub(super) fn fill_the_room_for_removals(desk: &Desk) {
     use cortexkit_fleet_guard::MAX_REMOVAL_BYTES;
     let removal = |number: u64, keys: Vec<String>| {
         let record = Record::Revoke(Revoke {
@@ -422,7 +419,7 @@ async fn a_removal_without_room_says_that_the_permission_still_counts() {
     desk.caught_up().await;
     assert!(desk.allows(SITE, COMPOSE));
 
-    let here = desk.grants.remove_shared_here(|_| true).await;
+    let here = desk.grants.remove_shared_here(|_, _| true).await;
     let (first, key) = (id(1), row_key(CEDAR, EXAMPLE));
     let everywhere = desk.grants.remove_shared_everywhere(EverywhereRequest {
         revoke_id: "rvk_1",

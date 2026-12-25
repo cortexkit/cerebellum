@@ -23,18 +23,21 @@
 //! | `state_full` | There is no room for another record. What counted before still counts. |
 //! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book hasn't come yet. |
 //! | `shared_permissions_unreadable` | The file can't be read. Nothing is written over it. |
-//! | `shared_permissions_not_saved` | Saving failed, and nothing was changed. |
+//! | `shared_permissions_not_saved` | Saving failed, and nothing was changed. A removal or a "Don't allow" is also tried again here, without another delivery. |
 //!
 //! `cursor_invalid` is final: the caller has to begin again without a cursor.
 
+use std::time::Duration;
+
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cerebellum_core::identity::PairedBind;
-use cortexkit_fleet_guard::{Class, PageLimit};
+use cortexkit_fleet_guard::{Class, PageLimit, Tap};
 use serde_json::{json, Map, Value};
 use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
-use super::Problem;
+use super::{Problem, Records};
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
@@ -46,12 +49,9 @@ pub(crate) const CAUGHT_UP: &str = "fleet.records_caught_up";
 /// What the manifest declares so that Connected Devices finds this module.
 pub(crate) const ROLE: &str = "fleet-guard/v1";
 const PERMISSION: &str = "fleet-grant/v1";
-pub(crate) const KINDS: [&str; 4] = [
-    PERMISSION,
-    "fleet-revoke/v1",
-    "fleet-deny/v1",
-    "fleet-deny-lift/v1",
-];
+const REMOVAL: &str = "fleet-revoke/v1";
+const DENY: &str = "fleet-deny/v1";
+pub(crate) const KINDS: [&str; 4] = [PERMISSION, REMOVAL, DENY, "fleet-deny-lift/v1"];
 /// Also declared: this module tells a permission that a mere tap gave from one that the
 /// person confirmed. Only then does the key book name the keys that sign after a tap.
 pub(crate) const TAP: &str = "fleet-guard-tap/v1";
@@ -66,10 +66,48 @@ pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, DELIVER | HELD | CAUGHT_UP)
 }
 
-/// Whether this is a permission, by its own word. Nobody has checked it yet.
-fn is_permission(container: &[u8]) -> bool {
+/// Whether this is a record of one of these kinds, by its own word. Nobody has checked
+/// it yet.
+fn is_one_of(kinds: &[&str], container: &[u8]) -> bool {
     let container = serde_json::from_slice::<Value>(container).unwrap_or_default();
-    container["record"]["kind"] == PERMISSION
+    let kind = container["record"]["kind"].as_str();
+    kind.is_some_and(|kind| kinds.contains(&kind))
+}
+
+/// How long the answer about a tap may lie before the step that uses it begins. The step
+/// waits for other work with the permissions, and the person can change the setting
+/// meanwhile. An older answer counts as none, and the next delivery asks again.
+const TAP_ANSWER_LASTS: Duration = Duration::from_secs(2);
+
+/// How many records are kept that couldn't be saved. Connected Devices delivers each
+/// one again anyway.
+const MAX_UNSAVED: usize = 64;
+
+impl Records {
+    /// See [`Records::asked_for_all`].
+    fn delivery_came(&mut self) {
+        if self.asked_for_all.is_some() {
+            self.asked_for_all = Some(Instant::now());
+        }
+    }
+
+    /// Remember a removal or a "Don't allow" that couldn't be saved, so that the outbox tries
+    /// it again and health says so, or forget it once it was saved or refused.
+    fn note_unsaved(&mut self, container: &[u8], failed: bool) {
+        let known = self.unsaved.iter().position(|unsaved| unsaved == container);
+        match known {
+            Some(known) if !failed => {
+                self.unsaved.remove(known);
+            }
+            None if failed
+                && self.unsaved.len() < MAX_UNSAVED
+                && is_one_of(&[REMOVAL, DENY], container) =>
+            {
+                self.unsaved.push(container.to_vec());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A bind classified as the record carrier is admitted to this module's
@@ -208,30 +246,60 @@ impl AgentGrants {
             // The same text can never be read, so it needn't come again.
             return Ok(json!({}));
         };
+        self.fleet.records().delivery_came();
         // A removal or a "Don't allow" counts whatever that setting says, so it must not
         // wait for Approvals.
-        let asked = if is_permission(&container) {
-            Some(self.fleet.ask_whether_a_tap_is_enough().await)
+        let asked = if is_one_of(&[PERMISSION], &container) {
+            let tap = self.fleet.ask_whether_a_tap_is_enough().await;
+            Some((tap, Instant::now()))
         } else {
             None
         };
-        let step = self.fleet_step_with(asked, |work| {
-            let step = work
-                .guard
-                .record_deliver(&work.state, &container, &work.env)?;
-            work.take(step);
-            Ok(())
-        });
-        match step.await {
-            Ok(_) => {
-                self.fleet.work.notify_one();
-                Ok(json!({}))
-            }
+        let taken_in = self.take_in(&container, asked, true).await;
+        if matches!(taken_in, Ok(()) | Err(Problem::NotSaved)) {
+            self.fleet.work.notify_one();
+        }
+        match taken_in {
+            Ok(()) => Ok(json!({})),
             Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok(json!({})),
             // Also when the record overtook the message about a new group: Connected
             // Devices delivers it again.
             Err(problem) => Err(problem),
         }
+    }
+
+    /// One record in a step of its own. `asked` is what Approvals said about a tap, and
+    /// when, for a permission. `delivered` is false for one that couldn't be saved and that
+    /// this computer tries again by itself.
+    pub(super) async fn take_in(
+        &self,
+        container: &[u8],
+        asked: Option<(Tap, Instant)>,
+        delivered: bool,
+    ) -> Result<(), Problem> {
+        // The email rules first, then the records, as for every step.
+        let mut mail = self.fleet.mail().lock().await;
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            let asked = asked.map(|(tap, at)| match at.elapsed() {
+                since if since > TAP_ANSWER_LASTS => Tap::Unknown,
+                _ => tap,
+            });
+            let step = self.fleet_step_locked(&mut mail, &mut records, asked, |work| {
+                let step = work
+                    .guard
+                    .record_deliver(&work.state, container, &work.env)?;
+                work.take(step);
+                Ok(())
+            });
+            if delivered {
+                // Once more, because the step can take a minute.
+                records.delivery_came();
+            }
+            records.note_unsaved(container, matches!(step, Err(Problem::NotSaved)));
+            self.fleet.show_health(&records);
+            step.map(|_| ())
+        })
     }
 
     pub(super) async fn held_shared(&self, cursor: Option<&str>) -> Result<Value, Problem> {
