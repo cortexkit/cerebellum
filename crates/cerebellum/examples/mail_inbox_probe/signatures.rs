@@ -30,6 +30,7 @@ const OLD: (&str, &str) = (
     "Alfonso temporary text 0f1e2d3c-4b5a-4678-9a0b-c1d2e3f40516",
     "SECRET TEXT OF ANOTHER EMAIL",
 );
+const NONE: &str = "none";
 const RANDOM: &str = "randomly";
 /// Holds what has to be put back. The run script looks for this name.
 const BEFORE: &str = "signatures-before";
@@ -49,6 +50,7 @@ impl<'a> Signatures<'a> {
     pub fn read(args: &[&'a str]) -> Option<Self> {
         match args {
             ["begin"] => Some(Self::Begin),
+            ["choose", "none"] => Some(Self::Choose(NONE)),
             ["choose", "own"] => Some(Self::Choose(OWN[0].0)),
             ["choose", "random"] => Some(Self::Choose(RANDOM)),
             ["plant"] => Some(Self::Plant),
@@ -183,7 +185,7 @@ impl Probe {
         };
         // Mail writes its own words with a capital letter and takes them without.
         let chosen = match chosen.to_ascii_lowercase() {
-            word if ["none", RANDOM, "sequentially"].contains(&word.as_str()) => word,
+            word if [NONE, RANDOM, "sequentially"].contains(&word.as_str()) => word,
             _ => chosen.to_owned(),
         };
         self.line("\nPutting the signatures back")?;

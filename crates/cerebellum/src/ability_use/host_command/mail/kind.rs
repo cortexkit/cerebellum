@@ -50,6 +50,7 @@ pub(super) trait Kind: Send + Sync + 'static {
     fn check_saved<A: Adapter>(
         &self,
         _mail: &mut A,
+        _message: &mut A::Message,
         _budget: &mut Budget,
         _left: Duration,
         _draft: &MailDraft,

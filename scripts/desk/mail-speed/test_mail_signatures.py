@@ -121,7 +121,7 @@ class JudgeTest(unittest.TestCase):
         ports = self.lab.imap.server_address[1], self.lab.smtp.server_address[1]
         state = os.path.join(self.folder, "mails-settings")
         self.mail = Mail(self.folder, state, imap_port=ports[0], smtp_port=ports[1])
-        self.assertEqual(mail_signatures.load(self.folder), 46)
+        self.assertEqual(mail_signatures.load(self.folder), 66)
 
     def tearDown(self):
         mail_lab.ask(self.folder, {"command": "stop"})
@@ -148,6 +148,7 @@ class JudgeTest(unittest.TestCase):
         self.assertRegex(shown, r"random +reply +Own [AB] \d, Own [AB] \d +right 10\n")
         self.assertRegex(shown, r"old +new +.*old text \d.* right 10\n")
         self.assertIn("own, new emails: Mail added a signature to 3 of 3", shown)
+        self.assertIn("none, replies: Mail added nothing to the 10 emails", shown)
         self.assertNotIn("NOTHING", shown)
 
     def test_a_control_without_any_signature_says_that_ours_prove_nothing(self):
@@ -207,13 +208,13 @@ class StepsTest(unittest.TestCase):
             elif step != "signatures plant":
                 setting, maker, kind, _ = step.split()[-1].split("-")
                 seen[setting, maker, kind] += 1
-                self.assertEqual(chosen, "own" if setting == "own" else "random")
+                self.assertEqual(chosen, "random" if setting == "old" else setting)
                 self.assertEqual(before == "signatures plant", setting == "old", step)
             before = step
         kinds = [(maker, kind) for maker in ("control", "ours") for kind in ("new", "reply")]
-        for setting, count in (("own", 3), ("random", 10), ("old", 10)):
+        for setting, count in (("none", 10), ("own", 3), ("random", 10), ("old", 10)):
             self.assertEqual([seen[(setting, *kind)] for kind in kinds], [count] * 4)
-        self.assertEqual(len(seen), 12)
+        self.assertEqual(len(seen), 16)
 
     def test_the_probe_uses_the_same_words(self):
         probe = PROBE.read_text(encoding="utf-8")
@@ -274,7 +275,7 @@ class ScriptTest(test_mail_answers.ScriptTest):
         # Two emails of each kind are enough here, and much faster.
         script = self.kit / "mail_signatures.py"
         code = script.read_text(encoding="utf-8")
-        self.assertEqual((code.count(", False, 10)"), code.count(", True, 10\n")), (1, 1))
+        self.assertEqual((code.count(", False, 10)"), code.count(", True, 10\n")), (2, 1))
         code = code.replace(", False, 10)", ", False, 2)").replace(", True, 10\n", ", True, 2\n")
         script.write_text(code, encoding="utf-8")
         settings = mail_signatures.SETTINGS

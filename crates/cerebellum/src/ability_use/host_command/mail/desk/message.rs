@@ -140,9 +140,18 @@ impl Adapter for Logged {
 
     #[cfg(mail_address_reviewed)]
     fn draft_text(&mut self, time: &mut Window, number: i32) -> Result<String, MailError> {
-        self.log("read a new draft", time, |mail, time| {
+        let text = self.log("read a new draft", time, |mail, time| {
             mail.draft_text(time, number)
-        })
+        });
+        // Mail can list a draft before it has all of its text. Only made-up emails
+        // are in this Mail, so the text may stand in the log.
+        if let Ok(text) = &text {
+            let begins: String = text.chars().take(60).collect();
+            let length = text.chars().count();
+            let event = format!("  draft {number}, {length} characters: {begins:?}");
+            self.seen().events.push(event);
+        }
+        text
     }
 
     fn set(
