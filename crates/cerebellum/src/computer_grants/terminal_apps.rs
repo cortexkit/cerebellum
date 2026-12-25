@@ -477,16 +477,20 @@ pub(crate) fn names_terminal(identity: &str) -> bool {
     recognised(System::CURRENT, identity, None)
 }
 
-/// Whether the app that a call needs is a terminal. One whose program can't be
+/// Whether the app that a call needs is a terminal, or runs in a console window
+/// of Windows, as `ssh`, `wsl` and Git's `bash` do. One whose program can't be
 /// read counts as one, so that no lasting yes lets it through unrecognised.
 pub(crate) fn is_terminal(identity: &str, code: &dyn AppCode) -> bool {
+    if names_terminal(identity) || code.has_console_window() {
+        return true;
+    }
     let named_by_program = match System::CURRENT {
         System::MacOs => false,
         System::Windows => identity.starts_with("win-unsigned:"),
         System::Linux => identity.starts_with("sha256:"),
     };
-    if !named_by_program || names_terminal(identity) {
-        return names_terminal(identity);
+    if !named_by_program {
+        return false;
     }
     code.program_name().map_or(true, |name| {
         recognised(System::CURRENT, identity, name.as_deref())

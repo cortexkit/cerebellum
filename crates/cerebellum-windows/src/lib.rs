@@ -312,7 +312,7 @@ pub use token_facts::{
 };
 #[cfg(windows)]
 pub use window_identity_facts::{
-    child_window_numbers, desktop_window_numbers, direct_child_window_owners,
+    child_window_numbers, desktop_window_numbers, direct_child_window_owners, has_console_window,
     window_identity_facts, window_routing_facts, windows_system_directory, ChildWindowOwner,
     WindowIdentityFacts, WindowRoutingFacts,
 };

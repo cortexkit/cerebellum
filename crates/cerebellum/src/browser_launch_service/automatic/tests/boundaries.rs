@@ -77,27 +77,53 @@ fn prime_backup_service() {
     });
 }
 
+/// Arguments: `-c`, a script that this ignores, a name, and the file to write.
+#[cfg(target_os = "macos")]
+const STAND_IN: &str = r#"
+#include <fcntl.h>
+#include <string.h>
+#include <unistd.h>
+__attribute__((used)) static const int number = NUMBER;
+static const char answer[] =
+    "{\"id\":1,\"result\":{\"product\":\"Chrome/151.0.0.0\",\"protocolVersion\":\"1.3\"}}";
+int main(int count, char **arguments) {
+    if (count != 5) return 2;
+    int ran = open(arguments[4], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (ran < 0 || write(ran, "started", 7) != 7) return 3;
+    close(ran);
+    if (write(4, answer, sizeof answer) != sizeof answer) return 4;
+    char byte;
+    while (read(3, &byte, 1) == 1 && byte != '\n') {}
+    return 0;
+}
+"#;
+
 #[cfg(target_os = "macos")]
 fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
     use sha2::{Digest, Sha256};
-    use std::{os::unix::fs::OpenOptionsExt, process::Stdio};
+    use std::process::Stdio;
 
     let bundle = path.join("Fixture.app/Contents");
     fs::create_dir_all(bundle.join("MacOS")).unwrap();
     fs::write(bundle.join("Info.plist"), "disposable command-line fixture").unwrap();
     let selected = bundle.join("MacOS/Google Chrome");
     let staging = path.join("replacement");
-    // Sign each copied fixture rather than relying on the system signature
-    // outside /bin. Keep the identifier the same so the code hash distinguishes them.
-    for (source, fixture_copy) in [("/bin/zsh", &selected), ("/bin/bash", &staging)] {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(fixture_copy)
+    // Two small programs of our own, which do what `spawn_barred` below asks a
+    // shell for. A copy of a system shell won't do: it is an arm64e program, and
+    // macOS 15 ends such a program at once unless Apple signed it.
+    let source = path.join("fixture.c");
+    fs::write(&source, STAND_IN).unwrap();
+    for (number, fixture) in [(1, &selected), (2, &staging)] {
+        let built = std::process::Command::new("/usr/bin/cc")
+            .arg(format!("-DNUMBER={number}"))
+            .arg("-o")
+            .arg(fixture)
+            .arg(&source)
+            .stdin(Stdio::null())
+            .status()
             .unwrap();
-        std::io::copy(&mut fs::File::open(source).unwrap(), &mut file).unwrap();
-        drop(file);
+        assert!(built.success(), "the fixture didn't compile: {built}");
+        // Keep the identifier the same, so that only the code hash tells them apart.
         let mut signer = std::process::Command::new("/usr/bin/codesign")
             .args([
                 "--force",
@@ -106,7 +132,7 @@ fn prepare_macos_install(path: &Path) -> (PathBuf, PathBuf) {
                 "--identifier",
                 "ckdev.barred-shell",
             ])
-            .arg(fixture_copy)
+            .arg(fixture)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

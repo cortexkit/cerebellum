@@ -13,8 +13,9 @@ use std::{cell::Cell, io, ptr::null};
 
 pub(in super::super) const MODE: &str = "--fixture-input";
 
-/// Empty both fields and say what gets the focus: 1 for the password field, 2 for
-/// the frame itself, as in an app that draws its own fields.
+/// Empty both fields and say what gets the focus: 1 for the password field, and
+/// as in an app that draws its own fields 2 for the frame itself or 3 for a plain
+/// window inside it.
 const RESET: u32 = 0x8010;
 /// The window in front hands the front to window `w` of process `l`. Windows
 /// lets only the program in front give it away.
@@ -32,6 +33,8 @@ const PASSWORD_LENGTH: u32 = 0x8013;
 const HAND_FRONT: u32 = 0x8014;
 
 const LIST: i32 = 110;
+/// A window of the frame's own class inside it, which says nothing of itself.
+const INNER: i32 = 111;
 /// Where the frame's own list starts, in its client area. The child list is
 /// above it, and the shared controls above that.
 const OWN_LIST_TOP: i32 = 392;
@@ -39,7 +42,7 @@ const OWN_ROW: i32 = 20;
 const ROWS: usize = 200;
 const OWN_OFFSET: &str = "CerebellumDeskInputOffset";
 const PASSWORD_CHANGES: &str = "CerebellumDeskInputPassword";
-/// How many characters and shortcuts the frame itself got.
+/// How many characters and shortcuts the frame itself and its inner window got.
 const FRAME_CHARACTERS: &str = "CerebellumDeskInputCharacters";
 const FRAME_SHORTCUTS: &str = "CerebellumDeskInputShortcuts";
 /// The focus stays with the frame.
@@ -80,6 +83,7 @@ struct Paint {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn SetFocus(window: Hwnd) -> Hwnd;
+    fn GetParent(window: Hwnd) -> Hwnd;
     fn GetKeyState(key: i32) -> i16;
     fn IsDialogMessageW(dialog: Hwnd, message: *const super::Message) -> i32;
     fn GetWindowLongW(window: Hwnd, index: i32) -> i32;
@@ -157,6 +161,23 @@ pub(super) fn start(frame: Hwnd) -> io::Result<()> {
         if list.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let inner = super::CreateWindowExW(
+            0,
+            wide(CLASS).as_ptr(),
+            null(),
+            0x5000_0000, // WS_CHILD | WS_VISIBLE
+            490,
+            0,
+            10,
+            10,
+            frame,
+            INNER as super::Handle,
+            super::GetModuleHandleW(null()),
+            std::ptr::null_mut(),
+        );
+        if inner.is_null() {
+            return Err(io::Error::last_os_error());
+        }
         for row in 0..ROWS {
             let text = wide(format!("CK DESK LIST ROW {row}"));
             SendMessageW(list, LB_ADDSTRING, 0, text.as_ptr() as isize);
@@ -202,11 +223,27 @@ pub(super) fn observe(window: Hwnd, message: u32, w: usize, l: isize) -> Option<
     // SAFETY: each call names this thread's own window or its controls, and
     // every string and structure lives for its call.
     unsafe {
+        let frame = GetParent(window);
+        if !frame.is_null() {
+            // The inner window only counts what it gets, for its frame.
+            return match message {
+                WM_CHAR if w >= 0x20 => {
+                    increment(frame, FRAME_CHARACTERS);
+                    Some(0)
+                }
+                WM_KEYDOWN if w == 0x53 && GetKeyState(0x11) < 0 => {
+                    increment(frame, FRAME_SHORTCUTS);
+                    Some(0)
+                }
+                _ => None,
+            };
+        }
         match message {
             RESET => {
                 FOCUS.set(match w {
                     1 => PASSWORD,
                     2 => NO_FIELD,
+                    3 => INNER,
                     _ => EDIT,
                 });
                 for field in [EDIT, PASSWORD] {
@@ -337,12 +374,15 @@ impl Surface {
         .map(|_| ())
     }
 
-    /// Take the focus away from every field, so that the frame itself has it.
-    pub(in super::super) fn focus_frame(self, owner: &Process) -> io::Result<()> {
-        ask(owner, self.0 as usize as Hwnd, RESET, 2, 0).map(|_| ())
+    /// Take the focus away from every field, so that the frame itself has it, or
+    /// the plain window inside it.
+    pub(in super::super) fn focus_window(self, owner: &Process, inner: bool) -> io::Result<()> {
+        let focus = if inner { 3 } else { 2 };
+        ask(owner, self.0 as usize as Hwnd, RESET, focus, 0).map(|_| ())
     }
 
-    /// How many characters, and how many Control+S, the frame itself got.
+    /// How many characters, and how many Control+S, the frame itself or its inner
+    /// window got.
     pub(in super::super) fn frame_input(self) -> io::Result<[usize; 2]> {
         let count = |property| {
             window_count(self.0 as usize as Hwnd, property)

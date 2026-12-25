@@ -822,15 +822,32 @@ pub(super) fn focused_with_key<S: FocusScope>(scope: &S, key: &ElementKey) -> Op
     proven.then_some(focused)
 }
 
+/// What UI Automation calls a window that says nothing of what it is for: a
+/// window, a pane or a custom control.
+const PLAIN_AREAS: [i32; 3] = [50032, 50033, 50025];
+
+/// The window classes of text editors that say nothing of their text either, and
+/// never show a password field. Scintilla is the editor in Notepad++.
+const PLAIN_EDITORS: &[&str] = &["Scintilla"];
+
 /// Whether all that is known of the focus is which window has it.
 ///
-/// An app that draws its own fields, such as a Java or a Tk program, can tell
-/// Windows nothing about them, and then its window has the focus. A window is
-/// never a password field, but the field inside it can be one.
+/// An app that draws its own fields can tell Windows nothing about them. Then its
+/// window has the focus, as in a Java program, or a window inside that one, as in
+/// a Tk program. A window is never a password field, but the field drawn in it
+/// can be one.
 pub(super) fn is_bare_window<S: FocusScope>(scope: &S, element: &S::Ref) -> ReadResult<bool> {
-    let is_window =
-        scope.is_root(element)? || scope.native_window(element)? == Some(scope.content_window());
-    Ok(is_window && !scope.takes_text(element)?)
+    let window = scope.native_window(element)?;
+    let is_plain = if scope.is_root(element)? || window == Some(scope.content_window()) {
+        true
+    } else if window.is_some() {
+        let kind = scope.element_key(element)?.fingerprint;
+        PLAIN_AREAS.contains(&kind.control_type)
+            && !PLAIN_EDITORS.contains(&kind.class_name.as_str())
+    } else {
+        false
+    };
+    Ok(is_plain && !scope.takes_text(element)?)
 }
 
 /// What UI Automation says about the focus while `hwnd` has it.

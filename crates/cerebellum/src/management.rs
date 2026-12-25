@@ -331,21 +331,6 @@ impl AppCode for RunningCode {
         Ok(check == cerebellum_macos::RequirementCheck::Satisfied)
     }
 
-    /// The last part of the path that the kernel gives for the process's
-    /// program.
-    fn program_name(&self) -> Result<Option<String>, AppIdentityUnreadable> {
-        let path = cerebellum_macos::process_executable_path(self.grant.pid)
-            .ok()
-            .flatten()
-            .ok_or_else(|| AppIdentityUnreadable::Failed {
-                detail: "the program's path could not be read".into(),
-            })?;
-        self.same_process()?;
-        Ok(path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned()))
-    }
-
     fn provenance(&self) -> crate::computer_grants::AppProvenance {
         use cerebellum_computer::platform::apple_signer;
         let read = || {

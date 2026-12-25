@@ -133,6 +133,50 @@ fn recovered_whole_computer_withdrawal_still_notifies_its_cascade() {
     assert!(store.live_rows(None, NOW + 1).unwrap().is_empty());
 }
 
+/// An older answer must not bring back what the person saw disappear, also when
+/// the file couldn't be written. A removal that failed removed nothing.
+#[test]
+fn a_removal_is_remembered_exactly_when_the_permission_is_gone() {
+    use crate::cingulate_client::answer_time::{applying, AnswerTime};
+
+    for subject in [
+        GrantSubject::App("app.new".into()),
+        GrantSubject::WholeComputer,
+    ] {
+        for gone in [true, false] {
+            let scratch = Scratch::new();
+            let store = reopen(&scratch.0.join(AGENT_GRANT_STORE_FILE));
+            let grant = AgentGrant {
+                subject: subject.clone(),
+                ..row()
+            };
+            let id = store.upsert(grant.clone(), NOW).unwrap();
+            if gone {
+                fail_next_grant_directory_sync();
+            } else {
+                fail_grant_write_at(&[FaultPoint::Marker]);
+            }
+            assert!(store.revoke(&id, NOW + 1).is_err());
+            assert_eq!(store.live_rows(None, NOW + 1).unwrap().is_empty(), gone);
+            let older = AgentGrant {
+                card_ref: Some("el-older".into()),
+                ..grant
+            };
+            applying(AnswerTime::Unknown, None, || {
+                store.upsert_app_answer(older, NOW + 1)
+            })
+            .unwrap();
+            let rows = store.live_rows(None, NOW + 1).unwrap();
+            let cards: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row.card_ref.as_deref())
+                .collect();
+            let expected: &[&str] = if gone { &[] } else { &["el-older"] };
+            assert_eq!(cards, expected, "{subject:?}");
+        }
+    }
+}
+
 #[test]
 fn intervening_write_does_not_save_unconfirmed_inserts_or_upgrades() {
     for upgrade in [false, true] {

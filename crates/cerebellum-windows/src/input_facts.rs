@@ -55,8 +55,12 @@ pub enum RawInputEvent {
     Foreground {
         event_tick: u32,
     },
+    /// The focus moved. `elsewhere` is `None` if that concerns the app that the
+    /// hook follows. For a window of another program it is the topmost window
+    /// around it, because the listener may be about to type into that one.
     Focus {
         event_tick: u32,
+        elsewhere: Option<u32>,
     },
 }
 
@@ -74,12 +78,19 @@ fn owner(hwnd: HWND) -> u32 {
     pid
 }
 
-/// Whether a focus event is about the app: one of its own windows, or a window
-/// of another program inside one of them. The second has its own process, but
-/// keys for the app go there.
-fn concerns(hwnd: HWND, pid: u32) -> bool {
+/// The topmost window around a focused window that isn't the app's, or `None` if
+/// the focus concerns the app: it is in one of its own windows, or in a window of
+/// another program inside one of them. The second has its own process, but keys
+/// for the app go there.
+///
+/// The topmost window of a Store app belongs to Windows, not to the app, so the
+/// caller has to compare the window, too. A window that is gone by now can't be
+/// asked where it was, and it may have taken keys, so it counts as the app's.
+fn elsewhere(hwnd: HWND, pid: u32) -> Option<u32> {
     // SAFETY: A window that is gone or null has no root, which nobody owns.
-    pid != 0 && (owner(hwnd) == pid || owner(unsafe { GetAncestor(hwnd, GA_ROOT) }) == pid)
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let theirs = owner(hwnd);
+    (theirs != 0 && theirs != pid && owner(root) != pid).then_some(root as usize as u32)
 }
 
 fn dispatch(event: RawInputEvent) -> bool {
@@ -142,9 +153,10 @@ unsafe extern "system" fn window_event(
 ) {
     match event {
         EVENT_SYSTEM_FOREGROUND => dispatch(RawInputEvent::Foreground { event_tick }),
-        EVENT_OBJECT_FOCUS if concerns(hwnd, FOCUS_PID.get()) => {
-            dispatch(RawInputEvent::Focus { event_tick })
-        }
+        EVENT_OBJECT_FOCUS if FOCUS_PID.get() != 0 => dispatch(RawInputEvent::Focus {
+            event_tick,
+            elsewhere: elsewhere(hwnd, FOCUS_PID.get()),
+        }),
         _ => false,
     };
 }
@@ -155,8 +167,8 @@ pub struct InputHooks {
 }
 
 impl InputHooks {
-    /// `focus_pid` installs the foreground hook and a focus hook for the windows
-    /// of that process, windows of other programs inside them included.
+    /// `focus_pid` installs the foreground hook and a focus hook that says of
+    /// each focused window whether it concerns that process.
     /// The callback runs on the pump thread and must not block.
     /// Success means the pump thread created its message queue and installed
     /// every requested hook, not that any input has been observed yet.
