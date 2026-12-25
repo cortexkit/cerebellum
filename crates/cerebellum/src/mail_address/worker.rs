@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    io::{self, Write},
     panic::{self, AssertUnwindSafe, PanicHookInfo},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -31,20 +32,36 @@ thread_local! {
 }
 
 /// What Rust writes about a panic can quote the text that the code worked on. That
-/// goes to standard error, which the daemon keeps in a file, so a thread that works on
-/// mail panics without a word.
-fn silent_about_mail(usual: PanicHook) -> PanicHook {
+/// goes to standard error, which the daemon keeps in a file. So of a thread that works on
+/// mail, `write` only gets the place in the source, which is enough to find the mistake.
+fn silent_about_mail(usual: PanicHook, write: fn(&str)) -> PanicHook {
     Box::new(move |panic| {
         if !READS_MAIL.try_with(Cell::get).unwrap_or(false) {
             usual(panic);
+        } else if let Some(place) = panic.location() {
+            let (file, line) = (place.file(), place.line());
+            write(&format!(
+                "Reading an email ended in a panic at {file}:{line}.\n"
+            ));
         }
     })
+}
+
+fn write_error(line: &str) {
+    // Nobody could be told of a failure here.
+    let _ = io::stderr().write_all(line.as_bytes());
+}
+
+/// Whether a panic of this thread never quotes a mail.
+#[cfg(all(test, mail_address_reviewed))]
+pub(crate) fn never_quotes_mail() -> bool {
+    READS_MAIL.get()
 }
 
 /// For the thread that calls this, until it ends.
 fn never_quote_mail() {
     static HOOK: Once = Once::new();
-    HOOK.call_once(|| panic::set_hook(silent_about_mail(panic::take_hook())));
+    HOOK.call_once(|| panic::set_hook(silent_about_mail(panic::take_hook(), write_error)));
     READS_MAIL.set(true);
 }
 
@@ -206,7 +223,8 @@ impl MailWorker {
     ) -> Result<Vec<Found<Details>>, SourceError> {
         self.run(deadline, true, move |source, deadline| {
             let details = source.details(&keys, &address, deadline)?;
-            if details.len() != keys.len() {
+            // An answer without a mail would let its caller ask the same forever.
+            if details.len() > keys.len() || details.is_empty() != keys.is_empty() {
                 return Err(SourceError::Internal);
             }
             Ok(details)
@@ -226,14 +244,23 @@ impl MailWorker {
         .await?
     }
 
-    pub(crate) async fn original(
+    /// `take` works on what the sender of the mail wrote, so it runs on this worker's
+    /// thread, whose panics never quote a mail. It gets the original and `address`.
+    pub(crate) async fn original<T: Send + 'static>(
         &self,
         lookup: Lookup,
         address: String,
         deadline: Instant,
-    ) -> Result<Option<Original>, ReadError> {
+        take: impl FnOnce(&Original, &str) -> T + Send + 'static,
+    ) -> Result<Option<(Original, T)>, ReadError> {
         self.run(deadline, true, move |source, deadline| {
-            Ok(source.original(lookup, &address, deadline))
+            let found = source.original(lookup, &address, deadline);
+            Ok(found.map(|found| {
+                found.map(|original| {
+                    let taken = take(&original, &address);
+                    (original, taken)
+                })
+            }))
         })
         .await?
     }
@@ -297,27 +324,54 @@ impl MailWorker {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::fake::FakeMail, *};
+    use std::sync::Mutex;
+
+    use super::{
+        super::fake::{FakeMail, Message},
+        *,
+    };
     use crate::test_support::HANG_GUARD;
 
     #[tokio::test]
     async fn the_thread_that_reads_mail_is_the_silent_one() {
-        let worker = MailWorker::start(FakeMail::new(vec![])).unwrap();
+        let mail = Message::new("account-a", 1, 10, "billing@example.com");
+        let lookup = Lookup::Number {
+            account: "account-a".into(),
+            number: 1,
+            received_second: 10,
+        };
+        let worker = MailWorker::start(FakeMail::new(vec![mail])).unwrap();
         let deadline = Instant::now() + HANG_GUARD;
         let silent = worker.run(deadline, true, |_, _| Ok(READS_MAIL.get()));
         assert_eq!(silent.await, Ok(true));
+        // What a reply takes from the email's headers is worked out there, too.
+        let address = "billing@example.com".to_owned();
+        let taken = worker.original(lookup, address, deadline, |_, _| READS_MAIL.get());
+        let (_, silent) = taken.await.unwrap().unwrap();
+        assert!(silent);
         assert!(!READS_MAIL.get());
     }
 
     #[test]
-    fn only_a_panic_of_a_silent_thread_writes_nothing() {
+    fn a_panic_of_a_silent_thread_writes_only_where_it_happened() {
         const MARK: &str = "a planted panic that quotes a mail";
+        fn planted() {
+            panic!("{MARK}");
+        }
+        const PLACE: u32 = line!() - 2;
         static WRITTEN: AtomicU64 = AtomicU64::new(0);
-        let hook = silent_about_mail(Box::new(|panic| {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let usual = |panic: &PanicHookInfo<'_>| {
             if panic.to_string().contains(MARK) {
                 WRITTEN.fetch_add(1, Ordering::SeqCst);
             }
-        }));
+        };
+        let write = |line: &str| LINES.lock().unwrap().push(line.into());
+        let hook = silent_about_mail(Box::new(usual), write);
+        let told = format!(
+            "Reading an email ended in a panic at {}:{PLACE}.\n",
+            file!()
+        );
         let usual = panic::take_hook();
         panic::set_hook(Box::new(move |panic| {
             hook(panic);
@@ -326,10 +380,14 @@ mod tests {
         for (reads_mail, written) in [(true, 0), (false, 1)] {
             let panics = thread::spawn(move || {
                 READS_MAIL.set(reads_mail);
-                panic!("{MARK}");
+                planted();
             });
             assert!(panics.join().is_err());
             assert_eq!(WRITTEN.load(Ordering::SeqCst), written);
+            // Other tests let such a thread panic, too, but never here.
+            let lines = LINES.lock().unwrap();
+            assert_eq!(lines.iter().filter(|line| **line == told).count(), 1);
+            assert!(!lines.iter().any(|line| line.contains(MARK)), "{lines:?}");
         }
     }
 }

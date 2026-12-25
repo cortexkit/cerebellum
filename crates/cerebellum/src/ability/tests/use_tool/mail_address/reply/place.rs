@@ -255,6 +255,54 @@ async fn of_two_drafts_of_the_reply_the_one_with_the_text_below_decides() {
     }
 }
 
+/// Then nobody can know yet whose draft it is.
+#[tokio::test]
+async fn a_draft_that_mail_lists_before_its_subject_or_recipient_is_looked_at_again() {
+    let without = |subject: bool, recipient: bool| {
+        let mut draft = ours("");
+        if subject {
+            draft.subject = " ".into();
+        }
+        if recipient {
+            draft.to.clear();
+        }
+        draft
+    };
+    for early in [
+        without(true, true),
+        without(true, false),
+        without(false, true),
+    ] {
+        // An older draft of the same reply, which got a new number at that moment, must
+        // not speak for the one that is to leave.
+        for (twin, content) in [(false, right()), (true, right()), (true, wrong())] {
+            let below = content == wrong();
+            let early = early.clone();
+            let rig = Replies::with(mail(move |mail, step, before| match step {
+                SaveBeforeSend => {
+                    if twin {
+                        mail.add_draft(ours(right()));
+                    }
+                    mail.add_draft(early.clone());
+                    Some(Change::NoDraft)
+                }
+                DraftsAfter if before == 1 => {
+                    mail.change_draft("", ours(content.clone()));
+                    None
+                }
+                _ => None,
+            }));
+            let reply = rig.approved().await;
+            if below {
+                assert_eq!(reply, refused("reply_below_original", BELOW));
+                rig.assert_not_sent_and_not_noted();
+            } else {
+                assert_eq!(reply["result"]["status"], "sent", "{twin}: {reply}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_draft_is_read_before_the_commit_and_the_note() {
     let replies: Arc<OnceLock<Arc<MailReplies>>> = Arc::default();

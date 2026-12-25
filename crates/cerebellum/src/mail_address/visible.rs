@@ -54,8 +54,8 @@ impl ReadError {
 }
 
 /// Reads the details of mails found on a page. Each slot belongs to the key at
-/// the same place. The mail counts as gone when it is no longer visible, or when
-/// its number now belongs to another mail.
+/// the same place, and the last keys can be without one. The mail counts as gone
+/// when it is no longer visible, or when its number now belongs to another mail.
 pub(crate) async fn details(
     worker: &MailWorker,
     address: &str,
@@ -95,20 +95,24 @@ pub(crate) async fn read(
     find(address, id, ask, |mail| &mail.details.mail).await
 }
 
-/// The same mail as [`read`] finds, with what a reply needs of it.
+/// The same mail as [`read`] finds, with what a reply needs of it and what `take` made of
+/// that ([`MailWorker::original`]).
 #[cfg_attr(
     not(mail_address_reviewed),
     allow(dead_code, reason = "only a build with the review key can reply")
 )]
-pub(crate) async fn original(
+pub(crate) async fn original<T: Send + 'static>(
     worker: &MailWorker,
     address: &str,
     id: &str,
     deadline: Instant,
-) -> Result<Original, ReadError> {
-    let ask = |lookup| worker.original(lookup, address.to_owned(), deadline);
-    let found = find(address, id, ask, |original: &Original| &original.mail).await?;
-    Ok(found.mail)
+    take: impl Fn(&Original, &str) -> T + Clone + Send + 'static,
+) -> Result<(Original, T), ReadError> {
+    let ask = |lookup| worker.original(lookup, address.to_owned(), deadline, take.clone());
+    let found = find(address, id, ask, |(original, _): &(Original, T)| {
+        &original.mail
+    });
+    Ok(found.await?.mail)
 }
 
 async fn find<T, F>(

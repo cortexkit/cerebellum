@@ -76,6 +76,9 @@ const ANSWER_RESERVE: Duration = Duration::from_millis(300);
 /// How long to wait until macOS tells whether this program may control Mail. That
 /// takes milliseconds while Mail answers.
 const STATE_LIMIT: Duration = Duration::from_secs(2);
+/// A mail that had this much time and still isn't told about is slow itself, and not
+/// only its question short of time. For any other, Mail needs a fraction of a second.
+const TIME_FOR_ONE: Duration = Duration::from_secs(2);
 /// The most mails received in one second that are asked for their Message-ID.
 const SAME_SECOND: usize = 10;
 
@@ -455,17 +458,32 @@ impl<R: RawMail> AppleMail<R> {
         Page::new(query, entries, exhausted, resume)
     }
 
+    /// Ends in front of the first mail there was no time for. If that is the very
+    /// first one, the answer is an error, and `too_slow` says whether it is because of
+    /// this mail.
     fn read_details(
         &mut self,
         asking: &Asking<'_, R>,
         keys: &[MailKey],
         address: &str,
+        too_slow: &mut bool,
     ) -> Result<Vec<Found<Details>>, SourceError> {
         self.refresh(asking, |account| {
             keys.iter().any(|key| key.account == account)
         })?;
-        let details_of = |key| self.read_details_of(asking, key, address);
-        keys.iter().map(details_of).collect()
+        let mut found = Vec::with_capacity(keys.len());
+        for key in keys {
+            let had_time = asking.left() >= TIME_FOR_ONE;
+            match self.read_details_of(asking, key, address) {
+                Ok(details) => found.push(details),
+                Err(SourceError::Deadline) if !found.is_empty() => break,
+                Err(error) => {
+                    *too_slow = had_time && error == SourceError::Deadline;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn read_details_of(
@@ -703,9 +721,15 @@ impl<R: RawMail> MailSource for AppleMail<R> {
         address: &str,
         deadline: Instant,
     ) -> Result<Vec<Found<Details>>, SourceError> {
-        self.question(deadline, |source, asking| {
-            source.read_details(asking, keys, address)
-        })
+        let mut too_slow = false;
+        let found = self.question(deadline, |source, asking| {
+            source.read_details(asking, keys, address, &mut too_slow)
+        });
+        match found {
+            // As an error it would end every call at this mail.
+            Err(SourceError::Deadline) if too_slow => Ok(vec![Found::Unreadable]),
+            found => found,
+        }
     }
 
     fn one(

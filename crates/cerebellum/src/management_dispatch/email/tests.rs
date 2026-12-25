@@ -302,6 +302,31 @@ async fn only_the_desktop_app_here_lets_the_list_of_senders_make_macos_ask() {
     );
 }
 
+/// The person can save a rule on a phone while nobody sits at the computer.
+#[tokio::test]
+async fn only_the_desktop_app_here_lets_the_save_of_a_rule_make_macos_ask() {
+    use cerebellum_core::identity::PairedDevice;
+
+    let f = Setup::new(Some(true), true);
+    for (caller, may_ask) in [
+        (desktop(), true),
+        (paired(PairedDevice::ProductionPhone), false),
+        (paired(PairedDevice::App), false),
+    ] {
+        f.planes.routes.insert(CHANNEL, EPOCH, caller);
+        f.seed().await;
+        assert_eq!(*f.may_ask.lock().unwrap(), [may_ask]);
+        f.may_ask.lock().unwrap().clear();
+    }
+    let before = f.rows().await;
+    *f.accounts.lock().unwrap() = Err("automation_permission_required");
+    assert_eq!(
+        f.call(RULES_ADD, add("block")).await,
+        refusal("automation_permission_required")
+    );
+    assert_eq!(f.rows().await, before);
+}
+
 #[tokio::test]
 async fn unreviewed_build_refuses_without_reading_mail() {
     let f = Setup::new(None, true);

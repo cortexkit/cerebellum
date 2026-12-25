@@ -19,8 +19,8 @@ use crate::mail_threads::note;
 /// 1.8 seconds for a small one.
 const LIMIT: Duration = Duration::from_secs(5);
 /// The same for one about a single mail. This is enough to mark the mail as slow,
-/// but less than [`ENOUGH`]: a mail that Mail can't handle is passed over soon and is
-/// no reason to stop reading all others.
+/// but less than [`ENOUGH`], so this event itself begins no pause. Mail may still be
+/// busy with it afterwards, though, and then the next question can begin one.
 const MAIL_LIMIT: Duration = Duration::from_secs(2);
 const _: () = assert!(MAIL_LIMIT.as_nanos() < ENOUGH.as_nanos());
 /// An event is only sent with at least this much time.
@@ -92,7 +92,7 @@ impl Facts {
 }
 
 impl<R: RawMail> Asking<'_, R> {
-    fn left(&self) -> Duration {
+    pub(super) fn left(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
 

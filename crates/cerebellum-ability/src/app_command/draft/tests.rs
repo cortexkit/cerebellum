@@ -549,6 +549,47 @@ fn blanks_and_line_breaks_that_look_like_the_usual_ones_become_them() {
     }
 }
 
+/// Beside most signs a no-break space is as hard to see as between two words.
+#[test]
+fn a_no_break_space_stays_only_where_a_rule_of_writing_asks_for_it() {
+    let made = |text: &str| {
+        let draft = MailDraft::new(None, &["ada@example.com"], text, text).unwrap();
+        assert_eq!(draft.subject(), draft.body());
+        draft.body().to_owned()
+    };
+    for blank in ["\u{a0}", "\u{202f}"] {
+        for (before, after, kept) in [
+            ("a,", "b", false),
+            ("a.", "b", false),
+            ("a:", "b", false),
+            ("a)", "b", false),
+            ("a -", "b", false),
+            ("a'", "b", false),
+            ("a?", "b", false),
+            ("a", "(b)", false),
+            ("a", "- b", false),
+            ("a »", "b", false),
+            ("a", "« b", false),
+            ("a", "$", false),
+            ("a", "° b", false),
+            ("$", "5", false),
+            ("5", "kg", false),
+            ("a", "! b", true),
+            ("a", ": b", true),
+            ("a", "; b", true),
+            ("5", "%", true),
+            ("5", "$", true),
+            ("5", "£", true),
+            ("5", "₽", true),
+            ("5", "°C", true),
+        ] {
+            let text = format!("{before}{blank}{after}");
+            let expected = format!("{before}{}{after}", if kept { blank } else { " " });
+            assert_eq!(made(&text), expected, "{text:?}");
+        }
+    }
+}
+
 #[test]
 fn more_marks_on_one_letter_than_can_be_told_apart_are_refused() {
     let marked = |marks: &str| format!("x{marks}y");

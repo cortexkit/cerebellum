@@ -192,23 +192,37 @@ impl Row<'_> {
     }
 }
 
-/// `text` with a plain space for each no-break space between two letters or digits,
-/// where nobody can tell them apart, and with a line feed for the other two line
-/// breaks. Beside a sign a no-break space stays: French writes it before "?" and "€".
-/// Nothing that [`hides_something`] allows is refused afterwards.
+/// `text` with a plain space for each no-break space that no usual rule of writing asks
+/// for, because nobody can tell the two apart, and with a line feed for the other two
+/// line breaks. Nothing that [`hides_something`] allows is refused afterwards.
 pub(super) fn with_usual_blanks(text: &str) -> String {
     let text: Vec<char> = text.chars().collect();
-    // A mark belongs to the letter in front of it.
-    let of_word = |at: Option<usize>| {
-        let c = at.and_then(|at| text.get(at));
-        c.is_some_and(|c| c.is_alphanumeric() || is_mark(*c))
+    let kept = |at: usize| {
+        let before = at.checked_sub(1).map(|at| text[at]);
+        keeps_no_break_space(before, text.get(at + 1).copied())
     };
     let usual = |(at, &c): (usize, &char)| match c {
-        '\u{a0}' | '\u{202f}' if of_word(at.checked_sub(1)) && of_word(Some(at + 1)) => ' ',
+        '\u{a0}' | '\u{202f}' if !kept(at) => ' ',
         '\u{2028}' | '\u{2029}' => '\n',
         c => c,
     };
     text.iter().enumerate().map(usual).collect()
+}
+
+/// French writes a no-break space at these signs, and many languages write one between
+/// a number and the sign of its currency or unit.
+fn keeps_no_break_space(before: Option<char>, after: Option<char>) -> bool {
+    matches!(after, Some('?' | '!' | ':' | ';' | '»' | '%' | '€'))
+        || matches!(before, Some('«' | '§'))
+        || (before.is_some_and(char::is_numeric) && after.is_some_and(is_currency_or_unit))
+}
+
+/// Only signs. The letters of `kg` or `CHF` can't be told from a word.
+fn is_currency_or_unit(c: char) -> bool {
+    matches!(
+        c,
+        '$' | '¢'..='¥' | '\u{20a0}'..='\u{20cf}' | '°' | '‰' | '′' | '″' | '℃' | '℉'
+    )
 }
 
 /// One line with plain spaces in place of the blanks that it may not have.

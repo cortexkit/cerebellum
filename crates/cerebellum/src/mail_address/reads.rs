@@ -140,14 +140,20 @@ impl Reader<'_> {
         Self::ready(state)
     }
 
-    /// The mail with this id, with what a reply needs of it.
+    /// The mail with this id, with what a reply needs of it and what `take` made of that
+    /// ([`MailWorker::original`]).
     #[cfg_attr(
         not(mail_address_reviewed),
         allow(dead_code, reason = "only a build with the review key can reply")
     )]
-    pub(crate) async fn original(&self, id: &str) -> Result<Original, ReadError> {
+    pub(crate) async fn original<T: Send + 'static>(
+        &self,
+        id: &str,
+        take: impl Fn(&Original, &str) -> T + Clone + Send + 'static,
+    ) -> Result<(Original, T), ReadError> {
         self.check_state_or_ask().await?;
-        visible::original(self.worker, self.address, id, self.next_question()).await
+        let deadline = self.next_question();
+        visible::original(self.worker, self.address, id, deadline, take).await
     }
 
     fn ready(state: State) -> Result<(), SourceError> {

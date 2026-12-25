@@ -62,6 +62,10 @@ impl Drafts {
                     mail.draft_head(time, number)
                 });
                 let read = read.and_then(|head| {
+                    // Mail may have listed our own draft before it filled it in.
+                    if head.to.is_empty() || without_white_space(&head.subject).is_empty() {
+                        return Ok(Place::NoContent);
+                    }
                     if !is_ours(&head, draft) {
                         return Ok(Place::Nowhere);
                     }
@@ -73,7 +77,7 @@ impl Drafts {
                 match read {
                     Ok(Place::Start) => found = true,
                     Ok(Place::Below) => return Err(below_original()),
-                    // Mail may not have its text yet, so it is read again.
+                    // Mail may not have all of it yet, so it is read again.
                     Ok(Place::NoContent) => unfinished = true,
                     Ok(Place::Nowhere) => {
                         others.insert(number);
@@ -140,6 +144,7 @@ enum Place {
     Below,
     /// The draft says something else.
     Nowhere,
+    /// Or it has no subject or no recipients yet.
     NoContent,
 }
 

@@ -57,10 +57,11 @@ reasons.
 
 - `ability_grant_required` or `ability_off`: ask the person to turn on Mail
   to one address in your settings.
-- `ability_input_invalid`: the input is wrong. Fix it, then call again.
+- `ability_input_invalid`: fix the input and call again.
 - `ability_args_invalid`: the cursor is no longer valid, for example because the
   person changed the address. Start the list again without a cursor.
-- `mail_not_found`: the message is no longer available to you.
+- `mail_not_found`: the message is no longer available to you, or Mail can't
+  tell about it.
 - `mail_unavailable` with `not_running`: Mail is closed. Ask the person to open
   it on this computer.
 - `mail_unavailable` with `not_permitted`: macOS hasn't asked the person yet

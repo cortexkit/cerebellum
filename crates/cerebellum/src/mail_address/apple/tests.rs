@@ -13,16 +13,13 @@ use cerebellum_ability::items::BodyState;
 
 use serde_json::json;
 
-#[cfg(mail_address_reviewed)]
-use super::super::{
-    cursor::GrantDigest,
-    reads::{Limits, Reader},
-};
 use super::{
     super::{
+        cursor::GrantDigest,
         desk::MailOfAddress,
         id::MailId,
         page::{Direction, Position},
+        reads::{Limits, Reader, Request},
         MailWorker,
     },
     asking::TIMED_OUT,
@@ -926,7 +923,7 @@ const CALLS: &[(&str, Call)] = &[
             .enable_time()
             .build()
             .unwrap();
-        match runtime.block_on(reader.original(id)) {
+        match runtime.block_on(reader.original(id, |_, _| ())) {
             Ok(_) => json!({"found": true}),
             Err(error) => error.reply(),
         }
@@ -1577,6 +1574,47 @@ fn a_mail_with_slow_details_is_counted_as_new_and_as_skipped_but_is_not_missing(
         calls.raw.mail.lock().unwrap().letters[1].to = vec![("other@example.com", None)];
         assert_eq!(get(), json!({"outcome": "mail_not_found"}), "{slow:?}");
     }
+}
+
+/// Mail answers each event about such a mail in time, but there are too many of them.
+#[tokio::test]
+async fn mails_whose_details_take_long_together_never_hold_a_list_at_the_same_place() {
+    let rig = rig((1..=5)
+        .map(|number| letter("a", number, 10 * number as i64))
+        .collect());
+    rig.hook(|event, _| {
+        if let Event::Fact(number, fact) = event {
+            if slow::Part::of(*fact) == slow::Part::Details {
+                // The six facts of the third one don't fit into any question.
+                let slow = if *number == 3 { 500 } else { 150 };
+                std::thread::sleep(Duration::from_millis(slow));
+            }
+        }
+        None
+    });
+    let worker = MailWorker::start(rig.source).unwrap();
+    let limits = Limits {
+        question: Duration::from_secs(3),
+        ..Limits::default()
+    };
+    let reader = Reader {
+        worker: &worker,
+        address: ADDRESS,
+        grant: GrantDigest::new("a test", ADDRESS, 1),
+        call_end: None,
+        limits,
+    };
+    let list = Request::List {
+        cursor: None,
+        limit: 5,
+    };
+    let reply = list.run(&reader).await.unwrap();
+    let items = reply["items"].as_array().unwrap();
+    let dates: Vec<_> = items.iter().map(|item| item["date_ms"].as_i64()).collect();
+    let expected = [50_000, 40_000, 20_000, 10_000].map(Some);
+    assert_eq!(dates, expected, "{reply}");
+    assert_eq!(reply["skipped"], 1);
+    assert!(reply.get("next_cursor").is_none(), "{reply}");
 }
 
 #[test]

@@ -269,6 +269,16 @@ impl Fake {
             .retain(|(_, other)| other.content != content);
     }
 
+    /// Put `draft` in place of the one with this content, under the same number.
+    #[cfg(all(test, mail_address_reviewed))]
+    pub(crate) fn change_draft(&self, content: &str, draft: Draft) {
+        let mut drafts = self.drafts.lock().unwrap();
+        let found = drafts
+            .iter_mut()
+            .find(|(_, other)| other.content == content);
+        found.unwrap().1 = draft;
+    }
+
     #[cfg(test)]
     pub(crate) fn sole_owner() -> Self {
         Self {

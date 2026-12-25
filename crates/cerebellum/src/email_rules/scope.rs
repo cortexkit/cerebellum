@@ -88,11 +88,21 @@ impl Effect {
     }
 }
 
+#[rustfmt::skip]
+const YANDEX_DOMAINS: &[&str] = &[
+    "yandex.ru", "yandex.com", "ya.ru",
+    "yandex.az", "yandex.by", "yandex.co.il", "yandex.com.am", "yandex.com.ge",
+    "yandex.com.tr", "yandex.ee", "yandex.fr", "yandex.kg", "yandex.kz", "yandex.lt",
+    "yandex.lv", "yandex.md", "yandex.pl", "yandex.tj", "yandex.tm", "yandex.ua",
+    "yandex.uz",
+];
+
 /// Whether mail to both addresses may land in the same mailbox. Most mail systems
 /// ignore upper and lower case, and many deliver `ada+anything@` to `ada@`. Gmail
 /// also ignores dots before the `@` and has a second domain. iCloud delivers its
 /// three domains to one person, and so does Proton, which also ignores dots, hyphens
-/// and underscores before the `@`. A system without these rules may have two people
+/// and underscores before the `@`. Yandex does so with all of its domains and takes a dot
+/// and a hyphen for the same. A system without these rules may have two people
 /// here, and a "Don't allow" for one then also holds for the other.
 fn may_be_one_mailbox(first: &str, second: &str) -> bool {
     let mailbox = |address: &str| {
@@ -102,8 +112,11 @@ fn may_be_one_mailbox(first: &str, second: &str) -> bool {
         Some(match domain {
             "gmail.com" | "googlemail.com" => (local.replace('.', ""), "gmail.com".to_owned()),
             "icloud.com" | "me.com" | "mac.com" => (local.to_owned(), "icloud.com".to_owned()),
-            "proton.me" | "protonmail.com" | "pm.me" => {
+            "proton.me" | "protonmail.com" | "protonmail.ch" | "pm.me" => {
                 (local.replace(['.', '-', '_'], ""), "proton.me".to_owned())
+            }
+            _ if YANDEX_DOMAINS.contains(&domain) => {
+                (local.replace('.', "-"), "yandex.ru".to_owned())
             }
             _ => (local.to_owned(), domain.to_owned()),
         })
@@ -159,6 +172,15 @@ mod tests {
             ("boss@pm.me", "b_oss@proton.me", true),
             ("boss@protonmail.com", "bo-ss@pm.me", true),
             ("boss@proton.me", "bos@pm.me", false),
+            ("boss@protonmail.ch", "bo.ss@proton.me", true),
+            ("boss@yandex.ru", "Boss+x@ya.ru", true),
+            ("boss@yandex.com", "boss@yandex.com.tr", true),
+            ("boss@yandex.kz", "boss@yandex.by", true),
+            ("the.boss@yandex.ru", "the-boss@ya.ru", true),
+            ("the.boss@yandex.ru", "theboss@yandex.ru", false),
+            ("the.boss@yandex.ru", "the_boss@yandex.ru", false),
+            ("boss@yandex.ru", "boss@yandex.example.org", false),
+            ("boss@yandex.ru", "boss@mail.yandex.ru", false),
             ("bo-ss@example.org", "boss@example.org", false),
             // Mail can also list a sender that no email can be sent to.
             ("o&neil@example.org", "O&Neil+x@example.org", true),

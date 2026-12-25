@@ -47,6 +47,8 @@ use serde_json::{json, Value};
 
 use page::{Page, PageQuery, Position};
 use visible::ReadError;
+#[cfg(all(test, mail_address_reviewed))]
+pub(crate) use worker::never_quotes_mail;
 pub(crate) use worker::MailWorker;
 
 use crate::mail_threads::RESTART_NEEDED;
@@ -158,7 +160,7 @@ pub(crate) enum Found<T> {
     /// It left the inbox, or the Fonso may not see it any more.
     Gone,
     /// The inbox still lists it, but Mail can't tell something that is needed, or
-    /// didn't answer in time about it before.
+    /// didn't answer in time about it.
     Unreadable,
 }
 
@@ -258,8 +260,9 @@ pub(crate) trait MailSource: Send + 'static {
     /// Observe only; never send an event or cause a macOS permission prompt.
     fn state(&mut self, deadline: Instant) -> Result<State, SourceError>;
     fn page(&mut self, query: PageQuery, deadline: Instant) -> Result<Page, SourceError>;
-    /// One slot per requested key, in request order. The caller checks the
-    /// returned key and eligibility.
+    /// One slot per requested key, in request order. With too little time for all
+    /// of them, the answer ends early, but it always has the first slot. The caller
+    /// checks the returned key and eligibility.
     fn details(
         &mut self,
         keys: &[MailKey],

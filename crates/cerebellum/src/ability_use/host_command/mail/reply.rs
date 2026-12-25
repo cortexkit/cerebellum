@@ -76,12 +76,18 @@ impl Request for ReplyRequest {
             call_end: context.deadline.map(Instant::into_std),
             limits: Limits::default(),
         };
-        let original = while_permitted(&guard, reader.original(&self.id)).await?;
-        let recipient = recipient(&original, &self.address)?;
+        let replies = Arc::clone(&self.replies);
+        let take = move |original: &Original, own: &str| Taken::from(original, own, &replies);
+        let found = while_permitted(&guard, reader.original(&self.id, take)).await?;
+        let (original, taken) = found;
+        let Taken {
+            recipient,
+            subject,
+            signs,
+        } = taken?;
         if address_parts(&self.address).is_none() {
             return Err(sender_unavailable());
         }
-        let subject = mail_reply::subject(original.subject.as_deref().unwrap_or_default());
         let draft = MailDraft::new(
             Some(&self.address),
             &[recipient.as_str()],
@@ -89,12 +95,6 @@ impl Request for ReplyRequest {
             &self.text,
         )
         .map_err(|_| Refusal::new("internal_error"))?;
-        let signs = mail_reply::signs(
-            original.headers.as_deref(),
-            original.server.as_deref().unwrap_or_default(),
-            &recipient,
-            self.was_answered(&original),
-        );
         let reply = Reply {
             request: self,
             guard,
@@ -108,17 +108,41 @@ impl Request for ReplyRequest {
     }
 }
 
-impl ReplyRequest {
-    /// Either Mail or this program can know of an answer. That there is none is
-    /// only known when both say so.
-    fn was_answered(&self, original: &Original) -> Option<bool> {
-        if original.replied_to == Some(true) {
-            return Some(true);
-        }
-        match self.replies.answered(named(original)) {
-            Some(false) => original.replied_to,
-            answered => answered,
-        }
+/// What a new reply takes from the text of the email that it answers. All of it is
+/// worked out on the thread that reads mail, because a panic of another thread could
+/// quote the email.
+struct Taken {
+    recipient: String,
+    subject: String,
+    signs: Vec<Sign>,
+}
+
+impl Taken {
+    fn from(original: &Original, own: &str, replies: &MailReplies) -> Result<Self, Refusal> {
+        let recipient = recipient(original, own)?;
+        let signs = mail_reply::signs(
+            original.headers.as_deref(),
+            original.server.as_deref().unwrap_or_default(),
+            &recipient,
+            was_answered(original, replies),
+        );
+        Ok(Self {
+            recipient,
+            subject: mail_reply::subject(original.subject.as_deref().unwrap_or_default()),
+            signs,
+        })
+    }
+}
+
+/// Either Mail or this program can know of an answer. That there is none is only
+/// known when both say so.
+fn was_answered(original: &Original, replies: &MailReplies) -> Option<bool> {
+    if original.replied_to == Some(true) {
+        return Some(true);
+    }
+    match replies.answered(named(original)) {
+        Some(false) => original.replied_to,
+        answered => answered,
     }
 }
 
@@ -222,18 +246,18 @@ impl Kind for Reply {
             id,
             ..
         } = &self.request;
-        let found = visible::original(worker, address, id, end.into_std());
+        let found = visible::original(worker, address, id, end.into_std(), recipient);
         let changed = || Refusal::told("original_changed", texts::ORIGINAL_CHANGED);
-        let now = match while_permitted(&self.guard, found).await {
+        let (now, recipient) = match while_permitted(&self.guard, found).await {
             Err(refusal) if refusal.code == NOT_FOUND => return Err(changed()),
             now => now?,
         };
         let same = now.mail.key.message_id == self.original.mail.key.message_id
-            && recipient(&now, address).ok().as_ref() == Some(&self.recipient);
+            && recipient.ok().as_ref() == Some(&self.recipient);
         if !same {
             return Err(changed());
         }
-        self.approved_knowing(self.request.was_answered(&now))?;
+        self.approved_knowing(was_answered(&now, &self.request.replies))?;
         // Mail can have given the same email another number.
         self.original.mail.key.number = now.mail.key.number;
         Ok(())
@@ -315,8 +339,11 @@ fn not_noted() -> Refusal {
     Refusal::told("mail_failed", texts::REPLY_NOT_NOTED)
 }
 
-/// The one address that a reply to this email goes to.
+/// The one address that a reply to this email goes to. Like [`Taken`], this is only for
+/// the thread that reads mail.
 fn recipient(original: &Original, own: &str) -> Result<String, Refusal> {
+    #[cfg(test)]
+    assert!(crate::mail_address::never_quotes_mail());
     let refused = |told| Refusal::told("reply_recipient_unclear", told);
     let (Some(headers), Some(shown)) = (&original.headers, &original.sender) else {
         return Err(refused(texts::RECIPIENT_UNCLEAR));

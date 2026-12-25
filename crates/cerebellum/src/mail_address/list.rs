@@ -15,9 +15,9 @@ use super::{
 /// A page takes one question for its mails and at least one for the details of
 /// those that match.
 const PAGE_QUESTIONS: u32 = 2;
-/// The most mails in one question for their details. Its answer is lost as a whole
-/// when it runs out of time. With more of them, a row of mails that Mail is a bit slow
-/// about could keep every call at the same place.
+/// The most mails in one question for their details. Few, so that other calls get their
+/// turn in between. If the question runs out of time, its answer has only the first of
+/// them, and the rest is asked for in another one.
 const MOST_DETAILS: usize = 5;
 
 /// One reply's items. `next_cursor` is left out only when no older mail is
