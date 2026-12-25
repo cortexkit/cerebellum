@@ -125,9 +125,11 @@ impl AgentGrants {
     fn made_pointless_by(&self, choice: &WebsiteChoice) -> Vec<String> {
         let mut pointless = BTreeMap::new();
         let rows = self.shared_rows().into_iter().chain(self.waiting_rows());
-        for row in rows.filter(|row| row.agent_id() == choice.agent_id) {
+        for row in rows {
             let terms = row.terms();
-            let covered = choice.sites.contains(&terms.subject)
+            // A record is replaced as a whole, also what it allows another Fonso.
+            let covered = row.agent_id() == choice.agent_id
+                && choice.sites.contains(&terms.subject)
                 && choice.severity.covers(terms.browser_severity())
                 && terms.hazards.iter().all(|one| choice.hazards.contains(one));
             *pointless

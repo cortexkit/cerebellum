@@ -972,6 +972,13 @@ async fn a_new_permission_names_exactly_those_that_it_makes_pointless() {
         (6, vec![site("agent-marble", EXAMPLE, "browse")]),
         (7, vec![site(CEDAR, "public", "browse")]),
         (8, vec![site(CEDAR, "site:http://www.example.com", "edit")]),
+        (
+            9,
+            vec![
+                site(CEDAR, EXAMPLE, "browse"),
+                site("agent-marble", EXAMPLE, "browse"),
+            ],
+        ),
     ];
     for (number, rows) in held {
         let permission = Permission::new(number, rows).sign();
