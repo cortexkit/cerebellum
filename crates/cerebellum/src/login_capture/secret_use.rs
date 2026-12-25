@@ -128,6 +128,11 @@ fn encode_request(request: &SecretUseRequest) -> Vec<u8> {
     body
 }
 
+/// The member of a released login that says the person's permission was given for
+/// signing in. The vault's side of this name isn't settled yet; nothing else
+/// reads it.
+const SIGN_IN: &str = "sign_in";
+
 /// No material is deserialized through serde: its escape decoder uses an
 /// ordinary Vec. The input is owned by a Zeroizing buffer at the caller, and
 /// every decoded string (including unknown keys) starts in Zeroizing storage.
@@ -142,6 +147,7 @@ pub(crate) fn decode_reply(bytes: &[u8]) -> SecretUseAnswer {
 enum Atom {
     Text(Zeroizing<String>),
     Number(u64),
+    Flag(bool),
     Error(SecretUseAnswer),
 }
 
@@ -258,6 +264,55 @@ impl Reader<'_> {
         std::str::from_utf8(raw).ok()?.parse().ok()
     }
 
+    /// Any value: whether it is `true`. A value of another type is no such
+    /// statement, and must not keep the login from being filled.
+    fn flag(&mut self) -> Option<bool> {
+        self.space();
+        let rest = self.bytes.get(self.at..)?;
+        for (word, meaning) in [(&b"true"[..], true), (b"false", false), (b"null", false)] {
+            if rest.starts_with(word) {
+                self.at += word.len();
+                return Some(meaning);
+            }
+        }
+        match rest.first()? {
+            b'"' => self.text().map(|_| ()),
+            b'{' => self.object(|reader, _| reader.flag()).map(|_| ()),
+            b'[' => self.list(),
+            _ => self.any_number(),
+        }?;
+        Some(false)
+    }
+
+    fn list(&mut self) -> Option<()> {
+        self.eat(b'[')?;
+        if self.eat(b']').is_some() {
+            return Some(());
+        }
+        loop {
+            self.flag()?;
+            if self.eat(b']').is_some() {
+                return Some(());
+            }
+            self.eat(b',')?;
+        }
+    }
+
+    /// A number in any JSON form. Its value doesn't matter.
+    fn any_number(&mut self) -> Option<()> {
+        let start = self.at;
+        while self
+            .bytes
+            .get(self.at)
+            .is_some_and(|byte| byte.is_ascii_digit() || b"+-.eE".contains(byte))
+        {
+            self.at += 1;
+        }
+        serde_json::from_slice::<serde_json::Number>(self.bytes.get(start..self.at)?)
+            .ok()
+            .map(|_| ())
+    }
+
     fn object<T>(
         &mut self,
         mut value: impl FnMut(&mut Self, &str) -> Option<T>,
@@ -300,6 +355,7 @@ impl Reader<'_> {
             "status" | "kind" | "username" | "password" | "totp" | "request_id"
             | "statement_b64url" => reader.text().map(Atom::Text),
             "expires_at_ms" => reader.number().map(Atom::Number),
+            SIGN_IN => reader.flag().map(Atom::Flag),
             "error" => {
                 let error = reader.object(|reader, key| match key {
                     "code" | "class" | "reason" => reader.text(),
@@ -357,12 +413,14 @@ impl Reader<'_> {
                 } else {
                     None
                 };
+                let sign_in = matches!(take(&mut fields, SIGN_IN), Some(Atom::Flag(true)));
                 fields
                     .is_empty()
                     .then_some(SecretUseAnswer::Released(LoginMaterial {
                         username,
                         password,
                         totp,
+                        sign_in,
                     }))
             }
             // Whether a statement is present says who files the card: with one
@@ -731,6 +789,37 @@ mod tests {
         assert_eq!(material.username.as_str(), "ü");
         assert_eq!(material.password.as_str(), "pé😀\n\"\\/\u{8}\u{c}\r\t");
         assert!(material.totp.is_none());
+    }
+
+    /// These answers are made up: the vault's side of the member isn't settled.
+    #[test]
+    fn sign_in_counts_only_as_true_and_never_keeps_the_login_back() {
+        let login = r#"{"status":"released","kind":"site_login","username":"u","password":"p""#;
+        for (member, expected) in [
+            ("", false),
+            (r#","sign_in":true"#, true),
+            (r#","sign_in" : false"#, false),
+            (r#","sign_in":"true""#, false),
+            (r#","sign_in":null"#, false),
+            (r#","sign_in":1"#, false),
+            (r#","sign_in":-1.5e3"#, false),
+            (r#","sign_in":[true, []]"#, false),
+            (r#","sign_in":{"value":true}"#, false),
+        ] {
+            let answer = reply(format!("{login}{member}}}").as_bytes());
+            let SecretUseAnswer::Released(material) = answer else {
+                panic!("{member}: {answer:?}");
+            };
+            assert_eq!(material.sign_in, expected, "{member}");
+            assert_eq!(material.password.as_str(), "p");
+        }
+        for broken in [
+            r#","sign_in":yes"#,
+            r#","sign_in":[true"#,
+            r#","sign_in":true,"sign_in":true"#,
+        ] {
+            assert_refused_reason(reply(format!("{login}{broken}}}").as_bytes()), None);
+        }
     }
 
     struct ScriptVault {

@@ -12,14 +12,10 @@ impl DomClassificationContext<'_> {
             return None;
         }
         let controls = self.indexes.controls_by_form.get(&owner)?;
-        let mut submitters = controls.iter().copied().filter(|&index| {
-            let node = &self.nodes[index];
-            let in_select = node
-                .parent_id
-                .and_then(|parent| self.by_node_id.get(&parent))
-                .is_some_and(|&parent| self.nodes[parent].local_name == "select");
-            is_submit_button(node, in_select)
-        });
+        let mut submitters = controls
+            .iter()
+            .copied()
+            .filter(|&index| self.is_submitter(index));
         let first = submitters.next();
         let mut submitter = first;
         for candidate in submitters {
@@ -64,14 +60,7 @@ impl DomClassificationContext<'_> {
                 self.resolve_activation_destination(self.nodes[owner].attributes.get("action"));
             element
         };
-        let method = submitter
-            .and_then(|index| self.nodes[index].attributes.get("formmethod"))
-            .or_else(|| self.nodes[owner].attributes.get("method"));
-        let method = match method.map(|method| method.to_ascii_lowercase()).as_deref() {
-            Some("post") => FormMethod::Post,
-            Some("dialog") => FormMethod::Dialog,
-            _ => FormMethod::Get,
-        };
+        let method = self.submit_method(submitter, owner);
         if method == FormMethod::Dialog {
             // A dialog-method submission closes the dialog, not a request to
             // the action URL. Still apply the click policy for a form submit.
@@ -88,6 +77,26 @@ impl DomClassificationContext<'_> {
                 method,
             }),
         )
+    }
+
+    pub(super) fn is_submitter(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        let in_select = node
+            .parent_id
+            .and_then(|parent| self.by_node_id.get(&parent))
+            .is_some_and(|&parent| self.nodes[parent].local_name == "select");
+        is_submit_button(node, in_select)
+    }
+
+    pub(super) fn submit_method(&self, submitter: Option<usize>, owner: usize) -> FormMethod {
+        let method = submitter
+            .and_then(|index| self.nodes[index].attributes.get("formmethod"))
+            .or_else(|| self.nodes[owner].attributes.get("method"));
+        match method.map(|method| method.to_ascii_lowercase()).as_deref() {
+            Some("post") => FormMethod::Post,
+            Some("dialog") => FormMethod::Dialog,
+            _ => FormMethod::Get,
+        }
     }
 }
 

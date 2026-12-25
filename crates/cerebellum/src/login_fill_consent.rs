@@ -275,7 +275,12 @@ async fn fill_released(
         })?;
     planes
         .browser
-        .fill_planned_login(identity, plan, material)
+        .fill_planned_login(
+            identity,
+            plan,
+            material,
+            crate::browser::login_press::in_own_chat(facts),
+        )
         .await
 }
 

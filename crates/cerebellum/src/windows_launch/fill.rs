@@ -59,6 +59,7 @@ fn released() -> SecretUseAnswer {
         username: Zeroizing::new(USERNAME.into()),
         password: Zeroizing::new(PASSWORD.into()),
         totp: None,
+        sign_in: false,
     })
 }
 

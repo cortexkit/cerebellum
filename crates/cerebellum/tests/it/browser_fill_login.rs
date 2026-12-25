@@ -58,6 +58,8 @@ use tokio::sync::mpsc;
 #[cfg(not(windows))] // Needs Windows fill_login.
 mod formless;
 #[cfg(not(windows))] // Needs Windows fill_login.
+mod sign_in_press;
+#[cfg(not(windows))] // Needs Windows fill_login.
 mod vault_asks;
 
 /// The planted secret every leak check scans for.
@@ -163,6 +165,25 @@ struct Page {
     input_goes_back: bool,
     /// Text can be typed without the geometry that this page doesn't have.
     typing_works: bool,
+    form_attributes: Vec<String>,
+    /// Elements beside the login fields. Those with a name get a ref.
+    more: Vec<Element>,
+    /// Clicks go through the production driver, on elements that all lie at the
+    /// same place.
+    real_clicks: bool,
+    /// How often the mouse button went down, and on which element.
+    pressed: Vec<u64>,
+    /// The history entries of the tab, when the page changed them.
+    history: Option<Vec<i64>>,
+}
+
+#[derive(Clone)]
+struct Element {
+    id: u64,
+    parent: u64,
+    tag: &'static str,
+    name: &'static str,
+    attributes: Vec<String>,
 }
 
 impl Default for Page {
@@ -200,6 +221,11 @@ impl Default for Page {
             form_removed: false,
             input_goes_back: false,
             typing_works: false,
+            form_attributes: Vec::new(),
+            more: Vec::new(),
+            real_clicks: false,
+            pressed: Vec::new(),
+            history: None,
         }
     }
 }
@@ -297,10 +323,14 @@ impl Page {
             json!({"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"","nodeName":"#document"}),
         ];
         if !self.form_removed {
-            nodes.push(json!({"nodeId":FORM,"backendNodeId":FORM,"parentId":1,"nodeType":1,"localName":"form","nodeName":"FORM","attributes":[]}));
+            nodes.push(json!({"nodeId":FORM,"backendNodeId":FORM,"parentId":1,"nodeType":1,"localName":"form","nodeName":"FORM","attributes":self.form_attributes}));
             nodes.push(json!({"nodeId":USERNAME_NODE,"backendNodeId":USERNAME_NODE,"parentId":FORM,"nodeType":1,"localName":"input","nodeName":"INPUT","attributes":self.username_attributes}));
             nodes.push(json!({"nodeId":PASSWORD_NODE,"backendNodeId":PASSWORD_NODE,"parentId":FORM,"nodeType":1,"localName":"input","nodeName":"INPUT","attributes":["type",self.password_type]}));
             nodes.push(json!({"nodeId":OTP_NODE,"backendNodeId":OTP_NODE,"parentId":1,"nodeType":1,"localName":"input","nodeName":"INPUT","attributes":["type","text","autocomplete","one-time-code"]}));
+            nodes.extend(self.more.iter().map(|element| {
+                json!({"nodeId":element.id,"backendNodeId":element.id,"parentId":element.parent,"nodeType":1,
+                    "localName":element.tag,"nodeName":element.tag.to_uppercase(),"attributes":element.attributes})
+            }));
         }
         json!({ "nodes": nodes }).as_object().unwrap().clone()
     }
@@ -332,6 +362,13 @@ impl Page {
     }
 
     fn history(&self) -> Value {
+        if let Some(entries) = &self.history {
+            let entries = entries
+                .iter()
+                .map(|id| json!({"id":id,"url":self.main_url,"userTypedURL":self.main_url,"title":"","transitionType":"link"}))
+                .collect::<Vec<_>>();
+            return json!({"currentIndex":0,"entries":entries});
+        }
         json!({"currentIndex":0,"entries":[{"id":self.document as i64,"url":self.main_url,"userTypedURL":self.main_url,"title":"","transitionType":"link"}]})
     }
 
@@ -353,6 +390,24 @@ impl Page {
             "Page.getNavigationHistory" => self.history(),
             "Page.getFrameTree" => self.frame_tree(),
             "DOM.getFlattenedDocument" => Value::Object(self.dom()),
+            "DOM.getContentQuads" => {
+                self.focused = params["backendNodeId"].as_u64();
+                json!({"quads":[[10,20,34,20,34,52,10,52]]})
+            }
+            "Page.getLayoutMetrics" => {
+                let viewport = json!({"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,
+                    "clientWidth":1280,"clientHeight":713,"scale":1,"zoom":1});
+                json!({"visualViewport":viewport,"cssVisualViewport":viewport})
+            }
+            "DOM.getNodeForLocation" => {
+                json!({"backendNodeId":self.focused.ok_or("nothing there")?,"frameId":MAIN})
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"] == "mousePressed" {
+                    self.pressed.push(self.focused.ok_or("nothing there")?);
+                }
+                json!({})
+            }
             "DOM.focus" => {
                 self.focused = params["backendNodeId"].as_u64();
                 json!({})
@@ -590,6 +645,19 @@ impl OwnedBrowserProcess for Process {
         self.driver.main_frame_url(context_key, deadline_ms)
     }
 
+    fn present(&mut self, _: &str, _: u64) -> Result<(), NavigationDriveError> {
+        Ok(())
+    }
+
+    fn cookie_names_for_origin(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: u64,
+    ) -> Result<std::collections::BTreeSet<String>, NavigationDriveError> {
+        Ok(Default::default())
+    }
+
     fn frame_documents(
         &mut self,
         context: &str,
@@ -698,6 +766,40 @@ impl OwnedBrowserProcess for Process {
                     classification: Ok(Box::new(classification)),
                 });
             }
+            for element in page.more.iter().filter(|element| !element.name.is_empty()) {
+                let (frame_id, in_frame) = self.field(page.form_in);
+                let identity = BackendNodeIdentity::new(TARGET, frame_id, element.id).unwrap();
+                let reference = format!("e{}", element.id);
+                let role = if element.tag == "input" {
+                    "textbox"
+                } else {
+                    element.tag
+                };
+                observation.records.push(AxRecord {
+                    depth: 0,
+                    role: role.into(),
+                    name: element.name.into(),
+                    value: None,
+                    reference: Some(reference.clone()),
+                });
+                observation.refs.push(RefRecord {
+                    frame_document: in_frame
+                        .then(|| frames.iter().find(|f| f.frame_id == LOGIN_FRAME).cloned())
+                        .flatten(),
+                    captured: SnapshotRef::new(&reference, role, element.name, 0).unwrap(),
+                    frame_path: vec![frame_id.into()],
+                    classification: classify_flattened_document(
+                        &dom,
+                        &identity,
+                        document_epoch,
+                        current_origin,
+                    )
+                    .map(Box::new),
+                    backend_identity: Some(identity),
+                    raw_role: Some(role.into()),
+                    raw_name: Some(element.name.into()),
+                });
+            }
         }
         if let Some(copied) = &page.copied_text {
             observation.records.push(AxRecord {
@@ -783,14 +885,26 @@ impl OwnedBrowserProcess for Process {
 
     fn click_classified(
         &mut self,
-        _: &str,
-        _: &BackendNodeIdentity,
-        _: u64,
-        _: &str,
-        _: Option<&NonTypeClassificationRecord>,
-        _: u64,
-        _: &mut dyn FnMut(BrowserInputEvent),
+        context_key: &str,
+        identity: &BackendNodeIdentity,
+        document_epoch: u64,
+        current_origin: &str,
+        expected: Option<&NonTypeClassificationRecord>,
+        deadline_ms: u64,
+        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
+        if self.page.lock().real_clicks {
+            return self.driver.click_classified(
+                context_key,
+                identity,
+                document_epoch,
+                current_origin,
+                expected,
+                deadline_ms,
+                input_dispatched,
+            );
+        }
+        self.page.lock().pressed.push(identity.backend_node_id);
         Ok(self.page.after_input())
     }
 
@@ -930,7 +1044,10 @@ impl BrowserSessionLauncher for Launcher {
 /// `approval_required`, or one `{error}` for unknown, ungranted and
 /// wrong-origin requests alike.
 struct VaultState {
+    username: String,
     password: String,
+    /// What the vault says under `sign_in` when it releases the login.
+    sign_in: Option<Value>,
     saved_origin: String,
     totp: bool,
     needs_approval: bool,
@@ -948,7 +1065,9 @@ struct VaultState {
 impl Default for VaultState {
     fn default() -> Self {
         Self {
+            username: USERNAME.into(),
             password: PASSWORD.into(),
+            sign_in: None,
             saved_origin: SITE.into(),
             totp: false,
             needs_approval: false,
@@ -1001,9 +1120,12 @@ impl LoginMaterialSource for Vault {
             let mut released = json!({
                 "status": "released",
                 "kind": "site_login",
-                "username": USERNAME,
+                "username": state.username,
                 "password": state.password,
             });
+            if let Some(sign_in) = &state.sign_in {
+                released["sign_in"] = sign_in.clone();
+            }
             if state.totp {
                 released["totp"] = json!(TOTP);
             }
@@ -1053,6 +1175,24 @@ async fn fixture_with_evidence(
     source: Option<Arc<dyn LoginMaterialSource>>,
     signed_in: Arc<cerebellum::browser_signed_in::SignedInDomains>,
 ) -> Fixture {
+    let grants = GrantStore::new([ActionGrant::new(
+        "read",
+        1,
+        CONVERSATION,
+        Severity::new(4, false, false),
+        [SITE, "http://login.example", FRAME_SITE],
+    )]);
+    fixture_with_grants(page, vault, window, source, signed_in, grants).await
+}
+
+async fn fixture_with_grants(
+    page: Page,
+    vault: VaultState,
+    window: Duration,
+    source: Option<Arc<dyn LoginMaterialSource>>,
+    signed_in: Arc<cerebellum::browser_signed_in::SignedInDomains>,
+    grants: GrantStore,
+) -> Fixture {
     let page = Shared::new(page);
     let vault = Vault(Arc::new(Mutex::new(vault)));
     let mut planes = permission_support::attach(
@@ -1069,13 +1209,6 @@ async fn fixture_with_evidence(
         Some(signed_in.clone()),
     );
     planes.launch_service = Some(Arc::new(Launcher(page.clone())));
-    let grants = GrantStore::new([ActionGrant::new(
-        "read",
-        1,
-        CONVERSATION,
-        Severity::new(4, false, false),
-        [SITE, "http://login.example", FRAME_SITE],
-    )]);
     planes.browser = Arc::new(
         Arc::try_unwrap(planes.browser)
             .ok()
@@ -1128,7 +1261,7 @@ async fn bind(planes: &Planes) {
             "agentProjectId": AGENT,
             "sessionKind": "primary",
             "effectiveCapabilityScope": ["*"],
-            "browserControlOperations": ["browser.status"],
+            "browserControlOperations": ["browser.status", "browser.present", "browser.resume"],
         })),
         scope: Some(stamp(AGENT)),
     };

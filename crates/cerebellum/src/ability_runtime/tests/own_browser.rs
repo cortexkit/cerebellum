@@ -271,6 +271,38 @@ fn attended_facts() -> AcceptedBindFacts {
     facts
 }
 
+/// The approval of a saved login covers a press only for the Fonso itself. An
+/// ability's call, an automation and an old-style program run get none.
+#[tokio::test]
+async fn an_ability_or_automation_call_is_not_the_fonsos_own_chat() {
+    use crate::browser::login_press::in_own_chat;
+    let own = attended_facts();
+    assert!(in_own_chat(&own));
+
+    let mut automation = own.clone();
+    automation.flow_id = Some("fixture-flow".into());
+    assert!(!in_own_chat(&automation));
+
+    let mut run = own.clone();
+    run.call_mode = subc_protocol::call_mode::CallMode::Codemode;
+    assert!(!in_own_chat(&run));
+    // A program that the Fonso runs in its own chat is bound to that chat.
+    assert!(in_own_chat(&run.with_codemode_head(&own)));
+
+    let mut unattested = own.clone();
+    unattested.agent_project_id_attested = false;
+    assert!(!in_own_chat(&unattested));
+
+    let planes = planes();
+    let cancel = planes.cancellations.register(REQUEST);
+    crate::grant_enforcement::scope(cancel.handle.clone(), async {
+        assert!(in_own_chat(&own));
+        crate::grant_enforcement::track_invocation(&guard());
+        assert!(!in_own_chat(&own), "an ability's call");
+    })
+    .await;
+}
+
 fn navigate(url: &str, tier: u8) -> Value {
     json!({"action":"navigate","url":url,"intent":"read the fixture page",
         "wait":"none","severity":{"tier":tier,"credential":false,"financial":false}})

@@ -1555,6 +1555,8 @@ pub(super) async fn present_browser_handoff(
     let profile = identity.agent_project_id.clone();
     let profile_name = browser_signed_in::SignedInDomains::profile_name(identity);
     let present_origin = origin.to_owned();
+    // Even a handoff that fails can have put the window before the person.
+    planes.browser.forget_login_press(identity).await;
     let presented = on_call_blocking_pool(move || {
         sessions.present_for_profile(
             &route_key,

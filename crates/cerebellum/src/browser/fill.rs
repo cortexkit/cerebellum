@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use zeroize::{Zeroize, Zeroizing};
 
+use super::login_press::{self, LoginForm};
 use super::{
     bounded_call_reply_schema, browser_result_outcome_schema, closed_object,
     collect_result_violations, context_result_schema, enum_schema, integer_schema,
@@ -144,12 +145,16 @@ pub struct LoginMaterial {
     pub password: Zeroizing<String>,
     /// The current six-digit code, already computed by the vault.
     pub totp: Option<Zeroizing<String>>,
+    /// Whether the person allowed the Fonso to sign in with this login, not only
+    /// to use it. Older vaults don't say, and then it's `false`.
+    pub sign_in: bool,
 }
 
 impl fmt::Debug for LoginMaterial {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LoginMaterial")
             .field("totp", &self.totp.is_some())
+            .field("sign_in", &self.sign_in)
             .finish_non_exhaustive()
     }
 }
@@ -840,6 +845,7 @@ impl super::ContextState {
 
     /// Bring the window in line with the main document the tab shows now.
     fn follow_main_document(&mut self, live: &CommittedDocument) {
+        self.login_presses.follow_main_document(live);
         if self
             .fill_window
             .as_ref()
@@ -1476,11 +1482,14 @@ impl BrowserPlane {
     /// Check the fields again on the live page and insert the login. The
     /// material is consumed: every buffer holding it is wiped when this
     /// returns, except the material kept for the tab's fill window redaction.
+    /// `own_chat` says whether a Fonso fills the login in its own chat; only then
+    /// can the person's approval cover the press that sends it as well.
     pub(crate) async fn fill_planned_login(
         &self,
         identity: &RouteIdentity,
         plan: FillPlan,
         mut material: LoginMaterial,
+        own_chat: bool,
     ) -> Result<Value, BrowserError> {
         let _lane = self.lane(&identity.conversation_key).await;
         {
@@ -1531,6 +1540,7 @@ impl BrowserPlane {
                 value,
             });
         }
+        let form = LoginForm::of(&targets, &origin).filter(|_| material.sign_in && own_chat);
         let secrets = targets.iter().map(|target| target.value.clone()).collect();
         drop(material);
         let filled: Vec<FilledField> = targets
@@ -1556,6 +1566,7 @@ impl BrowserPlane {
                 .get_mut(&identity.conversation_key)
                 .filter(|context| !context.ended)
                 .ok_or(BrowserError::NoSession)?;
+            context.login_presses.forget();
             let checkpoint = context.fill_window.as_ref().map(FillWindow::checkpoint);
             match context.fill_window.as_mut() {
                 Some(window) => window.extend(filled.clone(), secrets)?,
@@ -1624,8 +1635,14 @@ impl BrowserPlane {
         })?;
         operation.finish();
         match result.map_err(map_navigation_drive_error)? {
-            (FillOutcome::Filled, _) => {
-                Ok(json!({"outcome": "ok", "origin": origin, "filled": names}))
+            (FillOutcome::Filled, live) => {
+                let mut reply = json!({"outcome": "ok", "origin": origin, "filled": names});
+                if let Some(form) = form {
+                    if self.allow_login_press(identity, form, live).await {
+                        reply["note"] = json!(login_press::COVERS_ONE_PRESS);
+                    }
+                }
+                Ok(reply)
             }
             (FillOutcome::Aborted { reason_code }, _) => {
                 Err(BrowserError::FillRefused(FillRefusal::Aborted {
@@ -1686,6 +1703,7 @@ fn fill_login_result_schema() -> Value {
                 "outcome": enum_schema(&["ok"]),
                 "origin": string_schema(),
                 "filled": string_array_schema(),
+                "note": string_schema(),
                 "context": context_result_schema(),
             }),
             &["outcome", "origin", "filled", "context"],
@@ -2281,7 +2299,9 @@ mod tests {
                     username: Zeroizing::new("username".into()),
                     password: Zeroizing::new("password".into()),
                     totp: None,
+                    sign_in: true,
                 },
+                true,
             )
             .await;
         assert!(matches!(result, Err(BrowserError::NoSession)), "{result:?}");
@@ -2417,6 +2437,7 @@ mod tests {
         });
         let mut replies = vec![
             json!({"outcome": "ok", "origin": "https://login.example", "filled": ["username", "password"], "context": context}),
+            json!({"outcome": "ok", "origin": "https://login.example", "filled": ["username", "password"], "note": login_press::COVERS_ONE_PRESS, "context": context}),
             json!({"outcome": "cancelled", "context": context}),
         ];
         let mut pending = crate::cingulate_client::desk::pending_reply("el_1");

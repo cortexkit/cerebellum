@@ -27,6 +27,7 @@ use crate::authorization::{
     ActionGrant, GrantStore, HazardClass, Severity, COMPOSE, MUTATE_DURABLE, MUTATE_REVERSIBLE,
     OBSERVE,
 };
+use crate::browser::login_press::DeclinedSites;
 use crate::browser_standing_grants::{
     origin_is_public, standing_browser_grant_covers, StandingBrowserGrants, StandingSubject,
     ALL_SITES_SHORT_GRANT_MS,
@@ -704,6 +705,8 @@ pub struct ManagementPlane {
     /// Standing per-agent browser rows; the same store `browser_grants`
     /// consults.
     standing_browser_grants: Arc<StandingBrowserGrants>,
+    /// What the person said no to on a site card, for the browser plane.
+    declined_sites: Arc<DeclinedSites>,
     signed_in_domains: Arc<crate::browser_signed_in::SignedInDomains>,
     pending_browser_grants: SyncMutex<BTreeMap<String, PendingBrowserGrant>>,
     agent_website_order: SyncMutex<agent_enforcement::WebsiteOrder>,
@@ -1037,6 +1040,7 @@ impl ManagementPlane {
             Arc::new(ComputerGrants::in_memory().with_agent_grants(Arc::clone(&grants)));
         self.browser_grants = Arc::new(Mutex::new(
             GrantStore::default()
+                .with_declined_sites(Arc::clone(&self.declined_sites))
                 .with_standing_grants(Arc::clone(&self.standing_browser_grants))
                 .with_public_web_baseline(Arc::clone(&self.signed_in_domains))
                 .with_agent_grants(grants),
@@ -1065,6 +1069,7 @@ impl ManagementPlane {
     ) -> Self {
         let standing_browser_grants = Arc::new(StandingBrowserGrants::in_memory());
         let signed_in_domains = Arc::new(crate::browser_signed_in::SignedInDomains::default());
+        let declined_sites = Arc::<DeclinedSites>::default();
         Self {
             abilities: crate::ability::AbilityPlane::default(),
             ability_grants: Some(Arc::new(crate::ability_grants::AbilityGrants::in_memory())),
@@ -1085,10 +1090,12 @@ impl ManagementPlane {
             browser_consent: crate::browser_consent::BrowserCards::default(),
             browser_grants: Arc::new(Mutex::new(
                 GrantStore::default()
+                    .with_declined_sites(Arc::clone(&declined_sites))
                     .with_standing_grants(Arc::clone(&standing_browser_grants))
                     .with_public_web_baseline(Arc::clone(&signed_in_domains)),
             )),
             standing_browser_grants,
+            declined_sites,
             signed_in_domains,
             pending_browser_grants: SyncMutex::new(BTreeMap::new()),
             agent_website_order: SyncMutex::default(),
@@ -1174,6 +1181,7 @@ impl ManagementPlane {
     pub fn with_standing_browser_grants(mut self, standing: Arc<StandingBrowserGrants>) -> Self {
         self.browser_grants = Arc::new(Mutex::new(
             GrantStore::default()
+                .with_declined_sites(Arc::clone(&self.declined_sites))
                 .with_standing_grants(Arc::clone(&standing))
                 .with_public_web_baseline(Arc::clone(&self.signed_in_domains)),
         ));
@@ -1194,6 +1202,7 @@ impl ManagementPlane {
     ) -> Self {
         self.browser_grants = Arc::new(Mutex::new(
             GrantStore::default()
+                .with_declined_sites(Arc::clone(&self.declined_sites))
                 .with_standing_grants(Arc::clone(&self.standing_browser_grants))
                 .with_public_web_baseline(Arc::clone(&signed_in)),
         ));
@@ -1908,6 +1917,34 @@ impl ManagementPlane {
     }
 
     pub(crate) fn settle_browser_grant_sync(
+        &self,
+        ask_id: &str,
+        ending: Option<&Ending>,
+        answer: Option<agent_enforcement::WebsiteAnswer<'_>>,
+    ) -> Result<BrowserGrantSettlement, ApplyFailed> {
+        let asked = self
+            .pending_browser_grants
+            .lock()
+            .unwrap()
+            .get(ask_id)
+            .map(|asked| {
+                (
+                    asked.conversation_key.clone(),
+                    asked.authorized_origins.clone(),
+                )
+            });
+        let settled = self.settle_browser_grant_answer(ask_id, ending, answer)?;
+        if let Some((conversation, origins)) = asked {
+            if matches!(settled, BrowserGrantSettlement::Granted(_)) {
+                self.declined_sites.allowed(&conversation, &origins);
+            } else if ending.and_then(ending_choice) == Some(BROWSER_GRANT_DECLINE) {
+                self.declined_sites.note(&conversation, &origins);
+            }
+        }
+        Ok(settled)
+    }
+
+    fn settle_browser_grant_answer(
         &self,
         ask_id: &str,
         ending: Option<&Ending>,
