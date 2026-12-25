@@ -622,7 +622,7 @@ mod tests {
     /// `another_caller`, for a caller the vault gives no reason to), so the test
     /// checks our reader against what the vault actually sent, not what we guessed.
     #[test]
-    fn pretag_reason_samples_decode_with_their_reason_and_another_caller_without_one() {
+    fn published_reason_samples_decode_with_their_reason_and_another_caller_without_one() {
         const SAMPLES: &[u8] =
             include_bytes!("../../tests/vectors/secret-use-v1/reason/samples.json");
         const SUMS: &str = include_str!("../../tests/vectors/secret-use-v1/reason/SHA256SUMS");
@@ -658,7 +658,7 @@ mod tests {
                     Some(SecretUseRefusalReason::ComputerRemoved)
                 }
                 ("reserved:cingulate", "another_caller") => None,
-                other => panic!("unaccounted pre-tag sample: {other:?}"),
+                other => panic!("unaccounted published sample: {other:?}"),
             };
             let frame = serde_json::to_vec(&sample["response"]).unwrap();
             assert_refused_reason(SecretUseAnswer::from_wire(Zeroizing::new(frame)), expected);
@@ -666,7 +666,7 @@ mod tests {
         }
         seen.sort();
         seen.dedup();
-        assert_eq!(seen.len(), 9, "all nine pre-tag cases are exercised once");
+        assert_eq!(seen.len(), 9, "all nine published cases are exercised once");
     }
 
     #[test]
