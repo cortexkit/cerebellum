@@ -11,10 +11,11 @@ pub(super) fn shows_local_page(frames: &[snapshot_store::FrameDocument]) -> bool
     })
 }
 
-/// How many pictures one call takes while new embedded frames keep appearing. A single
-/// new frame is ordinary: an advertisement was replaced, or Chrome moved a frame to
-/// another process.
-const PICTURES: usize = 2;
+/// How many pictures one call takes at most while new embedded frames keep appearing. A
+/// page with many advertisements adds frames all the time while it loads, so new ones
+/// during two pictures in a row are ordinary, and a refusal costs the caller more than a
+/// third picture does.
+const PICTURES: usize = 3;
 
 impl BrowserPlane {
     /// The refusal of a picture that would show an embedded page of the local network.
@@ -213,8 +214,8 @@ impl BrowserPlane {
                     Ok((frames, session_operation.local_frames_seen()?, unheard > 0))
                 });
                 // Such a frame can have shown a local page that nothing noticed. The list has
-                // been listening to it since, so another picture can be judged. All pictures
-                // together get the time of one.
+                // been listening to it since, so another picture can be judged. No picture
+                // starts after the time for the first one is over.
                 if let Some(Ok((frames, seen_after, true))) = &frames_after {
                     let left_ms =
                         u128::from(deadline_ms).saturating_sub(started.elapsed().as_millis());

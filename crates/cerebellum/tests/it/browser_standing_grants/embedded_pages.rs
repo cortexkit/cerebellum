@@ -317,7 +317,8 @@ async fn a_public_name_at_a_local_address_loses_all_sites_without_the_fact() {
 #[derive(Default)]
 pub(super) struct Pipe {
     during_first_picture: Vec<Value>,
-    during_every_picture: Vec<Value>,
+    /// New frames appear and are gone again during each picture up to this one.
+    new_frames_until: usize,
     pictures: usize,
     /// The methods of all commands so far.
     commands: Arc<Mutex<Vec<String>>>,
@@ -355,10 +356,12 @@ impl CdpPipeIo for Pipe {
                 for event in std::mem::take(&mut self.during_first_picture) {
                     self.queue(event);
                 }
-                for event in self.during_every_picture.clone() {
-                    self.queue(event);
-                }
                 self.pictures += 1;
+                if self.pictures <= self.new_frames_until {
+                    for event in unheard_frame() {
+                        self.queue(event);
+                    }
+                }
                 if self.pictures == 1 {
                     json!({"data": "A".repeat(2_000)})
                 } else {
@@ -487,26 +490,16 @@ fn unheard_frame() -> Vec<Value> {
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
 async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
-    // The first picture is always too heavy, so a look at the page takes two.
-    for (case, once, always, permitted, pictures, shown) in [
-        ("no frame", Vec::new(), Vec::new(), false, 2, true),
-        ("one frame", unheard_frame(), Vec::new(), false, 3, true),
-        (
-            "always new ones",
-            Vec::new(),
-            unheard_frame(),
-            false,
-            3,
-            false,
-        ),
-        (
-            "with a yes for the site",
-            Vec::new(),
-            unheard_frame(),
-            true,
-            2,
-            true,
-        ),
+    // The first picture is always too heavy, so the first try takes two and each further
+    // one takes one. A page that is still loading its advertisements adds frames during
+    // two tries in a row, and it gets its picture with the third. One that goes on beyond
+    // that is refused.
+    for (case, new_frames_until, permitted, pictures, shown) in [
+        ("no new frame", 0, false, 2, true),
+        ("during the first try", 1, false, 3, true),
+        ("during the first two tries", 3, false, 4, true),
+        ("always", usize::MAX, false, 4, false),
+        ("always, with a yes for the site", usize::MAX, true, 2, true),
     ] {
         let mut fixture = Fixture::new();
         if permitted {
@@ -516,8 +509,7 @@ async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
         let route = opened(&mut fixture, session).await;
         let commands = Arc::default();
         let pipe = Pipe {
-            during_first_picture: once,
-            during_every_picture: always,
+            new_frames_until,
             commands: Arc::clone(&commands),
             ..Pipe::default()
         };
