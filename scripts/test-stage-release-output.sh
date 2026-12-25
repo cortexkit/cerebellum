@@ -8,7 +8,7 @@ trap 'fail_closed_exit rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/repo/scripts/lib" "$scratch/repo/scripts/release" "$scratch/repo/target/release" \
   "$scratch/home" "$scratch/bin" "$scratch/earlier/release" "$scratch/data"
 cd "$scratch/repo"
-cp "$here/stage.sh" scripts/
+cp "$here/stage.sh" "$here/build-for-stage.sh" scripts/
 cp "$here/lib/fail-closed-exit.sh" "$here/lib/format-floor-gate.sh" scripts/lib/
 cp "$here/release/clean-env.sh" scripts/release/
 cat > "$scratch/bin/ambient-format-versions" <<'EOF'
@@ -139,4 +139,24 @@ if [[ $status != 42 || ${#staged[@]} != 1 || $(<"${staged[0]}") != *'prebuilt ck
   exit 1
 fi
 echo 'Stage prebuilt: takes the build of its own commit only, and compiles nothing'
+
+# With core.worktree, Git looks at a clean copy and not at the folder that is built.
+git checkout-index --all --prefix="$scratch/elsewhere/"
+git config core.worktree "$scratch/elsewhere"
+printf 'new\n' > new-file
+[[ -z $(git status --porcelain) ]] || { echo 'this fixture does not hide the new file' >&2; exit 1; }
+rm -rf "$scratch/home/ck-stage"
+output=$(stage 2>&1) && status=0 || status=$?
+if [[ $status != 1 || $output != *'REFUSING TO STAGE: the tree has uncommitted changes.'*'?? new-file'* ||
+      -e $scratch/home/ck-stage ]]; then
+  printf 'stage missed a new file that core.worktree hides (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+mkdir "$scratch/built"
+output=$(PATH="$scratch/bin:$PATH" bash scripts/build-for-stage.sh "$scratch/built" 2>&1) && status=0 || status=$?
+if [[ $status != 1 || $output != *'REFUSING TO BUILD: the tree has uncommitted changes.'* ]]; then
+  printf 'build-for-stage missed a new file that core.worktree hides (exit %s):\n%s\n' "$status" "$output" >&2
+  exit 1
+fi
+echo 'Stage clean tree: a new file is seen although core.worktree hides it'
 finished=1

@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "WebAssembly sandbox for installable abilities"
+# Cargo would run a new build.rs here by itself, so this crate says it has none.
+build = false
 
 [dependencies]
 wasmi = { version = "=2.0.5", default-features = false, features = ["auto-dispatch", "std", "validate"] }

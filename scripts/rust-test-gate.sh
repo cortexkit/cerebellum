@@ -281,6 +281,7 @@ start_parallel_phase "peer signing tool choice" bash scripts/release/peer-signin
 start_parallel_phase "release key list fetch" bash scripts/release/fetch-key-list.test.sh
 start_parallel_phase "release programs unchanged before signing" bash scripts/release/program-hashes.test.sh
 start_parallel_phase "macOS apps in release ZIPs" bash scripts/release/check-macos-app.test.sh
+start_parallel_phase "programs in macOS apps are the built ones" bash scripts/release/compare-app-program.test.sh
 start_parallel_phase "release workflow steps pinned to full commits" \
   bash -c 'python3 scripts/release/check-workflow-pins.test.py && python3 scripts/release/check-workflow-pins.py'
 start_parallel_phase "Windows test list names existing tests" \

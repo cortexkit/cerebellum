@@ -5,6 +5,8 @@ edition = "2021"
 license = "MIT"
 publish = false
 description = "The macOS computer-plane platform surface for ck-cerebellum."
+# Cargo would run a new build.rs here by itself, so this crate says it has none.
+build = false
 
 [lib]
 name = "cerebellum_computer"

@@ -169,9 +169,17 @@ fn every_listed_input_exists() {
     for path in readers_review_paths::WORKSPACE_CRATES {
         assert!(root.join(path).join("Cargo.toml").is_file(), "{path}");
         assert!(root.join(path).join("src").is_dir(), "{path}");
+        // Cargo runs a new build.rs by itself unless the manifest forbids it.
+        let manifest = std::fs::read_to_string(root.join(path).join("Cargo.toml")).unwrap();
+        assert!(
+            root.join(path).join("build.rs").is_file()
+                || manifest.lines().any(|line| line == "build = false"),
+            "{path} has no build.rs, so its Cargo.toml must say build = false"
+        );
     }
     for path in [
         ".github/required-checks.txt",
+        ".github/workflows/release-publish.yml",
         ".github/workflows/release.yml",
         ".github/workflows/tests.yml",
         "Cargo.toml",

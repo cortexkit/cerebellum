@@ -5,7 +5,9 @@
 #   program-hashes.sh check DIR RECORDED  Print "unchanged" if DIR still matches.
 #
 # Steps written elsewhere run between building, signing and packing. Without this
-# check, a changed step could replace a program and have it signed or released.
+# check, a changed step could replace a program in DIR and have it signed or
+# released. It looks at the files in DIR only, never into an app or a ZIP: the
+# program inside each macOS app is compared by compare-app-program.sh.
 set -euo pipefail
 
 mode=${1:?usage: program-hashes.sh record DIR | check DIR RECORDED}

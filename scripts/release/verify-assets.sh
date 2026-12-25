@@ -16,6 +16,34 @@ case ${1:-} in
     cp -- "$page" "$assets_dir/$module_page"
     (cd "$assets_dir" && shasum -a 256 "$module_page" > "$module_page.sha256")
     exit ;;
+  --checked-zips)
+    # Compare the ZIPs with the hashes that the build jobs wrote as outputs when they
+    # checked them. Each further argument is the outputs of one job as JSON: a
+    # platform's name, and lines like those of shasum for its ZIPs. A skipped job has
+    # no outputs, and a platform that didn't run has an empty one.
+    assets_dir=${2:?missing asset directory}
+    shift 2
+    if ! expected=$(printf '%s\n' "$@" | jq -rs '.[] | (. // {}) | to_entries[] | .key as $platform |
+      .value | split("\n")[] | select(. != "") |
+      if test("^[0-9a-f]{64}  [a-z-]+-" + $platform + "[.]zip$") then . else error("not a checked ZIP of \($platform): \(.)") end' |
+      LC_ALL=C sort); then
+      echo 'The hashes of the checked ZIPs are unreadable.' >&2
+      exit 1
+    fi
+    cd "$assets_dir"
+    shopt -s nullglob dotglob
+    zips=(*.zip)
+    if [[ -z "$expected" || ${#zips[@]} == 0 ]]; then
+      echo 'No ZIPs, or no hashes of checked ZIPs to compare them with.' >&2
+      exit 1
+    fi
+    actual=$(shasum -a 256 -- "${zips[@]}" | LC_ALL=C sort)
+    if [[ "$actual" != "$expected" ]]; then
+      printf 'The ZIPs are not the ones that were checked.\nChecked:\n%s\nHere:\n%s\n' "$expected" "$actual" >&2
+      exit 1
+    fi
+    printf 'The ZIPs are the ones that were checked: %s\n' "${#zips[@]}"
+    exit ;;
   --tag-revision)
     tag=${2:?missing release tag}
     repo=${GITHUB_REPOSITORY:?missing GitHub repository}

@@ -18,7 +18,8 @@ if [ "$#" -ne 1 ] || [[ "$out" != /* ]] || [ ! -d "$out" ] || [ -n "$(ls -A "$ou
   echo "usage: $0 <absolute path of an empty directory>" >&2
   exit 2
 fi
-if [ -n "$(git status --porcelain --untracked-files=all --ignore-submodules=none)" ]; then
+worktree_status="$(checkout_git status --porcelain --untracked-files=all --ignore-submodules=none)"
+if [ -n "$worktree_status" ]; then
   echo "REFUSING TO BUILD: the tree has uncommitted changes." >&2
   exit 1
 fi
@@ -41,5 +42,5 @@ done
 
 printf '%s\n' "$driver" > "$out/review-copy-driver"
 # Last, so that a directory from a build that ended early has no commit.
-git rev-parse HEAD > "$out/commit"
+checkout_git rev-parse HEAD > "$out/commit"
 echo "==> built $(cat "$out/commit") for stage.sh in $out"
