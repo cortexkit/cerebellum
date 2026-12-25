@@ -34,6 +34,12 @@ pub(crate) const ABILITY: &str = "apple-mail";
 /// from follows, in lower case.
 pub(crate) const ACCOUNT_PREFIX: &str = "apple-mail:";
 
+/// Whether this is the key of a permission to send emails.
+pub(crate) fn is_about_mail(row_key: &str) -> bool {
+    // A key separates its parts with `|`, and writes one inside a part differently.
+    row_key.contains(&format!("|connection:{ACCOUNT_PREFIX}"))
+}
+
 /// The one action of Apple Mail that records can allow or refuse.
 pub(crate) const SEND: &str = "send";
 
@@ -325,6 +331,12 @@ impl SharedRules {
             allows,
             denies: state.shared.listed_denies.clone(),
         }
+    }
+
+    /// The emails that this permission let go and that are still being handed to
+    /// Mail.
+    pub(crate) fn sends_under(&self, id: &str) -> Drain {
+        self.handoffs.for_allow(id)
     }
 
     /// The permissions that count or pause, without those that are gone.

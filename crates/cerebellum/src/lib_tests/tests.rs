@@ -4229,7 +4229,9 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // operations.
         assert_eq!(
             fields.remove("role_declarations"),
-            Some(json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}}))
+            Some(json!({"fleet-guard/v1": {"kinds": [
+                "fleet-grant/v1", "fleet-revoke/v1", "fleet-deny/v1", "fleet-deny-lift/v1"
+            ]}}))
         );
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
@@ -4778,7 +4780,9 @@ fn hello_manifest_declares_one_role_and_no_other_map_an_older_daemon_does_not_kn
         assert!(keys.iter().any(|key| *key == "provides"), "{keys:?}");
         assert_eq!(
             manifest["role_declarations"],
-            json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}})
+            json!({"fleet-guard/v1": {"kinds": [
+                "fleet-grant/v1", "fleet-revoke/v1", "fleet-deny/v1", "fleet-deny-lift/v1"
+            ]}})
         );
         assert!(
             !keys.iter().any(|key| *key == "operation_payload"),

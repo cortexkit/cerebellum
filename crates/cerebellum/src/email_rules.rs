@@ -317,6 +317,24 @@ impl Store {
         Self::new(Storage::at(path, floor))
     }
 
+    /// The same store once more, for a second owner in a test.
+    #[cfg(test)]
+    pub(crate) fn same(&self) -> Self {
+        let storage = match &self.storage {
+            Storage::Memory => Storage::Memory,
+            Storage::Unavailable => Storage::Unavailable,
+            Storage::Filesystem { path, floor, .. } => Storage::at(path.clone(), floor.clone()),
+        };
+        Self {
+            storage,
+            state: std::sync::Arc::clone(&self.state),
+            handoffs: std::sync::Arc::clone(&self.handoffs),
+            leftovers: std::sync::Arc::clone(&self.leftovers),
+            replies: std::sync::Arc::clone(&self.replies),
+            restarts: std::sync::Arc::clone(&self.restarts),
+        }
+    }
+
     /// The rules as they are stored. This doesn't say what is allowed: a rule can
     /// belong to an agent that no longer exists.
     pub(crate) async fn list(&self, agent: Option<&str>) -> Result<Vec<Rule>, Error> {

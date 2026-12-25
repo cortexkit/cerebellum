@@ -613,3 +613,25 @@ async fn an_automation_cannot_reply() {
     assert_eq!(rig.fake.steps(), []);
     assert_eq!(rig.f.service.opens(), 0, "no card");
 }
+
+#[tokio::test]
+async fn a_shared_allow_still_shows_the_card_and_a_shared_no_refuses_without_one() {
+    use crate::fleet_permissions::tests::signed_mail::{one, sending, Phone};
+    let rig = Replies::new();
+    let phone = Phone::paired_with(&rig.f.planes.management).await;
+    let from = "from@example.net";
+    phone.allow(1, vec![sending(AGENT, from, "anyone")]).await;
+    let declined = rig.shown().await.answer("deny").await;
+    assert_eq!(declined, json!({"outcome": "declined"}));
+    rig.assert_nothing_made();
+
+    for to in ["exact:writer+x@example.com", "domain:example.com"] {
+        let rig = Replies::new();
+        let phone = Phone::paired_with(&rig.f.planes.management).await;
+        phone
+            .deliver(&phone.no(9, one(AGENT), Some(to)).sign())
+            .await;
+        assert_eq!(rig.refused().await, json!({"outcome": "blocked_by_rule"}));
+        rig.assert_nothing_made();
+    }
+}

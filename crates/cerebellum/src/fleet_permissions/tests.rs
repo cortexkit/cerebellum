@@ -3,10 +3,13 @@
 
 mod durable;
 mod key_book;
+mod mail;
+mod mail_page;
 mod operations;
 mod outbox;
 mod records;
 mod removal;
+pub(crate) mod signed_mail;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -39,7 +42,7 @@ pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
 pub(super) const CEDAR: &str = "agent-cedar";
 pub(super) const EXAMPLE: &str = "domain:example.com";
 
-pub(super) fn id(number: u64) -> String {
+pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")
 }
 
@@ -164,6 +167,10 @@ fn by_device(record: &Record, key: &SigningKey, payload: Option<&[u8]>) -> Vec<u
 
 /// "On all computers", signed by the phone.
 pub(super) fn removal(number: u64, grant: u64) -> Vec<u8> {
+    removal_at(number, grant, NOW)
+}
+
+fn removal_at(number: u64, grant: u64, issued_at_ms: u64) -> Vec<u8> {
     let record = Record::Revoke(Revoke {
         id: id(number),
         fleet_id: FLEET.into(),
@@ -174,7 +181,7 @@ pub(super) fn removal(number: u64, grant: u64) -> Vec<u8> {
             row_key: None,
             action_id: None,
         }],
-        issued_at_ms: NOW,
+        issued_at_ms,
     });
     by_device(&record, &phone(), None)
 }
@@ -205,6 +212,14 @@ pub(super) struct Devices {
 }
 
 impl Devices {
+    fn new() -> Self {
+        Self {
+            book: Mutex::new(Some(book())),
+            takes: AtomicBool::new(true),
+            calls: Mutex::default(),
+        }
+    }
+
     pub(super) fn calls_of(&self, method: &str) -> Vec<Value> {
         let calls = self.calls.lock().unwrap();
         let mine = calls.iter().filter(|(name, _)| *name == method);
@@ -297,17 +312,13 @@ impl Desk {
         let module = scratch.path().join("cortexkit").join("cerebellum");
         cerebellum_core::private_fs::create_dir_all(&module.join("journal")).unwrap();
         let clock = Arc::new(ManualWallClock::at(NOW));
-        let devices = Arc::new(Devices {
-            book: Mutex::new(Some(book())),
-            takes: AtomicBool::new(true),
-            calls: Mutex::default(),
-        });
+        let devices = Arc::new(Devices::new());
         let ended = EndedAgents::default();
         let time_machine = Arc::new(TimeMachine {
             leaves_out: AtomicBool::new(true),
             asked: AtomicUsize::new(0),
         });
-        let (grants, rules) = start(&module, &clock, &devices, &ended, &time_machine);
+        let (grants, rules) = start(&module, &clock, &devices, &ended, &time_machine, || {});
         Self {
             _scratch: scratch,
             module,
@@ -329,13 +340,22 @@ impl Desk {
 
     /// The module ends and starts again on the same files.
     pub(super) fn restart(&mut self) {
+        self.reopen(|_| Box::new(|| {}));
+    }
+
+    /// The same, but `between` happens after the file was read and before the
+    /// records are looked at. What it returns runs once the module has started.
+    pub(super) fn reopen(&mut self, between: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
+        let mut after: Box<dyn FnOnce()> = Box::new(|| {});
         (self.grants, self.rules) = start(
             &self.module,
             &self.clock,
             &self.devices,
             &self.ended,
             &self.time_machine,
+            || after = between(&self.file()),
         );
+        after();
     }
 
     pub(super) async fn deliver(&self, container: &[u8]) -> Result<Value, Problem> {
@@ -354,6 +374,10 @@ impl Desk {
 
     pub(super) fn local_file(&self) -> PathBuf {
         self.module.join("journal").join("agent-grants.json")
+    }
+
+    pub(super) fn rules_file(&self) -> PathBuf {
+        self.module.join("journal").join(crate::email_rules::FILE)
     }
 
     pub(super) fn mark(&self) -> PathBuf {
@@ -383,19 +407,19 @@ fn start(
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
+    between: impl FnOnce(),
 ) -> (Arc<AgentGrants>, Arc<EmailRules>) {
     let rules = EmailRules::isolated_disk(module.join("journal").join(crate::email_rules::FILE))
         .with_ended_agents(ended.clone());
     let storage =
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
+    let fleet = Fleet::open(module, Some(Box::new(Tool(time_machine.clone()))));
+    between();
     let grants = AgentGrants::open_filesystem(storage, Some("machine".into()))
         .with_clock(clock.clone())
         .with_ended_agents(ended.clone())
-        .with_fleet(
-            Fleet::open(module, Some(Box::new(Tool(time_machine.clone())))),
-            &rules,
-        );
+        .with_fleet(fleet, &rules);
     grants.fleet.set_carrier(Arc::new(Line(devices.clone())));
     (Arc::new(grants), Arc::new(rules))
 }

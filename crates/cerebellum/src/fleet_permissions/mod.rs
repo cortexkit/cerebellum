@@ -54,7 +54,7 @@ mod removal;
 mod rules;
 mod store;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(not(test))]
@@ -74,7 +74,7 @@ use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
 use crate::email_rules::shared::{Publisher, Shared, SharedRules};
 use crate::email_rules::Store as EmailRules;
-use crate::mail_handoffs::Drain;
+use crate::mail_handoffs::Settlement;
 use carrier::{Book, Carrier, Group};
 use rules::Known;
 use store::{Computer, Place, RequestedRemoval, Saved};
@@ -330,8 +330,6 @@ struct Stepped<T> {
     reply: T,
     /// The ids of website rows that are gone but still in use.
     stopped: Vec<String>,
-    /// The emails that are being handed to Mail, although they would be refused now.
-    sends: Drain,
 }
 
 impl Work<'_> {
@@ -490,7 +488,6 @@ impl AgentGrants {
         Ok(Stepped {
             reply: reply?,
             stopped,
-            sends: mail.withdrawn_sends(),
         })
     }
 
@@ -574,6 +571,14 @@ impl AgentGrants {
                 records.mark = place.save_mark(next).is_ok().then(|| next.clone());
             }
         }
+    }
+
+    /// Wait for the emails that were handed to Mail before a removal or a "Don't
+    /// allow" stopped them. `false` when Mail may still send one of them: then
+    /// nobody may be told yet that it can't happen any more.
+    async fn withdrawn_sends_ended(&self) -> bool {
+        let sends = self.fleet.mail().lock().await.withdrawn_sends();
+        sends.wait().await == Settlement::Settled
     }
 
     /// Look at every record again after a Fonso was deleted. Its records are then

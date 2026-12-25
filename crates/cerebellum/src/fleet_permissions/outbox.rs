@@ -13,7 +13,6 @@ use serde_json::{json, Value};
 
 use super::{carrier, Keys, Problem};
 use crate::agent_grants::AgentGrants;
-use crate::mail_handoffs::Settlement;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10 * 60);
@@ -111,10 +110,7 @@ impl AgentGrants {
         // Mail.
         let confirms =
             |answer: &Answer| matches!(answer.state, AnswerState::Applied | AnswerState::Removed);
-        let settled = !todo.answers.iter().any(confirms) || {
-            let sends = self.fleet.mail().lock().await.withdrawn_sends();
-            sends.wait().await == Settlement::Settled
-        };
+        let settled = !todo.answers.iter().any(confirms) || self.withdrawn_sends_ended().await;
         let mut taken = Vec::new();
         for answer in todo.answers {
             if (settled || !confirms(&answer)) && self.report(&answer).await {

@@ -12,7 +12,7 @@ use crate::{AcceptedBindFacts, Planes};
 const SITE: &str = "https://www.example.com";
 
 /// As `control.rs` keeps a route after its bind.
-fn route(module: &str) -> AcceptedBindFacts {
+pub(super) fn route(module: &str) -> AcceptedBindFacts {
     let mut facts = AcceptedBindFacts::from_bind(
         &BindIdentity::new("callosum-fleet", "callosum-fleet-guard"),
         Some(Principal::Reserved {
@@ -28,18 +28,16 @@ fn route(module: &str) -> AcceptedBindFacts {
     facts
 }
 
-fn planes(desk: &Desk) -> Planes {
+pub(super) fn planes(desk: &Desk) -> Planes {
     let mut planes = Planes::new(Arc::new(crate::HealthState::default()));
-    planes.management = Arc::new(
-        crate::management::ManagementPlane::new(Arc::new(
-            crate::management::PlatformResolver::new(),
-        ))
-        .with_agent_grants(desk.grants.clone()),
-    );
+    let resolver = Arc::new(crate::management::PlatformResolver::new());
+    let mut management = crate::management::ManagementPlane::new(resolver);
+    management.email_rules = desk.rules.same();
+    planes.management = Arc::new(management.with_agent_grants(desk.grants.clone()));
     planes
 }
 
-async fn call(
+pub(super) async fn call(
     planes: &Planes,
     facts: AcceptedBindFacts,
     method: &str,

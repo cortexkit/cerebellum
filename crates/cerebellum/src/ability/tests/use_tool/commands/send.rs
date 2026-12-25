@@ -16,6 +16,7 @@ mod order;
 mod races;
 mod restart;
 mod review;
+mod shared;
 mod text;
 
 const SEND: &str = r#"{"from":"From@example.net","to":["test@example.com","other@example.com"],"subject":"private-message-marker","body":"private-body-marker\n日本語\n"}"#;

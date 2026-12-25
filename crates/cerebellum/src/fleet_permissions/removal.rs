@@ -12,6 +12,7 @@ use super::store::RequestedRemoval;
 use super::{random, Keys, Problem, Work};
 use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::AgentGrants;
+use crate::email_rules::shared::is_about_mail;
 use crate::mail_handoffs::Settlement;
 
 /// The most rows that one removal record can name.
@@ -94,7 +95,11 @@ impl AgentGrants {
         let records = allows
             .filter(|allow| allow.id == id)
             .map(|allow| allow.record);
-        self.remove_records_here(records.collect()).await
+        let removed = self.remove_records_here(records.collect()).await?;
+        if mail.sends_under(id).wait().await == Settlement::Unsettled {
+            return Err(Problem::SendOutstanding);
+        }
+        Ok(removed)
     }
 
     async fn remove_records_here(&self, records: Vec<RecordOf>) -> Result<Removed, Problem> {
@@ -116,9 +121,6 @@ impl AgentGrants {
         });
         let done = step.await?;
         self.fleet.work.notify_one();
-        if done.sends.wait().await == Settlement::Unsettled {
-            return Err(Problem::SendOutstanding);
-        }
         Ok(Removed {
             count: records.len(),
             stopping: !done.stopped.is_empty(),
@@ -197,7 +199,7 @@ impl AgentGrants {
         match step.await {
             Ok(done) => {
                 self.fleet.work.notify_one();
-                if done.sends.wait().await == Settlement::Unsettled {
+                if is_about_mail(request.row_key) && !self.withdrawn_sends_ended().await {
                     return Err(Problem::SendOutstanding);
                 }
                 let (removed, record) = done.reply;

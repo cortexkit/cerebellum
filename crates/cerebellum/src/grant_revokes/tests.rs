@@ -1042,3 +1042,25 @@ async fn completing_first_drain_unblocks_the_waiter_and_keeps_grants_available()
     assert!(store.authorize(&holder, GrantDemand::Takeover).is_some());
     reader.abort();
 }
+
+/// Take one removal through the feed until it's confirmed, and return what was
+/// confirmed. `fleet` asks for a removal on all computers.
+pub(crate) async fn confirmed(planes: &Planes, grant_id: &str, fleet: Option<Value>) -> Value {
+    let mut event = json!({
+        "revoke_id": format!("rvk_{}", fleet.is_some()),
+        "module": "cerebellum",
+        "grant_id": grant_id,
+        "requested_at_ms": 1_900_000_000_000_u64,
+    });
+    if let Some(fleet) = fleet {
+        event["fleet"] = fleet;
+    }
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(event.to_string().into_bytes());
+    read_one(&mut bus.clone(), planes, &Gauges::default())
+        .await
+        .unwrap();
+    let mut state = bus.0.lock().unwrap();
+    assert_eq!(state.calls, ["publish", "published", "ack"]);
+    state.confirms.remove(0)
+}

@@ -102,7 +102,7 @@ async fn revoke_allow_from_feed(f: &Fixture, allow: &str) {
     assert_eq!(confirmation["outcome"], "revoked");
 }
 
-async fn poll_once<T>(mut future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+pub(super) async fn poll_once<T>(mut future: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
@@ -166,7 +166,7 @@ async fn wait_for_access_change(f: &Fixture) -> Vec<Value> {
     .expect("the notice was never published")
 }
 
-async fn start_command(f: &Fixture, action: &str) -> mpsc::Receiver<Frame> {
+pub(super) async fn start_command(f: &Fixture, action: &str) -> mpsc::Receiver<Frame> {
     let (writer, outgoing) = mpsc::channel(8);
     let frame = raw(CHANNEL, 7, command(action, SEND, "", Some("mail-issue")));
     crate::handle_frame_for_test(frame, &writer, &f.planes)

@@ -32,7 +32,7 @@ fn local(agent: &str, subject: GrantSubject) -> AgentGrant {
 }
 
 /// Make every save of the file fail, and return how to undo it.
-fn block(path: &Path) -> impl FnOnce() {
+pub(super) fn block(path: &Path) -> impl FnOnce() {
     let aside = path.with_extension("aside");
     let had = path.exists();
     if had {
@@ -330,7 +330,9 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
         ),
         (
             "a newer state",
-            changed(|file| file["state"]["format"] = json!(2)),
+            changed(|file| {
+                file["state"]["format"] = json!(cortexkit_fleet_guard::STATE_FORMAT + 1);
+            }),
             "Update",
         ),
     ] {
