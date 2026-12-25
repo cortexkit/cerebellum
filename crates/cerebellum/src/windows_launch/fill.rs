@@ -534,6 +534,115 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
     assert_eq!(closed["outcome"], "closed", "{closed}");
 }
 
+/// Chrome keeps a page that the tab leaves, and going back shows that same page again
+/// with what its fields held, instead of loading it. It is expected to do so here: the
+/// page allows storing, uses nothing that rules this out, and the tab goes to another page
+/// of its site and back within seconds. The page has the loader it had before, and that is
+/// how it is recognized. If Chrome loaded the page anew instead, its fields would be empty
+/// and reading it would be allowed, and this test fails to say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    let vault = Arc::new(Vault::default());
+    vault.approved.store(true, Ordering::SeqCst);
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(vault)),
+    );
+    let pin = schema_pin();
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let open = |path: &str| {
+        json!({
+            "url": format!("{ORIGIN}/{path}"), "wait": "settle",
+            "intent": "open a page of the synthetic login fixture",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        })
+    };
+    assert_ok(&call(&mut fixture, &pin, "navigate", open("fill-kept")).await);
+    let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
+    let fields = json!({
+        "snapshot_id": snapshot["snapshot_id"],
+        "username_ref": element_ref(&snapshot, "textbox", "Formless username"),
+        "password_ref": element_ref(&snapshot, "textbox", "Formless password"),
+        "secret": LOGIN,
+    });
+    assert_ok(&call(&mut fixture, &pin, "fill_login", fields).await);
+
+    assert_ok(&call(&mut fixture, &pin, "navigate", open("away")).await);
+    let away = call(&mut fixture, &pin, "snapshot", json!({})).await;
+    assert_ok(&away);
+    // The reply to this click can already be a refusal to read the page that came back.
+    let clicked = call(
+        &mut fixture,
+        &pin,
+        "click",
+        json!({
+            "ref": element_ref(&away, "button", "Go back"),
+            "snapshot_id": away["snapshot_id"],
+            "intent": "go back to the filled page",
+            "severity": {"tier":2, "credential":false, "financial":false},
+        }),
+    )
+    .await;
+
+    let end = tokio::time::Instant::now() + Duration::from_secs(10);
+    let read = loop {
+        let read = call(&mut fixture, &pin, "snapshot", json!({})).await;
+        // The page in between stays readable until Chrome has gone back.
+        let in_between = read["state_text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Fixture page in between"));
+        if !in_between || tokio::time::Instant::now() >= end {
+            break read;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        read["detail"]["reason_code"], "filled_login_expired",
+        "Chrome loaded the page anew, or the filled page was read: {read}, after {clicked}"
+    );
+    let picture = call(&mut fixture, &pin, "screenshot", json!({})).await;
+    assert_eq!(
+        picture["detail"]["reason_code"], "filled_login_expired",
+        "{picture}"
+    );
+
+    // Opened anew, the page has empty fields and can be read again.
+    assert_ok(&call(&mut fixture, &pin, "navigate", open("fill-kept")).await);
+    inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
+    let picture = call(&mut fixture, &pin, "screenshot", json!({})).await;
+    assert_ok(&picture);
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
 fn assert_approval_requests(vault: &Vault, cingulate: &ScriptedConsent) {
     let requests = vault.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);

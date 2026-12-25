@@ -55,6 +55,9 @@ const SCREEN_CHANGED: &str = "The page or the view changed after the image you u
 
 const FIELD_NOT_READY: &str = "The field didn't get or keep the keyboard focus, so the text wasn't confirmed. Take a snapshot to see what the field holds before you type again.";
 
+/// Said in a text read too, which leaves such a page out instead of refusing.
+pub(crate) const EMBEDDED_LOCAL_PAGE: &str = "This page shows content from the person's own network, so it needs their approval for this site.";
+
 /// Reason and outcome codes with the text for each. Keep one code once, in the
 /// group it belongs to.
 #[rustfmt::skip]
@@ -168,6 +171,7 @@ const TEXTS: &[(&str, &str)] = &[
 
     // Permission from the person.
     ("no_grant", "The person hasn't approved this action on this site. Call open_grant for the site, then call again."),
+    ("embedded_local_page", "This page shows content from the person's own network, so it needs their approval for this site. Call open_grant for the site, then call again."),
     ("authorization_denied", "The person's permissions don't cover this call. Don't repeat it unchanged. For a web page, call open_grant for its site. Otherwise tell the person what you need."),
     ("consent_declined", "The person said no. Don't ask again and don't look for a way around it. Tell them what you wanted to do, and go on only if they change their mind."),
     ("consent_unavailable", "The person couldn't be asked, or didn't answer, so nothing was done. Tell them what you need. Call again only when they're available."),

@@ -197,6 +197,7 @@ pub(crate) mod website_subject {
     const OFFER: &str = ":website_access_v1=";
     const CHROME_DEMAND: &str = ":chrome_demand_v1=";
     const DEVICE_CHECK: &str = ":require_presence=true";
+    const LOCAL_PAGE: &str = ":embedded_local_page=true";
     /// Separates the per-choice scope digests from every other SHA-256 use.
     const CHOICE_SCOPE_CONTEXT: &[u8] = b"cerebellum website_access_v1 choice_scope\0";
 
@@ -295,6 +296,16 @@ pub(crate) mod website_subject {
         ))
     }
 
+    /// Mark a frozen subject whose card says that the page shows one of the person's own
+    /// network. A yes to a card that doesn't say so must not answer a request that
+    /// needs it said, so the two never share a card. The device suffix comes after it.
+    pub(crate) fn with_local_page(mut subject: String, shown: bool) -> String {
+        if shown {
+            subject.push_str(LOCAL_PAGE);
+        }
+        subject
+    }
+
     /// Read terms for a selected option. `retained_site` is the frozen site
     /// terms from the raised card or the agent browser's pending record, not
     /// the waiting call's demand. The caller still binds the card to its holder
@@ -372,6 +383,7 @@ pub(crate) mod website_subject {
             }
             return Err(InvalidFrozenWebsiteOffer);
         };
+        let payload = payload.strip_suffix(LOCAL_PAGE).unwrap_or(payload);
 
         let frozen: FrozenOffer =
             serde_json::from_str(payload).map_err(|_| InvalidFrozenWebsiteOffer)?;

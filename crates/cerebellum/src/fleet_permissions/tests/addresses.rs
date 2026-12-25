@@ -3,7 +3,7 @@
 
 use super::operations::planes;
 use super::*;
-use crate::agent_grants::{AgentGrant, BrowserTarget, GrantSubject};
+use crate::agent_grants::{AgentGrant, BrowserTarget, GrantSubject, RefusedAddress};
 use crate::authorization::{
     with_standing_caller, Action as BrowserAction, AuthorizationError, AuthorizationRequest,
     GrantStore, Severity, StandingCaller, COMPOSE, MUTATE_DURABLE, OBSERVE,
@@ -130,6 +130,22 @@ async fn a_read_under_a_shared_permission_leaves_embedded_private_pages_out() {
         })
         .await;
     }
+}
+
+/// "Eligible public sites" names no page of the local network.
+#[tokio::test]
+async fn a_read_under_eligible_public_sites_leaves_embedded_private_pages_out() {
+    let desk = Desk::new();
+    answered_here(&desk, GrantSubject::AllSites, WebsiteAccessOffer::Edit);
+    let store = GrantStore::default().with_agent_grants(desk.grants.clone());
+    as_cedar(|| {
+        let read_page = || store.authorize_document(read(), PAGE, true).unwrap();
+        assert!(read_page().reads_public_frames_only());
+        let page = GrantSubject::Origin(PAGE.into());
+        answered_here(&desk, page, WebsiteAccessOffer::Browse);
+        assert!(!read_page().reads_public_frames_only());
+    })
+    .await;
 }
 
 /// What an explicit request for this site is answered with.
@@ -274,9 +290,13 @@ fn only_the_newest_refusals_about_an_address_are_kept() {
     let refusals = &grants.address_refusals;
     let conversation = |number: u32| format!("conversation {number}");
     for number in 0..300 {
-        refusals.note((&cedar, &conversation(number)), PAGE);
+        let address = RefusedAddress::Page;
+        refusals.note((&cedar, &conversation(number)), PAGE, address);
     }
-    let known = |number| refusals.contains((&cedar, &conversation(number)), PAGE);
+    let known = |number| {
+        let refused = refusals.get((&cedar, &conversation(number)), PAGE);
+        refused.is_some()
+    };
     assert!(!known(0) && !known(43));
     assert!(known(44) && known(299));
 }

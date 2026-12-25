@@ -35,12 +35,37 @@ pub fn registrable_domain_listed(host: &str) -> Option<String> {
     registrable_domain_matching(host, true)
 }
 
+/// Whether an explicit rule of the list matches the host. That's also true for a host that
+/// is a public suffix itself and so has no registrable domain.
+pub(crate) fn has_listed_suffix(host: &str) -> bool {
+    matching(host).is_some_and(|found| found.listed)
+}
+
 fn registrable_domain_matching(host: &str, require_listed: bool) -> Option<String> {
+    let Match {
+        labels,
+        suffix_len,
+        listed,
+    } = matching(host)?;
+    ((!require_listed || listed) && labels.len() > suffix_len)
+        .then(|| labels[labels.len() - suffix_len - 1..].join("."))
+}
+
+struct Match {
+    labels: Vec<String>,
+    /// How many of the last labels are the public suffix.
+    suffix_len: usize,
+    /// Whether a rule of the list says so, or only the default for every other name.
+    listed: bool,
+}
+
+/// `None` for an invalid ASCII DNS name.
+fn matching(host: &str) -> Option<Match> {
     if host.is_empty() || host.starts_with('.') || !host.is_ascii() {
         return None;
     }
     let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
-    let labels: Vec<_> = host.split('.').collect();
+    let labels: Vec<String> = host.split('.').map(str::to_owned).collect();
     if labels.iter().any(|label| {
         label.is_empty()
             || label.len() > 63
@@ -71,8 +96,11 @@ fn registrable_domain_matching(host: &str, require_listed: bool) -> Option<Strin
             listed = true;
         }
     }
-    ((!require_listed || listed) && labels.len() > suffix_len)
-        .then(|| labels[labels.len() - suffix_len - 1..].join("."))
+    Some(Match {
+        labels,
+        suffix_len,
+        listed,
+    })
 }
 
 #[cfg(test)]

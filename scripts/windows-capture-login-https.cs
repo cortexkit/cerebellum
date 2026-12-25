@@ -98,6 +98,10 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
+    private const string AwayPage = @"<!doctype html>
+<p>Fixture page in between</p>
+<button type=button onclick='history.back()'>Go back</button>";
+
     public static void Run(X509Certificate2 certificate, string ready, string signIn)
     {
         var listener = new TcpListener(IPAddress.Loopback, 443);
@@ -141,6 +145,7 @@ public static class CaptureLoginHttpsFixture
                         }
                         string status = "200 OK";
                         string extra = "";
+                        string cache = "no-store";
                         string body = "";
                         if (request.StartsWith("GET /login ", StringComparison.Ordinal))
                         {
@@ -166,10 +171,18 @@ public static class CaptureLoginHttpsFixture
                             body = FillOwnerPage;
                         else if (request.StartsWith("GET /fill-formless ", StringComparison.Ordinal))
                             body = FormlessPage;
+                        else if (request.StartsWith("GET /fill-kept ", StringComparison.Ordinal))
+                        {
+                            // Chrome may keep only a page that allows storing.
+                            body = FormlessPage;
+                            cache = "no-cache";
+                        }
+                        else if (request.StartsWith("GET /away ", StringComparison.Ordinal))
+                            body = AwayPage;
                         else status = "404 Not Found";
                         byte[] content = Encoding.UTF8.GetBytes(body);
                         byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status +
-                            "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " +
+                            "\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: " + cache + "\r\nConnection: close\r\nContent-Length: " +
                             content.Length + "\r\n" + extra + "\r\n");
                         tls.Write(response, 0, response.Length);
                         tls.Write(content, 0, content.Length);

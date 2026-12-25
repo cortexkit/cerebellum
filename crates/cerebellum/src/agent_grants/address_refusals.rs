@@ -14,6 +14,19 @@ use std::sync::Mutex;
 
 use super::{lock, GrantHolder};
 
+/// Whose address stood in the way. A card says more, and offers less, once an address
+/// is known to be a local one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefusedAddress {
+    /// Nobody knows it to be local: a form's destination that wasn't checked yet, or
+    /// an embedded page without a site of its own, as many advertisements are.
+    NotKnown,
+    /// The page itself has a local address.
+    Page,
+    /// The page embeds one of the local network.
+    EmbeddedPage,
+}
+
 /// The oldest note goes first.
 const MAX_NOTES: usize = 256;
 
@@ -22,6 +35,7 @@ struct Note {
     holder: GrantHolder,
     conversation: String,
     origin: String,
+    address: RefusedAddress,
 }
 
 /// Who asks, and in which conversation.
@@ -38,7 +52,12 @@ pub(crate) struct AddressRefusals(Mutex<VecDeque<Note>>);
 
 impl AddressRefusals {
     /// A row covered everything that was asked for, except at this address.
-    pub(crate) fn note(&self, conversation: Conversation<'_>, origin: &str) {
+    pub(crate) fn note(
+        &self,
+        conversation: Conversation<'_>,
+        origin: &str,
+        address: RefusedAddress,
+    ) {
         let mut notes = lock(&self.0);
         notes.retain(|note| !note.is(conversation, origin));
         if notes.len() == MAX_NOTES {
@@ -48,6 +67,7 @@ impl AddressRefusals {
             holder: conversation.0.clone(),
             conversation: conversation.1.to_owned(),
             origin: origin.to_owned(),
+            address,
         });
     }
 
@@ -56,9 +76,14 @@ impl AddressRefusals {
         lock(&self.0).retain(|note| !note.is(conversation, origin));
     }
 
-    pub(crate) fn contains(&self, conversation: Conversation<'_>, origin: &str) -> bool {
+    pub(crate) fn get(
+        &self,
+        conversation: Conversation<'_>,
+        origin: &str,
+    ) -> Option<RefusedAddress> {
         lock(&self.0)
             .iter()
-            .any(|note| note.is(conversation, origin))
+            .find(|note| note.is(conversation, origin))
+            .map(|note| note.address)
     }
 }

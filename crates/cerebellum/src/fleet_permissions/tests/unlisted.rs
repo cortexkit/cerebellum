@@ -210,6 +210,47 @@ async fn what_is_removed_outside_the_group_never_counts_again() {
     }
 }
 
+/// The person allowed more with a tap, and this computer wants a check. Until then the older
+/// permission counts, so it can be removed as well.
+#[tokio::test]
+async fn a_permission_that_a_waiting_one_would_replace_can_be_removed() {
+    for (outside, by_the_fonso) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("outside {outside}, by the Fonso {by_the_fonso}");
+        let desk = Desk::ready().await;
+        desk.setting.say("tap_and_check");
+        desk.deliver(&permission(1, &[EXAMPLE]).sign())
+            .await
+            .unwrap();
+        let mut more = permission(2, &[EXAMPLE, OTHER]);
+        more.replaces = vec![id(1)];
+        let more = more.sign_with(&tap_key());
+        desk.deliver(&more).await.unwrap();
+        assert!(desk.allows(SITE, COMPOSE), "{case}");
+        if outside {
+            desk.devices.say(|book| book["fleet_id"] = Value::Null);
+            desk.hear().await;
+        }
+        if by_the_fonso {
+            assert_eq!(gives_up(&desk, "example.com").await["outcome"], "revoked");
+        } else {
+            let row = json!({"id": row_id(1, 0)});
+            let reply = ask(&page(&desk, true), REVOKE, row).await.1;
+            assert_eq!(reply, json!({"outcome": "revoked"}), "{case}");
+        }
+        if outside {
+            desk.devices.say(|_| {});
+            desk.hear().await;
+            desk.caught_up().await;
+        }
+        assert!(!desk.allows(SITE, COMPOSE), "{case}");
+        // The waiting one was given before the removal, so it doesn't bring the site back.
+        desk.setting.say("tap");
+        desk.deliver(&more).await.unwrap();
+        assert!(!desk.allows(SITE, COMPOSE), "{case}");
+        assert!(desk.allows(OTHER_SITE, COMPOSE), "{case}");
+    }
+}
+
 /// A permission for emails has the same id form, and only its removal waits for Mail.
 #[tokio::test]
 async fn a_permission_for_emails_is_removed_outside_the_group_as_well() {

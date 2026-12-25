@@ -414,7 +414,7 @@ impl FillRefusal {
             },
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
             Self::Aborted { insertion_attempted: false, .. } => "The login wasn't filled, and nothing was typed into the page. Take a new snapshot before you call fill_login again.",
-            Self::Aborted { insertion_attempted: true, .. } => "The login was only partly filled, and some of it may be on the page, so you can't read the page now. Navigate to it again before you call fill_login again.",
+            Self::Aborted { insertion_attempted: true, .. } => "The login wasn't filled completely, and some of it may be on the page. Pictures of it are refused until you open the page again. Do that before you call fill_login again.",
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
             Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
@@ -482,7 +482,8 @@ impl FillRefusal {
 /// Only main-frame document replacement or context/tab/session closure ends
 /// protection: subframe navigation cannot erase copies in other frames.
 /// At the cap the redaction material is wiped and the window becomes a
-/// quarantine: all reads refuse until document replacement.
+/// quarantine: all reads refuse until document replacement. A page that Chrome
+/// brings back after its window ended gets such a quarantine at once.
 pub(super) struct FillWindow {
     /// The main-frame document the login was filled into.
     document: CommittedDocument,
@@ -531,6 +532,18 @@ impl FillWindow {
             password,
             filled_at: Instant::now(),
             cap,
+        }
+    }
+
+    /// The quarantine for a page that came back with what was filled into it. What its
+    /// fields hold isn't known any more, so nothing could be masked.
+    fn quarantine(document: CommittedDocument) -> Self {
+        Self {
+            document,
+            fields: Vec::new(),
+            password: Arc::default(),
+            filled_at: Instant::now(),
+            cap: Duration::ZERO,
         }
     }
 
@@ -803,6 +816,41 @@ pub(super) fn mask_filled_fields(
     }
 }
 
+impl super::ContextState {
+    /// End the window because its page was replaced, and remember that page.
+    pub(super) fn end_fill_window(&mut self) {
+        if let Some(window) = self.fill_window.take() {
+            self.filled_pages.insert(window.document.loader_id.clone());
+        }
+    }
+
+    /// Bring the window in line with the main document the tab shows now.
+    fn follow_main_document(&mut self, live: &CommittedDocument) {
+        if self
+            .fill_window
+            .as_ref()
+            .is_some_and(|window| window.main_document_replaced(live))
+        {
+            self.end_fill_window();
+        }
+        if self.filled_pages.contains(&live.loader_id) {
+            self.fill_window = Some(FillWindow::quarantine(live.clone()));
+        }
+    }
+
+    /// Refuse a fill into a page whose reads are refused: a new window would show again
+    /// what an earlier fill left there.
+    fn admit_fill(&self, document: &CommittedDocument) -> Result<(), BrowserError> {
+        if self.filled_pages.contains(&document.loader_id) {
+            return Err(BrowserError::FillRefused(FillRefusal::WindowExpired));
+        }
+        if let Some(window) = &self.fill_window {
+            window.with_redactor(|_| ())?;
+        }
+        Ok(())
+    }
+}
+
 impl BrowserPlane {
     /// Install where `browser.fill_login` gets login material; `None` leaves
     /// the capability unserved.
@@ -863,11 +911,8 @@ impl BrowserPlane {
             if context.ended {
                 return Err(BrowserError::NoSession);
             }
-            let Some(window) = context.fill_window.as_ref() else {
-                return Ok((operation, None));
-            };
-            if window.main_document_replaced(live) {
-                context.fill_window = None;
+            context.follow_main_document(live);
+            if context.fill_window.is_none() {
                 return Ok((operation, None));
             }
         }
@@ -1358,9 +1403,7 @@ impl BrowserPlane {
                 .get(&identity.conversation_key)
                 .filter(|context| !context.ended)
                 .ok_or(BrowserError::NoSession)?;
-            if let Some(window) = &context.fill_window {
-                window.with_redactor(|_| ())?;
-            }
+            context.admit_fill(&plan.document)?;
         }
         let (sessions, clock, deadline_ms) =
             self.session_gate.as_ref().ok_or(BrowserError::NoSession)?;
@@ -1425,9 +1468,7 @@ impl BrowserPlane {
                 .get(&identity.conversation_key)
                 .filter(|context| !context.ended)
                 .ok_or(BrowserError::NoSession)?;
-            if let Some(window) = &context.fill_window {
-                window.with_redactor(|_| ())?;
-            }
+            context.admit_fill(&plan.document)?;
         }
         if let Some((sessions, clock, _)) = &self.session_gate {
             if let Some(handoff) =

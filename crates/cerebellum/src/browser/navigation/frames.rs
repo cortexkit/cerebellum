@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser::document_network::frame_site;
 use crate::snapshot_store::FrameDocument;
 
 fn mark_unread_frame(
@@ -288,7 +289,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 &document.session_id,
                 &id,
                 &document.loader_id,
-                &document.origin,
+                &frame_site(&document.origin, &document.url),
             )
         };
         if let Some(index) = documents.iter().position(|d| d.frame_id == id) {

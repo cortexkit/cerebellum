@@ -1,7 +1,23 @@
 use super::{NavigationDriveError, OperationGuard};
 use crate::browser::{navigation::BrowserImageFrame, screenshot_frame::CaptureRegion};
+use crate::snapshot_store::FrameDocument;
 
 impl OperationGuard {
+    pub(crate) fn frame_documents(
+        &mut self,
+        context: &str,
+        deadline: u64,
+    ) -> Result<Vec<FrameDocument>, NavigationDriveError> {
+        self.drive(
+            |error| error,
+            |process| process.frame_documents(context, deadline),
+        )
+    }
+
+    pub(crate) fn local_frames_seen(&mut self) -> Result<u64, NavigationDriveError> {
+        self.drive(|error| error, |process| process.local_frames_seen())
+    }
+
     pub(crate) fn settle_read(
         &mut self,
         context: &str,

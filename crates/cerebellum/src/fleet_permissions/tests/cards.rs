@@ -11,7 +11,7 @@ use super::super::offer::Enclosed;
 use super::super::rules::WebsiteChoice;
 use super::durable::block;
 use super::*;
-use crate::agent_grants::{AgentGrant, GrantSubject};
+use crate::agent_grants::{AgentGrant, GrantSubject, RefusedAddress};
 use crate::call_mode_tests::held_reply_tests::held_browser_tests::{fixture_service, Page};
 use crate::call_mode_tests::held_reply_tests::{assert_held, decode, exchange, late_key};
 use crate::call_mode_tests::{detach, detached};
@@ -416,8 +416,17 @@ async fn where_a_condition_is_missing_the_choices_stay_here_and_say_so() {
         ThisComputerNotNamed,
         PrivateSite,
         TooManySites,
-        PrivateAddress,
+        Refused(RefusedAddress),
     }
+    let refused_at = |desk: &Desk, address| {
+        let holder = GrantHolder::Head {
+            agent_id: FONSO.into(),
+        };
+        let conversation = (&holder, "head-conversation");
+        desk.grants
+            .address_refusals
+            .note(conversation, SITE, address);
+    };
     use Case::*;
     for (case, name) in [
         (NoSignedChoices, "Approvals can't have a choice signed"),
@@ -429,7 +438,18 @@ async fn where_a_condition_is_missing_the_choices_stay_here_and_say_so() {
         (ThisComputerNotNamed, "the names are for another computer"),
         (PrivateSite, "one of the sites isn't public"),
         (TooManySites, "more sites than one record holds"),
-        (PrivateAddress, "the site is at a private address here"),
+        (
+            Refused(RefusedAddress::Page),
+            "the site is at a private address here",
+        ),
+        (
+            Refused(RefusedAddress::EmbeddedPage),
+            "the page shows one of the own network",
+        ),
+        (
+            Refused(RefusedAddress::NotKnown),
+            "an address of the page isn't known",
+        ),
     ] {
         let mut desk = Desk::ready().await;
         let mut features = approvals();
@@ -466,19 +486,16 @@ async fn where_a_condition_is_missing_the_choices_stay_here_and_say_so() {
                     .map(|n| format!("http://site{n}.example.com"))
                     .collect();
             }
-            PrivateAddress => {
-                let holder = GrantHolder::Head {
-                    agent_id: FONSO.into(),
-                };
-                let conversation = (&holder, "head-conversation");
-                desk.grants.address_refusals.note(conversation, SITE);
-            }
+            Refused(address) => refused_at(&desk, address),
         }
         let sites: Vec<_> = sites.iter().map(String::as_str).collect();
         let consent = ScriptedConsent::new();
         let card = module_with(&desk, consent, features).await;
         let mut card = card.card_for(&sites, 3).await;
         let single = alone().await;
+        if let Refused(address) = case {
+            refused_at(&single, address);
+        }
         let today = module_with(&single, ScriptedConsent::new(), features).await;
         let mut today = today.card_for(&sites, 3).await;
         for card in [&mut card, &mut today] {

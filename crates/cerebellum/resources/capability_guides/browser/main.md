@@ -82,18 +82,18 @@ The person's Chrome stops ungranted page, frame and popup loads and redirects du
 
 ### What the person sees
 
-"Allow browser access" asks "Allow use of shop.example.com in the Fonso browser?" The person's Chrome asks "Allow access in your Chrome". The card lists the sites, actions and duration. Always can include subdomains. Depending on settings, either browser can offer access across public sites. That choice never covers lasting changes or forms involving sign-in, payment or contents the browser can't verify.
+"Allow browser access" asks "Allow use of shop.example.com in the Fonso browser?" The person's Chrome asks "Allow access in your Chrome". The card lists the sites, actions and duration. Always can include subdomains. Depending on settings, either browser can offer access across public sites. That never covers lasting changes, or sign-in, payment or unverifiable forms.
 
 ### Refusals name their remedy
 
 Follow the refusal's `remedy`; don't repeat the call unchanged or reach the target another way. Refusals have `outcome` and usually `detail`. A grant remedy names `detail.attempted_origin`, `detail.required` and, where a grant can cover the action, the exact `open_grant` arguments in `detail.grant_request`.
 
-- `outcome: "authorization_denied"` with `detail.reason` `no_grant`, `origin_scope` (your grants name other origins, listed in `detail.granted_origins`) or `grant_severity_insufficient`: remedy "call open_grant with the arguments in detail.grant_request, then retry".
+- `outcome: "authorization_denied"` with `detail.reason` `no_grant`, `embedded_local_page` (it shows the person's own network), `origin_scope` (your grants name other origins, listed in `detail.granted_origins`) or `grant_severity_insufficient`: remedy "call open_grant with the arguments in detail.grant_request, then retry".
 - `outcome: "hazard_not_disclosed"` with `detail.missing_hazard`: same remedy. The `grant_request` already lists every hazard and the tier.
 
 Other refusals carry their own fix: `no_session` (call `launch`), `navigation_failed` (the browser's error is in `detail.error_text`), `point_outside_viewport` (take a new screenshot), `image_too_large` (raise `max_bytes` or read text instead).
 
-Two refusals have no grant remedy: a declared tier 5 (resubmit at tier 4 or lower), and an origin no grant can name, such as a `file:` or blank page (navigate to an http or https page instead).
+No grant helps with a declared tier 5 (use tier 4 or lower), or with a `file:` or blank page (navigate to an http or https page).
 
 `revoke_access` gives up your own standing access: for one `origin`, or all of it when `origin` is left out. It never asks.
 
@@ -110,7 +110,7 @@ Typing into a password or other secret field, or a payment field, always refuses
 - In the person's Chrome, `present` and `resume` take `tab`, not `origin`; `present` brings that tab and window forward. Reads still work; page actions refuse with `human_in_control` until `resume`, a read or action sees the prompt is gone, or 10 minutes pass.
 - `import_login` with `origin`: asks to copy the person's existing login for that site from their browser into your profile. If the answer is `hand_off`, use `present` instead.
 - `capture_login` takes `credential_domain`, `account`, `login_url` for sign-in and `fetch_url` to prove it (both HTTPS on that domain). The person signs in once in a fresh, empty window; their vault saves `cookie:<credential_domain>:<account>`. The reply is `capture_pending`. Wait for the result notice; don't poll.
-- `fill_login` with `secret` (the saved login's name), `username_ref`, `password_ref`, optional `otp_ref`, and `snapshot_id`: fills a saved vault login into a sign-in form in your own browser. You never see the password; the person approves its first use. It only fills. Submitting is a click on a sign-in form, which needs a grant with `credential_form_submit`. After a fill, screenshots of that tab refuse and the filled fields are masked in reads.
+- `fill_login` with `secret` (the saved login's name), `username_ref`, `password_ref`, optional `otp_ref`, and `snapshot_id`: fills a saved vault login into a sign-in form in your own browser. You never see the password; the person approves its first use. It only fills. Submitting a sign-in form needs a grant with `credential_form_submit`. On a page without a form, the click that signs in counts as an ordinary click. The permission for the saved login is what allows it. After a fill, screenshots of that tab refuse and the filled fields are masked in reads.
 
 ## Examples
 
@@ -123,7 +123,7 @@ Typing into a password or other secret field, or a payment field, always refuses
 {"action": "snapshot", "zoom": "e41"}
 ```
 
-The filtered read finds the price lines; the zoom opens the table that holds them.
+The filter finds the prices; the zoom opens their table.
 
 **Return one handed tab in the person's Chrome.** Use the exact handle returned by `status` (`tab-example` stands in for that handle):
 

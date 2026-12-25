@@ -979,15 +979,37 @@ pub(crate) const NON_PUBLIC_DNS_SUFFIXES: &[&str] = &[
 
 /// Whether an origin names this computer or one in its network. `false` for an
 /// opaque origin, which names nothing.
+///
+/// Not the opposite of [`origin_is_public`]: a host such as `s3.amazonaws.com`, below
+/// which others have their own sites, names no site, but it isn't a local one either.
 pub(crate) fn names_local_host(origin: &str) -> bool {
-    canonical_grant_origin(origin)
-        .as_deref()
-        .and_then(|origin| origin.split_once("://"))
-        .is_some_and(|(_, authority)| {
-            // The port says nothing about where the host is.
-            let host = authority.split(':').next().unwrap_or_default();
-            authority.starts_with('[') || !origin_is_public(&format!("https://{host}"))
-        })
+    let Some(origin) = canonical_grant_origin(origin) else {
+        return false;
+    };
+    let authority = origin.split_once("://").map_or("", |(_, rest)| rest);
+    // The port says nothing about where the host is.
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(address) => !crate::browser::document_network::address_is_public(address),
+        Err(_) => {
+            let host = host.trim_end_matches('.');
+            !host.contains('.')
+                || ends_in_a_non_public_suffix(host)
+                || !crate::public_suffix::has_listed_suffix(host)
+        }
+    }
+}
+
+fn ends_in_a_non_public_suffix(host: &str) -> bool {
+    NON_PUBLIC_DNS_SUFFIXES.iter().any(|suffix| {
+        host == *suffix
+            || host
+                .strip_suffix(*suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 /// Public-web access requires a registrable DNS name under an explicit PSL
@@ -1011,14 +1033,7 @@ pub fn origin_is_public(origin: &str) -> bool {
         return false;
     }
     let host = authority.trim_end_matches('.');
-    if host.is_empty()
-        || NON_PUBLIC_DNS_SUFFIXES.iter().any(|suffix| {
-            host == *suffix
-                || host
-                    .strip_suffix(*suffix)
-                    .is_some_and(|prefix| prefix.ends_with('.'))
-        })
-    {
+    if host.is_empty() || ends_in_a_non_public_suffix(host) {
         return false;
     }
     !host.rsplit('.').next().is_some_and(|label| {
@@ -1162,6 +1177,17 @@ mod tests {
             ("https://nothome.arpa", true),
         ] {
             assert_eq!(origin_is_public(origin), public, "{origin}");
+        }
+    }
+
+    #[test]
+    fn a_public_suffix_is_no_site_but_no_local_host_either() {
+        for host in ["s3.amazonaws.com", "github.io", "co.uk", "example.com."] {
+            assert!(!names_local_host(&format!("https://{host}")), "{host}");
+        }
+        // A name without a dot is looked up in the own network, whatever the list says.
+        for host in ["com", "box", "printer.", "nas.lan", "x.unlisted-suffix"] {
+            assert!(names_local_host(&format!("https://{host}")), "{host}");
         }
     }
 

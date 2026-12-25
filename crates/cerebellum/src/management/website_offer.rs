@@ -3,7 +3,7 @@
 
 use super::agent_enforcement::lasting_choice;
 use super::{BrowserGrantChoice, ManagementPlane, PendingBrowserGrant, PreparedConsent, Question};
-use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder};
+use crate::agent_grants::{AgentGrants, BrowserTarget, GrantDemand, GrantHolder, RefusedAddress};
 use crate::authorization::{Severity, OBSERVE};
 use crate::browser_consent::WebsiteTiming;
 use crate::browser_standing_grants::origin_is_public;
@@ -13,7 +13,7 @@ use crate::consent_card::{
     ConsentCard, ConsentOption, Fact, LateExecution, Target, TargetKind, Urgency,
     MAX_OPTION_LABEL_CHARS,
 };
-use crate::permission_cards::website_subject::{encode, WebsiteGrantTerms};
+use crate::permission_cards::website_subject::{encode, with_local_page, WebsiteGrantTerms};
 use crate::settings::ApprovalSettings;
 use crate::website_access::{all_public_offer, WebsiteAccessDemand, WebsiteAccessOffer};
 use serde_json::{json, Value};
@@ -25,6 +25,11 @@ const PUBLIC_LIMITS: &str = "The Fonso needs separate approval for actions the b
 /// Browse and Edit limit what the agent does, not what a site does when the
 /// agent clicks or types, so every card offering either level says so.
 const SITE_RESPONSE_WARNING: &str = "A site can save changes when the Fonso clicks or types. These limits apply to the Fonso's actions, not to how the site responds.";
+
+/// A yes for a site also lets the Fonso see what the site embeds from the person's own
+/// network. The site's name doesn't tell the person that, so the card does.
+const LOCAL_PAGE_LABEL: &str = "Your own network";
+const LOCAL_PAGE_FACT: &str = "This page also shows content from your own network. If you allow it, the Fonso sees that, too.";
 
 /// A timed approval is held in memory, so a service restart ends it before
 /// its 30 minutes are up.
@@ -118,7 +123,7 @@ impl ManagementPlane {
         // didn't count for it, and another one wouldn't either.
         let public = pending.authorized_origins.iter().all(|origin| {
             let conversation = (holder, pending.conversation_key.as_str());
-            origin_is_public(origin) && !store.address_refusals.contains(conversation, origin)
+            origin_is_public(origin) && store.address_refusals.get(conversation, origin).is_none()
         });
         let computers = if can_be_signed && public {
             store.computers_to_offer().await
@@ -153,7 +158,19 @@ impl ManagementPlane {
             Urgency::High
         };
 
-        if !demand.allows_all_public() {
+        let conversation = (holder, pending.conversation_key.as_str());
+        let refused: Vec<_> = pending
+            .authorized_origins
+            .iter()
+            .filter_map(|origin| store.address_refusals.get(conversation, origin))
+            .collect();
+        pending.embedded_local_page = refused.contains(&RefusedAddress::EmbeddedPage);
+        // A yes for all public sites never counts at a local address, so the Fonso would
+        // be refused again.
+        let at_local_address = refused
+            .iter()
+            .any(|address| *address != RefusedAddress::NotKnown);
+        if !demand.allows_all_public() || at_local_address {
             pending.choices.retain(|choice| !choice.all_sites());
         }
         if approvals.browser_all_sites {
@@ -203,6 +220,7 @@ impl ManagementPlane {
             terms.clone(),
             false,
         )
+        .map(|subject| with_local_page(subject, pending.embedded_local_page))
         .map_err(|_| Ending::DeliveryFailed)?;
         if pending.reach != Reach::Unsaid {
             // The subject says what each choice means, for the answer as well.
@@ -529,7 +547,10 @@ fn render_question(
     );
     let exact_scopes = super::join_words(&exact, "and");
     let subdomains = Subdomains::of(&pending.authorized_origins);
-    let (prompt, facts) = website_access_copy("Fonso's own browser", site, public, escalation);
+    let (prompt, mut facts) = website_access_copy("Fonso's own browser", site, public, escalation);
+    if pending.embedded_local_page {
+        facts.insert(0, Fact::new(LOCAL_PAGE_LABEL, LOCAL_PAGE_FACT));
+    }
     ConsentCard {
         title: "Allow browser access".into(),
         prompt,
