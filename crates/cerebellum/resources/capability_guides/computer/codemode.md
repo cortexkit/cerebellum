@@ -3,7 +3,7 @@
 Use a program for a known sequence, such as walking a list. Make direct calls when each step needs your judgment, and get app grants by direct calls first.
 
 - Call `await tools.computer_use({action: "read_state", target: "Notes"})` with the catalog field names. Read `r.state_text`; a refusal throws with `code`.
-- Consent inside a program: if the person approves after the in-call wait, the action comes back `not_started` with `detail.consent: "approved"` ("Approved; call again to run it."). Nothing reached the app, but it may have changed meanwhile: call `read_state`, find the element again, and repeat. If they chose "once", the repeat asks again.
+- Consent inside a program: if the person approves after the in-call wait, the action comes back `not_started` with `detail.consent: "approved"` ("Approved; call again to run it."). Nothing reached the app, but it may have changed meanwhile: call `read_state`, find the element again, and repeat. If they chose "once", the repeat asks again. If nobody answers for 10 minutes, the call throws `person_not_answered`, and nothing was done: go on without it.
 - A read with `include_image` carries `image.image_id`, for `press_point` and takeover. A conversation keeps only its 8 newest `image_id`s.
 - Return a compact summary, never whole trees. Limits: 10 s of JavaScript CPU, 30 minutes of wall time, 200 tool calls, a 16 KiB result.
 

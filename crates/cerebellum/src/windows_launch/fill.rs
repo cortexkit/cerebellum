@@ -439,6 +439,101 @@ async fn windows_browser_headful_fill_login_uses_only_the_approved_owner_frame()
     assert_test_records(&fixture, &calls, &successful_key).await;
 }
 
+/// A sign-in page that sends its login by script has no form around the fields.
+/// The check that runs inside the page has to accept such a pair in real Chrome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
+async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
+    assert!(crate::test_browser::windows_headful_ci());
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    let sign_in = std::path::PathBuf::from(std::env::var_os("CK_WINDOWS_CAPTURE_SIGN_IN").unwrap());
+    assert!(sign_in.with_file_name("ready").is_file());
+
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "primary",
+    );
+    assert!(fixture.planes.enforce_windows_browser_refusals());
+    let vault = Arc::new(Vault::default());
+    vault.approved.store(true, Ordering::SeqCst);
+    fixture.planes.browser = Arc::new(
+        Arc::try_unwrap(fixture.planes.browser)
+            .ok()
+            .expect("the fixture owns the browser plane")
+            .with_login_material_source(Some(vault.clone())),
+    );
+    let pin = schema_pin();
+    let launched = call(&mut fixture, &pin, "launch", json!({})).await;
+    assert_eq!(
+        launched["outcome"],
+        "launched",
+        "{}",
+        fixture.trace.startup.report(&launched)
+    );
+    fixture.allow_page(ORIGIN).await;
+    let navigated = call(
+        &mut fixture,
+        &pin,
+        "navigate",
+        json!({
+            "url": format!("{ORIGIN}/fill-formless"), "wait": "settle",
+            "intent": "open the synthetic login fixture without a form",
+            "severity": {"tier":1, "credential":false, "financial":false},
+        }),
+    )
+    .await;
+    assert_ok(&navigated);
+
+    let fields = |snapshot: &Value, username: &str| {
+        json!({
+            "snapshot_id": snapshot["snapshot_id"],
+            "username_ref": element_ref(snapshot, "textbox", username),
+            "password_ref": element_ref(snapshot, "textbox", "Formless password"),
+            "secret": LOGIN,
+        })
+    };
+    let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 1").await;
+    let refused = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        fields(&snapshot, "Visitor name"),
+    )
+    .await;
+    assert_eq!(
+        refused["detail"]["reason_code"], "not_a_username_field",
+        "{refused}"
+    );
+    assert!(vault.requests.lock().unwrap().is_empty());
+
+    let snapshot = inspect_fields(&mut fixture, &pin, "Formless fields empty 2").await;
+    let filled = call(
+        &mut fixture,
+        &pin,
+        "fill_login",
+        fields(&snapshot, "Formless username"),
+    )
+    .await;
+    assert_ok(&filled);
+    assert_eq!(filled["filled"], json!(["username", "password"]));
+    let screenshot = call(&mut fixture, &pin, "screenshot", json!({})).await;
+    assert_eq!(
+        screenshot["detail"]["reason_code"], "filled_password_on_page",
+        "{screenshot}"
+    );
+    inspect_fields(&mut fixture, &pin, "Formless fields filled 3").await;
+    let closed = call(
+        &mut fixture,
+        &pin,
+        "close",
+        json!({"browser_session_id": launched["browser_session_id"]}),
+    )
+    .await;
+    assert_eq!(closed["outcome"], "closed", "{closed}");
+}
+
 fn assert_approval_requests(vault: &Vault, cingulate: &ScriptedConsent) {
     let requests = vault.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);

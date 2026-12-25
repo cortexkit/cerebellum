@@ -227,6 +227,8 @@ pub(super) struct Devices {
     pub(super) takes: AtomicBool,
     /// Whether this computer's vault has refused for good to sign a "Don't allow".
     pub(super) never_signs: AtomicBool,
+    /// Whether it takes a second to answer.
+    pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
     /// What it says when it's asked for the names of the computers. `None` is no answer,
     /// ever.
@@ -239,6 +241,7 @@ impl Devices {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
             never_signs: AtomicBool::new(false),
+            slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
                 "self": {"machine_id": HERE, "fingerprint": "f1", "name": "Desk"},
@@ -291,6 +294,9 @@ impl Carrier for Line {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_> {
         Box::pin(async move {
             self.0.calls.lock().unwrap().push((method, params));
+            if self.0.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
                 super::offer::COMPUTERS => {

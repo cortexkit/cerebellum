@@ -54,6 +54,8 @@ use subc_protocol::{
 use tokio::sync::mpsc;
 
 #[cfg(not(windows))] // Needs Windows fill_login.
+mod formless;
+#[cfg(not(windows))] // Needs Windows fill_login.
 mod vault_asks;
 
 /// The planted secret every leak check scans for.
@@ -130,11 +132,18 @@ struct Page {
     frame: Option<FrameSpec>,
     /// Where the username and password form is.
     form_in: Place,
+    /// Where the password input is, when it isn't beside the username.
+    password_in: Option<Place>,
     /// Where the one-time-code input is.
     otp_in: Place,
     password_type: String,
     username_attributes: Vec<String>,
     dom_override: Option<Map<String, Value>>,
+    /// What page script turns the document into once a field was filled.
+    dom_after_first_insert: Option<Map<String, Value>>,
+    /// For each check or insertion: the field, the other login field sent with
+    /// it, and whether the call asks for the rules of a page without a form.
+    pair_arguments: Vec<(u64, Option<u64>, bool)>,
     values: HashMap<u64, String>,
     focused: Option<u64>,
     /// Text a page script copied into the document.
@@ -167,12 +176,15 @@ impl Default for Page {
             document: 1,
             frame: None,
             form_in: Place::Main,
+            password_in: None,
             otp_in: Place::Main,
             password_type: "password".into(),
             username_attributes: ["type", "email", "autocomplete", "username"]
                 .map(str::to_owned)
                 .to_vec(),
             dom_override: None,
+            dom_after_first_insert: None,
+            pair_arguments: Vec::new(),
             values: HashMap::new(),
             focused: None,
             copied_text: None,
@@ -358,6 +370,11 @@ impl Page {
                     assert!(function.contains("JSON.stringify(tokens)"));
                     assert!(function.contains("dispatchEvent(new win.Event('input'"));
                     assert!(function.contains("dispatchEvent(new win.Event('change'"));
+                    self.pair_arguments.push((
+                        node,
+                        Self::object_node(&params["arguments"][6]),
+                        params["arguments"][8]["value"].as_bool().unwrap(),
+                    ));
                     if self.mutate_before_set {
                         return Ok(json!({"result":{"value":false}}));
                     }
@@ -371,6 +388,9 @@ impl Page {
                     let text = params["arguments"][4]["value"].as_str().unwrap().to_owned();
                     self.values.insert(node, text);
                     self.inserted.push(node);
+                    if let Some(dom) = self.dom_after_first_insert.take() {
+                        self.dom_override = Some(dom);
+                    }
                     if self.navigate_after_first_insert && self.inserted.len() == 1 {
                         self.document += 1;
                     }
@@ -579,7 +599,11 @@ impl OwnedBrowserProcess for Process {
         if !page.form_removed {
             for (node, name, place) in [
                 (USERNAME_NODE, "Email", page.form_in),
-                (PASSWORD_NODE, "Password", page.form_in),
+                (
+                    PASSWORD_NODE,
+                    "Password",
+                    page.password_in.unwrap_or(page.form_in),
+                ),
                 (OTP_NODE, "One-time code", page.otp_in),
             ] {
                 let (frame_id, in_frame) = self.field(place);
@@ -1451,7 +1475,6 @@ async fn ambiguous_search_hidden_after_password_and_other_form_inputs_refuse() {
         "hidden_type",
         "hidden_attribute",
         "after_password",
-        "no_form",
     ] {
         let attributes: Vec<&str> = match case {
             "company" => vec!["type", "text", "name", "company"],
@@ -1485,14 +1508,6 @@ async fn ambiguous_search_hidden_after_password_and_other_form_inputs_refuse() {
                     .unwrap();
                 let username = nodes.remove(index);
                 nodes.push(username);
-            }
-            "no_form" => {
-                nodes.retain(|node| node["nodeId"] != FORM);
-                for node in nodes {
-                    if node["parentId"] == FORM {
-                        node["parentId"] = json!(1);
-                    }
-                }
             }
             _ => {}
         }

@@ -65,6 +65,39 @@ public static class CaptureLoginHttpsFixture
   };
 </script>";
 
+    // The sign-in fields stand outside any form, as on sites that send the
+    // login by script.
+    private const string FormlessPage = @"<!doctype html>
+<label>Visitor name <input id=visitor type=text name=visitor></label>
+<label for=username>Formless username</label><input type=text name=username id=username>
+<label for=password>Formless password</label><input type=password name=password id=password>
+<button type=button id=inspect>Inspect fixture fields</button>
+<p id=report>Fixture fields not checked</p>
+<script>
+  const visitor = document.querySelector('#visitor');
+  const user = document.querySelector('#username');
+  const pass = document.querySelector('#password');
+  const report = document.querySelector('#report');
+  const changes = [];
+  let checks = 0;
+  document.addEventListener('input', event => changes.push(event.target.id));
+  document.querySelector('#inspect').addEventListener('click', async () => {
+    const check = ++checks;
+    if (!visitor.value && !user.value && !pass.value && !changes.length) {
+      report.textContent = 'Formless fields empty ' + check;
+      return;
+    }
+    report.textContent = 'Fixture unexpected input ' + check;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pass.value));
+    const hash = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+    if (hash === '7331200ee0ee55546b0fa0fb223f3fcc76801b369939d6caf6afce0b9d58a586' &&
+        user.value === 'windows-fixture@example.test' && !visitor.value &&
+        changes.join(',') === 'username,password') {
+      report.textContent = 'Formless fields filled ' + check;
+    }
+  });
+</script>";
+
     public static void Run(X509Certificate2 certificate, string ready, string signIn)
     {
         var listener = new TcpListener(IPAddress.Loopback, 443);
@@ -131,6 +164,8 @@ public static class CaptureLoginHttpsFixture
                             body = FillPage;
                         else if (request.StartsWith("GET /fill-owner ", StringComparison.Ordinal))
                             body = FillOwnerPage;
+                        else if (request.StartsWith("GET /fill-formless ", StringComparison.Ordinal))
+                            body = FormlessPage;
                         else status = "404 Not Found";
                         byte[] content = Encoding.UTF8.GetBytes(body);
                         byte[] response = Encoding.ASCII.GetBytes("HTTP/1.1 " + status +
