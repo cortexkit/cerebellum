@@ -19,7 +19,7 @@ async fn invoke(bridge: &UserBrowserBridge, command: Value) -> ActionOutcome {
 
 /// A navigation guard that allows `origins` both for loading a page and for
 /// the action itself.
-fn guard_for(origins: Value, ms: u64, quiet_ms: u64) -> Value {
+pub(super) fn guard_for(origins: Value, ms: u64, quiet_ms: u64) -> Value {
     let level = json!({"origins":origins,"domains":[]});
     json!({
         "load":level,"action":level,"settle":{"ms":ms,"quiet_ms":quiet_ms},

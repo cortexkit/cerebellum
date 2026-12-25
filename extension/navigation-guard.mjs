@@ -137,7 +137,7 @@ const SUBFRAME_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["sub_fr
 // Chrome reports a failed request and the navigation that failed with it right
 // after each other. A request reported longer before belongs to another one.
 const SAME_FAILURE_MS = 1000;
-const withoutFragment = url => String(url).split("#", 1)[0];
+export const withoutFragment = url => String(url).split("#", 1)[0];
 
 export class NavigationGuard {
   // With `reportsEmbedded`, an embedded page that only loads doesn't end the

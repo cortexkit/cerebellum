@@ -78,7 +78,8 @@
 // connection and every claim with it. Nothing cerebellum sends or gets changes.
 // Revision 43 finishes a call although an embedded page that isn't approved was
 // stopped, and names its site in the reply. A refused open_tab says whether the
-// tab stayed open.
+// tab stayed open. A navigation can leave a page that another extension has a
+// frame in, through about:blank.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
 export const EXTENSION_REVISION = 43;

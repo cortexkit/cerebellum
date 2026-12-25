@@ -130,6 +130,7 @@ struct ExecutionState {
     observer_continuity: Option<u64>,
     focus_hold: focus_hold::FocusHold,
     embedded_blocks: embedded_blocks::EmbeddedBlocks,
+    extension_frame: extension_frame::ExtensionFrame,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -1472,34 +1473,7 @@ async fn invoke(
 ) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
-    let has_command = |method: &str| {
-        command["commands"]
-            .as_array()
-            .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
-    };
-    // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) = if focus_hold::needed(&command) {
-        (
-            revision::FOCUS_HOLD_MIN_REVISION,
-            revision::FOCUS_HOLD_MIN_REVISION,
-        )
-    } else if command.get("navigation_guard").is_some() {
-        (
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-        )
-    } else if has_command(screenshot::FRAME_RECTS) {
-        (
-            revision::FRAME_RECTS_MIN_REVISION,
-            revision::FRAME_RECTS_MIN_REVISION,
-        )
-    } else if has_command(settle::METHOD) {
-        (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
-    } else if has_command(input::NATIVE_SELECT_METHOD) {
-        (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
-    } else {
-        (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
-    };
+    let (minimum_revision, required_revision) = revision::needed(&command);
     let outcome = bridge
         .invoke_on_connection(route, command, cancel.clone(), connection)
         .await;
@@ -1608,6 +1582,7 @@ fn decode_invocation(
                         reply["detail"] = detail;
                     }
                 }
+                extension_frame::note(&detail);
                 if detail["tab_left_open"] == true {
                     opened_tab::set(opened_tab::Stage::LeftOpen);
                 }
@@ -1706,6 +1681,7 @@ async fn plan(
         command["interaction_epoch"] = json!(epoch);
     }
     focus_hold::mark(&mut command);
+    extension_frame::mark(&mut command);
     let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
         .await
         .map_err(|reply| {
@@ -3241,7 +3217,12 @@ async fn serve_inner(
     let current = if matches!(action, "snapshot" | "screenshot") {
         context.observed_document(tab).await?
     } else {
-        let current = context.document(tab).await?;
+        let current = match context.document(tab).await {
+            Err(refused) if action == "navigate" => {
+                return extension_frame::navigate(&context, tab, args, refused).await;
+            }
+            read => read?,
+        };
         prompts::guard_action(&context, tab, &current).await?;
         current
     };
@@ -3354,7 +3335,15 @@ async fn navigate_with_policy(
     once: &InvocationGrant,
     policy: navigation_guard::Policy,
 ) -> Result<Value, Value> {
-    let observed = context.document(tab).await?;
+    let observed = match context.document(tab).await {
+        Ok(observed) => observed,
+        Err(refused) => {
+            return extension_frame::navigate_from(
+                context, tab, args, current, refused, once, policy,
+            )
+            .await;
+        }
+    };
     let created_blank = current.committed.url == "about:blank"
         && observed.committed.url == "about:blank"
         && context.target().state().unobserved_blank.contains(tab)
@@ -3378,10 +3367,33 @@ async fn navigate_with_policy(
     if !unobserved {
         bind_observer_continuity(observed.observer_continuity);
     }
+    let sent = Sent {
+        interaction: (!unobserved).then_some(observed.interaction),
+        left_url: Some(&current.committed.url),
+    };
+    send_navigation(context, tab, args, sent, once, policy).await
+}
+
+/// What a navigation is sent from.
+struct Sent<'a> {
+    /// The person's use of the page the call decided on, if it was watched.
+    interaction: Option<u64>,
+    /// The page's address, unless the call leaves the page beforehand.
+    left_url: Option<&'a str>,
+}
+
+async fn send_navigation(
+    context: &Context<'_>,
+    tab: &str,
+    args: &Value,
+    sent: Sent<'_>,
+    once: &InvocationGrant,
+    policy: navigation_guard::Policy,
+) -> Result<Value, Value> {
     let navigation = context
         .cdp_with_navigation_policy(
             tab,
-            (!unobserved).then_some(observed.interaction),
+            sent.interaction,
             vec![command("Page.navigate", json!({"url":args["url"]}))],
             Some(&policy),
         )
@@ -3403,7 +3415,9 @@ async fn navigate_with_policy(
         if loader.is_some_and(|loader| landed.committed.loader_id == loader)
             || (loader.is_none()
                 && (landed.committed.url == args["url"].as_str().unwrap()
-                    || landed.committed.url != current.committed.url))
+                    || sent
+                        .left_url
+                        .is_some_and(|left| landed.committed.url != left)))
         {
             if landed.observer_available {
                 break landed;
@@ -4710,15 +4724,17 @@ use document_peers::PeerScope;
 mod embedded_blocks;
 mod ended_claims;
 mod error_page;
+mod extension_frame;
 mod focus_hold;
+pub(crate) use extension_frame::needed as leaves_extension_frame;
 pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
-use revision::{
-    extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
-};
+use revision::extension_revision_mismatch;
+#[cfg(test)]
+use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
     EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
-    NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;

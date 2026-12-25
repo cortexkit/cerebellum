@@ -13,6 +13,10 @@ export function attachFailureKind(error) {
   return "unknown";
 }
 
+// The way out of a page with another extension's frame, added to the remedy for
+// a service whose navigate can take it.
+export const LEAVE_WITH_NAVIGATE = "or load the page again with navigate, which loses what's typed into it.";
+
 export function attachRefusal(error, kind = attachFailureKind(error)) {
   const detail = { attach_failure: "rejection", attach_reason: kind };
   const remedies = {

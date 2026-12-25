@@ -820,6 +820,9 @@ fn execute(
         return release_tab::execute_release(state, route, epoch, command)
             .map(|result| (result, false));
     }
+    if command["leave_extension_frame"] == true {
+        state.refusals.remove("Page.getFrameTree");
+    }
     if let Some(refused) = state.refusals.keys().find(|refused| {
         **refused == name
             || command["commands"]
@@ -3931,6 +3934,7 @@ mod agent_enforcement;
 mod codemode;
 mod dom_full;
 mod embedded_blocks;
+mod extension_frame;
 mod frame_privacy;
 mod native_select;
 mod observer_wait;
