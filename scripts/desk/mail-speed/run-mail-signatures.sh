@@ -14,11 +14,11 @@
 # In four settings (no signature chosen; one own signature; at random with two; at
 # random with an old temporary signature of ours in the list, too) it sends new
 # emails and replies, each made once by script without the commands and once by the
-# commands' own code. The settings are kept when Mail is started again in between,
-# which the number of messages needs. All four take about an hour, and it ends after
-# 90 minutes in any case. It ends with a table, and with status 0 only if every email
-# of ours was right. Where Mail adds nothing to the emails made without the commands,
-# the table says that the others prove nothing about signatures.
+# commands' own code. Mail is started again in between, because on macOS 27 it answers
+# no program after 63 messages; the settings are kept. All four take about an hour,
+# and it ends after 90 minutes in any case. It ends with a table, and with status 0
+# only if every email of ours was right. Where Mail adds nothing to the emails made
+# without the commands, the table says that the others prove nothing about signatures.
 # However the run ends, Mail's signatures and the choice between them are put back.
 # After a run that was killed, the next one puts them back first.
 #

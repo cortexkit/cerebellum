@@ -285,8 +285,8 @@ fn a_module_with_administrator_rights_announces_no_computer_action() {
     }
 }
 
-/// One review covers all of them, so a release has every key, each naming the same
-/// commit, or none.
+/// The desktop code is reviewed as one piece, so a release has all of its keys, each
+/// naming the same commit, or none.
 #[test]
 fn the_release_script_binds_every_windows_desktop_key_or_none() {
     let script = include_str!("../../../../scripts/release-build.sh");

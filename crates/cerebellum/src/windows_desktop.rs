@@ -13,8 +13,9 @@ pub(crate) const ELEMENT_ROWS: [&str; 3] = [
     "computer.write_text",
 ];
 pub(crate) const LAUNCH_ROW: &str = "computer.open_app";
-/// Reads the same contents of an app as `computer.read_state`. The driver itself
-/// holds it to one more review key, so it isn't one of the rows below.
+/// Reads the same contents of an app as `computer.read_state`. The Windows driver
+/// has a condition of its own for it, on top of the ones here, so it isn't one of
+/// the rows below, which only this file decides.
 const WAIT_ROW: &str = "computer.wait";
 pub(crate) const KEYBOARD_ROWS: [&str; 2] = ["computer.type", "computer.keys"];
 pub(crate) const POINTER_ROWS: [&str; 2] = ["computer.takeover_move", "computer.takeover_scroll"];
