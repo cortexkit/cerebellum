@@ -1,0 +1,46 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-support-15"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-support-15
+  cancel-in-progress: true
+jobs:
+  check:
+    name: support-15
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "5632404278b275197d495254eeb0605c7269b41f"
+          export CEREBELLUM_MAIL_ADDRESS_REVIEW_REVISION=mail-address-ci CEREBELLUM_APP_COMMANDS_REVIEW_REVISION=app-commands-ci CEREBELLUM_DESK_TEST_SKIP_OK=1
+          # The helper that repairs these programs on macOS 15 is on commons master and not on crates.io yet.
+          grep -rl "cortexkit-test-support" --include=Cargo.toml . | xargs sed -i "" -E "/cortexkit-test-support/s/=?0\.1\.16/0.1.19/"
+          printf "\n[patch.crates-io]\ncortexkit-test-support = { git = \"https://github.com/cortexkit/commons\", rev = \"965c5862\" }\n" >> Cargo.toml
+          cargo update -p cortexkit-test-support; git diff --stat; grep -A2 "name = \"cortexkit-test-support\"" Cargo.lock
+          cargo test -p cerebellum --lib --no-fail-fast -- operator_confirm; a=$?
+          cargo test -p cerebellum --no-fail-fast --test conformance --test doctor --test flow_live --test manifest_flag --test registration_live; b=$?
+          cargo test -p cerebellum-native-host --no-fail-fast; c=$?; echo "$a $b $c"; [ "$a$b$c" = 000 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
