@@ -80,16 +80,26 @@ async fn attach_deadline_cancels_and_a_missing_detach_closes_the_connection() {
 async fn dispatch_deadline_never_resends_the_command() {
     let bridge = UserBrowserBridge::new();
     let (epoch, mut outgoing, _) = bridge.connect().unwrap();
-    let task = launch(&bridge, "click", &CancelHandle::pending());
+    let caller = CancelHandle::pending();
+    let task = launch(&bridge, "click", &caller);
     let attach = outgoing.recv().await.unwrap();
     bridge.receive(Message {
         id: attach.id,
         epoch,
         body: ATTACHED,
     });
-    assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Dispatch);
+    let dispatch = outgoing.recv().await.unwrap();
+    assert_eq!(dispatch.body, MessageBody::Dispatch);
     tokio::time::advance(DISPATCH_DEADLINE).await;
     assert_eq!(outgoing.recv().await.unwrap().body, MessageBody::Cancel);
+    assert!(
+        !bridge.should_send(&dispatch),
+        "a Dispatch still in the queue was sent after its deadline"
+    );
+    assert!(
+        !caller.is_cancelled(),
+        "the caller's reply ended as cancelled before the action had one"
+    );
     bridge.receive(Message {
         id: attach.id,
         epoch,
