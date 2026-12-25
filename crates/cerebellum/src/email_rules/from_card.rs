@@ -19,7 +19,7 @@ pub(crate) struct SavedRule {
     /// False when the same rule was there already.
     pub(crate) created: bool,
     /// False while the shared records pause: no permission lets an email go then, not even
-    /// one of this computer. So the answer itself has to, and it stays tied to the rule.
+    /// one of this computer. So the answer itself has to.
     pub(crate) counts: bool,
 }
 
@@ -185,7 +185,8 @@ impl Store {
         let live = || drain.ready() && live();
         let counts = !rules.state.shared.paused();
         let tie = |state: &mut super::State, id: &str| {
-            if let (false, Path::Review(review)) = (counts, &evaluation.path) {
+            // Also if the rule counts now: a pause can begin before the email leaves.
+            if let Path::Review(review) = &evaluation.path {
                 state.tie(review.id(), id.to_owned());
             }
         };

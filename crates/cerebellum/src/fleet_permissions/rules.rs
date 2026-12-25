@@ -14,12 +14,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cingulate_grant::{
-    resource_label, valid_row_key, Decision, GrantPayload, Holder, Resource, ResourceKind, Row,
-    RowInput, Subject, SubjectKind,
+    resource_label, valid_row_key, Decision, GrantInput, GrantPayload, Holder, Resource,
+    ResourceKind, Row, RowInput, Subject, SubjectKind,
 };
 use cortexkit_fleet_guard::{Grant, InEffect, Review, Rules};
 
-use super::levels::{definition, definition_of, Definition};
+use super::levels::{definition, definition_of, Definition, DEFINITIONS};
 use super::mail::{self, MailRow};
 use crate::agent_grants::shared_rows::{self, RecordOf, SharedRow, SharedTerms};
 use crate::agent_grants::{AgentGrant, GrantSubject};
@@ -373,6 +373,35 @@ pub(super) fn sites_of(payload: &GrantPayload) -> Vec<(GrantSubject, String)> {
         Allows::Mail(_) => None,
     })
     .collect()
+}
+
+/// The key of the row in which a permission allows this Fonso this site, at whatever level.
+/// `None` if this version takes in no permission for the site.
+pub(super) fn row_key_of(agent_id: &str, site: &GrantSubject) -> Option<String> {
+    // The key names no level, so any of them gives it.
+    let level = DEFINITIONS.first()?;
+    let choice = WebsiteChoice {
+        agent_id: agent_id.to_owned(),
+        sites: vec![site.clone()],
+        severity: level.severity,
+        hazards: level.hazards.iter().copied().collect(),
+    };
+    // Only the library writes keys, and only as a part of a whole permission. Nobody gets
+    // this one.
+    const NOBODY: &str = "00000000000000000000000000000000";
+    let payload = GrantPayload::encode(
+        GrantInput {
+            grant_id: NOBODY.into(),
+            issuer: ISSUER.into(),
+            decision: Decision::Use,
+            rows: choice.rows()?,
+            computers: vec![NOBODY.into()],
+            expires_at_ms: None,
+            replaces: Vec::new(),
+        },
+        0,
+    );
+    Some(payload.ok()?.rows().first()?.row_key().to_owned())
 }
 
 /// The opposite of [`public_subject`].

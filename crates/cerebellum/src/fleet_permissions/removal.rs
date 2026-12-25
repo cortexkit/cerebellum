@@ -5,17 +5,17 @@
 //! Devices, which signs it for this computer. A computer may take a permission
 //! away; it can never give one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
 use cortexkit_fleet_guard::{Cancel, Class, Env, OwnKind, Refusal, Scope, Tap, Waiting};
 
 use super::rules::Website;
 use super::store::{self, RequestedRemoval, WishedRemoval};
-use super::{random, rules, Problem, Work};
+use super::{random, rules, Problem, Records, Work};
 use crate::agent_grants::shared_rows::row_id;
 use crate::agent_grants::{AgentGrants, GrantHolder, GrantSubject};
-use crate::email_rules::shared::is_about_mail;
+use crate::email_rules::shared::{is_about_mail, record_of};
 use crate::mail_handoffs::Settlement;
 
 /// The most rows that one removal record can name.
@@ -30,6 +30,16 @@ pub(crate) struct EverywhereRequest<'a> {
     pub(crate) revoke_id: &'a str,
     pub(crate) grant_id: &'a str,
     pub(crate) row_key: &'a str,
+    /// The row on the Permissions page. A confirmation names it, too.
+    pub(crate) row_id: &'a str,
+}
+
+/// A removal on all computers that was carried out only after its request had been put
+/// aside, so nobody has been told yet.
+pub(crate) struct Unconfirmed {
+    pub(crate) revoke_id: String,
+    pub(crate) row_id: String,
+    pub(crate) record: RemovalRecord,
 }
 
 /// The record that takes the permission away on the other computers.
@@ -126,6 +136,7 @@ impl Kept {
             whole_row: true,
             everywhere: false,
             revoke_id: None,
+            row_id: None,
             at_ms,
         }
     }
@@ -212,14 +223,15 @@ impl Work<'_> {
     /// it's in now, and forget what nothing is left of.
     ///
     /// Call it before anything of this step is published. A wish that can't be carried
-    /// out, because there is no room, stays, and what it names is withheld.
+    /// out, because there is no room, stays, and what it would take away is withheld.
     pub(super) fn carry_out_wishes(&mut self) {
         if self.wishes.is_empty() {
             return;
         }
         let held = store::permissions(&self.state);
         for wish in std::mem::take(&mut self.wishes) {
-            if !wish.grant_ids.iter().any(|id| held.contains_key(id)) {
+            let is_held = wish.grant_ids.iter().any(|id| held.contains_key(id));
+            if !is_held && !wish.everywhere {
                 continue;
             }
             let back = self.env.fleet_id == Some(&*wish.fleet_id);
@@ -263,6 +275,7 @@ impl Work<'_> {
                         record_digest: record.digest,
                         removed: true,
                         at_ms: now_ms,
+                        unconfirmed: wish.row_id.clone(),
                     },
                 ));
                 Ok(())
@@ -272,6 +285,101 @@ impl Work<'_> {
                 Err(refusal)
             }
         }
+    }
+
+    /// Whether the state may lack records until Connected Devices has delivered everything
+    /// again.
+    fn is_paused(&self) -> bool {
+        self.guard.paused(&self.state, &self.env)
+    }
+
+    /// Take these rows away on this computer, and return how many there were. A row of a
+    /// group that this computer isn't in becomes a wish.
+    ///
+    /// `whole_rows` also takes what gives the same row and never came here. `unseen` is the
+    /// key of such a row of which nothing is here.
+    fn take_away_here(
+        &mut self,
+        picked: Vec<Kept>,
+        whole_rows: bool,
+        unseen: Option<String>,
+    ) -> Result<usize, Refusal> {
+        let count = picked.len();
+        let (here, elsewhere): (Vec<_>, Vec<_>) =
+            picked.into_iter().partition(|row| self.is_here(row));
+        let mut what: Vec<_> = here.iter().map(Kept::cancel).collect();
+        if whole_rows {
+            let mut keys: BTreeSet<_> = here.iter().map(|row| &row.row_key).collect();
+            keys.extend(&unseen);
+            what.extend(keys.into_iter().filter_map(|key| cancel_row(key)));
+        }
+        for what in in_records(what.into_iter()) {
+            self.remove(what, Scope::ThisComputer)?;
+        }
+        for row in elsewhere {
+            let mut wish = row.wish(self.env.now_ms);
+            wish.whole_row = whole_rows;
+            store::add_wish(&mut self.wishes, wish);
+        }
+        Ok(count)
+    }
+
+    /// Remember what this request takes away in groups that this computer isn't in. `there` is
+    /// every row here that it takes away.
+    ///
+    /// Returns whether the request has to wait for one of these wishes: the reviewed
+    /// permission is of such a group. The others then hear of the removal only later. If it's
+    /// of the current group, or was never here, the removal for that group answers for it.
+    fn wish_everywhere(
+        &mut self,
+        request: &EverywhereRequest<'_>,
+        there: Vec<Kept>,
+    ) -> Result<bool, Refusal> {
+        let current = self.env.fleet_id;
+        let reviewed = store::permissions(&self.state).remove(request.grant_id);
+        let mut wishes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Also if this computer alone has removed it before: the others still have it. The key
+        // must be one that a removal can name.
+        if let Some(group) = &reviewed {
+            if current != Some(group) && cancel_row(request.row_key).is_some() {
+                wishes.insert(group.clone(), vec![request.grant_id.to_owned()]);
+            }
+        }
+        let (here, elsewhere): (Vec<_>, Vec<_>) =
+            there.into_iter().partition(|row| self.is_here(row));
+        for row in elsewhere {
+            let ids = wishes.entry(row.fleet_id).or_default();
+            if !ids.contains(&row.grant_id) {
+                ids.push(row.grant_id);
+            }
+        }
+        let waits_for = match (reviewed, current) {
+            (None, None) => wishes.keys().next().cloned(),
+            (reviewed, _) => reviewed.filter(|group| wishes.contains_key(group)),
+        };
+        for (fleet_id, grant_ids) in wishes {
+            let waits = waits_for.as_ref() == Some(&fleet_id);
+            let wish = WishedRemoval {
+                fleet_id,
+                grant_ids,
+                row_key: request.row_key.to_owned(),
+                whole_row: true,
+                everywhere: true,
+                revoke_id: waits.then(|| request.revoke_id.to_owned()),
+                row_id: waits.then(|| request.row_id.to_owned()),
+                at_ms: self.env.now_ms,
+            };
+            store::add_wish(&mut self.wishes, wish);
+        }
+        if waits_for.is_some() && !here.is_empty() {
+            // The current group has the same row from another permission. The person removed
+            // the row, so that one goes at once.
+            let what = here.iter().map(Kept::cancel);
+            for what in in_records(what.chain(cancel_row(request.row_key))) {
+                self.remove(what, Scope::Fleet)?;
+            }
+        }
+        Ok(waits_for.is_some())
     }
 
     pub(super) fn remove(
@@ -309,18 +417,34 @@ impl AgentGrants {
     /// Remove these websites on this computer, from whichever shared permission they
     /// come. The person's other computers keep them. `pick` gets the Fonso and the site.
     ///
+    /// `only` names the Fonso and the site if it's about one site. While the records pause,
+    /// a permission for it may be on its way that nobody can find here. So the site is then
+    /// removed whether or not something allows it. Without `only` such a removal can't be
+    /// written, and the answer is [`Problem::CatchingUp`] after what is here was removed.
+    ///
     /// An error while it isn't known which ones there are. "None" would be taken
     /// for a removal, and the permission would count again later.
     pub(crate) async fn remove_shared_here(
         &self,
         pick: impl Fn(&GrantHolder, &GrantSubject) -> bool,
+        only: Option<(&str, &GrantSubject)>,
     ) -> Result<Removed, Problem> {
         let pick = |row: &Kept| {
             row.website
                 .clone()
                 .is_some_and(|(agent_id, site)| pick(&GrantHolder::Head { agent_id }, &site))
         };
-        self.remove_kept(pick, true).await
+        self.remove_here(|work| {
+            let picked = work.kept(pick);
+            let paused = work.is_paused();
+            let unseen = only.filter(|_| paused);
+            // Nobody can share a site that has no key, so nothing about it is on its way.
+            let unseen = unseen.and_then(|(agent_id, site)| rules::row_key_of(agent_id, site));
+            let count = work.take_away_here(picked, true, unseen)?;
+            let problem = (paused && only.is_none()).then_some(Problem::CatchingUp);
+            Ok((count, problem))
+        })
+        .await
     }
 
     /// Remove the row with this id on this computer, whether or not a list shows it. The
@@ -334,19 +458,25 @@ impl AgentGrants {
         if mail.listed().await.denies.iter().any(|deny| deny.id == id) {
             return Err(Problem::LiftRequired);
         }
-        let pick = |row: &Kept| row_id(&row.grant_id, row.index) == id;
-        let removed = self.remove_kept(pick, false).await?;
+        let removed = self.remove_here(|work| {
+            let picked = work.kept(|row| row_id(&row.grant_id, row.index) == id);
+            let count = work.take_away_here(picked, false, None)?;
+            let held = || record_of(id).is_some_and(|record| store::holds(&work.state, record));
+            let unknown = work.is_paused() && !held();
+            Ok((count, unknown.then_some(Problem::CatchingUp)))
+        });
+        let removed = removed.await?;
         if mail.sends_under(id).wait().await == Settlement::Unsettled {
             return Err(Problem::SendOutstanding);
         }
         Ok(removed)
     }
 
-    /// `whole_rows` also takes what gives the same row and never came here.
-    async fn remove_kept(
+    /// Remove something on this computer. `run` returns how much it was, and what has to be
+    /// answered in place of that once it's saved.
+    async fn remove_here(
         &self,
-        pick: impl Fn(&Kept) -> bool,
-        whole_rows: bool,
+        run: impl FnOnce(&mut Work<'_>) -> Result<(usize, Option<Problem>), Refusal>,
     ) -> Result<Removed, Problem> {
         if let Some(problem) = self.fleet.unknown() {
             return Err(problem);
@@ -357,32 +487,15 @@ impl AgentGrants {
                 stopping: false,
             });
         }
-        let step = self.fleet_step(|work| {
-            let picked = work.kept(&pick);
-            let count = picked.len();
-            let (here, elsewhere): (Vec<_>, Vec<_>) =
-                picked.into_iter().partition(|row| work.is_here(row));
-            let mut what: Vec<_> = here.iter().map(Kept::cancel).collect();
-            if whole_rows {
-                let keys: BTreeSet<_> = here.iter().map(|row| &row.row_key).collect();
-                what.extend(keys.into_iter().filter_map(|key| cancel_row(key)));
-            }
-            for what in in_records(what.into_iter()) {
-                work.remove(what, Scope::ThisComputer)?;
-            }
-            for row in elsewhere {
-                let mut wish = row.wish(work.env.now_ms);
-                wish.whole_row = whole_rows;
-                store::add_wish(&mut work.wishes, wish);
-            }
-            Ok(count)
-        });
-        let done = step.await.map_err(not_removed)?;
+        let done = self.fleet_step(run).await.map_err(not_removed)?;
         self.fleet.work.notify_one();
-        Ok(Removed {
-            count: done.reply,
-            stopping: !done.stopped.is_empty(),
-        })
+        match done.reply {
+            (_, Some(problem)) => Err(problem),
+            (count, None) => Ok(Removed {
+                count,
+                stopping: !done.stopped.is_empty(),
+            }),
+        }
     }
 
     /// Remove one reviewed permission on every computer.
@@ -398,9 +511,11 @@ impl AgentGrants {
     /// later date than the removal. Naming the row doesn't reach it, so such records
     /// are named by their ids as well: these reach a record whatever the clocks say.
     ///
-    /// Returns whether the row was still here, from whichever record, and the removal,
-    /// if there could be one. There is none while this computer isn't in the group of the
-    /// permission. Then the wish is kept, and carried out when it's back there.
+    /// Returns whether the row was still here, from whichever record, and the removal, if
+    /// there could be one. `(true, None)` says that this computer isn't in the group of the
+    /// permission: it's removed here, and the wish is kept until the computer is back there
+    /// and can write the removal for the others. **Don't confirm the request then.** Once
+    /// that is done, [`Self::unconfirmed_removal`] returns it.
     ///
     /// `StillCounts` when more records need their ids named than one removal can hold.
     /// The same request then has to come again, and it gets another removal for the rest.
@@ -432,17 +547,15 @@ impl AgentGrants {
                 };
                 return Ok(Some((done.removed, Some(record))));
             }
+            // It came again while it waits. The wish keeps its date: what the person has
+            // allowed since then is a new answer.
+            let waits = |wish: &WishedRemoval| wish.revoke_id.as_deref() == Some(request.revoke_id);
+            if work.wishes.iter().any(waits) {
+                return Ok(Some((true, None)));
+            }
             let there = work.kept(|row| row.row_key == request.row_key);
             let removed = !there.is_empty();
-            let elsewhere: Vec<_> = there.into_iter().filter(|row| !work.is_here(row)).collect();
-            let wished = !elsewhere.is_empty();
-            for row in elsewhere {
-                let mut wish = row.wish(now);
-                wish.everywhere = true;
-                wish.revoke_id = Some(request.revoke_id.to_owned());
-                store::add_wish(&mut work.wishes, wish);
-            }
-            if wished && work.env.fleet_id.is_none() {
+            if work.wish_everywhere(&request, there)? {
                 return Ok(Some((true, None)));
             }
             let mut later = work.given_from_now_on(request.row_key);
@@ -465,6 +578,7 @@ impl AgentGrants {
                 record_digest: record.digest.clone(),
                 removed,
                 at_ms: now,
+                unconfirmed: None,
             });
             Ok(Some((removed, Some(record))))
         });
@@ -484,5 +598,49 @@ impl AgentGrants {
             Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => Ok((false, None)),
             Err(problem) => Err(not_removed(problem)),
         }
+    }
+
+    /// A removal that was carried out and that has to be confirmed now.
+    pub(crate) fn unconfirmed_removal(&self) -> Option<Unconfirmed> {
+        let records = self.fleet.records();
+        let mut requests = records
+            .saved
+            .iter()
+            .flat_map(|saved| &saved.requested_removals);
+        requests.find_map(|request| {
+            Some(Unconfirmed {
+                row_id: request.unconfirmed.clone()?,
+                revoke_id: request.revoke_id.clone(),
+                record: RemovalRecord {
+                    id: request.record_id.clone(),
+                    digest: request.record_digest.clone(),
+                },
+            })
+        })
+    }
+
+    /// Wait until [`Self::unconfirmed_removal`] may have a new one.
+    pub(crate) async fn removal_carried_out(&self) {
+        self.fleet.carried_out.notified().await;
+    }
+
+    /// The confirmation of this request was sent. If that can't be saved, the next start sends
+    /// it once more, which does no harm.
+    pub(crate) fn removal_confirmed(&self, revoke_id: &str) {
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            let Records { saved, place, .. } = &mut *records;
+            let Some(saved) = saved else {
+                return;
+            };
+            let requests = saved.requested_removals.iter_mut();
+            let mut sent = false;
+            for request in requests.filter(|request| request.revoke_id == revoke_id) {
+                sent |= request.unconfirmed.take().is_some();
+            }
+            if let (true, Some(place)) = (sent, place) {
+                let _ = place.save(saved);
+            }
+        });
     }
 }

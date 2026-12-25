@@ -491,6 +491,69 @@ async fn a_rule_that_is_removed_during_a_pause_stops_the_email_that_came_with_it
     writes(&fake, 0);
 }
 
+/// The rule or the permission counted when it was saved. The person has read this email and
+/// approved it with the same answer, so it goes all the same, unless they say otherwise.
+#[tokio::test]
+async fn a_pause_that_begins_after_the_save_stops_the_email_only_if_the_person_does() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        Forbidden,
+        Removed,
+    }
+    use Meanwhile::*;
+    for everywhere in [false, true] {
+        for step in [Make, FinalReadBack] {
+            for meanwhile in [Nothing, Forbidden, Removed] {
+                let case = format!("everywhere {everywhere}, {step:?}, {meanwhile:?}");
+                let (fake, paused, release) = pause_at_pass(step, 1);
+                let (f, phone) = paired(&fake).await;
+                let asked = ask(&f, TO_ZOE).await;
+                let record = if everywhere {
+                    signed(&asked.card, right(&phone, &asked.card))
+                } else {
+                    always(&asked.card, "phone.json")
+                };
+                let (_writer, mut outgoing) = asked.answer(record);
+                tokio::time::timeout(HANG_GUARD, paused.notified())
+                    .await
+                    .unwrap();
+                phone.begin_a_pause().await;
+                assert!(in_force(&f).await.is_empty(), "{case}");
+                match meanwhile {
+                    Nothing => {}
+                    Forbidden => {
+                        phone
+                            .deliver(&phone.no(9, one(AGENT), Some(ZOE)).sign())
+                            .await;
+                    }
+                    Removed if everywhere => {
+                        let id = pending(&f).await;
+                        let reply = crate::permissions::operator_revoke_response(&f.planes, &id);
+                        assert_eq!(reply.await, json!({"outcome": "revoked"}), "{case}");
+                    }
+                    Removed => {
+                        let rule = rules(&f).await.remove(0).rule_id;
+                        let store = &f.planes.management.email_rules;
+                        assert!(store.revoke(&rule).await.unwrap(), "{case}");
+                    }
+                }
+                release.send(()).unwrap();
+                let reply = receive(&mut outgoing).await.1;
+                assert_eq!(reply["rule_saved"], true, "{case}: {reply}");
+                match meanwhile {
+                    Nothing => assert_eq!(reply["result"]["status"], "sent", "{case}: {reply}"),
+                    Forbidden => assert_eq!(reply["outcome"], "blocked_by_rule", "{case}"),
+                    Removed => assert_eq!(reply["outcome"], "withdrawn", "{case}: {reply}"),
+                }
+                writes(&fake, usize::from(meanwhile == Nothing));
+                let reviews = f.planes.management.email_rules.open_review_count();
+                assert_eq!(reviews.await, 0, "{case}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_container_that_says_something_else_sends_and_saves_nothing() {
     let other = |sender: &str, agent: &str, to: &str| vec![sending(agent, sender, to)];

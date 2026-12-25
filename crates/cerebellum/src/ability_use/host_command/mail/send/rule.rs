@@ -22,8 +22,9 @@
 //! permission in, and its reply doesn't say that it wasn't saved.
 //!
 //! While the rule or the permission can't count yet, for example because the shared
-//! permissions pause, the answer itself lets this one email go. It's tied to the rule or
-//! the permission, so whatever ends that stops the email here as well.
+//! permissions pause, the answer itself lets this one email go. The same holds if such a pause
+//! begins between the save and the send. The answer is tied to the rule or the permission, so
+//! whatever ends that stops the email here as well.
 
 use std::sync::Arc;
 
@@ -382,7 +383,7 @@ async fn save(
     };
     note_saved(context, services, &rule.id, source);
     if rule.counts {
-        rely_on(services, evaluation, vec![rule.id]).await;
+        rely_on(evaluation, vec![rule.id]);
     }
     Ok(())
 }
@@ -401,11 +402,12 @@ fn note_saved(context: &Context, services: &Services, id: &str, source: &'static
     let _ = services.card.rule.set((id.to_owned(), source));
 }
 
-/// From here on the email needs one of these permissions and no longer the card.
-async fn rely_on(services: &Services, evaluation: &mut Evaluation, permissions: Vec<String>) {
+/// From here on the email needs one of these permissions. The card's answer counts only while
+/// a pause keeps them from counting.
+fn rely_on(evaluation: &mut Evaluation, permissions: Vec<String>) {
     let answered = std::mem::replace(&mut evaluation.path, Path::Covered(permissions));
     if let Path::Review(review) = answered {
-        services.management.email_rules.remove_review(&review).await;
+        evaluation.answered = Some(review);
     }
 }
 
@@ -475,7 +477,7 @@ async fn take_in(
             if let Some(first) = ids.first() {
                 note_saved(context, services, first, "card_answer");
             }
-            rely_on(services, evaluation, ids).await;
+            rely_on(evaluation, ids);
         }
         EnclosedMail::Later => rule_save.pending(),
         EnclosedMail::Refused => {

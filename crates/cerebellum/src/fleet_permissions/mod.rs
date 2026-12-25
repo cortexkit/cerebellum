@@ -50,7 +50,10 @@
 //! **A removal is never answered with "not found" while the state holds a permission that
 //! can count,** also when no list shows it. One that this computer can't write now,
 //! because it isn't in the group of the permission, is kept as a wish in the file and
-//! carried out in the first step after it's back.
+//! carried out in the first step after it's back. If the person asked for a removal on all
+//! computers, the request is confirmed only then, because until then the others still have
+//! the permission. While the records pause, the state may lack permissions, too, so one that
+//! it doesn't hold is answered with [`Problem::CatchingUp`] and not with "not found".
 //!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
@@ -140,6 +143,9 @@ pub(crate) struct Fleet {
     approvals: OnceLock<Arc<dyn Approvals>>,
     /// Wakes the task that talks to Connected Devices.
     work: tokio::sync::Notify,
+    /// Wakes the reader of removals when it has one to confirm that was carried out later
+    /// than it was asked for.
+    carried_out: tokio::sync::Notify,
     /// The running number of the reports since this start.
     reports: AtomicU64,
     /// Each [`Trouble`] that there is now. Health must not wait for a step.
@@ -246,6 +252,9 @@ pub(crate) enum Problem {
     Refused(Refusal),
     /// A removal was refused, so the permission still counts.
     NotRemoved(Refusal),
+    /// The records pause, and it can't be said that a permission isn't there: Connected
+    /// Devices may deliver it again before the pause ends.
+    CatchingUp,
     /// A shared "Don't allow" ends only when a device of the person signs that.
     LiftRequired,
     /// The removal is saved, but it couldn't name every record that allows this
@@ -269,6 +278,7 @@ impl Problem {
             Self::ConnectedDevicesSilent => "connected_devices_unavailable",
             Self::NotSaved | Self::NotOpened => "shared_permissions_not_saved",
             Self::Refused(refusal) | Self::NotRemoved(refusal) => refusal.code(),
+            Self::CatchingUp => "catching_up",
             Self::LiftRequired => "lift_required",
             Self::StillCounts | Self::SendOutstanding => "save_unconfirmed",
         }
@@ -285,6 +295,7 @@ impl Problem {
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
             Self::NotOpened if cfg!(target_os = "macos") => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Check that the disk has free space. Saving is tried again by itself.",
             Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
+            Self::CatchingUp => "This computer is still catching up with your other computers, so it isn't known yet whether this permission is gone. It doesn't count until then. Try again in a minute.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
             Self::StillCounts => "Only a part of this permission could be removed at once, so it still counts. The rest is removed by itself in a moment.",
             Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",
@@ -423,6 +434,12 @@ impl Fleet {
     }
 }
 
+/// When the record in this container was signed.
+fn issued_at_ms(container: &[u8]) -> Option<u64> {
+    let container: serde_json::Value = serde_json::from_slice(container).ok()?;
+    container["record"]["issued_at_ms"].as_u64()
+}
+
 /// One step, or several that are saved together. Nothing outside sees any of it
 /// before [`AgentGrants::fleet_step`] has saved it.
 struct Work<'a> {
@@ -495,9 +512,17 @@ impl Work<'_> {
     /// When a permission or a "Don't allow" was signed. `None` for one that has no
     /// signed form yet.
     fn signed_at_ms(&self, id: &str) -> Option<u64> {
-        let record = self.guard.record(&self.state, id, &self.env)?;
-        let container: serde_json::Value = serde_json::from_slice(&record.container).ok()?;
-        container["record"]["issued_at_ms"].as_u64()
+        issued_at_ms(&self.guard.record(&self.state, id, &self.env)?.container)
+    }
+
+    /// Whether the person has removed this row of a permission of the current group, and the
+    /// removal can't be written.
+    fn is_wished_away(&self, grant_id: &str, row_key: &str) -> bool {
+        let given_at_ms = || self.signed_at_ms(grant_id);
+        self.env.fleet_id.is_some_and(|group| {
+            let mut wishes = self.wishes.iter();
+            wishes.any(|wish| wish.takes(group, grant_id, row_key, given_at_ms))
+        })
     }
 
     fn recheck(&mut self) {
@@ -583,9 +608,13 @@ impl Work<'_> {
     /// Whether this permission was here and can't count any more, for example because the
     /// person removed it.
     fn was_taken_away(&self, id: &str) -> bool {
-        let wished = |wish: &WishedRemoval| wish.grant_ids.iter().any(|gone| gone == id);
+        let named = |wish: &WishedRemoval| wish.grant_ids.iter().any(|gone| gone == id);
+        let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
+        let wished = rows.any(|row| {
+            row.grants.iter().any(|grant| grant.id == id) && self.is_wished_away(id, &row.row_key)
+        });
         let known = self.guard.record(&self.state, id, &self.env).is_some();
-        self.wishes.iter().any(wished) || (known && !self.can_count(id))
+        wished || self.wishes.iter().any(named) || (known && !self.can_count(id))
     }
 
     /// Whether this step has answered that a removal took this permission away.
@@ -758,10 +787,7 @@ impl AgentGrants {
             .map(|here_alone| here_alone.one_from_elsewhere_ended);
         // What the person was told is removed never counts, also while the removal can't be
         // written.
-        let withheld = |record: &RecordOf| {
-            let mut wishes = work.wishes.iter();
-            wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
-        };
+        let withheld = |record: &RecordOf| work.is_wished_away(&record.grant_id, &record.row_key);
         let ended = work.ended_stand_ins(self.stand_ins());
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (mut websites, mut allows) =
@@ -803,6 +829,8 @@ impl AgentGrants {
             mail.keep_older_versions_out()
                 .map_err(|_| Problem::NotSaved)?;
         }
+        let mut requested = work.requested.iter();
+        let some_unconfirmed = requested.any(|request| request.unconfirmed.is_some());
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
@@ -824,6 +852,9 @@ impl AgentGrants {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;
             }
             records.saved = Some(next);
+        }
+        if some_unconfirmed {
+            self.fleet.carried_out.notify_one();
         }
         // From here on nothing can fail, so what is allowed for websites and what is
         // allowed for Apple Mail always come from the same records.

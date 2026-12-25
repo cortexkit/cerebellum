@@ -59,9 +59,12 @@ impl SignedPermission {
 /// Whether the person has removed this row while the computer wasn't in its group. Nobody
 /// can write that removal yet, but the permission never counts here again.
 fn is_wished_away(wishes: &[WishedRemoval], permission: &SignedPermission, key: &str) -> bool {
-    wishes
-        .iter()
-        .any(|wish| wish.names(&permission.grant_id, key))
+    let SignedPermission {
+        fleet_id, grant_id, ..
+    } = permission;
+    let given_at_ms = || issued_at_ms(&permission.container);
+    let mut wishes = wishes.iter();
+    wishes.any(|wish| wish.takes(fleet_id, grant_id, key, given_at_ms))
 }
 
 /// Whether this row of a signed permission counts, or can count later without being signed
@@ -211,6 +214,7 @@ impl AgentGrants {
                         whole_row: false,
                         everywhere: false,
                         revoke_id: None,
+                        row_id: None,
                         at_ms: work.env.now_ms,
                     };
                     store::add_wish(&mut work.wishes, wish);

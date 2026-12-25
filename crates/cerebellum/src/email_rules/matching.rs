@@ -85,6 +85,10 @@ impl SendHandoff {
 pub(crate) struct Evaluation {
     pub(crate) computer: ComputerId,
     pub(crate) path: Path,
+    /// The card's answer that gave the permission in `path`. While the shared records pause,
+    /// no permission lets an email go. A pause can begin after the permission was saved, and
+    /// then this answer is enough for the one email that the person has read.
+    pub(crate) answered: Option<Review>,
 }
 
 #[derive(Debug)]
@@ -369,6 +373,7 @@ impl Store {
                         return Ok(Evaluation {
                             computer,
                             path: Path::Blocked,
+                            answered: None,
                         })
                     }
                     Err(other) => return Err(other),
@@ -383,7 +388,11 @@ impl Store {
                     None
                 };
                 if let Some(path) = path {
-                    return Ok(Evaluation { computer, path });
+                    return Ok(Evaluation {
+                        computer,
+                        path,
+                        answered: None,
+                    });
                 }
             }
             let _ = tokio::time::timeout_at(cutoff, drain.wait()).await;
@@ -497,7 +506,11 @@ pub(crate) struct MarkedRules {
 }
 
 enum MarkedPath {
-    Covered(Vec<String>),
+    Covered {
+        allows: Vec<String>,
+        /// The id of [`Evaluation::answered`].
+        answered: Option<String>,
+    },
     Consumed {
         id: String,
         state: watch::Sender<ReviewState>,
@@ -506,7 +519,7 @@ enum MarkedPath {
 
 impl MarkedRules {
     pub(crate) fn covered(&self) -> bool {
-        matches!(&self.path, MarkedPath::Covered(_))
+        matches!(&self.path, MarkedPath::Covered { .. })
     }
 }
 
@@ -520,12 +533,18 @@ impl CommitRules<'_> {
     ) -> Result<MarkedRules, Refusal> {
         let computer = &evaluation.computer;
         let allows = self.live_allows(scope, computer, current_self)?;
+        let answered = evaluation.answered.as_ref().map(Review::id);
         let path = match &evaluation.path {
             Path::Blocked => Err(Refusal::Blocked),
             Path::Covered(before)
-                if drain.ready() && allows.iter().any(|id| before.contains(id)) =>
+                if drain.ready()
+                    && (allows.iter().any(|id| before.contains(id))
+                        || self.answer_is_enough(scope, computer, answered).is_some()) =>
             {
-                Ok(MarkedPath::Covered(before.clone()))
+                Ok(MarkedPath::Covered {
+                    allows: before.clone(),
+                    answered: answered.map(str::to_owned),
+                })
             }
             Path::Covered(_) => Err(Refusal::Withdrawn),
             Path::Review(review) => {
@@ -569,7 +588,12 @@ impl CommitRules<'_> {
         let allows = self.live_allows(scope, computer, current_self)?;
         let holds = match &evaluation.path {
             Path::Blocked => return Err(Refusal::Blocked),
-            Path::Covered(before) => drain.ready() && allows.iter().any(|id| before.contains(id)),
+            Path::Covered(before) => {
+                let answered = evaluation.answered.as_ref().map(Review::id);
+                drain.ready()
+                    && (allows.iter().any(|id| before.contains(id))
+                        || self.answer_is_enough(scope, computer, answered).is_some())
+            }
             Path::Review(review) => {
                 let pending = self.pending_review(scope, computer, review.id())?;
                 let state = *pending.state.borrow();
@@ -589,13 +613,18 @@ impl CommitRules<'_> {
         let allows = self.live_allows(scope, &marked.computer, current_self)?;
         let mut tied_to = None;
         let allows = match &marked.path {
-            MarkedPath::Covered(before) => {
+            MarkedPath::Covered {
+                allows: before,
+                answered,
+            } => {
                 let allows: Vec<_> = allows
                     .into_iter()
                     .filter(|id| before.contains(id))
                     .collect();
                 if allows.is_empty() {
-                    return Err(Refusal::Withdrawn);
+                    let answer =
+                        self.answer_is_enough(scope, &marked.computer, answered.as_deref());
+                    tied_to.clone_from(&answer.ok_or(Refusal::Withdrawn)?.tied_to);
                 }
                 allows
             }
@@ -619,6 +648,20 @@ impl CommitRules<'_> {
             allows,
             tied_to,
         })
+    }
+
+    /// The answer with this id, if it lets its email go although no permission does: the
+    /// shared records pause, and the person hasn't taken back the permission that came with
+    /// it. The caller has already asked whether something forbids the email.
+    fn answer_is_enough(
+        &self,
+        scope: SendScope<'_>,
+        computer: &ComputerId,
+        answered: Option<&str>,
+    ) -> Option<&PendingReview> {
+        let pending = self.pending_review(scope, computer, answered?).ok()?;
+        let stands = *pending.state.borrow() == ReviewState::Approved;
+        (self.state.shared.paused() && stands).then_some(pending)
     }
 
     pub(super) fn live_allows(
