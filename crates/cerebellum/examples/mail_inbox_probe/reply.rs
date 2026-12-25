@@ -120,6 +120,7 @@ impl Probe {
     /// checks before each sending could not pass.
     pub fn check_replies(&mut self) -> Outcome<()> {
         self.line("\nMail's settings:")?;
+        let mut copies = serde_json::Map::new();
         for (setting, name) in [
             (Setting::Version, "version"),
             (Setting::PrimaryEmail, "primary email"),
@@ -139,12 +140,26 @@ impl Probe {
         ] {
             let answer = self.process.read(Reading::Setting(setting), EVENT);
             let shown = match answer.result {
-                Ok(Some(raw)) => describe::reply(&copy(raw)),
+                Ok(Some(raw)) => {
+                    let raw = copy(raw);
+                    let field = match setting {
+                        Setting::AlwaysCcMyself => Some("cc"),
+                        Setting::AlwaysBccMyself => Some("bcc"),
+                        _ => None,
+                    };
+                    if let (Some(field), Value::Bool(on)) = (field, raw.value()) {
+                        copies.insert(field.into(), on.into());
+                    }
+                    describe::reply(&raw)
+                }
                 Ok(None) => "no value".into(),
                 Err(failure) => why(&failure),
             };
             self.line(format!("  {name}: {shown}"))?;
         }
+        // The scripts that judge the emails expect a copy for the sender then.
+        let path = private_folder()?.join("copies-set.json");
+        std::fs::write(path, serde_json::Value::Object(copies).to_string())?;
         guard::surroundings(&self.facts(Instant::now() + CASE)).map_err(Stop::Refused)
     }
 

@@ -109,6 +109,20 @@ pub(super) fn add_text_may_remain(reply: &mut Value, outcome: &str, signature: O
     reply["message"] = json!(format!("{done}{left} Alfonso removes it as soon as it can. Tell the person, who can also delete it in Mail's settings under Signatures."));
 }
 
+/// Say that Mail put `sender` into Cc or Bcc by itself. `reply` belongs to a call
+/// that ended with `outcome`. The mark is part of the result, because a program
+/// that calls the ability by its own name gets nothing else of the reply.
+pub(super) fn add_copy(reply: &mut Value, outcome: &str, sender: &str) {
+    let what = match outcome {
+        "created" => "the draft also names",
+        _ => "one also went to",
+    };
+    reply["result"]["copy_to_sender"] = json!(true);
+    reply["message"] = json!(format!(
+        "Mail's settings add a copy for the sender, so {what} {sender}."
+    ));
+}
+
 pub(crate) struct Refusal {
     pub(super) code: &'static str,
     /// The command whose outgoing message Mail may keep as a draft.
@@ -366,8 +380,9 @@ impl Sender {
 struct ReadBack {
     sender: String,
     to: Vec<String>,
-    cc_count: u32,
-    bcc_count: u32,
+    /// The addresses in Cc and Bcc. `None` when one of them can't be read.
+    cc: Option<Vec<String>>,
+    bcc: Option<Vec<String>>,
     attachment_count: u32,
     subject: String,
     /// None for a reply: Mail can show the quoted original there.
@@ -375,7 +390,25 @@ struct ReadBack {
 }
 
 impl ReadBack {
-    fn compare(&self, sender: &Sender, draft: &MailDraft) -> Result<(), Refusal> {
+    /// Whether Mail's settings added a copy for the sender. `None` when there is
+    /// any other recipient in Cc or Bcc. Mail adds the sender at most once to
+    /// each of them, so a second entry came from somewhere else.
+    fn copy_to(&self, sender: &Sender) -> Option<bool> {
+        let mut copied = false;
+        for added in [&self.cc, &self.bcc] {
+            match added.as_deref()? {
+                [] => {}
+                [address] if address_eq(address, &sender.address) => copied = true,
+                _ => return None,
+            }
+        }
+        Some(copied)
+    }
+
+    /// Whether this is the message that was asked for, and if so, whether the
+    /// sender gets a copy of it.
+    fn compare(&self, sender: &Sender, draft: &MailDraft) -> Result<bool, Refusal> {
+        let copied = self.copy_to(sender);
         let cause = if !address_eq(read_back_address(&self.sender), &sender.address) {
             "sender"
         } else if self.to.len() != draft.to().len()
@@ -386,7 +419,7 @@ impl ReadBack {
                 .all(|(actual, wanted)| address_eq(actual, wanted))
         {
             "recipients"
-        } else if self.cc_count != 0 || self.bcc_count != 0 {
+        } else if copied.is_none() {
             "cc_bcc"
         } else if self.subject != draft.subject() {
             "subject"
@@ -400,7 +433,7 @@ impl ReadBack {
             // content. Anything in the content came from somewhere else.
             "content"
         } else {
-            return Ok(());
+            return Ok(copied.unwrap_or_default());
         };
         Err(Refusal::mismatch(cause))
     }
@@ -616,6 +649,8 @@ struct Work<A: Adapter, K = NewEmail> {
     restart_expected: bool,
     /// While this exists Mail isn't restarted.
     under_way: Option<UnderWay>,
+    /// Whether the message had a copy for the sender when it was read back last.
+    copied: bool,
 }
 
 impl<A: Adapter> Work<A> {
@@ -657,6 +692,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
             runs_seen: 0,
             restart_expected: false,
             under_way: None,
+            copied: false,
         }
     }
 
@@ -824,10 +860,25 @@ impl<A: Adapter, K: Kind> Work<A, K> {
 
     fn read_back(&mut self, sender: &Sender) -> Result<(), Refusal> {
         let target = self.message.as_mut().expect("constructed message");
-        self.budget
+        self.copied = self
+            .budget
             .event(|time| self.adapter.read_back(time, target))
             .map_err(|error| self.adapter.refusal(self.budget.deadline, error))?
-            .compare(sender, &self.draft)
+            .compare(sender, &self.draft)?;
+        Ok(())
+    }
+
+    /// `done`, and that the sender has a copy if the last look at the message
+    /// showed one.
+    fn with_copy(&self, done: Outcome, sender: &Sender) -> Outcome {
+        if self.copied {
+            Outcome::Copied {
+                outcome: Box::new(done),
+                sender: sender.address.clone(),
+            }
+        } else {
+            done
+        }
     }
 
     /// The last look at the message before the committed Save or Send. The
@@ -882,7 +933,7 @@ impl<A: Adapter, K: Kind> Work<A, K> {
         {
             Outcome::DraftUncertain
         } else {
-            Outcome::Created
+            self.with_copy(Outcome::Created, sender)
         }
     }
 

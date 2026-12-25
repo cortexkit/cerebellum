@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod changes;
+mod copy;
 mod memory;
 mod order;
 mod place;

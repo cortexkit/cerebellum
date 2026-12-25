@@ -344,6 +344,22 @@ mod tests {
         }
     }
 
+    /// Mail adds the sender there when it is set to copy every message to them.
+    #[test]
+    fn a_copy_for_the_sender_may_go_along() {
+        let me = || texts(&[ADDRESS]);
+        for (cc, bcc) in [
+            (me(), texts(&[])),
+            (texts(&[]), me()),
+            (me(), me()),
+            (me(), Some(Value::Missing)),
+        ] {
+            let mut envelope = to(&["ada@example.com"]);
+            (envelope.cc, envelope.bcc) = (cc, bcc);
+            assert!(may_send(&good(), &envelope).is_ok());
+        }
+    }
+
     #[test]
     fn a_message_without_a_readable_recipient_is_refused() {
         assert!(refusal(|_, recipients| *recipients = to(&[])).contains("no To recipient"));

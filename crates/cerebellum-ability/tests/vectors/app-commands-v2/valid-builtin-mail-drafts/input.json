@@ -23,7 +23,10 @@
       },
       "output": {
         "type": "object",
-        "properties": {"status": {"type": "string", "enum": ["created", "uncertain"]}},
+        "properties": {
+          "status": {"type": "string", "enum": ["created", "uncertain"]},
+          "copy_to_sender": {"type": "boolean"}
+        },
         "required": ["status"],
         "additionalProperties": false
       }
@@ -46,7 +49,10 @@
       },
       "output": {
         "type": "object",
-        "properties": {"status": {"type": "string", "enum": ["sent", "uncertain"]}},
+        "properties": {
+          "status": {"type": "string", "enum": ["sent", "uncertain"]},
+          "copy_to_sender": {"type": "boolean"}
+        },
         "required": ["status"],
         "additionalProperties": false
       }

@@ -142,7 +142,7 @@ This works on macOS, with the accounts you set up in Mail.
 2. Keep Mail open. Alfonso doesn't open it by itself.
 3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
-Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can also allow or block addresses and whole domains yourself on the page **Permissions**. A **Don't allow** always wins.
+Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can also allow or block addresses and whole domains yourself on the page **Permissions**. A **Don't allow** always wins. If Mail is set to add a copy to yourself to every message, that copy goes along, although the card doesn't list it.
 
 If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
 

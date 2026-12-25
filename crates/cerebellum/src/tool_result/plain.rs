@@ -688,6 +688,14 @@ pub(super) fn facts(
     {
         lines.push(line);
     }
+    // Somebody whom the caller didn't name got the email, too, and the message says who.
+    if object
+        .get("result")
+        .and_then(|result| result.get("copy_to_sender"))
+        == Some(&Value::Bool(true))
+    {
+        lines.extend(text(object, "message").map(str::to_owned));
+    }
     if text(object, "browser") == Some("user")
         && object.get("input_dispatched").and_then(Value::as_bool) == Some(true)
     {
