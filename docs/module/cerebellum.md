@@ -334,7 +334,7 @@ Withdrawing an approval stops every action that hasn't started yet. An action th
 
 ### `/computer_use/permission_notices`
 
-**Tell you when your Mac asks for a permission.** macOS asks in a window whether a program may, for example, read your Downloads folder. The program waits until somebody answers. When such a window has been open for 20 seconds and nobody is using the Mac, your phone gets a notice with macOS's question. You still answer at the Mac; nothing is clicked for you. The notice goes away once the window is closed. Default `true`. Only macOS shows such windows, so the setting exists only there. Applies right away.
+**Tell you when your Mac asks for a permission.** macOS asks in a window whether a program may, for example, read your Downloads folder. The program waits until somebody answers. When such a window has been open for 20 seconds and nobody is using the Mac, your phone gets a notice with macOS's question. You still answer at the Mac; nothing is clicked for you. The notice goes away once the window is closed. It works once "Browser and Computer Use" is allowed under Privacy & Security → Accessibility, because macOS shows such a window only to programs with that permission. Default `true`. Only macOS shows such windows, so the setting exists only there. Applies right away.
 
 ### `/browser/mode`
 
