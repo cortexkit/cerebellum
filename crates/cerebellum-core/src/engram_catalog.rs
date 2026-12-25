@@ -155,6 +155,8 @@ mod tests {
         mechanism: Mechanism,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        capture: Option<String>,
     }
 
     #[derive(serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,11 @@ mod tests {
                 .is_some_and(|reason| reason.contains("never page or app content")),
             "the private-content entry says it holds no content: {:?}",
             marks.reason
+        );
+        assert_eq!(
+            marks.capture.as_deref(),
+            Some("after_databases"),
+            "a restored chat can be newer than the mark of what it had read"
         );
         let browser = &descriptor.entries[0];
         assert!(
