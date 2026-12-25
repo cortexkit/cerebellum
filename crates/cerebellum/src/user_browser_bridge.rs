@@ -420,6 +420,16 @@ fn wall_clock_ms() -> u64 {
         .max(1)
 }
 
+/// An action that is waiting or running.
+struct Call {
+    route: Route,
+    /// The caller's own signal, which also ends the caller's reply.
+    cancel: CancelHandle,
+    /// The action has failed here, so nothing of it may be sent any more. This
+    /// isn't told to `cancel`: the caller still gets the action's own result.
+    withdrawn: bool,
+}
+
 struct State {
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     next_epoch: u64,
@@ -427,10 +437,10 @@ struct State {
     stopped: bool,
     connection: Option<Connection>,
     replies: BTreeMap<u64, mpsc::Sender<MessageBody>>,
-    calls: BTreeMap<u64, (Route, CancelHandle)>,
+    calls: BTreeMap<u64, Call>,
     controls: BTreeMap<u64, CallControl>,
     /// Whether the socket writer wrote each action's Attach (`true`) or
-    /// dropped it because the action had already been cancelled (`false`),
+    /// dropped it because the action had already ended (`false`),
     /// as it first judged that Attach.
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     attaches_written: BTreeMap<u64, bool>,
@@ -728,9 +738,9 @@ impl UserBrowserBridge {
     pub fn goodbye(&self, route: Route, why: ClaimRelease) {
         let released = self.0.target.end_route(route);
         let mut state = self.state();
-        for (owner, cancel) in state.calls.values() {
-            if *owner == route {
-                cancel.cancel();
+        for call in state.calls.values() {
+            if call.route == route {
+                call.cancel.cancel();
             }
         }
         if let Some(connection) = state.connection.as_mut() {
@@ -744,8 +754,8 @@ impl UserBrowserBridge {
         self.0.target.disconnect();
         let mut state = self.state();
         state.stopped = true;
-        for (_, cancel) in state.calls.values() {
-            cancel.cancel();
+        for call in state.calls.values() {
+            call.cancel.cancel();
         }
         if let Some(connection) = state.connection.as_mut() {
             connection.close(DisconnectReason::Shutdown);
@@ -821,7 +831,8 @@ impl UserBrowserBridge {
         match message.body {
             MessageBody::Attach { .. } | MessageBody::Dispatch => {
                 let registered = state.calls.get(&message.id);
-                let send = registered.is_some_and(|(_, cancel)| !cancel.is_cancelled())
+                let send = registered
+                    .is_some_and(|call| !call.withdrawn && !call.cancel.is_cancelled())
                     && state
                         .controls
                         .get(&message.id)
@@ -893,7 +904,14 @@ impl UserBrowserBridge {
             return outcome;
         };
         let closed = closed.as_mut().expect("connected action has close signal");
-        self.state().calls.insert(id, (route, cancel.clone()));
+        self.state().calls.insert(
+            id,
+            Call {
+                route,
+                cancel: cancel.clone(),
+                withdrawn: false,
+            },
+        );
         self.state().controls.insert(id, control.clone());
         let _registration = Registration {
             bridge: self.clone(),
@@ -1097,7 +1115,9 @@ impl UserBrowserBridge {
         // being sent after cancellation or timeout. On a revision refusal the
         // Attach already arrived and Dispatch was never queued.
         if outcome.attachment_revision_mismatch.is_none() {
-            cancel.cancel();
+            if let Some(call) = self.state().calls.get_mut(&id) {
+                call.withdrawn = true;
+            }
         }
         if !attach_queued {
             outcome.finish(terminal, Some(reason));

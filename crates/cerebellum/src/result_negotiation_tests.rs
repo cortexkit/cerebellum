@@ -217,6 +217,7 @@ async fn malformed_negotiated_reply_uses_known_good_counted_fallback() {
     )
     .unwrap();
     let fallback = tool_result::finish_arbitrated_response(&planes, &request, malformed);
+    assert_eq!(fallback.header.len as usize, fallback.body.len());
     let result: cortexkit_role_tool_provider::result::ToolResult =
         serde_json::from_slice(&fallback.body).unwrap();
     cortexkit_role_tool_provider::result::validate(&result).unwrap();
@@ -235,6 +236,43 @@ async fn malformed_negotiated_reply_uses_known_good_counted_fallback() {
         panic!("health report")
     };
     assert!(metrics["toolResultEncodingFallbacks"].as_u64().unwrap() >= after);
+}
+
+/// A stop writes a plain body, which grows when it takes the caller's format.
+/// With the old length in its header the frame can't be sent.
+#[tokio::test]
+async fn a_stopped_call_in_the_callers_format_can_be_sent() {
+    let planes = bound_planes(Some(vec![
+        cortexkit_role_tool_provider::TOOL_RESULT_V1_CAPABILITY.into(),
+    ]))
+    .await;
+    let frame = |ty, body: Value| {
+        Frame::build_with_version(
+            PROTOCOL_VERSION,
+            ty,
+            control_flags(),
+            9,
+            3,
+            7,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+    };
+    let request = frame(
+        FrameType::Request,
+        json!({"name":"browser_use","arguments":{"action":"click"}}),
+    );
+    let stopped = frame(
+        FrameType::Response,
+        json!({"outcome":"cancelled", "context":null}),
+    );
+    let plain = stopped.body.len();
+    let reply = tool_result::finish_arbitrated_response(&planes, &request, stopped);
+    assert!(reply.body.len() > plain);
+    let mut wire = Vec::new();
+    write_frame(&mut wire, &reply).await.unwrap();
+    let received = read_frame(&mut wire.as_slice()).await.unwrap().unwrap();
+    assert_eq!(received.body, reply.body);
 }
 
 #[tokio::test]
@@ -275,6 +313,7 @@ async fn invalid_v1_shaped_negotiated_reply_uses_fallback() {
     invalid.body = serde_json::to_vec(&body).unwrap();
 
     let fallback = tool_result::finish_arbitrated_response(&planes, &request, invalid);
+    assert_eq!(fallback.header.len as usize, fallback.body.len());
     let result: ToolResult = serde_json::from_slice(&fallback.body).unwrap();
     validate(&result).unwrap();
     assert_eq!(

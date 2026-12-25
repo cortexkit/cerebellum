@@ -34,6 +34,34 @@ pub(crate) fn request_id(frame: &Frame) -> RequestId {
     (frame.header.channel, frame.header.epoch, frame.header.corr)
 }
 
+static WRONG_LENGTHS: AtomicU64 = AtomicU64::new(0);
+
+/// Give a frame another body, and its header that body's length.
+pub(crate) fn replace_body(frame: &mut Frame, body: Vec<u8>) {
+    frame.header.len = body.len().try_into().expect("wire body fits in u32");
+    frame.body = body;
+}
+
+/// The transport refuses a frame whose header names another length than its
+/// body has, and a refused write ends the connection, and with it the module,
+/// for every caller. So the header follows the body here, and the count in
+/// health says that some code changed a body without [`replace_body`].
+fn with_its_length(mut frame: Frame) -> Frame {
+    if usize::try_from(frame.header.len) != Ok(frame.body.len()) {
+        WRONG_LENGTHS.fetch_add(1, Ordering::Relaxed);
+        let body = std::mem::take(&mut frame.body);
+        replace_body(&mut frame, body);
+    }
+    frame
+}
+
+pub(crate) fn add_health_metrics(metrics: &mut serde_json::Map<String, serde_json::Value>) {
+    metrics.insert(
+        "replyLengthsCorrected".into(),
+        WRONG_LENGTHS.load(Ordering::Relaxed).into(),
+    );
+}
+
 #[derive(Default)]
 pub(crate) struct ConnectionDeadlines {
     pub(crate) pending: std::sync::Mutex<std::collections::BTreeMap<DeliveryId, PendingDelivery>>,
@@ -413,6 +441,7 @@ where
             }
         }
     };
+    let frame = with_its_length(frame);
     prepare(&frame, delivery);
     drain.io(write_frame(writer, &frame)).await?;
     // Flush after at most one buffer's worth of frames, even if producers
@@ -422,6 +451,7 @@ where
         let Some(frame) = drain.try_recv()? else {
             break;
         };
+        let frame = with_its_length(frame);
         let delivery = deadlines.attachments.take(&frame);
         prepare(&frame, delivery);
         drain.io(write_frame(writer, &frame)).await?;
@@ -541,6 +571,38 @@ mod tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_reply_with_a_wrong_length_ends_neither_itself_nor_the_connection() {
+        for wrong_first in [true, false] {
+            let mut wrong = frame(FrameType::Response, 1);
+            wrong.body = b"{\"outcome\":\"cancelled\"}".to_vec();
+            let right = frame(FrameType::Response, 2);
+            let (tx, rx) = mpsc::channel(EGRESS_BUFFER);
+            let frames = if wrong_first {
+                [wrong.clone(), right]
+            } else {
+                [right, wrong.clone()]
+            };
+            for outgoing in frames.clone() {
+                tx.try_send(outgoing).unwrap();
+            }
+            drop(tx);
+            let mut wire = Vec::new();
+            drain_writer_until(&mut wire, rx, Arc::default(), std::future::pending(), None)
+                .await
+                .unwrap();
+            let mut wire = wire.as_slice();
+            for sent in frames {
+                let received = subc_transport::read_frame(&mut wire)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(received.header.corr, sent.header.corr);
+                assert_eq!(received.body, sent.body);
+            }
+        }
     }
 
     #[tokio::test]

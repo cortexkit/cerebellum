@@ -586,7 +586,7 @@ fn project_plain_terminal_response(mut response: Frame, reply: Value) -> Frame {
     };
     match serde_json::from_slice::<ToolResult>(&body) {
         Ok(result) if result::validate(&result).is_ok() => {
-            response.body = body;
+            crate::egress::replace_body(&mut response, body);
             response
         }
         _ => encoding_fallback(response),
@@ -607,25 +607,19 @@ pub(crate) fn finish_arbitrated_response_with_picture_text(
         return response;
     }
 
-    let mut response = match serde_json::from_slice::<Value>(&response.body) {
+    match serde_json::from_slice::<Value>(&response.body) {
         // Check already encoded replies even if the route binding disappeared.
         Ok(reply) if has_tool_result_shape(&reply) => {
             finish_picture_text_response(response, reply, receipt)
         }
         // A terminal stop can win after the handler has published a receipt.
         // The receipt does not negotiate a new format for the plain stop body.
-        Ok(_) if !route_negotiates_tool_result(planes, request) => return response,
+        Ok(_) if !route_negotiates_tool_result(planes, request) => response,
         Ok(reply) if response.body.len() < result::MAX_RESULT_BYTES => {
             project_plain_terminal_response(response, reply)
         }
         _ => encoding_fallback(response),
-    };
-    response.header.len = response
-        .body
-        .len()
-        .try_into()
-        .expect("wire body fits in u32");
-    response
+    }
 }
 
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -662,10 +656,11 @@ fn finish_picture_text_response(
     }
 
     // Keep the full envelope: ToolResult does not model the arbiter's fronting report.
-    response.body.clear();
-    if serde_json::to_writer(&mut response.body, &reply).is_err()
-        || response.body.len() >= result::MAX_RESULT_BYTES
-    {
+    let mut body = std::mem::take(&mut response.body);
+    body.clear();
+    let written = serde_json::to_writer(&mut body, &reply);
+    crate::egress::replace_body(&mut response, body);
+    if written.is_err() || response.body.len() >= result::MAX_RESULT_BYTES {
         return encoding_fallback(response);
     }
     let Ok(result) = serde_json::from_value::<ToolResult>(reply) else {
@@ -718,7 +713,7 @@ fn validate_preserving_picture(reply: &mut Value) -> bool {
 /// broken. The health count makes this otherwise invisible last resort audible.
 fn encoding_fallback(mut response: Frame) -> Frame {
     TOOL_RESULT_ENCODING_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-    response.body = OUTCOME_UNKNOWN_TOOL_RESULT.to_vec();
+    crate::egress::replace_body(&mut response, OUTCOME_UNKNOWN_TOOL_RESULT.to_vec());
     response
 }
 

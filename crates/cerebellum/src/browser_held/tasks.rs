@@ -414,7 +414,8 @@ async fn execute(
     let reply = terminal.unwrap_or_else(|| {
         let mut reply = resume.frame;
         reply.header.ty = FrameType::Response;
-        reply.body = serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
+        let body = serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
+        crate::egress::replace_body(&mut reply, body);
         reply
     });
     (reply, evidence, release)

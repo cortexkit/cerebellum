@@ -411,7 +411,8 @@ impl CallRecords {
         // A continuation has no initial recipient for an initial-only reply.
         // Keep the durable settlement, but do not offer the picture as an overlay.
         let retained = release.retain_body().then(|| {
-            reply.body = serde_json::to_vec(&body).expect("browser result serializes");
+            let body = serde_json::to_vec(&body).expect("browser result serializes");
+            crate::egress::replace_body(&mut reply, body);
             reply
         });
         let freed = inner.entries[&key].reply_bytes;

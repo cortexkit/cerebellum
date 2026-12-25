@@ -515,6 +515,7 @@ pub(super) fn health_report(
         }
         crate::ability_runtime::add_health_metrics(metrics);
         crate::tool_result::add_health_metrics(metrics);
+        crate::egress::add_health_metrics(metrics);
         metrics.insert(
             "privateContentStore".into(),
             json!(planes.map_or("not_opened", |planes| planes.private_content.health())),
