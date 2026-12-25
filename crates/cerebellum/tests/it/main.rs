@@ -50,6 +50,7 @@ mod readers_review_inventory;
 mod refusal_texts;
 mod review_copy_driver;
 mod session_caller_admission;
+mod shared_permissions;
 mod support;
 mod tests_never_headed;
 

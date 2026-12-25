@@ -4224,6 +4224,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let declarations = declarations.as_object_mut().unwrap();
         assert!(declarations.remove("callosum").is_some());
         assert!(declarations.is_empty());
+        // The pins predate the permissions that count on several computers: the
+        // role that Connected Devices looks for, one capability and four
+        // operations.
+        assert_eq!(
+            fields.remove("role_declarations"),
+            Some(json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}}))
+        );
         // Pin the one ordered addition; the previous full-byte digests still
         // pin every field of the resulting predecessor.
         let provides = manifest["capabilities"]["provides"].as_array_mut().unwrap();
@@ -4246,6 +4253,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .unwrap()
             + 1;
         assert_eq!(provides.remove(revoke), "grant-revoke/v1");
+        assert_eq!(provides.remove(revoke), "grant-revoke-fleet/v1");
         // Version 2 requires the session owner and number alongside the reference.
         // Check the new tag in place before comparing the historical bytes.
         assert_eq!(provides[revoke], "private-content-marks/v2");
@@ -4294,6 +4302,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let mut removed = 0;
         let mut removed_tools = 0;
         let mut removed_detect = 0;
+        let mut removed_shared = 0;
         let mut restored_grant_operations = 0;
         for role in manifest["provides"].as_array_mut().unwrap() {
             if let Some(tools) = role.get_mut("tools").and_then(Value::as_array_mut) {
@@ -4308,6 +4317,19 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                 let before = operations.len();
                 operations.retain(|op| op["name"] != "browser.detect");
                 removed_detect += before - operations.len();
+                let before = operations.len();
+                operations.retain(|op| {
+                    !matches!(
+                        op["name"].as_str(),
+                        Some(
+                            "permissions.record"
+                                | "fleet.record_deliver"
+                                | "fleet.records_held"
+                                | "fleet.records_caught_up"
+                        )
+                    )
+                });
+                removed_shared += before - operations.len();
                 assert!(operations
                     .iter()
                     .all(|op| !retired.iter().any(|(name, _)| op["name"] == *name)));
@@ -4371,6 +4393,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         assert_eq!(removed, 7 + mail_rules);
         assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
+        assert_eq!(removed_shared, 4);
         assert_eq!(restored_grant_operations, 4);
         #[cfg(target_os = "linux")]
         let manifest = {
@@ -4704,11 +4727,18 @@ use browser_definition_history::restore_browser_definition_before_readback;
 /// (`operation_payload`, `role_declarations`) that the older parser does
 /// not know; both are left out of the encoding while empty. Declaring
 /// either one would send HELLO bytes the older daemon was never tested
-/// against, so the HELLO manifest, with and without a browser, carries
-/// neither key.
+/// against, so the HELLO manifest, with and without a browser, stays without
+/// `operation_payload`.
+///
+/// `role_declarations` is declared since this module takes in signed permissions:
+/// Connected Devices finds the modules that do only there. It is safe with an
+/// older daemon, which drops top-level members that it doesn't know, as it does
+/// with the display name and the icon that came later than it. Then nobody
+/// delivers such a permission, and the Fonso asks as before. The declaration
+/// holds nothing else.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn hello_manifest_declares_no_map_an_older_daemon_does_not_know() {
+fn hello_manifest_declares_one_role_and_no_other_map_an_older_daemon_does_not_know() {
     let context = ComputerCapabilityAdvertisementContext {
         inputs: release_inputs_from_build_bindings(fully_bound_release_bindings()),
         permissions: Default::default(),
@@ -4746,12 +4776,14 @@ fn hello_manifest_declares_no_map_an_older_daemon_does_not_know() {
                 .any(|op| op == "ability_use" || op["name"] == "ability_use")
         }));
         assert!(keys.iter().any(|key| *key == "provides"), "{keys:?}");
-        for newer in ["operation_payload", "role_declarations"] {
-            assert!(
-                !keys.iter().any(|key| *key == newer),
-                "HELLO manifest declares `{newer}`: {keys:?}"
-            );
-        }
+        assert_eq!(
+            manifest["role_declarations"],
+            json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}})
+        );
+        assert!(
+            !keys.iter().any(|key| *key == "operation_payload"),
+            "{keys:?}"
+        );
     }
 }
 

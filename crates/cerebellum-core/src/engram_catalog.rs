@@ -255,7 +255,9 @@ mod tests {
     /// the audit trail from backups. Restoring it onto another Mac stays an
     /// explicit operator action. Private-content marks are portable too: a
     /// restore must bring back head marks, which never expire, and the in-use
-    /// marker, which keeps answers marked after an unclean stop.
+    /// marker, which keeps answers marked after an unclean stop. The mark of the
+    /// shared permissions is excluded, because it only helps while it doesn't
+    /// come back together with the journal.
     #[test]
     fn the_catalog_declares_every_tree_with_profiles_excluded_and_journal_portable() {
         let descriptor = parsed();
@@ -269,6 +271,7 @@ mod tests {
             [
                 ("browser", Class::Excluded),
                 ("journal", Class::Portable),
+                ("fleet-guard", Class::Excluded),
                 ("private-content", Class::Portable),
                 ("agent-data", Class::Portable),
                 ("restore-latency", Class::DeviceLocal)
@@ -282,7 +285,7 @@ mod tests {
                 "{tree} is written by the module but not declared"
             );
         }
-        let marks = &descriptor.entries[2];
+        let marks = &descriptor.entries[3];
         assert!(
             marks
                 .reason

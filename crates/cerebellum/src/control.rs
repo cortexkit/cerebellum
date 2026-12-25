@@ -385,6 +385,7 @@ pub(super) async fn handle_control_request(
                 && !crate::agent_data::bind_admitted(&principal, &target)
                 && !catalog_consumer
                 && !management_dispatch::ability_access::bind_admitted(paired, &target)
+                && !crate::fleet_permissions::operations::bind_admitted(paired, &target)
                 && !view_reader
             {
                 return send_principal_denied(
@@ -465,6 +466,7 @@ pub(super) async fn handle_control_request(
                 accepted_facts.peer_build = peer.peer_build;
             }
             accepted_facts.paired_device = paired.device();
+            accepted_facts.record_carrier = paired == PairedBind::RecordCarrier;
             accepted_facts.call_mode =
                 call_mode.unwrap_or(subc_protocol::call_mode::CallMode::Classic);
             if let Some(head) = head {
@@ -534,6 +536,9 @@ pub(super) fn health_report(
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes.management.email_rules.leftovers.health_message();
         if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
+            degrade_health(&mut report, message);
+        }
+        if let Some(message) = planes.management.agent_grants().fleet.health_message() {
             degrade_health(&mut report, message);
         }
         if planes.deleted_fonsos.has_browser_left() {

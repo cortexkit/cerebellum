@@ -35,8 +35,9 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,
         crate::ability_grants::ABILITY_GRANTS_FORMAT,
         crate::email_rules::FORMAT,
-        // Raises no floor: an older build can do without this file.
+        // These two raise no floor: an older build can do without the files.
         crate::deleted_fonso::ENDED_FORMAT,
+        crate::fleet_permissions::FORMAT,
         crate::mail_leftovers::FORMAT,
         crate::mail_replies::FORMAT,
         crate::mail_restart::FORMAT,

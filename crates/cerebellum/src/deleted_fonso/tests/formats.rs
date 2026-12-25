@@ -54,6 +54,12 @@ const FORMATS: &[(&str, Then)] = &[
         "ended-fonsos",
         Kept("it is what keeps the Fonso from getting anything again"),
     ),
+    (
+        "fleet-permissions",
+        Removed(
+            "AgentGrants::remove_agent, which refuses the signed records for good and keeps them",
+        ),
+    ),
     ("launch-attestation", Kept(JOURNAL)),
     ("launch-recovery-clear", Kept(JOURNAL)),
     (

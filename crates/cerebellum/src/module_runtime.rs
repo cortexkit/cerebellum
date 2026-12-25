@@ -200,6 +200,9 @@ pub(super) async fn run(
             .then(|| crate::deleted_fonso::start(planes.clone()))
             .flatten();
         #[cfg(not(test))]
+        let _shared_permissions = real_module
+            .then(|| crate::fleet_permissions::start(Arc::clone(planes.management.agent_grants())));
+        #[cfg(not(test))]
         let _grant_revokes = bus
             .as_ref()
             .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));

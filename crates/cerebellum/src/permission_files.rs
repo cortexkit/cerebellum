@@ -27,6 +27,7 @@ const JOURNAL_FILES: &[&str] = &[
     crate::cingulate_client::desk::CINGULATE_RAISED_FILE,
     crate::email_rules::FILE,
     "email-rules.json.pending",
+    crate::fleet_permissions::FILE,
     // An id in it stops a Fonso, so nobody else may add one.
     crate::deleted_fonso::ENDED_FILE,
     // Not permissions, but nobody else may remove or change them either.

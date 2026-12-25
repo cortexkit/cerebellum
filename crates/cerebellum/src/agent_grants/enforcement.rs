@@ -280,16 +280,13 @@ impl GrantUse {
                 let mut state = store.state.lock();
                 let now = store.now_ms();
                 self.inner.refresh_lease(&mut state);
-                state.stored().as_ref().ok().and_then(|stored| {
-                    stored
-                        .grants
-                        .iter()
-                        .find(|row| {
-                            row.id == self.inner.row.id
-                                && row.holder == self.inner.row.holder
-                                && self.inner.usable(&state, row, now)
-                        })
-                        .cloned()
+                state.counting().and_then(|mut rows| {
+                    rows.find(|row| {
+                        row.id == self.inner.row.id
+                            && row.holder == self.inner.row.holder
+                            && self.inner.usable(&state, row, now)
+                    })
+                    .cloned()
                 })
             }
             .ok_or(GrantLapse::Ended)?;
@@ -304,8 +301,11 @@ impl GrantUse {
             let mut state = store.state.lock();
             let now = store.now_ms();
             self.inner.refresh_lease(&mut state);
-            let stored = state.stored().as_ref().map_err(|_| GrantLapse::Ended)?;
-            if stored.grants.contains(&current) {
+            let unchanged = state
+                .counting()
+                .ok_or(GrantLapse::Ended)?
+                .any(|row| *row == current);
+            if unchanged {
                 return self
                     .inner
                     .usable(&state, &current, now)
@@ -634,6 +634,8 @@ impl AgentGrants {
             GrantDemand::App { .. } | GrantDemand::Takeover => None,
         };
         if target == Some(BrowserTarget::UserBrowser) {
+            // No signed record allows anything in the person's own browser, so
+            // this looks only at the rows of this computer.
             // Browser demands are pure comparisons. Select the row and its
             // issuance together, so even an identical replacement cannot lend
             // a new witness to a caller that used the previous row.

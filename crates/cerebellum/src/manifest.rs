@@ -216,6 +216,10 @@ fn management_surface() -> ProviderRole {
             ),
             (crate::permissions::LIST, "List live agent and worker permissions. Cingulate aggregator only."),
             (crate::permissions::REVOKE, "Revoke a permission by id and stop work using it. Cingulate aggregator only."),
+            (crate::permissions::RECORD, "Return the signed record behind a permission that counts on several computers. Cingulate aggregator only."),
+            (crate::fleet_permissions::operations::DELIVER, "Take in one signed permission or removal that counts on several computers. Connected Devices only."),
+            (crate::fleet_permissions::operations::HELD, "Return the signed permissions and removals that this computer holds. Connected Devices only."),
+            (crate::fleet_permissions::operations::CAUGHT_UP, "Note that every signed removal has been delivered. Connected Devices only."),
             (crate::private_content::QUERY, "Query scope and parent-head private-content provenance. Broca only."),
             (
                 crate::management::SESSION_TURN_ENDED,
@@ -241,6 +245,8 @@ fn management_surface() -> ProviderRole {
                 name,
                 crate::management::REVOKE_ACCESS
                     | crate::permissions::REVOKE
+                    | crate::fleet_permissions::operations::DELIVER
+                    | crate::fleet_permissions::operations::CAUGHT_UP
                     | crate::management_dispatch::ability_access::GRANT
                     | crate::management_dispatch::ability_access::REVOKE
                     | email::RULES_ADD
@@ -533,6 +539,18 @@ fn build_with_browser_config_and_provenance(
         // Sandboxed catalog abilities count as Cerebellum's own code.
         .hosts_third_party_code(false)
         .provider_declarations(Some(callosum_declarations()))
+        // Connected Devices delivers signed permission records to the modules
+        // that declare this role, and only the kinds that they name.
+        .role_declarations(
+            [(
+                crate::fleet_permissions::operations::ROLE.to_owned(),
+                serde_json::Map::from_iter([(
+                    "kinds".to_owned(),
+                    json!(crate::fleet_permissions::operations::KINDS),
+                )]),
+            )]
+            .into(),
+        )
         .registration_channel(true)
         .provenance(provenance)
         .self_signals(Some(self_signals()))
@@ -591,6 +609,7 @@ fn build_with_browser_config_and_provenance(
             provides: vec![
                 crate::permissions::CAPABILITY.to_string(),
                 crate::grant_revokes::CAPABILITY.to_string(),
+                crate::grant_revokes::EVERYWHERE_CAPABILITY.to_string(),
                 crate::private_content::CAPABILITY.to_string(),
                 cortexkit_role_agent_data::PROVIDES.to_string(),
                 crate::ability_catalog::CAPABILITY.to_string(),
@@ -1346,6 +1365,10 @@ mod tests {
             crate::management::REVOKE_ACCESS,
             crate::permissions::LIST,
             crate::permissions::REVOKE,
+            crate::permissions::RECORD,
+            crate::fleet_permissions::operations::DELIVER,
+            crate::fleet_permissions::operations::HELD,
+            crate::fleet_permissions::operations::CAUGHT_UP,
             crate::private_content::QUERY,
             crate::management::SESSION_TURN_ENDED,
         ];
