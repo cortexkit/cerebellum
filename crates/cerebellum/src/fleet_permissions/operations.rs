@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
 //! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
-//! | `fleet.records_caught_up {through, fleet_id}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`AgentGrants::shared_caught_up`]. |
+//! | `fleet.records_caught_up {through, fleet_id, request?}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`AgentGrants::shared_caught_up`]. |
 //!
 //! Only `reserved:callosum` may call them, on the route that it opens for itself.
 //! A paired phone or app comes over the same principal and isn't admitted here.
@@ -37,7 +37,7 @@ use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::{Problem, Records};
+use super::{Asked, Problem, Records};
 use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
@@ -66,6 +66,12 @@ pub(crate) fn is_operation(method: &str) -> bool {
     matches!(method, DELIVER | HELD | CAUGHT_UP)
 }
 
+/// Whether a question to Connected Devices can have this name, as its contract limits it.
+fn names_a_question(name: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    (1..=64).contains(&name.len()) && name.bytes().all(allowed)
+}
+
 /// Whether this record is a permission, by its own word. Nobody has checked it yet.
 pub(super) fn is_permission(record: &Value) -> bool {
     record["kind"] == PERMISSION
@@ -89,6 +95,21 @@ const TAP_ANSWER_LASTS: Duration = Duration::from_secs(2);
 const MAX_UNSAVED: usize = 64;
 
 impl Records {
+    /// Whether a `fleet.records_caught_up` with this `request` answers the last question for
+    /// everything that Connected Devices took over.
+    fn is_answered_by(&self, request: Option<&str>) -> bool {
+        match &self.asked {
+            // The book forgets its question when the group changes and when the watch ends.
+            Some(Asked::Named(name)) => {
+                request == Some(name.as_str()) && self.book.answered(request)
+            }
+            Some(Asked::Unnamed(group)) => {
+                request.is_none() && self.book.fleet_id() == Some(group.as_str())
+            }
+            None => false,
+        }
+    }
+
     /// See [`Records::asked_for_all`].
     fn delivery_came(&mut self) {
         if self.asked_for_all.is_some() {
@@ -175,7 +196,12 @@ pub(crate) async fn handle(
                 return invalid(writer, route, "through").await;
             };
             let fleet_id = params.get("fleet_id").and_then(Value::as_str);
-            grants.shared_caught_up(through, fleet_id).await
+            let request = match params.get("request") {
+                None => None,
+                Some(Value::String(name)) if names_a_question(name) => Some(name.as_str()),
+                Some(_) => return invalid(writer, route, "request").await,
+            };
+            grants.shared_caught_up(through, fleet_id, request).await
         }
     };
     let (ver, channel, epoch, corr) = route;
@@ -358,32 +384,45 @@ impl AgentGrants {
     ///
     /// It can't know of a restore before it was asked: by its own books this computer
     /// has all that it ever delivered. So the call ends the pause only after this
-    /// start's own question for everything was taken over. It also needs the keys,
-    /// because a removal that waits for its check would otherwise not count yet
-    /// when the permissions do. While the pause lasts, the outbox goes on asking, so
-    /// a call that came too early comes again.
+    /// start's own question for everything was taken over. If Connected Devices gives
+    /// the name of a question back, only the call with that name counts, because one
+    /// without it was on its way before the question or answers nobody's. It also
+    /// needs the keys, because a removal that waits for its check would otherwise not
+    /// count yet when the permissions do. While the pause lasts, the outbox goes on
+    /// asking, so a call that came too early comes again.
     pub(super) async fn shared_caught_up(
         &self,
         through: u64,
         fleet_id: Option<&str>,
+        request: Option<&str>,
     ) -> Result<Value, Problem> {
-        let asked_about = self.fleet.records().asked_about.clone();
-        let step = self.fleet_step(|work| {
-            work.in_a_group()?;
-            let asked = asked_about.is_some() && asked_about.as_deref() == work.env.fleet_id;
-            if !asked || work.env.keys.is_none() {
-                return Ok(());
-            }
-            // What was delivered while nobody could read the keys is checked now, in
-            // the same step in which the permissions begin to count again.
-            work.recheck();
-            let step = work
-                .guard
-                .records_caught_up(&work.state, through, fleet_id, &work.env)?;
-            work.take(step);
-            Ok(())
-        });
-        step.await?;
+        let unnamed = matches!(self.fleet.records().asked, Some(Asked::Unnamed(_)));
+        // Connected Devices can have been updated since that question. The new version
+        // doesn't know of it and says by its own books that everything was delivered.
+        let from_before = unnamed && request.is_none() && self.fleet.names_resync().await;
+        // The email rules first, then the records, as for every step. The computer can
+        // leave its group while this waits for them, so what was asked is looked at
+        // only afterwards.
+        let mut mail = self.fleet.mail().lock().await;
+        crate::journal::off_worker(|| {
+            let mut records = self.fleet.records();
+            let answers = !from_before && records.is_answered_by(request);
+            self.fleet_step_locked(&mut mail, &mut records, None, |work| {
+                work.in_a_group()?;
+                if !answers || work.env.keys.is_none() {
+                    return Ok(());
+                }
+                // What was delivered while nobody could read the keys is checked now, in
+                // the same step in which the permissions begin to count again.
+                work.recheck();
+                let step =
+                    work.guard
+                        .records_caught_up(&work.state, through, fleet_id, &work.env)?;
+                work.take(step);
+                Ok(())
+            })
+        })?;
+        drop(mail);
         self.fleet.work.notify_one();
         Ok(json!({}))
     }

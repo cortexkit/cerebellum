@@ -15,6 +15,7 @@ use subc_client_rs::consumer::{ConsumerOptions, SubscribeOptions, Subscription};
 use subc_client_rs::SubcConsumer;
 use subc_protocol::{BindIdentity, RouteTarget};
 
+use crate::cingulate_client::features::module_provides;
 use crate::login_capture::vault::{ClaustrumVault, CookieVault};
 
 pub(super) const KEY_BOOK: &str = "callosum.fleet_keybook_watch";
@@ -24,6 +25,10 @@ pub(super) const SIGN_DENY: &str = "callosum.fleet_deny_sign";
 pub(super) const RESYNC: &str = "callosum.fleet_resync";
 
 const MODULE: &str = "callosum";
+
+/// Connected Devices declares this when [`RESYNC`] may carry a name that comes back with the
+/// answer. A version that doesn't declare it refuses the whole question because of the name.
+const NAMED_RESYNC: &str = "fleet-resync-request/v1";
 
 /// For one call, and for opening the watch.
 pub(super) const LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_CALL_MS);
@@ -69,6 +74,10 @@ pub(crate) type Answered<'a> = Later<'a, Result<Value, Failed>>;
 pub(crate) trait Carrier: Send + Sync {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_>;
 
+    /// Whether [`RESYNC`] may carry a name now. `false` also when nobody can tell. Ask each
+    /// time: Connected Devices can be updated or put back while this program runs.
+    fn names_resync(&self) -> Later<'_, bool>;
+
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>>;
 }
 
@@ -92,7 +101,7 @@ impl ConnectedDevices {
     }
 }
 
-fn request(method: &str, params: &Value) -> Vec<u8> {
+pub(super) fn request(method: &str, params: &Value) -> Vec<u8> {
     let request = json!({"method": method, "params": params});
     request.to_string().into_bytes()
 }
@@ -109,6 +118,13 @@ impl Carrier for ConnectedDevices {
             })
             .await
             .map_err(|_| NoAnswer)?
+        })
+    }
+
+    fn names_resync(&self) -> Later<'_, bool> {
+        Box::pin(async move {
+            let provides = module_provides(&self.connection_file, MODULE, NAMED_RESYNC);
+            tokio::time::timeout(LIMIT, provides).await.unwrap_or(false)
         })
     }
 

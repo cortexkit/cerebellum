@@ -212,7 +212,7 @@ impl Phone {
     /// Everything was delivered, so a pause ends.
     pub(crate) async fn caught_up(&self) {
         self.grants.fleet.ask_for_all(FLEET).await;
-        let caught_up = self.grants.shared_caught_up(1, Some(FLEET));
+        let caught_up = self.grants.shared_caught_up(1, Some(FLEET), None);
         caught_up.await.unwrap();
     }
 
