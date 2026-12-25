@@ -93,7 +93,7 @@ With **Ask by level**, the card asks for the level the action needs. If a later 
 - **Up to 30 minutes** covers only the exact sites named on the card. The clock starts when Approvals accepts your answer on the requesting computer. Time asleep counts. Using the permission or changing the clock doesn't extend it. Restarting Browser and Computer Use ends temporary access, but restarting Chrome alone doesn't.
 - **Always** survives both restarts. The card says whether it covers only the exact site or the domain and its subdomains. Domain access applies only over HTTPS on port 443.
 - **Eligible public sites**, under **Danger zone** when offered, covers Browse or Edit, never Full site access.
-- **Don't allow** refuses the request. An unanswered card also expires without granting access. If you save **Don't allow** for an email address, it also covers these other spellings of it: upper and lower case, anything from a `+` to the `@`, the dots in a Gmail address, the dots, hyphens and underscores in a Proton address, the dots and hyphens in a Yandex address, and the other domains of Gmail, iCloud, Proton and Yandex. Other providers may have more names for one mailbox.
+- **Don't allow** refuses the request. An unanswered card also expires without granting access.
 
 If the computer's clock moves back and Approvals can't establish which answer came last, Browser and Computer Use leaves the existing permission unchanged. You can still withdraw it in Permissions.
 
@@ -138,11 +138,11 @@ To stop it, untick the ability on the same page and save, or press **Revoke** be
 
 This works on macOS, with the accounts you set up in Mail.
 
-1. Turn on the ability for writing emails for one Fonso, in the same place as above.
+1. Turn on **Writing in Apple Mail** for one Fonso, in the same place as above.
 2. Keep Mail open. Alfonso doesn't open it by itself.
 3. The first time, macOS asks whether Browser and Computer Use may control Mail. Choose **Allow**. If you declined, turn it on in System Settings > Privacy & Security > Automation.
 
-Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can also allow or block addresses and whole domains yourself on the page **Permissions**. A **Don't allow** always wins.
+Drafts are saved in Mail without a card. An email that goes out comes to you as a card first, with every recipient, the subject and the text. If it goes to one person only, the card also offers **Always allow emails to** that address, which asks to verify that it's you. You can remove it again on the page **Permissions**.
 
 If the Fonso also has **Mail to one address**, it can answer that mail. A reply goes only to the sender, and you see every one on a card, whatever you allow for new emails. The card tells you when Alfonso can't be sure who really sent the original email. An automation can't reply.
 
@@ -208,7 +208,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
-- **To whom your Fonsos may send emails without asking, and to whom never**, with the addresses.
+- **To whom your Fonsos may send emails without asking**, with the addresses.
 - **Two short notes about Apple Mail**: that an email's text may still be among Mail's signatures, and that Alfonso is restarting Mail.
 - **Which emails your Fonsos answered** at the address you gave them, so that the card for a second answer can say so. Each entry is a time and a code that can't be turned back into the email: no address, subject or text. At most 5,000 entries are kept.
 - **Approval cards you haven't answered yet**, with the site or app each one is about.
@@ -216,7 +216,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed or blocked for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
+CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
 
 Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration folder: `~/.config` on macOS and Linux, `%APPDATA%` on Windows, or `XDG_CONFIG_HOME` when that is set.
 

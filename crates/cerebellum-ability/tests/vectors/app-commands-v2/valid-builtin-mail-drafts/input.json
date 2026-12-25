@@ -3,7 +3,7 @@
   "name": "@cortexkit/ability-mail-drafts",
   "namespace": "mail_drafts",
   "version": "1.0.0",
-  "title": "Apple Mail commands",
+  "title": "Writing in Apple Mail",
   "operations": [
     {
       "name": "create_draft",
