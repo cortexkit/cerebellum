@@ -16,6 +16,10 @@ cd "$scratch/repo"
 # The build script's reviewed paths include .github/workflows/release.yml;
 # Cargo reruns a build script on every build while a watched path is missing.
 cp -R "$here/../crates" "$here" "$here/../.github" "$here/../engram-catalog.json" .
+# A release branch already carries the binding lines of the four keys that name a
+# reviewed commit. The fixture binds its own in those places, so start without them.
+grep -v -E '^export CEREBELLUM_(MACOS_ABILITY_READERS|MACOS_PICTURE_TEXT|APP_COMMANDS|MAIL_ADDRESS)_REVIEW_REVISION=' \
+  "$here/release-build.sh" > scripts/release-build.sh
 cat > Cargo.toml <<'EOF'
 [workspace]
 members = ["crates/cerebellum", "crates/cerebellum-ability-fda", "crates/cerebellum-ability-pim"]
@@ -127,9 +131,7 @@ release_script=scripts/release-build.sh
 binding="export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=macos-ability-readers-review/v1@${key##*@}"
 anchor='# The readers binding line goes directly below this line.'
 unbound="$scratch/unbound-release-build.sh"
-# A readers release branch already carries a binding line; the fixture binds
-# its own key in that one place, so start from the script without it.
-grep -v -E '^export CEREBELLUM_MACOS_ABILITY_READERS_REVIEW_REVISION=' "$release_script" > "$unbound" || true
+cp "$release_script" "$unbound"
 # Write the unbound script back with <line> directly below the anchor.
 bind_below_anchor() {
   awk -v anchor="$anchor" -v line="$1" '{ print } $0 == anchor { print line }' \
@@ -291,7 +293,7 @@ expect_refused 'committed backup catalog edit' 'the key is stale' reader_build -
 # Exercise the same pair of exports against both production build guards in
 # this disposable workspace. The fixture never builds the real tools.
 picture_anchor='# macOS picture-text review binding (leave unbound until reviewed).'
-awk '!/^export CEREBELLUM_MACOS_PICTURE_TEXT_REVIEW_REVISION=/' "$unbound" > "$release_script"
+cat "$unbound" > "$release_script"
 cat >> crates/cerebellum/fixture.rs <<'EOF'
 #[cfg(all(target_os = "macos", not(macos_picture_text_reviewed)))]
 compile_error!("the paired fixture did not bind the picture review key");
