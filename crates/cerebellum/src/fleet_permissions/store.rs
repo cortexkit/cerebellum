@@ -140,9 +140,23 @@ impl WishedRemoval {
             && (self.whole_row || self.grant_ids == other.grant_ids)
     }
 
-    /// Whether this permission gives the row that is to go.
-    pub(super) fn names(&self, grant_id: &str, row_key: &str) -> bool {
-        self.row_key == row_key && self.grant_ids.iter().any(|id| id == grant_id)
+    /// Whether this row of this permission is to go. `given_at_ms` says when the person gave
+    /// the permission, if that can be read.
+    ///
+    /// It's what the removal itself would take away: the named permissions, and with the whole
+    /// row also every other one of the group that was given before.
+    pub(super) fn takes(
+        &self,
+        fleet_id: &str,
+        grant_id: &str,
+        row_key: &str,
+        given_at_ms: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        let named = || self.grant_ids.iter().any(|id| id == grant_id);
+        let given_before = || given_at_ms().is_none_or(|given| given < self.at_ms);
+        self.row_key == row_key
+            && self.fleet_id == fleet_id
+            && (named() || (self.whole_row && given_before()))
     }
 }
 

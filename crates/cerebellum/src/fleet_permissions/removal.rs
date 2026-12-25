@@ -223,7 +223,7 @@ impl Work<'_> {
     /// it's in now, and forget what nothing is left of.
     ///
     /// Call it before anything of this step is published. A wish that can't be carried
-    /// out, because there is no room, stays, and what it names is withheld.
+    /// out, because there is no room, stays, and what it would take away is withheld.
     pub(super) fn carry_out_wishes(&mut self) {
         if self.wishes.is_empty() {
             return;

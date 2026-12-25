@@ -290,6 +290,19 @@ async fn a_wish_that_finds_no_room_still_keeps_its_permission_from_counting() {
     desk.caught_up().await;
     assert!(!desk.allows(SITE, COMPOSE));
     assert!(desk.allows(OTHER_SITE, COMPOSE));
+    // The Fonso gave up the site, so a permission from before that comes only now is no new
+    // answer. A later one is.
+    desk.deliver(&permission(3, &[EXAMPLE]).sign())
+        .await
+        .unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+    let rows = list(&page(&desk, true), json!({})).await;
+    let ids: Vec<_> = rows.iter().map(|row| row["id"].clone()).collect();
+    assert_eq!(ids, [json!(row_id(2, 0))]);
+    let mut later = permission(4, &[EXAMPLE]);
+    later.issued_at_ms = NOW + 60_000;
+    desk.deliver(&later.sign()).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
     assert!(saved(&desk).get("wished_removals").is_some());
 }
 

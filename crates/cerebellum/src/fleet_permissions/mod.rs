@@ -434,6 +434,12 @@ impl Fleet {
     }
 }
 
+/// When the record in this container was signed.
+fn issued_at_ms(container: &[u8]) -> Option<u64> {
+    let container: serde_json::Value = serde_json::from_slice(container).ok()?;
+    container["record"]["issued_at_ms"].as_u64()
+}
+
 /// One step, or several that are saved together. Nothing outside sees any of it
 /// before [`AgentGrants::fleet_step`] has saved it.
 struct Work<'a> {
@@ -506,9 +512,17 @@ impl Work<'_> {
     /// When a permission or a "Don't allow" was signed. `None` for one that has no
     /// signed form yet.
     fn signed_at_ms(&self, id: &str) -> Option<u64> {
-        let record = self.guard.record(&self.state, id, &self.env)?;
-        let container: serde_json::Value = serde_json::from_slice(&record.container).ok()?;
-        container["record"]["issued_at_ms"].as_u64()
+        issued_at_ms(&self.guard.record(&self.state, id, &self.env)?.container)
+    }
+
+    /// Whether the person has removed this row of a permission of the current group, and the
+    /// removal can't be written.
+    fn is_wished_away(&self, grant_id: &str, row_key: &str) -> bool {
+        let given_at_ms = || self.signed_at_ms(grant_id);
+        self.env.fleet_id.is_some_and(|group| {
+            let mut wishes = self.wishes.iter();
+            wishes.any(|wish| wish.takes(group, grant_id, row_key, given_at_ms))
+        })
     }
 
     fn recheck(&mut self) {
@@ -594,9 +608,13 @@ impl Work<'_> {
     /// Whether this permission was here and can't count any more, for example because the
     /// person removed it.
     fn was_taken_away(&self, id: &str) -> bool {
-        let wished = |wish: &WishedRemoval| wish.grant_ids.iter().any(|gone| gone == id);
+        let named = |wish: &WishedRemoval| wish.grant_ids.iter().any(|gone| gone == id);
+        let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
+        let wished = rows.any(|row| {
+            row.grants.iter().any(|grant| grant.id == id) && self.is_wished_away(id, &row.row_key)
+        });
         let known = self.guard.record(&self.state, id, &self.env).is_some();
-        self.wishes.iter().any(wished) || (known && !self.can_count(id))
+        wished || self.wishes.iter().any(named) || (known && !self.can_count(id))
     }
 
     /// Whether this step has answered that a removal took this permission away.
@@ -769,10 +787,7 @@ impl AgentGrants {
             .map(|here_alone| here_alone.one_from_elsewhere_ended);
         // What the person was told is removed never counts, also while the removal can't be
         // written.
-        let withheld = |record: &RecordOf| {
-            let mut wishes = work.wishes.iter();
-            wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
-        };
+        let withheld = |record: &RecordOf| work.is_wished_away(&record.grant_id, &record.row_key);
         let ended = work.ended_stand_ins(self.stand_ins());
         let published = work.in_effect.as_ref().map(|in_effect| {
             let (mut websites, mut allows) =
