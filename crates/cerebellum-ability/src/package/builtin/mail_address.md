@@ -10,8 +10,7 @@ subject or message text.
 
 Call these operations from a codemode program. `tools.mail_address.<operation>`
 sends `ability_use` with ability `@cortexkit/ability-mail-address` and returns
-the result object. A direct `ability_use` call shows only “Done.”, or that the
-sender got a copy.
+the result object. A direct `ability_use` call shows none of it.
 
 ## Operations
 
