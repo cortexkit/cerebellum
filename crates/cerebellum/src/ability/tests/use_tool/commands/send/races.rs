@@ -520,7 +520,7 @@ async fn an_agent_release_waits_for_a_mail_call_that_outlives_its_reply() {
 }
 
 #[tokio::test]
-async fn a_matching_block_waits_for_a_send_approved_once() {
+async fn the_removal_of_an_allow_doesnt_wait_for_a_send_approved_once() {
     let (fake, paused, release) = pause_before_event(Send);
     let f = rig_for(&fake, true);
     let (waiting, approval) = review::scripted_file(&f);
@@ -543,55 +543,9 @@ async fn a_matching_block_waits_for_a_send_approved_once() {
     tokio::pin!(removal);
     assert!(poll_once(removal).await.is_ready());
 
-    let block = add(&f, Effect::Block);
-    tokio::pin!(block);
-    assert!(
-        poll_once(block.as_mut()).await.is_pending(),
-        "the Block was confirmed over a Send it matches"
-    );
     release.send(()).unwrap();
-    tokio::time::timeout(HANG_GUARD, block).await.unwrap();
+    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
     assert!(fake.steps().contains(&Send));
-    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
-}
-
-#[tokio::test]
-async fn a_block_waits_for_any_one_recipient_whatever_its_letter_case() {
-    const TO: &str = r#"{"from":"From@example.net","to":["first@example.org","Other@Example.COM"],"subject":"Subject","body":"Body"}"#;
-    let (fake, paused, release) = pause_before_event(Send);
-    let f = rig_for(&fake, false);
-    add(&f, Effect::Allow).await;
-    let (_writer, mut outgoing) = start(&f, TO).await;
-    tokio::time::timeout(HANG_GUARD, paused.notified())
-        .await
-        .unwrap();
-
-    let mut waiting = Vec::new();
-    for (kind, value, matches) in [
-        ("exact", "first@EXAMPLE.org", true),
-        ("exact", "Other@example.com", true),
-        ("exact", "other@example.com", true),
-        ("domain", "EXAMPLE.com", true),
-        ("exact", "another@example.com", false),
-        ("domain", "example.net", false),
-    ] {
-        let recipients = RecipientScope::parse(kind, Some(value)).unwrap();
-        let f = &f;
-        let mut block = Box::pin(async move { add_for(f, Effect::Block, &recipients).await });
-        assert_eq!(
-            poll_once(block.as_mut()).await.is_pending(),
-            matches,
-            "{kind} {value}"
-        );
-        if matches {
-            waiting.push(block);
-        }
-    }
-    release.send(()).unwrap();
-    for block in waiting {
-        tokio::time::timeout(HANG_GUARD, block).await.unwrap();
-    }
-    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
 }
 
 #[tokio::test]
@@ -640,45 +594,6 @@ async fn a_grant_withdrawn_while_the_message_is_built_stops_the_next_write() {
             assert_eq!(reply["residual_message"] == true, made, "{stage:?}");
         }
     }
-}
-
-#[tokio::test]
-async fn a_matching_block_is_visible_while_its_save_waits_for_send() {
-    let (fake, entered, release) = pause_adapter(Send, true);
-    let f = rig_for(&fake, false);
-    add(&f, Effect::Allow).await;
-    let (_writer, mut outgoing) = start(&f, SEND).await;
-    tokio::time::timeout(HANG_GUARD, entered.notified())
-        .await
-        .unwrap();
-
-    let block = add(&f, Effect::Block);
-    tokio::pin!(block);
-    assert!(poll_once(block.as_mut()).await.is_pending());
-    let rules = f
-        .planes
-        .management
-        .email_rules
-        .list(Some(AGENT))
-        .await
-        .unwrap();
-    assert!(rules.iter().any(|rule| rule.effect == Effect::Block));
-    let reply = exchange(
-        &f,
-        raw(
-            CHANNEL,
-            8,
-            command("send", SEND, "", Some("send-after-block")),
-        ),
-    )
-    .await
-    .1;
-    assert_eq!(reply["outcome"], "blocked_by_rule");
-    writes(&fake, 1);
-
-    release.send(()).unwrap();
-    tokio::time::timeout(HANG_GUARD, block).await.unwrap();
-    assert_eq!(receive(&mut outgoing).await.1["result"]["status"], "sent");
 }
 
 #[tokio::test]

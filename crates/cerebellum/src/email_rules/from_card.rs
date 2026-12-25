@@ -1,7 +1,7 @@
 //! Save the rule a person chose on the card that asked about one email.
 //!
-//! The write itself is `Store::add_locked`, which the Permissions pages use
-//! too. This module only decides whether the choice may still become a rule.
+//! This is the only way in which a rule is made. The write itself is
+//! `Store::add_locked`. This module decides whether the choice may still become a rule.
 //! A choice that the person's device signed for all of their computers goes
 //! through the same checks, and then `fleet_permissions` saves it.
 
@@ -9,7 +9,7 @@ use cerebellum_ability::app_command::address_eq;
 
 use super::{
     matching::{CommitRules, Evaluation, Path, Refusal, ReviewState, SendScope},
-    settle, Add, AddError, ComputerId, Effect, Error, RecipientScope, ReviewedAccount, Rule, Store,
+    Add, AddError, ComputerId, Effect, Error, RecipientScope, ReviewedAccount, Rule, Store,
 };
 use crate::grant_revokes::FirstDrain;
 
@@ -47,7 +47,7 @@ impl<'a> Exact<'a> {
         let [recipient] = scope.recipients else {
             return None;
         };
-        let recipients = RecipientScope::parse("exact", Some(recipient)).ok()?;
+        let recipients = RecipientScope::parse("exact", Some(recipient))?;
         Some(Self {
             scope,
             recipient,
@@ -210,20 +210,18 @@ impl Store {
                 accounts: &[exact.account()],
                 recipients: &exact.recipients,
                 effect: Effect::Allow,
-                replaces: None,
             },
             live,
         );
-        if let Ok(([rule], _)) = saved.as_ref().map(|(created, drain)| (&created[..], drain)) {
+        if let Ok([rule]) = saved.as_deref() {
             tie(&mut rules.state, &rule.rule_id);
         }
         drop(rules);
-        let (created, handoffs) = saved.map_err(|error| match error {
+        let created = saved.map_err(|error| match error {
             AddError::Normal(Error::Stopped) => NotSaved::Stopped,
             AddError::Normal(_) => NotSaved::Failed,
             AddError::SaveUnconfirmed => NotSaved::Unconfirmed,
         })?;
-        settle(handoffs).await.map_err(|_| NotSaved::Unconfirmed)?;
         let [rule] = &created[..] else {
             return Err(NotSaved::Unconfirmed);
         };

@@ -76,7 +76,6 @@ pub(crate) fn dispatch_before_session(frame: &Frame, facts: &AcceptedBindFacts) 
                 .is_some_and(|body| {
                     body["method"].as_str().is_some_and(|method| {
                         is_operation(method)
-                            || super::email::is_operation(method)
                             || method == crate::management::DETECT_BROWSER
                             || method == super::permission_status::METHOD
                             || super::is_permission_windows(method)
@@ -143,10 +142,6 @@ fn admit(facts: &AcceptedBindFacts, method: &str) -> Option<Caller> {
     } else {
         None
     }
-}
-
-pub(super) fn admits_settings_write(facts: &AcceptedBindFacts) -> bool {
-    admit(facts, GRANT).is_some()
 }
 
 struct Params<'a> {

@@ -132,8 +132,6 @@ pub fn browser_control_tools() -> Vec<Tool> {
 /// never appears in a tool listing, so an agent enumerating its capabilities
 /// does not find one it could mistake for an action.
 fn management_surface() -> ProviderRole {
-    use crate::management_dispatch::email;
-
     ProviderRole::ManagementSurface {
         // subc may deliver management calls concurrently across channels while
         // preserving FIFO submission within each; this module then schedules
@@ -227,11 +225,8 @@ fn management_surface() -> ProviderRole {
                  screen at once. Always acknowledges. Prefrontal core only; interim until the \
                  harness publishes turn-ended events.",
             ),
-            (email::SENDERS_LIST, "List the Apple Mail accounts and eligible sender addresses the operator can review."),
-            (email::RULES_ADD, "Save an Apple Mail sending rule for an agent; widening access requires operator confirmation."),
         ]
         .into_iter()
-        .filter(|(name, _)| !email::is_operation(name) || email::advertised())
         .map(|(name, description)| ManagementOperation {
             name: name.to_string(),
             kind: if name == crate::management::IMPORT_LOGIN {
@@ -249,7 +244,6 @@ fn management_surface() -> ProviderRole {
                     | crate::fleet_permissions::operations::CAUGHT_UP
                     | crate::management_dispatch::ability_access::GRANT
                     | crate::management_dispatch::ability_access::REVOKE
-                    | email::RULES_ADD
             ) {
                 // A grant or revoke can rewrite a durable grant store.
                 ManagementOperationKind::Mutate
@@ -446,7 +440,6 @@ pub(crate) fn build_with_provenance(
 
 fn callosum_declarations() -> ProviderDeclarations {
     use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
-    use crate::management_dispatch::email;
 
     // This limits what Connected Devices can offer; the dispatcher still checks who may call.
     // A person reads the title and the description on the page where they
@@ -465,7 +458,7 @@ fn callosum_declarations() -> ProviderDeclarations {
             "description": description,
         })
     };
-    let mut phone_operations = vec![
+    let phone_operations = vec![
         operation(
             LIST,
             "See a Fonso's abilities",
@@ -487,20 +480,6 @@ fn callosum_declarations() -> ProviderDeclarations {
             "Takes an ability away from a Fonso, without a further question.",
         ),
     ];
-    if email::advertised() {
-        phone_operations.extend([
-            operation(
-                email::SENDERS_LIST,
-                "See your Mail accounts",
-                "Shows the accounts in Apple Mail and the addresses a Fonso could send from.",
-            ),
-            operation(
-                email::RULES_ADD,
-                "Add a rule for sending email",
-                "Saves to whom a Fonso may send email without asking, or never. Allowing more asks you to confirm.",
-            ),
-        ]);
-    }
     let declaration = serde_json::Map::from_iter([
         ("version".into(), json!(1)),
         ("phone_operations".into(), json!(phone_operations)),
@@ -1204,26 +1183,6 @@ mod tests {
     }
 
     #[test]
-    fn hello_manifest_never_lets_the_daemon_confirm_an_unblock_without_the_person() {
-        // The daemon may skip its prompt only for operations listed in
-        // `confirm_operations`. Removing a "Don't allow" rule must always
-        // reach the person, so that list never names permissions.unblock.
-        for configured in [false, true] {
-            let manifest = build_with_browser_config("cerebellum", configured);
-            assert!(!manifest
-                .confirm_operations
-                .iter()
-                .flatten()
-                .any(|name| name == crate::permissions::UNBLOCK));
-            assert!(!manifest
-                .routine_operations
-                .iter()
-                .flatten()
-                .any(|name| name == crate::permissions::UNBLOCK));
-        }
-    }
-
-    #[test]
     fn hello_manifest_declares_callosum_ability_settings() {
         let manifest = build("cerebellum");
         assert_eq!(manifest.hosts_third_party_code, Some(false));
@@ -1247,7 +1206,7 @@ mod tests {
                 assert!((1..=limit).contains(&length), "{field}: {text}");
             }
         }
-        let mut expected = json!({
+        let expected = json!({
             "callosum": {
                 "version": 1,
                 "phone_operations": [
@@ -1258,12 +1217,6 @@ mod tests {
                 ]
             }
         });
-        if cfg!(all(target_os = "macos", app_commands_reviewed)) {
-            expected["callosum"]["phone_operations"].as_array_mut().unwrap().extend([
-                json!({"surface": "management", "name": "email_senders.list", "audience": ["phone", "app"]}),
-                json!({"surface": "management", "name": "email_rules.add", "audience": ["phone", "app"]}),
-            ]);
-        }
         assert_eq!(
             canonical_json_bytes(&declarations),
             canonical_json_bytes(&expected)
@@ -1344,7 +1297,7 @@ mod tests {
             panic!("expected one browser.detect")
         };
         assert_eq!(detect.kind, ManagementOperationKind::Query);
-        let mut expected = vec![
+        let expected = vec![
             cortexkit_role_tool_display::DISPLAY_READ,
             "ability_access.choices",
             "ability_access.grant",
@@ -1373,17 +1326,10 @@ mod tests {
             crate::private_content::QUERY,
             crate::management::SESSION_TURN_ENDED,
         ];
-        if cfg!(all(target_os = "macos", app_commands_reviewed)) {
-            expected.extend(["email_senders.list", "email_rules.add"]);
-        }
         assert_eq!(advertised, expected);
         let dispatchable = crate::management::OPERATIONS
             .into_iter()
             .filter(|name| crate::dispatchable_management_operation(name))
-            .filter(|name| {
-                !crate::management_dispatch::email::is_operation(name)
-                    || cfg!(all(target_os = "macos", app_commands_reviewed))
-            })
             .collect::<Vec<_>>();
         assert_eq!(advertised, dispatchable);
         assert!(advertised

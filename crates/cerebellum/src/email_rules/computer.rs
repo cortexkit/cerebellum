@@ -57,10 +57,14 @@ impl ComputerReader {
     }
 }
 
-pub(crate) async fn computer_self(
-    planes: &crate::Planes,
-) -> Result<ComputerId, ComputerUnavailable> {
-    computer_self_on(&planes.management).await
+/// The id of this computer in a test, in place of what Connected Devices says.
+#[cfg(any(test, app_commands_test_support))]
+#[derive(Default)]
+pub(crate) struct Fixture {
+    pub(crate) self_id: Option<ComputerId>,
+    /// What it is from now on, in place of `self_id`.
+    #[cfg(test)]
+    pub(crate) self_now: std::sync::Mutex<Option<Option<ComputerId>>>,
 }
 
 pub(crate) async fn computer_self_on(

@@ -81,7 +81,6 @@ impl Fixture {
                     }],
                     recipients: &RecipientScope::parse("exact", Some(SCOPE)).unwrap(),
                     effect: Effect::Allow,
-                    replaces: None,
                 },
                 || true,
             )

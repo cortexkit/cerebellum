@@ -21,12 +21,6 @@ impl ComputerId {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScopeError {
-    RecipientsInvalid,
-    DomainPublic,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RecipientScope {
@@ -36,22 +30,19 @@ pub(crate) enum RecipientScope {
 }
 
 impl RecipientScope {
-    /// Validate the operator input before doing any Mail reads. The optional
-    /// value is permitted only for an exact or a domain scope.
-    pub(crate) fn parse(kind: &str, value: Option<&str>) -> Result<Self, ScopeError> {
+    /// `None` for anything that isn't an address, a domain or everybody, and for a domain
+    /// where anybody can have an address. Everybody has no value.
+    pub(crate) fn parse(kind: &str, value: Option<&str>) -> Option<Self> {
         match (kind, value) {
-            ("exact", Some(value)) if address_parts(value).is_some() => Ok(Self::Exact {
+            ("exact", Some(value)) if address_parts(value).is_some() => Some(Self::Exact {
                 value: value.into(),
             }),
             ("domain", Some(value)) if valid_domain(value) => {
                 let value = value.to_ascii_lowercase();
-                if public_domain(&value) {
-                    return Err(ScopeError::DomainPublic);
-                }
-                Ok(Self::Domain { value })
+                (!public_domain(&value)).then_some(Self::Domain { value })
             }
-            ("anyone", None) => Ok(Self::Anyone {}),
-            _ => Err(ScopeError::RecipientsInvalid),
+            ("anyone", None) => Some(Self::Anyone {}),
+            _ => None,
         }
     }
 
@@ -176,27 +167,21 @@ mod tests {
             ("anyone", Some("example.org")),
             ("other", None),
         ] {
-            assert_eq!(
-                RecipientScope::parse(kind, value),
-                Err(ScopeError::RecipientsInvalid)
-            );
+            assert_eq!(RecipientScope::parse(kind, value), None);
         }
         for domain in ["Gmail.COM", "mail.gmail.com", "mail.gmx.co.uk"] {
-            assert_eq!(
-                RecipientScope::parse("domain", Some(domain)),
-                Err(ScopeError::DomainPublic)
-            );
+            assert_eq!(RecipientScope::parse("domain", Some(domain)), None);
         }
-        assert!(RecipientScope::parse("exact", Some("person@gmail.com")).is_ok());
+        assert!(RecipientScope::parse("exact", Some("person@gmail.com")).is_some());
         let unlisted = "a.test.unlisted-public-suffix-test";
         assert_eq!(
             crate::public_suffix::registrable_domain(unlisted).as_deref(),
             Some("test.unlisted-public-suffix-test")
         );
-        assert!(RecipientScope::parse("domain", Some(unlisted)).is_ok());
+        assert!(RecipientScope::parse("domain", Some(unlisted)).is_some());
         assert_eq!(
             RecipientScope::parse("domain", Some("Example.ORG")),
-            Ok(RecipientScope::Domain {
+            Some(RecipientScope::Domain {
                 value: "example.org".into()
             })
         );

@@ -81,7 +81,7 @@ async fn dropping_a_sent_request_withdraws_even_when_the_egress_queue_is_full() 
     let wire = Arc::new(Wire::default());
     let (writer, mut receiver) = mpsc::channel(2);
     let request = {
-        let waiting = wire.request(&writer, (7, 9), SUMMARY, None);
+        let waiting = wire.request(&writer, (7, 9), SUMMARY);
         tokio::pin!(waiting);
         let request = tokio::select! {
             _ = &mut waiting => panic!("request should wait for the daemon"),
@@ -232,7 +232,7 @@ async fn every_summary_the_daemon_refuses_is_refused_before_sending() {
     ];
     for (shape, summary) in refused {
         assert_eq!(
-            confirm_operation(Some(&call), &summary, Some("permissions.unblock")).await,
+            confirm(Some(&call), &summary).await,
             Err(Cause::SummaryInvalid),
             "{shape}"
         );
@@ -259,7 +259,7 @@ async fn a_summary_with_an_embedded_fleet_name_is_sent() {
             writer,
             route: (7, 9),
         };
-        let waiting = confirm_operation(Some(&call), &summary, None);
+        let waiting = confirm(Some(&call), &summary);
         tokio::pin!(waiting);
         let request = tokio::select! {
             result = &mut waiting => panic!("{summary}: refused before sending: {result:?}"),

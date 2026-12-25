@@ -260,7 +260,6 @@ async fn a_permission_that_a_no_covers_completely_names_it() {
             accounts: &accounts,
             recipients: &RecipientScope::parse(kind, value).unwrap(),
             effect: Effect::Allow,
-            replaces: None,
         };
         let rule = desk.rules.add(add, || true).await.unwrap().remove(0);
         let rows = list(&page(&desk, true), json!({})).await;
@@ -341,6 +340,58 @@ async fn only_a_lift_ends_a_shared_no_and_every_removal_is_refused() {
     assert!(list(&planes, json!({})).await.is_empty());
     let (_, reply) = ask(&planes, REVOKE, json!({"id": row_id(9, 0)})).await;
     assert_eq!(reply, json!({"outcome": "not_found"}));
+}
+
+/// The computer isn't in the group, so no list has it. It counts again after the return, and
+/// only a signature ends it, whoever of the person's devices signed it.
+#[tokio::test]
+async fn a_no_of_another_group_needs_a_signature_as_well() {
+    use crate::grant_revokes::tests::confirmed;
+    let boss = no(9, one(CEDAR), Some(ACME));
+    let two = "fleet-two";
+    for group in [Value::Null, json!(two)] {
+        for (container, lifted) in [
+            (boss.sign(), false),
+            (boss.sign_here(), false),
+            (boss.sign(), true),
+        ] {
+            let case = format!("to {group}, lifted {lifted}");
+            let desk = Desk::ready().await;
+            desk.deliver(&container).await.unwrap();
+            if lifted {
+                desk.deliver(&boss.lift(12)).await.unwrap();
+            }
+            desk.devices.say(|book| book["fleet_id"] = group.clone());
+            desk.hear().await;
+            if group == two {
+                // The new group begins with a pause. During one, the removal of a lifted
+                // "Don't allow" could be refused only because this computer is catching up.
+                desk.grants.fleet.ask_for_all(two).await;
+                let caught_up = desk.grants.shared_caught_up(1, Some(two), None);
+                caught_up.await.unwrap();
+            }
+            let planes = page(&desk, true);
+            assert!(list(&planes, json!({})).await.is_empty(), "{case}");
+            let row_key = format!("agent:{CEDAR}|ability:apple-mail|email:{ACME}");
+            let everywhere = json!({
+                "scope": "all_computers", "grant_id": id(9), "row_key": row_key,
+            });
+            let reply = ask(&planes, REVOKE, json!({"id": row_id(9, 0)})).await.1;
+            let here = confirmed(&planes, &row_id(9, 0), None).await;
+            if lifted {
+                assert_eq!(reply, json!({"outcome": "not_found"}), "{case}");
+                assert_eq!(here["outcome"], "not_found", "{case}");
+                continue;
+            }
+            assert_eq!(reply["code"], "lift_required", "{case}");
+            assert_eq!(here["outcome"], "check_required", "{case}");
+            let everywhere = confirmed(&planes, &row_id(9, 0), Some(everywhere)).await;
+            assert_eq!(everywhere["outcome"], "check_required", "{case}");
+            desk.devices.say(|_| {});
+            desk.hear().await;
+            assert_eq!(list(&planes, json!({})).await.len(), 1, "{case}");
+        }
+    }
 }
 
 #[tokio::test]

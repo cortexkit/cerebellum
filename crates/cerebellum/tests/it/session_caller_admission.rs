@@ -878,8 +878,6 @@ async fn only_two_management_operations_are_served_outside_a_conversation() {
         ("ability_access.automations", OPERATOR),
         ("browser.detect", OPERATOR),
         ("permission.status", OPERATOR),
-        ("email_senders.list", OPERATOR),
-        ("email_rules.add", OPERATOR),
     ]);
 
     // The manifest leaves out operations this build can't serve, so take the

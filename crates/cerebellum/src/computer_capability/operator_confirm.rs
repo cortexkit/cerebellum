@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use subc_protocol::session::{OperatorConfirmKind, OperatorConfirmReply, OperatorConfirmRequest};
+use subc_protocol::session::{OperatorConfirmReply, OperatorConfirmRequest};
 use subc_protocol::{ErrorBody, Frame, FrameType};
 use tokio::sync::{mpsc, oneshot};
 
@@ -87,13 +87,9 @@ impl Wire {
         writer: &mpsc::Sender<Frame>,
         route: (u16, u32),
         summary: &str,
-        operation: Option<&str>,
     ) -> Result<(), Cause> {
-        // Without an operation the request keeps its older bytes: no kind and
-        // no operation, which the daemon never confirms without a prompt.
-        let request = OperatorConfirmRequest::new(summary, route.0, route.1)
-            .with_kind(operation.map(|_| OperatorConfirmKind::Operation))
-            .with_operation(operation.map(str::to_owned));
+        // It names no kind and no operation, so the daemon never confirms it without a prompt.
+        let request = OperatorConfirmRequest::new(summary, route.0, route.1);
         let body = serde_json::to_vec(&request).map_err(|_| Cause::SummaryInvalid)?;
         let corr = self.correlations.allocate().ok_or(Cause::RouteClosed)?;
         let request = Frame::build(FrameType::Request, crate::control_flags(), 0, 0, corr, body)
@@ -195,10 +191,6 @@ tokio::task_local! {
     pub(crate) static CALL: Call;
 }
 
-pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Cause> {
-    confirm_operation(call, summary, None).await
-}
-
 /// Whether the daemon will show `summary` in its prompt. This copies the
 /// daemon's rule (`valid_summary` in subc-daemon's `operator_confirm`, with the
 /// character set of `is_display_safe_char` in subc-protocol 0.40.6), checked
@@ -233,22 +225,14 @@ fn summary_is_valid(summary: &str) -> bool {
         })
 }
 
-/// Like [`confirm`], but names `operation` with kind `operation` in the
-/// request. The daemon skips its prompt only for operations the manifest lists
-/// in `confirm_operations`.
-pub(crate) async fn confirm_operation(
-    call: Option<&Call>,
-    summary: &str,
-    operation: Option<&str>,
-) -> Result<(), Cause> {
+pub(crate) async fn confirm(call: Option<&Call>, summary: &str) -> Result<(), Cause> {
     if !summary_is_valid(summary) {
         return Err(Cause::SummaryInvalid);
     }
     let call = call.ok_or(Cause::NoChannel)?;
     tokio::time::timeout(
         CONFIRM_LIMIT,
-        call.wire
-            .request(&call.writer, call.route, summary, operation),
+        call.wire.request(&call.writer, call.route, summary),
     )
     .await
     .unwrap_or(Err(Cause::Timeout))

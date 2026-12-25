@@ -1,5 +1,5 @@
 //! What "Always allow emails to …" in Apple Mail means in a signed record, and how one
-//! is written. A "Don't allow" of this computer gets its row here as well.
+//! is written.
 //!
 //! Exactly one form of a permission is known. A row for a sending address that names no recipients
 //! is refused for good: to the library it would be an ordinary permission, and here
@@ -7,15 +7,14 @@
 
 use cerebellum_ability::app_command::address_parts;
 use cingulate_grant::{
-    canonicalize, resource_label, Action, DenyHolder, DenyRow, DenyRowInput, DenySubject, Effect,
-    Resource, ResourceKind, Row, SubjectKind,
+    canonicalize, resource_label, Action, DenyRow, Effect, Resource, ResourceKind, Row, SubjectKind,
 };
 use cortexkit_fleet_guard::cortexkit_fleet_records::fingerprint;
 use cortexkit_fleet_guard::InEffect;
 use serde_json::json;
 
 use super::rules::{ACTION_UNKNOWN, SUBJECT_UNSUPPORTED, TERMS_UNSUPPORTED};
-use crate::email_rules::shared::{enforced, ABILITY, ACCOUNT_PREFIX, SEND};
+use crate::email_rules::shared::{enforced, ACCOUNT_PREFIX, SEND};
 use crate::email_rules::RecipientScope;
 
 /// The longest id that a subject can have in a record.
@@ -104,7 +103,7 @@ pub(super) fn recipients_in(key: &str) -> Option<RecipientScope> {
         Some((kind, value)) => (kind, Some(value)),
         None => (key, None),
     };
-    RecipientScope::parse(kind, value).ok()
+    RecipientScope::parse(kind, value)
 }
 
 /// The opposite of [`recipients_in`]. `None` for an address that a record can't have,
@@ -151,22 +150,6 @@ pub(super) fn read_row(row: &Row) -> Result<MailRow, &'static str> {
     Ok(MailRow {
         sender: sender.to_owned(),
         recipients,
-    })
-}
-
-/// "Don't allow emails to …" for this Fonso, from every account and on every computer.
-/// `None` when no record can say it.
-pub(super) fn no_emails(agent_id: &str, recipients: &RecipientScope) -> Option<DenyRowInput> {
-    Some(DenyRowInput {
-        holder: DenyHolder::Agent {
-            agent_id: agent_id.to_owned(),
-        },
-        subject: DenySubject {
-            kind: SubjectKind::Ability,
-            id: ABILITY.into(),
-        },
-        resource: Some(resource_for(recipients)?),
-        actions: None,
     })
 }
 

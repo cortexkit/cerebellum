@@ -36,6 +36,12 @@ async fn add_for(disk_store: &Store, agent_id: &str) -> Rule {
         .unwrap()
 }
 
+/// What the save of a card's answer gets.
+async fn add_locked(store: &Store, add: Add<'_>) -> Result<Vec<Rule>, AddError> {
+    let mut state = store.state.lock().await;
+    store.add_locked(&mut state, add, || true)
+}
+
 async fn mark_covered(store: &Store) -> MarkedRules {
     let to = ["Reader@example.org".into()];
     let drain = FirstDrain::default();
@@ -60,85 +66,35 @@ async fn authorize_issue(store: &Arc<Store>, marked: &MarkedRules) -> Result<(),
 }
 
 #[tokio::test]
-async fn interrupted_replacements_recover_stricter_rows_over_either_primary_image() {
-    for (old_effect, next_effect) in [
-        (Effect::Allow, Effect::Allow),
-        (Effect::Allow, Effect::Block),
-        (Effect::Block, Effect::Allow),
-        (Effect::Block, Effect::Block),
-    ] {
-        for stage in [Stage::Before, Stage::Sync] {
-            let disk = Disk::new();
-            let store = disk.open();
-            let old = add(&store, &RecipientScope::Anyone {}, old_effect).await;
-            let unrelated = add_for(&store, "another-agent").await;
-            let next_recipients =
-                RecipientScope::parse("exact", Some("Reader@example.org")).unwrap();
-            let next_computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
-            let next_accounts = [account("next-account", &["Next@example.test", SENDER])];
-            fail(&disk.rules, Boundary::Final, stage);
-            fail(&disk.rules, Boundary::Recovery, Stage::Before);
-            assert_eq!(
-                store
-                    .add_for_settings(
-                        Add {
-                            replaces: Some(&old.rule_id),
-                            effect: next_effect,
-                            ..edit(&next_computer, &next_accounts, &next_recipients)
-                        },
-                        || true,
-                    )
-                    .await,
-                Err(AddError::SaveUnconfirmed)
-            );
+async fn an_interrupted_add_recovers_the_older_rules_over_either_primary_image() {
+    for stage in [Stage::Before, Stage::Sync] {
+        let disk = Disk::new();
+        let store = disk.open();
+        let old = add(&store, &RecipientScope::Anyone {}, Effect::Block).await;
+        let unrelated = add_for(&store, "another-agent").await;
+        let older = [old, unrelated];
+        let recipients = RecipientScope::parse("exact", Some("Reader@example.org")).unwrap();
+        let accounts = [account("next-account", &["Next@example.test", SENDER])];
+        fail(&disk.rules, Boundary::Final, stage);
+        fail(&disk.rules, Boundary::Recovery, Stage::Before);
+        assert_eq!(
+            add_locked(&store, edit(&computer(), &accounts, &recipients)).await,
+            Err(AddError::SaveUnconfirmed)
+        );
+        assert_eq!(disk_rows(&disk.pending()), older);
+        let primary = disk_rows(&disk.rules);
+        assert_eq!(primary[..2], older);
+        assert_eq!(primary.len(), if stage == Stage::Before { 2 } else { 3 });
 
-            let pending = disk_rows(&disk.pending());
-            let primary = disk_rows(&disk.rules);
-            if stage == Stage::Before {
-                assert_eq!(primary, [old.clone(), unrelated.clone()]);
-            } else {
-                assert_eq!(primary.len(), 2);
-                assert_eq!(primary[0], unrelated);
-                assert_eq!(primary[1].effect, next_effect);
-                assert_ne!(primary[1].rule_id, old.rule_id);
-            }
-            let mut expected = Vec::new();
-            if old_effect == Effect::Block {
-                expected.push(old.clone());
-            }
-            expected.push(unrelated);
-            if next_effect == Effect::Block {
-                let new = pending.last().unwrap();
-                assert_ne!(new.rule_id, old.rule_id);
-                assert_eq!(new.agent_id, old.agent_id);
-                assert_eq!(new.computer, next_computer);
-                assert_eq!(new.method, Method::AppleMail);
-                assert_eq!(
-                    new.account.mail_account_id,
-                    next_accounts[0].mail_account_id
-                );
-                assert_eq!(new.account.address, next_accounts[0].addresses[0]);
-                assert_eq!(new.from, next_accounts[0].addresses);
-                assert_eq!(new.recipients, next_recipients);
-                assert_eq!(new.effect, Effect::Block);
-                assert!(new.created_at > 1_000_000_000_000);
-                if stage == Stage::Sync {
-                    assert_eq!(new, &primary[1]);
-                }
-                expected.push(new.clone());
-            }
-            assert_eq!(pending, expected);
-
-            if stage == Stage::Before {
-                assert_eq!(store.list(None).await.unwrap(), expected);
-            } else {
-                drop(store);
-                assert_eq!(disk.open().list(None).await.unwrap(), expected);
-            }
-            assert!(!disk.pending().exists());
-            assert_eq!(disk_rows(&disk.rules), expected);
-            assert_eq!(disk.open().list(None).await.unwrap(), expected);
+        if stage == Stage::Before {
+            assert_eq!(store.list(None).await.unwrap(), older);
+        } else {
+            drop(store);
+            assert_eq!(disk.open().list(None).await.unwrap(), older);
         }
+        assert!(!disk.pending().exists());
+        assert_eq!(disk_rows(&disk.rules), older);
+        assert_eq!(disk.open().list(None).await.unwrap(), older);
     }
 }
 
@@ -152,7 +108,7 @@ async fn first_add_does_not_install_pending_before_empty_store_and_floor_are_dur
     let edit = || edit(&computer, &accounts, &anyone);
     fail(&disk.rules, Boundary::Initialize, Stage::Sync);
     assert_eq!(
-        store.add_for_settings(edit(), || true).await,
+        add_locked(&store, edit()).await,
         Err(AddError::Normal(Error::Unavailable))
     );
     assert!(!disk.pending().exists());
@@ -163,7 +119,7 @@ async fn first_add_does_not_install_pending_before_empty_store_and_floor_are_dur
     let store = disk.open();
     fail(&disk.pending(), Boundary::Pending, Stage::Before);
     assert_eq!(
-        store.add_for_settings(edit(), || true).await,
+        add_locked(&store, edit()).await,
         Err(AddError::Normal(Error::Unavailable))
     );
     assert!(!disk.pending().exists());
@@ -171,7 +127,7 @@ async fn first_add_does_not_install_pending_before_empty_store_and_floor_are_dur
 
     fail(&disk.pending(), Boundary::Pending, Stage::Sync);
     assert_eq!(
-        store.add_for_settings(edit(), || true).await,
+        add_locked(&store, edit()).await,
         Err(AddError::SaveUnconfirmed)
     );
     assert!(!disk.pending().exists());
@@ -218,10 +174,7 @@ async fn failed_cleanup_and_failed_restore_fence_the_visible_final_grant_even_wi
     let computer = computer();
     let accounts = [account(ACCOUNT, &[SENDER])];
     let anyone = RecipientScope::Anyone {};
-    let replace = || Add {
-        replaces: Some(&old.rule_id),
-        ..edit(&computer, &accounts, &anyone)
-    };
+    let next = || edit(&computer, &accounts, &anyone);
     let fail_restore = || {
         fail(&disk.pending(), Boundary::Rearm, Stage::Before);
         fail(&disk.rules, Boundary::Recovery, Stage::Before);
@@ -229,13 +182,13 @@ async fn failed_cleanup_and_failed_restore_fence_the_visible_final_grant_even_wi
     fail(&disk.pending(), Boundary::Cleanup, Stage::Sync);
     fail_restore();
     assert_eq!(
-        store.add_for_settings(replace(), || true).await,
+        add_locked(&store, next()).await,
         Err(AddError::SaveUnconfirmed)
     );
     assert!(!disk.pending().exists());
     let final_rows = disk_rows(&disk.rules);
-    assert_eq!(final_rows.len(), 1);
-    assert_eq!(final_rows[0].effect, Effect::Allow);
+    assert_eq!(final_rows.len(), 2);
+    assert_eq!(final_rows[1].effect, Effect::Allow);
 
     assert_eq!(
         Store::lock_issue_rules(&store, |store| store, cutoff())
@@ -248,7 +201,7 @@ async fn failed_cleanup_and_failed_restore_fence_the_visible_final_grant_even_wi
     assert_eq!(store.list(None).await, Err(Error::Unavailable));
     fail_restore();
     assert_eq!(
-        store.add_for_settings(replace(), || true).await,
+        add_locked(&store, next()).await,
         Err(AddError::Normal(Error::Unavailable))
     );
     assert_eq!(disk_rows(&disk.rules), final_rows);
@@ -257,8 +210,11 @@ async fn failed_cleanup_and_failed_restore_fence_the_visible_final_grant_even_wi
         disk.open().list(None).await.unwrap(),
         std::slice::from_ref(&old)
     );
-    let added = store.add_for_settings(replace(), || true).await.unwrap();
-    assert_eq!(disk.open().list(None).await.unwrap(), added);
+    let added = add_locked(&store, next()).await.unwrap();
+    assert_eq!(
+        disk.open().list(None).await.unwrap(),
+        [&[old][..], &added].concat()
+    );
 }
 
 #[tokio::test]
@@ -288,7 +244,7 @@ async fn only_guarded_live_reads_can_recover_pending_and_retry_cleanup() {
     );
     assert_eq!(
         store
-            .add_for_settings(
+            .add(
                 edit(
                     &computer(),
                     &[account(ACCOUNT, &[SENDER])],
@@ -297,7 +253,7 @@ async fn only_guarded_live_reads_can_recover_pending_and_retry_cleanup() {
                 || false
             )
             .await,
-        Err(AddError::Normal(Error::Stopped))
+        Err(Error::Stopped)
     );
     assert_eq!(fs::read(&disk.rules).unwrap(), before);
     assert_eq!(fs::read(disk.pending()).unwrap(), pending);
@@ -383,7 +339,7 @@ async fn invalid_pending_is_not_absence_and_is_never_overwritten() {
         assert_eq!(store.revoke(&rule.rule_id).await, Err(Error::Unavailable));
         assert_eq!(
             store
-                .add_for_settings(
+                .add(
                     edit(
                         &computer(),
                         &[account(ACCOUNT, &[SENDER])],
@@ -392,7 +348,7 @@ async fn invalid_pending_is_not_absence_and_is_never_overwritten() {
                     || true
                 )
                 .await,
-            Err(AddError::Normal(Error::Unavailable))
+            Err(Error::Unavailable)
         );
         assert_eq!(fs::read(&pending).unwrap(), data);
         assert_eq!(fs::read(&disk.rules).unwrap(), primary);
@@ -482,68 +438,4 @@ async fn pending_symlinks_are_refused_including_dangling_ones() {
         assert_eq!(fs::read(&disk.rules).unwrap(), primary);
         fs::remove_file(&pending).unwrap();
     }
-}
-
-#[tokio::test]
-async fn failed_replacement_withdraws_only_reviews_for_the_visible_narrowing() {
-    let disk = Disk::new();
-    let store = disk.open();
-    let old_recipients = RecipientScope::parse("exact", Some("Other@example.org")).unwrap();
-    let old = add(&store, &old_recipients, Effect::Allow).await;
-    let drain = FirstDrain::default();
-    let to = ["Reader@example.org".into()];
-    let query = scope(&to);
-    let next_account = SendScope {
-        mail_account_id: "next-account",
-        ..query
-    };
-    let unrelated = SendScope {
-        agent_id: "another-agent",
-        ..next_account
-    };
-    let mut reviews = Vec::new();
-    for query in [query, next_account, unrelated] {
-        let Path::Review(review) = evaluate(&store, query, &drain).await.path else {
-            panic!("expected a review for this sender and recipient");
-        };
-        reviews.push(review);
-    }
-
-    let anyone = RecipientScope::Anyone {};
-    let computer = computer();
-    let accounts = [account(next_account.mail_account_id, &[SENDER])];
-    let replace = || Add {
-        replaces: Some(&old.rule_id),
-        effect: Effect::Block,
-        ..edit(&computer, &accounts, &anyone)
-    };
-    fail(&disk.pending(), Boundary::Pending, Stage::Before);
-    assert_eq!(
-        store.add_for_settings(replace(), || true).await,
-        Err(AddError::Normal(Error::Unavailable))
-    );
-    assert_eq!(store.list(None).await.unwrap(), std::slice::from_ref(&old));
-
-    fail(&disk.rules, Boundary::Final, Stage::Before);
-    fail(&disk.rules, Boundary::Recovery, Stage::Before);
-    assert_eq!(
-        store.add_for_settings(replace(), || true).await,
-        Err(AddError::SaveUnconfirmed)
-    );
-    assert_eq!(
-        store.approve(&reviews[0], cutoff()).await,
-        Err(Refusal::Withdrawn)
-    );
-    assert_eq!(
-        store.approve(&reviews[1], cutoff()).await,
-        Err(Refusal::Withdrawn)
-    );
-    assert_eq!(store.approve(&reviews[2], cutoff()).await, Ok(()));
-    let recovered = store.list(None).await.unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].effect, Effect::Block);
-    assert_eq!(
-        recovered[0].account.mail_account_id,
-        next_account.mail_account_id
-    );
 }

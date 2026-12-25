@@ -4378,22 +4378,13 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
                                 | "ability_access.list"
                                 | "ability_access.guides"
                                 | "ability_access.automations"
-                                // The pins also predate the Mail sending rules of a macOS
-                                // build with CEREBELLUM_APP_COMMANDS_REVIEW_REVISION set.
-                                | "email_senders.list"
-                                | "email_rules.add"
                         )
                     )
                 });
                 removed += before - operations.len();
             }
         }
-        let mail_rules = if cfg!(all(target_os = "macos", app_commands_reviewed)) {
-            2
-        } else {
-            0
-        };
-        assert_eq!(removed, 7 + mail_rules);
+        assert_eq!(removed, 7);
         assert_eq!(removed_tools, 1 + mail_tool);
         assert_eq!(removed_detect, 1);
         assert_eq!(removed_shared, 4);

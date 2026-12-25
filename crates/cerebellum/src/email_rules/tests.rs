@@ -40,7 +40,6 @@ fn edit<'a>(
         accounts,
         recipients,
         effect: Effect::Allow,
-        replaces: None,
     }
 }
 
@@ -217,37 +216,17 @@ async fn first_add_publishes_only_empty_rules_if_it_cannot_raise_the_floor() {
 }
 
 #[tokio::test]
-async fn replace_is_atomic_agent_scoped_and_never_reuses_ids() {
+async fn an_add_changes_no_other_rule_and_asks_under_the_lock_whether_it_may() {
     let disk = Disk::new();
     let store = disk.open();
     let anyone = RecipientScope::Anyone {};
     let first = add(&store, &anyone, Effect::Block).await;
-    let second = add(&store, &anyone, Effect::Allow).await;
     let different_computer = ComputerId::from_connected_devices_self("a".repeat(32)).unwrap();
     let next_accounts = [account(ACCOUNT, &["Alias@example.test", SENDER])];
-    let replacement = || Add {
-        replaces: Some(&first.rule_id),
-        ..edit(&different_computer, &next_accounts, &anyone)
-    };
-    assert_eq!(
-        store.replacement_effect("agent-alf", &first.rule_id).await,
-        Ok(Effect::Block)
-    );
-    assert_eq!(
-        store
-            .add(
-                Add {
-                    agent_id: "different-agent",
-                    ..replacement()
-                },
-                || true
-            )
-            .await,
-        Err(Error::RuleUnknown)
-    );
+    let next = || edit(&different_computer, &next_accounts, &anyone);
     let guard = store.state.lock().await;
     let live = std::cell::Cell::new(true);
-    let save = store.add(replacement(), || live.get());
+    let save = store.add(next(), || live.get());
     tokio::pin!(save);
     std::future::poll_fn(|cx| {
         assert!(std::future::Future::poll(save.as_mut(), cx).is_pending());
@@ -259,42 +238,30 @@ async fn replace_is_atomic_agent_scoped_and_never_reuses_ids() {
     assert_eq!(save.await, Err(Error::Stopped));
     assert_eq!(
         store.list(None).await.unwrap(),
-        [first.clone(), second.clone()]
+        std::slice::from_ref(&first)
     );
 
-    // On a restart the floor lock is taken before the replacement publishes.
-    // An I/O failure leaves both existing rows byte-for-byte unchanged.
+    // After a restart, the lock of the file that keeps older builds out is taken before the
+    // new rule is published. If that fails, the existing rows stay byte for byte.
     let floor_lock = disk.floor.parent().unwrap().join(".format-floor.json.lock");
     fs::remove_file(&floor_lock).unwrap();
     fs::create_dir(&floor_lock).unwrap();
     let before = fs::read(&disk.rules).unwrap();
     assert_eq!(
-        disk.open().add(replacement(), || true).await,
+        disk.open().add(next(), || true).await,
         Err(Error::Unavailable)
     );
     assert_eq!(fs::read(&disk.rules).unwrap(), before);
     fs::remove_dir(&floor_lock).unwrap();
 
-    let new = disk
-        .open()
-        .add(replacement(), || true)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
+    let new = disk.open().add(next(), || true).await.unwrap().remove(0);
     assert_eq!(new.computer, different_computer);
     assert_eq!(new.account.address, "Alias@example.test");
     assert_eq!(new.from, ["Alias@example.test", SENDER]);
     assert!(is_rule_id(&new.rule_id));
     assert!(hex128(new.rule_id.strip_prefix(PREFIX).unwrap()));
     assert_ne!(new.rule_id, first.rule_id);
-    assert_ne!(new.rule_id, second.rule_id);
-    assert!(!store.revoke(&first.rule_id).await.unwrap());
-    assert_eq!(
-        store.add(replacement(), || true).await,
-        Err(Error::RuleUnknown)
-    );
-    assert_eq!(store.list(None).await.unwrap(), [second, new]);
+    assert_eq!(store.list(None).await.unwrap(), [first, new]);
 }
 
 #[tokio::test]
@@ -446,13 +413,10 @@ async fn a_block_for_one_address_holds_for_every_spelling_of_the_mailbox() {
                 rules.authorize_issue(scope(&to), &marked, Some(&computer()))
             })
         };
-        let handoff = issue().await.unwrap().unwrap();
+        issue().await.unwrap().unwrap();
 
         let boss = RecipientScope::parse("exact", Some(in_rule)).unwrap();
-        let block = add(&store, &boss, Effect::Block).await;
-        // A new "Don't allow" waits for the email that is just leaving, and one
-        // that comes before its last step stops it.
-        assert!(handoff.blocked_by(&block), "{written}");
+        add(&store, &boss, Effect::Block).await;
         assert_eq!(issue().await.unwrap().err(), Some(Refusal::Blocked));
         for query in [scope(&to), from_alias] {
             let evaluated = evaluate(&store, query, &drain).await;
@@ -589,7 +553,7 @@ async fn only_successful_changes_withdraw_open_reviews_and_approved_is_one_use()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn failed_allow_replacement_does_not_restore_the_old_or_activate_the_new_allow() {
+async fn an_allow_whose_save_is_uncertain_isnt_active_and_an_older_one_stays() {
     let disk = Disk::new();
     let store = disk.open();
     let old = add(&store, &RecipientScope::Anyone {}, Effect::Allow).await;
@@ -597,17 +561,14 @@ async fn failed_allow_replacement_does_not_restore_the_old_or_activate_the_new_a
     fail_next_directory_sync(&disk.rules);
     let result = store
         .add(
-            Add {
-                replaces: Some(&old.rule_id),
-                ..edit(&computer(), &[account(ACCOUNT, &[SENDER])], &recipients)
-            },
+            edit(&computer(), &[account(ACCOUNT, &[SENDER])], &recipients),
             || true,
         )
         .await;
-    assert!(result.is_err(), "acknowledged an unsynced Mail replacement");
-    assert!(store.list(None).await.unwrap().is_empty());
+    assert!(result.is_err(), "acknowledged an unsynced rule");
+    assert_eq!(store.list(None).await.unwrap(), std::slice::from_ref(&old));
     drop(store);
-    assert!(disk.open().list(None).await.unwrap().is_empty());
+    assert_eq!(disk.open().list(None).await.unwrap(), [old]);
 }
 
 #[cfg(unix)]

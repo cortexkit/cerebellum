@@ -5,7 +5,6 @@ mod addresses;
 mod cards;
 mod durable;
 mod email_card;
-mod forbid;
 mod key_book;
 mod mail;
 mod mail_page;
@@ -14,7 +13,6 @@ mod outbox;
 mod questions;
 mod records;
 mod removal;
-mod said_here;
 pub(crate) mod signed_mail;
 mod taps;
 mod unlisted;
@@ -36,7 +34,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use serde_json::{json, Value};
 
 use super::approvals::Approvals;
-use super::carrier::{Answered, Failed, KeyBookWatch, Later, NoAnswer};
+use super::carrier::{Answered, KeyBookWatch, Later, NoAnswer};
 use super::levels::DEFINITIONS;
 use super::*;
 use crate::agent_grants::{
@@ -52,9 +50,6 @@ pub(super) const NOW: u64 = 1_800_000_000_000;
 pub(super) const DAY: u64 = 24 * 60 * 60 * 1_000;
 pub(super) const CEDAR: &str = "agent-cedar";
 pub(super) const EXAMPLE: &str = "domain:example.com";
-
-/// See [`Fleet::let_happen`].
-pub(crate) type Meanwhile = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 pub(crate) fn id(number: u64) -> String {
     format!("{number:032x}")
@@ -231,8 +226,6 @@ pub(super) struct Devices {
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
-    /// Whether this computer's vault has refused for good to sign a "Don't allow".
-    pub(super) never_signs: AtomicBool,
     /// What it replies when it takes the question for everything over.
     pub(super) resync: Mutex<Value>,
     /// Whether it says that it gives the name of that question back with the answer.
@@ -250,7 +243,6 @@ impl Devices {
         Self {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
-            never_signs: AtomicBool::new(false),
             resync: Mutex::new(json!({})),
             names_resync: AtomicBool::new(false),
             slow: AtomicBool::new(false),
@@ -318,12 +310,9 @@ impl Carrier for Line {
                         None => std::future::pending().await,
                     }
                 }
-                carrier::SIGN_DENY if self.0.never_signs.load(Ordering::SeqCst) => {
-                    Err(Failed::NeverSigned)
-                }
                 carrier::RESYNC if takes => Ok(self.0.resync.lock().unwrap().clone()),
                 _ if takes => Ok(json!({"queued": true})),
-                _ => Err(Failed::NoAnswer),
+                _ => Err(NoAnswer),
             }
         })
     }
