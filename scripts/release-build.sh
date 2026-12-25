@@ -335,6 +335,24 @@ export CEREBELLUM_ABILITY_PACKAGE_HOST_REVIEW_REVISION="ability-package-host-rev
 # back to SUBC.
 export CEREBELLUM_WINDOWS_AGENT_BROWSER_REVIEW_REVISION="windows-agent-browser-review/v1@0bf971070"
 
+# Desktop control on Windows. The keys are deliberately UNSET until SUBC has
+# reviewed their parts. Every action needs the app identity key, and every one
+# but opening an app also the app state key (windows_desktop.rs lists which key
+# each action needs).
+#   - app identity: which installed program a running process is, from its files,
+#     its signature and Windows' own install records;
+#   - app launch: opening an installed app;
+#   - app state: listing apps and reading an app's contents;
+#   - capture: pictures of one app's windows;
+#   - element addressed: pressing, and writing into, an element that was read;
+#   - fronting: the short switch to an app that is behind, and back;
+#   - input bracket: typing and shortcuts;
+#   - takeover: moving and scrolling the real mouse. Clicks and drags stay off,
+#     because the release of a held button isn't measured on Windows yet.
+# docs/windows-desktop.md states what they don't cover, and the keys depend on
+# that page shipping with them. Bind each with a line of this form:
+#   export CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION="windows-app-identity-review/v1@<sha>"
+
 # The macOS built-in readers (Calendar, Reminders, Contacts, Mail, Messages):
 # the two signed helpers, their launch and caller checks, and the read-only
 # Mail and Messages store reader, which must never block the apps' own writes.
