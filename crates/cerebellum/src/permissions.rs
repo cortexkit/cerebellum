@@ -323,12 +323,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     };
     let allows = mail.allows.iter();
     let allows = allows.filter(|allow| agent.is_none_or(|agent| allow.agent_id == agent));
-    grants.extend(allows.map(|allow| {
-        let mut row = describe_shared_allow(allow);
-        note_paused(&mut row, allow.paused);
-        note_stopped(&mut row, &mail, &allow.agent_id, &allow.recipients);
-        row
-    }));
+    grants.extend(allows.map(|allow| describe_listed_allow(allow, &mail)));
     let denies: Vec<_> = mail.denies.iter().filter(belongs).collect();
     let mut waiting = store.waiting_rows();
     waiting.retain(|row| agent.is_none_or(|agent| agent == row.agent_id()));
@@ -444,6 +439,15 @@ fn describe_shared_allow(allow: &SharedAllow) -> Value {
         "granted_at_ms": allow.granted_at_ms,
         "fleet": fleet_of(&allow.record),
     })
+}
+
+/// The same with what stands against it now, as the list has it. `mail` is what is in
+/// force.
+pub(crate) fn describe_listed_allow(allow: &SharedAllow, mail: &Listed) -> Value {
+    let mut row = describe_shared_allow(allow);
+    note_paused(&mut row, allow.paused);
+    note_stopped(&mut row, mail, &allow.agent_id, &allow.recipients);
+    row
 }
 
 /// One that was said on this computer is listed before anybody has signed it. Until then

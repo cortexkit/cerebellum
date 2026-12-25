@@ -1,0 +1,115 @@
+{
+  "reply": {
+    "result": {
+      "computers": {
+        "0000000000000000000000000000000a": {
+          "name": "Studio",
+          "name_source": "paired"
+        },
+        "0000000000000000000000000000000b": {
+          "name": "Laptop",
+          "name_source": "paired"
+        }
+      },
+      "names": {
+        "agent-cedar": "Cedar"
+      },
+      "publish_accepts": [
+        "subject_names"
+      ],
+      "records": [
+        {
+          "card": {
+            "computers": [
+              {
+                "clash": false,
+                "machine_id": "0000000000000000000000000000000a",
+                "name": "Studio",
+                "name_source": "paired",
+                "short_id": "0000000000000000000000000000000a"
+              },
+              {
+                "clash": false,
+                "machine_id": "0000000000000000000000000000000b",
+                "name": "Laptop",
+                "name_source": "paired",
+                "short_id": "0000000000000000000000000000000b"
+              }
+            ],
+            "decision": "use",
+            "expert": {
+              "grant_id": "00000000000000000000000000000002",
+              "issuer": "cerebellum",
+              "rows": [
+                {
+                  "actions": [
+                    {
+                      "definition_digest": "814bc47404c60e54a8bb2a05e38fbf6d2b0abf563874af4b8a5c022814d08f69",
+                      "id": "send"
+                    }
+                  ],
+                  "row_key": "agent:agent-cedar|connection:apple-mail:me@example.com|email:exact:anna@example.com"
+                }
+              ]
+            },
+            "expires_at_ms": null,
+            "replaces": [],
+            "rows": [
+              {
+                "changes": [],
+                "holder": {
+                  "id": "agent-cedar",
+                  "name": "Cedar",
+                  "name_source": "directory"
+                },
+                "reads": [],
+                "resource": {
+                  "key": "exact:anna@example.com",
+                  "label": "anna@example.com"
+                },
+                "row_key": "agent:agent-cedar|connection:apple-mail:me@example.com|email:exact:anna@example.com",
+                "sends": [
+                  "Send email"
+                ],
+                "subject": {
+                  "id": "apple-mail:me@example.com",
+                  "name": "Apple Mail (me@example.com)",
+                  "name_source": "guard"
+                }
+              }
+            ],
+            "title": "Allow this access?"
+          },
+          "lines": [
+            "Cedar may send email with Apple Mail (me@example.com) to anna@example.com."
+          ],
+          "payload_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiLCIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYiJdLCJkZWNpc2lvbiI6InVzZSIsImV4cGlyZXNfYXRfbXMiOm51bGwsImdyYW50X2lkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIiLCJpc3N1ZXIiOiJjZXJlYmVsbHVtIiwia2luZCI6ImdyYW50LXBheWxvYWQvdjEiLCJyZXBsYWNlcyI6W10sInJvd3MiOlt7ImFjdGlvbnMiOlt7ImRlZmluaXRpb25fZGlnZXN0IjoiODE0YmM0NzQwNGM2MGU1NGE4YmIyYTA1ZTM4ZmJmNmQyYjBhYmY1NjM4NzRhZjRiOGE1YzAyMjgxNGQwOGY2OSIsImVmZmVjdCI6InNlbmQiLCJpZCI6InNlbmQiLCJsYWJlbCI6IlNlbmQgZW1haWwifV0sImhvbGRlciI6eyJhZ2VudF9pZCI6ImFnZW50LWNlZGFyIiwia2luZCI6ImFnZW50In0sInJlc291cmNlIjp7ImtleSI6ImV4YWN0OmFubmFAZXhhbXBsZS5jb20iLCJraW5kIjoiZW1haWwiLCJsYWJlbCI6ImFubmFAZXhhbXBsZS5jb20ifSwic3ViamVjdCI6eyJpZCI6ImFwcGxlLW1haWw6bWVAZXhhbXBsZS5jb20iLCJraW5kIjoiY29ubmVjdGlvbiJ9fV19",
+          "record_b64url": "eyJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiLCIwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwYiJdLCJkZWxpdmVyX3VudGlsX21zIjoxODAwNjA0ODAwMDAwLCJmbGVldF9pZCI6ImZsZWV0LW9uZSIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDIiLCJpc3N1ZWRfYXRfbXMiOjE4MDAwMDAwMDAwMDAsImlzc3VlciI6ImNlcmViZWxsdW0iLCJraW5kIjoiZmxlZXQtZ3JhbnQvdjEiLCJwYXlsb2FkX2RpZ2VzdCI6IjZjZjk2ZTgzNzU4ZWFiZjA3YmM1MTA0NzJhYjA4YTY5MjdiNGM3NDlkYzAzYWNiOWRlZWM4YmUzOWQ0OWM0MWYifQ",
+          "signing": "check"
+        }
+      ],
+      "subject_names": {
+        "apple-mail:me@example.com": "Apple Mail (me@example.com)"
+      }
+    }
+  },
+  "request": {
+    "method": "email_rules.prepare",
+    "params": {
+      "accounts": [
+        {
+          "addresses": [
+            "Me@example.com"
+          ],
+          "mail_account_id": "account-mail"
+        }
+      ],
+      "agent_id": "agent-cedar",
+      "effect": "allow",
+      "recipients": {
+        "kind": "exact",
+        "value": "anna@example.com"
+      }
+    }
+  }
+}

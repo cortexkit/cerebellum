@@ -1053,6 +1053,17 @@ budget!(
         1
     )]
 );
+budget!(
+    MANAGEMENT_EMAIL_RULES_PREPARE,
+    email::RULES_PREPARE,
+    [
+        ("this_computer", SHARED_COMPUTERS_MS, 1),
+        ("mail_accounts", 3_000, 1),
+        ("approvals", 5_000, 1),
+        ("name", 1_000, 1),
+        ("shared_computers", SHARED_COMPUTERS_MS, 1)
+    ]
+);
 
 budget!(
     MANAGEMENT_DETECT_BROWSER,
@@ -1060,7 +1071,7 @@ budget!(
     [("detect", BROWSER_DETECT_MS, 1)]
 );
 
-pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
+pub const MANAGEMENT_ACTIONS: [ActionBudget; 30] = [
     MANAGEMENT_DISPLAY_READ,
     MANAGEMENT_ABILITY_ACCESS_CHOICES,
     MANAGEMENT_ABILITY_ACCESS_GRANT,
@@ -1090,6 +1101,7 @@ pub const MANAGEMENT_ACTIONS: [ActionBudget; 29] = [
     MANAGEMENT_SESSION_TURN_ENDED,
     MANAGEMENT_EMAIL_SENDERS_LIST,
     MANAGEMENT_EMAIL_RULES_ADD,
+    MANAGEMENT_EMAIL_RULES_PREPARE,
 ];
 const FLAT_MANAGEMENT_ACTIONS: [ActionBudget; 6] = [
     MANAGEMENT_OPEN_GRANT,
@@ -1256,7 +1268,7 @@ const fn management_limits(
 // answer consent or complete sign-in. OPEN_GRANT, REBIND_PROFILE_ROOT and
 // CLEAR_LAUNCH_RECOVERY ask on spawned tasks after the Management reply,
 // so those replies need no park allowance.
-pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
+pub const MANAGEMENT_LIMITS: [ManagementLimits; 30] = [
     management_limits(MANAGEMENT_DISPLAY_READ, 0, 0),
     management_limits(
         MANAGEMENT_ABILITY_ACCESS_CHOICES,
@@ -1306,6 +1318,7 @@ pub const MANAGEMENT_LIMITS: [ManagementLimits; 29] = [
     management_limits(MANAGEMENT_SESSION_TURN_ENDED, 0, 0),
     management_limits(MANAGEMENT_EMAIL_SENDERS_LIST, 0, 0),
     management_limits(MANAGEMENT_EMAIL_RULES_ADD, 0, ABILITY_GRANT_CONFIRM_MS),
+    management_limits(MANAGEMENT_EMAIL_RULES_PREPARE, 0, 0),
 ];
 
 #[cfg(test)]
@@ -1683,6 +1696,7 @@ mod tests {
             (MANAGEMENT_ABILITY_ACCESS_AUTOMATIONS, STORE_MS),
             (MANAGEMENT_EMAIL_SENDERS_LIST, 3_000),
             (MANAGEMENT_EMAIL_RULES_ADD, 10_000 - CALL_RECORD_BEGIN_MS),
+            (MANAGEMENT_EMAIL_RULES_PREPARE, 13_000),
         ];
         assert_eq!(expected.len(), MANAGEMENT_ACTIONS.len());
         for (budget, total) in expected {
@@ -1911,6 +1925,7 @@ mod tests {
             (ability_access::AUTOMATIONS, 0, 0),
             (email::SENDERS_LIST, 0, 0),
             (email::RULES_ADD, 0, 290_000),
+            (email::RULES_PREPARE, 0, 0),
         ];
         assert_eq!(expected.len(), management::OPERATIONS.len());
         assert_eq!(

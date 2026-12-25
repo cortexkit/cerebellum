@@ -44,7 +44,7 @@ pub(super) const MAX_ROWS: usize = 16;
 // These words travel in the signed answer about a record, and the apps turn them
 // into sentences. They say nothing about the site or the Fonso.
 pub(super) const ACTION_UNKNOWN: &str = "action_unknown";
-const AGENT_DELETED: &str = "agent_deleted";
+pub(super) const AGENT_DELETED: &str = "agent_deleted";
 const HOLDER_UNSUPPORTED: &str = "holder_unsupported";
 const SITE_NOT_PUBLIC: &str = "site_not_public";
 pub(super) const SUBJECT_UNSUPPORTED: &str = "subject_unsupported";

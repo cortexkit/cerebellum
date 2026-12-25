@@ -55,6 +55,15 @@ impl RecipientScope {
         }
     }
 
+    /// Whether both name the same recipients. The domain of an address is the same in
+    /// capitals.
+    pub(super) fn is_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Exact { value }, Self::Exact { value: other }) => address_eq(value, other),
+            _ => self == other,
+        }
+    }
+
     pub(super) fn canonical(&self) -> bool {
         match self {
             Self::Exact { value } => address_parts(value).is_some(),

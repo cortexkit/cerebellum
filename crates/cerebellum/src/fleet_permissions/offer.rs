@@ -6,12 +6,12 @@
 //! filing, so an answer is compared with the choice on the card and never with the
 //! bytes that were filed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cingulate_grant::{GrantPayload, RecordFacts};
-use cortexkit_fleet_guard::{Class, Draft};
+use cortexkit_fleet_guard::{Class, Draft, Prepared};
 use serde_json::{json, Value};
 
 use super::operations::is_permission;
@@ -81,6 +81,14 @@ impl AgentGrants {
     /// The computers that a new permission is for: this one and every paired one.
     /// `None` when it can't be offered now, or when Connected Devices doesn't name them.
     pub(crate) async fn computers_to_offer(&self) -> Option<Vec<String>> {
+        let named = self.named_computers_to_offer().await?;
+        Some(named.into_keys().collect())
+    }
+
+    /// The same, each with the name that Connected Devices has for it, if there is one.
+    pub(super) async fn named_computers_to_offer(
+        &self,
+    ) -> Option<BTreeMap<String, Option<String>>> {
         if self.machine_uuid().is_none() || !self.fleet.records().can_offer() {
             return None;
         }
@@ -92,10 +100,12 @@ impl AgentGrants {
             .chain([&reply["self"]])
             .map(|computer| {
                 let id = computer["machine_id"].as_str();
-                id.filter(|id| is_computer_id(id)).map(str::to_owned)
+                let id = id.filter(|id| is_computer_id(id))?;
+                let name = computer["name"].as_str().map(str::trim);
+                let name = name.filter(|name| !name.is_empty()).map(str::to_owned);
+                Some((id.to_owned(), name))
             })
-            .collect::<Option<BTreeSet<_>>>()
-            .map(|ids| ids.into_iter().collect())
+            .collect()
     }
 
     /// What each of these choices carries on the card, for a person's device to sign.
@@ -120,6 +130,25 @@ impl AgentGrants {
         drafts: Vec<(Draft, Value)>,
         computers: &[String],
     ) -> Option<Vec<Value>> {
+        let (drafts, names): (Vec<_>, Vec<_>) = drafts.into_iter().unzip();
+        let prepared = self.prepared(drafts, computers)?.into_iter().zip(names);
+        let offers = prepared.map(|(prepared, names)| {
+            json!({
+                "record_b64url": URL_SAFE_NO_PAD.encode(&prepared.record),
+                "payload_b64url": URL_SAFE_NO_PAD.encode(&prepared.payload),
+                "subject_names": names,
+            })
+        });
+        Some(offers.collect())
+    }
+
+    /// The bytes of each draft, for the person's device to sign. `None` when one of them
+    /// can't be a record now. Nothing is saved.
+    pub(super) fn prepared(
+        &self,
+        drafts: Vec<Draft>,
+        computers: &[String],
+    ) -> Option<Vec<Prepared>> {
         let records = self.fleet.records();
         let computer = records.computer()?;
         if !records.can_offer() || !computers.contains(&computer.id) {
@@ -128,18 +157,11 @@ impl AgentGrants {
         let env = records.book.env(&computer.id, self.now_ms());
         let guard = Guard::new(Known::new(&self.ended));
         let failed = Cell::new(false);
-        let offers = drafts
+        let prepared = drafts
             .into_iter()
-            .map(|(draft, names)| {
-                let prepared = guard.prepare(draft, &env, &mut random(&failed)).ok()?;
-                Some(json!({
-                    "record_b64url": URL_SAFE_NO_PAD.encode(&prepared.record),
-                    "payload_b64url": URL_SAFE_NO_PAD.encode(&prepared.payload),
-                    "subject_names": names,
-                }))
-            })
+            .map(|draft| guard.prepare(draft, &env, &mut random(&failed)).ok())
             .collect::<Option<Vec<_>>>()?;
-        (!failed.get()).then_some(offers)
+        (!failed.get()).then_some(prepared)
     }
 
     /// The shared permissions of this Fonso that allow nothing more once this one
@@ -234,20 +256,42 @@ fn said_by(
     let container = URL_SAFE_NO_PAD
         .decode(enclosed["container_b64url"].as_str()?)
         .ok()?;
-    let read: Value = serde_json::from_slice(&container).ok()?;
-    let record = &read["record"];
-    let id = record["id"].as_str()?;
-    if !is_permission(record) || enclosed["grant_id"] != id {
-        return None;
+    let said = Said::read(&container)?;
+    (enclosed["grant_id"] == said.id && is_choice(&said.payload)).then_some((said.id, container))
+}
+
+/// What a container says, by its own words: nobody has checked the signature.
+pub(super) struct Said {
+    pub(super) id: String,
+    pub(super) issued_at_ms: i64,
+    pub(super) payload: GrantPayload,
+}
+
+impl Said {
+    /// `None` when there is no permission in it, or none that this version can read.
+    pub(super) fn read(container: &[u8]) -> Option<Self> {
+        let read: Value = serde_json::from_slice(container).ok()?;
+        let payload = URL_SAFE_NO_PAD.decode(read["payload"].as_str()?).ok()?;
+        Self::of(&read["record"], &payload)
     }
-    let computers: Vec<String> = serde_json::from_value(record["computers"].clone()).ok()?;
-    let facts = RecordFacts {
-        id,
-        computers: &computers,
-        payload_digest: record["payload_digest"].as_str()?,
-        issued_at_ms: record["issued_at_ms"].as_i64()?,
-    };
-    let payload = URL_SAFE_NO_PAD.decode(read["payload"].as_str()?).ok()?;
-    let payload = GrantPayload::decode(&payload, facts).ok()?;
-    is_choice(&payload).then(|| (id.to_owned(), container))
+
+    pub(super) fn of(record: &Value, payload: &[u8]) -> Option<Self> {
+        if !is_permission(record) {
+            return None;
+        }
+        let id = record["id"].as_str()?;
+        let issued_at_ms = record["issued_at_ms"].as_i64()?;
+        let computers: Vec<String> = serde_json::from_value(record["computers"].clone()).ok()?;
+        let facts = RecordFacts {
+            id,
+            computers: &computers,
+            payload_digest: record["payload_digest"].as_str()?,
+            issued_at_ms,
+        };
+        Some(Self {
+            id: id.to_owned(),
+            issued_at_ms,
+            payload: GrantPayload::decode(payload, facts).ok()?,
+        })
+    }
 }

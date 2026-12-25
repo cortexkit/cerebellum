@@ -1018,7 +1018,11 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
         "session.turn_ended",
     ];
     if cfg!(all(target_os = "macos", app_commands_reviewed)) {
-        expected.extend(["email_senders.list", "email_rules.add"]);
+        expected.extend([
+            "email_senders.list",
+            "email_rules.add",
+            "email_rules.prepare",
+        ]);
     }
     assert_eq!(
         operations

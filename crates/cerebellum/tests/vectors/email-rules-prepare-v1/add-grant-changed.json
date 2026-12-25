@@ -1,0 +1,31 @@
+{
+  "reply": {
+    "outcome": "grant_changed"
+  },
+  "request": {
+    "method": "email_rules.add",
+    "params": {
+      "accounts": [
+        {
+          "addresses": [
+            "work@example.com"
+          ],
+          "mail_account_id": "account-post"
+        },
+        {
+          "addresses": [
+            "Me@example.com"
+          ],
+          "mail_account_id": "account-mail"
+        }
+      ],
+      "agent_id": "agent-cedar",
+      "container_b64url": "eyJyZWNvcmQiOnsiY29tcHV0ZXJzIjpbIjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBhIiwiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGIiXSwiZGVsaXZlcl91bnRpbF9tcyI6MTgwMDYwNDgwMDAwMCwiZmxlZXRfaWQiOiJmbGVldC1vbmUiLCJpZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwiaXNzdWVkX2F0X21zIjoxODAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJjZXJlYmVsbHVtIiwia2luZCI6ImZsZWV0LWdyYW50L3YxIiwicGF5bG9hZF9kaWdlc3QiOiI2Y2Y5NmU4Mzc1OGVhYmYwN2JjNTEwNDcyYWIwOGE2OTI3YjRjNzQ5ZGMwM2FjYjlkZWVjOGJlMzlkNDljNDFmIn0sInNpZ25lciI6eyJrZXkiOiJkZXZpY2UiLCJmaW5nZXJwcmludCI6ImM4ZjE5M2U2NzhlNzYyZjljNGIyOGZjOWUxMWE2ZTQzZDVjZDc5MmQyZTFlMzc2ZTU2YjgwYTc2ZjIyNzQ0YWMifSwic2lnbmF0dXJlIjoiTUVRQ0lBemFKOGlXQzlFU0NVNW1tQjNhdk9vZ2JaaVNiUVZiOFFBTHFPSktsTmFwQWlBaTBwYjdNNzZxdUNjSVBxd1MxMVg1TGpOalZCQmR0akNQV09fRGpjNGJiZyIsInBheWxvYWQiOiJleUpqYjIxd2RYUmxjbk1pT2xzaU1EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNR0VpTENJd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdZaUpkTENKa1pXTnBjMmx2YmlJNkluVnpaU0lzSW1WNGNHbHlaWE5mWVhSZmJYTWlPbTUxYkd3c0ltZHlZVzUwWDJsa0lqb2lNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURBd01EQXdNREF3TURJaUxDSnBjM04xWlhJaU9pSmpaWEpsWW1Wc2JIVnRJaXdpYTJsdVpDSTZJbWR5WVc1MExYQmhlV3h2WVdRdmRqRWlMQ0p5WlhCc1lXTmxjeUk2VzEwc0luSnZkM01pT2x0N0ltRmpkR2x2Ym5NaU9sdDdJbVJsWm1sdWFYUnBiMjVmWkdsblpYTjBJam9pT0RFMFltTTBOelF3TkdNMk1HVTFOR0U0WW1JeVlUQTFaVE00Wm1KbU5tUXlZakJoWW1ZMU5qTTROelJoWmpSaU9HRTFZekF5TWpneE5HUXdPR1kyT1NJc0ltVm1abVZqZENJNkluTmxibVFpTENKcFpDSTZJbk5sYm1RaUxDSnNZV0psYkNJNklsTmxibVFnWlcxaGFXd2lmVjBzSW1odmJHUmxjaUk2ZXlKaFoyVnVkRjlwWkNJNkltRm5aVzUwTFdObFpHRnlJaXdpYTJsdVpDSTZJbUZuWlc1MEluMHNJbkpsYzI5MWNtTmxJanA3SW10bGVTSTZJbVY0WVdOME9tRnVibUZBWlhoaGJYQnNaUzVqYjIwaUxDSnJhVzVrSWpvaVpXMWhhV3dpTENKc1lXSmxiQ0k2SW1GdWJtRkFaWGhoYlhCc1pTNWpiMjBpZlN3aWMzVmlhbVZqZENJNmV5SnBaQ0k2SW1Gd2NHeGxMVzFoYVd3NmJXVkFaWGhoYlhCc1pTNWpiMjBpTENKcmFXNWtJam9pWTI5dWJtVmpkR2x2YmlKOWZWMTkifQ",
+      "effect": "allow",
+      "recipients": {
+        "kind": "exact",
+        "value": "anna@example.com"
+      }
+    }
+  }
+}

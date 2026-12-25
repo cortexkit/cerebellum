@@ -230,8 +230,8 @@ async fn replace_is_atomic_agent_scoped_and_never_reuses_ids() {
         ..edit(&different_computer, &next_accounts, &anyone)
     };
     assert_eq!(
-        store.replacement_effect("agent-alf", &first.rule_id).await,
-        Ok(Effect::Block)
+        store.rule_to_replace("agent-alf", &first.rule_id).await,
+        Ok(first.clone())
     );
     assert_eq!(
         store

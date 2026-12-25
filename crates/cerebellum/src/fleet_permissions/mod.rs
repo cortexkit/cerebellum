@@ -21,6 +21,8 @@
 //! - [`offer`]: the record behind a lasting choice of a card about websites, and its
 //!   answer.
 //! - [`email_card`]: the same for the card about one email.
+//! - [`email_page`]: the same for "Always allow" on the Permissions page, which can name
+//!   several sending addresses.
 //! - [`forbid`]: a "Don't allow" that the person says on the Permissions page.
 //! - [`store`]: the file, and the mark that stays out of backups.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
@@ -66,6 +68,7 @@ mod approvals;
 mod carrier;
 #[allow(dead_code, reason = "Send runs on macOS and in reviewed worker tests")]
 mod email_card;
+mod email_page;
 mod forbid;
 mod health;
 mod key_book;
@@ -83,7 +86,9 @@ pub(crate) mod tests;
 pub(crate) use approvals::RunningApprovals;
 pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
-pub(crate) use email_card::{EnclosedMail, MailChoice};
+pub(crate) use email_card::EnclosedMail;
+pub(crate) use email_card::MailChoice;
+pub(crate) use email_page::{NotTaken, Signed};
 pub(crate) use forbid::Forbidden;
 pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
@@ -396,6 +401,10 @@ struct Work<'a> {
 /// thrown away afterwards.
 fn random<'a>(failed: &'a Cell<bool>) -> impl FnMut(&mut [u8]) + 'a {
     move |bytes| {
+        #[cfg(test)]
+        if tests::numbered(bytes) {
+            return;
+        }
         if getrandom::getrandom(bytes).is_err() {
             failed.set(true);
         }
