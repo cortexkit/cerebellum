@@ -33,6 +33,8 @@ impl Records {
 
     /// Take one message in. A step that follows has the new keys and the new group.
     fn hear(&mut self, message: &[u8]) {
+        let group = |records: &Self| records.book.fleet_id().map(str::to_owned);
+        let before = group(self);
         let taken = Arc::make_mut(&mut self.book).take(message);
         self.signer_unread = taken
             .as_ref()
@@ -46,6 +48,14 @@ impl Records {
         let named = message["box_id"].as_str().filter(|id| is_computer_id(id));
         if let Some(id) = named {
             self.computer_id = Some(id.to_owned());
+        }
+        if self.group_known && before != group(self) {
+            // While it was away, nobody brought it the removals of the group. So what was
+            // asked before is no answer any more, also if it comes back to the same one.
+            self.group_changes += 1;
+            self.group_changed = true;
+            self.asked_about = None;
+            self.asked_for_all = None;
         }
         let learned = !self.group_known && message.get("fleet_id").is_some();
         self.group_known |= learned;

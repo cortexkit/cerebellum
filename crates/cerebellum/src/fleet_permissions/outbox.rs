@@ -271,8 +271,13 @@ impl super::Fleet {
     /// deliveries and a call of its own, and that call counts only if Connected
     /// Devices has taken this question over.
     pub(super) async fn ask_for_all(&self, group: &str) {
-        if self.ask(carrier::RESYNC, json!({})).await {
-            self.records().asked_about = Some(group.to_owned());
+        let asked_at = self.records().group_changes;
+        if !self.ask(carrier::RESYNC, json!({})).await {
+            return;
+        }
+        let mut records = self.records();
+        if records.group_changes == asked_at {
+            records.asked_about = Some(group.to_owned());
         }
     }
 

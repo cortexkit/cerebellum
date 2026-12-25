@@ -169,6 +169,10 @@ async fn a_computer_removed_from_the_account_stops_counting_shared_permissions_a
 
     says(&desk, "back_in_the_account");
     a_while().await;
+    assert_eq!(counts(&desk).await, (false, 0), "removals may be missing");
+    a_while().await;
+    let caught_up = desk.grants.shared_caught_up(2, Some(GROUP));
+    caught_up.await.unwrap();
     assert_eq!(counts(&desk).await, (true, 1), "the records were kept");
 
     // After a stop, too, and before anybody has said it again.

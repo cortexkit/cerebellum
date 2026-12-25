@@ -572,6 +572,63 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
     assert!(!paused());
 }
 
+/// The computer leaves its group and comes back to it.
+async fn goes_away_and_comes_back(desk: &Desk) {
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    desk.devices.say(|_| {});
+    desk.hear().await;
+}
+
+/// While it was away, nobody brought it the removals of its group.
+#[tokio::test(start_paused = true)]
+async fn a_computer_that_comes_back_to_its_group_waits_for_a_new_catch_up() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    goes_away_and_comes_back(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE), "nobody has asked since then");
+
+    // It asks at once, also if it asked for something else less than a minute ago.
+    desk.outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    says_caught_up(&desk).await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_from_before_the_computer_was_away_answers_nothing() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.devices.slow.store(true, Ordering::SeqCst);
+    tokio::join!(
+        desk.grants.fleet.ask_for_all(FLEET),
+        goes_away_and_comes_back(&desk)
+    );
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    says_caught_up(&desk).await;
+    assert!(!desk.allows(SITE, COMPOSE));
+}
+
+/// The disk was full just while the computer was away.
+#[tokio::test(start_paused = true)]
+async fn being_away_counts_although_it_couldnt_be_saved() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let unblock = block(&desk.file());
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.hear().await;
+    unblock();
+    desk.devices.say(|_| {});
+    desk.hear().await;
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.outbox(false).await;
+    says_caught_up(&desk).await;
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
 /// The removal was acknowledged, so it doesn't come again. It has to count before
 /// the permissions do.
 #[tokio::test]

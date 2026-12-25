@@ -216,6 +216,8 @@ pub(super) struct Devices {
     pub(super) book: tokio::sync::watch::Sender<Option<Value>>,
     /// Whether it takes answers, removals and the question for everything over.
     pub(super) takes: AtomicBool,
+    /// Whether it takes a second to answer.
+    pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
 }
 
@@ -224,6 +226,7 @@ impl Devices {
         Self {
             book: tokio::sync::watch::Sender::new(Some(book())),
             takes: AtomicBool::new(true),
+            slow: AtomicBool::new(false),
             calls: Mutex::default(),
         }
     }
@@ -272,6 +275,9 @@ impl Carrier for Line {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_> {
         Box::pin(async move {
             self.0.calls.lock().unwrap().push((method, params));
+            if self.0.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             let takes = self.0.takes.load(Ordering::SeqCst);
             match method {
                 carrier::RESYNC if takes => Ok(json!({})),

@@ -166,8 +166,13 @@ struct Records {
     paused: bool,
     /// When Connected Devices was last asked to deliver everything again.
     asked_for_all: Option<tokio::time::Instant>,
-    /// The group for which Connected Devices took that question over in this start.
+    /// The group for which Connected Devices took that question over, in this start and
+    /// since this computer came into the group.
     asked_about: Option<String>,
+    /// How often this computer left a group or came into one in this start.
+    group_changes: u64,
+    /// It did, and no step was saved since then.
+    group_changed: bool,
 }
 
 impl Records {
@@ -446,6 +451,15 @@ impl Work<'_> {
         self.take(step);
     }
 
+    /// This computer was away from its group, and the step that should have noted it
+    /// couldn't be saved. The library has to know, or it wouldn't pause.
+    fn leave_every_group(&mut self) {
+        let env = Env::new(None, self.env.machine_id, None, self.env.now_ms);
+        if let Some(state) = self.guard.recheck(&self.state, &env).state {
+            self.state = state;
+        }
+    }
+
     /// The website rows that a tap allowed and that this computer lets count only once
     /// the person has confirmed them. Nothing else that waits can be confirmed. The
     /// library says so only for a record whose signature was good.
@@ -614,6 +628,9 @@ impl AgentGrants {
         if !records.opened {
             work.opened(records.mark.as_ref());
         } else if moved || records.look_again {
+            if records.group_changed && !moved {
+                work.leave_every_group();
+            }
             work.recheck();
         }
         let before_run = (
@@ -716,6 +733,7 @@ impl AgentGrants {
         records.paused = paused;
         // Whoever comes here with that mark set has looked at every record.
         records.look_again = false;
+        records.group_changed = false;
         if changed || !records.opened {
             self.save_mark(records);
         }
