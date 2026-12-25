@@ -100,6 +100,11 @@ impl SharedRow {
         &self.row
     }
 
+    /// Whether it waits until every removal was delivered.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     /// The row if it counts now. While it is paused, a removal may be missing
     /// here, so it allows nothing and the Fonso asks.
     pub(super) fn counting(&self) -> Option<&AgentGrant> {

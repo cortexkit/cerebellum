@@ -5,7 +5,6 @@ use crate::agent_grants::{
     AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
 };
 use crate::browser_standing_grants::RevokeTarget;
-use crate::fleet_permissions::Problem;
 use serde_json::{json, Value};
 
 fn reason(error: &AgentGrantStoreError) -> &'static str {
@@ -44,36 +43,40 @@ pub(crate) async fn revoke_rows(
                 RevokeTarget::Domain(domain) => row.subject == GrantSubject::Domain(domain.clone()),
             }
     };
-    let result = match store.revoke_matching(store.now_ms(), matches) {
-        // The Fonso gives up what it may do here. What the person allowed on
-        // their other computers stays.
-        Ok(ids) => store
-            .remove_shared_here(|row| matches(row.terms()))
-            .await
-            .map(|shared| (ids.len() + shared.count, shared.count))
-            .map_err(|problem| match problem {
-                Problem::Unusable(_) => AgentGrantStoreError::Unreadable {
-                    detail: problem.message().into(),
-                },
-                _ => AgentGrantStoreError::WriteFailed {
-                    detail: problem.message().into(),
-                },
-            }),
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok((0, _)) => json!({"outcome":"nothing_to_revoke","revoked":0}),
-        Ok((revoked, 0)) => json!({"outcome":"revoked","revoked":revoked}),
-        Ok((revoked, _)) => json!({
-            "outcome":"revoked",
-            "revoked":revoked,
-            "remedy": OTHER_COMPUTERS_REMAIN,
-        }),
+    let ids = match store.revoke_matching(store.now_ms(), matches) {
+        Ok(ids) => ids,
         Err(error) => {
             let remedy = store.pending_recovery_remedy().unwrap_or(
                 "the access is still in force; check the data directory is writable and retry",
             );
-            json!({"outcome":"revoke_failed","revoked":0,"reason":reason(&error),"remedy":remedy})
+            return json!({"outcome":"revoke_failed","revoked":0,"reason":reason(&error),"remedy":remedy});
         }
+    };
+    let local = ids.len();
+    let of_this_computer = || match local {
+        0 => json!({"outcome":"nothing_to_revoke","revoked":0}),
+        _ => json!({"outcome":"revoked","revoked":local}),
+    };
+    if browser_target == BrowserTarget::UserBrowser {
+        // No shared permission is about the person's own browser.
+        return of_this_computer();
+    }
+    // The Fonso gives up what it may do here. What the person allowed on their other
+    // computers stays.
+    match store.remove_shared_here(|row| matches(row.terms())).await {
+        Ok(shared) if shared.count > 0 => json!({
+            "outcome":"revoked",
+            "revoked":local + shared.count,
+            "remedy": OTHER_COMPUTERS_REMAIN,
+        }),
+        Ok(_) => of_this_computer(),
+        // The rows of this computer alone are gone. Each refusal has its own way out,
+        // so it isn't reported as a failed write.
+        Err(problem) => json!({
+            "outcome":"revoke_failed",
+            "revoked":local,
+            "reason":problem.code(),
+            "remedy":problem.message(),
+        }),
     }
 }

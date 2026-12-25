@@ -102,6 +102,8 @@ const HEALTH_UNREADABLE: u8 = 1;
 const HEALTH_NEWER: u8 = 2;
 const HEALTH_NEARLY_FULL: u8 = 3;
 const HEALTH_DENY_NOT_APPLIED: u8 = 4;
+const HEALTH_NOT_OPENED: u8 = 5;
+const HEALTH_PAUSED: u8 = 6;
 
 #[derive(Default)]
 struct Records {
@@ -120,10 +122,26 @@ struct Records {
     /// Records were looked at while the keys couldn't be read, and some of them
     /// wait for those.
     keys_missing: bool,
+    /// Whether a step in this start had the key book. It also says which group this
+    /// computer is in now.
+    book_read: bool,
+    /// The key book was read, there is no file, and this computer is in no group. So
+    /// it holds no shared permission, whatever the mark says.
+    nothing_shared: bool,
     /// A "Don't allow" is in force that this version doesn't apply.
     deny_not_applied: bool,
+    /// A permission is there that doesn't count until every removal was delivered.
+    some_paused: bool,
     /// When Connected Devices was last asked to deliver everything again.
     asked_for_all: Option<tokio::time::Instant>,
+}
+
+impl Records {
+    /// Whether there are records, or were some, that the library hasn't looked at
+    /// yet in this start.
+    fn unopened(&self) -> bool {
+        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.mark.is_some())
+    }
 }
 
 /// What is known about the keys when a step begins.
@@ -141,7 +159,11 @@ pub(crate) enum Problem {
     /// It was never learned which computer this is.
     ConnectedDevicesSilent,
     NotSaved,
+    /// The first look at the records in this start couldn't be saved.
+    NotOpened,
     Refused(Refusal),
+    /// A removal was refused, so the permission still counts.
+    NotRemoved(Refusal),
     /// A shared "Don't allow" ends only when a device of the person signs that.
     LiftRequired,
     /// The removal is saved, but an email that relied on the permission is still
@@ -160,8 +182,8 @@ impl Problem {
         match self {
             Self::Unusable(_) => "shared_permissions_unreadable",
             Self::ConnectedDevicesSilent => "connected_devices_unavailable",
-            Self::NotSaved => "shared_permissions_not_saved",
-            Self::Refused(refusal) => refusal.code(),
+            Self::NotSaved | Self::NotOpened => "shared_permissions_not_saved",
+            Self::Refused(refusal) | Self::NotRemoved(refusal) => refusal.code(),
             Self::LiftRequired => "lift_required",
             Self::SendOutstanding => "save_unconfirmed",
         }
@@ -176,15 +198,21 @@ impl Problem {
             Self::Unusable(Unusable::Newer) => "A newer version of Browser and Computer Use saved the permissions shared between your computers, so none of them applies here. Update Browser and Computer Use.",
             Self::ConnectedDevicesSilent => "Connected Devices didn't answer, so it isn't known which computers share permissions. Try again in a moment.",
             Self::NotSaved => "The change to the shared permissions couldn't be saved, so nothing was changed. Check that the disk has free space, then try again.",
+            Self::NotOpened if cfg!(target_os = "macos") => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here, and your Fonsos can't send emails with Apple Mail. Check that the disk has free space. Saving is tried again by itself.",
+            Self::NotOpened => "The permissions shared between your computers couldn't be saved at the start, so none of them applies here. Check that the disk has free space. Saving is tried again by itself.",
             Self::LiftRequired => "This \"Don't allow\" counts on several of your computers. Choose \"Allow again\" for it on the Permissions page and confirm that it's you.",
             Self::SendOutstanding => "The permission is removed. Apple Mail may still finish an email that was already handed to it.",
             Self::Refused(refusal) => match refusal {
                 Refusal::NoCurrentFleet => "This computer shares no permissions, because it isn't in a group with other computers. Pair it with another computer, then try again.",
                 Refusal::FleetMismatch => "This permission belongs to another group of computers than the one this computer is in. Try again when this computer is in that group.",
                 Refusal::RecordUnsettled => "Another permission with the same id still waits for its check. Try again later.",
-                Refusal::StateFull => "There is no room for another shared permission on this computer. Remove shared permissions that you no longer need, then try again.",
+                Refusal::StateFull => "There is no more room on this computer for changes to shared permissions. What counted before still counts. Removing permissions frees no room, so ask for help.",
                 Refusal::CursorInvalid => "This list has no such position. Start again from the beginning.",
                 _ => "This computer can't use this permission, and trying again won't help.",
+            },
+            Self::NotRemoved(refusal) => match refusal {
+                Refusal::StateFull => "There is no room to save this removal, so the permission still counts. Removing other permissions frees no room. Ask for help.",
+                _ => "This removal was refused, so the permission still counts. Trying again won't help. Ask for help.",
             },
         }
     }
@@ -226,7 +254,12 @@ impl Fleet {
         };
         let mut health = HEALTH_FINE;
         match place.load() {
-            Ok(saved) => records.saved = saved,
+            Ok(saved) => {
+                if saved.is_some() {
+                    health = HEALTH_NOT_OPENED;
+                }
+                records.saved = saved;
+            }
             Err(unusable) => {
                 records.unusable = Some(unusable);
                 health = match unusable {
@@ -259,18 +292,24 @@ impl Fleet {
             HEALTH_UNREADABLE => Some(Problem::Unusable(Unusable::Damaged).message()),
             HEALTH_NEWER => Some(Problem::Unusable(Unusable::Newer).message()),
             HEALTH_DENY_NOT_APPLIED => Some("A \"Don't allow\" that you gave for several computers isn't applied on this computer, because this version of Browser and Computer Use can't apply it: update Browser and Computer Use."),
-            HEALTH_NEARLY_FULL => Some("The room for permissions shared between your computers is nearly full. Remove shared permissions that you no longer need."),
+            HEALTH_NOT_OPENED => Some(Problem::NotOpened.message()),
+            HEALTH_PAUSED => Some("Permissions shared between your computers don't count here at the moment, so your Fonsos ask again. They count again by themselves once Connected Devices has delivered every removal. If this lasts longer than a few minutes, check that this computer is online."),
+            HEALTH_NEARLY_FULL => Some("The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full."),
             _ => None,
         }
     }
 
-    /// Whether there are shared permissions that can't be read. None of them
-    /// counts, and a list has to say that it's incomplete.
-    pub(crate) fn unreadable(&self) -> bool {
-        matches!(
-            self.health.load(Ordering::Acquire),
-            HEALTH_UNREADABLE | HEALTH_NEWER
-        )
+    /// Why it can't be said which shared permissions there are. None of them counts
+    /// then, a list has to say that it's incomplete, and nobody may be told that one
+    /// of them isn't there: it can count again later.
+    pub(crate) fn unknown(&self) -> Option<Problem> {
+        let records = self.records();
+        match records.unusable {
+            Some(unusable) => Some(Problem::Unusable(unusable)),
+            None if !records.unopened() => None,
+            None if records.saved.is_some() => Some(Problem::NotOpened),
+            None => Some(Problem::ConnectedDevicesSilent),
+        }
     }
 
     /// Publish the part for Apple Mail to this store. Only the first store counts,
@@ -438,6 +477,7 @@ impl AgentGrants {
         let computer = computer_now(known, keys).ok_or(Problem::ConnectedDevicesSilent)?;
         if records.saved.is_none() && computer.fleet_id.is_none() {
             // Nothing is shared here, so nothing is written either.
+            records.nothing_shared = matches!(keys, Keys::Read(_));
             return Err(Refusal::NoCurrentFleet.into());
         }
         let moved = known.is_some_and(|known| *known != computer);
@@ -505,6 +545,10 @@ impl AgentGrants {
             (websites, Shared::new(allows, in_effect, denied_at_ms))
         });
         let deny_not_applied = work.in_effect.as_ref().map(mail::some_deny_is_not_applied);
+        let some_paused = work
+            .in_effect
+            .as_ref()
+            .map(|in_effect| in_effect.rows.iter().any(|row| row.paused));
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
@@ -532,6 +576,10 @@ impl AgentGrants {
         if let Some(not_applied) = deny_not_applied {
             records.deny_not_applied = not_applied;
         }
+        if let Some(some_paused) = some_paused {
+            records.some_paused = some_paused;
+        }
+        records.book_read |= work.env.keys.is_some();
         if changed || !records.opened {
             self.save_mark(records);
         }
@@ -552,6 +600,8 @@ impl AgentGrants {
             self.fleet.health.store(
                 if records.deny_not_applied {
                     HEALTH_DENY_NOT_APPLIED
+                } else if records.some_paused {
+                    HEALTH_PAUSED
                 } else if nearly_full {
                     HEALTH_NEARLY_FULL
                 } else {

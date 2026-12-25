@@ -828,3 +828,70 @@ fn deny_action(id: &str) -> DenyAction {
         label: "Send email".into(),
     }
 }
+
+/// As with websites: a removal names the sending address and the recipients, so it
+/// also reaches the records that only another computer has.
+#[tokio::test]
+async fn a_removal_everywhere_reaches_the_same_permission_on_another_computer() {
+    const BO: &str = "bo@work.example";
+    let here = Desk::ready().await;
+    let there = Desk::elsewhere().await;
+    let mut earlier = Permission::new(1, vec![sending(CEDAR, ADA, ACME)]);
+    earlier.computers = vec![ELSEWHERE.into()];
+    for record in [
+        earlier.sign(),
+        allow(2, ACME),
+        Permission::new(3, vec![sending(CEDAR, BO, ACME)]).sign(),
+        Permission::new(4, vec![sending(MARBLE, ADA, ACME)]).sign(),
+    ] {
+        here.deliver(&record).await.unwrap();
+        there.deliver(&record).await.unwrap();
+    }
+    assert_eq!(email_to(&there, CEDAR, &[BOSS]).await, Goes);
+    let key = format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{ACME}");
+    let (removed, record) = here.remove_everywhere(2, &key).await;
+    assert!(removed);
+    there.deliver(&record).await.unwrap();
+    let to = strings(&[BOSS]);
+    for desk in [&here, &there] {
+        assert_eq!(email_to(desk, CEDAR, &[BOSS]).await, Asks);
+        assert_eq!(email_to(desk, MARBLE, &[BOSS]).await, Goes);
+        let from_bo = verdict(desk, scope(CEDAR, BO, &to), true).await;
+        assert_eq!(from_bo, Goes);
+    }
+}
+
+/// Connected Devices keeps a record whose answer is `waiting`, and delivers it
+/// again when its key book has changed.
+#[tokio::test]
+async fn what_waited_for_its_signer_counts_when_it_is_delivered_again() {
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com");
+    for (case, number, record, before, after) in [
+        ("a removal", 20, removal(20, 1), Goes, Asks),
+        ("a no", 9, boss.sign(), Goes, Refused),
+        ("a lift", 12, boss.lift(12), Refused, Goes),
+    ] {
+        let desk = with(&[allow(1, ACME)]).await;
+        if case == "a lift" {
+            desk.deliver(&boss.sign()).await.unwrap();
+        }
+        desk.devices.say(|book| book["devices"] = json!([]));
+        desk.deliver(&record).await.unwrap();
+        assert_eq!(
+            desk.answer(number),
+            Some(("waiting".into(), Some("signer_unknown".into()))),
+            "{case}"
+        );
+        desk.grants.clear_fleet_outbox(false).await;
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, before, "{case}");
+
+        desk.devices.say(|_| {});
+        desk.deliver(&record).await.unwrap();
+        assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, after, "{case}");
+        desk.grants.clear_fleet_outbox(false).await;
+        let reports = desk.devices.calls_of(carrier::REPORT);
+        let mine = |report: &&Value| report["record_id"] == id(number);
+        let last = reports.iter().rev().find(mine).unwrap();
+        assert_eq!(last["state"], "applied", "{case}");
+    }
+}

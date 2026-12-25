@@ -31,6 +31,10 @@ pub(crate) const RECORD: &str = "permissions.record";
 /// `confirm_operations`, so the daemon always asks the person.
 pub(crate) const UNBLOCK: &str = "permissions.unblock";
 
+/// Why a listed row doesn't count now: a removal of it may still be on its way here,
+/// so it waits until all of them were delivered.
+const CATCHING_UP: &str = "catching_up";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RevokeOutcome {
@@ -307,6 +311,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     }));
     grants.extend(mail.allows.iter().map(|allow| {
         let mut row = describe_shared_allow(allow);
+        note_paused(&mut row, allow.paused);
         note_stopped(&mut row, &mail, &allow.agent_id, &allow.recipients);
         row
     }));
@@ -322,7 +327,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     grants.extend(timed_takeover_rows(planes, agent));
     grants.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let mut listed = json!({"grants": grants});
-    if store.fleet.unreadable() {
+    if store.fleet.unknown().is_some() {
         // Some permissions are missing here, and none of the missing ones applies.
         listed["incomplete"] = json!(true);
     }
@@ -353,6 +358,13 @@ async fn shared_mail(planes: &Planes, agent: Option<&str>) -> Listed {
         mail.denies.clear();
     }
     mail
+}
+
+/// Say that this permission allows nothing until every removal was delivered.
+fn note_paused(row: &mut Value, paused: bool) {
+    if paused {
+        row["waiting"] = json!({"reason": CATCHING_UP});
+    }
 }
 
 /// Say that this permission allows nothing now, and because of which listed row.
@@ -446,6 +458,7 @@ fn describe_shared_deny(deny: &SharedDeny) -> Value {
 fn describe_shared(row: &SharedRow) -> Value {
     let mut described = describe(row.terms(), &BTreeMap::new());
     described["fleet"] = fleet_of(row.record());
+    note_paused(&mut described, row.is_paused());
     described
 }
 

@@ -54,7 +54,6 @@ async fn everywhere(f: &Fixture) -> Result<(bool, Option<RemovalRecord>), Proble
         revoke_id: "rvk_everywhere",
         grant_id: &record(YES),
         row_key: &row_key,
-        requested_at_ms: 1_900_000_000_000,
     };
     let grants = f.planes.management.agent_grants();
     grants.remove_shared_everywhere(request).await

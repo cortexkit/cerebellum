@@ -3,7 +3,9 @@
 //!
 //! On an ordinary day this waits without a timer. A record that came or a
 //! removal wakes it. It tries again after a while only when a call failed, and
-//! after a restore it asks every minute until every removal was delivered.
+//! after a restore it asks every minute until every removal was delivered. A record
+//! whose signer isn't known yet needs nothing here: Connected Devices delivers it
+//! again until it has a final answer, and each delivery looks at it anew.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -22,7 +24,8 @@ const PAUSED_RETRY: Duration = Duration::from_secs(60);
 /// What is left to do.
 #[derive(Default)]
 struct Todo {
-    /// Records wait for keys, or weren't looked at yet in this start.
+    /// Records wait for keys, or weren't looked at yet with the key book in this
+    /// start.
     read_keys: bool,
     answers: Vec<Answer>,
     removals: Vec<RecordToSign>,
@@ -166,7 +169,9 @@ impl AgentGrants {
                 });
             }
             let mut todo = Todo {
-                read_keys: records.keys_missing,
+                // This computer may have left its group while nobody told this
+                // program, and then no removal can arrive any more.
+                read_keys: records.keys_missing || !records.book_read,
                 answers: records.answers.values().cloned().collect(),
                 ..Todo::default()
             };

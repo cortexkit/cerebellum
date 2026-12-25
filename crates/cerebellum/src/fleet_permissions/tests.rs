@@ -338,6 +338,31 @@ impl Desk {
         desk
     }
 
+    /// Another computer of the same group.
+    pub(super) async fn elsewhere() -> Self {
+        let desk = Self::new();
+        desk.devices.say(|book| book["box_id"] = json!(ELSEWHERE));
+        desk.caught_up().await;
+        desk
+    }
+
+    /// Say "on all computers" here. Returns whether the reviewed row was here, and
+    /// the removal as it arrives on the other computers.
+    pub(super) async fn remove_everywhere(&self, grant: u64, row_key: &str) -> (bool, Vec<u8>) {
+        let request = EverywhereRequest {
+            revoke_id: "rvk_1",
+            grant_id: &id(grant),
+            row_key,
+        };
+        let done = self.grants.remove_shared_everywhere(request).await;
+        let (removed, record) = done.unwrap();
+        self.grants.clear_fleet_outbox(false).await;
+        let asked = self.devices.calls_of(carrier::SIGN_REMOVAL);
+        let unsigned = &asked.last().unwrap()["record"];
+        assert_eq!(unsigned["id"], record.unwrap().id);
+        (removed, signed_by_this_computer(unsigned))
+    }
+
     /// The module ends and starts again on the same files.
     pub(super) fn restart(&mut self) {
         self.reopen(|_| Box::new(|| {}));

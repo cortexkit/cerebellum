@@ -20,7 +20,7 @@
 //! | `no_current_fleet` | This computer is in no group of computers, so nothing is shared with it. All three calls are refused with this one on a computer without paired computers. |
 //! | `fleet_mismatch` | The record belongs to another group than this computer's. |
 //! | `record_unsettled` | Another record with this id still waits for its check. |
-//! | `state_full` | There is no room for another record. |
+//! | `state_full` | There is no room for another record. What counted before still counts. |
 //! | `connected_devices_unavailable` | It isn't known yet which computer this is, because the key book couldn't be read. |
 //! | `shared_permissions_unreadable` | The file can't be read. Nothing is written over it. |
 //! | `shared_permissions_not_saved` | Saving failed, and nothing was changed. |
@@ -35,7 +35,7 @@ use subc_protocol::{Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
 use super::{Keys, Problem};
-use crate::agent_grants::shared_rows::RecordOf;
+use crate::agent_grants::shared_rows::{RecordOf, ID_PREFIX};
 use crate::agent_grants::AgentGrants;
 use crate::{AcceptedBindFacts, ModuleError, Planes, RouteSurface};
 
@@ -155,8 +155,14 @@ async fn invalid(
 
 impl AgentGrants {
     /// The signed record behind the listed row with this id, byte for byte as it
-    /// came, also long after its delivery time. `None` for a row that has none.
+    /// came, also long after its delivery time. `None` for a row that has none, and
+    /// an error while it isn't known which ones there are.
     pub(crate) async fn shared_record(&self, row_id: &str) -> Result<Option<Vec<u8>>, Problem> {
+        if row_id.starts_with(ID_PREFIX) {
+            if let Some(problem) = self.fleet.unknown() {
+                return Err(problem);
+            }
+        }
         let Some((id, digest)) = self.record_behind(row_id).await else {
             return Ok(None);
         };

@@ -538,7 +538,15 @@ pub(super) fn health_report(
         if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
             degrade_health(&mut report, message);
         }
-        if let Some(message) = planes.management.agent_grants().fleet.health_message() {
+        let grants = planes.management.agent_grants();
+        let held = grants.revoke_drain.health_message();
+        if let Some(message) = &held {
+            degrade_health(&mut report, message);
+        }
+        // The first message often ends with the second one.
+        let said = |message: &str| held.as_ref().is_some_and(|held| held.contains(message));
+        let shared = grants.fleet.health_message();
+        if let Some(message) = shared.filter(|message| !said(message)) {
             degrade_health(&mut report, message);
         }
         if planes.deleted_fonsos.has_browser_left() {

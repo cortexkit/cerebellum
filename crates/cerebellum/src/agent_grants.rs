@@ -292,6 +292,13 @@ impl AgentGrantStoreState {
         let mut ids = BTreeSet::new();
         for (index, row) in self.grants.iter().enumerate() {
             row.check()?;
+            // This program never writes one. It would count while the Permissions
+            // page neither showed it nor could remove it.
+            if row.is_shared() {
+                return Err(AgentGrantStoreError::Corrupt {
+                    detail: "a row has the id of a shared permission".into(),
+                });
+            }
             // Copies from different machines can share a legacy card key. Their
             // rows are inert here, so only duplicate ids on one machine collide.
             if !ids.insert((&row.id, &row.machine_uuid))

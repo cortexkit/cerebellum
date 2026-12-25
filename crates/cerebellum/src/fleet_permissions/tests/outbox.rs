@@ -43,7 +43,7 @@ async fn an_answer_is_repeated_until_it_is_taken_over_and_then_never_again() {
 }
 
 #[tokio::test]
-async fn an_ordinary_day_needs_no_call_and_no_timer() {
+async fn an_ordinary_day_needs_one_look_at_the_keys_and_no_timer() {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1).sign()).await.unwrap();
     desk.grants.clear_fleet_outbox(false).await;
@@ -54,7 +54,48 @@ async fn an_ordinary_day_needs_no_call_and_no_timer() {
         Rest::UntilWoken
     );
     assert!(desk.allows(SITE, COMPOSE));
-    assert!(desk.devices.calls.lock().unwrap().is_empty());
+    // Once after each start, to learn which group this computer is in now.
+    let calls = || desk.devices.calls.lock().unwrap().len();
+    assert_eq!(desk.devices.calls_of(carrier::KEY_BOOK).len(), 1);
+    assert_eq!(calls(), 1);
+    desk.grants.clear_fleet_outbox(false).await;
+    assert_eq!(calls(), 1);
+}
+
+/// Nobody delivers anything to a computer that has left its group, so no removal
+/// can arrive there either.
+#[tokio::test]
+async fn a_start_learns_that_the_computer_has_left_its_group() {
+    for group in [Value::Null, json!("fleet-two")] {
+        let mut desk = Desk::ready().await;
+        desk.deliver(&permission(1).sign()).await.unwrap();
+        desk.deliver(
+            &Permission::new(
+                2,
+                vec![signed_mail::sending(CEDAR, "ada@work.example", "anyone")],
+            )
+            .sign(),
+        )
+        .await
+        .unwrap();
+        desk.grants.clear_fleet_outbox(false).await;
+        desk.restart();
+        // Nobody answers at first.
+        desk.devices.go_silent();
+        assert_eq!(desk.grants.clear_fleet_outbox(false).await, Rest::Retry);
+        assert!(desk.allows(SITE, COMPOSE));
+
+        desk.devices.say(|book| book["fleet_id"] = group.clone());
+        desk.grants.clear_fleet_outbox(false).await;
+        assert!(!desk.allows(SITE, COMPOSE), "{group}");
+        let emails = desk.rules.shared_rules().allows().await;
+        assert!(emails.iter().all(|allow| allow.paused), "{group}");
+        let looks = desk.devices.calls_of(carrier::KEY_BOOK).len();
+        desk.grants.clear_fleet_outbox(false).await;
+        assert_eq!(desk.devices.calls_of(carrier::KEY_BOOK).len(), looks);
+        desk.restart();
+        assert!(!desk.allows(SITE, COMPOSE), "{group}");
+    }
 }
 
 #[tokio::test]
@@ -134,11 +175,36 @@ async fn a_signature_of_an_unknown_phone_allows_nothing() {
         Some(("waiting".into(), Some("signer_unknown".into())))
     );
     // The key book was read and doesn't know the phone, so asking again now
-    // wouldn't help.
+    // wouldn't help. Connected Devices delivers the record again once it does.
     assert_eq!(
         desk.grants.clear_fleet_outbox(false).await,
         Rest::UntilWoken
     );
+}
+
+/// Connected Devices keeps a record whose answer is `waiting`, and delivers it
+/// again when its key book has changed.
+#[tokio::test]
+async fn a_removal_whose_signer_was_unknown_counts_when_it_is_delivered_again() {
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1).sign()).await.unwrap();
+    desk.devices.say(|book| book["devices"] = json!([]));
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.grants.clear_fleet_outbox(false).await;
+    let report = desk.devices.calls_of(carrier::REPORT).pop().unwrap();
+    assert_eq!(report["record_id"], id(20));
+    assert_eq!(report["state"], "waiting");
+
+    desk.devices.say(|_| {});
+    desk.deliver(&removal(20, 1)).await.unwrap();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.grants.clear_fleet_outbox(false).await;
+    let reports = desk.devices.calls_of(carrier::REPORT);
+    let applied = json!("applied");
+    let of_the_removal = |report: &&Value| report["record_id"] == id(20);
+    let last = reports.iter().rev().find(of_the_removal).unwrap();
+    assert_eq!(last["state"], applied);
 }
 
 #[tokio::test(start_paused = true)]

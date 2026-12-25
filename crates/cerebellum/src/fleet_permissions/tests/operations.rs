@@ -395,6 +395,191 @@ async fn a_list_says_when_shared_permissions_couldnt_be_read() {
     );
 }
 
+/// Starts the module again so that nobody can tell which shared permissions there
+/// are, and returns what makes it right again.
+type Trouble = fn(&mut Desk) -> Box<dyn FnOnce(&mut Desk)>;
+
+const TROUBLES: [(&str, Trouble); 3] = [
+    ("a newer file", |desk| {
+        let good = std::fs::read(desk.file()).unwrap();
+        let mut newer: Value = serde_json::from_slice(&good).unwrap();
+        newer["version"] = json!(2);
+        std::fs::write(desk.file(), newer.to_string()).unwrap();
+        desk.restart();
+        Box::new(move |desk| {
+            std::fs::write(desk.file(), good).unwrap();
+            desk.restart();
+        })
+    }),
+    ("a first look that wasn't saved", |desk| {
+        std::fs::remove_file(desk.mark()).unwrap();
+        desk.reopen(|file| Box::new(super::durable::block(file)));
+        Box::new(|_| {})
+    }),
+    ("a journal without the file", |desk| {
+        std::fs::remove_file(desk.file()).unwrap();
+        desk.restart();
+        Box::new(|_| {})
+    }),
+];
+
+/// "Not found" would mean for the person that the permission is gone. It would count
+/// again as soon as the records can be read.
+#[tokio::test]
+async fn a_removal_isnt_answered_while_nobody_can_tell_what_is_there() {
+    use crate::browser_standing_grants::RevokeTarget;
+    use crate::grant_revokes::tests::{comes_again, confirmed};
+    use crate::management::retained_browser_ops::revoke_rows;
+    use crate::permissions::{LIST, RECORD, REVOKE};
+    let email = Permission::new(
+        2,
+        vec![signed_mail::sending(CEDAR, "ada@work.example", "anyone")],
+    );
+    for (case, trouble) in TROUBLES {
+        let mut desk = Desk::ready().await;
+        desk.deliver(&permission(1)).await.unwrap();
+        desk.deliver(&email.sign()).await.unwrap();
+        let repair = trouble(&mut desk);
+        let before = planes(&desk);
+        let ask = |method, params| call(&before, route("cingulate"), method, params);
+        let listed = ask(LIST, json!({})).await.1;
+        assert_eq!(listed, json!({"grants": [], "incomplete": true}), "{case}");
+        let ids = [1, 2].map(|number| format!("fleet:{}:0", id(number)));
+        for row in &ids {
+            for method in [REVOKE, RECORD] {
+                let (kind, reply) = ask(method, json!({"id": row})).await;
+                assert_eq!(kind, FrameType::Error, "{case}: {reply}");
+                assert_eq!(reply["code"], "permissions_unavailable", "{case}");
+            }
+            comes_again(&before, row, None).await;
+        }
+        let target = crate::agent_grants::BrowserTarget::AgentProfile;
+        let mine = |holder: &GrantHolder| *holder == cedar();
+        let gives_up = RevokeTarget::Everything;
+        let reply = revoke_rows(&desk.grants, target, &gives_up, mine).await;
+        assert_eq!(reply["outcome"], "revoke_failed", "{case}: {reply}");
+        let reason = reply["reason"].as_str().unwrap();
+        assert!(
+            reason.starts_with("shared_permissions_") || reason == "connected_devices_unavailable",
+            "{case}: {reason}"
+        );
+        // Chrome of the person has nothing to do with it.
+        let chrome = crate::agent_grants::BrowserTarget::UserBrowser;
+        let reply = revoke_rows(&desk.grants, chrome, &gives_up, mine).await;
+        assert_eq!(reply["outcome"], "nothing_to_revoke", "{case}");
+
+        repair(&mut desk);
+        desk.grants.clear_fleet_outbox(false).await;
+        for record in [permission(1), email.sign()] {
+            desk.deliver(&record).await.unwrap();
+        }
+        desk.caught_up().await;
+        assert!(desk.allows(SITE, COMPOSE), "{case}: it counts again");
+        let after = planes(&desk);
+        for row in &ids {
+            let confirmation = confirmed(&after, row, None).await;
+            assert_eq!(confirmation["outcome"], "revoked", "{case}");
+        }
+        assert!(!desk.allows(SITE, COMPOSE), "{case}");
+        let listed = call(&after, route("cingulate"), LIST, json!({})).await.1;
+        assert_eq!(listed, json!({"grants": []}), "{case}");
+    }
+}
+
+/// The mark alone doesn't make a computer wait for ever that shares nothing.
+#[tokio::test]
+async fn a_computer_without_a_group_and_without_the_file_has_no_shared_permission() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.restart();
+    desk.devices.say(|book| book["fleet_id"] = Value::Null);
+    desk.grants.clear_fleet_outbox(false).await;
+    let planes = planes(&desk);
+    let row = json!({"id": format!("fleet:{}:0", id(1))});
+    let ask = |method, params| call(&planes, route("cingulate"), method, params);
+    let revoked = ask(crate::permissions::REVOKE, row).await.1;
+    assert_eq!(revoked, json!({"outcome": "not_found"}));
+    let listed = ask(crate::permissions::LIST, json!({})).await.1;
+    assert_eq!(listed, json!({"grants": []}));
+}
+
+fn health(planes: &Planes) -> String {
+    let state = crate::HealthState::default();
+    let report = crate::control::health_report(&state, &planes.routes, Some(planes));
+    let subc_protocol::session::ModuleControlResponse::HealthCheck { detail, .. } = report else {
+        panic!("not a health report");
+    };
+    detail.unwrap_or_default()
+}
+
+/// A removal comes before everything that a card gave. If it can't be carried out,
+/// the person has to learn why their answers don't count.
+#[tokio::test]
+async fn health_says_that_permissions_from_cards_wait_and_why() {
+    use crate::grant_revokes::tests::comes_again;
+    const WAITS: &str = "What you allowed on cards doesn't count yet";
+    for everywhere in [true, false] {
+        let mut desk = Desk::ready().await;
+        desk.deliver(&permission(1)).await.unwrap();
+        std::fs::write(desk.file(), b"damaged").unwrap();
+        desk.restart();
+        let planes = planes(&desk);
+        let drain = &desk.grants.revoke_drain;
+        let row = format!("fleet:{}:0", id(1));
+        let fleet = everywhere.then(|| {
+            json!({
+                "scope": "all_computers",
+                "grant_id": id(1),
+                "row_key": row_key(CEDAR, EXAMPLE),
+            })
+        });
+        comes_again(&planes, &row, fleet.clone()).await;
+        assert!(!health(&planes).contains(WAITS), "nothing waits for it");
+        drain.begin();
+        comes_again(&planes, &row, fleet).await;
+        let said = health(&planes);
+        assert!(said.contains(WAITS), "{said}");
+        assert_eq!(said.matches("can't be read").count(), 1, "{said}");
+        assert!(said.contains("Restart Browser and Computer Use"), "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let email = signed_mail::sending(CEDAR, "ada@work.example", "anyone");
+    desk.deliver(&Permission::new(2, vec![email]).sign())
+        .await
+        .unwrap();
+    let waiting = |desk: &Desk| {
+        let planes = planes(desk);
+        async move {
+            let approvals = route("cingulate");
+            let listed = call(&planes, approvals, crate::permissions::LIST, json!({})).await;
+            let rows = listed.1["grants"].as_array().unwrap().clone();
+            rows.iter().map(|row| row["waiting"].clone()).collect()
+        }
+    };
+    let neither: Vec<Value> = waiting(&desk).await;
+    assert_eq!(neither, [Value::Null, Value::Null]);
+    assert_eq!(desk.grants.fleet.health_message(), None);
+
+    std::fs::remove_file(desk.mark()).unwrap();
+    desk.restart();
+    let both: Vec<Value> = waiting(&desk).await;
+    let catching_up = json!({"reason": "catching_up"});
+    assert_eq!(both, [catching_up.clone(), catching_up]);
+    let health = desk.grants.fleet.health_message().unwrap();
+    assert!(health.contains("delivered every removal"), "{health}");
+
+    desk.caught_up().await;
+    let neither: Vec<Value> = waiting(&desk).await;
+    assert_eq!(neither, [Value::Null, Value::Null]);
+    assert_eq!(desk.grants.fleet.health_message(), None);
+}
+
 /// Nothing that this program says about a problem names a site, a Fonso or a
 /// part of a record.
 #[tokio::test]

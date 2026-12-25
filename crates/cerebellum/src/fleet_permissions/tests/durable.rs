@@ -106,6 +106,27 @@ async fn no_row_of_a_record_ever_reaches_the_file_of_this_computers_answers() {
     assert_eq!(std::fs::read(desk.local_file()).unwrap(), before);
 }
 
+/// Only another program can have written such a row. It would count for ever, and
+/// the Permissions page would neither show it nor be able to remove it.
+#[tokio::test]
+async fn a_stored_answer_with_the_id_of_a_shared_permission_makes_the_file_damaged() {
+    let mut desk = Desk::ready().await;
+    let domain = GrantSubject::Domain("example.com".into());
+    desk.grants.upsert(local(CEDAR, domain), NOW).unwrap();
+    assert!(desk.allows(SITE, COMPOSE));
+    let mut saved: Value =
+        serde_json::from_slice(&std::fs::read(desk.local_file()).unwrap()).unwrap();
+    saved["grants"][0]["id"] = json!("fleet:x");
+    std::fs::write(desk.local_file(), saved.to_string()).unwrap();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    // This is what health reports for the file.
+    assert!(matches!(
+        desk.grants.store_error(),
+        Some(AgentGrantStoreError::Corrupt { .. })
+    ));
+}
+
 /// Storage that already holds a row of a record, as if something had copied it.
 struct Copied(AgentGrant);
 
@@ -364,7 +385,7 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
             super::super::outbox::Rest::UntilWoken
         );
         assert_eq!(std::fs::read(desk.file()).unwrap(), bytes, "{case}");
-        assert!(desk.grants.fleet.unreadable(), "{case}");
+        assert!(desk.grants.fleet.unknown().is_some(), "{case}");
         let health = desk.grants.fleet.health_message().unwrap();
         assert!(health.contains(advice), "{case}: {health}");
     }

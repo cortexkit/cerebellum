@@ -3,7 +3,10 @@
 use std::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Mutex, PoisonError,
+    },
     time::Duration,
 };
 
@@ -46,7 +49,12 @@ tokio::task_local! {
 /// Only permissions.list grants given by a person's answer to a consent card
 /// wait for the durable reader to finish its startup drain.
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
-pub(crate) struct FirstDrain(watch::Sender<DrainState>);
+pub(crate) struct FirstDrain {
+    state: watch::Sender<DrainState>,
+    /// Why a removal of a shared permission couldn't be carried out. It comes again
+    /// and again, and the drain doesn't end before it.
+    held_by: Mutex<Option<&'static str>>,
+}
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) struct ReadyForMail<'a> {
@@ -62,28 +70,31 @@ enum DrainState {
 
 impl Default for FirstDrain {
     fn default() -> Self {
-        Self(watch::channel(DrainState::Ready).0)
+        Self {
+            state: watch::channel(DrainState::Ready).0,
+            held_by: Mutex::default(),
+        }
     }
 }
 
 impl FirstDrain {
     pub(crate) fn ready(&self) -> bool {
-        *self.0.borrow() == DrainState::Ready
+        *self.state.borrow() == DrainState::Ready
     }
 
     pub(crate) fn while_checking_ready<T>(&self, check: impl FnOnce(bool) -> T) -> T {
-        let state = self.0.borrow();
+        let state = self.state.borrow();
         check(*state == DrainState::Ready)
     }
 
     #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
     pub(crate) fn hold_ready_for_mail(&self) -> Option<ReadyForMail<'_>> {
-        let state = self.0.borrow();
+        let state = self.state.borrow();
         (*state == DrainState::Ready).then_some(ReadyForMail { _state: state })
     }
 
     pub(crate) fn begin(&self) {
-        self.0.send_if_modified(|state| {
+        self.state.send_if_modified(|state| {
             if *state != DrainState::Ready {
                 return false;
             }
@@ -93,7 +104,7 @@ impl FirstDrain {
     }
 
     pub(crate) async fn wait(&self) {
-        let mut state = self.0.subscribe();
+        let mut state = self.state.subscribe();
         let _ = tokio::time::timeout(
             STARTUP_WAIT,
             state.wait_for(|state| *state != DrainState::Draining),
@@ -102,15 +113,29 @@ impl FirstDrain {
     }
 
     pub(crate) fn draining(&self) -> bool {
-        *self.0.borrow() == DrainState::Draining
+        *self.state.borrow() == DrainState::Draining
     }
 
     fn finish(&self) {
-        self.0.send_replace(DrainState::Ready);
+        self.state.send_replace(DrainState::Ready);
+        *self.held_by() = None;
+    }
+
+    fn held_by(&self) -> std::sync::MutexGuard<'_, Option<&'static str>> {
+        self.held_by.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What `ck health` says while no permission from a card is used, because a
+    /// removal that has to come first can't be carried out.
+    pub(crate) fn health_message(&self) -> Option<String> {
+        let why = (*self.held_by()).filter(|_| self.draining())?;
+        Some(format!(
+            "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and can't be carried out. {why}"
+        ))
     }
 
     fn unapplied(&self) {
-        self.0.send_replace(DrainState::Unapplied);
+        self.state.send_replace(DrainState::Unapplied);
     }
 }
 
@@ -307,13 +332,15 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 revoke_id: &event.revoke_id,
                 grant_id,
                 row_key,
-                requested_at_ms: event.requested_at_ms,
             };
             match store.remove_shared_everywhere(request).await {
                 Ok((true, record)) => (permissions::RevokeOutcome::Revoked, record),
                 Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
                 Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
-                Err(_) => return Err(()),
+                Err(problem) => {
+                    *store.revoke_drain.held_by() = Some(problem.message());
+                    return Err(());
+                }
             }
         }
         None => {
@@ -329,6 +356,10 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 // request would come again for ever if it weren't answered.
                 Err(permissions::StoreError::Shared(Problem::LiftRequired)) => {
                     (permissions::RevokeOutcome::CheckRequired, None)
+                }
+                Err(permissions::StoreError::Shared(problem)) => {
+                    *store.revoke_drain.held_by() = Some(problem.message());
+                    return Err(());
                 }
                 Err(_) => return Err(()),
             }

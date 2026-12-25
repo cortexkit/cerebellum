@@ -13,7 +13,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use cingulate_grant::{Decision, Holder, Resource, ResourceKind, Row, SubjectKind};
+use cingulate_grant::{valid_row_key, Decision, Holder, Resource, ResourceKind, Row, SubjectKind};
 use cortexkit_fleet_guard::{Grant, InEffect, Review, Rules};
 
 use super::levels::{definition, Definition};
@@ -23,7 +23,7 @@ use crate::agent_grants::GrantSubject;
 use crate::browser_standing_grants::{domain_scope, origin_is_public, MAX_ALL_SITES_LEVEL};
 use crate::classification::canonical_grant_origin;
 use crate::deleted_fonso::EndedAgents;
-use crate::email_rules::shared::SharedAllow;
+use crate::email_rules::shared::{SharedAllow, ACCOUNT_PREFIX};
 
 /// The module id under which records are issued for this program.
 pub(super) const ISSUER: &str = "cerebellum";
@@ -245,6 +245,23 @@ fn read_website(row: &Row) -> Result<Allows, &'static str> {
         return Err(TERMS_UNSUPPORTED);
     }
     Ok(Allows::Website { subject, level })
+}
+
+/// The subject of the rows with this key, as a removal names it. `None` for a key
+/// that no row of this program can have.
+pub(super) fn subject_of(row_key: &str) -> Option<String> {
+    let subject = row_key.split('|').nth(1)?;
+    let known = subject == format!("ability:{BROWSER}")
+        || subject.starts_with(&format!("connection:{ACCOUNT_PREFIX}"));
+    // A key writes these three characters differently, and an address may have
+    // each of them. The percent sign has to come last.
+    let plain = || {
+        subject
+            .replace("%7C", "|")
+            .replace("%2A", "*")
+            .replace("%25", "%")
+    };
+    (known && valid_row_key(row_key)).then(plain)
 }
 
 /// The site, if it's public by the rule that also decides about "eligible public
