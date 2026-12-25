@@ -2,7 +2,7 @@ use super::*;
 
 /// The card without the offer, byte for byte, apart from the id and lifetime
 /// that every card gets anew.
-fn two_buttons(preview: &str) -> String {
+pub(super) fn two_buttons(preview: &str) -> String {
     json!({
         "kind": "consent",
         "title": "Send email with Apple Mail",
@@ -21,14 +21,14 @@ fn two_buttons(preview: &str) -> String {
     .to_string()
 }
 
-fn fixed(card: &Value) -> String {
+pub(super) fn fixed(card: &Value) -> String {
     let mut card = card.clone();
     card["requester_ref"] = json!("");
     card["expires_in_ms"] = json!(0);
     card.to_string()
 }
 
-fn preview(to: &str) -> String {
+pub(super) fn preview(to: &str) -> String {
     format!(
         "From: From@example.net\nTo: {to}\nSubject: private-message-marker\n\nprivate-body-marker"
     )

@@ -12,6 +12,7 @@ use crate::{
 use cortexkit_test_support::ScratchDir;
 use std::path::PathBuf;
 
+mod everywhere;
 mod offer;
 mod races;
 mod restart;

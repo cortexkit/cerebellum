@@ -1,9 +1,10 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use serde_json::{json, Value};
 use tokio::{sync::oneshot, time::Instant};
 
 use crate::{
+    agent_grants::AgentGrants,
     cingulate_client::{
         desk::ConsentDesk,
         live_call::LiveCall,
@@ -11,6 +12,8 @@ use crate::{
         wire::{self, CardState, Record, RefusalCode},
     },
     consent_card::MAX_OPTION_LABEL_CHARS,
+    fleet_permissions::MailChoice,
+    management::website_offer::HERE,
 };
 
 use super::{MailDraft, Refusal};
@@ -80,8 +83,34 @@ impl Card {
 /// the whole address doesn't fit. A shortened one could look like another.
 /// This is the only place that words it.
 pub(super) fn always_label(recipient: &str) -> Option<String> {
-    let label = format!("Always allow emails to {recipient}");
+    fitting(format!("Always allow emails to {recipient}"))
+}
+
+/// The same for an answer that counts on this computer only, although the person has
+/// others.
+pub(super) fn always_here_label(recipient: &str) -> Option<String> {
+    fitting(format!("{}{HERE}", always_label(recipient)?))
+}
+
+fn fitting(label: String) -> Option<String> {
     (label.chars().count() <= MAX_OPTION_LABEL_CHARS).then_some(label)
+}
+
+/// The answer that saves a permission, as the card offers it.
+pub(super) struct Always {
+    pub(super) label: String,
+    /// Set when the answer counts on all of the person's computers.
+    pub(super) everywhere: Option<Everywhere>,
+}
+
+pub(super) struct Everywhere {
+    /// What the person's device signs.
+    pub(super) grant: Value,
+    /// The words for an app that can't sign. Its answer counts on this computer only.
+    pub(super) local_label: String,
+    pub(super) choice: MailChoice,
+    /// Who takes in the signed answer if the call has ended before it came.
+    pub(super) grants: Arc<AgentGrants>,
 }
 
 /// The card names no Fonso in its own text. Browser and Computer Use knows
@@ -90,19 +119,26 @@ pub(super) fn always_label(recipient: &str) -> Option<String> {
 pub(super) struct Preview {
     pub(super) review_id: String,
     pub(super) text: String,
-    /// The label of the answer that saves a rule, when the card offers it.
-    pub(super) always: Option<String>,
+    /// The answer that saves a permission, when the card offers it.
+    pub(super) always: Option<Always>,
 }
 
 impl Preview {
-    fn render(self, card: &Card, expires_in_ms: u64) -> Value {
+    fn render(&self, card: &Card, expires_in_ms: u64) -> Value {
         let mut options = vec![json!({
             "id": APPROVE, "label": card.send, "effect": "grant", "once": true
         })];
-        if let Some(label) = self.always {
-            options.push(json!({
-                "id": ALWAYS, "label": label, "effect": "grant", "require_presence": true
-            }));
+        if let Some(always) = &self.always {
+            // A signature with the device's first key is that check, so nobody is asked
+            // twice.
+            let mut option = json!({
+                "id": ALWAYS, "label": always.label, "effect": "grant", "require_presence": true
+            });
+            if let Some(everywhere) = &always.everywhere {
+                option["local_label"] = json!(everywhere.local_label);
+                option["grant"] = everywhere.grant.clone();
+            }
+            options.push(option);
         }
         options.push(json!({"id": "deny", "label": card.decline, "effect": "decline"}));
         let mut request = json!({
@@ -153,12 +189,14 @@ pub(super) async fn open(
 }
 
 /// What a granting answer allows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum Grant {
     /// This email only.
     Once,
-    /// A rule for this sender and recipient, and then this email.
-    Always,
+    /// Emails from this sender to this recipient from now on, and then this email. With
+    /// what the person's device signed for all of their computers, if it did. Otherwise
+    /// it's a rule of this computer.
+    Always(Option<Vec<Value>>),
 }
 
 /// The answer, and the channel that says it was applied.
@@ -173,7 +211,9 @@ fn grant(record: &Record, always_offered: bool) -> Option<Grant> {
     }
     match record.answered_choice_id.as_deref()? {
         APPROVE => Some(Grant::Once),
-        ALWAYS if always_offered && record.raw["presence"] == "verified" => Some(Grant::Always),
+        ALWAYS if always_offered && record.raw["presence"] == "verified" => {
+            Some(Grant::Always(record.grant_containers().map(<[_]>::to_vec)))
+        }
         _ => None,
     }
 }
@@ -218,7 +258,7 @@ pub(super) fn file(
                 return;
             }
         };
-        if wait(
+        let left = wait(
             &mut *route,
             &id,
             &review_id,
@@ -226,17 +266,51 @@ pub(super) fn file(
             expires,
             answer,
         )
-        .await
-        {
-            let _ = route
-                .call(wire::CONSENT_WITHDRAW, wire::id_params(&id))
-                .await;
+        .await;
+        let Some(unused) = left else {
+            return;
+        };
+        let withdrawn = route
+            .call(wire::CONSENT_WITHDRAW, wire::id_params(&id))
+            .await;
+        let Some(everywhere) = preview.always.and_then(|always| always.everywhere) else {
+            return;
+        };
+        // The person can have answered in the moment in which the call ended.
+        let unused = match (unused, withdrawn.ok().and_then(Record::parse)) {
+            (None, Some(record)) if record.state == CardState::Answered => {
+                let answered = route.call(wire::CONSENT_GET, wire::id_params(&id)).await;
+                answered
+                    .ok()
+                    .and_then(Record::parse)
+                    .filter(|record| is_ours(record, &id, &review_id))
+                    .and_then(|record| grant(&record, always_offered))
+            }
+            (unused, _) => unused,
+        };
+        if let Some(Grant::Always(Some(containers))) = unused {
+            everywhere.take_in_late(&containers).await;
         }
     });
     Ok((received, expires))
 }
 
-/// Return true when the filed card still needs a withdrawal request.
+impl Everywhere {
+    /// Take in a signed permission although no email can be sent for it any more. If this
+    /// fails, or the program ends before it, Connected Devices still delivers it.
+    async fn take_in_late(&self, containers: &[Value]) {
+        let choice = Some(&self.choice);
+        let _ = self.grants.take_in_mail_answer(containers, choice).await;
+    }
+}
+
+fn is_ours(record: &Record, id: &str, review_id: &str) -> bool {
+    record.elicitation_id == id && record.requester_ref.as_deref() == Some(review_id)
+}
+
+/// `None` when the answer was applied or the card has ended. Otherwise the card still
+/// needs a withdrawal request, and this is the granting answer that nobody used, if one
+/// came.
 async fn wait(
     route: &mut dyn CingulateRoute,
     id: &str,
@@ -244,14 +318,14 @@ async fn wait(
     always_offered: bool,
     expires: Instant,
     mut answer: oneshot::Sender<Result<Granted, Refusal>>,
-) -> bool {
+) -> Option<Option<Grant>> {
     loop {
         let remaining = expires
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
         if remaining == 0 || answer.is_closed() {
             let _ = answer.send(Err(Refusal::new("expired")));
-            return true;
+            return Some(None);
         }
         let read = route
             .call(
@@ -261,32 +335,29 @@ async fn wait(
             .await;
         let record = match read {
             Ok(value) => match Record::parse(value) {
-                Some(record)
-                    if record.elicitation_id == id
-                        && record.requester_ref.as_deref() == Some(review_id) =>
-                {
-                    record
-                }
+                Some(record) if is_ours(&record, id, review_id) => record,
                 _ => {
                     let _ = answer.send(Err(Refusal::new("consent_unavailable")));
-                    return true;
+                    return Some(None);
                 }
             },
             Err(error) => {
                 let _ = answer.send(Err(call_failure(error)));
-                return true;
+                return Some(None);
             }
         };
         if let Some(grant) = grant(&record, always_offered) {
             let (registered, applied) = oneshot::channel();
             // Only the invocation that owns the matching open review can
             // turn this answer into approval. No other consumer sees it.
-            return answer.send(Ok((grant, registered))).is_err() || applied.await.is_err();
+            let given = answer.send(Ok((grant.clone(), registered))).is_ok();
+            let applied = given && applied.await.is_ok();
+            return (!applied).then_some(Some(grant));
         }
         match (record.state, record.answered_choice_id.as_deref()) {
             (CardState::Pending, _) => {
                 tokio::select! {
-                    _ = answer.closed() => return true,
+                    _ = answer.closed() => return Some(None),
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {},
                 }
             }
@@ -298,7 +369,7 @@ async fn wait(
                     _ => ("consent_unavailable", true),
                 };
                 let _ = answer.send(Err(Refusal::new(code)));
-                return withdraw;
+                return withdraw.then_some(None);
             }
         }
     }

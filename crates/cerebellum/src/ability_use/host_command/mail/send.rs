@@ -69,9 +69,8 @@ struct AnswerBy {
 enum Approval {
     /// The send may go ahead.
     Granted,
-    /// The rule has to be saved first. The channel says that the card's answer
-    /// was applied.
-    SaveRule(oneshot::Sender<()>),
+    /// The permission in the card's answer has to be saved first.
+    Save(rule::Answer),
 }
 
 impl Services {
@@ -207,35 +206,43 @@ impl Services {
             let _ = self.card.notes.set(codes);
         }
         // An older Approvals would take this answer without a device check.
-        let offer = if route
-            .features()
-            .is_some_and(|features| features.option_presence)
-        {
+        let features = route.features().unwrap_or_default();
+        let offer = if features.option_presence {
             tokio::select! {
                 biased;
                 _ = &mut *stop => return Err(stopped(context)),
                 _ = review.withdrawn() => return Err(Refusal::new("withdrawn")),
                 _ = tokio::time::sleep_until(cutoff) => return Err(Refusal::new("expired")),
-                offer = self.offer_rule(draft, sender, computer, answer_by.rule) => offer,
+                offer = Box::pin(self.offer_rule(
+                    draft, sender, computer, answer_by.rule, features.option_grant,
+                )) => offer,
             }
         } else {
             None
         };
         let expires = offer.as_ref().map_or(cutoff, |offer| offer.cutoff);
+        let always = offer.map(|offer| offer.always);
+        let everywhere = always
+            .as_ref()
+            .and_then(|always| always.everywhere.as_ref());
+        let choice = everywhere.map(|everywhere| everywhere.choice.clone());
         let (decision, expires) = card::file(
             route,
             card,
             card::Preview {
                 review_id: review.id().to_owned(),
                 text: preview,
-                always: offer.map(|offer| offer.label),
+                always,
             },
             expires,
         )?;
         let (grant, registered) =
             wait_for_decision(context, review, stop, decision, expires).await?;
-        if grant == card::Grant::Always {
-            return Ok(Approval::SaveRule(registered));
+        if let card::Grant::Always(containers) = grant {
+            return Ok(Approval::Save(rule::Answer {
+                signed: containers.map(|containers| rule::Signed { containers, choice }),
+                applied: registered,
+            }));
         }
         tokio::select! {
             biased;
@@ -503,8 +510,8 @@ async fn make<A: Adapter, K: Kind>(
     let make_cutoff = work.make_cutoff();
     let (request, save) = match approval {
         Approval::Granted => (None, None),
-        Approval::SaveRule(applied) => {
-            let (request, save) = rule::steps(work.draft.to(), sender, applied);
+        Approval::Save(answer) => {
+            let (request, save) = rule::steps(work.draft.to(), sender, answer);
             (Some(request), Some(save))
         }
     };
@@ -538,7 +545,7 @@ async fn make<A: Adapter, K: Kind>(
             let at_the_limit = !work.make_issued
                 && matches!(&accounts, Err(refusal) if refusal.code == RESTART_NEEDED);
             let approval = match saved {
-                rule::Saved::NotReached(applied) => Approval::SaveRule(applied),
+                rule::Saved::NotReached(answer) => Approval::Save(answer),
                 _ => Approval::Granted,
             };
             if at_the_limit {
