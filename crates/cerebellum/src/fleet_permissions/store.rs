@@ -74,29 +74,6 @@ pub(super) struct RequestedRemoval {
     pub(super) unconfirmed: Option<String>,
 }
 
-/// A "Don't allow" that a person said on this computer and that now counts here alone.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SaidHere {
-    pub(super) deny_id: String,
-    /// The vault refused to sign it, so no other computer gets it.
-    #[serde(default)]
-    pub(super) never_signed: bool,
-    /// The person removed it on this computer.
-    #[serde(default)]
-    pub(super) lifted: bool,
-}
-
-impl SaidHere {
-    pub(super) fn new(deny_id: &str) -> Self {
-        Self {
-            deny_id: deny_id.to_owned(),
-            never_signed: false,
-            lifted: false,
-        }
-    }
-}
-
 /// A removal that the person asked for while this computer wasn't in the group of the
 /// permission. The library can write no removal for another group, so the wish waits here
 /// and is carried out in the first step after the computer has come back.
@@ -196,10 +173,6 @@ pub(super) struct Saved {
     /// version, which an update can change, so each start works it out anew.
     pub(super) in_effect: serde_json::Value,
     pub(super) requested_removals: Vec<RequestedRemoval>,
-    /// What the library can't know about a "Don't allow" of this computer. `lifted` counts
-    /// only while that one counts here alone, see [`super::said_here`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) said_here: Vec<SaidHere>,
     /// Removals that are carried out once this computer is back in their group.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) wished_removals: Vec<WishedRemoval>,
@@ -213,7 +186,6 @@ impl Saved {
             state: State::default(),
             in_effect: serde_json::Value::Null,
             requested_removals: Vec::new(),
-            said_here: Vec::new(),
             wished_removals: Vec::new(),
         }
     }
@@ -255,33 +227,22 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Saved, Unusable> {
     }
 }
 
-/// A record as it stands in the state.
-struct Held {
-    record: Value,
-    /// Whoever signed it, by the container's own word. `Null` for the text to sign of one
-    /// that this computer made.
-    signer: Value,
-}
-
 /// Every record of this kind in this state.
 ///
-/// The library keeps each one that was delivered as the signed text that came, and each
-/// one that this computer made and nobody has signed yet as the text to sign. Both texts
-/// have a public form. Where they stand in the state is the library's own business, so
-/// this looks through all of it.
-fn records_of(state: &State, kind: &str) -> Vec<Held> {
-    fn look(value: &Value, kind: &str, found: &mut Vec<Held>) {
+/// The library keeps each one as the signed text that was delivered, and that text has a
+/// public form. Where it stands in the state is the library's own business, so this looks
+/// through all of it.
+fn records_of(state: &State, kind: &str) -> Vec<Value> {
+    fn look(value: &Value, kind: &str, found: &mut Vec<Value>) {
         match value {
             Value::Array(values) => values.iter().for_each(|value| look(value, kind, found)),
             Value::Object(members) => members.values().for_each(|value| look(value, kind, found)),
             Value::String(text) if text.contains(kind) => {
                 let read: Value = serde_json::from_str(text).unwrap_or_default();
-                let records = [&read["record"], &read].into_iter();
-                let records = records.filter(|one| one["kind"] == kind);
-                found.extend(records.map(|record| Held {
-                    record: record.clone(),
-                    signer: read["signer"].clone(),
-                }));
+                let record = &read["record"];
+                if record["kind"] == kind {
+                    found.push(record.clone());
+                }
             }
             _ => {}
         }
@@ -301,7 +262,7 @@ fn text(value: &Value) -> Option<String> {
 pub(super) fn permissions(state: &State) -> BTreeMap<String, String> {
     let permissions = records_of(state, PERMISSION_KIND).into_iter();
     permissions
-        .filter_map(|held| Some((text(&held.record["id"])?, text(&held.record["fleet_id"])?)))
+        .filter_map(|record| Some((text(&record["id"])?, text(&record["fleet_id"])?)))
         .collect()
 }
 
@@ -310,39 +271,14 @@ pub(super) fn permissions(state: &State) -> BTreeMap<String, String> {
 pub(super) fn holds(state: &State, id: &str) -> bool {
     [PERMISSION_KIND, DENY_KIND].into_iter().any(|kind| {
         let records = records_of(state, kind);
-        records.iter().any(|held| held.record["id"] == id)
+        records.iter().any(|record| record["id"] == id)
     })
 }
 
 /// The groups of computers whose "Don't allow" this state holds.
 pub(super) fn groups_of_denies(state: &State) -> BTreeSet<String> {
     let denies = records_of(state, DENY_KIND).into_iter();
-    denies
-        .filter_map(|deny| text(&deny.record["fleet_id"]))
-        .collect()
-}
-
-/// The ids of each "Don't allow" that a person said on this computer: those that nobody has
-/// signed yet, and those with the signature of this computer.
-///
-/// A signature isn't checked here. So this says something only about one that the library
-/// lets count: of that one, the state holds no container that turned out to be false.
-pub(super) fn denies_said_on(state: &State, computer_id: &str) -> BTreeSet<String> {
-    let denies = records_of(state, DENY_KIND).into_iter();
-    denies
-        .filter(|deny| {
-            let by_computer = deny.signer["key"] == "computer";
-            deny.signer.is_null() || (by_computer && deny.signer["box_id"] == computer_id)
-        })
-        .filter_map(|deny| text(&deny.record["id"]))
-        .collect()
-}
-
-/// When the person said this "Don't allow" on this computer.
-pub(super) fn denied_here_at_ms(state: &State, id: &str) -> Option<u64> {
-    let denies = records_of(state, DENY_KIND).into_iter();
-    let mut same = denies.filter(|deny| deny.record["id"] == id);
-    same.find_map(|deny| deny.record["issued_at_ms"].as_u64())
+    denies.filter_map(|deny| text(&deny["fleet_id"])).collect()
 }
 
 /// Where both files are.

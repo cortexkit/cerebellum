@@ -21,7 +21,6 @@ use crate::login_capture::vault::{ClaustrumVault, CookieVault};
 pub(super) const KEY_BOOK: &str = "callosum.fleet_keybook_watch";
 pub(super) const REPORT: &str = "callosum.fleet_result_report";
 pub(super) const SIGN_REMOVAL: &str = "callosum.fleet_revoke_sign";
-pub(super) const SIGN_DENY: &str = "callosum.fleet_deny_sign";
 pub(super) const RESYNC: &str = "callosum.fleet_resync";
 
 const MODULE: &str = "callosum";
@@ -37,39 +36,8 @@ pub(super) const LIMIT: Duration = Duration::from_millis(crate::budgets::SHARED_
 #[derive(Debug)]
 pub(crate) struct NoAnswer;
 
-/// Why a call gave nothing.
-#[derive(Debug)]
-pub(crate) enum Failed {
-    /// Trying again can help.
-    NoAnswer,
-    /// This computer's vault will never sign that "Don't allow", so asking again is of no
-    /// use.
-    NeverSigned,
-}
-
-impl From<NoAnswer> for Failed {
-    fn from(_: NoAnswer) -> Self {
-        Self::NoAnswer
-    }
-}
-
-/// The reasons for which a "Don't allow" is never signed. After any other refusal
-/// Connected Devices or the vault can still change its mind, for example with an update.
-const NEVER_SIGNED: [&str; 2] = ["deny_not_requested", "deny_not_addressed"];
-
-impl Failed {
-    /// A refusal that gave this reason beside its code.
-    pub(super) fn because(reason: Option<&str>) -> Self {
-        if reason.is_some_and(|reason| NEVER_SIGNED.contains(&reason)) {
-            Self::NeverSigned
-        } else {
-            Self::NoAnswer
-        }
-    }
-}
-
 pub(crate) type Later<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-pub(crate) type Answered<'a> = Later<'a, Result<Value, Failed>>;
+pub(crate) type Answered<'a> = Later<'a, Result<Value, NoAnswer>>;
 
 pub(crate) trait Carrier: Send + Sync {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_>;
@@ -111,10 +79,8 @@ impl Carrier for ConnectedDevices {
         Box::pin(async move {
             tokio::time::timeout(LIMIT, async {
                 let mut route = self.calls.open().await.map_err(|_| NoAnswer)?;
-                let Ok(reply) = route.call(&request(method, &params)).await else {
-                    return Err(Failed::because(route.refusal_reason()));
-                };
-                serde_json::from_slice(&reply).map_err(|_| Failed::NoAnswer)
+                let reply = route.call(&request(method, &params)).await;
+                serde_json::from_slice(&reply.map_err(|_| NoAnswer)?).map_err(|_| NoAnswer)
             })
             .await
             .map_err(|_| NoAnswer)?

@@ -1,4 +1,3 @@
-use cerebellum_ability::app_command::address_eq;
 use serde::Serialize;
 use serde_json::json;
 use tokio::time::Instant;
@@ -45,34 +44,6 @@ pub(super) fn check_reviewed(
             json!({"outcome": "email_scope_changed", "detail": {"accounts": changed}}),
         ))
     }
-}
-
-/// Whether the request names every address that an email can be sent from here, as the
-/// page listed them at this moment.
-///
-/// A switched-off account doesn't count: no request can name one, so a person who has one
-/// could otherwise never say something about all of their accounts. If it's switched on
-/// later, a "Don't allow" that counts for every account counts for it as well. That is
-/// what the person said.
-pub(super) fn names_every_sender(reviewed: &[ReviewedAccount], accounts: &[MailAccount]) -> bool {
-    let named = |account: &MailAccount, address: &String| {
-        reviewed.iter().any(|entry| {
-            entry.mail_account_id == account.mail_account_id
-                && entry
-                    .addresses
-                    .iter()
-                    .any(|named| address_eq(named, address))
-        })
-    };
-    accounts
-        .iter()
-        .filter(|account| account.enabled)
-        .all(|account| {
-            account
-                .addresses
-                .iter()
-                .all(|address| named(account, address))
-        })
 }
 
 // Reading the accounts can make macOS ask the person whether this program may

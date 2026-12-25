@@ -207,7 +207,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 
 - **Audit journals** for the browser, desktop apps and browser starts, and a record of recent refusals. Every action is written before it runs, so an interrupted action still leaves a record. The journals never store text that was typed, text from a page, or text read from the screen: text from an app is replaced by a placeholder and its length, and pictures of the screen are never written to them.
 - **Your approvals** for sites, apps, abilities and the whole computer, and a list of sites your Fonsos have signed in to in their own browsers (site names only, not sessions). For an ability, this includes what you chose, such as a calendar's internal number or a phone number in Messages.
-- **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail, and what you don't allow there. They are signed by your phone or computer, and their removals are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, is one number that says which removals and which "Don't allow" this computer knows.
+- **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail. They are signed by your phone or computer, and their removals are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, is one number that says which removals this computer knows.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
 - **To whom your Fonsos may send emails without asking, and to whom never**, with the addresses.
 - **Two short notes about Apple Mail**: that an email's text may still be among Mail's signatures, and that Alfonso is restarting Mail.
@@ -221,11 +221,9 @@ CortexKit's backups include the audit journals, your approvals, the list of site
 
 They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. So a permission that you removed after the backup doesn't come back, if its removal had left this computer: Connected Devices had taken it over before you restored the backup. A removal that only this computer knew is lost with the restore, and you have to remove the permission again.
 
-The same goes for a **Don't allow** for emails that you gave for several computers. It may be missing in the backup, so every email asks you until Connected Devices has delivered everything, even where you always allow emails to that address on this computer.
+Until then every email asks you, too, even where you always allow emails to that address on this computer.
 
-If a computer leaves your group of computers, or joins another one, the permissions that were shared in the old group end on it. A **Don't allow** that you gave on that computer itself goes on counting there, for that computer alone, until you remove it there on the page **Permissions**. A **Don't allow** that you gave on another computer ends there, and `ck health cerebellum` tells you so. If it should still count, give it again on the computer that left. When the computer comes back into the group, what counts in the group counts there again.
-
-After the first **Don't allow** for several computers, an earlier version of Browser and Computer Use that doesn't know such rules can't send emails on this computer any more. Otherwise it would send emails that you don't allow.
+If a computer leaves your group of computers, or joins another one, the permissions that were shared in the old group end on it. When the computer comes back into the group, what counts in the group counts there again.
 
 A computer that is off or offline keeps its shared permissions until it's on again and has heard of the removal.
 

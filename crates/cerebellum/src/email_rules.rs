@@ -529,31 +529,7 @@ impl Store {
         id: &str,
         check: DenialCheck,
     ) -> Result<Removal, Error> {
-        self.revoke_locked(self.state.lock().await, id, check).await
-    }
-
-    /// Remove a rule that a shared "Don't allow" has taken the place of, as if the person
-    /// passed the device check. `None`, and the rule stays, if that one has stopped counting
-    /// here meanwhile. Both are looked at under one lock, so one of them always counts.
-    pub(crate) async fn remove_replaced(
-        &self,
-        id: &str,
-        by_deny_id: &str,
-    ) -> Result<Option<Removal>, Error> {
-        let state = self.state.lock().await;
-        if !state.shared.has_deny(by_deny_id) {
-            return Ok(None);
-        }
-        let removed = self.revoke_locked(state, id, DenialCheck::Device).await;
-        removed.map(Some)
-    }
-
-    async fn revoke_locked(
-        &self,
-        mut state: tokio::sync::MutexGuard<'_, State>,
-        id: &str,
-        check: DenialCheck,
-    ) -> Result<Removal, Error> {
+        let mut state = self.state.lock().await;
         let (mut rows, present) = self.storage.load(&mut state, || true)?;
         let Some(index) = rows.iter().position(|row| row.rule_id == id) else {
             if present {

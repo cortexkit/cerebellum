@@ -103,11 +103,6 @@ pub trait VaultRoute: Send {
     /// Send one request body and return the reply body.
     fn call<'a>(&'a mut self, request: &'a [u8])
         -> BoxFuture<'a, Result<Vec<u8>, VaultReachError>>;
-
-    /// Why the last call was refused, if the refusal gave a reason beside its code.
-    fn refusal_reason(&self) -> Option<&str> {
-        None
-    }
 }
 
 /// How a deposit ended.
@@ -334,7 +329,6 @@ impl ClaustrumVault {
                         channel: route_channel,
                         epoch: route_epoch,
                         next_correlation: 1,
-                        refusal_reason: None,
                     });
                 }
                 FrameType::Error => {
@@ -364,7 +358,6 @@ struct ClaustrumRoute {
     channel: u16,
     epoch: u32,
     next_correlation: u64,
-    refusal_reason: Option<String>,
 }
 
 impl VaultRoute for ClaustrumRoute {
@@ -375,7 +368,6 @@ impl VaultRoute for ClaustrumRoute {
         Box::pin(async move {
             let correlation = self.next_correlation;
             self.next_correlation += 1;
-            self.refusal_reason = None;
             let flags = Flags::new(false, Priority::Interactive, false);
             send_request(
                 &mut self.stream,
@@ -398,7 +390,6 @@ impl VaultRoute for ClaustrumRoute {
                 match frame.header.ty {
                     FrameType::Response => return Ok(frame.body),
                     FrameType::Error => {
-                        self.refusal_reason = vault_wire::error_frame_reason(&frame.body);
                         return Err(VaultReachError::CallFailed {
                             code: vault_wire::error_frame_code(&frame.body),
                         });
@@ -407,10 +398,6 @@ impl VaultRoute for ClaustrumRoute {
                 }
             }
         })
-    }
-
-    fn refusal_reason(&self) -> Option<&str> {
-        self.refusal_reason.as_deref()
     }
 }
 

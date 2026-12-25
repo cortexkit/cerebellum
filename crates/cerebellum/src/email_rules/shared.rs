@@ -91,24 +91,17 @@ pub(crate) struct SharedDeny {
     /// When the person said it. `None` if that can't be read. Then it counts and can't be
     /// listed.
     pub(crate) denied_at_ms: Option<u64>,
-    /// It was said on this computer and counts on no other one, so the person removes it
-    /// here, as a rule of this computer.
-    pub(crate) here_alone: bool,
     /// A refusal with this row alone.
     alone: DenyPayload,
 }
 
-/// What the record of a "Don't allow" doesn't say by itself.
-#[derive(Clone, Copy)]
-pub(crate) struct Said {
-    /// When the person said it, if that can be read.
-    pub(crate) at_ms: Option<u64>,
-    /// See [`SharedDeny::here_alone`].
-    pub(crate) here_alone: bool,
-}
-
 impl SharedDeny {
-    fn new(deny: &DenyInForce, index: usize, row: &DenyRow, said: Said) -> Option<Self> {
+    fn new(
+        deny: &DenyInForce,
+        index: usize,
+        row: &DenyRow,
+        denied_at_ms: Option<u64>,
+    ) -> Option<Self> {
         let alone = DenyPayload::encode(DenyInput {
             deny_id: deny.id.clone(),
             issuer: deny.payload.issuer().to_owned(),
@@ -125,19 +118,13 @@ impl SharedDeny {
             id: row_id(&deny.id, index),
             deny_id: deny.id.clone(),
             record_digest: deny.digest.clone(),
-            denied_at_ms: said.at_ms,
-            here_alone: said.here_alone,
+            denied_at_ms,
             alone,
         })
     }
 
     fn row(&self) -> &DenyRow {
         &self.alone.rows()[0]
-    }
-
-    /// See [`says`].
-    pub(crate) fn says(&self, no: &DenyRowInput) -> bool {
-        says(self.row(), no)
     }
 
     pub(crate) fn row_key(&self) -> &str {
@@ -206,15 +193,6 @@ pub(crate) fn enforced(row: &DenyRow) -> bool {
             .is_none_or(|actions| actions.iter().any(|action| action.id == SEND))
 }
 
-/// Whether this row already refuses every email that `no` would, in the same words. A row
-/// that only covers it, such as one for every Fonso, doesn't: it can be lifted by itself.
-pub(crate) fn says(row: &DenyRow, no: &DenyRowInput) -> bool {
-    enforced(row)
-        && *row.holder() == no.holder
-        && *row.subject() == no.subject
-        && row.resource() == no.resource.as_ref()
-}
-
 /// Ask about an email to this recipient. The question names no folder, because no
 /// call says which project its agent works in. A refusal for a project therefore
 /// counts for every agent.
@@ -253,20 +231,20 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// `said` answers for the id of a "Don't allow".
+    /// `said_at` answers for the id of a "Don't allow" when the person said it.
     pub(crate) fn new(
         allows: Vec<SharedAllow>,
         in_force: &InEffect,
-        said: impl Fn(&str) -> Said,
+        said_at: impl Fn(&str) -> Option<u64>,
         paused: bool,
     ) -> Self {
         let mut denies = InEffect::default();
         denies.denies.clone_from(&in_force.denies);
         let rows = |deny: &DenyInForce| {
-            let said = said(&deny.id);
+            let denied_at_ms = said_at(&deny.id);
             let rows = deny.payload.rows().iter().enumerate();
             rows.filter(|(_, row)| enforced(row))
-                .filter_map(|(index, row)| SharedDeny::new(deny, index, row, said))
+                .filter_map(|(index, row)| SharedDeny::new(deny, index, row, denied_at_ms))
                 .collect::<Vec<_>>()
         };
         Self {
@@ -301,11 +279,6 @@ impl Shared {
         scope: SendScope<'a>,
     ) -> impl Iterator<Item = &'a SharedAllow> {
         self.allows.iter().filter(move |allow| allow.covers(scope))
-    }
-
-    /// Whether the "Don't allow" of this record is in force here.
-    pub(super) fn has_deny(&self, deny_id: &str) -> bool {
-        self.deny_rows.iter().any(|deny| deny.deny_id == deny_id)
     }
 
     fn counts(&self, id: &str) -> bool {

@@ -83,26 +83,6 @@ impl Setup {
         .unwrap();
     }
 
-    /// What Mail has now: the id of each account, whether it's switched on, and its
-    /// addresses.
-    pub(crate) fn has_accounts(&self, accounts: &[(&str, bool, &[&str])]) {
-        let accounts = accounts.iter();
-        let accounts = accounts.map(|(id, enabled, addresses)| account(id, *enabled, addresses));
-        *self.accounts.lock().unwrap() = Ok(accounts.collect());
-    }
-
-    pub(crate) async fn save(&self, params: Value) -> Value {
-        self.call(RULES_ADD, params).await
-    }
-
-    /// Save a rule in place of a "Don't allow" of this computer. The person confirms it.
-    pub(crate) async fn save_over_a_no(&self, params: Value) -> Value {
-        let (writer, mut outgoing) = mpsc::channel(8);
-        self.start(&writer, RULES_ADD, params).await;
-        self.approve(unblock_confirmation(&mut outgoing).await);
-        reply(&mut outgoing).await
-    }
-
     async fn call(&self, method: &str, params: Value) -> Value {
         let (writer, mut outgoing) = mpsc::channel(8);
         self.start(&writer, method, params).await;
