@@ -55,7 +55,7 @@ impl Records {
             // asked before is no answer any more, also if it comes back to the same one.
             self.group_changes += 1;
             self.group_changed = true;
-            self.asked_about = None;
+            self.asked = None;
             self.asked_for_all = None;
         }
         let learned = !self.group_known && message.get("fleet_id").is_some();

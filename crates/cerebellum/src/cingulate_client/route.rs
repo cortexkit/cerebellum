@@ -253,6 +253,22 @@ impl DaemonCingulate {
     }
 }
 
+/// A connection for one read of the catalog. The daemon serves `catalog.list` to
+/// any authenticated client, so this connection presents no claim and must open
+/// no route.
+pub(super) async fn connect_for_catalog(connection_file: &std::path::Path) -> Option<TcpStream> {
+    let connection = connection_file::read(connection_file).ok()?;
+    let endpoint = connection.endpoints.first()?;
+    let mut stream = TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port))
+        .await
+        .ok()?;
+    let _ = stream.set_nodelay(true);
+    authenticate_client(&mut stream, &connection, AUTH_DEADLINE)
+        .await
+        .ok()?;
+    Some(stream)
+}
+
 impl CingulateOpener for DaemonCingulate {
     fn open<'a>(
         &'a self,
@@ -266,20 +282,11 @@ impl CingulateOpener for DaemonCingulate {
     }
 
     /// The same catalog read a route opening makes, on a connection of its own
-    /// that is closed when the read ends. The daemon serves `catalog.list` to
-    /// any authenticated client, so this connection presents no claim and
-    /// opens no route. Nothing is cached: each caller reads afresh.
+    /// that is closed when the read ends. Nothing is cached: each caller reads
+    /// afresh.
     fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {
         Box::pin(async move {
-            let connection = connection_file::read(&self.connection_file).ok()?;
-            let endpoint = connection.endpoints.first()?;
-            let mut stream = TcpStream::connect(format!("{}:{}", endpoint.host, endpoint.port))
-                .await
-                .ok()?;
-            let _ = stream.set_nodelay(true);
-            authenticate_client(&mut stream, &connection, AUTH_DEADLINE)
-                .await
-                .ok()?;
+            let mut stream = connect_for_catalog(&self.connection_file).await?;
             super::features::discover(&mut stream).await
         })
     }

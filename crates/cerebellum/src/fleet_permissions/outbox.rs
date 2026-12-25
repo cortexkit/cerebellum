@@ -7,14 +7,16 @@
 //! passed without a delivery. A record whose signer isn't known yet needs nothing here:
 //! every record is looked at again when the key book changes.
 
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_guard::{Answer, AnswerState, OwnKind, RecordToSign};
+use cortexkit_fleet_guard::{Answer, AnswerState, CarrierBook, OwnKind, RecordToSign};
 use serde_json::{json, Value};
 
-use super::{carrier, Problem};
+use super::{carrier, random, Asked, Problem};
 use crate::agent_grants::AgentGrants;
 
 const FIRST_RETRY: Duration = Duration::from_secs(1);
@@ -328,13 +330,45 @@ impl super::Fleet {
     /// deliveries and a call of its own, and that call counts only if Connected
     /// Devices has taken this question over.
     pub(super) async fn ask_for_all(&self, group: &str) {
+        let named = self.names_resync().await;
         let asked_at = self.records().group_changes;
-        if !self.ask(carrier::RESYNC, json!({})).await {
+        let (asked, params) = if named {
+            let Some(name) = self.name_of_question() else {
+                return;
+            };
+            let params = json!({"request": name});
+            (Asked::Named(name), params)
+        } else {
+            (Asked::Unnamed(group.to_owned()), json!({}))
+        };
+        if !self.ask(carrier::RESYNC, params).await {
             return;
         }
         let mut records = self.records();
         if records.group_changes == asked_at {
-            records.asked_about = Some(group.to_owned());
+            records.asked = Some(asked);
+        }
+    }
+
+    /// `None` in no group, and when there is no randomness: a name that somebody could know
+    /// beforehand would prove nothing. Then it's tried again with the next question.
+    fn name_of_question(&self) -> Option<String> {
+        let mut records = self.records();
+        let failed = Cell::new(false);
+        let mut book = CarrierBook::clone(&records.book);
+        let name = book.question(&mut random(&failed))?.to_owned();
+        if failed.get() {
+            return None;
+        }
+        records.book = Arc::new(book);
+        Some(name)
+    }
+
+    /// Whether Connected Devices gives the name of a question back, as it says now.
+    pub(super) async fn names_resync(&self) -> bool {
+        match self.carrier.get() {
+            Some(carrier) => carrier.names_resync().await,
+            None => false,
         }
     }
 

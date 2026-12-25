@@ -266,10 +266,10 @@ async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again(
     // Only the group of this computer ends the pause.
     desk.outbox(false).await;
     desk.grants
-        .shared_caught_up(9, Some("fleet-two"))
+        .shared_caught_up(9, Some("fleet-two"), None)
         .await
         .unwrap();
-    desk.grants.shared_caught_up(9, None).await.unwrap();
+    desk.grants.shared_caught_up(9, None, None).await.unwrap();
     assert!(!desk.allows(SITE, COMPOSE));
     desk.deliver(&removal(20, 1)).await.unwrap();
     assert!(!desk.allows(SITE, COMPOSE));
@@ -392,7 +392,7 @@ async fn a_file_that_cant_be_read_allows_nothing_and_stays_as_it_is() {
         assert_eq!(desk.deliver(&permission(2)).await.unwrap_err().code(), code);
         assert_eq!(
             desk.grants
-                .shared_caught_up(1, Some(FLEET))
+                .shared_caught_up(1, Some(FLEET), None)
                 .await
                 .unwrap_err()
                 .code(),
@@ -528,7 +528,7 @@ async fn another_group_pauses_the_records_and_no_group_ends_them_here() {
 }
 
 /// Two permissions, and the removal of the first one is lost with a restore.
-async fn restored() -> Desk {
+pub(super) async fn restored() -> Desk {
     let mut desk = Desk::ready().await;
     desk.deliver(&permission(1)).await.unwrap();
     let backup = std::fs::read(desk.file()).unwrap();
@@ -540,8 +540,8 @@ async fn restored() -> Desk {
 
 async fn says_caught_up(desk: &Desk) {
     desk.hear().await;
-    let reply = desk.grants.shared_caught_up(7, Some(FLEET)).await.unwrap();
-    assert_eq!(reply, json!({}));
+    let reply = desk.grants.shared_caught_up(7, Some(FLEET), None).await;
+    assert_eq!(reply.unwrap(), json!({}));
 }
 
 /// Connected Devices doesn't know of the restore before this start has asked: by its
@@ -607,7 +607,7 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
         .say(|book| book["fleet_id"] = json!("fleet-two"));
     desk.hear().await;
     let paused = || desk.grants.fleet.records().paused;
-    let caught_up = || desk.grants.shared_caught_up(1, Some("fleet-two"));
+    let caught_up = || desk.grants.shared_caught_up(1, Some("fleet-two"), None);
     caught_up().await.unwrap();
     assert!(paused());
     tokio::time::advance(std::time::Duration::from_secs(60)).await;
@@ -617,7 +617,7 @@ async fn a_catch_up_counts_only_for_the_group_that_was_asked_about() {
 }
 
 /// The computer leaves its group and comes back to it.
-async fn goes_away_and_comes_back(desk: &Desk) {
+pub(super) async fn goes_away_and_comes_back(desk: &Desk) {
     desk.devices.say(|book| book["fleet_id"] = Value::Null);
     desk.hear().await;
     desk.devices.say(|_| {});

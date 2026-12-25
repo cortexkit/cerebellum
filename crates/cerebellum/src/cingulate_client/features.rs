@@ -65,7 +65,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
     else {
         return None;
     };
-    let provides = |capability: &str| provides(&modules, capability);
+    let provides = |capability: &str| provides(&modules, "cingulate", capability);
     Some(CingulateFeatures {
         option_group: provides("consent-option-group/v1"),
         single_use: provides("consent-single-use/v1"),
@@ -83,23 +83,47 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
     })
 }
 
-/// Whether Cingulate's own catalog entry names exactly this capability.
-fn provides(modules: &[subc_control::CatalogEntry], capability: &str) -> bool {
+/// Whether this module's own catalog entry names exactly this capability.
+fn provides(modules: &[subc_control::CatalogEntry], module_id: &str, capability: &str) -> bool {
     modules
         .iter()
-        .filter(|module| module.module_id == "cingulate")
+        .filter(|module| module.module_id == module_id)
         .filter_map(|module| module.capabilities.as_ref())
         .any(|capabilities| capabilities.provides.iter().any(|name| name == capability))
 }
 
 pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<CingulateFeatures> {
-    use subc_protocol::{Frame, FrameType};
-    use subc_transport::{read_frame, write_frame};
     // Each route opening reads Cingulate's catalog on its connection.
     // A missing declaration or an error is not cached across routes.
+    from_catalog(&read_entry(stream, "cingulate").await?)
+}
+
+/// Whether this running module names exactly this capability, read afresh on a
+/// connection of its own. `false` also when its entry can't be read.
+pub(crate) async fn module_provides(
+    connection_file: &std::path::Path,
+    module_id: &str,
+    capability: &str,
+) -> bool {
+    let entry = async {
+        let mut stream = super::route::connect_for_catalog(connection_file).await?;
+        let body = read_entry(&mut stream, module_id).await?;
+        match serde_json::from_slice(&body).ok()? {
+            subc_control::ClientControlResponse::CatalogList { modules, .. } => Some(modules),
+            _ => None,
+        }
+    };
+    let entry = entry.await;
+    entry.is_some_and(|modules| provides(&modules, module_id, capability))
+}
+
+/// The body of the daemon's answer to `catalog.list` for one module.
+async fn read_entry(stream: &mut tokio::net::TcpStream, module_id: &str) -> Option<Vec<u8>> {
+    use subc_protocol::{Frame, FrameType};
+    use subc_transport::{read_frame, write_frame};
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let request = subc_control::ClientControlRequest::CatalogList {
-            module_id: Some("cingulate".into()),
+            module_id: Some(module_id.into()),
         };
         let frame = Frame::build(
             FrameType::Request,
@@ -114,9 +138,7 @@ pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<Cingu
         loop {
             let reply = read_frame(stream).await.ok()??;
             if reply.header.channel == 0 && reply.header.corr == 2 {
-                return (reply.header.ty == FrameType::Response)
-                    .then(|| from_catalog(&reply.body))
-                    .flatten();
+                return (reply.header.ty == FrameType::Response).then_some(reply.body);
             }
         }
     })

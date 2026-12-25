@@ -11,6 +11,7 @@ mod mail;
 mod mail_page;
 mod operations;
 mod outbox;
+mod questions;
 mod records;
 mod removal;
 mod said_here;
@@ -234,6 +235,8 @@ pub(super) struct Devices {
     pub(super) never_signs: AtomicBool,
     /// What it replies when it takes the question for everything over.
     pub(super) resync: Mutex<Value>,
+    /// Whether it says that it gives the name of that question back with the answer.
+    pub(super) names_resync: AtomicBool,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -249,6 +252,7 @@ impl Devices {
             takes: AtomicBool::new(true),
             never_signs: AtomicBool::new(false),
             resync: Mutex::new(json!({})),
+            names_resync: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
@@ -322,6 +326,10 @@ impl Carrier for Line {
                 _ => Err(Failed::NoAnswer),
             }
         })
+    }
+
+    fn names_resync(&self) -> Later<'_, bool> {
+        Box::pin(async { self.0.names_resync.load(Ordering::SeqCst) })
     }
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>> {
@@ -539,11 +547,12 @@ impl Desk {
     /// Connected Devices has delivered everything, and this start has asked for it.
     pub(super) async fn caught_up(&self) {
         self.hear().await;
-        let asked = self.grants.fleet.records().asked_about.is_some();
+        let asked = self.grants.fleet.records().asked.is_some();
         if !asked {
             self.grants.fleet.ask_for_all(FLEET).await;
         }
-        self.grants.shared_caught_up(1, Some(FLEET)).await.unwrap();
+        let caught_up = self.grants.shared_caught_up(1, Some(FLEET), None);
+        caught_up.await.unwrap();
     }
 
     pub(super) fn file(&self) -> PathBuf {
