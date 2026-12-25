@@ -29,6 +29,7 @@ use cerebellum::agent_grants::{
     InMemoryAgentGrantStorage,
 };
 use cerebellum::authorization::HazardClass;
+use cerebellum::browser::document_network::DocumentNetwork;
 use cerebellum::browser::navigation::{BrowserScreenshotObservation, BrowserSnapshotObservation};
 use cerebellum::browser::Tracker;
 use cerebellum::browser_launch::ExecutableIdentityCheckpoints;
@@ -2635,11 +2636,6 @@ async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permi
             );
         }
     }
-    // A picture can't leave the private frame out, so it isn't taken.
-    let picture = fixture.call(&route, "browser.screenshot", json!({})).await;
-    assert_eq!(picture["outcome"], "authorization_denied", "{picture}");
-    assert_eq!(picture["detail"]["attempted_origin"], PUBLIC, "{picture}");
-    assert!(picture["image"].is_null());
     let mut cards = Vec::new();
     fixture
         .call_answering(
@@ -2682,33 +2678,35 @@ async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permi
 }
 
 /// Advertisements often have an opaque origin or an unusual port. Text leaves them
-/// out, but they are no reason to refuse a picture of a public page.
+/// out, but they are no reason to ask about a picture of a public page.
 #[tokio::test]
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
-async fn a_picture_is_refused_only_for_a_frame_of_the_local_network() {
+async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
     let private = "10.0.0.7".parse().ok();
     let public = "93.184.215.14".parse().ok();
-    for (origin, address, taken) in [
-        ("https://widget.example.org", None, true),
-        ("https://widget.example.org:8443", public, true),
-        ("null", None, true),
-        ("null", public, true),
-        ("null", private, false),
-        ("https://widget.example.org", private, false),
-        ("http://127.0.0.1:3000", None, false),
-        ("http://[::1]", None, false),
-        ("http://router.lan", None, false),
-        ("http://printer", None, false),
+    for (origin, address, asks) in [
+        ("https://widget.example.org", None, false),
+        ("https://widget.example.org:8443", public, false),
+        ("null", None, false),
+        ("null", public, false),
+        ("null", private, true),
+        ("https://widget.example.org", private, true),
+        ("http://127.0.0.1:3000", None, true),
+        ("http://[::1]", None, true),
+        ("http://router.lan", None, true),
+        ("http://printer", None, true),
     ] {
-        let fixture = Fixture::new();
-        let route = fixture
-            .route(Session::primary("c-local-picture", AGENT).asking())
-            .await;
-        let frame = |id: &str, parent: Option<&str>, origin: &str| {
-            let mut network = cerebellum::browser::document_network::DocumentNetwork::default();
-            network.remote_ip_address = parent.and(address);
-            FrameDocument {
-                network,
+        for allowed in [false, true] {
+            let mut fixture = Fixture::new();
+            pause_at_millisecond(&fixture.planes);
+            let route = fixture
+                .route(Session::primary("c-local-picture", AGENT).asking())
+                .await;
+            let frame = |id: &str, parent: Option<&str>, origin: &str| FrameDocument {
+                network: DocumentNetwork {
+                    remote_ip_address: parent.and(address),
+                    ..Default::default()
+                },
                 navigation_revision: 0,
                 frame_id: id.into(),
                 parent_id: parent.map(str::to_string),
@@ -2716,28 +2714,31 @@ async fn a_picture_is_refused_only_for_a_frame_of_the_local_network() {
                 loader_id: format!("loader-{id}"),
                 url: format!("{origin}/"),
                 origin: origin.into(),
-            }
-        };
-        *fixture.browser.frames.lock().unwrap() = vec![
-            frame("frame-main", None, PUBLIC),
-            frame("frame-child", Some("frame-main"), origin),
-        ];
-        assert_authorized(
-            &fixture
-                .call(
-                    &route,
-                    "browser.navigate",
-                    navigation(&format!("{PUBLIC}/"), 1),
-                )
-                .await,
-            "public parent",
-        );
-        let picture = fixture.call(&route, "browser.screenshot", json!({})).await;
-        assert_eq!(
-            picture["outcome"] == "ok",
-            taken,
-            "{origin} at {address:?}: {picture}"
-        );
+            };
+            *fixture.browser.frames.lock().unwrap() = vec![
+                frame("frame-main", None, PUBLIC),
+                frame("frame-child", Some("frame-main"), origin),
+            ];
+            let page = navigation(&format!("{PUBLIC}/"), 1);
+            assert_authorized(
+                &fixture.call(&route, "browser.navigate", page).await,
+                "public parent",
+            );
+            let answer = if allowed {
+                fixture.accepted_website_answer("allow_30m")
+            } else {
+                json!({"decision": "deny"})
+            };
+            let mut cards = 0;
+            let picture = fixture
+                .call_answering(&route, "browser.screenshot", json!({}), answer, |_| {
+                    cards += 1
+                })
+                .await;
+            let case = format!("{origin} at {address:?}, allowed: {allowed}: {picture}");
+            assert_eq!(cards, usize::from(asks), "{case}");
+            assert_eq!(picture["image"].is_object(), !asks || allowed, "{case}");
+        }
     }
 }
 
