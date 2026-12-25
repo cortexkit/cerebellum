@@ -177,7 +177,6 @@ async fn wire_with_decision(
 #[cfg(target_os = "windows")]
 #[tokio::test]
 async fn scripted_inventory_serves_without_a_native_app_identity_reader() {
-    assert!(crate::dispatchable_tool(crate::flat_tools::COMPUTER_USE).is_none());
     let (planes, _, _) = rig();
     let (reply, questions) = wire(&planes, "list_apps", json!({})).await;
     assert_eq!(reply["outcome"], "completed", "{reply}");

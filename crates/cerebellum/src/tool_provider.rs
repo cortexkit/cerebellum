@@ -405,11 +405,13 @@ fn windows_browser_unbound_catalog_pin() {
         config.expected_identity.as_deref(),
         Some("previous-string-pin")
     );
-    let planes = Planes::with_browser_config_journaling(
+    let mut planes = Planes::with_browser_config_journaling(
         Arc::new(HealthState::new()),
         Some(config.clone()),
         JournalPersistence::Isolated,
     );
+    // Only the browser is asked about here, whatever desktop keys this build has.
+    planes.computer_admitted = Arc::default();
     assert!(planes.runtime_browser.is_none());
     assert!(planes.launch_service.is_none());
     let actual = catalog(&Map::new(), || catalog_tools(&planes)).unwrap();
@@ -1343,7 +1345,9 @@ mod admission_tests {
 
     #[test]
     fn pin_shape_and_name_precede_tool_availability_and_major() {
-        let planes = planes(false);
+        let mut planes = planes(false);
+        // Whatever the keys of this build serve.
+        planes.computer_admitted = Arc::default();
         let invalid = json!({"action":SENTINEL});
         for pin in [
             json!("tp2:browser_use:bad-digest:1"),

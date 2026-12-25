@@ -13,6 +13,9 @@ pub(crate) const ELEMENT_ROWS: [&str; 3] = [
     "computer.write_text",
 ];
 pub(crate) const LAUNCH_ROW: &str = "computer.open_app";
+/// Reads the same contents of an app as `computer.read_state`. The driver itself
+/// holds it to one more review key, so it isn't one of the rows below.
+const WAIT_ROW: &str = "computer.wait";
 pub(crate) const KEYBOARD_ROWS: [&str; 2] = ["computer.type", "computer.keys"];
 pub(crate) const POINTER_ROWS: [&str; 2] = ["computer.takeover_move", "computer.takeover_scroll"];
 /// Pointer actions that hold a mouse button down.
@@ -53,12 +56,18 @@ pub(crate) fn has_app_reader(context: &ComputerCapabilityAdvertisementContext) -
         .is_some()
 }
 
-/// The dispatch answer for a Windows row: the row's name unless a review key
-/// or runtime floor withholds it.
-pub(crate) fn dispatchable_row(name: &str) -> Option<&str> {
-    blocked(&crate::default_computer_context(), name)
-        .is_none()
-        .then_some(name)
+/// The dispatch answer for a computer action or the flat tool: its name unless a
+/// review key or runtime floor withholds it. The flat tool needs one action that
+/// is of use by itself, and every other one needs an app that was read or opened.
+pub(crate) fn dispatchable_name(name: &str) -> Option<&str> {
+    let context = crate::default_computer_context();
+    let served = |name| blocked(&context, name).is_none();
+    let found = if name == crate::flat_tools::COMPUTER_USE {
+        STATE_ROWS.into_iter().chain([LAUNCH_ROW]).any(served)
+    } else {
+        (is_row(name) || name == WAIT_ROW) && served(name)
+    };
+    found.then_some(name)
 }
 
 #[cfg(windows)]
@@ -189,13 +198,15 @@ pub(crate) fn declare(
     context: &ComputerCapabilityAdvertisementContext,
     declarations: &mut [crate::ComputerCapabilityDeclaration],
 ) {
-    for row in declarations
-        .iter_mut()
-        .filter(|row| is_row(&row.capability_id))
-    {
-        let reason = blocked(context, &row.capability_id);
-        row.advertised = reason.is_none();
-        row.suppression_reason = reason.map(str::to_owned);
+    for row in declarations {
+        let reason = blocked(context, &row.capability_id).map(str::to_owned);
+        if is_row(&row.capability_id) {
+            row.advertised = reason.is_none();
+            row.suppression_reason = reason;
+        } else if row.capability_id == WAIT_ROW && reason.is_some() {
+            row.advertised = false;
+            row.suppression_reason = reason;
+        }
     }
 }
 

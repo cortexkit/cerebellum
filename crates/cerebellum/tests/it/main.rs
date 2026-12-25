@@ -57,3 +57,12 @@ mod browser_fill_login;
 mod browser_focus;
 
 mod tool_catalog;
+
+/// Whether this build has the review key of the Windows app identity reader. With
+/// it, the production reader resolves the names of apps from what runs on this
+/// computer, so a scripted list of running apps isn't asked.
+fn windows_app_reader_bound() -> bool {
+    cfg!(windows)
+        && option_env!("CEREBELLUM_WINDOWS_APP_IDENTITY_REVIEW_REVISION")
+            .is_some_and(|revision| !revision.is_empty())
+}

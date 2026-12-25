@@ -1285,12 +1285,12 @@ fn dispatchable_tool_with_browser(name: &str, browser_configured: bool) -> Optio
             || (browser::BrowserCapability::parse(name).is_some()
                 && browser::has_wire_dispatch_route(name)));
     #[cfg(windows)]
-    if windows_desktop::is_row(name) {
-        return windows_desktop::dispatchable_row(name);
+    if name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some() {
+        return windows_desktop::dispatchable_name(name);
     }
     // Knowing the action name is not enough: the build needs a computer
     // handler and an identity reader to authorize app grants.
-    let computer = cfg!(any(target_os = "macos", target_os = "windows"))
+    let computer = cfg!(target_os = "macos")
         && management::PlatformResolver::HAS_APP_IDENTITY_READER
         && (name == flat_tools::COMPUTER_USE || computer_capability::servable(name).is_some());
     (browser || computer || name == flat_tools::ABILITY_USE).then_some(name)
