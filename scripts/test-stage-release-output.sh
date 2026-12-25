@@ -187,9 +187,14 @@ printf 'crates/build.rs\n' >> .git/info/exclude
 [[ -z $(git status --porcelain) ]] || { echo 'this fixture does not hide the ignored file' >&2; exit 1; }
 refuses_change '!! crates/' stage
 rm -r crates
-# A variable must not send the question to another repository.
+# A variable must not send the question to another repository, whose commit already
+# holds the change.
 git clone -q . "$scratch/other"
-printf 'new\n' > new-file
+for tree in "$scratch/other" .; do printf 'new\n' > "$tree/new-file"; done
+git -C "$scratch/other" add new-file
+git -C "$scratch/other" -c user.name='Stage test' -c user.email='stage@example.invalid' commit -qm Other
+[[ -z $(GIT_DIR="$scratch/other/.git" GIT_WORK_TREE=. git status --porcelain) ]] || {
+  echo 'this fixture does not hide the redirected change' >&2; exit 1; }
 refuses_change '?? new-file' env GIT_DIR="$scratch/other/.git" GIT_WORK_TREE="$scratch/other" \
   HOME="$scratch/home" PATH="$scratch/bin:$PATH" CARGO_TARGET_DIR="$scratch/earlier" \
   XDG_DATA_HOME="$scratch/data" bash scripts/stage.sh

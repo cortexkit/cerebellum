@@ -507,6 +507,14 @@ printf '\n// hidden edit\n' >> "$host_source"
 expect_hidden_from_status 'skip-worktree'
 expect_tree dirty 'an edit that a mark in the index hides'
 git update-index --no-skip-worktree "$host_source"
+# Another repository, whose commit already holds the edit.
+git clone -q . "$scratch/other"
+cp "$host_source" "$scratch/other/$host_source"
+git -C "$scratch/other" -c user.name=Other -c user.email=other@example.invalid commit -qam 'The edit'
+export GIT_DIR="$scratch/other/.git" GIT_WORK_TREE=.
+expect_hidden_from_status 'GIT_DIR'
+expect_tree dirty 'an edit that GIT_DIR hides'
+unset GIT_DIR GIT_WORK_TREE
 git restore -- "$host_source"
 printf '#!/bin/sh\nprintf "token\\0"\n' > "$scratch/no-change"
 chmod +x "$scratch/no-change"
