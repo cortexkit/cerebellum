@@ -2684,7 +2684,7 @@ async fn baseline_private_frames_are_omitted_until_the_top_page_has_person_permi
 /// Advertisements often have an opaque origin or an unusual port. Text leaves them
 /// out, but they are no reason to refuse a picture of a public page.
 #[tokio::test]
-#[cfg(any(not(windows), windows_agent_browser_reviewed))] // The Windows launcher is not compiled without a review binding.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
 async fn a_picture_is_refused_only_for_a_frame_of_the_local_network() {
     let private = "10.0.0.7".parse().ok();
     let public = "93.184.215.14".parse().ok();
