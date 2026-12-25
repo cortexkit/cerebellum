@@ -462,11 +462,15 @@ struct FixturePage {
 
 impl FixturePage {
     fn new() -> Self {
+        Self::on(std::net::Ipv4Addr::LOCALHOST.into())
+    }
+
+    fn on(host: std::net::IpAddr) -> Self {
         use std::io::{Read, Write};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind((host, 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -745,6 +749,64 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
         custody.release_exact(&next).unwrap(),
         ProfileCustodyRelease::Released
     );
+}
+
+/// Chrome writes an IPv6 address in brackets when it reports where a page came from. If it
+/// ever changes that, the address can't be read any more, and every public page at an IPv6
+/// address counts as one of the person's own network. Tests with written-out events don't
+/// notice, because they repeat the form that was current when they were written.
+#[tokio::test]
+#[ignore = "requires native installed Chrome"]
+async fn windows_browser_real_recognizes_the_ipv6_address_of_a_page() {
+    assert!(!crate::test_browser::windows_headful_ci());
+    let loopback = std::net::Ipv6Addr::LOCALHOST.into();
+    let page = FixturePage::on(loopback);
+    let origin = page.origin();
+    let mut fixture = BrowserFixture::new(
+        TestHome::new(),
+        explicit_config(),
+        DiscoveryRoots::new(None, None, None),
+        "subagent",
+    );
+    fixture.allow_page(&origin).await;
+    let session = fixture.launch("disposable").await;
+    let navigated = fixture
+        .call(
+            "navigate",
+            json!({
+                "url": format!("{origin}/"), "wait": "settle",
+                "intent": "open the fixture page at an IPv6 address",
+                "severity": {"tier": 4, "credential": false, "financial": false},
+            }),
+        )
+        .await;
+    assert_ok(&navigated);
+    assert_page(&mut fixture, &["Windows browser fixture"]).await;
+
+    let route = fixture.planes.routes.get(10, 1).unwrap();
+    let key = route.identity.conversation_key.clone();
+    let clock = fixture.planes.lease_clock.as_ref();
+    let crate::browser_session::DispatchAdmission::Accepted(mut operation) =
+        fixture.planes.sessions.accept_dispatch(&key, clock)
+    else {
+        panic!("the launched browser accepts an operation");
+    };
+    let document = tokio::task::spawn_blocking(move || {
+        let document = operation.committed_document(&key, 10_000);
+        operation.finish();
+        document
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        document.network.remote_ip_address,
+        Some(loopback),
+        "Chrome's address for the page wasn't understood: {document:?}"
+    );
+    assert!(!document.network.is_public("https://www.example.com"));
+
+    fixture.close(&session, 1).await;
 }
 
 fn copy_application(source: &Path, destination: &Path) {
