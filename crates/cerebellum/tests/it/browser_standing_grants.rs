@@ -2727,6 +2727,11 @@ async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
         ("http://8.8.8.8", None, public, false),
         ("http://[2001:4860:4860::8888]", None, public, false),
         ("http://192.168.1.1", None, public, true),
+        // Below this one others have their sites, so it's no site of its own. It isn't a
+        // name of the local network either.
+        ("https://s3.amazonaws.com", None, public, false),
+        ("https://s3.amazonaws.com", None, None, false),
+        ("https://s3.amazonaws.com", None, private, true),
     ] {
         for allowed in [false, true] {
             let mut fixture = Fixture::new();
