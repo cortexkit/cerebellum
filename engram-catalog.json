@@ -26,9 +26,10 @@
     {
       "entry_id": "cerebellum/private-content-marks",
       "class": "portable",
-      "reason": "Private-content marks hold only scope ids, sources and times, never page or app content, and are backed up so a restore after a disk loss brings back head marks, which never expire, and the in-use marker, which keeps every answer marked for a day after an unclean stop.",
+      "reason": "Private-content marks hold only scope ids, sources and times, never page or app content, and are backed up so a restore after a disk loss brings back head marks, which never expire, and the in-use marker, which keeps every answer marked for a day after an unclean stop. Read after the chats, so that a restored chat never lacks the mark of something private it had read.",
       "mechanism": "filetree",
-      "path": "private-content"
+      "path": "private-content",
+      "capture": "after_databases"
     },
     {
       "entry_id": "cerebellum/agent-data-cuts",
