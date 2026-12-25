@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) mod click_regressions;
 mod late_proof;
+mod opened_tab;
 mod press_key;
 mod prompts;
 mod recorded_contracts;
@@ -267,6 +268,8 @@ pub(crate) struct DoubleState {
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
+    /// The extension's whole refusal of an action, or of a plan with this method.
+    refusals: BTreeMap<&'static str, Value>,
     /// Members the extension adds to the replies of guarded plans, in order;
     /// the last ones stay.
     guarded_reply: Vec<Value>,
@@ -816,6 +819,16 @@ fn execute(
     if name == "release_tab" {
         return release_tab::execute_release(state, route, epoch, command)
             .map(|result| (result, false));
+    }
+    if let Some(refused) = state.refusals.keys().find(|refused| {
+        **refused == name
+            || command["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|step| step["method"] == **refused)
+    }) {
+        return Err((*refused).into());
     }
     if name == "open_tab" {
         let handle = format!("opened{}", state.tabs.len());

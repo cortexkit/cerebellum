@@ -149,6 +149,7 @@ pub(super) struct UserExecution {
     tab: Option<String>,
     action: String,
     release_handoff: Option<Arc<DispatchFence>>,
+    opened_tab: Option<Arc<opened_tab::OpenedTab>>,
     state: Mutex<ExecutionState>,
     done: tokio::sync::Notify,
     clock: Mutex<WorkClock>,
@@ -650,6 +651,7 @@ impl UserBrowser {
             tab,
             action: action.into(),
             release_handoff: (action == "release_tab").then(Arc::default),
+            opened_tab: (action == "open_tab").then(Arc::default),
             state: Mutex::new(ExecutionState::default()),
             done: tokio::sync::Notify::new(),
             clock: Mutex::new(WorkClock {
@@ -672,6 +674,9 @@ impl UserBrowser {
         if let Some(terminal) = crate::TerminalArbiter::current() {
             if let Some(handoff) = &execution.release_handoff {
                 terminal.track_browser_release(Arc::clone(handoff));
+            }
+            if let Some(opened) = &execution.opened_tab {
+                terminal.track_opened_tab(Arc::clone(opened));
             }
             let watch = Arc::clone(&execution);
             if !terminal.publish_or_close(Box::new(move || watch.stop())) {
@@ -1603,6 +1608,9 @@ fn decode_invocation(
                         reply["detail"] = detail;
                     }
                 }
+                if detail["tab_left_open"] == true {
+                    opened_tab::set(opened_tab::Stage::LeftOpen);
+                }
                 if navigation_guard::is_blocked(&reply) {
                     navigation_guard::blocked_reply(&mut reply, &detail)?;
                 }
@@ -2036,13 +2044,15 @@ pub(crate) async fn serve(
             }
         })),
     ).await;
-    result.unwrap_or_else(|| {
+    let mut reply = result.unwrap_or_else(|| {
         if let Some(terminal) = crate::TerminalArbiter::current() {
             terminal.stop(crate::TerminalCause::Deadline);
         }
         let dispatched = execution.release_handoff.as_ref().is_some_and(|handoff| handoff.abandon());
         static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":dispatched,"step":"dispatch"}}))
-    })
+    });
+    opened_tab::finish(planes.user_browser.target(), &execution, &mut reply);
+    reply
 }
 
 // Only mark a refusal at the point where it leaves the adapter. A refusal
@@ -3119,6 +3129,7 @@ async fn serve_inner(
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
+        opened_tab::set(opened_tab::Stage::MayBeOpen);
         let (raw, _) = invoke(
             bridge,
             route,
@@ -3127,7 +3138,9 @@ async fn serve_inner(
             command.clone(),
             Some(context.connection),
         )
-        .await?;
+        .await
+        .map_err(opened_tab::not_opened)?;
+        opened_tab::set(opened_tab::Stage::LeftOpen);
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
             return Err(static_refusal(read_again(false)));
@@ -3165,6 +3178,8 @@ async fn serve_inner(
                 state.unobserved_blank.insert(claimed.tab.clone());
             }
         }
+        // From here on a refusal names the tab, for a retry with `navigate`.
+        opened_tab::set(opened_tab::Stage::Claimed(claimed.tab.clone()));
         let (Some(url), Some(once)) = (open_url, once) else {
             return Ok(provider_metadata(
                 json!({"browser":"user","outcome":"ok","tab":claimed.tab,"interaction_epoch":claimed.interaction_epoch,"connection_epoch":connection,"input_dispatched":false}),
@@ -3172,17 +3187,8 @@ async fn serve_inner(
         };
         let tab = claimed.tab;
         let navigation = json!({"tab":tab,"url":url});
-        let navigated = async {
-            let current = context.document(&tab).await?;
-            navigate(&context, &tab, &navigation, &current, &once).await
-        }
-        .await;
-        // The tab now exists and is claimed even when loading the page was
-        // refused, so the refusal names it for a retry with `navigate`.
-        return navigated.map_err(|mut reply| {
-            reply["tab"] = json!(tab);
-            reply
-        });
+        let current = context.document(&tab).await?;
+        return navigate(&context, &tab, &navigation, &current, &once).await;
     }
     if action == "open_grant" {
         let value = args["origins"][0].as_str().expect("validated origin");
@@ -4725,6 +4731,7 @@ mod input;
 mod landing;
 mod navigation_guard;
 mod observer;
+pub(crate) mod opened_tab;
 mod prompts;
 mod replacement;
 mod screenshot;

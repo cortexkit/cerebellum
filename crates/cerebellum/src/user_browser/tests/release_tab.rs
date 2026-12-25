@@ -34,6 +34,7 @@ pub(super) fn attach_revision(state: &mut DoubleState, command: &Value) -> Optio
 
 pub(super) fn stamp_refusal(state: &DoubleState, reason: &str) -> Value {
     let detail = match reason {
+        _ if state.refusals.contains_key(reason) => state.refusals[reason].clone(),
         "tab_release_unconfirmed" => json!({"reason":reason,"remedy":REMEDY}),
         "tab_release_refused" => json!({"reason":reason}),
         "state_changed_by_person" => json!({"reason":reason,"remedy":"read again"}),

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AgentTabs } from "../tabs.mjs";
+import { ServiceContract } from "../contract.mjs";
 import { fakeChrome } from "./fake-chrome.mjs";
 import { read, route, setup } from "./harness.mjs";
 
@@ -176,7 +177,16 @@ test("a handle whose record cannot be written is never handed out", async () => 
   await assert.rejects(f.tabs.join(1, "handed"), refusedForStorage);
   assert.equal(f.chrome.tabData.get(1).groupId, -1, "the tab is not grouped");
   assert.equal(f.tabs.tabs.has(1), false);
-  await assert.rejects(f.run({ version: 2, action: "open_tab" }), refusedForStorage);
+  // The tab was created before its handle was needed. A service that knows the
+  // field is told that it stays open.
+  for (const contract of [42, 43]) {
+    f.agent.contract = new ServiceContract();
+    f.agent.contract.named(contract);
+    const tabs = f.chrome.tabData.size;
+    await assert.rejects(f.run({ version: 2, action: "open_tab" }), error => refusedForStorage(error)
+      && error.detail.tab_left_open === (contract === 43 ? true : undefined));
+    assert.equal(f.chrome.tabData.size, tabs + 1);
+  }
   // A tab the person drags in is not adopted either, and status says why.
   f.chrome.tabData.set(30, { id: 30, windowId: 3, groupId: 7, active: false });
   await assert.rejects(f.run({ version: 2, action: "status" }), refusedForStorage);

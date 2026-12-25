@@ -951,23 +951,16 @@ export class Agent {
       return { connection_epoch: state.epoch };
     }
     if (p.action === "open_tab") {
-      if (p.opener_tab) {
-        const opener = await this.tabs.resolve(p.opener_tab);
-        if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
+      try { return await this.openTab(state); }
+      catch (error) {
+        // Nothing here closes a tab, so a refusal says that one stayed open.
+        const opened = state.tabId ?? error.openedTabId;
+        if (opened !== undefined && this.contract?.has(43)
+            && await bounded(this.chrome.tabs.get(opened), "cancel").then(() => true, () => false)) {
+          error.detail = { ...error.detail, tab_left_open: true };
+        }
+        throw error;
       }
-      const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
-      state.tabId = tab.tabId;
-      state.tabRecord = tab.record;
-      this.alive(state);
-      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
-      this.claim(tab.tabId, state.route);
-      this.noteUse(state.route, tab.tabId, tab.record);
-      if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
-      await this.guard(state);
-      await this.epochs.install(tab.tabId);
-      this.alive(state);
-      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
-      return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
     if (p.action === "claim_tab") {
       const tab = await this.tabs.resolve(p.tab);
@@ -989,6 +982,27 @@ export class Agent {
     const result = await this.executeCommands(state);
     state.completed = true;
     return result;
+  }
+
+  async openTab(state) {
+    const p = state.plan;
+    if (p.opener_tab) {
+      const opener = await this.tabs.resolve(p.opener_tab);
+      if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
+    }
+    const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
+    state.tabId = tab.tabId;
+    state.tabRecord = tab.record;
+    this.alive(state);
+    if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
+    this.claim(tab.tabId, state.route);
+    this.noteUse(state.route, tab.tabId, tab.record);
+    if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
+    await this.guard(state);
+    await this.epochs.install(tab.tabId);
+    this.alive(state);
+    if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
+    return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
   }
 
   async executeCommands(state) {

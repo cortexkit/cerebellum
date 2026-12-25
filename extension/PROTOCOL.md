@@ -244,6 +244,11 @@ tabs and its agent-opened tabs. Goodbye ungroups only the agent-opened ones; han
 tabs stay grouped, unclaimed and with their handles. No close path closes Chrome or
 a tab.
 
+The extension never closes a tab, so a tab that `open_tab` created stays open if
+a later step fails, for example because Chrome doesn't group it. From contract
+43 such a refusal carries `tab_left_open:true` if Chrome still has the tab. It
+names no handle: the tab is not in custody, so no route can use it.
+
 `release_tab` leaves the named tab open and returns only that route's claim on
 that handed tab. The extension checks the exact handle and Fonso group membership
 before checking route ownership, then checks whether the tab was handed over.
