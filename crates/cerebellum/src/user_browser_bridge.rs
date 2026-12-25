@@ -19,10 +19,12 @@
 //!
 //! Cancel stops attachment, input and chunk production; the extension replies
 //! Cancelled only after detaching. Goodbye also releases the named route's
-//! claims, without closing tabs. Missing cancellation acknowledgement closes
-//! the connection: another action must never run beside a possibly attached
-//! action. Socket loss makes the extension detach and stop all work. Neither
-//! endpoint retries commands, including after a new connection epoch.
+//! claims, without closing tabs. Another action must never run beside a
+//! possibly attached one, so nothing is attached until the acknowledgement
+//! comes. The caller is answered before that if it takes longer (see
+//! `late_proof`); if it doesn't come at all, the connection is closed. Socket
+//! loss makes the extension detach and stop all work. Neither endpoint retries
+//! commands, including after a new connection epoch.
 
 use crate::user_browser::{
     needs_focus_hold, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION,
@@ -44,6 +46,7 @@ pub const ATTACH_DEADLINE: Duration = Duration::from_secs(5);
 pub const DISPATCH_DEADLINE: Duration = Duration::from_secs(5);
 pub const REPLY_DEADLINE: Duration = Duration::from_secs(30);
 pub const CHUNK_DEADLINE: Duration = Duration::from_secs(5);
+/// How long a caller waits for the end of its failed or cancelled action.
 pub const CANCEL_DEADLINE: Duration = Duration::from_secs(2);
 pub const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -223,8 +226,8 @@ impl Connection {
 /// - `reply_undeliverable`: a reply from the host could not be handed to its
 ///   waiting action;
 /// - `cancel_deadline`: cleanup of a failed or cancelled action got no usable
-///   detach acknowledgement in time (missing, late, or contradicting input
-///   already reported as dispatched);
+///   detach acknowledgement within [`DETACH_PROOF_DEADLINE`] (missing, or
+///   contradicting input already reported as dispatched);
 /// - `shutdown`: the module stopped the bridge;
 /// - `peer_unverified`: the host's signing key was withdrawn while it was
 ///   connected, or the list of signing keys became unusable (Linux and Windows).
@@ -694,11 +697,12 @@ impl UserBrowserBridge {
     ) -> ActionOutcome {
         let bridge = self.clone();
         let control = CallControl::current();
+        let (answer, early) = late_proof::Answer::new();
         // Dropping the caller must still let the extension detach from Chrome.
         // Carry its dispatch gate and deadline into cleanup so it cannot start
         // fresh work after the reply, and retain its permits until cleanup ends.
         // Tokio does not inherit these task-local values across spawn.
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let action = bridge.invoke_inner(
                 route,
                 command,
@@ -706,6 +710,7 @@ impl UserBrowserBridge {
                 &control,
                 expected_connection,
                 handoff.as_deref(),
+                &answer,
             );
             tokio::pin!(action);
             let outcome = if let Some(end) = control.deadline {
@@ -713,10 +718,14 @@ impl UserBrowserBridge {
                     biased;
                     outcome = &mut action => outcome,
                     _ = tokio::time::sleep_until(end) => {
-                        if let Some(terminal) = &control.terminal {
-                            terminal.stop(crate::TerminalCause::Deadline);
+                        // A caller that has its answer may have gone on or
+                        // replied: its deadline is no longer this action's.
+                        if !answer.given() {
+                            if let Some(terminal) = &control.terminal {
+                                terminal.stop(crate::TerminalCause::Deadline);
+                            }
+                            cancel.cancel();
                         }
-                        cancel.cancel();
                         action.await
                     }
                 }
@@ -724,15 +733,21 @@ impl UserBrowserBridge {
                 action.await
             };
             if let Some(execution) = &control.execution {
-                execution.finish(!matches!(
-                    outcome.reason,
-                    Some(Reason::CancelDeadline | Reason::ConnectionLost)
-                ));
+                execution.finish(
+                    answer.began(),
+                    !matches!(
+                        outcome.reason,
+                        Some(Reason::CancelDeadline | Reason::ConnectionLost)
+                    ),
+                );
             }
             outcome
-        })
-        .await
-        .expect("bridge action task panicked")
+        });
+        tokio::select! {
+            biased;
+            outcome = task => outcome.expect("bridge action task panicked"),
+            Ok(outcome) = early => outcome,
+        }
     }
 
     pub fn goodbye(&self, route: Route, why: ClaimRelease) {
@@ -860,6 +875,7 @@ impl UserBrowserBridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn invoke_inner(
         &self,
         route: Route,
@@ -868,6 +884,7 @@ impl UserBrowserBridge {
         control: &CallControl,
         expected_connection: Option<u64>,
         handoff: Option<&DispatchFence>,
+        answer: &late_proof::Answer,
     ) -> ActionOutcome {
         let (id, epoch, outgoing, mut closed) = {
             let mut state = self.state();
@@ -921,6 +938,7 @@ impl UserBrowserBridge {
             biased;
             _ = cancel.cancelled() => { outcome.finish(Terminal::Cancelled, Some(Reason::CancelRequested)); return outcome; }
             _ = wait_closed(closed) => { outcome.finish(Terminal::Refused, Some(Reason::ConnectionLost)); return outcome; }
+            _ = control.left_unproven() => { outcome.finish(Terminal::Refused, Some(Reason::CancelDeadline)); return outcome; }
             turn = tokio::time::timeout(QUEUE_DEADLINE, self.0.lane.lock()) => match turn {
                 Ok(turn) => turn,
                 Err(_) => { outcome.finish(Terminal::Refused, Some(Reason::QueueDeadline)); return outcome; }
@@ -934,9 +952,11 @@ impl UserBrowserBridge {
             outcome.finish(Terminal::Cancelled, Some(Reason::CancelRequested));
             return outcome;
         }
+        answer.begin();
         if let Some(execution) = &control.execution {
             execution.begin(false);
         }
+        let mut _release_permit = None;
         let held = command["commands"].as_array().is_some_and(|commands| {
             commands.iter().any(|command| {
                 matches!(
@@ -1040,7 +1060,7 @@ impl UserBrowserBridge {
                         if let (Some(terminal), Some(permits)) =
                             (&control.terminal, &control._permits)
                         {
-                            execution.release_receipt(terminal, permits);
+                            _release_permit = execution.release_receipt(terminal, permits);
                         }
                     }
                 }
@@ -1125,6 +1145,7 @@ impl UserBrowserBridge {
         }
         // Cleanup is bounded separately, and deliberately ignores an already
         // cancelled request while waiting for the extension's detach receipt.
+        let cancelled_at = tokio::time::Instant::now();
         let cleanup = async {
             outgoing
                 .send(Message {
@@ -1166,26 +1187,34 @@ impl UserBrowserBridge {
                 }
             }
         };
-        match tokio::time::timeout(CANCEL_DEADLINE, cleanup).await {
+        tokio::pin!(cleanup);
+        let mut proof = tokio::time::timeout_at(cancelled_at + CANCEL_DEADLINE, &mut cleanup).await;
+        if proof.is_err() {
+            // The caller is answered now. This task goes on waiting, with the
+            // lane, the registration and the permits (see `late_proof`).
+            let mut unproven = outcome.clone();
+            unproven.finish_unproven(terminal);
+            if let Some(execution) = &control.execution {
+                execution.leave_unproven();
+            }
+            answer.give(unproven);
+            proof = tokio::select! {
+                biased;
+                _ = wait_closed(closed) => Ok(Err(())),
+                proof = tokio::time::timeout_at(
+                    cancelled_at + DETACH_PROOF_DEADLINE,
+                    &mut cleanup,
+                ) => proof,
+            };
+        }
+        match proof {
             Ok(Ok(input)) if outcome.input_dispatched != Some(true) || input => {
                 outcome.input_dispatched = Some(input);
                 outcome.finish(terminal, Some(reason));
             }
             _ => {
                 self.disconnect(epoch, DisconnectReason::CancelDeadline);
-                if outcome.phases.contains(&ActionPhase::Dispatched)
-                    && outcome.input_dispatched != Some(true)
-                {
-                    outcome.input_dispatched = None;
-                }
-                outcome.finish(
-                    if outcome.phases.contains(&ActionPhase::Dispatched) {
-                        Terminal::OutcomeUnknown
-                    } else {
-                        terminal
-                    },
-                    Some(Reason::CancelDeadline),
-                );
+                outcome.finish_unproven(terminal);
             }
         }
         outcome
@@ -1347,6 +1376,8 @@ mod linux;
 mod listener;
 #[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
 pub use listener::BridgeListener;
+mod late_proof;
+pub use late_proof::DETACH_PROOF_DEADLINE;
 mod outgoing;
 #[cfg(any(target_os = "macos", target_os = "linux", windows, all(unix, test)))]
 mod session;

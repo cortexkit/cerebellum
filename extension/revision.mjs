@@ -73,6 +73,9 @@
 // Revision 41 reads which contract cerebellum speaks and answers in that one, so
 // a newer extension keeps working with an older cerebellum. For contract 41,
 // status also carries the installed extension's own revision.
+// Revision 42 gives Chrome 15 seconds instead of 2 to let go of a tab after an
+// action, and to answer an attach that is still running then, before it ends the
+// connection and every claim with it. Nothing cerebellum sends or gets changes.
 // The manifest `version` cannot serve here: Chrome keeps running whatever unpacked copy it loaded, and an old copy
 // can carry the same `version` as a new one.
-export const EXTENSION_REVISION = 41;
+export const EXTENSION_REVISION = 42;

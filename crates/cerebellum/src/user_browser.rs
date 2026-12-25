@@ -123,6 +123,10 @@ struct ExecutionState {
     in_flight: bool,
     quarantined: bool,
     held: bool,
+    /// The caller was answered before the extension let go (see `unproven`).
+    unproven: bool,
+    /// The release permit, while the call or one of its actions keeps it.
+    release_permit: std::sync::Weak<tokio::sync::OwnedSemaphorePermit>,
     observer_continuity: Option<u64>,
     focus_hold: focus_hold::FocusHold,
 }
@@ -187,8 +191,14 @@ impl UserExecution {
         state.held = held;
     }
 
-    pub(super) fn finish(&self, safe: bool) {
+    /// An action of this call has ended. One that never `began` says nothing
+    /// about an earlier one that hasn't ended yet.
+    pub(super) fn finish(&self, began: bool, safe: bool) {
         let mut state = self.state.lock().unwrap();
+        if !began && (state.in_flight || state.unproven) {
+            return;
+        }
+        state.unproven = false;
         state.in_flight = false;
         state.quarantined = !safe;
         state.held &= !safe;
@@ -216,14 +226,18 @@ impl UserExecution {
         self.state.lock().unwrap().stopped
     }
 
+    /// The action keeps the returned permit until its own end, which can come
+    /// after the end of the call.
     pub(super) fn release_receipt(
         self: &Arc<Self>,
         terminal: &crate::TerminalArbiter,
         permits: &crate::blocking_permits::CallPermits,
-    ) {
-        let Some(permit) = permits.take_release() else {
-            return;
+    ) -> Option<Arc<tokio::sync::OwnedSemaphorePermit>> {
+        let Some(permit) = permits.take_release().map(Arc::new) else {
+            return self.state.lock().unwrap().release_permit.upgrade();
         };
+        self.state.lock().unwrap().release_permit = Arc::downgrade(&permit);
+        let kept = Arc::clone(&permit);
         let watch = Arc::clone(self);
         terminal.set_release(async move {
             let _permit = permit;
@@ -242,6 +256,7 @@ impl UserExecution {
                 done.await;
             }
         });
+        Some(kept)
     }
 }
 
@@ -481,6 +496,9 @@ struct State {
     ended_routes: BTreeSet<Route>,
     in_flight: BTreeMap<Route, usize>,
     claims: BTreeMap<String, Arc<Route>>,
+    /// Claimed tabs that an agent opened, not the person.
+    opened: BTreeSet<String>,
+    ended_claims: BTreeMap<String, ended_claims::EndedClaim>,
     prompts: BTreeMap<String, prompts::TabPrompts>,
     unobserved_blank: BTreeSet<String>,
     /// Tabs that have had a reply reporting `settled: false` since they were
@@ -537,6 +555,8 @@ impl UserBrowser {
         state.claims.retain(|_, owner| **owner != route);
         let released = state.claims.len() < before;
         let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
+        state.ended_claims.retain(|_, ended| ended.route != route);
+        state.opened.retain(|tab| claimed.contains(tab));
         state.prompts.retain(|tab, _| claimed.contains(tab));
         state.unobserved_blank.retain(|tab| claimed.contains(tab));
         state.settlement_noted.retain(|tab| claimed.contains(tab));
@@ -558,10 +578,13 @@ impl UserBrowser {
         let ended_routes = std::mem::take(&mut state.ended_routes);
         let in_flight = std::mem::take(&mut state.in_flight);
         let executions = std::mem::take(&mut state.executions);
+        state.end_claims();
+        let ended_claims = std::mem::take(&mut state.ended_claims);
         *state = State {
             ended_routes,
             in_flight,
             executions,
+            ended_claims,
             ..State::default()
         };
     }
@@ -573,9 +596,14 @@ impl UserBrowser {
     ) -> Option<crate::browser_queue::QueueRefusal> {
         let state = self.state();
         state.executions.values().find_map(|execution| {
-            if execution.route != route
-                || tab.is_some_and(|tab| execution.tab.as_deref() != Some(tab))
-            {
+            // A tab is busy for whoever names it. The work of one tab doesn't
+            // stop a call that names none, such as `open_tab`: it waits for its
+            // turn in the bridge, like a call on any other tab.
+            let same = match tab {
+                Some(_) => execution.tab.as_deref() == tab,
+                None => execution.tab.is_none() && execution.route == route,
+            };
+            if !same {
                 return None;
             }
             let watch = execution.state.lock().unwrap();
@@ -583,6 +611,11 @@ impl UserBrowser {
                 .quarantined
                 .then(|| crate::browser_queue::QueueRefusal::TargetBusy {
                     capability: crate::flat_tools::BROWSER_USE,
+                    remedy: Some(if tab.is_some() {
+                        unproven::TAB_BUSY_REMEDY
+                    } else {
+                        unproven::CHROME_BUSY_REMEDY
+                    }),
                     step: "queue",
                     reason: watch
                         .held
@@ -648,10 +681,13 @@ impl UserBrowser {
         if state.connection != Some(connection) {
             let ended_routes = std::mem::take(&mut state.ended_routes);
             let in_flight = std::mem::take(&mut state.in_flight);
+            state.end_claims();
+            let ended_claims = std::mem::take(&mut state.ended_claims);
             *state = State {
                 connection: Some(connection),
                 ended_routes,
                 in_flight,
+                ended_claims,
                 ..State::default()
             };
         }
@@ -663,7 +699,7 @@ impl UserBrowser {
             return Err(read_again(false));
         }
         if state.claim_owner(tab) != Some(route) {
-            return Err(refusal("tab_not_claimed_by_route"));
+            return Err(state.unclaimed(route, tab, "tab_not_claimed_by_route"));
         }
         Ok(())
     }
@@ -2986,6 +3022,9 @@ async fn serve_inner(
                     .claims
                     .entry(tab.tab.clone())
                     .or_insert_with(|| Arc::new(route));
+                if !tab.handed {
+                    state.opened.insert(tab.tab.clone());
+                }
                 visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"claimed_by_this_route","interaction_epoch":tab.interaction_epoch})));
             } else if tab.handed {
                 visible.push(tab.site.name_in(json!({"tab":tab.tab,"claim":"unclaimed_handed","interaction_epoch":tab.interaction_epoch})));
@@ -3105,6 +3144,9 @@ async fn serve_inner(
                 .or_insert_with(|| Arc::new(route));
             // A newly claimed tab's first reply prints the settlement note again.
             state.settlement_noted.remove(&claimed.tab);
+            if action == "open_tab" {
+                state.opened.insert(claimed.tab.clone());
+            }
             if action == "open_tab"
                 && command.get("opener_tab").is_none()
                 && command
@@ -4651,6 +4693,7 @@ mod chrome_errors;
 use chrome_errors::{cdp_error_detail, command_error, CdpError};
 mod document_peers;
 use document_peers::PeerScope;
+mod ended_claims;
 mod error_page;
 mod focus_hold;
 pub(crate) use focus_hold::needed as needs_focus_hold;
@@ -4682,6 +4725,7 @@ mod settle;
 mod tab_site;
 mod typing;
 mod unconfirmed_read;
+mod unproven;
 mod website_offer;
 
 #[cfg(test)]

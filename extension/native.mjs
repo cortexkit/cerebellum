@@ -1,4 +1,4 @@
-import { bounded, DEADLINES, Refusal, releaseUnconfirmed } from "./errors.mjs";
+import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { debuggerError } from "./command-errors.mjs";
 import { NavigationBlock } from "./navigation-guard.mjs";
 import { ServiceContract } from "./contract.mjs";
@@ -155,6 +155,12 @@ export class NativeBridge {
     if (entry.state) await this.agent.finish(entry.state);
   }
 
+  // Whether a plan that failed before it ran has left the tab alone.
+  async letGo(error) {
+    if (error.attaching) error.detached = await bounded(error.attaching, "cancel", DETACH_MS).catch(() => false);
+    return error.detached === true;
+  }
+
   async refuse(entry, error) {
     if (entry.ended || entry.cancelled) return;
     entry.cancelled = true;
@@ -162,6 +168,7 @@ export class NativeBridge {
     if (error.reason === "reply_deadline" && entry.state?.plan.action === "release_tab") error = releaseUnconfirmed();
     try {
       await this.cleanup(entry);
+      await this.letGo(error);
       if (error instanceof NavigationBlock) {
         await error.verifyCustody();
         error = error.report();
@@ -186,7 +193,10 @@ export class NativeBridge {
     clearTimeout(entry.timer);
     entry.cancelling = (async () => {
       try {
-        if (!entry.state && entry.preparing) entry.state = await bounded(entry.preparing, "cancel");
+        if (!entry.state && entry.preparing) {
+          try { entry.state = await bounded(entry.preparing, "cancel", DETACH_MS); }
+          catch (error) { if (!await this.letGo(error)) throw error; }
+        }
         if (entry.state) await this.agent.cancel(entry.state);
         await this.cleanup(entry);
         this.post(entry, { type: "cancelled", input_dispatched: entry.state?.input ?? false, detached: true });
