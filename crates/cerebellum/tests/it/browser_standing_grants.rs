@@ -177,6 +177,11 @@ impl OwnedBrowserProcess for Process {
             .map_or(0, |driver| driver.local_frames_seen()))
     }
 
+    fn unheard_frames(&mut self) -> Result<u64, NavigationDriveError> {
+        let driver = self.0.driver.lock().unwrap();
+        Ok(driver.as_ref().map_or(0, |driver| driver.unheard_frames()))
+    }
+
     fn set_read_frames(&mut self, frames: Vec<FrameDocument>) -> Result<(), NavigationDriveError> {
         *self.0.readable_frames.lock().unwrap() = frames;
         Ok(())

@@ -11,6 +11,11 @@ pub(super) fn shows_local_page(frames: &[snapshot_store::FrameDocument]) -> bool
     })
 }
 
+/// How many pictures one call takes while new embedded frames keep appearing. A single
+/// new frame is ordinary: an advertisement was replaced, or Chrome moved a frame to
+/// another process.
+const PICTURES: usize = 2;
+
 impl BrowserPlane {
     /// The refusal of a picture that would show an embedded page of the local network.
     /// A text snapshot leaves such a page out, but a picture is whole or not taken.
@@ -168,7 +173,6 @@ impl BrowserPlane {
         } else {
             None
         };
-        let captured_frames = frames.clone();
         self.reserve_journal(identity, BrowserCapability::Screenshot, true)
             .await?;
         self.commit(identity, BrowserCapability::Screenshot).await?;
@@ -182,30 +186,64 @@ impl BrowserPlane {
         }
 
         let route_key = identity.conversation_key.clone();
+        let expected_document = source_document.clone();
         let driven = tokio::task::spawn_blocking(move || {
-            let result = session_operation.capture_image_frame(
-                &route_key,
-                document_epoch,
-                deadline_ms,
-                (full && region.is_none(), max_bytes),
-                region,
-            );
-            // Read which document the page shows on the same admitted
-            // operation right after the capture, so nothing this module issues
-            // can sit between the capture and the check that it read the
-            // authorized document.
-            let live_after = session_operation.committed_document(&route_key, deadline_ms);
-            let frames_after = public_frames_only.then(|| {
-                let frames = session_operation.frame_documents(&route_key, deadline_ms)?;
-                Ok((frames, session_operation.local_frames_seen()?))
-            });
-            (session_operation, result, live_after, frames_after)
+            let started = Instant::now();
+            let mut limit_ms = deadline_ms;
+            let mut taken = 0;
+            let mut captured_frames = frames;
+            loop {
+                let result = session_operation.capture_image_frame(
+                    &route_key,
+                    document_epoch,
+                    limit_ms,
+                    (full && region.is_none(), max_bytes),
+                    region,
+                );
+                taken += 1;
+                // Read which document the page shows on the same admitted
+                // operation right after the capture, so nothing this module issues
+                // can sit between the capture and the check that it read the
+                // authorized document.
+                let live_after = session_operation.committed_document(&route_key, limit_ms);
+                let frames_after = public_frames_only.then(|| {
+                    // Asked before the list, which listens to the new frames from then on.
+                    let unheard = session_operation.unheard_frames()?;
+                    let frames = session_operation.frame_documents(&route_key, limit_ms)?;
+                    Ok((frames, session_operation.local_frames_seen()?, unheard > 0))
+                });
+                // Such a frame can have shown a local page that nothing noticed. The list has
+                // been listening to it since, so another picture can be judged. All pictures
+                // together get the time of one.
+                if let Some(Ok((frames, seen_after, true))) = &frames_after {
+                    let left_ms =
+                        u128::from(deadline_ms).saturating_sub(started.elapsed().as_millis());
+                    if taken < PICTURES
+                        && left_ms > 0
+                        && result.is_ok()
+                        && live_after.as_ref() == Ok(&expected_document)
+                        && seen_before == Some(*seen_after)
+                        && !shows_local_page(frames)
+                    {
+                        limit_ms = left_ms as u64;
+                        captured_frames = frames.clone();
+                        continue;
+                    }
+                }
+                break (
+                    session_operation,
+                    result,
+                    live_after,
+                    frames_after,
+                    captured_frames,
+                );
+            }
         })
         .await
         .map_err(|_| BrowserError::Internal {
             reason_code: JournalReasonCode::InternalFailure,
         })?;
-        let (session_operation, drive_result, live_after, frames_after) = driven;
+        let (session_operation, drive_result, live_after, frames_after, captured_frames) = driven;
         session_operation.finish();
         let (observation, image_viewport) = drive_result.map_err(|error| match error {
             crate::browser_session::NavigationDriveError::NodeUnavailable { method }
@@ -228,9 +266,12 @@ impl BrowserPlane {
         let frames_after = frames_after
             .transpose()
             .map_err(map_navigation_drive_error)?;
-        if frames_after.is_some_and(|(frames, seen_after)| {
-            shows_local_page(&frames) || seen_before != Some(seen_after)
-        }) {
+        if frames_after
+            .as_ref()
+            .is_some_and(|(frames, seen_after, _)| {
+                shows_local_page(frames) || seen_before != Some(*seen_after)
+            })
+        {
             let error = self.refuse_local_page(identity, &source_document).await?;
             self.finalize(
                 identity,
@@ -241,9 +282,11 @@ impl BrowserPlane {
             .await?;
             return Err(error);
         }
-        if !observation
-            .before
-            .coherent_with(observation.after, observation.invalidation_observed)
+        let unheard = frames_after.is_some_and(|(_, _, unheard)| unheard);
+        if unheard
+            || !observation
+                .before
+                .coherent_with(observation.after, observation.invalidation_observed)
         {
             return Err(BrowserError::InvalidCoordinates {
                 reason: crate::coordinate::InvalidCoordinatesReason::ConversionFailure,

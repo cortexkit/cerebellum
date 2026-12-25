@@ -18,6 +18,10 @@ impl OperationGuard {
         self.drive(|error| error, |process| process.local_frames_seen())
     }
 
+    pub(crate) fn unheard_frames(&mut self) -> Result<u64, NavigationDriveError> {
+        self.drive(|error| error, |process| process.unheard_frames())
+    }
+
     pub(crate) fn settle_read(
         &mut self,
         context: &str,

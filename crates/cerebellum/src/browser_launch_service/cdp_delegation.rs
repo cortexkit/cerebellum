@@ -140,6 +140,14 @@ macro_rules! delegate_cdp_operations {
                 .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
                 .local_frames_seen())
         }
+        fn unheard_frames(
+            &mut self,
+        ) -> Result<u64, crate::browser_session::NavigationDriveError> {
+            Ok(self
+                .cdp_driver_mut()
+                .ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .unheard_frames())
+        }
         fn set_read_frames(
             &mut self,
             frames: Vec<crate::snapshot_store::FrameDocument>,

@@ -317,7 +317,10 @@ async fn a_public_name_at_a_local_address_loses_all_sites_without_the_fact() {
 #[derive(Default)]
 pub(super) struct Pipe {
     during_first_picture: Vec<Value>,
+    during_every_picture: Vec<Value>,
     pictures: usize,
+    /// The methods of all commands so far.
+    commands: Arc<Mutex<Vec<String>>>,
     reads: VecDeque<Vec<u8>>,
 }
 
@@ -334,7 +337,9 @@ impl Pipe {
 impl CdpPipeIo for Pipe {
     fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let command: Value = serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap();
-        let result = match command["method"].as_str().unwrap() {
+        let method = command["method"].as_str().unwrap();
+        self.commands.lock().unwrap().push(method.to_owned());
+        let result = match method {
             "Target.createTarget" => json!({"targetId": "target"}),
             "Target.attachToTarget" => json!({"sessionId": "session"}),
             "Page.getFrameTree" => json!({"frameTree": {"frame": {
@@ -348,6 +353,9 @@ impl CdpPipeIo for Pipe {
             "Runtime.evaluate" => json!({"result": {"value": 1.0}}),
             "Page.captureScreenshot" => {
                 for event in std::mem::take(&mut self.during_first_picture) {
+                    self.queue(event);
+                }
+                for event in self.during_every_picture.clone() {
                     self.queue(event);
                 }
                 self.pictures += 1;
@@ -453,5 +461,84 @@ async fn a_local_page_shown_only_during_a_picture_refuses_it() {
             assert_eq!(picture["image"].is_object(), !refused, "{case}");
             assert_eq!(cards, usize::from(refused), "{case}");
         }
+    }
+}
+
+/// A frame in a process of its own appears and is gone again. What it loads in between
+/// comes in its own session, which Chrome says nothing about until it is asked to.
+fn unheard_frame() -> Vec<Value> {
+    let event = |method: &str, params: Value| json!({"method": method, "sessionId": "session", "params": params});
+    vec![
+        event(
+            "Target.attachedToTarget",
+            json!({"sessionId": "child-session", "waitingForDebugger": false,
+                "targetInfo": {"targetId": "child", "type": "iframe"}}),
+        ),
+        event(
+            "Target.detachedFromTarget",
+            json!({"sessionId": "child-session", "targetId": "child"}),
+        ),
+    ]
+}
+
+/// Nobody knows whether such a frame went on to a local page while the picture was taken,
+/// so that picture isn't used. But no local page was seen either, so there is no card that
+/// says the page shows one.
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
+async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
+    // The first picture is always too heavy, so a look at the page takes two.
+    for (case, once, always, permitted, pictures, shown) in [
+        ("no frame", Vec::new(), Vec::new(), false, 2, true),
+        ("one frame", unheard_frame(), Vec::new(), false, 3, true),
+        (
+            "always new ones",
+            Vec::new(),
+            unheard_frame(),
+            false,
+            3,
+            false,
+        ),
+        (
+            "with a yes for the site",
+            Vec::new(),
+            unheard_frame(),
+            true,
+            2,
+            true,
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        if permitted {
+            fixture.seed(AGENT, GrantSubject::Origin(PUBLIC.into()), 2, &[]);
+        }
+        let session = Session::primary("c-unheard", AGENT).asking();
+        let route = opened(&mut fixture, session).await;
+        let commands = Arc::default();
+        let pipe = Pipe {
+            during_first_picture: once,
+            during_every_picture: always,
+            commands: Arc::clone(&commands),
+            ..Pipe::default()
+        };
+        let driver = Driver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default());
+        *fixture.browser.driver.lock().unwrap() = Some(driver);
+        let mut cards = 0;
+        let decline = json!({"decision": "deny"});
+        let limit = json!({"max_bytes": 1_000});
+        let picture = fixture
+            .call_answering(&route, "browser.screenshot", limit, decline, |_| cards += 1)
+            .await;
+        let case = format!("{case}: {picture}");
+        assert_eq!(picture["image"].is_object(), shown, "{case}");
+        if !shown {
+            assert_eq!(picture["outcome"], "invalid_coordinates", "{case}");
+        }
+        assert_eq!(cards, 0, "{case}");
+        let taken = commands.lock().unwrap();
+        let taken = taken
+            .iter()
+            .filter(|name| *name == "Page.captureScreenshot");
+        assert_eq!(taken.count(), pictures, "{case}");
     }
 }
