@@ -11190,7 +11190,7 @@ async fn connected_private_documents_require_site_consent_for_snapshot_and_click
     with_standing_caller(caller, async {
         let identity = route_identity();
         let store = planes.management.agent_grants();
-        for address in ["192.168.1.1", "127.0.0.1", "::1", "::ffff:192.168.1.1"] {
+        for address in ["192.168.1.1", "127.0.0.1", "[::1]", "[fd00::1]"] {
             page.commit(&format!("{CLICK_PAGE_ORIGIN}/private"));
             page.0.lock().unwrap().remote_ip_address = Some(address.into());
             let refused = planes

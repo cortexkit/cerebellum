@@ -1,5 +1,5 @@
 use super::*;
-use crate::browser::document_network::{address_is_public, DocumentNetwork};
+use crate::browser::document_network::{address_is_public, peer_address, DocumentNetwork};
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     /// Observe even between explicit navigation operations: a renderer can
@@ -36,7 +36,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let Some(address) = response
             .get("remoteIPAddress")
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            .and_then(peer_address)
         else {
             return;
         };

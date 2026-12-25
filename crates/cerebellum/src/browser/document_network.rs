@@ -1,6 +1,9 @@
 //! Connected-peer evidence belongs to a document, not a DNS name or a grant.
 
-use std::{net::IpAddr, sync::OnceLock};
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::OnceLock,
+};
 
 use crate::network::{address_policy, AddressPolicy};
 
@@ -31,9 +34,42 @@ impl DocumentNetwork {
     }
 }
 
+/// The address that a browser says a document came from. `None` when it names none, as for
+/// a page that a service worker made.
+///
+/// Chrome's debugging connection writes an IPv6 address in brackets, and an extension gets
+/// it without them. An address that nobody can read isn't the same as none: it counts as
+/// one that isn't public, or a page of the local network would open like a public one.
+pub(crate) fn peer_address(text: &str) -> Option<IpAddr> {
+    if text.is_empty() {
+        return None;
+    }
+    let bare = text
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(text);
+    Some(bare.parse().unwrap_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))
+}
+
 pub(crate) fn address_is_public(address: IpAddr) -> bool {
     static POLICY: OnceLock<AddressPolicy> = OnceLock::new();
     POLICY
         .get_or_init(|| address_policy::fixture().expect("checked-in address policy is valid"))
-        .allows(address)
+        .allows(translated(address))
+}
+
+/// A network without IPv4 of its own reaches an IPv4 site through a translator, and its
+/// address then stands in the last four bytes behind `64:ff9b::` (RFC 6052). Where the site
+/// is, that IPv4 address says.
+fn translated(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(v6) => match v6.segments() {
+            [0x64, 0xff9b, 0, 0, 0, 0, _, _] => {
+                let [.., a, b, c, d] = v6.octets();
+                Ipv4Addr::new(a, b, c, d).into()
+            }
+            _ => address,
+        },
+        IpAddr::V4(_) => address,
+    }
 }
