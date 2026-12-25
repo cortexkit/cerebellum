@@ -11,6 +11,7 @@ use cerebellum::cdp::{CdpFrameDecoder, CdpTransport};
 const ROUTER: &str = "http://192.168.1.1";
 const ADVERTISEMENT: &str = "https://ads.example.net";
 const WHY: &str = "This page shows content from the person's own network, so it needs their approval for this site.";
+const KEPT_CHANGING: &str = "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.";
 const FACT: &str = "This page also shows content from your own network. If you allow it, the Fonso sees that, too.";
 
 fn frame(id: &str, parent: Option<&str>, origin: &str, url: String) -> FrameDocument {
@@ -319,6 +320,8 @@ pub(super) struct Pipe {
     during_first_picture: Vec<Value>,
     /// New frames appear and are gone again during each picture up to this one.
     new_frames_until: usize,
+    /// The visible area is wider after the first picture.
+    grows: bool,
     pictures: usize,
     /// The methods of all commands so far.
     commands: Arc<Mutex<Vec<String>>>,
@@ -349,7 +352,8 @@ impl CdpPipeIo for Pipe {
             }}}),
             "Page.getLayoutMetrics" => json!({"cssVisualViewport": {
                 "offsetX": 0.0, "offsetY": 0.0, "pageX": 0.0, "pageY": 0.0,
-                "clientWidth": 1.0, "clientHeight": 1.0, "scale": 1.0,
+                "clientWidth": if self.grows && self.pictures > 0 { 2.0 } else { 1.0 },
+                "clientHeight": 1.0, "scale": 1.0,
             }}),
             "Runtime.evaluate" => json!({"result": {"value": 1.0}}),
             "Page.captureScreenshot" => {
@@ -524,7 +528,7 @@ async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
         let case = format!("{case}: {picture}");
         assert_eq!(picture["image"].is_object(), shown, "{case}");
         if !shown {
-            assert_eq!(picture["outcome"], "invalid_coordinates", "{case}");
+            assert_eq!(picture["outcome"], "not_settled", "{case}");
         }
         assert_eq!(cards, 0, "{case}");
         let taken = commands.lock().unwrap();
@@ -532,5 +536,41 @@ async fn a_picture_with_a_frame_that_was_not_listened_to_is_taken_again() {
             .iter()
             .filter(|name| *name == "Page.captureScreenshot");
         assert_eq!(taken.count(), pictures, "{case}");
+    }
+}
+
+/// Whoever asked for a picture named no point on one, so the refusal mustn't speak of
+/// coordinates.
+#[tokio::test]
+#[cfg(any(not(windows), windows_agent_browser_reviewed))] // On Windows only a build with the browser's release key can start one.
+async fn a_page_that_keeps_changing_gives_no_picture_and_says_so() {
+    let new_frames = Pipe {
+        new_frames_until: usize::MAX,
+        ..Pipe::default()
+    };
+    let new_size = Pipe {
+        grows: true,
+        ..Pipe::default()
+    };
+    for (case, pipe) in [("new frames", new_frames), ("a new size", new_size)] {
+        let mut fixture = Fixture::new();
+        let session = Session::primary("c-changing", AGENT).asking();
+        let route = opened(&mut fixture, session).await;
+        let driver = Driver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default());
+        *fixture.browser.driver.lock().unwrap() = Some(driver);
+        let mut cards = 0;
+        let decline = json!({"decision": "deny"});
+        let reply = fixture
+            .call_answering(&route, "browser.screenshot", json!({}), decline, |_| {
+                cards += 1
+            })
+            .await;
+        let case = format!("{case}: {reply}");
+        assert_eq!(reply["outcome"], "not_settled", "{case}");
+        assert_eq!(reply["remedy"], KEPT_CHANGING, "{case}");
+        assert!(reply.get("detail").is_none(), "{case}");
+        assert!(!reply.to_string().to_lowercase().contains("coordinates"));
+        assert_eq!(cards, 0, "{case}");
+        assert!(fixture.planes.browser.result_schema_findings().is_empty());
     }
 }

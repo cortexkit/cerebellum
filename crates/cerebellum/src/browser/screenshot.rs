@@ -289,9 +289,7 @@ impl BrowserPlane {
                 .before
                 .coherent_with(observation.after, observation.invalidation_observed)
         {
-            return Err(BrowserError::InvalidCoordinates {
-                reason: crate::coordinate::InvalidCoordinatesReason::ConversionFailure,
-            });
+            return Err(BrowserError::PageKeptChanging);
         }
         let bytes = observation.image_b64.len();
         let bound_bytes = max_bytes.unwrap_or(MAX_ENCODED_IMAGE_BYTES);

@@ -245,6 +245,9 @@ pub enum BrowserError {
         attempted_origin: String,
         required: crate::authorization::Severity,
     },
+    /// The page's visible area changed during a picture, or embedded frames appeared
+    /// during the last one and nobody knows what they showed, so no picture is used.
+    PageKeptChanging,
     /// The conversation holds grants, but no ceiling reaches the severity this
     /// action needs.
     AuthorizationSeverityInsufficient {
@@ -342,7 +345,7 @@ impl BrowserError {
             Self::NavigationPolicyRejected { .. } => "navigation_policy_rejected",
             Self::NavigationFailed { .. } => "navigation_failed",
             Self::PageNavigatedDuringRead { .. } => "page_navigated_during_read",
-            Self::NotSettled { .. } => "not_settled",
+            Self::NotSettled { .. } | Self::PageKeptChanging => "not_settled",
             Self::NavigateNotReady { .. } => "navigate_not_ready",
             Self::TypeNotReady(..) => "type_not_ready",
             Self::CommandTimeout { .. } => "command_timeout",
@@ -461,6 +464,7 @@ impl BrowserError {
             Self::NotSettled { .. } => {
                 "take a snapshot to re-observe the page before depending on its current state"
             }
+            Self::PageKeptChanging => "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.",
             Self::BrowserCrashed => {
                 "The browser crashed. Call launch to start a new one, then navigate to the page again. If it crashes again on the same page, tell the person."
             }
@@ -629,7 +633,9 @@ impl BrowserError {
                 json!({"reason_code":"no_session","reason":"no browser session is open"})
             }
             Self::BrowserLaunchPending => json!({"reason_code":"browser_launch_pending"}),
-            Self::HumanInControl { .. } | Self::SessionStateUnavailable => return None,
+            Self::HumanInControl { .. }
+            | Self::SessionStateUnavailable
+            | Self::PageKeptChanging => return None,
             Self::ClassificationUnavailable(reason) => {
                 json!({"classification_unavailable":reason.reason_code(), "classification_unavailable_facts":reason.facts()})
             }
@@ -5536,6 +5542,7 @@ fn journal_outcome(error: &BrowserError) -> Outcome {
         | BrowserError::OutsideViewportAfterScroll { .. }
         | BrowserError::PointOutsideViewport { .. }
         | BrowserError::InvalidCoordinates { .. }
+        | BrowserError::PageKeptChanging
         | BrowserError::ImageTooLarge { .. } => Outcome::InvalidRequest,
         BrowserError::NoSession
         | BrowserError::BrowserLaunchPending
@@ -6977,6 +6984,12 @@ mod tests {
                 "take a snapshot to re-observe the page before depending on its current state",
             ),
             (
+                "page_kept_changing",
+                BrowserError::PageKeptChanging,
+                "not_settled",
+                "The page kept changing while its picture was taken, so there is no picture. Wait a moment and take the screenshot again, or take a snapshot to read the page.",
+            ),
+            (
                 "browser_crashed",
                 BrowserError::BrowserCrashed,
                 "browser_crashed",
@@ -7153,6 +7166,7 @@ mod tests {
             BrowserError::NavigationFailed { .. } => "NavigationFailed",
             BrowserError::PageNavigatedDuringRead { .. } => "PageNavigatedDuringRead",
             BrowserError::NotSettled { .. } => "NotSettled",
+            BrowserError::PageKeptChanging => "PageKeptChanging",
             BrowserError::NavigateNotReady { .. } => "NavigateNotReady",
             BrowserError::TypeNotReady(..) => "TypeNotReady",
             BrowserError::CommandTimeout { .. } => "CommandTimeout",
@@ -7165,7 +7179,7 @@ mod tests {
         }
     }
 
-    const BROWSER_ERROR_VARIANTS: usize = 35;
+    const BROWSER_ERROR_VARIANTS: usize = 36;
 
     /// A sample of every `BrowserError` variant, with one more sample for
     /// each case `remedy` words differently (a reason code, a sent flag, a
@@ -7282,6 +7296,7 @@ mod tests {
                 inflight_count: 1,
                 deadline_ms: 1_000,
             },
+            BrowserError::PageKeptChanging,
             BrowserError::NavigateNotReady {
                 reason_code: "page_enable",
                 navigation_sent: false,

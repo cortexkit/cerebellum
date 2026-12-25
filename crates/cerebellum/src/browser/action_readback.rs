@@ -176,3 +176,15 @@ pub(super) fn requested_settle(args: &Map<String, Value>) -> Result<bool, Browse
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_that_did_not_settle_is_no_action_that_was_sent() {
+        let reply = json!({"outcome": "not_settled"});
+        assert!(may_have_been_sent(BrowserCapability::Click, &reply));
+        assert!(!may_have_been_sent(BrowserCapability::Screenshot, &reply));
+    }
+}

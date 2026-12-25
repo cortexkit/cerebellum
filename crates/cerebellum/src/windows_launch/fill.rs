@@ -539,8 +539,8 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
 /// page allows storing, uses nothing that rules this out, and the tab goes to another page
 /// of its site and back within seconds. The page has the loader it had before, and that is
 /// how it is recognized. If Chrome loaded the page anew instead, it would get a new loader
-/// and reading it would be allowed, and this test fails to say so. Its fields needn't be
-/// empty then, because Chrome can put back what they held; the next test looks at that.
+/// and reading it would be allowed, and this test fails to say so. Its password would be
+/// empty then, as the next test shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
@@ -645,8 +645,10 @@ async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
 }
 
 /// Going back to a page that Chrome kept no copy of loads it anew, with a new loader, so
-/// nothing recognizes it as the filled one and it can be read. Chrome can then put back
-/// what its fields held. This says for which fields it does.
+/// nothing recognizes it as the filled one and it can be read. That is safe because Chrome
+/// puts back the user name then, but not the password. A real Chrome on Windows did so in
+/// December 2026 with all four pages below, also with a password that the page showed as
+/// plain text when the tab left it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloaded_page() {
@@ -736,14 +738,13 @@ async fn windows_browser_headful_fill_login_fields_after_going_back_to_a_reloade
         seen.push(format!("{page}: {shown}"));
     }
     let user = USERNAME.len();
-    let password = PASSWORD.len();
     assert_eq!(
         seen,
         [
             format!("password: anew, username {user} characters, password empty"),
             format!("unstored: anew, username {user} characters, password empty"),
             format!("shown: anew, username {user} characters, password empty"),
-            format!("plain-text: anew, username {user} characters, password {password} characters"),
+            format!("plain-text: anew, username {user} characters, password empty"),
         ]
     );
     let closed = call(
