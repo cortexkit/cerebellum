@@ -116,7 +116,7 @@ async fn whatever_removes_the_signed_permission_ends_its_30_minutes() {
         let now = desk.clock_now();
         match route {
             HereOnly => {
-                let this = |row: &SharedRow| row.record().grant_id == grant_id;
+                let this = |holder: &GrantHolder, _: &GrantSubject| *holder == fonso();
                 let removed = desk.grants.remove_shared_here(this).await.unwrap();
                 assert_eq!(removed.count, 1);
             }
