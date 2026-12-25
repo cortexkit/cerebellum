@@ -134,10 +134,10 @@ impl Tasks {
         let mut state = self.state.lock().unwrap();
         if state.stopped {
             drop(state);
-            let mut reply = resume.frame;
-            reply.header.ty = FrameType::Response;
-            reply.body =
-                serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
+            let reply = reply_to(
+                resume.frame,
+                &json!({"outcome":"not_started","reason":"cancelled"}),
+            );
             let _ = planes.calls.finish_browser_request(
                 &key.0,
                 &key.1,
@@ -196,10 +196,10 @@ impl Tasks {
         let run = planes
             .run_calls
             .register(&resume.facts, &key.1, Some(cancel.clone()));
-        let mut fallback = resume.frame.clone();
-        fallback.header.ty = FrameType::Response;
-        fallback.body =
-            serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
+        let fallback = reply_to(
+            resume.frame.clone(),
+            &json!({"outcome":"not_started","reason":"cancelled"}),
+        );
         let settlement = SettlementGuard {
             calls: Arc::clone(&planes.calls),
             key: key.clone(),
@@ -227,8 +227,10 @@ impl Tasks {
                 if let Some(job) = registry.state.lock().unwrap().jobs.get_mut(&key) {
                     job.active = true;
                 }
-                settlement.fallback.as_mut().unwrap().body =
-                    serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
+                settlement.fallback = settlement
+                    .fallback
+                    .take()
+                    .map(|frame| reply_to(frame, &json!({"outcome":"outcome_unknown"})));
                 let reply = execute(&planes, &key.1, resume, &cancel).await;
                 let _ = planes.calls.finish_browser_request(
                     &key.0,
@@ -318,6 +320,13 @@ impl Tasks {
     }
 }
 
+/// The reply with this body to the request in `frame`.
+fn reply_to(mut frame: Frame, body: &Value) -> Frame {
+    frame.header.ty = FrameType::Response;
+    crate::egress::replace_body(&mut frame, serde_json::to_vec(body).unwrap());
+    frame
+}
+
 struct CancelRequest {
     planes: Planes,
     address: (u16, u32, u64),
@@ -337,9 +346,10 @@ async fn execute(
     cancel: &CancelHandle,
 ) -> (Frame, CallDispatchEvidence, Release) {
     if !still_live(planes, &resume) {
-        let mut reply = resume.frame;
-        reply.header.ty = FrameType::Response;
-        reply.body=serde_json::to_vec(&json!({"outcome":"not_started","detail":{"consent":"approved","ask_id":resume.ask_id},"remedy":"Approved; call again to run it."})).unwrap();
+        let reply = reply_to(
+            resume.frame,
+            &json!({"outcome":"not_started","detail":{"consent":"approved","ask_id":resume.ask_id},"remedy":"Approved; call again to run it."}),
+        );
         return (
             reply,
             CallDispatchEvidence::default(),
@@ -347,10 +357,10 @@ async fn execute(
         );
     }
     if cancel.is_cancelled() {
-        let mut reply = resume.frame;
-        reply.header.ty = FrameType::Response;
-        reply.body =
-            serde_json::to_vec(&json!({"outcome":"not_started","reason":"cancelled"})).unwrap();
+        let reply = reply_to(
+            resume.frame,
+            &json!({"outcome":"not_started","reason":"cancelled"}),
+        );
         return (
             reply,
             CallDispatchEvidence::default(),
@@ -411,12 +421,7 @@ async fn execute(
         Some(FrameType::Response) => context.reply_release.release(),
         _ => Release::StaticRefusal,
     };
-    let reply = terminal.unwrap_or_else(|| {
-        let mut reply = resume.frame;
-        reply.header.ty = FrameType::Response;
-        let body = serde_json::to_vec(&json!({"outcome":"outcome_unknown"})).unwrap();
-        crate::egress::replace_body(&mut reply, body);
-        reply
-    });
+    let reply =
+        terminal.unwrap_or_else(|| reply_to(resume.frame, &json!({"outcome":"outcome_unknown"})));
     (reply, evidence, release)
 }
