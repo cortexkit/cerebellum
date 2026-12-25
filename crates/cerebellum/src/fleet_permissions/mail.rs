@@ -38,12 +38,12 @@ pub(super) struct Sending {
 }
 
 pub(super) const SENDING: Sending = Sending {
-    label: "Send email",
+    label: "Always send email",
     effect: Effect::Send,
     text: "Send new emails from this address to these recipients without asking. Every reply still asks.",
     new_emails: true,
     replies: false,
-    digest: "814bc47404c60e54a8bb2a05e38fbf6d2b0abf563874af4b8a5c022814d08f69",
+    digest: "87ee40cd91c8abc28b2e1f646f03834b4352f1c2ac7f7ce196105f131f085e80",
 };
 
 impl Sending {

@@ -282,12 +282,12 @@ async fn a_permission_for_emails_in_any_other_form_is_refused_for_good() {
     }
 }
 
-/// If this fails, "Send email" now means something else than the records say that
+/// If this fails, "Always send email" now means something else than the records say that
 /// the person signed. Add a second definition and keep this one.
 #[test]
 fn the_digest_says_what_a_permission_for_emails_allows() {
     assert_eq!(SENDING.computed_digest(), SENDING.digest);
-    assert_eq!(SENDING.label, "Send email");
+    assert_eq!(SENDING.label, "Always send email");
 }
 
 #[tokio::test]

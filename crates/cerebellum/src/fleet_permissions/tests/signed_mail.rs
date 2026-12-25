@@ -39,7 +39,7 @@ pub(crate) fn sending(agent: &str, sender: &str, to: &str) -> RowInput {
         actions: vec![Action {
             id: "send".into(),
             definition_digest: SENDING.digest.into(),
-            label: "Send email".into(),
+            label: SENDING.label.into(),
             effect: cingulate_grant::Effect::Send,
         }],
         groups: Vec::new(),
