@@ -538,8 +538,9 @@ async fn windows_browser_headful_fill_login_fills_fields_outside_any_form() {
 /// with what its fields held, instead of loading it. It is expected to do so here: the
 /// page allows storing, uses nothing that rules this out, and the tab goes to another page
 /// of its site and back within seconds. The page has the loader it had before, and that is
-/// how it is recognized. If Chrome loaded the page anew instead, its fields would be empty
-/// and reading it would be allowed, and this test fails to say so.
+/// how it is recognized. If Chrome loaded the page anew instead, it would get a new loader
+/// and reading it would be allowed, and this test fails to say so. Its fields needn't be
+/// empty then, because Chrome can put back what they held; the next test looks at that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires native Chrome and the hosted Windows HTTPS fixture"]
 async fn windows_browser_headful_fill_login_page_that_comes_back_is_not_read() {
