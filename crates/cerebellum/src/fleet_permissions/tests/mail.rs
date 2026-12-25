@@ -333,7 +333,7 @@ async fn one_choice_for_several_addresses_counts_for_each_and_is_removed_one_by_
     ids.sort();
     assert_eq!(ids, [0, 1].map(|n| format!("fleet:{}:{n}", id(1))));
     let ada = shared.iter().find(|allow| allow.sender == ADA).unwrap();
-    let removed = desk.grants.remove_shared_mail_here(&ada.id).await.unwrap();
+    let removed = desk.grants.remove_shared_row(&ada.id).await.unwrap();
     assert_eq!(removed.count, 1);
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     let from = verdict(&desk, scope(CEDAR, senders[1], &to), true).await;
@@ -624,7 +624,7 @@ async fn a_step_that_cant_be_saved_changes_neither_websites_nor_mail() {
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     }
     let id = format!("fleet:{}:0", id(2));
-    assert!(desk.grants.remove_shared_mail_here(&id).await.is_err());
+    assert!(desk.grants.remove_shared_row(&id).await.is_err());
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     unblock();
     desk.deliver(&boss).await.unwrap();

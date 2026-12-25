@@ -38,6 +38,11 @@
 //! mark or the email rules say that there was one. Then no email leaves until the key
 //! book was read.
 //!
+//! **A removal is never answered with "not found" while the state holds a permission that
+//! can count,** also when no list shows it. One that this computer can't write now,
+//! because it isn't in the group of the permission, is kept as a wish in the file and
+//! carried out in the first step after it's back.
+//!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
 //! each email asks. Websites have no shared "Don't allow", so there only the shared
@@ -88,7 +93,7 @@ use cortexkit_fleet_guard::{
     Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
 };
 
-use crate::agent_grants::shared_rows::SharedRow;
+use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
 use crate::email_rules::shared::{Publisher, Shared, SharedRules};
@@ -98,7 +103,7 @@ use approvals::Approvals;
 use carrier::Carrier;
 use health::Trouble;
 use rules::Known;
-use store::{Computer, Place, RequestedRemoval, Saved};
+use store::{Computer, Place, RequestedRemoval, Saved, WishedRemoval};
 
 /// The signed records of this computer. The default keeps them in memory only,
 /// for tests and probes that must not touch the person's data.
@@ -386,6 +391,8 @@ struct Work<'a> {
     /// Removals on all computers that were asked for before, and new ones.
     earlier_requests: Vec<RequestedRemoval>,
     requested: Vec<RequestedRemoval>,
+    /// Removals that wait until this computer is back in the group of the permission.
+    wishes: Vec<WishedRemoval>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -528,12 +535,6 @@ impl Work<'_> {
         ids
     }
 
-    /// Whether this row still allows something, or would without the pause.
-    fn has_row(&self, row_key: &str) -> bool {
-        let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
-        rows.any(|row| row.row_key == row_key)
-    }
-
     /// These calls mean nothing on a computer that is in no group.
     fn in_a_group(&self) -> Result<(), Refusal> {
         match self.env.fleet_id {
@@ -630,6 +631,7 @@ impl AgentGrants {
             answers: Vec::new(),
             earlier_requests: before.requested_removals.clone(),
             requested: Vec::new(),
+            wishes: before.wished_removals.clone(),
             random_failed: &failed,
         };
         if records.group_changed && !moved {
@@ -640,15 +642,23 @@ impl AgentGrants {
         } else if moved || records.look_again {
             work.recheck();
         }
+        work.carry_out_wishes();
         let before_run = (
             work.state.clone(),
             work.in_effect.clone(),
             work.answers.clone(),
+            work.requested.clone(),
+            work.wishes.clone(),
         );
         let reply = run(&mut work);
         if reply.is_err() {
-            (work.state, work.in_effect, work.answers) = before_run;
-            work.requested.clear();
+            (
+                work.state,
+                work.in_effect,
+                work.answers,
+                work.requested,
+                work.wishes,
+            ) = before_run;
         }
         if failed.get() {
             return Err(Problem::NotSaved);
@@ -677,8 +687,17 @@ impl AgentGrants {
         work: Work<'_>,
     ) -> Result<Vec<String>, Problem> {
         let paused = work.guard.paused(&work.state, &work.env);
+        // What the person was told is removed never counts, also while the removal can't be
+        // written.
+        let withheld = |record: &RecordOf| {
+            let mut wishes = work.wishes.iter();
+            wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
+        };
         let published = work.in_effect.as_ref().map(|in_effect| {
-            let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
+            let (mut websites, mut allows) =
+                work.guard.rules().rows(in_effect, self.machine_uuid());
+            websites.retain(|row| !withheld(row.record()));
+            allows.retain(|allow| !withheld(&allow.record));
             let denied_at_ms = |id: &str| work.signed_at_ms(id);
             (
                 websites,
@@ -691,7 +710,9 @@ impl AgentGrants {
                 Tap::NeedsCheck => Tap::NeedsCheck,
                 _ => Tap::Unknown,
             };
-            (tap, work.waiting_for_the_person(self.machine_uuid()))
+            let mut waiting = work.waiting_for_the_person(self.machine_uuid());
+            waiting.retain(|row| !withheld(row.record()));
+            (tap, waiting)
         });
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
@@ -710,6 +731,7 @@ impl AgentGrants {
         let changed = records.saved.is_none()
             || before.state != work.state
             || before.computer != computer
+            || before.wished_removals != work.wishes
             || !work.requested.is_empty();
         if changed {
             let mut next = before;
@@ -719,6 +741,7 @@ impl AgentGrants {
                 next.in_effect = serde_json::to_value(in_effect).map_err(|_| Problem::NotSaved)?;
             }
             next.requested_removals.extend(work.requested);
+            next.wished_removals = work.wishes;
             next.forget_old_requests(self.now_ms());
             if let Some(place) = &records.place {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;

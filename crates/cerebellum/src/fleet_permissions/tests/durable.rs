@@ -212,11 +212,7 @@ async fn a_save_that_fails_changes_nothing_and_promises_nothing() {
     // permission is still there and tries again.
     let unblock = block(&desk.file());
     let id = desk.grants.shared_rows()[0].id().to_owned();
-    assert!(desk
-        .grants
-        .remove_shared_here(|row| row.id() == id)
-        .await
-        .is_err());
+    assert!(desk.grants.remove_shared_row(&id).await.is_err());
     assert!(desk.deliver(&removal(20, 1)).await.is_err());
     assert!(desk.allows(SITE, COMPOSE));
     unblock();

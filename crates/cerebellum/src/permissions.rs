@@ -603,19 +603,9 @@ pub(crate) async fn revoke(
             Problem::SendOutstanding => StoreError::HandoffOutstanding,
             problem => StoreError::Shared(problem),
         };
-        let website = store
-            .remove_shared_here(|row| row.id() == id)
-            .await
-            .map_err(unconfirmed)?;
-        if website.count != 0 {
-            return Ok((RevokeOutcome::Revoked, website.stopping));
-        }
-        let mail = store
-            .remove_shared_mail_here(id)
-            .await
-            .map_err(unconfirmed)?;
-        if mail.count != 0 {
-            return Ok((RevokeOutcome::Revoked, false));
+        let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
+        if removed.count != 0 {
+            return Ok((RevokeOutcome::Revoked, removed.stopping));
         }
         let absent = planes.management.email_rules.shared_absent(id).await;
         let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;

@@ -12,6 +12,7 @@ mod records;
 mod removal;
 pub(crate) mod signed_mail;
 mod taps;
+mod unlisted;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
