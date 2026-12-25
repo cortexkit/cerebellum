@@ -35,7 +35,8 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         crate::agent_grants::APP_APPROVAL_EXCEPTIONS_FORMAT,
         crate::ability_grants::ABILITY_GRANTS_FORMAT,
         crate::email_rules::FORMAT,
-        // These two raise no floor: an older build can do without the files.
+        // These two raise no floor: an older build can do without the files. What it
+        // would do wrong without the second one, the version of the email rules stops.
         crate::deleted_fonso::ENDED_FORMAT,
         crate::fleet_permissions::FORMAT,
         crate::mail_leftovers::FORMAT,
@@ -235,6 +236,16 @@ mod tests {
         let pin = std::fs::read(release_formats_path()).unwrap();
         let pin: BTreeMap<String, u64> = serde_json::from_slice(&pin).unwrap();
         assert_eq!(pin["ability-grants"], 3);
+    }
+
+    /// Staging must not take a build that reads only version 1 rules once the person
+    /// has given a "Don't allow" for several computers: it would send those emails.
+    #[test]
+    fn the_email_rule_reader_is_listed_at_version_2() {
+        assert!(readable_formats().contains(&DurableFormat::new("email-rules", 2)));
+        let pin = std::fs::read(release_formats_path()).unwrap();
+        let pin: BTreeMap<String, u64> = serde_json::from_slice(&pin).unwrap();
+        assert_eq!(pin["email-rules"], 2);
     }
 
     #[test]

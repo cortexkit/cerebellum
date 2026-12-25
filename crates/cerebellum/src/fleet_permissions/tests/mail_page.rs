@@ -84,7 +84,9 @@ async fn shared_mail_rows_say_which_record_they_are_and_what_they_mean_by_themse
             "scope": "email_send",
             "scope_label": "Send email from ada@work.example to anyone at acme.com",
             "granted_at_ms": permission.issued_at_ms,
-            "stopped_by": row_id(10, 0),
+            // No call says in which project Cedar works, so the third one stops it, too,
+            // and it says the most exactly whom it means.
+            "stopped_by": row_id(11, 0),
             "fleet": {
                 "grant_id": id(1), "record_digest": digest,
                 "row_key": format!("agent:{CEDAR}|connection:apple-mail:{ADA}|email:{ACME}"),
@@ -128,9 +130,9 @@ async fn shared_mail_rows_say_which_record_they_are_and_what_they_mean_by_themse
     let ids: Vec<_> = mine.iter().map(|row| row["id"].clone()).collect();
     assert_eq!(ids, [json!(row_id(1, 0)), json!(row_id(9, 0))]);
     assert_eq!(
-        mine[0].get("stopped_by"),
-        None,
-        "that row isn't in this list"
+        mine[0]["stopped_by"],
+        row_id(11, 0),
+        "also when that row isn't in this list"
     );
     assert!(list(&planes, json!({"agent_id": MARBLE})).await.is_empty());
 }
@@ -144,11 +146,16 @@ async fn a_no_is_listed_only_where_approvals_can_lift_it() {
     ] {
         desk.deliver(&record).await.unwrap();
     }
-    let rows = list(&page(&desk, false), json!({})).await;
+    // Otherwise the permission says that it's stopped, and the list that a row is missing.
+    let (_, listed) = ask(&page(&desk, false), LIST, json!({})).await;
+    let rows = listed["grants"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["id"], row_id(1, 0));
-    assert_eq!(rows[0].get("stopped_by"), None);
-    assert_eq!(list(&page(&desk, true), json!({})).await.len(), 2);
+    assert_eq!(rows[0]["stopped_by"], row_id(9, 0));
+    assert_eq!(listed["incomplete"], true);
+    let (_, listed) = ask(&page(&desk, true), LIST, json!({})).await;
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 2);
+    assert_eq!(listed.get("incomplete"), None);
 }
 
 /// A row must be true on this computer. `ck health` names what isn't applied here.
@@ -191,7 +198,8 @@ async fn a_permission_that_a_no_covers_completely_names_it() {
             None,
         ),
         (ACME, vec![no(9, one(MARBLE), Some(ACME))], None),
-        (ACME, vec![no(9, project, Some(ACME))], None),
+        // It may mean the project that Cedar works in, so it refuses the email.
+        (ACME, vec![no(9, project, Some(ACME))], Some(9)),
         (
             ACME,
             vec![no(9, every(), Some("domain:mail.acme.com"))],

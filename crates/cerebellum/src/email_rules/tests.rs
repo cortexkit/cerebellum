@@ -302,7 +302,7 @@ async fn unreadable_and_newer_rows_never_count_as_an_empty_store() {
     let disk = Disk::new();
     let store = disk.open();
     let row = add(&store, &RecipientScope::Anyone {}, Effect::Block).await;
-    for bad in [br#"{"version":2,"rules":[]}"#.as_slice(), b"{malformed"] {
+    for bad in [br#"{"version":3,"rules":[]}"#.as_slice(), b"{malformed"] {
         fs::write(&disk.rules, bad).unwrap();
         assert_eq!(store.list(None).await, Err(Error::Unavailable));
         assert_eq!(store.revoke(&row.rule_id).await, Err(Error::Unavailable));

@@ -44,13 +44,29 @@ fn cancel(grant_id: &str, row_key: &str) -> Cancel {
     }
 }
 
+fn length(cancel: &Cancel) -> usize {
+    serde_json::to_vec(cancel).map_or(MAX_CANCEL_BYTES, |json| json.len()) + 1
+}
+
+/// Add as many as still fit into the same record.
+fn fill(record: &mut Vec<Cancel>, more: impl Iterator<Item = Cancel>) {
+    let mut bytes: usize = record.iter().map(length).sum();
+    for cancel in more {
+        bytes += length(&cancel);
+        if record.len() == MAX_CANCELS || bytes > MAX_CANCEL_BYTES {
+            return;
+        }
+        record.push(cancel);
+    }
+}
+
 /// As few removals as these rows fit into. A row's key can be so long that far
 /// fewer than [`MAX_CANCELS`] of them fit into one record.
 fn in_records(cancels: impl Iterator<Item = Cancel>) -> Vec<Vec<Cancel>> {
     let mut records: Vec<Vec<Cancel>> = Vec::new();
     let mut bytes = 0;
     for cancel in cancels {
-        let length = serde_json::to_vec(&cancel).map_or(MAX_CANCEL_BYTES, |json| json.len()) + 1;
+        let length = length(&cancel);
         bytes += length;
         match records.last_mut() {
             Some(last) if last.len() < MAX_CANCELS && bytes <= MAX_CANCEL_BYTES => {
@@ -170,14 +186,20 @@ impl AgentGrants {
     ///
     /// The person removed the row, not one record. Another permission with the
     /// same Fonso and site would keep it, also one that only the other computers
-    /// know or that still waits here for its check. So the removal names two
-    /// things: the reviewed record by its id, which counts whatever the clocks say,
-    /// and the row itself, for every record that was given before the removal. A
-    /// permission given between the person's request and now goes, too. That is the
-    /// safe side.
+    /// know or that still waits here for its check. So the removal names the reviewed
+    /// record by its id, and the row itself, for every record that was given before
+    /// the removal. A permission given between the person's request and now goes, too.
+    /// That is the safe side.
     ///
-    /// Returns whether the reviewed row was still here, and the record, if there
-    /// could be one.
+    /// If this computer's clock was set back, a record that is already here can bear a
+    /// later date than the removal. Naming the row doesn't reach it, so such records
+    /// are named by their ids as well: these reach a record whatever the clocks say.
+    ///
+    /// Returns whether the row was still here, from whichever record, and the removal,
+    /// if there could be one.
+    ///
+    /// `StillCounts` when more records need their ids named than one removal can hold.
+    /// The same request then has to come again, and it gets another removal for the rest.
     ///
     /// `SendOutstanding` when the removal is saved but can't be confirmed yet. The
     /// same request then has to come again, and it gets the same record.
@@ -210,7 +232,7 @@ impl AgentGrants {
             .iter()
             .map(SharedRow::record)
             .chain(allows.iter().map(|row| &row.record))
-            .any(|record| record.grant_id == request.grant_id && record.row_key == request.row_key);
+            .any(|record| record.row_key == request.row_key);
         let now = self.now_ms();
         let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
         let step = self.fleet_step(keys, |work| {
@@ -219,15 +241,20 @@ impl AgentGrants {
                 .iter()
                 .find(|done| done.revoke_id == request.revoke_id)
             {
-                return Ok((
-                    done.removed,
-                    RemovalRecord {
-                        id: done.record_id.clone(),
-                        digest: done.record_digest.clone(),
-                    },
-                ));
+                let record = RemovalRecord {
+                    id: done.record_id.clone(),
+                    digest: done.record_digest.clone(),
+                };
+                return Ok(Some((done.removed, record)));
             }
+            let mut later = work.given_from_now_on(request.row_key);
+            later.retain(|id| id != request.grant_id);
+            let later = later.iter().map(|id| cancel(id, request.row_key));
+            fill(&mut what, later);
             let record = work.remove(what, Scope::Fleet)?;
+            if work.has_row(request.row_key) {
+                return Ok(None);
+            }
             work.requested.push(RequestedRemoval {
                 revoke_id: request.revoke_id.to_owned(),
                 record_id: record.id.clone(),
@@ -235,7 +262,7 @@ impl AgentGrants {
                 removed: listed,
                 at_ms: now,
             });
-            Ok((listed, record))
+            Ok(Some((listed, record)))
         });
         match step.await {
             Ok(done) => {
@@ -243,7 +270,9 @@ impl AgentGrants {
                 if is_about_mail(request.row_key) && !self.withdrawn_sends_ended().await {
                     return Err(Problem::SendOutstanding);
                 }
-                let (removed, record) = done.reply;
+                let Some((removed, record)) = done.reply else {
+                    return Err(Problem::StillCounts);
+                };
                 Ok((removed, Some(record)))
             }
             // No other computer has the permission through this one's group, and

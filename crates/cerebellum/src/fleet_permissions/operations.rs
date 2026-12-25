@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `fleet.record_deliver {container_b64url}` | `{}` once the record is saved and in force, and also for one that can never count here. The answer about the record is reported separately. |
 //! | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`: the records as they came, for a hub that lost them. |
-//! | `fleet.records_caught_up {through, fleet_id}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. |
+//! | `fleet.records_caught_up {through, fleet_id}` | `{}`. Every removal and every "Don't allow" was delivered, so the pause after a restore ends. The reply is the same when the call comes too early and ends no pause, see [`AgentGrants::shared_caught_up`]. |
 //!
 //! Only `reserved:callosum` may call them, on the route that it opens for itself.
 //! A paired phone or app comes over the same principal and isn't admitted here.
@@ -251,6 +251,14 @@ impl AgentGrants {
         Ok(reply)
     }
 
+    /// Connected Devices says that it has delivered everything.
+    ///
+    /// It can't know of a restore before it was asked: by its own books this computer
+    /// has all that it ever delivered. So the call ends the pause only after this
+    /// start's own question for everything was taken over. It also needs the key
+    /// book, because a removal that waits for its check would otherwise not count yet
+    /// when the permissions do. While the pause lasts, the outbox goes on asking, so
+    /// a call that came too early comes again.
     pub(super) async fn shared_caught_up(
         &self,
         through: u64,
@@ -260,8 +268,16 @@ impl AgentGrants {
         // group must end no pause.
         let book = self.fleet.read_book().await;
         let keys = book.as_ref().map_or(Keys::Without, Keys::Read);
+        let asked_about = self.fleet.records().asked_about.clone();
         let step = self.fleet_step(keys, |work| {
             work.in_a_group()?;
+            let asked = asked_about.is_some() && asked_about.as_deref() == work.env.fleet_id;
+            if !asked || work.env.keys.is_none() {
+                return Ok(());
+            }
+            // What was delivered while nobody could read the keys is checked now, in
+            // the same step in which the permissions begin to count again.
+            work.recheck();
             let step = work
                 .guard
                 .records_caught_up(&work.state, through, fleet_id, &work.env)?;

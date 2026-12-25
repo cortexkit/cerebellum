@@ -278,6 +278,36 @@ async fn a_removal_on_the_page_during_the_handover_is_unconfirmed_until_mail_has
     assert_eq!(revoke(&f, &id).await, json!({"outcome": "not_found"}));
 }
 
+/// What a card allowed waits for a removal that isn't finished. Health says what it
+/// really waits for, and stops as soon as this removal has worked, even if the feed
+/// has more to do.
+#[tokio::test]
+async fn health_says_that_a_removal_waits_for_mail_and_only_as_long_as_it_does() {
+    let (fake, paused, release) = pause_before_event(Send);
+    let f = rig_for(&fake, false);
+    let (_phone, id) = allowed(&f).await;
+    let mut outgoing = start_command(&f, "send").await;
+    reached(&paused).await;
+    let drain = &f.planes.management.agent_grants().revoke_drain;
+    drain.begin();
+    let deliver = || crate::grant_revokes::mail_test_feed::deliver(&f.planes, &id);
+    assert!(deliver().await.is_none());
+    let said = drain.health_message().unwrap();
+    assert!(said.contains("still being handed an email"), "{said}");
+    assert!(!said.contains("can't be carried out"), "{said}");
+    release.send(()).unwrap();
+    receive(&mut outgoing).await;
+    tokio::time::timeout(HANG_GUARD, async {
+        while deliver().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(drain.draining(), "there may be more to remove");
+    assert_eq!(drain.health_message(), None);
+}
+
 /// The removal waits for the lock that the send holds from its last check until
 /// Mail's call is registered. So it either stops the email or waits for it.
 #[tokio::test]

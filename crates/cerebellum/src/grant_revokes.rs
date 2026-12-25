@@ -51,9 +51,21 @@ tokio::task_local! {
 /// Ability access is withdrawn separately from Settings, not via permissions.revoke.
 pub(crate) struct FirstDrain {
     state: watch::Sender<DrainState>,
-    /// Why a removal of a shared permission couldn't be carried out. It comes again
-    /// and again, and the drain doesn't end before it.
-    held_by: Mutex<Option<&'static str>>,
+    /// The last removal that couldn't be finished. It comes again and again, and the
+    /// drain doesn't end before it.
+    held_by: Mutex<Option<Unfinished>>,
+}
+
+struct Unfinished {
+    revoke_id: String,
+    why: Why,
+}
+
+enum Why {
+    /// The permission is removed, but Mail still has an email that it let go.
+    EmailOutstanding,
+    /// What happened to a removal of a shared permission.
+    Shared(&'static str),
 }
 
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
@@ -121,17 +133,34 @@ impl FirstDrain {
         *self.held_by() = None;
     }
 
-    fn held_by(&self) -> std::sync::MutexGuard<'_, Option<&'static str>> {
+    fn held_by(&self) -> std::sync::MutexGuard<'_, Option<Unfinished>> {
         self.held_by.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn unfinished(&self, revoke_id: &str, why: Why) {
+        *self.held_by() = Some(Unfinished {
+            revoke_id: revoke_id.to_owned(),
+            why,
+        });
+    }
+
+    /// This removal has worked. What is known about another one stays.
+    fn finished(&self, revoke_id: &str) {
+        self.held_by()
+            .take_if(|unfinished| unfinished.revoke_id == revoke_id);
+    }
+
     /// What `ck health` says while no permission from a card is used, because a
-    /// removal that has to come first can't be carried out.
+    /// removal that has to come first isn't finished.
     pub(crate) fn health_message(&self) -> Option<String> {
-        let why = (*self.held_by()).filter(|_| self.draining())?;
-        Some(format!(
-            "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and can't be carried out. {why}"
-        ))
+        let held_by = self.held_by();
+        let unfinished = held_by.as_ref().filter(|_| self.draining())?;
+        Some(match unfinished.why {
+            Why::EmailOutstanding => "What you allowed on cards doesn't count yet, because Apple Mail is still being handed an email under a permission that you have removed since. This ends by itself once Mail has answered. If it lasts longer than a few minutes, quit Mail and open it again.".to_owned(),
+            Why::Shared(why) => format!(
+                "What you allowed on cards doesn't count yet, because a removal of a permission shared between your computers comes first and isn't finished. {why}"
+            ),
+        })
     }
 
     fn unapplied(&self) {
@@ -338,7 +367,11 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                 Ok((false, record)) => (permissions::RevokeOutcome::NotFound, record),
                 Err(Problem::LiftRequired) => (permissions::RevokeOutcome::CheckRequired, None),
                 Err(problem) => {
-                    *store.revoke_drain.held_by() = Some(problem.message());
+                    let why = match problem {
+                        Problem::SendOutstanding => Why::EmailOutstanding,
+                        problem => Why::Shared(problem.message()),
+                    };
+                    store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(());
                 }
             }
@@ -358,13 +391,20 @@ async fn read_one(reader: &mut dyn Reader, planes: &Planes, gauges: &Gauges) -> 
                     (permissions::RevokeOutcome::CheckRequired, None)
                 }
                 Err(permissions::StoreError::Shared(problem)) => {
-                    *store.revoke_drain.held_by() = Some(problem.message());
+                    let why = Why::Shared(problem.message());
+                    store.revoke_drain.unfinished(&event.revoke_id, why);
+                    return Err(());
+                }
+                Err(permissions::StoreError::HandoffOutstanding) => {
+                    let why = Why::EmailOutstanding;
+                    store.revoke_drain.unfinished(&event.revoke_id, why);
                     return Err(());
                 }
                 Err(_) => return Err(()),
             }
         }
     };
+    store.revoke_drain.finished(&event.revoke_id);
     bounded(reader.confirm(&Confirmation {
         revoke_id: event.revoke_id,
         grant_id: event.grant_id,

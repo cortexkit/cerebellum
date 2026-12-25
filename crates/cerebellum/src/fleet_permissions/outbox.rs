@@ -29,7 +29,8 @@ struct Todo {
     read_keys: bool,
     answers: Vec<Answer>,
     removals: Vec<RecordToSign>,
-    paused: bool,
+    /// The group whose removals may be missing here, so that its permissions pause.
+    paused_in: Option<String>,
     /// When time alone changes something: a record that is dated ahead.
     due_at_ms: Option<u64>,
 }
@@ -133,13 +134,14 @@ impl AgentGrants {
         if !(taken.is_empty() && signed.is_empty()) {
             failed |= self.note_taken_over(&taken, &signed).await.is_err();
         }
-        if todo.paused && self.fleet.may_ask_for_all() {
-            // The answer comes as deliveries and a call of its own.
-            let _ = self.fleet.ask(carrier::RESYNC, json!({})).await;
+        if let Some(group) = todo.paused_in.as_ref() {
+            if self.fleet.may_ask_for_all() {
+                self.fleet.ask_for_all(group).await;
+            }
         }
         if failed {
             Rest::Retry
-        } else if todo.paused {
+        } else if todo.paused_in.is_some() {
             Rest::For(PAUSED_RETRY)
         } else {
             todo.due_at_ms.map_or(Rest::UntilWoken, |due| {
@@ -188,8 +190,15 @@ impl AgentGrants {
                 // This version makes no "Don't allow" of its own.
                 let removals = own.into_iter().filter(|own| own.kind == OwnKind::Removal);
                 todo.removals = removals.collect();
-                todo.paused = paused;
+                if paused {
+                    let saved = records.saved.as_ref();
+                    todo.paused_in = saved.and_then(|saved| saved.computer.fleet_id.clone());
+                }
                 todo.due_at_ms = due_at_ms;
+                // No permission that is taken in has an end, so only a record that is
+                // dated ahead has a time. The library doesn't say of which kind it is.
+                records.dated_ahead = due_at_ms.is_some();
+                self.fleet.show_health(&records);
             }
             Some(todo)
         })
@@ -263,6 +272,15 @@ impl super::Fleet {
             records.asked_for_all = Some(tokio::time::Instant::now());
         }
         may
+    }
+
+    /// Ask Connected Devices to deliver every record again. The answer comes as
+    /// deliveries and a call of its own, and that call counts only if Connected
+    /// Devices has taken this question over.
+    pub(super) async fn ask_for_all(&self, group: &str) {
+        if self.ask(carrier::RESYNC, json!({})).await {
+            self.records().asked_about = Some(group.to_owned());
+        }
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {

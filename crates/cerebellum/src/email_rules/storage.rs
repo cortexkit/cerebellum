@@ -2,15 +2,17 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use cerebellum_core::format_floor::{read_floors, FormatFloor};
+use cerebellum_core::format_floor::{read_floors, DurableFormat, FormatFloor};
 use serde::{Deserialize, Serialize};
 
-use super::{AddError, Effect, Error, Rule, State, FORMAT};
+use super::{AddError, Effect, Error, Rule, State, FIRST_VERSION, FORMAT};
 use crate::private_content::{replace_atomically, sync_directory, ReplaceError};
 
+#[derive(Default)]
 pub(super) enum Storage {
+    #[default]
     Memory,
     Filesystem {
         path: PathBuf,
@@ -21,6 +23,9 @@ pub(super) enum Storage {
         /// although the other may have been stricter. Sends stay refused until
         /// a recovery has rewritten the rules durably and read them back.
         must_rewrite: AtomicBool,
+        /// What the next save writes: the highest version that was found or asked
+        /// for, so the file never goes back to a lower one.
+        version: AtomicU64,
     },
     Unavailable,
 }
@@ -71,6 +76,7 @@ impl Storage {
             path,
             floor,
             must_rewrite: AtomicBool::new(false),
+            version: AtomicU64::new(FIRST_VERSION),
         }
     }
 
@@ -87,7 +93,34 @@ impl Storage {
     }
 
     fn read_rules(&self, path: &Path) -> Result<Option<Vec<Rule>>, Error> {
-        read_document(path).inspect_err(|_| self.require_rewrite())
+        let found = read_document(path).inspect_err(|_| self.require_rewrite())?;
+        let Some(document) = found else {
+            return Ok(None);
+        };
+        if let Self::Filesystem { version, .. } = self {
+            version.fetch_max(document.version, Ordering::AcqRel);
+        }
+        Ok(Some(document.rules))
+    }
+
+    /// Give the file the version that only builds with a "Don't allow" for several
+    /// computers read. It's made if there is none. Later calls change nothing.
+    ///
+    /// A file that can't be read is left alone: no build sends an email then, an
+    /// older one just as little as this one.
+    pub(super) fn keep_older_versions_out(&self, state: &mut State) -> Result<(), Error> {
+        let Self::Filesystem { path, version, .. } = self else {
+            return Ok(());
+        };
+        let Ok((rows, present)) = self.load(state, || true) else {
+            return Ok(());
+        };
+        if read_document(path)?.is_some_and(|saved| saved.version == FORMAT.version) {
+            return Ok(());
+        }
+        version.fetch_max(FORMAT.version, Ordering::AcqRel);
+        self.write(state, rows.clone(), rows, present)
+            .map_err(AddError::ordinary)
     }
 
     /// Recover only while the caller owns the store lock. A stopped edit can
@@ -105,13 +138,21 @@ impl Storage {
             Snapshot::Primary(rows, present) => Ok((rows, present)),
             Snapshot::Pending { rows, armed } => {
                 let Self::Filesystem {
-                    path, must_rewrite, ..
+                    path,
+                    must_rewrite,
+                    version,
+                    ..
                 } = self
                 else {
                     unreachable!("pending rules are only stored on disk");
                 };
                 state.recovery = Some(rows);
-                let rows = restore(path, armed, &mut state.recovery)?;
+                let rows = restore(
+                    path,
+                    version.load(Ordering::Acquire),
+                    armed,
+                    &mut state.recovery,
+                )?;
                 must_rewrite.store(false, Ordering::Release);
                 Ok((rows, true))
             }
@@ -178,29 +219,38 @@ impl Storage {
         rules: Vec<Rule>,
         present: bool,
     ) -> Result<(), AddError> {
-        let (path, floor) = match self {
+        let (path, floor, version) = match self {
             Self::Memory => {
                 state.memory = rules;
                 return Ok(());
             }
             Self::Unavailable => return Err(Error::Unavailable.into()),
-            Self::Filesystem { path, floor, .. } => (path, floor),
+            Self::Filesystem {
+                path,
+                floor,
+                version,
+                ..
+            } => (path, floor, version.load(Ordering::Acquire)),
         };
         crate::permission_files::check(path).map_err(|_| Error::Unavailable)?;
         crate::permission_files::check(&pending_path(path)).map_err(|_| Error::Unavailable)?;
         if !present {
             // Until the empty store is durable, a missing file still means
             // fresh state. After the floor is raised it means data was lost.
-            publish(path, &[], Boundary::Initialize).map_err(|_| Error::Unavailable)?;
+            publish(path, version, &[], Boundary::Initialize).map_err(|_| Error::Unavailable)?;
         }
-        floor.raise(FORMAT).map_err(|_| Error::Unavailable)?;
+        // To the version of this save, not to the highest one that this build reads:
+        // a version 1 file must stay open to older builds.
+        floor
+            .raise(DurableFormat::new(FORMAT.name, version))
+            .map_err(|_| Error::Unavailable)?;
         let pending = pending_path(path);
-        let installed = publish(&pending, &safe, Boundary::Pending);
+        let installed = publish(&pending, version, &safe, Boundary::Pending);
         if matches!(installed, Err(ReplaceError::BeforeRename(_))) {
             return Err(Error::Unavailable.into());
         }
         if installed.is_ok()
-            && publish(path, &rules, Boundary::Final).is_ok()
+            && publish(path, version, &rules, Boundary::Final).is_ok()
             && clear_pending(&pending, Boundary::Cleanup).is_ok()
         {
             return Ok(());
@@ -270,7 +320,7 @@ fn has_file(path: &Path) -> Result<bool, Error> {
     }
 }
 
-fn read_document(path: &Path) -> Result<Option<Vec<Rule>>, Error> {
+fn read_document(path: &Path) -> Result<Option<Document<Vec<Rule>>>, Error> {
     let bytes = match crate::permission_files::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -279,7 +329,7 @@ fn read_document(path: &Path) -> Result<Option<Vec<Rule>>, Error> {
     let document: Document<Vec<Rule>> =
         serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
     let mut ids = HashSet::new();
-    if document.version != FORMAT.version
+    if !(FIRST_VERSION..=FORMAT.version).contains(&document.version)
         || !document
             .rules
             .iter()
@@ -287,11 +337,12 @@ fn read_document(path: &Path) -> Result<Option<Vec<Rule>>, Error> {
     {
         return Err(Error::Unavailable);
     }
-    Ok(Some(document.rules))
+    Ok(Some(document))
 }
 
 fn restore(
     path: &Path,
+    version: u64,
     pending_matches: bool,
     fence: &mut Option<Vec<Rule>>,
 ) -> Result<Vec<Rule>, Error> {
@@ -303,25 +354,27 @@ fn restore(
     let armed = if pending_matches {
         Ok(())
     } else {
-        publish(&pending, safe, Boundary::Rearm)
+        publish(&pending, version, safe, Boundary::Rearm)
     };
-    let restored = publish(path, safe, Boundary::Recovery);
+    let restored = publish(path, version, safe, Boundary::Recovery);
     armed.and(restored).map_err(|_| Error::Unavailable)?;
-    if read_document(path)?.as_deref() != Some(safe) {
+    if read_document(path)?.is_none_or(|saved| saved.rules != safe) {
         return Err(Error::Unavailable);
     }
     clear_pending(&pending, Boundary::RecoveryCleanup).map_err(|_| Error::Unavailable)?;
     Ok(fence.take().expect("restored safe rules"))
 }
 
-fn publish(path: &Path, rules: &[Rule], boundary: Boundary) -> Result<(), ReplaceError> {
+fn publish(
+    path: &Path,
+    version: u64,
+    rules: &[Rule],
+    boundary: Boundary,
+) -> Result<(), ReplaceError> {
     crate::permission_files::check(path).map_err(ReplaceError::BeforeRename)?;
     check_fault(path, boundary, Stage::Before).map_err(ReplaceError::BeforeRename)?;
-    let bytes = serde_json::to_vec_pretty(&Document {
-        version: FORMAT.version,
-        rules,
-    })
-    .map_err(|error| ReplaceError::BeforeRename(error.into()))?;
+    let bytes = serde_json::to_vec_pretty(&Document { version, rules })
+        .map_err(|error| ReplaceError::BeforeRename(error.into()))?;
     replace_atomically(path, &bytes, |_| sync_parent(path, boundary))
 }
 

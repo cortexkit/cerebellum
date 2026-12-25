@@ -67,9 +67,6 @@ async fn a_removal_here_counts_at_once_and_is_handed_over_with_the_same_record()
 async fn a_removal_everywhere_takes_the_earlier_permissions_for_the_site_along() {
     use cortexkit_fleet_guard::cortexkit_fleet_records::Cancel;
     let desk = desk_with(&[1, 2]).await;
-    let mut later = Permission::new(3, vec![site(CEDAR, EXAMPLE, "browse")]);
-    later.issued_at_ms = NOW + 60_000;
-    desk.deliver(&later.sign()).await.unwrap();
     let key = row_key(CEDAR, EXAMPLE);
     let second = id(2);
     let request = || EverywhereRequest {
@@ -84,13 +81,15 @@ async fn a_removal_everywhere_takes_the_earlier_permissions_for_the_site_along()
         .unwrap();
     assert!(removed);
     let record = record.unwrap();
-    let left: Vec<_> = desk
-        .grants
-        .shared_rows()
-        .iter()
-        .map(|row| row.record().grant_id.clone())
-        .collect();
-    assert_eq!(left, [id(3)], "one that was given after the removal stays");
+    assert!(ids(&desk).is_empty());
+    let mut later = Permission::new(3, vec![site(CEDAR, EXAMPLE, "browse")]);
+    later.issued_at_ms = NOW + 60_000;
+    desk.deliver(&later.sign()).await.unwrap();
+    assert_eq!(
+        ids(&desk),
+        [id(3)],
+        "one that was given after the removal stays"
+    );
 
     // The same request again, also after it was handed over, gets the same record.
     desk.grants.clear_fleet_outbox(false).await;
@@ -446,6 +445,72 @@ async fn a_removal_without_room_says_that_the_permission_still_counts() {
     assert_eq!(reply["reason"], "state_full");
     assert!(reply["remedy"].as_str().unwrap().contains("still counts"));
     assert!(desk.allows(SITE, COMPOSE));
-    let health = desk.grants.fleet.health_message().unwrap();
-    assert!(health.contains("frees no room"), "{health}");
+    let health = desk.health();
+    assert_eq!(health.len(), 1, "{health:?}");
+    assert!(health[0].contains("frees no room"), "{health:?}");
+}
+
+/// The clock of this computer was set back, so a record that is already here is dated
+/// after the removal. The person sees one permission and removes it.
+#[tokio::test]
+async fn a_removal_everywhere_reaches_known_records_whatever_the_clock_says() {
+    let here = Desk::ready().await;
+    let there = Desk::elsewhere().await;
+    let new_phone = SigningKey::from_slice(&[8; 32]).unwrap();
+    let browse = |number| Permission::new(number, vec![site(CEDAR, EXAMPLE, "browse")]);
+    for record in [
+        browse(1).sign(),
+        browse(2).sign(),
+        Permission::new(3, vec![site(CEDAR, "domain:example.org", "browse")]).sign(),
+        // Nobody knows its phone yet, but it can count later.
+        browse(4).sign_with(&new_phone),
+    ] {
+        for desk in [&here, &there] {
+            desk.deliver(&record).await.unwrap();
+        }
+    }
+    here.clock.set_ms_for_test(NOW - DAY);
+    let (removed, record) = here.remove_everywhere(1, &row_key(CEDAR, EXAMPLE)).await;
+    assert!(removed);
+    let sent = here.devices.calls_of(carrier::SIGN_REMOVAL).pop().unwrap();
+    let cancels = sent["record"]["cancels"].as_array().unwrap();
+    let named = |number| {
+        cancels
+            .iter()
+            .any(|cancel| cancel["grant_id"] == id(number))
+    };
+    assert!([1, 2, 4].into_iter().all(named), "{cancels:?}");
+    assert!(!named(3));
+    there.deliver(&record).await.unwrap();
+    for desk in [&here, &there] {
+        assert!(!desk.allows(SITE, COMPOSE));
+        assert_eq!(ids(desk), [id(3)]);
+    }
+}
+
+/// One removal names 64 things at most. Until the rest is gone, too, nobody is told
+/// that the permission is removed.
+#[tokio::test]
+async fn a_removal_everywhere_isnt_confirmed_while_the_permission_still_counts() {
+    let desk = desk_with(&(1..=70).collect::<Vec<_>>()).await;
+    desk.clock.set_ms_for_test(NOW - DAY);
+    let (first, key) = (id(1), row_key(CEDAR, EXAMPLE));
+    let request = || EverywhereRequest {
+        revoke_id: "rvk_1",
+        grant_id: &first,
+        row_key: &key,
+    };
+    let problem = desk.grants.remove_shared_everywhere(request()).await;
+    let problem = problem.unwrap_err();
+    assert!(matches!(problem, Problem::StillCounts), "{problem:?}");
+    assert!(problem.message().contains("still counts"));
+    assert!(desk.allows(SITE, COMPOSE));
+    // The same request comes again.
+    let done = desk.grants.remove_shared_everywhere(request()).await;
+    let (removed, record) = done.unwrap();
+    assert!(removed);
+    assert!(!desk.allows(SITE, COMPOSE));
+    assert!(ids(&desk).is_empty());
+    let again = desk.grants.remove_shared_everywhere(request()).await;
+    assert_eq!(again.unwrap(), (true, record));
 }

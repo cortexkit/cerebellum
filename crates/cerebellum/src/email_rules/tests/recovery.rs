@@ -371,7 +371,7 @@ async fn invalid_pending_is_not_absence_and_is_never_overwritten() {
     let pending = disk.pending();
     for data in [
         b"{broken".as_slice(),
-        br#"{"version":2,"rules":[]}"#,
+        br#"{"version":3,"rules":[]}"#,
         &invalid,
     ] {
         fs::write(&pending, data).unwrap();

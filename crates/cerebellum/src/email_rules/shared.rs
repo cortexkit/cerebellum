@@ -21,6 +21,7 @@ use cortexkit_fleet_guard::{DenyInForce, InEffect};
 use tokio::sync::{Mutex, MutexGuard};
 
 use super::matching::{SendHandoff, SendScope};
+use super::storage::Storage;
 use super::{settle, Effect, Error, RecipientScope, Removal, State, Store};
 use crate::agent_grants::shared_rows::{row_id, RecordOf};
 use crate::mail_handoffs::{Drain, Registry};
@@ -81,13 +82,20 @@ pub(crate) struct SharedDeny {
     pub(crate) id: String,
     pub(crate) deny_id: String,
     pub(crate) record_digest: String,
-    pub(crate) denied_at_ms: u64,
+    /// `None` for one that has no signed form yet. It counts, but nobody can lift
+    /// it, so it isn't listed.
+    pub(crate) denied_at_ms: Option<u64>,
     /// A refusal with this row alone.
     alone: DenyPayload,
 }
 
 impl SharedDeny {
-    fn new(deny: &DenyInForce, index: usize, row: &DenyRow, denied_at_ms: u64) -> Option<Self> {
+    fn new(
+        deny: &DenyInForce,
+        index: usize,
+        row: &DenyRow,
+        denied_at_ms: Option<u64>,
+    ) -> Option<Self> {
         let alone = DenyPayload::encode(DenyInput {
             deny_id: deny.id.clone(),
             issuer: deny.payload.issuer().to_owned(),
@@ -136,7 +144,7 @@ impl SharedDeny {
             .filter(|resource| resource.kind == ResourceKind::Email)
     }
 
-    /// Whether nothing at all is left of what an Allow for these recipients allows
+    /// Whether every email that an Allow for these recipients covers is refused for
     /// this agent.
     fn stops(&self, agent: &str, allowed: &RecipientScope) -> bool {
         let key = self.email().map(|resource| resource.key.as_str());
@@ -152,9 +160,9 @@ impl SharedDeny {
             }
             _ => return false,
         };
-        // "Can't tell" refuses a send, but it stops no permission completely: a
-        // refusal for one project leaves the others.
-        with_request(agent, &recipient, |request| covers(&self.alone, request)) == Covers::Yes
+        // "Can't tell" refuses an email, so it counts here as well: no call says in
+        // which project its agent works, and a refusal for one stops all of them.
+        with_request(agent, &recipient, |request| covers(&self.alone, request)) != Covers::No
     }
 
     /// The one that says the most exactly what is refused comes last.
@@ -205,7 +213,11 @@ pub(crate) struct Shared {
     allows: Vec<SharedAllow>,
     /// Holds only the denies, for the library's own question about them.
     denies: InEffect,
-    listed_denies: Vec<SharedDeny>,
+    /// The same denies, row by row.
+    deny_rows: Vec<SharedDeny>,
+    /// A "Don't allow" may be missing. Whoever would let an email go without a card
+    /// can't know whether the person has refused it since, so every email asks.
+    paused: bool,
     /// There are records that nobody could read yet, and a "Don't allow" may be
     /// among them. No email leaves then. The text is what the Fonso is told: why, and
     /// what helps.
@@ -213,26 +225,25 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// `denied_at_ms` gives the time of a "Don't allow". One without a signed
-    /// record has none: it counts, but nobody can lift it yet, so it isn't listed.
+    /// `denied_at_ms` gives the time of a "Don't allow", if it has a signed record.
     pub(crate) fn new(
         allows: Vec<SharedAllow>,
         in_force: &InEffect,
         denied_at_ms: impl Fn(&str) -> Option<u64>,
+        paused: bool,
     ) -> Self {
         let mut denies = InEffect::default();
         denies.denies.clone_from(&in_force.denies);
-        let listed = |deny: &DenyInForce| {
-            let at_ms = denied_at_ms(&deny.id)?;
+        let rows = |deny: &DenyInForce| {
+            let at_ms = denied_at_ms(&deny.id);
             let rows = deny.payload.rows().iter().enumerate();
-            Some(
-                rows.filter(|(_, row)| enforced(row))
-                    .filter_map(|(index, row)| SharedDeny::new(deny, index, row, at_ms))
-                    .collect::<Vec<_>>(),
-            )
+            rows.filter(|(_, row)| enforced(row))
+                .filter_map(|(index, row)| SharedDeny::new(deny, index, row, at_ms))
+                .collect::<Vec<_>>()
         };
         Self {
-            listed_denies: denies.denies.iter().filter_map(listed).flatten().collect(),
+            deny_rows: denies.denies.iter().flat_map(rows).collect(),
+            paused,
             allows,
             denies,
             unavailable: None,
@@ -241,6 +252,10 @@ impl Shared {
 
     pub(super) fn unavailable(&self) -> Option<&'static str> {
         self.unavailable
+    }
+
+    pub(super) fn paused(&self) -> bool {
+        self.paused
     }
 
     /// Whether a "Don't allow" stands against an email of this agent to one of
@@ -273,11 +288,14 @@ impl Shared {
     }
 }
 
-/// What the Permissions page shows.
+/// What the Permissions page is made from.
 #[derive(Clone, Default)]
 pub(crate) struct Listed {
     pub(crate) allows: Vec<SharedAllow>,
+    /// Every one that is in force here, also one that the page can't show.
     pub(crate) denies: Vec<SharedDeny>,
+    /// No permission to send emails counts now, not even one of this computer.
+    pub(crate) paused: bool,
 }
 
 impl Listed {
@@ -295,6 +313,7 @@ impl Listed {
 /// The rule store as the signed records see it.
 #[derive(Clone, Default)]
 pub(crate) struct SharedRules {
+    storage: Arc<Storage>,
     state: Arc<Mutex<State>>,
     handoffs: Arc<Registry>,
     leftovers: Arc<Leftovers>,
@@ -330,7 +349,8 @@ impl SharedRules {
         allows.retain(|allow| !state.ended.contains(&allow.agent_id));
         Listed {
             allows,
-            denies: state.shared.listed_denies.clone(),
+            denies: state.shared.deny_rows.clone(),
+            paused: state.shared.paused,
         }
     }
 
@@ -358,6 +378,11 @@ impl Publisher<'_> {
     /// Let no email leave until the records could be read.
     pub(crate) fn hold_back(&mut self, why: &'static str) {
         self.state.shared.unavailable = Some(why);
+    }
+
+    /// See [`Storage::keep_older_versions_out`].
+    pub(crate) fn keep_older_versions_out(&mut self) -> Result<(), Error> {
+        self.rules.storage.keep_older_versions_out(&mut self.state)
     }
 
     /// Put `next` in force in place of everything before. Call it only after the
@@ -400,6 +425,7 @@ impl Store {
     /// The part of this store that the signed records are published to.
     pub(crate) fn shared_rules(&self) -> SharedRules {
         SharedRules {
+            storage: Arc::clone(&self.storage),
             state: Arc::clone(&self.state),
             handoffs: Arc::clone(&self.handoffs),
             leftovers: Arc::clone(&self.leftovers),
