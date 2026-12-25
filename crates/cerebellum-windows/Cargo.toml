@@ -56,7 +56,7 @@ required-features = ["desk-probe"]
 # Windows bindings are needed only where their APIs exist. On every other host
 # this crate compiles to an empty library, so the workspace stays portable.
 [build-dependencies]
-cortexkit-windows-program-info = "=0.1.0"
+cortexkit-windows-program-info = "=0.1.1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 serde_json = { workspace = true }
