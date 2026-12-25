@@ -551,6 +551,25 @@ async fn health_says_that_permissions_from_cards_wait_and_why() {
     }
 }
 
+/// The queue brings it again until it works, but nobody here would hear why the
+/// permission still counts.
+#[tokio::test]
+async fn health_says_when_a_removal_from_the_queue_couldnt_be_saved() {
+    use crate::grant_revokes::tests::{comes_again, confirmed};
+    let desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let planes = planes(&desk);
+    let row = format!("fleet:{}:0", id(1));
+    let unblock = super::durable::block(&desk.file());
+    comes_again(&planes, &row, None).await;
+    let said = health(&planes);
+    assert!(said.contains(crate::fleet_permissions::NOT_SAVED), "{said}");
+    unblock();
+    confirmed(&planes, &row, None).await;
+    let said = health(&planes);
+    assert!(!said.contains("couldn't be saved"), "{said}");
+}
+
 #[tokio::test]
 async fn a_permission_that_pauses_says_so_in_the_list_and_in_health() {
     use crate::email_rules::{Effect, RecipientScope};

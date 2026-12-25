@@ -200,7 +200,7 @@ impl AgentGrants {
         let Some((id, container)) = said_by(enclosed, is_said_by) else {
             return TakenIn::Refused;
         };
-        match self.take_in_shared(&container).await {
+        match self.take_in_shared(&container, false).await {
             Ok(true) => TakenIn::Saved(id),
             Ok(false) => TakenIn::Refused,
             Err(Problem::Refused(refusal)) if refusal.class() == Class::Final => TakenIn::Refused,

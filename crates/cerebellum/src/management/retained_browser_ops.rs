@@ -34,14 +34,16 @@ pub(crate) async fn revoke_rows(
         );
         return json!({"outcome":"store_unavailable","revoked":0,"reason":reason(&error),"remedy":remedy});
     }
-    let matches = |row: &AgentGrant| {
-        holder(&row.holder)
-            && row.browser_target == Some(browser_target)
+    let given_up = |of: &GrantHolder, subject: &GrantSubject| {
+        holder(of)
             && match target {
                 RevokeTarget::Everything => true,
-                RevokeTarget::Origin(origin) => row.subject == GrantSubject::Origin(origin.clone()),
-                RevokeTarget::Domain(domain) => row.subject == GrantSubject::Domain(domain.clone()),
+                RevokeTarget::Origin(origin) => *subject == GrantSubject::Origin(origin.clone()),
+                RevokeTarget::Domain(domain) => *subject == GrantSubject::Domain(domain.clone()),
             }
+    };
+    let matches = |row: &AgentGrant| {
+        row.browser_target == Some(browser_target) && given_up(&row.holder, &row.subject)
     };
     let ids = match store.revoke_matching(store.now_ms(), matches) {
         Ok(ids) => ids,
@@ -63,7 +65,7 @@ pub(crate) async fn revoke_rows(
     }
     // The Fonso gives up what it may do here. What the person allowed on their other
     // computers stays.
-    match store.remove_shared_here(|row| matches(row.terms())).await {
+    match store.remove_shared_here(given_up).await {
         Ok(shared) if shared.count > 0 => json!({
             "outcome":"revoked",
             "revoked":local + shared.count,

@@ -43,7 +43,13 @@
 //! sends no email and no reply meanwhile, as when the file of the email rules can't
 //! be read. The same holds from a start on until the records were looked at and
 //! saved. Without a file nothing was ever shared, and nothing changes, unless the
-//! mark says that there was one. Then no email leaves until the key book was read.
+//! mark or the email rules say that there was one. Then no email leaves until the key
+//! book was read.
+//!
+//! **A removal is never answered with "not found" while the state holds a permission that
+//! can count,** also when no list shows it. One that this computer can't write now,
+//! because it isn't in the group of the permission, is kept as a wish in the file and
+//! carried out in the first step after it's back.
 //!
 //! **While the records pause,** a "Don't allow" may be missing just as a removal may.
 //! So no permission to send emails counts then, not even one of this computer alone:
@@ -87,6 +93,7 @@ pub(crate) use carrier::ConnectedDevices;
 #[cfg(any(mail_command_worker, all(test, mail_reviewed)))]
 pub(crate) use email_card::{EnclosedMail, MailChoice};
 pub(crate) use forbid::Forbidden;
+pub(crate) use health::NOT_SAVED;
 pub(crate) use offer::Enclosed;
 #[cfg(not(test))]
 pub(crate) use outbox::start;
@@ -104,7 +111,7 @@ use cortexkit_fleet_guard::{
     Answer, CarrierBook, Env, Guard, InEffect, Mark, Refusal, State, Step, Tap,
 };
 
-use crate::agent_grants::shared_rows::SharedRow;
+use crate::agent_grants::shared_rows::{RecordOf, SharedRow};
 use crate::agent_grants::{AgentGrantStoreError, AgentGrants};
 use crate::deleted_fonso::Counts;
 use crate::email_rules::shared::{Publisher, Said, Shared, SharedRules};
@@ -114,7 +121,7 @@ use approvals::Approvals;
 use carrier::Carrier;
 use health::Trouble;
 use rules::Known;
-use store::{Computer, Place, RequestedRemoval, SaidHere, Saved};
+use store::{Computer, Place, RequestedRemoval, SaidHere, Saved, WishedRemoval};
 
 /// The signed records of this computer. The default keeps them in memory only,
 /// for tests and probes that must not touch the person's data.
@@ -150,6 +157,8 @@ struct Records {
     opened: bool,
     /// What the mark file says.
     mark: Option<Mark>,
+    /// Whether the mark or the email rules said at the start that something was shared.
+    something_was_shared: bool,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
     /// Which keys count and which group this computer is in, as Connected Devices last
@@ -163,6 +172,11 @@ struct Records {
     group_known: bool,
     /// A message changed the book, and no saved step has looked at the records since.
     look_again: bool,
+    /// Since when there is no key book. `None` while there is one, and before the first
+    /// try to get it.
+    no_book_since: Option<tokio::time::Instant>,
+    /// Delivered removals and "Don't allow" that couldn't be saved, as they came.
+    unsaved: Vec<Vec<u8>>,
     /// The last message had a device or a computer that this version can't check.
     signer_unread: bool,
     /// What a step uses that didn't ask Approvals: [`Tap::NeedsCheck`] if that was the
@@ -186,7 +200,9 @@ struct Records {
     dated_ahead: bool,
     /// Removals or a "Don't allow" may be missing, so the library pauses everything.
     paused: bool,
-    /// When Connected Devices was last asked to deliver everything again.
+    /// When Connected Devices was last asked to deliver everything again, or when the last
+    /// delivery after that came. Asking begins the delivery anew, so a slow one would
+    /// never reach its end if the time counted from the question.
     asked_for_all: Option<tokio::time::Instant>,
     /// The group for which Connected Devices took that question over, in this start and
     /// since this computer came into the group.
@@ -201,7 +217,7 @@ impl Records {
     /// Whether there are records, or were some, that the library hasn't looked at
     /// yet in this start.
     fn unopened(&self) -> bool {
-        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.mark.is_some())
+        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.something_was_shared)
     }
 }
 
@@ -306,8 +322,10 @@ impl Fleet {
         exclusion: Option<Box<dyn crate::login_capture::BackupExclusion>>,
     ) -> Self {
         let place = Place::new(module, exclusion);
+        let mark = place.load_mark();
         let mut records = Records {
-            mark: place.load_mark(),
+            something_was_shared: mark.is_some(),
+            mark,
             ..Records::default()
         };
         match place.load() {
@@ -404,6 +422,8 @@ struct Work<'a> {
     earlier_requests: Vec<RequestedRemoval>,
     requested: Vec<RequestedRemoval>,
     said_here: Vec<SaidHere>,
+    /// Removals that wait until this computer is back in the group of the permission.
+    wishes: Vec<WishedRemoval>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -548,14 +568,9 @@ impl Work<'_> {
     /// Whether this permission was here and can't count any more, for example because the
     /// person removed it.
     fn was_taken_away(&self, id: &str) -> bool {
+        let wished = |wish: &WishedRemoval| wish.grant_ids.iter().any(|gone| gone == id);
         let known = self.guard.record(&self.state, id, &self.env).is_some();
-        known && !self.can_count(id)
-    }
-
-    /// Whether this row still allows something, or would without the pause.
-    fn has_row(&self, row_key: &str) -> bool {
-        let mut rows = self.in_effect.iter().flat_map(|in_effect| &in_effect.rows);
-        rows.any(|row| row.row_key == row_key)
+        self.wishes.iter().any(wished) || (known && !self.can_count(id))
     }
 
     /// These calls mean nothing on a computer that is in no group.
@@ -579,6 +594,9 @@ impl AgentGrants {
             .lock_at_start()
             .expect("nobody uses the email rules before the module has started");
         let mut records = self.fleet.records();
+        // The mark isn't always there: it needs a folder that no backup holds.
+        records.something_was_shared |= mail.a_shared_deny_was_there();
+        self.fleet.show_health(&records);
         if let Some(unusable) = records.unusable {
             mail.hold_back(Problem::Unusable(unusable).no_email_leaves());
         } else if records.saved.is_some() {
@@ -588,8 +606,7 @@ impl AgentGrants {
             // outbox tries again.
             let _ = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
         } else if records.unopened() {
-            // The mark says that something was shared, and a "Don't allow" may have
-            // been among it.
+            // Something was shared, and a "Don't allow" may have been among it.
             mail.hold_back(Problem::ConnectedDevicesSilent.no_email_leaves());
         }
         drop(records);
@@ -605,23 +622,15 @@ impl AgentGrants {
         &self,
         run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
     ) -> Result<Stepped<T>, Problem> {
-        self.fleet_step_with(None, run).await
-    }
-
-    /// `asked` is what Approvals has just said about a tap, if this step needs that.
-    async fn fleet_step_with<T>(
-        &self,
-        asked: Option<Tap>,
-        run: impl FnOnce(&mut Work<'_>) -> Result<T, Refusal>,
-    ) -> Result<Stepped<T>, Problem> {
         // The email rules first, then the records. See the module's description.
         let mut mail = self.fleet.mail().lock().await;
         crate::journal::off_worker(|| {
             let mut records = self.fleet.records();
-            self.fleet_step_locked(&mut mail, &mut records, asked, run)
+            self.fleet_step_locked(&mut mail, &mut records, None, run)
         })
     }
 
+    /// `asked` is what Approvals has just said about a tap, if this step needs that.
     fn fleet_step_locked<T>(
         &self,
         mail: &mut Publisher<'_>,
@@ -661,26 +670,36 @@ impl AgentGrants {
             earlier_requests: before.requested_removals.clone(),
             requested: Vec::new(),
             said_here: before.said_here.clone(),
+            wishes: before.wished_removals.clone(),
             random_failed: &failed,
         };
+        if records.group_changed && !moved {
+            work.leave_every_group();
+        }
         if !records.opened {
             work.opened(records.mark.as_ref());
         } else if moved || records.look_again {
-            if records.group_changed && !moved {
-                work.leave_every_group();
-            }
             work.recheck();
         }
+        work.carry_out_wishes();
         let before_run = (
             work.state.clone(),
             work.in_effect.clone(),
             work.answers.clone(),
+            work.requested.clone(),
+            work.wishes.clone(),
             work.said_here.clone(),
         );
         let reply = run(&mut work);
         if reply.is_err() {
-            (work.state, work.in_effect, work.answers, work.said_here) = before_run;
-            work.requested.clear();
+            (
+                work.state,
+                work.in_effect,
+                work.answers,
+                work.requested,
+                work.wishes,
+                work.said_here,
+            ) = before_run;
         }
         if failed.get() {
             return Err(Problem::NotSaved);
@@ -714,8 +733,17 @@ impl AgentGrants {
         let ends_here = here_alone
             .as_ref()
             .map(|here_alone| here_alone.one_from_elsewhere_ended);
+        // What the person was told is removed never counts, also while the removal can't be
+        // written.
+        let withheld = |record: &RecordOf| {
+            let mut wishes = work.wishes.iter();
+            wishes.any(|wish| wish.names(&record.grant_id, &record.row_key))
+        };
         let published = work.in_effect.as_ref().map(|in_effect| {
-            let (websites, allows) = work.guard.rules().rows(in_effect, self.machine_uuid());
+            let (mut websites, mut allows) =
+                work.guard.rules().rows(in_effect, self.machine_uuid());
+            websites.retain(|row| !withheld(row.record()));
+            allows.retain(|allow| !withheld(&allow.record));
             let said = |id: &str| Said {
                 at_ms: work.denied_at_ms(id),
                 here_alone: here_alone.as_ref().is_some_and(|here| here.has(id)),
@@ -728,7 +756,9 @@ impl AgentGrants {
                 Tap::NeedsCheck => Tap::NeedsCheck,
                 _ => Tap::Unknown,
             };
-            (tap, work.waiting_for_the_person(self.machine_uuid()))
+            let mut waiting = work.waiting_for_the_person(self.machine_uuid());
+            waiting.retain(|row| !withheld(row.record()));
+            (tap, waiting)
         });
         let mut taken_away = Vec::new();
         if work.in_effect.is_some() {
@@ -753,6 +783,7 @@ impl AgentGrants {
             || before.state != work.state
             || before.computer != computer
             || before.said_here != work.said_here
+            || before.wished_removals != work.wishes
             || !work.requested.is_empty();
         if changed {
             let mut next = before;
@@ -763,6 +794,7 @@ impl AgentGrants {
             }
             next.requested_removals.extend(work.requested);
             next.said_here = work.said_here;
+            next.wished_removals = work.wishes;
             next.forget_old_requests(self.now_ms());
             if let Some(place) = &records.place {
                 place.save(&next).map_err(|_| Problem::NotSaved)?;

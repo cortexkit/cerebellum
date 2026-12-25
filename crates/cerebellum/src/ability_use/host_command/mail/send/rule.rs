@@ -21,8 +21,9 @@
 //! whatever becomes of this email. So a call that can't send the email still takes the
 //! permission in, and its reply doesn't say that it wasn't saved.
 //!
-//! While the permission can't count yet, the answer itself lets this one email go. It's
-//! tied to the permission, so whatever ends the permission stops the email here as well.
+//! While the rule or the permission can't count yet, for example because the shared
+//! permissions pause, the answer itself lets this one email go. It's tied to the rule or
+//! the permission, so whatever ends that stops the email here as well.
 
 use std::sync::Arc;
 
@@ -273,7 +274,7 @@ pub(super) fn steps(recipients: &[String], sender: &Sender, answer: Answer) -> (
 }
 
 impl Save {
-    /// On success `evaluation` relies on the rule, and the other thread goes on
+    /// On success `evaluation` relies on the rule, if rules count now, and the other thread goes on
     /// to make the message. A rule that is only saved after `cutoff` would come
     /// too late for that.
     pub(super) async fn run(

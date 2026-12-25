@@ -123,6 +123,18 @@ impl Storage {
             .map_err(AddError::ordinary)
     }
 
+    /// Whether a "Don't allow" for several computers was ever saved on this computer, as the
+    /// version of the file says. It stays when the "Don't allow" is gone.
+    pub(super) fn a_shared_deny_was_there(&self) -> bool {
+        let Self::Filesystem { path, .. } = self else {
+            return false;
+        };
+        [path.clone(), pending_path(path)].iter().any(|path| {
+            let saved = read_document(path).ok().flatten();
+            saved.is_some_and(|saved| saved.version == FORMAT.version)
+        })
+    }
+
     /// Recover only while the caller owns the store lock. A stopped edit can
     /// inspect the files but must not write, even to repair an earlier edit.
     pub(super) fn load(

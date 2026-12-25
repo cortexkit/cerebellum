@@ -333,7 +333,7 @@ async fn one_choice_for_several_addresses_counts_for_each_and_is_removed_one_by_
     ids.sort();
     assert_eq!(ids, [0, 1].map(|n| format!("fleet:{}:{n}", id(1))));
     let ada = shared.iter().find(|allow| allow.sender == ADA).unwrap();
-    let removed = desk.grants.remove_shared_mail_here(&ada.id).await.unwrap();
+    let removed = desk.grants.remove_shared_row(&ada.id).await.unwrap();
     assert_eq!(removed.count, 1);
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
     let from = verdict(&desk, scope(CEDAR, senders[1], &to), true).await;
@@ -624,7 +624,7 @@ async fn a_step_that_cant_be_saved_changes_neither_websites_nor_mail() {
         assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     }
     let id = format!("fleet:{}:0", id(2));
-    assert!(desk.grants.remove_shared_mail_here(&id).await.is_err());
+    assert!(desk.grants.remove_shared_row(&id).await.is_err());
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Goes);
     unblock();
     desk.deliver(&boss).await.unwrap();
@@ -973,6 +973,38 @@ async fn after_a_restore_every_email_asks_until_a_forgotten_no_was_delivered_aga
         assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
         assert!(desk.health().is_empty());
     }
+}
+
+/// Without the mark a lost file looks as if nothing had ever been shared. The version of
+/// the email rules says that there was a "Don't allow".
+#[tokio::test]
+async fn a_lost_file_without_a_mark_doesnt_forget_that_the_person_forbade_something() {
+    let mut desk = Desk::new();
+    desk.time_machine.leaves_out.store(false, Ordering::SeqCst);
+    desk.caught_up().await;
+    local(&desk, CEDAR, RecipientScope::Anyone {}, Effect::Allow).await;
+    let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
+    desk.deliver(&boss).await.unwrap();
+    assert!(!desk.mark().exists());
+    std::fs::remove_file(desk.file()).unwrap();
+    desk.devices.go_silent();
+    desk.restart();
+    assert!(matches!(
+        email_to(&desk, CEDAR, &[BOSS]).await,
+        Unavailable(_)
+    ));
+    assert_eq!(desk.health().len(), 1);
+    assert!(desk.grants.fleet.list_is_incomplete());
+
+    desk.devices.calls.lock().unwrap().clear();
+    desk.devices.say(|_| {});
+    desk.outbox(false).await;
+    assert_eq!(desk.devices.calls_of(carrier::RESYNC).len(), 1);
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
+    desk.deliver(&boss).await.unwrap();
+    desk.caught_up().await;
+    assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Refused);
+    assert_eq!(email_to(&desk, CEDAR, &["anna@acme.com"]).await, Goes);
 }
 
 /// The person has seen this one email, so a rule that may be out of date has no part

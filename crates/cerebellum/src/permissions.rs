@@ -361,9 +361,10 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
             .filter(|row| agent.is_none_or(|agent| agent == row.agent_id()))
             .map(describe_shared),
     );
+    // One that has begun to count since stands above.
+    waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
+    all_shown &= can_sign || waiting.is_empty();
     if can_sign {
-        // One that has begun to count since stands above.
-        waiting.retain(|waiting| shared.iter().all(|row| row.id() != waiting.id()));
         grants.extend(waiting.iter().map(describe_waiting));
     }
     #[cfg(takeover_timed_approval_reviewed)]
@@ -372,7 +373,7 @@ async fn list(planes: &Planes, agent: Option<&str>) -> Result<Value, StoreError>
     let mut listed = json!({"grants": grants});
     if store.fleet.list_is_incomplete() || !all_shown {
         // Something is missing here: rows that can't be read or may not have come yet,
-        // or a "Don't allow" that counts and can't be shown.
+        // or one that can't be shown: a "Don't allow", or a permission that waits.
         listed["incomplete"] = json!(true);
     }
     Ok(listed)
@@ -617,23 +618,13 @@ pub(crate) async fn revoke(
             Problem::SendOutstanding => StoreError::HandoffOutstanding,
             problem => StoreError::Shared(problem),
         };
-        let website = store
-            .remove_shared_here(|row| row.id() == id)
-            .await
-            .map_err(unconfirmed)?;
-        if website.count != 0 {
-            return Ok((RevokeOutcome::Revoked, website.stopping));
-        }
         let no = store.remove_no_of_this_computer(id, check).await;
         if let Some(removal) = no.map_err(unconfirmed)? {
             return Ok((rule_outcome(removal, requested_at_ms), false));
         }
-        let mail = store
-            .remove_shared_mail_here(id)
-            .await
-            .map_err(unconfirmed)?;
-        if mail.count != 0 {
-            return Ok((RevokeOutcome::Revoked, false));
+        let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
+        if removed.count != 0 {
+            return Ok((RevokeOutcome::Revoked, removed.stopping));
         }
         let absent = planes.management.email_rules.shared_absent(id).await;
         let absent = absent.map_err(|_| StoreError::HandoffOutstanding)?;
