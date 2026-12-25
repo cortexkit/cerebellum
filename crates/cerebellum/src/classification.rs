@@ -371,6 +371,11 @@ pub struct LoginFieldFacts {
     pub document_order: Option<usize>,
     pub form_start_order: Option<usize>,
     pub preceding_text_inputs: usize,
+    /// How many password inputs stand before this field in its document. Only
+    /// known for a field without a form: such a field has no form to say which
+    /// password it belongs to. A field with a form leaves it empty, so that a
+    /// change elsewhere on the page cannot make its facts differ.
+    pub formless_preceding_passwords: Option<usize>,
 }
 
 /// The associated-control projection retained in the closed record.
@@ -1324,6 +1329,7 @@ mod tests {
                 document_order: None,
                 form_start_order: None,
                 preceding_text_inputs: 0,
+                formless_preceding_passwords: None,
             });
             assert_eq!(type_field_reason(&record), expected, "{kind} {name}");
         }

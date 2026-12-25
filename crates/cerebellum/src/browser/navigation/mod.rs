@@ -3855,6 +3855,7 @@ fn classify_indexed(
                 .form_owner(target_index)
                 .and_then(|owner| context.indexes.document_order[owner]),
             preceding_text_inputs: context.indexes.preceding_text_inputs[target_index],
+            formless_preceding_passwords: context.formless_preceding_passwords(target_index),
         });
     }
     context.with_native_input_effects(record, node)

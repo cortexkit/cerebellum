@@ -4,7 +4,7 @@ Use a program when the steps are known in advance: a loop over pages, or a snaps
 
 - Call `await tools.browser_use({action: "snapshot", ...})` with the field names from the catalog schema. The result resolves to the reply itself: read `page.state_text` and `page.snapshot_id`. A refusal throws an error with `code` and often `detail`; catch it per item.
 - In a program, snapshots default to 262144 bytes. Still filter: return lines, not pages.
-- A browser call waiting on a card holds the program. See ‘Waiting for the person’ for approval, retry, and decline behavior.
+- A browser call waiting on a card holds the program for up to 10 minutes. Then it throws `person_not_answered`, and nothing was done: go on without it. See ‘Waiting for the person’ for approvals and declines.
 - Return a compact object: the few fields you need, counts, and each failure's code. The result is capped at 16 KiB.
 - Limits: 10 s of JavaScript CPU, 30 minutes of wall time, 200 tool calls.
 
