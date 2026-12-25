@@ -1,6 +1,7 @@
 use super::*;
+use crate::browser::screenshot_attempts::CaptureAttempts;
 use crate::browser::screenshot_frame::{clip_params, fits_model, model_width, CaptureRegion};
-use crate::coordinate::validate_png_base64_dimensions;
+use crate::coordinate::{validate_image_base64_dimensions, MAX_ENCODED_IMAGE_BYTES};
 
 /// Scale Chrome should apply to a visual-viewport clip so the returned bitmap
 /// is the largest aspect-preserving size that fits both standard-tier vision
@@ -38,10 +39,6 @@ pub fn screenshot_clip_scale(
     }
 }
 
-/// Retry the same viewport at successively smaller bitmap sizes, without
-/// cropping away content. The last attempt is 1/16 of the initial linear size.
-pub(crate) const SCREENSHOT_SCALE_STEPS: [f64; 5] = [1.0, 0.5, 0.25, 0.125, 0.0625];
-
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     pub(super) fn screenshot_with_clock<C: NavigationClock>(
         &mut self,
@@ -56,19 +53,20 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             context_key,
             document_epoch,
             deadline_ms,
-            (full, max_bytes),
+            (full, Some(max_bytes)),
             None,
             clock,
         )
         .map(|(image, _)| image)
     }
 
+    /// `options` are `full` and the call's `max_bytes`.
     pub fn capture_image_frame(
         &mut self,
         context_key: &str,
         document_epoch: u64,
         deadline_ms: u64,
-        options: (bool, usize),
+        options: (bool, Option<usize>),
         region: Option<CaptureRegion>,
     ) -> Result<BrowserImageFrame, NavigationDriveError> {
         self.capture_image(
@@ -86,7 +84,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         context_key: &str,
         document_epoch: u64,
         deadline_ms: u64,
-        (full, max_bytes): (bool, usize),
+        (full, max_bytes): (bool, Option<usize>),
         region: Option<CaptureRegion>,
         clock: &mut C,
     ) -> Result<BrowserImageFrame, NavigationDriveError> {
@@ -118,42 +116,46 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             frame.device_scale_factor,
             full,
         );
-        for step in SCREENSHOT_SCALE_STEPS {
-            let scale = initial_scale.unwrap_or(1.0) * step;
-            let mut params = Map::new();
-            params.insert("format".into(), Value::String("png".into()));
-            params.insert("fromSurface".into(), Value::Bool(true));
-            params.insert("captureBeyondViewport".into(), Value::Bool(false));
-            if region.is_some() || initial_scale.is_some() || step < 1.0 {
+        let mut attempts = CaptureAttempts::new(max_bytes, MAX_ENCODED_IMAGE_BYTES);
+        loop {
+            let scale = initial_scale.unwrap_or(1.0) * attempts.scale();
+            let mut params = attempts.params();
+            if region.is_some() || initial_scale.is_some() || attempts.scale() < 1.0 {
                 // Keep the document-relative CSS rectangle unchanged. Chrome
                 // multiplies scale by deviceScaleFactor; only the bitmap's
-                // sampling density shrinks when a capture exceeds max_bytes.
+                // sampling density shrinks when a capture is still too big.
                 let page_origin = page_origin.ok_or(NavigationDriveError::CdpFailure)?;
-                params.insert(
-                    "clip".into(),
-                    clip_params(page_origin, before.transform, frame, scale),
-                );
+                params["clip"] = clip_params(page_origin, before.transform, frame, scale);
             }
             let captured = self.command(
                 "Page.captureScreenshot",
-                Some(params),
+                params.as_object().cloned(),
                 Some(session_id.clone()),
                 deadline,
                 None,
                 clock,
             )?;
-            let image_png_b64 = required_result_string(&captured, "data")?;
+            let image_b64 = required_result_string(&captured, "data")?;
             let (after, after_page_origin) =
                 self.read_viewport_observation(document_epoch, &session_id, deadline, clock)?;
             let invalidation_observed = page_origin != after_page_origin;
             let coherent = before.coherent_with(after, invalidation_observed);
             let fits = full
-                || validate_png_base64_dimensions(&image_png_b64)
-                    .map_or(true, |png| fits_model(png.width_px(), png.height_px()));
-            if (fits && image_png_b64.len() <= max_bytes) || step == 0.0625 || !coherent {
+                || validate_image_base64_dimensions(&image_b64).map_or(true, |image| {
+                    fits_model(image.width_px(), image.height_px())
+                });
+            let done = !coherent || (fits && attempts.accepts(image_b64.len()));
+            // The last attempt is returned as it is, and the caller refuses it.
+            let another = !done
+                && if fits {
+                    attempts.after_too_heavy()
+                } else {
+                    attempts.scale_down()
+                };
+            if !another {
                 return Ok((
                     BrowserScreenshotObservation {
-                        image_png_b64,
+                        image_b64,
                         before: ViewportObservation {
                             transform: frame,
                             ..before
@@ -173,7 +175,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 ));
             }
         }
-        unreachable!("the last screenshot scale always returns its observation")
     }
 
     fn read_viewport_observation<C: NavigationClock>(

@@ -1,4 +1,5 @@
 use super::*;
+use crate::webp::tests::{claiming, heavy, is_lossless, LOSSLESS, LOSSY};
 use std::collections::VecDeque;
 
 const NATIVE: &str = "iVBORw0KGgoAAAANSUhEUgAAB9AAAAPoAQAAAACuJVgHAAABCklEQVR42u3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwLcB1KUAAeq0Fz8AAAAASUVORK5CYII=";
@@ -81,6 +82,111 @@ async fn oversized_user_frame_and_a_region_both_hit_the_same_css_point() {
             (50.25, 50.25),
             (50.25, 50.25)
         ]
+    );
+}
+
+/// The format, quality and scale of every picture Chrome was asked for.
+pub(super) fn attempts(fixture: &Fixture) -> Vec<(String, Option<u64>, f64)> {
+    let state = fixture.state.lock().unwrap();
+    state
+        .commands
+        .iter()
+        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
+        .filter(|step| step["method"] == "Page.captureScreenshot")
+        .map(|step| {
+            let params = &step["params"];
+            (
+                params["format"].as_str().unwrap().to_owned(),
+                params["quality"].as_u64(),
+                params["clip"]["scale"].as_f64().unwrap_or(1.0),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_picture_is_lossless_then_quality_90_and_only_then_smaller() {
+    let photos = heavy(300_000);
+    let largest = photos.len();
+    assert!(largest > 256 * 1024);
+    let webp = |quality, scale| ("webp".to_owned(), Some(quality), scale);
+    // What brings 3,000 by 1,500 pixels down to the model's limits.
+    let fitted =
+        crate::browser::navigation::screenshot_clip_scale(3000.0, 1500.0, 1.0, false).unwrap();
+    for (pictures, max_bytes, asked) in [
+        (vec![LOSSLESS], None, vec![webp(100, 1.0)]),
+        (
+            vec![&photos, LOSSY],
+            None,
+            vec![webp(100, 1.0), webp(90, 1.0)],
+        ),
+        (
+            vec![&photos, &photos, LOSSY],
+            None,
+            vec![webp(100, 1.0), webp(90, 1.0), webp(90, 0.5)],
+        ),
+        (vec![&photos], Some(largest), vec![webp(100, 1.0)]),
+        (
+            vec![&photos, LOSSY],
+            Some(largest - 1),
+            vec![webp(100, 1.0), webp(90, 1.0)],
+        ),
+        // Too many pixels say nothing about the weight, so both corrections
+        // ask for a lossless picture again.
+        (
+            vec![&claiming(3000, 1500), &claiming(2000, 1000), LOSSLESS],
+            None,
+            vec![webp(100, 1.0), webp(100, fitted), webp(100, fitted * 0.5)],
+        ),
+    ] {
+        let fixture = Fixture::new();
+        fixture.state.lock().unwrap().screenshot_images =
+            pictures.iter().map(ToString::to_string).collect();
+        let tab = fixture.claim(1).await;
+        let mut args = json!({"browser":"user","action":"screenshot","tab":tab});
+        if let Some(max_bytes) = max_bytes {
+            args["max_bytes"] = json!(max_bytes);
+        }
+        let (reply, _) = fixture.call(1, args, "allow_30m").await;
+        assert_eq!(reply["outcome"], "ok", "{max_bytes:?}");
+        assert_eq!(attempts(&fixture), asked, "{max_bytes:?}");
+        assert_eq!(reply["image"]["mime"], "image/webp");
+        assert!(reply["image"]["data_b64"] == **pictures.last().unwrap());
+        assert_eq!(reply["image"]["width_px"], 24);
+        assert_eq!(reply["image"]["height_px"], 16);
+        assert!(crate::browser::validate_user_browser_result("screenshot", &reply).is_ok());
+    }
+}
+
+/// The real-browser jobs name a file with pictures that a headless Chrome took.
+/// Anywhere else, libwebp's own lossless picture stands in for Chrome's.
+#[tokio::test]
+async fn chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is() {
+    let (picture, size) = match std::env::var_os("CK_FRAME_MASK_FIXTURE") {
+        Some(path) => {
+            let pictures: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            (pictures["webp"].as_str().unwrap().to_owned(), (100, 100))
+        }
+        None => (LOSSLESS.to_owned(), (24, 16)),
+    };
+    assert!(is_lossless(
+        &cerebellum_core::serde_base64::decode(&picture).unwrap()
+    ));
+    let fixture = Fixture::new();
+    fixture.state.lock().unwrap().screenshot_images = [picture.clone()].into();
+    let tab = fixture.claim(1).await;
+    let (reply, _) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "allow_30m",
+        )
+        .await;
+    assert_eq!(reply["outcome"], "ok", "{reply}");
+    assert_eq!(attempts(&fixture), [("webp".to_owned(), Some(100), 1.0)]);
+    assert_eq!(
+        reply["image"],
+        json!({"mime":"image/webp","data_b64":picture,"width_px":size.0,"height_px":size.1})
     );
 }
 

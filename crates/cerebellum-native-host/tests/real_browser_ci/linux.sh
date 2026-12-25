@@ -112,4 +112,6 @@ if [[ $ID == ubuntu ]]; then
     user_browser::tests::frame_privacy::unapproved_frame_pixels_are_blank_in_the_viewport_and_region -- --exact
   cargo test --locked -p cerebellum --lib \
     user_browser::tests::frame_privacy::whole_capture_blackout_covers_a_panned_scaled_viewport_and_region -- --exact
+  cargo test --locked -p cerebellum --lib \
+    user_browser::tests::image_frames::chromes_webp_at_quality_100_is_lossless_and_leaves_as_it_is -- --exact
 fi

@@ -17,8 +17,11 @@ const ROUTE = { channel: 2, epoch: 1 };
 const HANDED_TAB = 2;
 const FRAME = "main";
 const TERMINAL = ["completed", "refused", "cancelled", "reply_end"];
-// One white pixel.
-const PICTURE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+// One white pixel in each format a service asked for.
+const PICTURES = {
+  png: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+  webp: "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+};
 
 const NODES = [
   { id: 1, nodeType: 9, nodeName: "#document", localName: "" },
@@ -94,7 +97,7 @@ class Page {
       case "Page.getFrameTree": return { frameTree: { frame: this.frame } };
       case "Page.navigate": return this.navigate(params.url);
       case "Page.createIsolatedWorld": return { executionContextId: 55 };
-      case "Page.captureScreenshot": return { data: PICTURE };
+      case "Page.captureScreenshot": return { data: PICTURES[params.format] };
       case "Page.getLayoutMetrics": return {
         cssVisualViewport: { offsetX: 0, offsetY: 0, pageX: 0, pageY: this.scroll, clientWidth: 100, clientHeight: 100, scale: 1 },
         cssLayoutViewport: { pageX: 0, pageY: this.scroll, clientWidth: 100, clientHeight: 100 },

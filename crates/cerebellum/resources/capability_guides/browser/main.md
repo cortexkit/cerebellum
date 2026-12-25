@@ -24,7 +24,7 @@ Refs last while their element exists on the same page and the snapshot is retain
 - `scroll` takes a `ref` to bring into view, or a `direction` and `amount` in CSS pixels (default 600), not both.
 - `type` takes `ref` and `text`; pass the matching `snapshot_id`. `clear_first: true` replaces what's there. It does not press Submit; sites can react to typing.
 - `press_key` takes `ref`, `snapshot_id` and `key`: `enter`, `escape`, `tab`, `shift_tab`, the arrows, `home`, `end`, `page_up`, `page_down`, `backspace`, `delete`. `enter` in a form field is judged like clicking that form's submit button.
-- `screenshot` returns a PNG up to 1568 px and 1.15 MP. For detail, pass its `snapshot_id` and `region: {x, y, width, height}` in its pixels. For `click_point`, pass `point: {x, y}`, `snapshot_id`, `image_width_px` and `image_height_px` from the exact image you see, including a region image. Prefer refs.
+- `screenshot` returns a picture up to 1568 px and 1.15 MP. For detail, pass its `snapshot_id` and `region: {x, y, width, height}` in its pixels. For `click_point`, pass `point: {x, y}`, `snapshot_id`, `image_width_px` and `image_height_px` from the exact image you see, including a region image. Prefer refs.
 - Clicking an `option` of a native dropdown selects it; the reply carries the new `value` and `selectedIndex`.
 - Your browser never saves downloads: a click or navigation that starts one replies `unsupported_download`.
 - Page dialogs (`alert`, `confirm`) are dismissed; a click reply then says `javascript_dialog_dismissed`. Snapshot and go on.

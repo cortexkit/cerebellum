@@ -34,7 +34,7 @@ impl OperationGuard {
         context: &str,
         epoch: u64,
         deadline: u64,
-        options: (bool, usize),
+        options: (bool, Option<usize>),
         region: Option<CaptureRegion>,
     ) -> Result<BrowserImageFrame, NavigationDriveError> {
         self.drive(

@@ -1932,8 +1932,8 @@ async fn screenshot_full_over_max_bytes_exhausts_scales_and_names_smallest_step(
     assert!(refused["remedy"].as_str().unwrap().contains("1/16"));
     assert_eq!(
         captures.load(Ordering::SeqCst),
-        5,
-        "full starts at native size but must still retry smaller captures to meet max_bytes"
+        6,
+        "full starts at native size but must still retry at quality 90 and then smaller to meet max_bytes"
     );
 }
 
@@ -1949,7 +1949,7 @@ async fn oversize_own_screenshot_scales_to_fit_even_when_full_is_requested() {
         "8wBKb9Zkl+sjewAAAABJRU5ErkJggg==",
     );
     const SCALED: &str = "iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAAVElEQVR4nO3PsQ0AMAjAMP5/mp7RCHnIHs/O7IXm9wAISDyQWiC1QGqB1AKpBVILpBZILZBaILVAaoHUAqkFUgukFkgtkFogtUBqgdQCqQVS6wzkAbAzdZYM2Ma3AAAAAElFTkSuQmCC";
-    cerebellum::coordinate::validate_png_base64_dimensions(NATIVE).unwrap();
+    cerebellum::coordinate::validate_image_base64_dimensions(NATIVE).unwrap();
     let route = identity();
     let captures = Arc::new(AtomicUsize::new(0));
     let plane = plane_with_process(
@@ -1959,7 +1959,7 @@ async fn oversize_own_screenshot_scales_to_fit_even_when_full_is_requested() {
             100.0,
             100.0,
             1.0,
-            [NATIVE.into(), SCALED.into()].into(),
+            [NATIVE.into(), NATIVE.into(), SCALED.into()].into(),
         )),
         FIXTURE_DEADLINE_MS,
     );
@@ -1977,7 +1977,7 @@ async fn oversize_own_screenshot_scales_to_fit_even_when_full_is_requested() {
     assert_eq!(captured["image_height_px"], 50);
     assert_eq!(captured["image"]["data_b64"], SCALED);
     assert!(captured["remedy"].as_str().unwrap().contains("50.00%"));
-    assert_eq!(captures.load(Ordering::SeqCst), 2);
+    assert_eq!(captures.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]

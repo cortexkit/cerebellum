@@ -153,42 +153,24 @@ mod probe {
 
     // Distinct frame backgrounds prove that returned pixels include both the
     // cross-origin document and the sandbox, not merely the top-page shell.
+    // Reading the lossless WebP needs Pillow (`python3 -m pip install pillow`).
     fn assert_embedded_pixels(encoded: &str) -> Result<(), String> {
-        let output = std::process::Command::new("python3").args(["-c", r#"
-import base64, struct, sys, zlib
-png = base64.b64decode(sys.argv[1])
-assert png[:8] == b'\x89PNG\r\n\x1a\n'
-p = 8; compressed = b''
-while p < len(png):
-    size = int.from_bytes(png[p:p+4], 'big'); kind = png[p+4:p+8]; data = png[p+8:p+8+size]; p += 12+size
-    if kind == b'IHDR':
-        width, height, depth, color, _, _, interlace = struct.unpack('>IIBBBBB', data)
-    if kind == b'IDAT': compressed += data
-assert depth == 8 and color in (2,6) and interlace == 0
-channels = 3 if color == 2 else 4
-stride = width * channels
-raw = zlib.decompress(compressed); previous = bytearray(stride); counts = {(245,3,9):0, (3,245,9):0}
-for y in range(height):
-    start = y*(stride+1); mode = raw[start]; row = bytearray(raw[start+1:start+1+stride])
-    for x in range(stride):
-        left = row[x-channels] if x >= channels else 0
-        up = previous[x]; corner = previous[x-channels] if x >= channels else 0
-        if mode == 1: value = left
-        elif mode == 2: value = up
-        elif mode == 3: value = (left+up)//2
-        elif mode == 4:
-            prediction = left+up-corner
-            distances = [abs(prediction-v) for v in (left,up,corner)]
-            value = (left,up,corner)[distances.index(min(distances))]
-        else: assert mode == 0; value = 0
-        row[x] = (row[x]+value)&255
-    for x in range(0,stride,channels):
-        rgb = tuple(row[x:x+3])
-        if rgb in counts: counts[rgb] += 1
-    previous = row
+        let output = std::process::Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import base64, io, sys
+from PIL import Image
+picture = Image.open(io.BytesIO(base64.b64decode(sys.argv[1]))).convert('RGB')
+shown = {color: count for count, color in picture.getcolors(picture.width * picture.height)}
+counts = {color: shown.get(color, 0) for color in ((245,3,9), (3,245,9))}
 assert all(n > 1000 for n in counts.values()), counts
 print('cross-origin and opaque-frame pixels:', counts)
-"#, encoded]).output().map_err(|e| e.to_string())?;
+"#,
+                encoded,
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
         if !output.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).into_owned());
         }
@@ -280,7 +262,7 @@ print('cross-origin and opaque-frame pixels:', counts)
         let image = driver
             .screenshot("probe", 1, DEADLINE, false, usize::MAX)
             .map_err(|e| format!("screenshot: {e:?}"))?;
-        assert_embedded_pixels(&image.image_png_b64)?;
+        assert_embedded_pixels(&image.image_b64)?;
         println!("top-page screenshot captures embedded documents without frame grants: PASS");
         let cross_origin = frames
             .iter()

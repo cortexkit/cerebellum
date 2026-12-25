@@ -230,6 +230,7 @@ mod turn_hints;
 mod turn_stop_vectors;
 mod user_browser;
 pub mod user_browser_bridge;
+mod webp;
 mod website_access;
 pub mod wire;
 

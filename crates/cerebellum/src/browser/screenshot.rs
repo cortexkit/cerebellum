@@ -19,8 +19,8 @@ impl BrowserPlane {
                 reason_code: "path_abandons_custody",
             });
         }
-        let max_bytes = optional_integer(object, "max_bytes", 1, MAX_ENCODED_PNG_BYTES as u64)?
-            .unwrap_or(MAX_ENCODED_PNG_BYTES as u64) as usize;
+        let max_bytes = optional_integer(object, "max_bytes", 1, MAX_ENCODED_IMAGE_BYTES as u64)?
+            .map(|bytes| bytes as usize);
         let full = optional_bool(object, "full")?.unwrap_or(false);
         let region_request = parse_region_request(object)?;
         let settled = if super::action_readback::requested_settle(object)? {
@@ -185,25 +185,23 @@ impl BrowserPlane {
                 reason: crate::coordinate::InvalidCoordinatesReason::ConversionFailure,
             });
         }
-        let bytes = observation.image_png_b64.len();
-        if bytes > max_bytes {
-            return Err(BrowserError::ImageTooLarge {
-                bytes,
-                bound_bytes: max_bytes,
-            });
+        let bytes = observation.image_b64.len();
+        let bound_bytes = max_bytes.unwrap_or(MAX_ENCODED_IMAGE_BYTES);
+        if bytes > bound_bytes {
+            return Err(BrowserError::ImageTooLarge { bytes, bound_bytes });
         }
-        let png = validate_png_base64_dimensions(&observation.image_png_b64)
+        let image = validate_image_base64_dimensions(&observation.image_b64)
             .map_err(map_coordinate_error)?;
-        if (!full || region.is_some()) && !fits_model(png.width_px(), png.height_px()) {
+        if (!full || region.is_some()) && !fits_model(image.width_px(), image.height_px()) {
             return Err(BrowserError::InvalidCoordinates {
                 reason: InvalidCoordinatesReason::ConversionFailure,
             });
         }
         let native_width = observation.before.transform.width_input_css
             * observation.before.transform.device_scale_factor;
-        let scale = f64::from(png.width_px()) / native_width;
+        let scale = f64::from(image.width_px()) / native_width;
         let payload =
-            ScreenshotPayload::new(observation.image_png_b64, png.width_px(), png.height_px());
+            ScreenshotPayload::new(observation.image_b64, image.width_px(), image.height_px());
         let mut result = self
             .retain_screenshot_inner(
                 identity,
@@ -319,7 +317,7 @@ impl BrowserPlane {
         let mut snapshot = coherent.into_snapshot(id.clone(), source_origin);
         snapshot.source_document = source_document;
         snapshot.frame_documents = frame_documents;
-        let result = json!({"outcome":"ok","snapshot_id":snapshot.snapshot_id,"document_epoch":snapshot.document_epoch,"source_origin":snapshot.source_origin,"image":{"mime":"image/png","data_b64":snapshot.image_png_b64,"width_px":snapshot.image_width_px,"height_px":snapshot.image_height_px},"image_width_px":snapshot.image_width_px,"image_height_px":snapshot.image_height_px,"input_rect":{"x_input_css":snapshot.input_rect.x_input_css,"y_input_css":snapshot.input_rect.y_input_css,"width_input_css":snapshot.input_rect.width_input_css,"height_input_css":snapshot.input_rect.height_input_css},"device_scale_factor":snapshot.device_scale_factor,"visual_viewport_scale":snapshot.visual_viewport_scale});
+        let result = json!({"outcome":"ok","snapshot_id":snapshot.snapshot_id,"document_epoch":snapshot.document_epoch,"source_origin":snapshot.source_origin,"image":{"mime":snapshot.image_format.mime(),"data_b64":snapshot.image_b64,"width_px":snapshot.image_width_px,"height_px":snapshot.image_height_px},"image_width_px":snapshot.image_width_px,"image_height_px":snapshot.image_height_px,"input_rect":{"x_input_css":snapshot.input_rect.x_input_css,"y_input_css":snapshot.input_rect.y_input_css,"width_input_css":snapshot.input_rect.width_input_css,"height_input_css":snapshot.input_rect.height_input_css},"device_scale_factor":snapshot.device_scale_factor,"visual_viewport_scale":snapshot.visual_viewport_scale});
         context
             .snapshots
             .retain_screenshot(snapshot)

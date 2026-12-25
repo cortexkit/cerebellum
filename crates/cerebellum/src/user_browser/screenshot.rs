@@ -1,9 +1,14 @@
 use super::*;
-use crate::browser::navigation::{screenshot_clip_scale, SCREENSHOT_SCALE_STEPS};
+use crate::browser::navigation::screenshot_clip_scale;
+use crate::browser::screenshot_attempts::CaptureAttempts;
 use crate::browser::screenshot_frame::{clip_params, fits_model, PixelRegion};
-use base64::Engine as _;
+use crate::coordinate::{encode_base64, validate_image_base64_dimensions, ImageFormat};
 
 pub(super) const FRAME_RECTS: &str = "Extension.frameRects";
+/// The most base64 for a picture when the call names no `max_bytes`.
+const DEFAULT_MAX_BYTES: usize = 256 * 1024;
+/// The quality of a picture with a covered part, as in `computer_use`.
+const COVERED_JPEG_QUALITY: u8 = 85;
 const GEOMETRY_REMEDY: &str =
     "The page has embedded content that isn't approved, and Chrome couldn't say exactly where it is, so no screenshot was sent. Take a text snapshot instead.";
 
@@ -82,17 +87,18 @@ pub(super) async fn capture(
         false,
     )
     .unwrap_or(1.0);
-    let max_bytes = args["max_bytes"].as_u64().unwrap_or(262144) as usize;
-    let mut attempted_step = 0;
+    let max_bytes = args["max_bytes"].as_u64().map(|bytes| bytes as usize);
+    // Where a private part ends up is known only after the capture, so any
+    // hidden frame on the page decides for a picture that can be painted over.
+    let mut attempts = if roots.is_empty() {
+        CaptureAttempts::new(max_bytes, DEFAULT_MAX_BYTES)
+    } else {
+        CaptureAttempts::to_paint_over(max_bytes, DEFAULT_MAX_BYTES)
+    };
     let mut inferred_scale = false;
-    let (image, captured_scale, width, height, required_cover) = loop {
-        let Some(&step) = SCREENSHOT_SCALE_STEPS.get(attempted_step) else {
-            let mut reply = refusal("image_too_large");
-            reply["remedy"] = json!("The screenshot exceeded the image limits even at the smallest scale (1/16 of the initial linear size). Raise max_bytes, ask for a smaller region, or request a text snapshot.");
-            return Err(reply);
-        };
-        let scale = initial_scale * step;
-        let mut params = json!({"format":"png","fromSurface":true,"captureBeyondViewport":false});
+    let (image, mime, captured_scale, width, height, required_cover) = loop {
+        let scale = initial_scale * attempts.scale();
+        let mut params = attempts.params();
         // An unclipped surface can include scrollbars outside the CSS viewport.
         // Pin the bitmap to the same CSS bounds whenever we have to paint it.
         if region.is_some() || scale < 1.0 || !roots.is_empty() {
@@ -124,9 +130,9 @@ pub(super) async fn capture(
             check_screenshot_viewport(viewport, &read["cssVisualViewport"])?;
         }
         let mask = screenshot_mask(&capture.results[1], &capture.results[3], roots.len())?;
-        // Chrome normally returns PNG data without a CSS rectangle; the bitmap
+        // Chrome normally returns image data without a CSS rectangle; the bitmap
         // alone cannot prove its offset. If a rectangle is supplied it must
-        // describe the requested clip, independent of the PNG's resolution.
+        // describe the requested clip, independent of the image's resolution.
         if let (Some(requested), Some(actual)) = (&requested_clip, capture.results[2].get("clip")) {
             if ["x", "y", "width", "height"]
                 .into_iter()
@@ -138,7 +144,7 @@ pub(super) async fn capture(
         let bitmap = capture.results[2]["data"]
             .as_str()
             .ok_or_else(|| protocol_field_error("Page.captureScreenshot", "data"))?;
-        let decoded = crate::coordinate::validate_png_base64_dimensions(bitmap)
+        let decoded = validate_image_base64_dimensions(bitmap)
             .map_err(|_| refusal("screenshot_not_ready"))?;
         let (w, h) = (decoded.width_px(), decoded.height_px());
         let fits = fits_model(w, h);
@@ -146,25 +152,41 @@ pub(super) async fn capture(
             // Cover is a property of the capture decision, even if a rectangle
             // falls outside the requested crop and leaves every pixel unchanged.
             let required_cover = !matches!(&mask, Mask::Rectangles(rects) if rects.is_empty());
-            let bitmap = if required_cover {
-                let painted = paint_png(&decoded, frame, &mask).ok_or_else(geometry_unavailable)?;
-                base64::engine::general_purpose::STANDARD.encode(painted)
+            let (bitmap, format) = if required_cover {
+                let painted =
+                    paint_to_jpeg(&decoded, frame, &mask).ok_or_else(geometry_unavailable)?;
+                (encode_base64(&painted), ImageFormat::Jpeg)
             } else {
-                bitmap.to_owned()
+                (bitmap.to_owned(), decoded.format())
             };
-            if bitmap.len() <= max_bytes {
-                break (bitmap, scale, u64::from(w), u64::from(h), required_cover);
+            if attempts.accepts(bitmap.len()) {
+                break (
+                    bitmap,
+                    format.mime(),
+                    scale,
+                    u64::from(w),
+                    u64::from(h),
+                    required_cover,
+                );
             }
         }
-        if !fits && !inferred_scale {
+        let another = if !fits && !inferred_scale {
             // Legacy metrics can omit device-pixel dimensions. Use the actual
             // bitmap rather than assuming CSS pixels are device pixels.
             if let Some(adjust) = screenshot_clip_scale(f64::from(w), f64::from(h), 1.0, false) {
                 initial_scale *= adjust;
             }
             inferred_scale = true;
+            true
+        } else if fits {
+            attempts.after_too_heavy()
         } else {
-            attempted_step += 1;
+            attempts.scale_down()
+        };
+        if !another {
+            let mut reply = refusal("image_too_large");
+            reply["remedy"] = json!("The screenshot exceeded the image limits even at the smallest scale (1/16 of the initial linear size). Raise max_bytes, ask for a smaller region, or request a text snapshot.");
+            return Err(reply);
         }
     };
     let confirmed = confirm(context, tab, document).await?;
@@ -191,7 +213,7 @@ pub(super) async fn capture(
         frame,
     });
     context.target().retain(id.clone(), snapshot);
-    let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"image":{"mime":"image/png","data_b64":image,"width_px":width,"height_px":height},"image_width_px":width,"image_height_px":height,"input_dispatched":false});
+    let mut reply = json!({"browser":"user","outcome":"ok","tab":tab,"snapshot_id":id,"connection_epoch":context.connection,"interaction_epoch":document.interaction,"image":{"mime":mime,"data_b64":image,"width_px":width,"height_px":height},"image_width_px":width,"image_height_px":height,"input_dispatched":false});
     if captured_scale < 1.0 {
         reply["remedy"] = json!(format!(
             "Image scaled to {:.2}% of the native linear size ({width}×{height} pixels).",
@@ -243,11 +265,17 @@ pub(super) fn screenshot_mask(before: &Value, after: &Value, count: usize) -> Re
     })
 }
 
-fn paint_png(
-    png: &crate::coordinate::ValidatedPng,
+/// Blacks out the masked parts of a PNG and encodes the result as JPEG. Any
+/// other picture is refused, because a lossy one may already show colours of a
+/// masked part outside the mask.
+fn paint_to_jpeg(
+    png: &crate::coordinate::ValidatedImage,
     frame: crate::coordinate::TransformInputs,
     mask: &Mask,
 ) -> Option<Vec<u8>> {
+    if png.format() != ImageFormat::Png {
+        return None;
+    }
     let mut decoder = png::Decoder::new(png.as_bytes());
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -256,11 +284,12 @@ fn paint_png(
     if info.width != png.width_px() || info.height != png.height_px() {
         return None;
     }
-    let color: &[u8] = match info.color_type {
-        png::ColorType::Grayscale => &[0],
-        png::ColorType::GrayscaleAlpha => &[0, 255],
-        png::ColorType::Rgb => &[0, 0, 0],
-        png::ColorType::Rgba => &[0, 0, 0, 255],
+    // A JPEG has no alpha channel. Dropping it is safe: a screenshot is opaque.
+    let (color, jpeg_color): (&[u8], _) = match info.color_type {
+        png::ColorType::Grayscale => (&[0], jpeg_encoder::ColorType::Luma),
+        png::ColorType::GrayscaleAlpha => (&[0, 255], jpeg_encoder::ColorType::Luma),
+        png::ColorType::Rgb => (&[0, 0, 0], jpeg_encoder::ColorType::Rgb),
+        png::ColorType::Rgba => (&[0, 0, 0, 255], jpeg_encoder::ColorType::Rgba),
         png::ColorType::Indexed => return None,
     };
     let pixels = &mut pixels[..info.buffer_size()];
@@ -297,13 +326,31 @@ fn paint_png(
             }
         }
     }
+    let without_alpha: Vec<u8>;
+    let pixels = if info.color_type == png::ColorType::GrayscaleAlpha {
+        without_alpha = pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pixel| pixel[0])
+            .collect();
+        &without_alpha
+    } else {
+        &*pixels
+    };
     let mut output = Vec::new();
-    let mut encoder = png::Encoder::new(&mut output, info.width, info.height);
-    encoder.set_color(info.color_type);
-    encoder.set_depth(info.bit_depth);
-    let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(pixels).ok()?;
-    writer.finish().ok()?;
+    let mut encoder = jpeg_encoder::Encoder::new(&mut output, COVERED_JPEG_QUALITY);
+    // By default a JPEG of this quality keeps one colour for four pixels, which
+    // tints the edge of a covered part with the colours next to it.
+    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::F_1_1);
+    encoder
+        .encode(
+            pixels,
+            info.width.try_into().ok()?,
+            info.height.try_into().ok()?,
+            jpeg_color,
+        )
+        .ok()?;
     Some(output)
 }
 

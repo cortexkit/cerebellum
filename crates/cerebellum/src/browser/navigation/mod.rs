@@ -99,12 +99,11 @@ pub use cerebellum_core::vision::VISION_LONG_EDGE_PX;
 #[cfg(test)]
 use cerebellum_core::vision::{VISION_PATCH_PX, VISION_TOKEN_CAP};
 pub use screenshot::screenshot_clip_scale;
-pub(crate) use screenshot::SCREENSHOT_SCALE_STEPS;
 
 /// Browser-reported image bytes and geometry bracketing one visual viewport capture.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BrowserScreenshotObservation {
-    pub image_png_b64: String,
+    pub image_b64: String,
     pub before: ViewportObservation,
     pub after: ViewportObservation,
     pub invalidation_observed: bool,
@@ -925,7 +924,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             document_epoch,
             deadline_ms,
             full,
-            crate::coordinate::MAX_ENCODED_PNG_BYTES,
+            crate::coordinate::MAX_ENCODED_IMAGE_BYTES,
             clock,
         )
     }
@@ -6067,7 +6066,7 @@ mod tests {
             .screenshot_for_test("route-own", 7, 100, false, &mut clock)
             .expect("the CDP responses describe a coherent screenshot");
 
-        assert_eq!(screenshot.image_png_b64, ONE_BY_ONE_PNG_B64);
+        assert_eq!(screenshot.image_b64, ONE_BY_ONE_PNG_B64);
         assert_eq!(screenshot.before, screenshot.after);
         assert_eq!(screenshot.before.document_epoch, 7);
         assert_eq!(screenshot.before.transform.x_input_css, 10.5);
@@ -6094,7 +6093,8 @@ mod tests {
                 "Runtime.evaluate",
             ]
         );
-        assert_eq!(driver.pipe.writes[2]["params"]["format"], "png");
+        assert_eq!(driver.pipe.writes[2]["params"]["format"], "webp");
+        assert_eq!(driver.pipe.writes[2]["params"]["quality"], 100);
         assert_eq!(driver.pipe.writes[2]["params"]["fromSurface"], true);
         assert_eq!(
             driver.pipe.writes[2]["params"]["captureBeyondViewport"],
@@ -6121,9 +6121,12 @@ mod tests {
                 json!({"id":3,"sessionId":"session-own","result":{"data":"x".repeat(300)}}),
                 json!({"id":4,"sessionId":"session-own","result":after}),
                 json!({"id":5,"sessionId":"session-own","result":{"result":{"value":2.0}}}),
-                json!({"id":6,"sessionId":"session-own","result":{"data":PNG}}),
-                json!({"id":7,"sessionId":"session-own","result":metrics}),
+                json!({"id":6,"sessionId":"session-own","result":{"data":"x".repeat(300)}}),
+                json!({"id":7,"sessionId":"session-own","result":metrics.clone()}),
                 json!({"id":8,"sessionId":"session-own","result":{"result":{"value":2.0}}}),
+                json!({"id":9,"sessionId":"session-own","result":{"data":PNG}}),
+                json!({"id":10,"sessionId":"session-own","result":metrics}),
+                json!({"id":11,"sessionId":"session-own","result":{"result":{"value":2.0}}}),
             ];
             let mut driver = attached_driver(frames);
             let observation = driver
@@ -6143,14 +6146,94 @@ mod tests {
                     "a moved clip must not be retried against the old origin"
                 );
             } else {
-                assert_eq!(observation.image_png_b64, PNG);
-                assert_eq!(captures.len(), 2);
+                assert_eq!(observation.image_b64, PNG);
+                assert_eq!(captures.len(), 3);
                 assert_eq!(
-                    captures[1]["params"]["clip"],
+                    captures[2]["params"]["clip"],
                     json!({"x":40.0,"y":80.0,"width":100.0,"height":100.0,"scale":0.5})
                 );
             }
         }
+    }
+
+    /// Chrome answers the attempts with `pictures`, the last of which is taken.
+    /// Returns the picture that leaves, and each attempt's quality and scale.
+    fn attempts_until_taken(
+        pictures: &[&str],
+        full: bool,
+        max_bytes: Option<usize>,
+    ) -> (String, Vec<(u64, f64)>) {
+        let metrics = json!({"cssVisualViewport":{"offsetX":0.0,"offsetY":0.0,"pageX":0.0,"pageY":0.0,"clientWidth":100.0,"clientHeight":100.0,"scale":1.0}});
+        let viewport = [metrics, json!({"result":{"value":2.0}})];
+        let mut results = viewport.to_vec();
+        for picture in pictures {
+            results.push(json!({"data":picture}));
+            results.extend(viewport.clone());
+        }
+        let mut driver = attached_driver(
+            results
+                .into_iter()
+                .zip(1..)
+                .map(|(result, id)| json!({"id":id,"sessionId":"session-own","result":result})),
+        );
+        let (observation, _) = driver
+            .capture_image_frame("route-own", 7, 10_000, (full, max_bytes), None)
+            .unwrap();
+        let attempts = driver
+            .pipe
+            .writes
+            .iter()
+            .filter(|write| write["method"] == "Page.captureScreenshot")
+            .map(|write| {
+                let params = &write["params"];
+                assert_eq!(params["format"], "webp");
+                (
+                    params["quality"].as_u64().unwrap(),
+                    params["clip"]["scale"].as_f64().unwrap_or(1.0),
+                )
+            })
+            .collect();
+        (observation.image_b64, attempts)
+    }
+
+    #[test]
+    fn a_screenshot_is_lossless_then_quality_90_and_only_then_smaller() {
+        use crate::webp::tests::{heavy, LOSSLESS, LOSSY};
+        const LOSSLESS_LIMIT: usize = 256 * 1024;
+        let photos = heavy(300_000);
+        let photos = photos.as_str();
+        assert!(photos.len() > LOSSLESS_LIMIT);
+        for full in [false, true] {
+            for (pictures, max_bytes, attempts) in [
+                (vec![LOSSLESS], None, vec![(100, 1.0)]),
+                // Without max_bytes, only the lossless picture has a low limit.
+                (vec![photos, photos], None, vec![(100, 1.0), (90, 1.0)]),
+                // With it, both pictures have the caller's limit.
+                (vec![photos], Some(photos.len()), vec![(100, 1.0)]),
+                (
+                    vec![photos, photos, LOSSY],
+                    Some(photos.len() - 1),
+                    vec![(100, 1.0), (90, 1.0), (90, 0.5)],
+                ),
+            ] {
+                let (taken, asked) = attempts_until_taken(&pictures, full, max_bytes);
+                assert_eq!(asked, attempts, "full={full} max_bytes={max_bytes:?}");
+                assert!(taken == *pictures.last().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn a_screenshot_with_too_many_pixels_is_scaled_but_stays_lossless() {
+        let large = crate::webp::tests::claiming(2000, 1000);
+        let large = large.as_str();
+        let picture = crate::webp::tests::LOSSLESS;
+        let (taken, asked) = attempts_until_taken(&[large, picture], false, None);
+        assert_eq!(asked, [(100, 1.0), (100, 0.5)]);
+        assert_eq!(taken, picture);
+        let (taken, asked) = attempts_until_taken(&[large], true, None);
+        assert_eq!(asked, [(100, 1.0)], "full asks for every pixel");
+        assert_eq!(taken, large);
     }
 
     #[test]

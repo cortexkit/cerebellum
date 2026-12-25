@@ -21,6 +21,11 @@ one exchange each: the tool action (`call`), the `plan` and all messages the
 extension sent for it. Service tests use a shorter settle time than the real
 service, so `navigation_settled` is false.
 
+`40/exchanges-webp.json` was made with the extension of the same contract after
+the service began to ask for screenshots as WebP. Only that plan and its reply
+differ. Today's service is held to this file. Today's extension is held to both,
+because services of the first public version still ask for PNG.
+
 ## When a replay turns red
 
 Change the code, not the recording. The old side is installed and won't change.

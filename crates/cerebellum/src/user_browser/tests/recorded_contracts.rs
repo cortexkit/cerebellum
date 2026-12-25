@@ -11,7 +11,7 @@ const RECORDINGS: [(u64, &str); 1] = [(
     40,
     include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../extension/tests/contracts/40/exchanges.json"
+        "/../../extension/tests/contracts/40/exchanges-webp.json"
     )),
 )];
 

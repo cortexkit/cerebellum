@@ -721,7 +721,7 @@ async fn windows_browser_real_dispatch_drives_a_disposable_profile_and_removes_i
     assert_ok(&image);
     assert_source_origin(&image, &origin);
     assert_eq!(image["document_epoch"], initial["document_epoch"]);
-    assert_eq!(image["image"]["mime"], "image/png");
+    assert_eq!(image["image"]["mime"], "image/webp");
     assert!(image["image_width_px"].as_u64().is_some_and(|n| n > 0));
     assert!(image["image_height_px"].as_u64().is_some_and(|n| n > 0));
     let status = fixture.call("status", json!({})).await;

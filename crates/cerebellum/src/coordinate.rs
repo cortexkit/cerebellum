@@ -11,9 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// The maximum UTF-8 byte length of a canonical base64 screenshot.
-pub const MAX_ENCODED_PNG_BYTES: usize = 16 * 1024 * 1024;
-/// Alias named after the wire field's bound.
-pub const IMAGE_PNG_B64_BOUND_BYTES: usize = MAX_ENCODED_PNG_BYTES;
+pub const MAX_ENCODED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// CSS coordinates are quantized to 1/64 CSS pixel before input dispatch.
 pub const CSS_PIXEL_SUBDIVISIONS: f64 = 64.0;
 
@@ -90,7 +88,7 @@ pub enum CoordinateError {
         encoded_bytes: usize,
         bound_bytes: usize,
     },
-    /// Chromium supplied a malformed image or the PNG could not be decoded.
+    /// Chromium supplied something else than one whole, still picture.
     CdpFailure,
 }
 
@@ -354,34 +352,54 @@ impl ViewportObservation {
 /// A screenshot payload obtained from Chromium before validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenshotPayload {
-    pub image_png_b64: String,
+    pub image_b64: String,
     pub image_width_px: u32,
     pub image_height_px: u32,
 }
 
 impl ScreenshotPayload {
-    pub fn new(
-        image_png_b64: impl Into<String>,
-        image_width_px: u32,
-        image_height_px: u32,
-    ) -> Self {
+    pub fn new(image_b64: impl Into<String>, image_width_px: u32, image_height_px: u32) -> Self {
         Self {
-            image_png_b64: image_png_b64.into(),
+            image_b64: image_b64.into(),
             image_width_px,
             image_height_px,
         }
     }
 }
 
-/// The validated decoded PNG and dimensions.
+/// An encoding a screenshot can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Webp,
+    Jpeg,
+}
+
+impl ImageFormat {
+    pub const fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Webp => "image/webp",
+            Self::Jpeg => "image/jpeg",
+        }
+    }
+}
+
+/// The bytes of one whole, still picture from the browser, with the format and
+/// the dimensions its own headers give.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ValidatedPng {
+pub struct ValidatedImage {
+    format: ImageFormat,
     bytes: Vec<u8>,
     width_px: u32,
     height_px: u32,
 }
 
-impl ValidatedPng {
+impl ValidatedImage {
+    pub const fn format(&self) -> ImageFormat {
+        self.format
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -402,10 +420,11 @@ impl ValidatedPng {
 /// A coherent, validated capture that has not yet been retained.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoherentScreenshot {
-    pub image_png_b64: String,
+    pub image_b64: String,
     pub image_width_px: u32,
     pub image_height_px: u32,
-    pub png_bytes: Vec<u8>,
+    pub image_format: ImageFormat,
+    pub image_bytes: Vec<u8>,
     pub document_epoch: u64,
     pub transform: TransformInputs,
     pub transform_invalidation_generation: u64,
@@ -423,13 +442,14 @@ impl CoherentScreenshot {
             source_origin: source_origin.into(),
             source_document: None,
             frame_documents: Vec::new(),
-            image_png_b64: self.image_png_b64,
+            image_b64: self.image_b64,
             image_width_px: self.image_width_px,
             image_height_px: self.image_height_px,
             input_rect: self.transform.input_rect(),
             device_scale_factor: self.transform.device_scale_factor,
             visual_viewport_scale: self.transform.visual_viewport_scale,
-            png_bytes: self.png_bytes,
+            image_format: self.image_format,
+            image_bytes: self.image_bytes,
             transform_invalidation_generation: self.transform_invalidation_generation,
         }
     }
@@ -446,14 +466,15 @@ pub struct ScreenshotSnapshot {
     /// no action will trust.
     pub source_document: Option<crate::snapshot_store::CommittedDocument>,
     pub frame_documents: Vec<crate::snapshot_store::FrameDocument>,
-    pub image_png_b64: String,
+    pub image_b64: String,
     pub image_width_px: u32,
     pub image_height_px: u32,
     pub input_rect: InputRect,
     pub device_scale_factor: f64,
     pub visual_viewport_scale: f64,
-    /// Exact decoded PNG bytes retained alongside the returned base64 field.
-    pub png_bytes: Vec<u8>,
+    pub image_format: ImageFormat,
+    /// The picture's exact bytes, retained alongside the returned base64 field.
+    pub image_bytes: Vec<u8>,
     pub transform_invalidation_generation: u64,
 }
 
@@ -464,7 +485,7 @@ impl ScreenshotSnapshot {
         snapshot_id: impl Into<String>,
         document_epoch: u64,
         source_origin: impl Into<String>,
-        image_png_b64: impl Into<String>,
+        image_b64: impl Into<String>,
         image_width_px: u32,
         image_height_px: u32,
         input_rect: InputRect,
@@ -475,7 +496,7 @@ impl ScreenshotSnapshot {
             snapshot_id,
             document_epoch,
             source_origin,
-            image_png_b64,
+            image_b64,
             image_width_px,
             image_height_px,
             input_rect,
@@ -490,7 +511,7 @@ impl ScreenshotSnapshot {
         snapshot_id: impl Into<String>,
         document_epoch: u64,
         source_origin: impl Into<String>,
-        image_png_b64: impl Into<String>,
+        image_b64: impl Into<String>,
         image_width_px: u32,
         image_height_px: u32,
         input_rect: InputRect,
@@ -498,8 +519,8 @@ impl ScreenshotSnapshot {
         visual_viewport_scale: f64,
         transform_invalidation_generation: u64,
     ) -> Result<Self, CoordinateError> {
-        let image_png_b64 = image_png_b64.into();
-        let png = validate_png_base64(&image_png_b64, image_width_px, image_height_px)?;
+        let image_b64 = image_b64.into();
+        let image = validate_image_base64(&image_b64, image_width_px, image_height_px)?;
         let transform =
             TransformInputs::new(input_rect, device_scale_factor, visual_viewport_scale);
         transform.validate_for_image(image_width_px, image_height_px)?;
@@ -509,13 +530,14 @@ impl ScreenshotSnapshot {
             source_origin: source_origin.into(),
             source_document: None,
             frame_documents: Vec::new(),
-            image_png_b64,
+            image_b64,
             image_width_px,
             image_height_px,
             input_rect,
             device_scale_factor,
             visual_viewport_scale,
-            png_bytes: png.into_bytes(),
+            image_format: image.format,
+            image_bytes: image.into_bytes(),
             transform_invalidation_generation,
         })
     }
@@ -581,7 +603,7 @@ impl PixelCenter {
 }
 
 /// Validate that two viewport reads bracket one unchanged capture, then validate
-/// the canonical PNG.  No retained screenshot is produced on any rejection.
+/// the picture itself.  No retained screenshot is produced on any rejection.
 pub fn capture_screenshot(
     before: ViewportObservation,
     payload: ScreenshotPayload,
@@ -597,8 +619,8 @@ pub fn capture_screenshot(
         ));
     }
 
-    let png = validate_png_base64(
-        &payload.image_png_b64,
+    let image = validate_image_base64(
+        &payload.image_b64,
         payload.image_width_px,
         payload.image_height_px,
     )?;
@@ -607,10 +629,11 @@ pub fn capture_screenshot(
         .validate_for_image(payload.image_width_px, payload.image_height_px)?;
 
     Ok(CoherentScreenshot {
-        image_png_b64: payload.image_png_b64,
+        image_b64: payload.image_b64,
         image_width_px: payload.image_width_px,
         image_height_px: payload.image_height_px,
-        png_bytes: png.into_bytes(),
+        image_format: image.format,
+        image_bytes: image.into_bytes(),
         document_epoch: before.document_epoch,
         transform: before.transform,
         transform_invalidation_generation: before.transform_invalidation_generation,
@@ -724,15 +747,16 @@ impl ScreenshotStore {
                 InvalidCoordinatesReason::ConversionFailure,
             ));
         }
-        let png = validate_png_base64(
-            &snapshot.image_png_b64,
+        let image = validate_image_base64(
+            &snapshot.image_b64,
             snapshot.image_width_px,
             snapshot.image_height_px,
         )?;
         snapshot
             .transform()
             .validate_for_image(snapshot.image_width_px, snapshot.image_height_px)?;
-        snapshot.png_bytes = png.into_bytes();
+        snapshot.image_format = image.format;
+        snapshot.image_bytes = image.into_bytes();
         snapshot.transform_invalidation_generation = self.transform_invalidation_generation;
         if self.snapshots.contains_key(&snapshot.snapshot_id) {
             self.snapshots
@@ -820,51 +844,46 @@ pub enum SnapshotKind {
     Screenshot,
 }
 
-/// Strict RFC 4648 base64 plus PNG structure and dimension validation.
-pub fn validate_png_base64(
+/// Strict RFC 4648 base64 plus image structure and dimension validation.
+pub fn validate_image_base64(
     encoded: &str,
     expected_width_px: u32,
     expected_height_px: u32,
-) -> Result<ValidatedPng, CoordinateError> {
+) -> Result<ValidatedImage, CoordinateError> {
     if expected_width_px == 0 || expected_height_px == 0 {
         return Err(CoordinateError::invalid(
             InvalidCoordinatesReason::NonPositiveDimensions,
         ));
     }
-    let png = validate_png_base64_dimensions(encoded)?;
-    if png.width_px != expected_width_px || png.height_px != expected_height_px {
+    let image = validate_image_base64_dimensions(encoded)?;
+    if image.width_px != expected_width_px || image.height_px != expected_height_px {
         return Err(CoordinateError::CdpFailure);
     }
-    Ok(png)
+    Ok(image)
 }
 
-/// Validate a browser-produced PNG and read its dimensions from the IHDR chunk.
-pub fn validate_png_base64_dimensions(encoded: &str) -> Result<ValidatedPng, CoordinateError> {
-    if encoded.len() > MAX_ENCODED_PNG_BYTES {
+/// Validate a browser-produced PNG or WebP and read its dimensions from its headers.
+pub fn validate_image_base64_dimensions(encoded: &str) -> Result<ValidatedImage, CoordinateError> {
+    if encoded.len() > MAX_ENCODED_IMAGE_BYTES {
         return Err(CoordinateError::ImageTooLarge {
             encoded_bytes: encoded.len(),
-            bound_bytes: MAX_ENCODED_PNG_BYTES,
+            bound_bytes: MAX_ENCODED_IMAGE_BYTES,
         });
     }
 
     let bytes = decode_canonical_base64(encoded).ok_or(CoordinateError::CdpFailure)?;
-    let (width_px, height_px) =
-        validate_png_bytes(&bytes).map_err(|_| CoordinateError::CdpFailure)?;
-    Ok(ValidatedPng {
+    let (format, size) = if bytes.starts_with(&PNG_SIGNATURE) {
+        (ImageFormat::Png, validate_png_bytes(&bytes).ok())
+    } else {
+        (ImageFormat::Webp, crate::webp::still_picture_size(&bytes))
+    };
+    let (width_px, height_px) = size.ok_or(CoordinateError::CdpFailure)?;
+    Ok(ValidatedImage {
+        format,
         bytes,
         width_px,
         height_px,
     })
-}
-
-/// Alias of [`validate_png_base64`] for callers that use the wire-level
-/// operation name `validate_canonical_png`.
-pub fn validate_canonical_png(
-    encoded: &str,
-    expected_width_px: u32,
-    expected_height_px: u32,
-) -> Result<ValidatedPng, CoordinateError> {
-    validate_png_base64(encoded, expected_width_px, expected_height_px)
 }
 
 /// Encode bytes using the exact canonical base64 representation accepted above.
@@ -1192,16 +1211,16 @@ mod tests {
     #[test]
     fn malformed_or_mismatched_png_is_cdp_failure() {
         let encoded = encode_base64(&png_1x1());
-        assert!(validate_png_base64(&encoded, 1, 1).is_ok());
+        assert!(validate_image_base64(&encoded, 1, 1).is_ok());
         assert_eq!(
-            validate_png_base64(&encoded, 2, 1),
+            validate_image_base64(&encoded, 2, 1),
             Err(CoordinateError::CdpFailure)
         );
         let mut bytes = png_1x1();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         assert_eq!(
-            validate_png_base64(&encode_base64(&bytes), 1, 1),
+            validate_image_base64(&encode_base64(&bytes), 1, 1),
             Err(CoordinateError::CdpFailure)
         );
     }

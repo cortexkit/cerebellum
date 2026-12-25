@@ -86,8 +86,8 @@ pub const MAX_RESOLVE_BODY_BYTES: usize = 4 * 1024 * 1024 - 21;
 /// The wire operation the broker calls.
 pub(crate) const RESOLVE: &str = "image.resolve";
 /// The mime types a handle may hold. The resolver's reply names one, and these
-/// are the two snapshot encodings this module produces.
-const MIME_TYPES: [&str; 2] = ["image/png", "image/jpeg"];
+/// are the encodings this module's pictures have.
+const MIME_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 /// The refusal outcome for every handle that does not resolve. One word for
 /// unknown, expired and other-scope handles, so a reply never says which.
 pub(crate) const UNAVAILABLE: &str = "image_unavailable";
@@ -331,9 +331,9 @@ struct Image<'a> {
 /// The image field of a screenshot reply, when it carries usable bytes.
 ///
 /// The two fields differ by capture path: a computer read_state puts its JPEG
-/// under `reply.image`, and both browser planes put a PNG in a nested `image`
-/// object. A missing, non-string or empty field, or a mime this module never
-/// produces, mints no handle rather than one that could not resolve.
+/// under `reply.image`, and both browser planes put a WebP, PNG or JPEG in a
+/// nested `image` object. A missing, non-string or empty field, or a mime this
+/// module never produces, mints no handle rather than one that could not resolve.
 fn reply_image(reply: &Value) -> Option<Image<'_>> {
     let image = reply.get("image")?.as_object()?;
     let mime = image.get("mime")?.as_str()?;

@@ -219,7 +219,7 @@ macro_rules! delegate_cdp_operations {
             context: &str,
             epoch: u64,
             deadline: u64,
-            options: (bool, usize),
+            options: (bool, Option<usize>),
             region: Option<crate::browser::screenshot_frame::CaptureRegion>,
         ) -> Result<crate::browser::navigation::BrowserImageFrame, crate::browser_session::NavigationDriveError> {
             self.cdp_driver_mut()

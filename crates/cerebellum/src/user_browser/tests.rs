@@ -3054,10 +3054,11 @@ async fn oversize_user_screenshot_scales_to_fit_and_keeps_pixel_coordinates() {
         "8wBKb9Zkl+sjewAAAABJRU5ErkJggg==",
     );
     const SCALED: &str = "iVBORw0KGgoAAAANSUhEUgAAADIAAAAyCAYAAAAeP4ixAAAAVElEQVR4nO3PsQ0AMAjAMP5/mp7RCHnIHs/O7IXm9wAISDyQWiC1QGqB1AKpBVILpBZILZBaILVAaoHUAqkFUgukFkgtkFogtUBqgdQCqQVS6wzkAbAzdZYM2Ma3AAAAAElFTkSuQmCC";
-    crate::coordinate::validate_png_base64_dimensions(NATIVE).unwrap();
+    crate::coordinate::validate_image_base64_dimensions(NATIVE).unwrap();
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
-    fixture.state.lock().unwrap().screenshot_images = [NATIVE.into(), SCALED.into()].into();
+    fixture.state.lock().unwrap().screenshot_images =
+        [NATIVE.into(), NATIVE.into(), SCALED.into()].into();
     let (image, _) = fixture
         .call(
             1,
@@ -3082,9 +3083,9 @@ async fn oversize_user_screenshot_scales_to_fit_and_keeps_pixel_coordinates() {
         .iter()
         .filter(|step| step["method"] == "Page.captureScreenshot")
         .collect();
-    assert_eq!(captures.len(), 2);
+    assert_eq!(captures.len(), 3);
     assert_eq!(
-        captures[1]["params"]["clip"],
+        captures[2]["params"]["clip"],
         json!({"x":0.0,"y":0.0,"width":100.0,"height":100.0,"scale":0.5})
     );
     let press = commands
@@ -3116,7 +3117,7 @@ async fn user_screenshot_exhaustion_names_the_smallest_scale_and_remedy() {
         .filter(|step| step["method"] == "Page.captureScreenshot")
         .map(|step| step["params"]["clip"]["scale"].as_f64().unwrap_or(1.0))
         .collect();
-    assert_eq!(scales, [1.0, 0.5, 0.25, 0.125, 0.0625]);
+    assert_eq!(scales, [1.0, 1.0, 0.5, 0.25, 0.125, 0.0625]);
 }
 
 #[tokio::test]
@@ -5401,10 +5402,12 @@ async fn concurrent_reads_omit_the_note_only_on_a_tabs_second_read() {
 }
 
 /// The person's-browser screenshot leaves with a handle whose bytes are exactly
-/// the PNG the reply carried, and that handle resolves.
+/// the WebP the reply carried, and that handle resolves.
 #[tokio::test]
 async fn a_person_browser_screenshot_carries_a_resolvable_handle() {
     let fixture = Fixture::new();
+    fixture.state.lock().unwrap().screenshot_images =
+        [crate::webp::tests::LOSSLESS.to_owned()].into();
     let tab = fixture.claim(1).await;
     let frame = fixture
         .finish_frame(fixture.start(
@@ -5433,6 +5436,7 @@ async fn a_person_browser_screenshot_carries_a_resolvable_handle() {
         .unwrap_or_else(|| panic!("the handle did not resolve"));
     let head_length = u32::from_be_bytes(resolved.body[..4].try_into().unwrap()) as usize;
     let head: Value = serde_json::from_slice(&resolved.body[4..4 + head_length]).unwrap();
-    assert_eq!(head["content_type"], "image/png");
+    assert_eq!(head["content_type"], "image/webp");
+    assert_eq!(reply["image"]["mime"], "image/webp");
     assert_eq!(&resolved.body[4 + head_length..], shown.as_slice());
 }

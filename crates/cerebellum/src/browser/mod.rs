@@ -20,6 +20,7 @@ pub(crate) mod navigate_request;
 pub mod navigation;
 mod refs;
 mod screenshot;
+pub(crate) mod screenshot_attempts;
 pub(crate) mod screenshot_frame;
 mod scroll;
 mod snapshot_capture;
@@ -47,9 +48,9 @@ use crate::authorization::{AuthorizationRequest, GrantStore, HazardClass, Severi
 use crate::classification::ClassificationUnavailable;
 use crate::computer_capability::ResultSchemaEnforcement;
 use crate::coordinate::{
-    capture_screenshot, map_pixel_to_css, validate_png_base64_dimensions, CoordinateError,
+    capture_screenshot, map_pixel_to_css, validate_image_base64_dimensions, CoordinateError,
     InvalidCoordinatesReason, ScreenshotPayload, TransformInputs, ViewportObservation,
-    MAX_ENCODED_PNG_BYTES,
+    MAX_ENCODED_IMAGE_BYTES,
 };
 use crate::journal;
 use crate::journal::reservation::{
@@ -4008,9 +4009,9 @@ fn browser_tool_definitions() -> Vec<BrowserToolDefinition> {
         },
         BrowserToolDefinition {
             name: SCREENSHOT,
-            description: "Capture the visual viewport or a region of a prior screenshot as PNG base64 within the delivered image limits.",
+            description: "Capture the visual viewport or a region of a prior screenshot as base64 within the delivered image limits.",
             request_schema: json!({"type":"object","properties":{
-                "max_bytes":{"type":"integer","minimum":1,"maximum":MAX_ENCODED_PNG_BYTES},
+                "max_bytes":{"type":"integer","minimum":1,"maximum":MAX_ENCODED_IMAGE_BYTES},
                 "wait":{"type":"string","enum":["settle","none"]},
                 "snapshot_id":{"type":"string","minLength":1},
                 "region":{"type":"object","properties":{
@@ -7634,12 +7635,12 @@ mod tests {
             .iter()
             .find(|(name, _, _)| *name == SCREENSHOT)
             .expect("screenshot remains dispatchable even though wire advertisement filters it");
-        assert!(description.contains("PNG base64"));
+        assert!(description.contains("as base64"));
         assert_eq!(schema["properties"]["max_bytes"]["type"], "integer");
         assert_eq!(schema["properties"]["max_bytes"]["minimum"], 1);
         assert_eq!(
             schema["properties"]["max_bytes"]["maximum"],
-            MAX_ENCODED_PNG_BYTES
+            MAX_ENCODED_IMAGE_BYTES
         );
     }
 
