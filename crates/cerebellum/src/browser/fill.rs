@@ -6,8 +6,9 @@
 //! secret:
 //!
 //! 1. The fields are resolved and checked first: a password input, a username
-//!    or email input in the same form, an optional one-time-code input, all in
-//!    frames of one https origin. Nothing is asked of the vault until these
+//!    or email input that belongs to it (in the same form, or, on a page
+//!    without one, by the rules of [`check_login_pair`]), an optional
+//!    one-time-code input, all in frames of one https origin. Nothing is asked of the vault until these
 //!    checks pass.
 //! 2. The vault (a [`LoginMaterialSource`]) is asked for the login, for the
 //!    origin those fields' frames have. It answers with the login, a request
@@ -984,9 +985,7 @@ fn check_field_kind(
         // username field.
         LoginField::Username
             if input
-                && !classification.is_credential_field()
-                && !search_or_hidden(classification)
-                && matches!(input_type, None | Some("text") | Some("email"))
+                && plausible_username_input(classification)
                 && (input_type == Some("email")
                     || has_token(classification, "username")
                     || has_token(classification, "email")) =>
@@ -997,6 +996,18 @@ fn check_field_kind(
         LoginField::Otp if input && has_token(classification, "one-time-code") => Ok(()),
         LoginField::Otp => Err("not_a_one_time_code_field"),
     }
+}
+
+/// Whether a name could be typed into this field at all: what every username
+/// field has to pass, however the page says that it is one.
+fn plausible_username_input(classification: &NonTypeClassificationRecord) -> bool {
+    classification.target_kind == TargetKind::Input
+        && !classification.is_credential_field()
+        && !search_or_hidden(classification)
+        && matches!(
+            classification.effective_input_type.as_deref(),
+            None | Some("text") | Some("email")
+        )
 }
 
 fn search_or_hidden(classification: &NonTypeClassificationRecord) -> bool {
@@ -1022,11 +1033,76 @@ fn username_like(value: &str) -> bool {
     })
 }
 
+/// Whether the field's own name, id or autocomplete calls it a username.
+fn username_hinted(username: &NonTypeClassificationRecord) -> bool {
+    username
+        .login_field
+        .as_ref()
+        .is_some_and(|facts| username_like(&facts.name) || username_like(&facts.id))
+        || username
+            .target_autocomplete_tokens
+            .iter()
+            .any(|token| username_like(token))
+}
+
+/// Whether these two fields are one login. [`BrowserPlane::plan_fill_login`]
+/// asks this of the snapshot, and the CDP driver asks it again of the live page
+/// right before it fills, so both use one rule.
+///
+/// Many sites send a login by script and put its fields outside any form. A
+/// form is what normally says which fields belong together, so without one the
+/// page has to say it in other ways: the name field must call itself one, and
+/// must stand before the password in the same frame with no other password
+/// between them. Being the only text field before the password is not enough,
+/// because that field could belong to anything else on the page.
+///
+/// If either field has a form, only the form rules apply. The caller still has
+/// to compare the two forms then.
+pub(super) fn check_login_pair(
+    username: (&BackendNodeIdentity, &NonTypeClassificationRecord),
+    password: (&BackendNodeIdentity, &NonTypeClassificationRecord),
+) -> Result<(), &'static str> {
+    let ((username_node, username), (password_node, password)) = (username, password);
+    if username.form_owner.is_some() || password.form_owner.is_some() {
+        return check_username_field(username, password);
+    }
+    check_field_kind(LoginField::Password, password)?;
+    let says_username =
+        username.effective_input_type.as_deref() == Some("email") || username_hinted(username);
+    if !plausible_username_input(username) || !says_username {
+        return Err("not_a_username_field");
+    }
+    let apart = Err("not_in_the_password_form");
+    // Document positions count from the start of one frame's document, so they
+    // say nothing about fields of two frames.
+    if username_node.target_id != password_node.target_id
+        || username_node.frame_id != password_node.frame_id
+    {
+        return apart;
+    }
+    let (Some(user), Some(pass)) = (&username.login_field, &password.login_field) else {
+        return apart;
+    };
+    let (Some(user_order), Some(pass_order)) = (user.document_order, pass.document_order) else {
+        return apart;
+    };
+    // The password itself is not among the ones before it, so an equal count
+    // means that none stands between the two.
+    if user_order < pass_order
+        && user.formless_preceding_passwords.is_some()
+        && user.formless_preceding_passwords == pass.formless_preceding_passwords
+    {
+        Ok(())
+    } else {
+        apart
+    }
+}
+
 pub(super) fn username_uses_form_heuristic(username: &NonTypeClassificationRecord) -> bool {
     check_field_kind(LoginField::Username, username).is_err()
 }
 
-pub(super) fn check_username_field(
+fn check_username_field(
     username: &NonTypeClassificationRecord,
     password: &NonTypeClassificationRecord,
 ) -> Result<(), &'static str> {
@@ -1034,13 +1110,7 @@ pub(super) fn check_username_field(
         return Ok(());
     }
     let refused = Err("not_a_username_field");
-    if username.target_kind != TargetKind::Input
-        || username.is_credential_field()
-        || search_or_hidden(username)
-        || !matches!(
-            username.effective_input_type.as_deref(),
-            None | Some("text") | Some("email")
-        )
+    if !plausible_username_input(username)
         || username.form_owner.is_none()
         || username.form_owner != password.form_owner
     {
@@ -1055,12 +1125,7 @@ pub(super) fn check_username_field(
     if user_order >= pass_order {
         return refused;
     }
-    if username_like(&user.name)
-        || username_like(&user.id)
-        || username
-            .target_autocomplete_tokens
-            .iter()
-            .any(|token| username_like(token))
+    if username_hinted(username)
         || (pass.preceding_text_inputs == 1
             && user
                 .form_start_order
@@ -1237,14 +1302,16 @@ impl BrowserPlane {
                 frame: record.frame_document.clone(),
             });
         }
-        check_username_field(&fields[0].classification, &fields[1].classification).map_err(
-            |reason_code| BrowserError::InvalidRequest {
-                field: LoginField::Username.argument().into(),
-                reason_code,
-            },
-        )?;
-        let password_form = &fields[1].classification.form_owner;
-        if password_form.is_none() || fields[0].classification.form_owner != *password_form {
+        check_login_pair(
+            (&fields[0].identity, &fields[0].classification),
+            (&fields[1].identity, &fields[1].classification),
+        )
+        .map_err(|reason_code| BrowserError::InvalidRequest {
+            field: LoginField::Username.argument().into(),
+            reason_code,
+        })?;
+        // Also refuses a pair of which only one field has a form.
+        if fields[0].classification.form_owner != fields[1].classification.form_owner {
             return Err(BrowserError::InvalidRequest {
                 field: LoginField::Username.argument().into(),
                 reason_code: "not_in_the_password_form",
@@ -1936,6 +2003,7 @@ mod tests {
             document_order: Some(3),
             form_start_order: Some(1),
             preceding_text_inputs: 0,
+            formless_preceding_passwords: Some(0),
         });
         assert_eq!(classification.canonical_bytes().unwrap(), bytes);
         assert_eq!(classification.try_fingerprint().unwrap(), fingerprint);

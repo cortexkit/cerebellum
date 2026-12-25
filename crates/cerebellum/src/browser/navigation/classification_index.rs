@@ -47,6 +47,8 @@ pub(super) struct DomIndexes {
     pub(super) base_href: Option<String>,
     pub(super) document_order: Vec<Option<usize>>,
     pub(super) preceding_text_inputs: Vec<usize>,
+    /// Document positions of the password inputs, in ascending order.
+    password_orders: Vec<usize>,
     contenteditable: Vec<Option<bool>>,
 }
 struct PreparedDocument {
@@ -245,6 +247,18 @@ pub(super) fn classify_refs(
 }
 
 impl DomClassificationContext<'_> {
+    pub(super) fn formless_preceding_passwords(&self, index: usize) -> Option<usize> {
+        if self.indexes.form_owners[index].is_some() {
+            return None;
+        }
+        let own = self.indexes.document_order[index]?;
+        Some(
+            self.indexes
+                .password_orders
+                .partition_point(|order| *order < own),
+        )
+    }
+
     pub(super) fn with_native_input_effects(
         &self,
         record: NonTypeClassificationRecord,
@@ -466,6 +480,32 @@ impl PreparedDocument {
                 *count += 1;
             }
         }
+        // Fields inside a shadow root have no document position of their own.
+        // Give their password inputs the position of the element that holds
+        // the root, so that one cannot stand unseen between two login fields.
+        let mut password_orders = Vec::new();
+        for (index, node) in counted.iter().enumerate() {
+            let password = node.local_name == "input"
+                && node
+                    .attributes
+                    .get("type")
+                    .is_some_and(|kind| kind.eq_ignore_ascii_case("password"));
+            if !password {
+                continue;
+            }
+            let mut holder = Some(index);
+            // The bound ends the walk when a broken capture has a parent cycle.
+            for _ in 0..nodes.len() {
+                work.step();
+                let Some(current) = holder else { break };
+                if let Some(order) = document_order[current] {
+                    password_orders.push(order);
+                    break;
+                }
+                holder = parents[current];
+            }
+        }
+        password_orders.sort_unstable();
         let mut label_controls = HashMap::new();
         let mut controls_by_form: HashMap<usize, Vec<usize>> = HashMap::new();
         for (index, node) in counted.iter().enumerate() {
@@ -511,6 +551,7 @@ impl PreparedDocument {
                 base_href,
                 document_order,
                 preceding_text_inputs,
+                password_orders,
                 contenteditable,
             },
         })
@@ -532,6 +573,32 @@ mod tests {
             "https://example.com",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn login_fields_without_a_form_count_the_passwords_before_them() {
+        let dom = json!({"nodes":[
+            {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+            {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"input","attributes":["name","user"]},
+            {"nodeId":3,"backendNodeId":3,"parentId":1,"nodeType":1,"localName":"input","attributes":["type","PASSWORD"]},
+            {"nodeId":4,"backendNodeId":4,"parentId":1,"nodeType":1,"localName":"div","attributes":[],"shadowRoots":[{"nodeId":5}]},
+            {"nodeId":5,"backendNodeId":5,"nodeType":11,"localName":"#document-fragment"},
+            {"nodeId":6,"backendNodeId":6,"parentId":5,"nodeType":1,"localName":"input","attributes":["type","password"]},
+            {"nodeId":7,"backendNodeId":7,"parentId":1,"nodeType":1,"localName":"input","attributes":["name","login"]},
+            {"nodeId":8,"backendNodeId":8,"parentId":1,"nodeType":1,"localName":"form","attributes":[]},
+            {"nodeId":9,"backendNodeId":9,"parentId":8,"nodeType":1,"localName":"input","attributes":["type","password"]}
+        ]});
+        let count = |backend| {
+            classify(&dom, backend)
+                .login_field
+                .unwrap()
+                .formless_preceding_passwords
+        };
+        assert_eq!(count(2), Some(0));
+        assert_eq!(count(3), Some(0), "a password does not precede itself");
+        assert_eq!(count(7), Some(2), "a password in a shadow root counts");
+        assert_eq!(count(6), None, "no document position in a shadow root");
+        assert_eq!(count(9), None, "a field with a form has no such fact");
     }
 
     #[test]
