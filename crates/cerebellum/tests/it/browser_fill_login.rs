@@ -35,11 +35,13 @@ use cerebellum::browser::navigation::{
 use cerebellum::browser_launch::ExecutableIdentityCheckpoints;
 use cerebellum::browser_launch_readiness::{CdpPipeIo, PipeRead};
 use cerebellum::browser_session::{
-    BrowserSessionLauncher, CleanupStage, LaunchedBrowser, NavigationDriveError,
+    BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, BrowserSessionLauncher,
+    CleanupStage, ClickDriveError, ClickNavigation, LaunchedBrowser, NavigationDriveError,
     OwnedBrowserProcess, ProcessControlFailure, SessionCleanup,
 };
 use cerebellum::cdp::{CdpFrameDecoder, CdpTransport};
 use cerebellum::cingulate_client::ScriptedAnswer;
+use cerebellum::classification::{ClassificationUnavailable, NonTypeClassificationRecord};
 use cerebellum::coordinate::{TransformInputs, ViewportObservation};
 use cerebellum::snapshot_store::{
     AxRecord, BackendNodeIdentity, CommittedDocument, RefRecord, SnapshotKind, SnapshotRef,
@@ -157,6 +159,10 @@ struct Page {
     navigate_after_first_insert: bool,
     /// The form is gone from the document.
     form_removed: bool,
+    /// The next click or typed text makes the page go back to the filled one.
+    input_goes_back: bool,
+    /// Text can be typed without the geometry that this page doesn't have.
+    typing_works: bool,
 }
 
 impl Default for Page {
@@ -192,6 +198,8 @@ impl Default for Page {
             inserted: Vec::new(),
             navigate_after_first_insert: false,
             form_removed: false,
+            input_goes_back: false,
+            typing_works: false,
         }
     }
 }
@@ -228,6 +236,37 @@ impl Shared {
         page.password_type = "text".into();
         page.values.insert(USERNAME_NODE, USERNAME.into());
         page.values.insert(PASSWORD_NODE, PASSWORD.into());
+    }
+
+    /// The tab goes on to another page of the site, which has a form as well.
+    fn go_to_another_form(&self) {
+        let mut page = self.lock();
+        page.document += 1;
+        page.main_url = format!("{SITE}/next");
+        page.values.clear();
+        page.input_goes_back = true;
+    }
+
+    /// What Chrome reports after input: the page went back, or nothing happened.
+    fn after_input(&self) -> BrowserClickOutcome {
+        let navigation = if std::mem::take(&mut self.lock().input_goes_back) {
+            self.go_back_to_filled_page();
+            let mut tracker = cerebellum::browser::Tracker::default();
+            let url = format!("{SITE}/signin?name={USERNAME}&password={PASSWORD}");
+            tracker.main_frame_navigated(Some(MAIN.into()), url);
+            tracker.load(std::time::Instant::now());
+            ClickNavigation::MainFrame(Box::new(tracker))
+        } else {
+            ClickNavigation::NoneObserved { window_ms: 1 }
+        };
+        let position = BrowserClickPosition {
+            x_css: 0.0,
+            y_css: 0.0,
+        };
+        BrowserClickOutcome::Clicked {
+            position,
+            navigation,
+        }
     }
 
     fn value(&self, node: u64) -> String {
@@ -734,8 +773,58 @@ impl OwnedBrowserProcess for Process {
         clear_first: bool,
         deadline_ms: u64,
     ) -> Result<cerebellum::browser_type::BrowserTypeResult, NavigationDriveError> {
+        if self.page.lock().typing_works {
+            self.page.after_input();
+            return Ok(cerebellum::browser_type::BrowserTypeResult::Ok);
+        }
         self.driver
             .type_classified(context_key, target, text, clear_first, deadline_ms)
+    }
+
+    fn click_classified(
+        &mut self,
+        _: &str,
+        _: &BackendNodeIdentity,
+        _: u64,
+        _: &str,
+        _: Option<&NonTypeClassificationRecord>,
+        _: u64,
+        _: &mut dyn FnMut(BrowserInputEvent),
+    ) -> Result<BrowserClickOutcome, ClickDriveError> {
+        Ok(self.page.after_input())
+    }
+
+    fn classify_point(
+        &mut self,
+        _: &str,
+        _: BrowserClickPosition,
+        document_epoch: u64,
+        document_url: &str,
+        _: u64,
+    ) -> Result<Result<NonTypeClassificationRecord, ClassificationUnavailable>, NavigationDriveError>
+    {
+        let identity = BackendNodeIdentity::new(TARGET, MAIN, USERNAME_NODE).unwrap();
+        let dom = self.page.lock().dom();
+        let origin = cerebellum::classification::canonical_origin_from_url(document_url).unwrap();
+        Ok(classify_flattened_document(
+            &dom,
+            &identity,
+            document_epoch,
+            &origin,
+        ))
+    }
+
+    fn click_point_classified(
+        &mut self,
+        _: &str,
+        _: BrowserClickPosition,
+        _: u64,
+        _: &str,
+        _: &NonTypeClassificationRecord,
+        _: u64,
+        _: &mut dyn FnMut(BrowserInputEvent),
+    ) -> Result<BrowserClickOutcome, ClickDriveError> {
+        Ok(self.page.after_input())
     }
 
     fn check_fill_login(
@@ -2254,10 +2343,17 @@ async fn navigation_reply_releases_quarantine_only_after_main_loader_replacement
             arguments(format!("{SITE}/signin#fragment")),
         )
         .await;
+    // The page got its new address, so the call doesn't say that nothing was done. Its
+    // page still can't be read.
+    assert_eq!(same_document["outcome"], "ok", "{same_document}");
     assert_eq!(
-        reason_code(&same_document),
+        reason_code(&same_document["read_page"]),
         "filled_login_expired",
         "{same_document}"
+    );
+    assert_eq!(
+        reason_code(&fixture.screenshot().await),
+        "filled_login_expired"
     );
     let replaced = fixture
         .call("browser.navigate", arguments(format!("{SITE}/home")))
@@ -2336,6 +2432,90 @@ async fn a_filled_page_that_comes_back_is_not_read_until_it_is_opened_anew() {
         assert_eq!(anew["outcome"], "ok", "{anew}");
         assert_eq!(fixture.snapshot("ax").await["outcome"], "ok");
         assert_eq!(fixture.screenshot().await["outcome"], "ok");
+    }
+}
+
+/// Input that was sent is never answered as if it had been refused, or the Fonso does it
+/// again. The page can't be read then, because the input led back to a filled page or
+/// because the login has been on the page for too long.
+#[tokio::test]
+#[cfg(not(windows))] // Needs Windows fill_login.
+async fn input_that_ends_on_a_filled_page_is_reported_as_sent() {
+    for goes_back in [true, false] {
+        for action in ["click", "type", "click_point"] {
+            let window = Duration::from_millis(if goes_back { 600_000 } else { 300 });
+            let fixture = fixture_with_window(Page::default(), VaultState::default(), window).await;
+            fixture.page.lock().typing_works = true;
+            assert_eq!(fixture.fill(false).await["outcome"], "ok");
+            if goes_back {
+                fixture.page.go_to_another_form();
+            } else if action == "click_point" {
+                // There is no picture of a page that holds a filled login.
+                continue;
+            }
+            let read = if action == "click_point" {
+                fixture.screenshot().await
+            } else {
+                fixture.snapshot("ax").await
+            };
+            if !goes_back {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+
+            let mut arguments = json!({"snapshot_id": read["snapshot_id"]});
+            if action == "click_point" {
+                for (field, value) in [("x_px", 0), ("y_px", 0)] {
+                    arguments[field] = json!(value);
+                }
+                arguments["image_width_px"] = json!(1);
+                arguments["image_height_px"] = json!(1);
+            } else {
+                arguments["ref"] = json!(named_ref(&read, "Email"));
+            }
+            match action {
+                "type" => arguments["text"] = json!("ordinary"),
+                _ => {
+                    arguments["intent"] = json!("use the test page");
+                    arguments["severity"] = json!({"tier":3,"credential":false,"financial":false});
+                }
+            }
+            let reply = fixture.call(&format!("browser.{action}"), arguments).await;
+            let case = format!("{action}, goes back: {goes_back}: {reply}");
+            assert_eq!(reply["outcome"], "ok", "{case}");
+            assert_eq!(
+                reply["state_text"],
+                "Sent; no change on the page yet. Don't repeat the action; read the page again.\nThe page could not be read after input. Take a snapshot before acting again.\n",
+                "{case}"
+            );
+            assert!(!contains_password(&reply), "{case}");
+            assert!(!reply.to_string().contains(USERNAME), "{case}");
+            assert!(fixture.planes.browser.result_schema_findings().is_empty());
+
+            let read = fixture
+                .call("browser.snapshot", json!({"mode": "ax"}))
+                .await;
+            assert_eq!(reason_code(&read), "filled_login_expired", "{case}");
+        }
+    }
+}
+
+/// The same for a navigation that stays in the filled page.
+#[tokio::test]
+#[cfg(not(windows))] // Needs Windows fill_login.
+async fn a_navigation_within_a_filled_page_that_came_back_is_reported_as_done() {
+    let fixture = fixture(Page::default(), VaultState::default()).await;
+    assert_eq!(fixture.fill(false).await["outcome"], "ok");
+    fixture.page.navigate_away();
+    assert_eq!(fixture.screenshot().await["outcome"], "ok");
+    fixture.page.go_back_to_filled_page();
+    assert_came_back(&fixture.screenshot().await);
+    for read_page in [false, true] {
+        let arguments = json!({"url":format!("{SITE}/signin#{read_page}"),"intent":"navigate the test page","wait":"none","read_page":read_page,"severity":{"tier":1,"credential":false,"financial":false}});
+        let reply = fixture.call("browser.navigate", arguments).await;
+        assert_eq!(reply["outcome"], "ok", "{reply}");
+        assert_came_back(&reply["read_page"]);
+        assert!(!contains_password(&reply), "{reply}");
+        assert!(fixture.planes.browser.result_schema_findings().is_empty());
     }
 }
 

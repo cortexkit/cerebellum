@@ -899,6 +899,14 @@ impl BrowserPlane {
             .is_some_and(|context| context.fill_window.is_some())
     }
 
+    /// Have the tab remember this document as one that a login was filled into before.
+    #[cfg(test)]
+    pub(crate) async fn note_filled_page_for_test(&self, identity: &RouteIdentity, loader: &str) {
+        let mut state = self.state.lock().await;
+        let context = state.contexts.get_mut(&identity.conversation_key).unwrap();
+        context.filled_pages.insert(loader.to_owned());
+    }
+
     /// Decide whether a read of the tab may go ahead while it is in a fill
     /// window, and which fields to mask if it does. `live` is the document
     /// the read authorized against.
