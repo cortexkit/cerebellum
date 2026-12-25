@@ -14,8 +14,9 @@ use super::{Adapter, Budget, DraftHead, MailDraft, MailError, Refusal};
 /// Event time for listing the drafts before the reply is made.
 pub(super) const BEFORE_TIMEOUT: Duration = Duration::from_secs(1);
 /// For all questions after the Save and the waiting between them. The draft was
-/// there 0.3 s after the Save, also without a connection.
-pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+/// there 0.3 s after the Save, also without a connection. While Mail reads a large
+/// mailbox, it can take several seconds.
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const BETWEEN_LOOKS: Duration = Duration::from_millis(200);
 
 /// The numbers of the messages that were in Mail's drafts at one moment.
@@ -67,6 +68,7 @@ impl Drafts {
                         return Ok(Place::NoContent);
                     }
                     if !is_ours(&head, draft) {
+                        others.insert(number);
                         return Ok(Place::Nowhere);
                     }
                     let content = budget.event_in(&mut left, Duration::ZERO, |time| {
@@ -79,9 +81,7 @@ impl Drafts {
                     Ok(Place::Below) => return Err(below_original()),
                     // Mail may not have all of it yet, so it is read again.
                     Ok(Place::NoContent) => unfinished = true,
-                    Ok(Place::Nowhere) => {
-                        others.insert(number);
-                    }
+                    Ok(Place::Nowhere) => {}
                     Err(error) => {
                         failed.get_or_insert(error);
                     }
