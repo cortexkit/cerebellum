@@ -958,7 +958,7 @@ async fn live_daemon_declares_browser_controls_without_an_executable() {
     // Connected Devices finds the modules that take signed permissions here.
     assert_eq!(
         serde_json::to_value(&entry.role_declarations).unwrap(),
-        serde_json::json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1"]}})
+        serde_json::json!({"fleet-guard/v1": {"kinds": ["fleet-grant/v1", "fleet-revoke/v1", "fleet-deny/v1", "fleet-deny-lift/v1"]}})
     );
     // The supervising module checks for this before it reports turn endings.
     assert!(entry
