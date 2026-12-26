@@ -39,11 +39,11 @@ pub(crate) mod fenced_fixture;
 mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
-pub(crate) use storage::save_private_atomic;
 #[cfg(all(test, unix))]
 pub(crate) use storage::{
     clear_grant_write_faults, fail_grant_write_at, fail_next_grant_directory_sync, FaultPoint,
 };
+pub(crate) use storage::{save_private_atomic, save_private_atomic_with};
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 #[doc(hidden)]
 pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};

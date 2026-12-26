@@ -21,7 +21,7 @@
 //!   answer.
 //! - [`stand_in`]: what counts for 30 minutes while such a record can't count yet.
 //! - [`email_card`]: the same for the card about one email.
-//! - [`store`]: the file, and the mark that stays out of backups.
+//! - [`store`]: the file, and the mark that no copy of it can stand for.
 //! - [`carrier`]: the calls to Connected Devices, which carries the records.
 //! - [`key_book`]: which keys count and which group this computer is in, watched for
 //!   as long as the module runs.
@@ -323,8 +323,9 @@ impl Problem {
 }
 
 impl Fleet {
-    /// The person's own file and mark.
-    pub(crate) fn production() -> Self {
+    /// The person's own file and mark. `machine` is the id of this computer's hardware that
+    /// the other permission stores use.
+    pub(crate) fn production(machine: Option<String>) -> Self {
         let Some(data_home) = cerebellum_core::platform_dirs::data_home() else {
             return Self::default();
         };
@@ -335,14 +336,16 @@ impl Fleet {
         Self::open(
             &cerebellum_core::format_floor::module_directory(&data_home),
             exclusion,
+            machine,
         )
     }
 
     pub(crate) fn open(
         module: &Path,
         exclusion: Option<Box<dyn crate::login_capture::BackupExclusion>>,
+        machine: Option<String>,
     ) -> Self {
-        let place = Place::new(module, exclusion);
+        let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
         let mut records = Records {
             something_was_shared: mark.is_some(),

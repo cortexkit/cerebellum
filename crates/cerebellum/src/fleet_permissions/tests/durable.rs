@@ -258,6 +258,123 @@ async fn a_journal_from_a_backup_pauses_until_every_removal_was_delivered_again(
     assert_eq!(left, [id(2)]);
 }
 
+/// Copy every file and folder in `from`, as any program does.
+fn copy_all(from: &Path, to: &Path) {
+    cerebellum_core::private_fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_all(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// A copy of the whole folder has the mark, too. It's from before the removal.
+#[tokio::test]
+async fn a_copy_of_the_whole_folder_pauses_until_every_removal_was_delivered_again() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Restored {
+        InPlaceOfTheFolder,
+        IntoTheFolder,
+        OnAnotherComputer,
+    }
+    use Restored::*;
+    for restored in [InPlaceOfTheFolder, IntoTheFolder, OnAnotherComputer] {
+        let mut desk = Desk::ready().await;
+        desk.deliver(&permission(1)).await.unwrap();
+        desk.deliver(&permission(2)).await.unwrap();
+        let copy = desk.module.with_extension("copy");
+        if restored == OnAnotherComputer {
+            // Even if everything in the file system were the same.
+            desk.machine = "another machine";
+        } else {
+            copy_all(&desk.module, &copy);
+            desk.deliver(&removal(20, 1)).await.unwrap();
+            desk.deliver(&removal(21, 2)).await.unwrap();
+        }
+        match restored {
+            InPlaceOfTheFolder => {
+                std::fs::remove_dir_all(&desk.module).unwrap();
+                std::fs::rename(&copy, &desk.module).unwrap();
+            }
+            IntoTheFolder => {
+                // As most backup programs do it: a new file takes the place of the old one.
+                for file in [desk.file(), desk.mark()] {
+                    let its = copy.join(file.strip_prefix(&desk.module).unwrap());
+                    std::fs::rename(its, file).unwrap();
+                }
+            }
+            OnAnotherComputer => {}
+        }
+        desk.restart();
+        assert_eq!(desk.grants.shared_rows().len(), 2, "{restored:?}");
+        assert!(!desk.allows(SITE, COMPOSE), "{restored:?}");
+        if restored != OnAnotherComputer {
+            desk.deliver(&removal(20, 1)).await.unwrap();
+            desk.deliver(&removal(21, 2)).await.unwrap();
+        }
+        desk.caught_up().await;
+        assert_eq!(
+            desk.allows(SITE, COMPOSE),
+            restored == OnAnotherComputer,
+            "{restored:?}"
+        );
+        // One pause is enough.
+        desk.restart();
+        assert!(!desk.grants.fleet.records().paused, "{restored:?}");
+    }
+}
+
+/// The volume or a folder above has another name since. The files are the same ones.
+#[tokio::test]
+async fn a_start_and_another_name_of_the_volume_dont_pause() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE));
+    let renamed = desk.module.with_extension("renamed");
+    std::fs::rename(&desk.module, &renamed).unwrap();
+    desk.module = renamed;
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+#[tokio::test]
+async fn a_mark_of_the_version_before_pauses_once_and_that_version_reads_none_in_this_one() {
+    let mut desk = Desk::ready().await;
+    desk.deliver(&permission(1)).await.unwrap();
+    let text = std::fs::read_to_string(desk.mark()).unwrap();
+    // The version before gives the whole text to the library, and so does the library's
+    // own reader.
+    assert_eq!(cortexkit_fleet_guard::Mark::parse(&text), None);
+    let (before, _) = text.split_once(' ').unwrap();
+    assert!(cortexkit_fleet_guard::Mark::parse(before).is_some());
+    std::fs::write(desk.mark(), before).unwrap();
+    desk.restart();
+    assert!(!desk.allows(SITE, COMPOSE));
+    desk.caught_up().await;
+    assert!(desk.allows(SITE, COMPOSE));
+    desk.restart();
+    assert!(desk.allows(SITE, COMPOSE));
+}
+
+/// Each save puts a new file in the place of the one before.
+#[test]
+fn a_mark_can_be_read_after_every_save() {
+    let desk = Desk::new();
+    let place = Place::new(&desk.module, None, Some("machine".into()));
+    for digit in ["a", "b", "b", "c"] {
+        let mark = cortexkit_fleet_guard::Mark::parse(&digit.repeat(64)).unwrap();
+        place.save_mark(&mark).unwrap();
+        assert_eq!(place.load_mark(), Some(mark));
+    }
+    let elsewhere = Place::new(&desk.module, None, Some("another machine".into()));
+    assert_eq!(elsewhere.load_mark(), None);
+}
+
 #[tokio::test]
 async fn a_lost_file_counts_as_a_restore() {
     let mut desk = Desk::ready().await;

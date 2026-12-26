@@ -270,9 +270,18 @@ fn decode_state(bytes: &[u8]) -> Result<AgentGrantStoreState, AgentGrantStoreErr
 }
 
 pub(crate) fn save_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    save_private_atomic_with(path, |_| Ok(bytes.to_vec()))
+}
+
+/// Like [`save_private_atomic`], for a content that depends on the file itself. `content`
+/// gets the new file, which is still empty. It only gets another name afterwards.
+pub(crate) fn save_private_atomic_with(
+    path: &Path,
+    content: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+) -> io::Result<()> {
     crate::permission_files::check(path)?;
     cerebellum_core::private_fs::create_dir_all_durable(directory_of(path))?;
-    atomic_replace(path, bytes, FaultPoint::Other).map_err(|failure| failure.error)
+    atomic_replace_with(path, content, FaultPoint::Other).map_err(|failure| failure.error)
 }
 
 fn directory_of(path: &Path) -> &Path {
@@ -317,6 +326,14 @@ struct AtomicWriteFailure {
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8], point: FaultPoint) -> Result<(), AtomicWriteFailure> {
+    atomic_replace_with(path, |_| Ok(bytes.to_vec()), point)
+}
+
+fn atomic_replace_with(
+    path: &Path,
+    content: impl FnOnce(&fs::File) -> io::Result<Vec<u8>>,
+    point: FaultPoint,
+) -> Result<(), AtomicWriteFailure> {
     crate::permission_files::check(path).map_err(|error| AtomicWriteFailure {
         error,
         replaced: false,
@@ -326,7 +343,8 @@ fn atomic_replace(path: &Path, bytes: &[u8], point: FaultPoint) -> Result<(), At
     let mut replaced = false;
     let written = (|| {
         let mut file = cerebellum_core::private_fs::create_new_file(&temporary)?;
-        file.write_all(bytes)?;
+        let bytes = content(&file)?;
+        file.write_all(&bytes)?;
         if point == FaultPoint::Marker {
             check_fault(FaultPoint::MarkerFileSync)?;
         }

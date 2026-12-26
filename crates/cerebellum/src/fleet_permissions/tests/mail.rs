@@ -646,13 +646,19 @@ async fn the_files_of_the_version_before_this_one_open() {
     crate::agent_grants::save_private_atomic(&desk.mark(), MARK).unwrap();
     desk.devices.go_silent();
     desk.restart();
-    assert!(desk.allows("https://www.example.com", COMPOSE));
-    assert!(!desk.allows("https://example.org", COMPOSE));
+    // That mark doesn't say where it was written, so everything pauses once.
+    let [row] = &desk.grants.shared_rows()[..] else {
+        panic!("one was removed, and the other one is there");
+    };
+    assert!(row.is_paused());
+    assert!(!desk.allows("https://www.example.com", COMPOSE));
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    assert!(desk.health().is_empty());
-    assert_eq!(std::fs::read(desk.file()).unwrap(), FILE);
     // It goes on from there, and reads what it saves itself.
     desk.devices.say(|_| {});
+    desk.caught_up().await;
+    assert!(desk.allows("https://www.example.com", COMPOSE));
+    assert!(!desk.allows("https://example.org", COMPOSE));
+    assert!(desk.health().is_empty());
     let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
     desk.deliver(&boss).await.unwrap();
     desk.restart();

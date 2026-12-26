@@ -409,6 +409,8 @@ impl BackupExclusion for Tool {
 pub(super) struct Desk {
     _scratch: cortexkit_test_support::ScratchDir,
     module: PathBuf,
+    /// The id of its hardware.
+    machine: &'static str,
     pub(super) clock: Arc<ManualWallClock>,
     pub(super) uptime: Arc<TestWebsiteClock>,
     pub(super) devices: Arc<Devices>,
@@ -442,7 +444,7 @@ impl Desk {
         let ended = EndedAgents::default();
         let time_machine = Arc::new(time_machine);
         let (grants, rules) = start(
-            &module,
+            (&module, "machine"),
             (&clock, &uptime),
             &devices,
             &ended,
@@ -456,6 +458,7 @@ impl Desk {
             setting,
             _scratch: scratch,
             module,
+            machine: "machine",
             clock,
             uptime,
             devices,
@@ -511,7 +514,7 @@ impl Desk {
     pub(super) fn reopen(&mut self, between: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
         let mut after: Box<dyn FnOnce()> = Box::new(|| {});
         (self.grants, self.rules) = start(
-            &self.module,
+            (&self.module, self.machine),
             (&self.clock, &self.uptime),
             &self.devices,
             &self.ended,
@@ -599,7 +602,7 @@ impl Desk {
 }
 
 fn start(
-    module: &Path,
+    (module, machine): (&Path, &str),
     (clock, uptime): (&Arc<ManualWallClock>, &Arc<TestWebsiteClock>),
     devices: &Arc<Devices>,
     ended: &EndedAgents,
@@ -611,9 +614,10 @@ fn start(
     let storage =
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
-    let fleet = Fleet::open(module, Some(Box::new(Tool(time_machine.clone()))));
+    let exclusion = Box::new(Tool(time_machine.clone()));
+    let fleet = Fleet::open(module, Some(exclusion), Some(machine.to_owned()));
     between();
-    let grants = AgentGrants::open_filesystem(storage, Some("machine".into()))
+    let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
         .with_lease_clock(uptime.clone())
         .with_ended_agents(ended.clone())
