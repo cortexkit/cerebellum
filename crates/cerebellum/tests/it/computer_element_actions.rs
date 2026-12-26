@@ -2501,6 +2501,28 @@ fn running(
     }
 }
 
+#[tokio::test]
+async fn a_name_missing_from_an_incomplete_running_list_can_be_retried() {
+    if crate::windows_app_reader_bound() {
+        return;
+    }
+    let desk = desk();
+    desk.state().running = Some(vec![running("Fixture", TARGET_BUNDLE_ID, grant().pid)]);
+    desk.state().running_complete = false;
+    let answer = serve(
+        &plane(&desk),
+        &granted_management().await,
+        "computer.read_state",
+        json!({"target": "Other"}),
+    )
+    .await;
+    assert_eq!(answer["outcome"], "no_running_app_named", "{answer}");
+    assert_eq!(
+        answer["remedy"],
+        "The list of running apps could not be read completely. Try again once.",
+    );
+}
+
 /// A target given as a name: one running match is read, several are refused
 /// as `ambiguous_app` with the candidates, none as `no_running_app_named`;
 /// a bundle identity nobody runs is still `not_running`. Every reply passes
