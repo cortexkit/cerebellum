@@ -231,6 +231,15 @@ mod source_tests {
 
 /// Unfold before splitting content lines; quoted parameter delimiters are data.
 pub(crate) fn components(text: &str) -> Result<Vec<Component>, ParseError> {
+    components_joining(text, None)
+}
+
+/// As `components`, but a property may repeat the parameter `joined`. Its
+/// values are kept as one comma-separated list; other repeats are refused.
+pub(crate) fn components_joining(
+    text: &str,
+    joined: Option<&str>,
+) -> Result<Vec<Component>, ParseError> {
     let mut lines: Vec<String> = Vec::new();
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -263,13 +272,20 @@ pub(crate) fn components(text: &str) -> Result<Vec<Component>, ParseError> {
         let mut params = BTreeMap::new();
         for field in &fields[1..] {
             let (key, value) = field.split_once('=').ok_or(ParseError::Syntax)?;
-            if key.is_empty()
-                || value.is_empty()
-                || params
-                    .insert(key.to_ascii_uppercase(), value.trim_matches('"').to_owned())
-                    .is_some()
-            {
+            if key.is_empty() || value.is_empty() {
                 return Err(ParseError::Syntax);
+            }
+            let value = value.trim_matches('"');
+            match params.entry(key.to_ascii_uppercase()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value.to_owned());
+                }
+                Entry::Occupied(mut entry) if joined == Some(entry.key().as_str()) => {
+                    let list: &mut String = entry.get_mut();
+                    list.push(',');
+                    list.push_str(value);
+                }
+                Entry::Occupied(_) => return Err(ParseError::Syntax),
             }
         }
         if name == "BEGIN" {

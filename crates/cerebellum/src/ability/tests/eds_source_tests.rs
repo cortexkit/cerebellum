@@ -1088,3 +1088,34 @@ async fn eds_source_task_with_start_and_duration_has_a_due_time() {
         );
     }
 }
+
+#[tokio::test]
+async fn eds_source_contact_with_two_phone_types_is_listed_and_read() {
+    let card = |uid: &str, phone: &str| {
+        (
+            uid.to_owned(),
+            format!("BEGIN:VCARD\nVERSION:3.0\nUID:{uid}\nN:{uid};Given;;;\n{phone}\nEND:VCARD"),
+        )
+    };
+    let (planes, _) = eds_fixture(data(
+        Token::Contacts,
+        vec![
+            card("list", "TEL;TYPE=WORK,VOICE:123"),
+            card("repeated", "TEL;TYPE=WORK;TYPE=VOICE:123"),
+        ],
+    ));
+    let reply = body(&list(&planes, Token::Contacts, json!({})).await);
+    assert!(reply.get("omitted").is_none());
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(
+            item["phones"],
+            json!([{"label":"WORK,VOICE","value":"123"}])
+        );
+        assert_eq!(
+            body(&get(&planes, Token::Contacts, &item["id"]).await)["item"],
+            *item
+        );
+    }
+}
