@@ -2016,6 +2016,7 @@ pub async fn run_entry() -> Result<(), ModuleError> {
     cerebellum_macos::apple_mail::open_events_for_module();
     record_private_state_tightening();
     record_engram_catalog_write();
+    take_restore_note();
     cerebellum_computer::dispatch::load_needs_front_restore_predictor(
         cerebellum_core::platform_dirs::data_home().as_deref(),
     );
@@ -4517,6 +4518,20 @@ fn record_engram_catalog_write() {
         if cerebellum_core::engram_catalog::write_catalog(&root).is_err() {
             ENGRAM_CATALOG_WRITE_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+}
+
+/// After a restore from a backup, the CortexKit service leaves a note in the
+/// data folder, `restored.json`, and expects the module to delete it. Nothing
+/// else is to do here: the service puts back only what may come back on this
+/// computer, and every store that comes back is checked when it's opened.
+///
+/// Called only from the production entry point, like the writer above.
+fn take_restore_note() {
+    if let Some(home) = cerebellum_core::platform_dirs::data_home() {
+        let root = cerebellum_core::format_floor::module_directory(&home);
+        // One that can't be deleted now is deleted at the next start.
+        let _ = std::fs::remove_file(root.join("restored.json"));
     }
 }
 

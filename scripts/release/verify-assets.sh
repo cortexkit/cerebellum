@@ -111,6 +111,16 @@ print(json.dumps({
         "ck-cerebellum": {"reports": revision},
         "ck-cerebellum-native-host": {"reports": host},
     },
+    # What `ck restore` puts back into this module's data folder. Permissions,
+    # audit records and move records belong to the computer that they were made
+    # on. Which chats read private content holds on every computer.
+    "restore": {
+        "how": "copy",
+        "entries": {
+            "cerebellum/agent-data-cuts": "this_computer",
+            "cerebellum/audit-journal": "this_computer",
+        },
+    },
 }, indent=2, ensure_ascii=False))
 PY
     exit ;;

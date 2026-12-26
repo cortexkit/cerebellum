@@ -30,6 +30,13 @@ expected = {
         "ck-cerebellum": {"reports": "fixture-revision"},
         "ck-cerebellum-native-host": {"reports": "1.2.3"},
     },
+    "restore": {
+        "how": "copy",
+        "entries": {
+            "cerebellum/agent-data-cuts": "this_computer",
+            "cerebellum/audit-journal": "this_computer",
+        },
+    },
 }
 if (not isinstance(formats, dict) or not formats
         or json.dumps(manifest, sort_keys=True) != json.dumps(expected, sort_keys=True)):
@@ -40,6 +47,22 @@ PY
 
 assert_manifest "$scratch/trusted/verify-assets.sh" "$pin"
 assert_manifest "$here/verify-assets.sh" "$here/readable-formats.json"
+
+# A new entry of the backup has to say whether it may come back on another
+# computer. Only what is named here does.
+bash "$here/verify-assets.sh" --release-manifest fixture-revision 1.2.3 4.5.6 > "$scratch/release-manifest.json"
+python3 -I - "$here/../../engram-catalog.json" "$scratch/release-manifest.json" <<'PY'
+import json
+import sys
+
+catalog, manifest = (json.load(open(path, encoding="utf-8")) for path in sys.argv[1:])
+backed_up = {entry["entry_id"] for entry in catalog["entries"] if entry["class"] == "portable"}
+same_computer = {name for name, where in manifest["restore"]["entries"].items() if where == "this_computer"}
+if same_computer != set(manifest["restore"]["entries"]) or not same_computer <= backed_up:
+    sys.exit("The restore entries must be backed-up entries that say this_computer")
+if backed_up - same_computer != {"cerebellum/private-content-marks"}:
+    sys.exit(f"These entries would come back on another computer: {sorted(backed_up - same_computer)}")
+PY
 
 refuses() {
   local expected=$1 status=0
