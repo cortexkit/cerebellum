@@ -751,27 +751,54 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
     ) -> Result<BrowserClickOutcome, ClickDriveError> {
+        let mut clock = SystemNavigationClock;
+        let deadline = clock
+            .now()
+            .checked_add(Duration::from_millis(deadline_ms))
+            .ok_or(ClickDriveError::Navigation(
+                NavigationDriveError::CdpFailure,
+            ))?;
+        self.ensure_attached(context_key, deadline, &mut clock)
+            .map_err(ClickDriveError::Navigation)?;
         let expected_frame = self.point_frame.clone();
+        let session = expected_frame
+            .as_ref()
+            .map(|frame| &frame.session_id)
+            .or(self.attachment.as_ref().map(|page| &page.session_id))
+            .cloned()
+            .ok_or(ClickDriveError::NoPosition)?;
+        // What takes time comes before the last look at the point, so that the
+        // page has little time to put something else there.
+        let tracker = self
+            .prepare_actuation(&session, deadline, &mut clock)
+            .map_err(ClickDriveError::Navigation)?;
         let actual = self
-            .classify_point(
+            .classify_point_before(
                 context_key,
                 position,
                 document_epoch,
                 document_url,
-                deadline_ms,
+                deadline,
+                &mut clock,
             )
             .map_err(ClickDriveError::Navigation)?;
         if actual.as_ref().ok() != Some(expected) || self.point_frame != expected_frame {
             return Err(ClickDriveError::ClassificationChanged);
         }
         let target = self.point_target.clone();
+        if target
+            .as_ref()
+            .is_some_and(|(looked_at, _)| *looked_at != session)
+        {
+            return Err(ClickDriveError::ClassificationChanged);
+        }
         self.click_point_with_clock(
             context_key,
             position,
             deadline_ms,
             input_dispatched,
-            &mut SystemNavigationClock,
-            target,
+            &mut clock,
+            Some((target, tracker)),
         )
         .map_err(|error| match error {
             ClickPointDriveError::Navigation(error) => ClickDriveError::Navigation(error),
@@ -1332,6 +1359,11 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
         }
 
+        // What takes time comes before the last look at the element, so that the
+        // page has little time to turn it into something else.
+        let tracker = self
+            .prepare_actuation(&attachment.session_id, deadline, clock)
+            .map_err(ClickDriveError::Navigation)?;
         if let Some(frame) = self.active_frame.clone() {
             if !self
                 .prepare_frame(context_key, &frame, deadline_ms)
@@ -1363,10 +1395,11 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             }
         }
 
-        self.actuate_input(
+        self.send_input(
             context_key,
             &attachment.session_id,
             actuation::Input::Mouse(position),
+            tracker,
             deadline,
             deadline_ms,
             input_dispatched,
@@ -1375,6 +1408,8 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         .map_err(ClickDriveError::Navigation)
     }
 
+    /// `prepared` is for a point that was classified: the document that input
+    /// into it goes to, and what `prepare_actuation` returned for that one.
     fn click_point_with_clock<C: NavigationClock>(
         &mut self,
         context_key: &str,
@@ -1382,7 +1417,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         deadline_ms: u64,
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
         clock: &mut C,
-        target: Option<(String, BrowserClickPosition)>,
+        prepared: Option<(Option<(String, BrowserClickPosition)>, Tracker)>,
     ) -> Result<BrowserClickOutcome, ClickPointDriveError> {
         let deadline = clock
             .now()
@@ -1399,6 +1434,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .ok_or(ClickPointDriveError::Navigation(
                 NavigationDriveError::CdpFailure,
             ))?;
+        // For a classified point this is the very last look. A scroll keeps the
+        // document and can put an equal element under the point, so classifying
+        // the point again misses it.
         let viewport = self
             .read_css_visual_viewport(&attachment.session_id, deadline, clock)
             .and_then(|visual| {
@@ -1420,12 +1458,22 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 ));
             }
         }
+        let (target, tracker) = match prepared {
+            Some(prepared) => prepared,
+            None => {
+                let tracker = self
+                    .prepare_actuation(&attachment.session_id, deadline, clock)
+                    .map_err(ClickPointDriveError::Navigation)?;
+                (None, tracker)
+            }
+        };
         let (session, local) = target.unwrap_or((attachment.session_id, position));
         let outcome = self
-            .actuate_input(
+            .send_input(
                 context_key,
                 &session,
                 actuation::Input::Mouse(local),
+                tracker,
                 deadline,
                 deadline_ms,
                 input_dispatched,
@@ -5495,9 +5543,9 @@ mod tests {
             json!({"id":6,"sessionId":"session-own","result":layout_metrics(0.,0.,1280.,713.)}),
             json!({"id":7,"sessionId":"session-own","result":{"backendNodeId":60,"frameId":"frame-main"}}),
             json!({"id":8,"sessionId":"session-own","result":{}}),
-            json!({"id":9,"sessionId":"session-own","result":dom}),
+            json!({"id":9,"sessionId":"session-own","result":{}}),
             json!({"id":10,"sessionId":"session-own","result":{}}),
-            json!({"id":11,"sessionId":"session-own","result":{}}),
+            json!({"id":11,"sessionId":"session-own","result":dom}),
             json!({"id":12,"sessionId":"session-own","result":{}}),
             json!({"id":13,"sessionId":"session-own","result":{}}),
         ]);
@@ -7145,7 +7193,9 @@ mod tests {
             json!({"id":6,"sessionId":"session-own","result":layout_metrics(0.0, 0.0, 1280.0, 713.0)}),
             json!({"id":7,"sessionId":"session-own","result":{"backendNodeId":42,"frameId":"frame-main"}}),
             json!({"id":8,"sessionId":"session-own","result":{}}),
-            json!({"id":9,"sessionId":"session-own","result":revalidated_nodes}),
+            json!({"id":9,"sessionId":"session-own","result":{}}),
+            json!({"id":10,"sessionId":"session-own","result":{}}),
+            json!({"id":11,"sessionId":"session-own","result":revalidated_nodes}),
         ]);
         let identity = BackendNodeIdentity::new("target-own", "frame-main", 42).unwrap();
         let mut clock = FakeClock::new();
@@ -7262,9 +7312,9 @@ mod tests {
         }
         results.extend([
             json!({}),
+            json!({}),
+            json!({}),
             github_link_document(),
-            json!({}),
-            json!({}),
             json!({}),
             json!({}),
         ]);
@@ -7305,13 +7355,13 @@ mod tests {
     #[test]
     fn github_point_on_text_dispatches_at_navigation_tier() {
         let results = [
+            json!({}),
+            json!({}),
             layout_metrics(0.0, 0.0, 1280.0, 713.0),
             json!({"backendNodeId":44,"frameId":"frame-main"}),
             json!({}),
             github_link_document(),
             layout_metrics(0.0, 0.0, 1280.0, 713.0),
-            json!({}),
-            json!({}),
             json!({}),
             json!({}),
         ];
@@ -7487,9 +7537,9 @@ mod tests {
             json!({}),
             document.clone(),
             json!({}),
+            json!({}),
+            json!({}),
             document,
-            json!({}),
-            json!({}),
             json!({}),
             json!({}),
         ];
