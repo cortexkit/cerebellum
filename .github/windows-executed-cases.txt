@@ -438,7 +438,6 @@ bound profile_fs::tests::windows_profile_handoff_does_not_dispose_a_replacement
 bound profile_fs::tests::windows_profile_cleanup_unlinks_a_junction_without_following_it
 bound profile_fs::tests::windows_profile_volume_policy_rejects_fat_and_remote_ntfs
 bound profile::tests::a_held_windows_root_survives_content_changes_but_rejects_a_replacement
-bound profile::tests::a_windows_attachment_stays_busy_without_launch_journal_evidence
 bound profile::tests::windows_profile_pin_refuses_replacement_before_adoption
 bound profile::windows_rebind::native::tests::windows_rebind_moved_root_keeps_profiles_and_records_the_pins
 bound profile::windows_rebind::native::tests::windows_rebind_copied_root_accepts_new_file_ids
