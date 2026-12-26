@@ -331,11 +331,13 @@ fn apply_windows_input_result(
         }
         return false;
     };
-    if progress.batched && reply["outcome"] == "completed" {
+    let sent_to_the_end =
+        reply["outcome"] == "completed" || reply["outcome"] == "delivery_unconfirmed";
+    if progress.batched && sent_to_the_end {
+        // The caret moved as far as it should, but the text may be wrong.
         reply["outcome"] = json!("delivery_unconfirmed");
         reply["effect_status"] = json!("effect_indeterminate");
     } else if reply["outcome"] == "delivery_unconfirmed"
-        && !progress.batched
         && progress.confirmed != 0
         && progress.unverified == 0
         && progress.uncertain.is_none()
