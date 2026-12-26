@@ -2,6 +2,62 @@ use super::*;
 
 mod packaged;
 
+/// Agents and Projects doesn't put the agent's id into a worker's scope today. If it ever
+/// does, the worker still has none of the agent's permissions.
+#[test]
+fn only_a_scope_of_the_fonso_itself_uses_its_abilities() {
+    use subc_protocol::{
+        scope::{ScopeAttributes, ScopeStamp},
+        BindIdentity, Principal, RouteTarget,
+    };
+
+    const AGENT: &str = "agent_00000000000000aa";
+    let module = |id: &str| Principal::Reserved {
+        module_id: id.into(),
+    };
+    let facts = |kind: ScopeKind, flow: Option<&str>| {
+        let mut facts = AcceptedBindFacts::from_bind(
+            &BindIdentity::new("test", "caller"),
+            Some(module(if flow.is_some() {
+                "basal"
+            } else {
+                "prefrontal"
+            })),
+            None,
+            None,
+            &RouteTarget::ToolProvider {
+                module_id: "cerebellum".into(),
+            },
+        )
+        .with_scope(Some(
+            ScopeStamp::new(module("prefrontal"), "caller", 1, kind)
+                .with_owner_authorized(true)
+                .with_attributes(
+                    ScopeAttributes::new()
+                        .with_agent_id(Some(AGENT.into()))
+                        .with_flow_id(flow.map(Into::into))
+                        .with_delegates(flow.is_some()),
+                ),
+        ));
+        facts.identity.agent_project_id = AGENT.into();
+        facts.agent_project_id_attested = true;
+        facts.acts_as_agent = true;
+        facts.flow_id = flow.map(Into::into);
+        facts
+    };
+    for (kind, flow, allowed) in [
+        (ScopeKind::Head, None, true),
+        (ScopeKind::Worker, None, false),
+        (ScopeKind::Ephemeral, None, false),
+        (ScopeKind::Head, Some("test-flow"), true),
+        (ScopeKind::Ephemeral, Some("test-flow"), true),
+        (ScopeKind::Worker, Some("test-flow"), false),
+    ] {
+        let facts = facts(kind, flow);
+        assert_eq!(agent(&facts).is_some(), allowed, "{kind:?} {flow:?}");
+    }
+}
+
 #[test]
 fn guest_error_has_a_host_code_and_caps_each_guest_string_by_character() {
     let Failure::Reply(reply) =

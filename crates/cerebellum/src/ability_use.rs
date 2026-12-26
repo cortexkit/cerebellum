@@ -12,6 +12,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 use cerebellum_ability::package::Package;
 use serde_json::{json, Value};
+use subc_protocol::scope::ScopeKind;
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
@@ -173,11 +174,16 @@ pub(super) fn agent(facts: &AcceptedBindFacts) -> Option<&str> {
     let stamp = head.scope.as_ref()?;
     // Basal runs flows for agents; its bind project is not the agent's identity.
     // The accepted flow route must delegate to the agent identified by the stamp.
+    // The kind of the scope is compared here, too. That a worker has none of its
+    // agent's permissions must not rest on another program leaving out the agent's
+    // id in a worker's scope.
     let eligible = if facts.flow_id.is_some() {
         cerebellum_core::identity::flow_carrier_admitted(stamp, &head.principal)
             && head.acts_as_agent
+            && stamp.kind != ScopeKind::Worker
     } else {
         stamp.owner_authorized
+            && stamp.kind == ScopeKind::Head
             && cerebellum_core::principal::is_prefrontal(&stamp.owner)
             && (cerebellum_core::principal::admits_session_calls(&head.principal)
                 || (head.is_runner_head_route() && head.acts_as_agent))
