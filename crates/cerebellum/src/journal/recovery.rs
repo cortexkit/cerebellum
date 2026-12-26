@@ -62,18 +62,17 @@ impl JournalStore {
     }
 
     pub fn recover_one(&mut self, sequence: u64) -> Option<RecoveryOutcome> {
-        self.core
-            .recover_one(sequence)
-            .map(|outcome| RecoveryOutcome {
-                sequence: outcome.action_obligation_id,
-                classification: classification(outcome.classification),
-                action: action(outcome.recovery_action),
-            })
+        self.recover_all()
+            .into_iter()
+            .find(|outcome| outcome.sequence == sequence)
     }
 
     pub fn recover_all(&mut self) -> Vec<RecoveryOutcome> {
-        self.core
-            .recover_active()
+        let outcomes = self.core.recover_active();
+        for outcome in &outcomes {
+            self.retire(outcome.action_obligation_id);
+        }
+        outcomes
             .into_iter()
             .map(|outcome| RecoveryOutcome {
                 sequence: outcome.action_obligation_id,

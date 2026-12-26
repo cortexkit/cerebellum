@@ -214,6 +214,7 @@ impl JournalStore {
         self.core
             .finalize_rejected(handle.core, material)
             .map_err(JournalStore::map_error)?;
+        self.retire(handle.sequence());
         Ok(Committed)
     }
 
@@ -269,6 +270,7 @@ impl JournalStore {
         self.core
             .finalize_dispatched(token.core, completed, context)
             .map_err(JournalStore::map_error)?;
+        self.retire(sequence);
         Ok(Committed)
     }
 }

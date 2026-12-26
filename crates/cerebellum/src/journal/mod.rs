@@ -841,6 +841,48 @@ mod tests {
         assert_eq!(sequences, [1, 2, 3, 4]);
     }
 
+    /// However an action ends, nothing of it stays in memory once that is
+    /// saved. When it could not be saved its row stays, and ends it later.
+    #[test]
+    fn an_action_leaves_memory_only_when_its_end_is_saved() {
+        let saves = ObservedSaves::default();
+        let mut store = observed(100_000, &saves);
+        for index in 0..1_000 {
+            match index % 4 {
+                0 => {
+                    let handle = reserve(&mut store);
+                    reject(&mut store, handle).unwrap();
+                }
+                1 => {
+                    let token = dispatch(&mut store);
+                    finish(&mut store, token).unwrap();
+                }
+                2 => {
+                    let handle = reserve(&mut store);
+                    store.recover_one(handle.sequence()).unwrap();
+                }
+                _ => {
+                    dispatch(&mut store);
+                    assert_eq!(store.recover_all().len(), 1);
+                }
+            }
+        }
+        assert!(store.metadata.is_empty() && store.provisional.is_empty());
+
+        let token = dispatch(&mut store);
+        let handle = reserve(&mut store);
+        saves.fail.store(true, Ordering::SeqCst);
+        finish(&mut store, token).unwrap_err();
+        reject(&mut store, handle).unwrap_err();
+        assert_eq!(store.metadata.len(), 2);
+        assert_eq!(store.provisional.len(), 1);
+
+        saves.fail.store(false, Ordering::SeqCst);
+        finish(&mut store, token).unwrap();
+        reject(&mut store, handle).unwrap();
+        assert!(store.metadata.is_empty() && store.provisional.is_empty());
+    }
+
     fn identity() -> JournalIdentity {
         JournalIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),

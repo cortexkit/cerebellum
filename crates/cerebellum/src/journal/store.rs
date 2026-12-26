@@ -124,7 +124,9 @@ pub type BrowserCoreStore = JournalBinding<
 pub struct JournalStore {
     pub(crate) core: BrowserCoreStore,
     pub faults: FaultInjector,
+    /// Who asked for each action that hasn't ended, and what for.
     pub(crate) metadata: BTreeMap<u64, (JournalIdentity, super::Capability)>,
+    /// The dispatch entry of each action that hasn't ended.
     pub(crate) provisional: BTreeMap<u64, JournalEntry>,
     config: JournalConfig,
 }
@@ -274,6 +276,13 @@ impl JournalStore {
     /// entry it may turn into, which is what the codec accounts for it.
     pub(crate) fn capacity_descriptor(&self) -> Vec<u8> {
         self.max_entry_bytes().to_le_bytes().to_vec()
+    }
+
+    /// Forget what was kept in memory for an action that has ended on disk.
+    /// Until that is saved the rows stay: ending the action again needs them.
+    pub(crate) fn retire(&mut self, sequence: u64) {
+        self.metadata.remove(&sequence);
+        self.provisional.remove(&sequence);
     }
 
     pub(crate) fn reserve_core(
@@ -562,7 +571,11 @@ impl JournalStore {
             }
         }
         self.sync_faults();
-        self.core.recover_record(sequence).is_some()
+        let settled = self.core.recover_record(sequence).is_some();
+        if settled {
+            self.retire(sequence);
+        }
+        settled
     }
 
     pub(crate) fn commit_reserved_policy(
