@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    ability::{hidden_builtin, MAIL_DRAFTS},
+    ability::{host_builtin, host_builtin_reviewed, MAIL_DRAFTS},
     test_support::mail_address_samples::sample,
 };
 
@@ -99,7 +99,7 @@ async fn settings_and_automations_match_the_recorded_samples() {
     assert_eq!(exchange(&f, "get", "get", get).await, granted);
     // The recorded list is that of a build compiled without the release key of
     // Mail Drafts. With it, the reply has one more ability.
-    if hidden_builtin(Platform::MacOs, MAIL_DRAFTS) {
+    if !host_builtin_reviewed(host_builtin(MAIL_DRAFTS).unwrap(), Platform::MacOs) {
         let list = json!({"method": LIST, "params": {"agent_id": MIRA}});
         exchange(&f, "list", "list", list).await;
     }

@@ -9,7 +9,10 @@ use cerebellum_ability::{page::ScopeChoice, scope::MAX_BOUND_IDS, Token};
 use serde_json::{json, Value};
 
 use super::{AbilityVersion, FiledTurnOn, Offer};
-use crate::ability_catalog::reconcile::{builtin, Reconciler, SelectionError};
+use crate::ability_catalog::{
+    lookup::Lookup,
+    reconcile::{builtin, Reconciler, SelectionError},
+};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
     AbilityGrants, CommittedChange, GrantCommit, GrantRow, NamedResolution, Picks, StoreError,
@@ -169,11 +172,11 @@ impl FreshChoices for CallChoices<'_> {
     }
 }
 
-/// The caller supplies the live package resolver and the grant-change publisher.
-/// The resolver runs under the store lock and must not re-enter the store.
+/// The caller supplies the live package lookup and the grant-change publisher.
+/// The lookup runs under the store lock and must not re-enter the store.
 pub struct TurnOnSettlement<'a> {
     pub grants: &'a AbilityGrants,
-    pub resolve: &'a (dyn Fn(&str) -> Option<AbilityVersion> + Sync),
+    pub(crate) resolve: &'a (dyn Fn(&str) -> Lookup<AbilityVersion, ()> + Sync),
     pub choices: &'a dyn FreshChoices,
     pub publish: &'a (dyn Fn(CommittedChange) + Sync),
     pub(crate) catalog: Option<&'a Reconciler>,
@@ -329,7 +332,7 @@ impl TurnOnSettlement<'_> {
         match self.grants.resolve_named(
             agent,
             name,
-            || Ok::<_, ()>((self.resolve)(name)),
+            || (self.resolve)(name),
             |_| BTreeSet::new(),
             self.publish,
         ) {
@@ -507,6 +510,7 @@ impl TurnOnSettlement<'_> {
                 Err(SelectionError::Changed)
             } else {
                 (self.resolve)(&filing.pair.ability)
+                    .available()
                     .filter(|current| {
                         current.ability == version.ability
                             && current.reach_digest == version.reach_digest

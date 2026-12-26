@@ -15,7 +15,10 @@ use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
-    ability_catalog::reconcile::{self, CatalogIdentity},
+    ability_catalog::{
+        lookup,
+        reconcile::{self, CatalogIdentity},
+    },
     ability_grants::{
         card_picks::OfferedPicks,
         turn_on::{AbilityVersion, CallAnswer, CallChoices, FilingError, TurnOnSettlement},
@@ -24,9 +27,7 @@ use crate::{
     ability_runtime::{grant_required, refusal, Failure, Progress},
     cingulate_client::desk::{self, Ending, InCall, LetGo, NoCard},
     journal::{GoverningObservation, GrantDecision, JournalEntry, JournalIdentity, Phase},
-    management_dispatch::ability_access::{
-        listed_abilities, pick_refusal, resolve_local, resolve_package, ListView,
-    },
+    management_dispatch::ability_access::{listed_abilities, pick_refusal, ListView},
     AcceptedBindFacts, CancelHandle, Frame, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -105,9 +106,8 @@ fn covers(
     let catalog = reconcile::catalog(planes, name)?;
     let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     let current = store.snapshot(agent, name)?;
-    let version = resolve_package(planes, catalog, name)
-        .ok()
-        .flatten()
+    let version = lookup::find(planes, name)
+        .available()
         .map(|resolved| AbilityVersion::from_package(resolved.package()));
     Ok(stamp == Some(current.stamp)
         && version.is_some_and(|version| {
@@ -405,11 +405,9 @@ impl Call<'_> {
         store.check_usable()?;
 
         let version = |name: &str| {
-            resolve_local(self.planes, name)
-                .ok()
-                .flatten()
-                .as_ref()
-                .map(AbilityVersion::from_package)
+            lookup::find(self.planes, name)
+                .map(|found| AbilityVersion::from_package(found.package()))
+                .map_err(drop)
         };
         let publish = |change| self.planes.calls.events.ability_access_changed(change);
         let choices = CallChoices {
@@ -449,17 +447,13 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        if self.planes.management.abilities.hides(request.ability) {
-            // Not an uninstall: resolving the name would remove its rows.
-            return Err(self.unknown_ability(store, agent, false)?);
-        }
         let (resolved, grant) = {
             let catalog = reconcile::catalog(self.planes, request.ability)?;
             let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
             match store.resolve_named(
                 agent,
                 request.ability,
-                || resolve_package(self.planes, catalog, request.ability),
+                || lookup::find(self.planes, request.ability),
                 |_| Default::default(),
                 publish,
             )? {

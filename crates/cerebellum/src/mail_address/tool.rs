@@ -25,12 +25,11 @@ use tokio::{
 
 use crate::{
     ability::{self, host_builtin, host_builtin_reviewed},
-    ability_catalog::reconcile::retryable_error,
+    ability_catalog::{lookup, reconcile::retryable_error},
     ability_grants::{turn_on::AbilityVersion, GuardRefusal, InvocationGuard, StoreError},
     ability_runtime::{refusal, Failure},
     ability_use::{self, KeptGrant},
     journal::JournalError,
-    management_dispatch::ability_access::resolve_local,
     AcceptedBindFacts, ModuleError, Planes, TerminalArbiter,
 };
 
@@ -280,11 +279,10 @@ impl Call<'_> {
             .ability_grants
             .as_ref()
             .ok_or(StoreError::DataHomeUnavailable)?;
-        let package = resolve_local(self.planes, MAIL_ADDRESS)
-            .ok()
-            .flatten()
+        let found = lookup::find(self.planes, MAIL_ADDRESS)
+            .available()
             .ok_or_else(|| refusal("internal_error"))?;
-        let version = AbilityVersion::from_package(&package);
+        let version = AbilityVersion::from_package(found.package());
         let current = store.snapshot(agent, MAIL_ADDRESS)?;
         let row = current
             .row

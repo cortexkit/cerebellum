@@ -412,7 +412,7 @@ fn an_owed_off_notice_is_not_published_once_an_unconfirmed_batch_is_visible() {
             .revoke_named_then(
                 AGENT,
                 &command.ability,
-                || Ok::<_, std::convert::Infallible>(Some(())),
+                || Lookup::<_, ()>::Available(()),
                 |_| Default::default(),
                 |change| panic!("published before it settled: {change:?}"),
                 || (),

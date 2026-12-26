@@ -248,7 +248,7 @@ fn an_address_is_reserved_even_when_the_row_is_hidden_by_pending_cleanup() {
         store
             .grants
             .publish(&mut state)
-            .owe_removal(MAIL_ADDRESS, Default::default());
+            .owe_removal(Absent::for_test(MAIL_ADDRESS), Default::default());
     }
     assert!(store.snapshot(AGENT, MAIL_ADDRESS).unwrap().row.is_none());
     assert_eq!(

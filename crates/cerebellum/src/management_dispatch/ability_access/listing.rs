@@ -2,9 +2,12 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
-use super::{builtins, builtins_with_guides, covering, mark_withdrawal, state};
+use super::{covering, mark_withdrawal, state};
 use crate::{
-    ability_catalog::reconcile::Reconciler,
+    ability_catalog::{
+        lookup::{builtins, builtins_with_guides},
+        reconcile::Reconciler,
+    },
     ability_grants::{turn_on::AbilityVersion, AbilityGrants, GrantRow, StoreError},
     Planes,
 };

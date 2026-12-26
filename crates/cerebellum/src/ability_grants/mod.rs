@@ -517,7 +517,7 @@ impl AbilityGrants {
 
     /// An absent pair still gets a new generation to invalidate an outstanding
     /// offer. A stored row is inert unless it belongs to this machine.
-    /// Requests naming an ability use `revoke_named` to handle Removal first.
+    /// Requests naming an ability use `revoke_named_then` to handle Removal first.
     pub fn revoke(
         &self,
         agent_id: &str,

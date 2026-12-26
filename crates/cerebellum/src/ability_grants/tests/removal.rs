@@ -1,12 +1,15 @@
-use std::convert::Infallible;
 use std::path::Path;
 
 use super::*;
 
-type Resolution = NamedResolution<(), Infallible>;
+type Resolution = NamedResolution<(), ()>;
 
-fn resolve_folder(folder: &Path) -> Result<Option<()>, Infallible> {
-    Ok(folder.is_dir().then_some(()))
+fn resolve_folder(folder: &Path, ability: &str) -> Lookup<(), ()> {
+    if folder.is_dir() {
+        Lookup::Available(())
+    } else {
+        Lookup::Absent(Absent::for_test(ability))
+    }
 }
 
 #[test]
@@ -26,7 +29,7 @@ fn deletion_reports_not_installed_once_and_restoration_has_no_grant() {
     let missing = store.resolve_named(
         AGENT,
         ability,
-        || resolve_folder(&folder),
+        || resolve_folder(&folder, ability),
         |name| {
             assert_eq!(name, ability);
             assert!(store.grants.is_locked());
@@ -58,7 +61,7 @@ fn deletion_reports_not_installed_once_and_restoration_has_no_grant() {
             .resolve_named(
                 AGENT,
                 ability,
-                || resolve_folder(&folder),
+                || resolve_folder(&folder, ability),
                 |_| BTreeSet::new(),
                 |_| panic!("the removed row cannot publish again")
             )
@@ -72,7 +75,7 @@ fn deletion_reports_not_installed_once_and_restoration_has_no_grant() {
         .resolve_named(
             AGENT,
             ability,
-            || resolve_folder(&folder),
+            || resolve_folder(&folder, ability),
             |_| panic!("an installed ability is not removed"),
             |_| panic!("restoring a folder does not grant access"),
         )
@@ -100,7 +103,7 @@ fn pending_only_removal_retires_offers_and_a_grant_waiting_on_its_check() {
             .resolve_named(
                 AGENT,
                 ABILITY,
-                || Ok(None),
+                uninstalled,
                 |name| {
                     assert_eq!(name, ABILITY);
                     std::mem::take(&mut invalidated)
@@ -115,7 +118,7 @@ fn pending_only_removal_retires_offers_and_a_grant_waiting_on_its_check() {
         .resolve_named(
             AGENT,
             ABILITY,
-            || Ok(Some(())),
+            || Lookup::Available(()),
             |_| panic!("the folder resolves again"),
             |_| panic!("nothing was saved"),
         )
@@ -156,7 +159,7 @@ fn an_unrelated_agents_grant_does_not_make_a_name_known_to_the_caller() {
             .resolve_named(
                 "other",
                 ABILITY,
-                || Ok(None),
+                uninstalled,
                 |_| BTreeSet::new(),
                 |change| published.push(change)
             )
@@ -189,7 +192,7 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
     let call = store.resolve_named(
         AGENT,
         ABILITY,
-        || Ok::<Option<()>, Infallible>(None),
+        uninstalled::<()>,
         |_| std::mem::take(&mut pending),
         no_publish,
     );
@@ -206,9 +209,8 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
         Err(StoreError::RemovalOwed)
     ));
 
-    let recovered_folder = || -> Result<Option<()>, Infallible> {
-        panic!("the cleanup write must succeed before resolution")
-    };
+    let recovered_folder =
+        || -> Lookup<(), ()> { panic!("the cleanup write must succeed before resolution") };
     let no_offers = |_: &str| panic!("the offers were invalidated on the first attempt");
     let get = store.resolve_named(AGENT, ABILITY, recovered_folder, no_offers, no_publish);
     let revoke = store.revoke_named(AGENT, ABILITY, recovered_folder, no_offers, no_publish);
@@ -228,7 +230,7 @@ fn owed_cleanup_blocks_every_named_lookup_and_revoke_even_after_restoration() {
             || {
                 let disk: Value = serde_json::from_slice(&fs::read(home.path()).unwrap()).unwrap();
                 assert_eq!(disk["rows"], json!([]));
-                Ok(Some(()))
+                Lookup::Available(())
             },
             no_offers,
             |change| published.push(change),
@@ -283,7 +285,7 @@ fn visible_package_removal_stays_owed_until_the_survivor_is_durable() {
             .resolve_named(
                 AGENT,
                 ABILITY,
-                || Ok::<_, Infallible>(Some(())),
+                || Lookup::<_, ()>::Available(()),
                 |_| panic!("the package was restored"),
                 |change| published.push(change),
             )
@@ -329,7 +331,7 @@ fn retry_can_report_not_installed_for_a_pair_with_only_an_invalidated_offer() {
     let mut store = home.store(Some(MACHINE));
     save(&store, row());
     store.grants.storage_mut().fault = Some(Fault::Write);
-    let missing = || Ok::<Option<()>, Infallible>(None);
+    let missing = uninstalled::<()>;
     assert_unavailable(
         &store
             .resolve_named(
@@ -376,7 +378,7 @@ fn an_invalid_package_is_not_a_missing_package() {
             .resolve_named(
                 AGENT,
                 ABILITY,
-                || Err::<Option<()>, _>("package_invalid"),
+                || Lookup::<(), _>::Failed("package_invalid"),
                 |_| panic!("invalid is not missing"),
                 |_| panic!("invalid is not a removal"),
             )
@@ -396,7 +398,7 @@ fn a_catalog_revoke_reaches_the_first_lookup_after_a_restart() {
         .resolve_named(
             AGENT,
             ABILITY,
-            || Ok::<_, Infallible>(Some(())),
+            || Lookup::<_, ()>::Available(()),
             |_| BTreeSet::new(),
             |_| {},
         )

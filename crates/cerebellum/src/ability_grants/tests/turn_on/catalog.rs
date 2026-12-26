@@ -73,7 +73,7 @@ async fn offer_then_change(version: &str, incarnation: &str, revoked: bool) {
     let published = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: store,
-        resolve: &|_| Some(AbilityVersion::from_package(package)),
+        resolve: &|_| Lookup::Available(AbilityVersion::from_package(package)),
         choices: &sources(&["a"]),
         publish: &|change| published.lock().unwrap().push(change),
         catalog: Some(&catalog),
