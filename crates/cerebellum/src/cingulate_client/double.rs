@@ -99,6 +99,8 @@ pub struct ScriptedCingulate {
     accept_reports: std::sync::atomic::AtomicBool,
     features: Mutex<Option<super::features::CingulateFeatures>>,
     pub opens: AtomicUsize,
+    /// How many of [`Self::opens`] were routes of the module's own.
+    pub own_opens: AtomicUsize,
     pub calls: Mutex<Vec<(String, Value)>>,
     scopes: Mutex<Vec<subc_protocol::scope::ScopeSelector>>,
     script: Mutex<VecDeque<(&'static str, Reply)>>,
@@ -134,6 +136,7 @@ impl ScriptedCingulate {
             card_check_setting: false,
             permissions_sign: false,
             option_grant: false,
+            own_cards: false,
         }));
         service
     }
@@ -149,6 +152,17 @@ impl ScriptedCingulate {
             .unwrap()
             .get_or_insert_with(Default::default)
             .answer_uptime = true;
+        Arc::clone(self)
+    }
+
+    /// As an Approvals that lets the module read all of its cards.
+    #[cfg(test)]
+    pub(crate) fn advertise_own_cards(self: &Arc<Self>, offered: bool) -> Arc<Self> {
+        self.features
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .own_cards = offered;
         Arc::clone(self)
     }
 
@@ -179,6 +193,27 @@ impl ScriptedCingulate {
             .is_none());
     }
 
+    pub fn own_opens(&self) -> usize {
+        self.own_opens.load(Ordering::SeqCst)
+    }
+
+    fn admit_open(&self) -> Result<(), CallError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        if let Some(code) = *self.refuse_open.lock().unwrap() {
+            return Err(CallError::Transport {
+                code: Some(code.into()),
+            });
+        }
+        #[cfg(test)]
+        {
+            let hook = self.on_next_open.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        Ok(())
+    }
+
     pub fn scopes(&self) -> Vec<subc_protocol::scope::ScopeSelector> {
         self.scopes.lock().unwrap().clone()
     }
@@ -192,20 +227,16 @@ impl CingulateOpener for Arc<ScriptedCingulate> {
         live: &'a LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
         Box::pin(async move {
-            self.opens.fetch_add(1, Ordering::SeqCst);
             self.scopes.lock().unwrap().push(live.scope().clone());
-            if let Some(code) = *self.refuse_open.lock().unwrap() {
-                return Err(CallError::Transport {
-                    code: Some(code.into()),
-                });
-            }
-            #[cfg(test)]
-            {
-                let hook = self.on_next_open.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
-                }
-            }
+            self.admit_open()?;
+            Ok(Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>)
+        })
+    }
+
+    fn open_own(&self) -> BoxFuture<'_, Result<Box<dyn CingulateRoute>, CallError>> {
+        Box::pin(async move {
+            self.own_opens.fetch_add(1, Ordering::SeqCst);
+            self.admit_open()?;
             Ok(Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>)
         })
     }

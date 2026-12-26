@@ -95,6 +95,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
         card_check_setting,
         permissions_sign: false,
         option_grant: false,
+        own_cards: false,
     }));
     service
 }

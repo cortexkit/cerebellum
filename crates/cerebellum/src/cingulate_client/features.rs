@@ -36,6 +36,9 @@ pub struct CingulateFeatures {
     /// A choice of a consent card can carry a permission that the person's
     /// device signs. Older versions refuse such a card.
     pub option_grant: bool,
+    /// Our module can read the answers to all of its cards on a route of its own,
+    /// without the session that asked.
+    pub own_cards: bool,
 }
 
 impl CingulateFeatures {
@@ -82,6 +85,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         card_check_setting: provides("card-check-setting/v1"),
         permissions_sign: provides("permissions-sign/v1"),
         option_grant: provides("option-grant/v1"),
+        own_cards: provides("consent-own-cards/v1"),
     })
 }
 
@@ -246,6 +250,17 @@ mod tests {
         assert!(!read("cingulate", &["option-grant/v10"]));
         assert!(!read("cingulate", &["option-presence/v1"]));
         assert!(!read("unrelated", &["option-grant/v1"]));
+    }
+
+    #[test]
+    fn only_cingulate_advertising_exactly_v1_shows_the_module_its_own_cards() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides)).unwrap().own_cards
+        };
+        assert!(read("cingulate", &["other/v1", "consent-own-cards/v1"]));
+        assert!(!read("cingulate", &["consent-own-cards/v10"]));
+        assert!(!read("cingulate", &[]));
+        assert!(!read("unrelated", &["consent-own-cards/v1"]));
     }
 
     #[test]

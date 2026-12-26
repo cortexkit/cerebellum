@@ -9,6 +9,10 @@
 //! `reserved:cerebellum` as a carrier of that scope with `cingulate` as its one
 //! target, so the scope selector here must be the inbound call's own.
 //!
+//! The answers to all of this module's cards are read on a route of the
+//! module's own instead: it is opened without a scope, so it names no agent,
+//! and Cingulate lets it read, close and report on cards but file none.
+//!
 //! The opener is hand-rolled on `subc-transport`, as the vault deposit's is
 //! (`login_capture::vault`): one connection, one route, a handful of
 //! request/reply pairs, then dropped. A general client's reconnects, route
@@ -75,6 +79,12 @@ pub trait CingulateOpener: Send + Sync {
         live: &'a LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>>;
 
+    /// Open the module's own route, without any session. It can read and close
+    /// the cards this module filed. The default is for openers that have none.
+    fn open_own(&self) -> BoxFuture<'_, Result<Box<dyn CingulateRoute>, CallError>> {
+        Box::pin(async { Err(CallError::Transport { code: None }) })
+    }
+
     /// Read the capabilities Cingulate advertises in the daemon's catalog,
     /// outside any agent's call. `None` when they can't be read: callers treat
     /// that as a peer that advertises nothing.
@@ -125,7 +135,7 @@ struct ConsumerIdentity<'a> {
 }
 
 /// `route.open` as the daemon decodes it, with the scope the route asks to be
-/// admitted under.
+/// admitted under. The module's own route has none.
 #[derive(Serialize)]
 struct RouteOpenRequest<'a> {
     op: &'static str,
@@ -133,7 +143,8 @@ struct RouteOpenRequest<'a> {
     identity: &'a BindIdentity,
     #[serde(skip_serializing_if = "Option::is_none")]
     consumer_identity: Option<ConsumerIdentity<'a>>,
-    scope: &'a ScopeSelector,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a ScopeSelector>,
 }
 
 impl DaemonCingulate {
@@ -153,7 +164,7 @@ impl DaemonCingulate {
         Self::new(connection_file, module_id, nonce)
     }
 
-    fn open_body(&self, scope: &ScopeSelector) -> Vec<u8> {
+    fn open_body(&self, scope: Option<&ScopeSelector>) -> Vec<u8> {
         let identity = BindIdentity::new(BIND_HARNESS, BIND_SESSION);
         if subc_os::registration_channel::supervised() {
             return crate::channel_route::open(
@@ -161,7 +172,7 @@ impl DaemonCingulate {
                     module_id: wire::CINGULATE_MODULE_ID.into(),
                 },
                 &identity,
-                Some(scope),
+                scope,
             );
         }
         let request = RouteOpenRequest {
@@ -182,7 +193,7 @@ impl DaemonCingulate {
         serde_json::to_vec(&request).expect("the route.open body always serializes")
     }
 
-    async fn open_route(&self, scope: &ScopeSelector) -> Result<DaemonRoute, CallError> {
+    async fn open_route(&self, scope: Option<&ScopeSelector>) -> Result<DaemonRoute, CallError> {
         let unreachable = || CallError::Transport { code: None };
         let connection = connection_file::read(&self.connection_file).map_err(|_| unreachable())?;
         let endpoint = connection.endpoints.first().ok_or_else(unreachable)?;
@@ -276,7 +287,15 @@ impl CingulateOpener for DaemonCingulate {
         live: &'a LiveCall,
     ) -> BoxFuture<'a, Result<Box<dyn CingulateRoute>, CallError>> {
         Box::pin(async move {
-            self.open_route(live.scope())
+            self.open_route(Some(live.scope()))
+                .await
+                .map(|route| Box::new(route) as Box<dyn CingulateRoute>)
+        })
+    }
+
+    fn open_own(&self) -> BoxFuture<'_, Result<Box<dyn CingulateRoute>, CallError>> {
+        Box::pin(async move {
+            self.open_route(None)
                 .await
                 .map(|route| Box::new(route) as Box<dyn CingulateRoute>)
         })
@@ -379,7 +398,8 @@ mod tests {
             "sc_head_alf",
             Some(3),
         );
-        let body: serde_json::Value = serde_json::from_slice(&cingulate.open_body(&scope)).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_slice(&cingulate.open_body(Some(&scope))).unwrap();
         assert_eq!(body["op"], "route.open");
         assert_eq!(
             body["target"],
@@ -397,6 +417,21 @@ mod tests {
                 "scope_epoch": 3,
             })
         );
+    }
+
+    /// Without a scope the daemon stamps the module alone, which is what lets it
+    /// read the cards of all of its sessions.
+    #[test]
+    fn the_modules_own_route_names_no_session() {
+        let cingulate = DaemonCingulate::new(
+            PathBuf::from("/run/subc/connection.json"),
+            "cerebellum".into(),
+            Some("n0nce".into()),
+        );
+        let body: serde_json::Value = serde_json::from_slice(&cingulate.open_body(None)).unwrap();
+        assert_eq!(body["target"]["module_id"], "cingulate");
+        assert_eq!(body["consumer_identity"]["module_id"], "cerebellum");
+        assert!(body.get("scope").is_none(), "{body}");
     }
 
     #[test]

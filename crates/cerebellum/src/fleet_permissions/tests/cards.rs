@@ -45,6 +45,7 @@ fn approvals() -> CingulateFeatures {
         answer_uptime: true,
         card_check_setting: true,
         option_grant: true,
+        own_cards: false,
         ..Default::default()
     }
 }

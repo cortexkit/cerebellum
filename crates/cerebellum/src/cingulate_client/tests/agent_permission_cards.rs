@@ -101,6 +101,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         card_check_setting: false,
                         permissions_sign: false,
                         option_grant: false,
+                        own_cards: false,
                     },
                 );
                 result.push((
