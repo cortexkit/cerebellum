@@ -854,6 +854,18 @@ pub trait OwnedBrowserProcess: Send {
         ))
     }
 
+    /// Name the page position of the picture the next point click comes from.
+    /// An adapter that reports positions with its pictures must check them again.
+    fn expect_point_viewport(
+        &mut self,
+        viewport: Option<crate::browser::screenshot_frame::ImageViewport>,
+    ) -> Result<(), NavigationDriveError> {
+        if viewport.is_some_and(|(_, page_origin)| page_origin.is_some()) {
+            return Err(NavigationDriveError::Unavailable);
+        }
+        Ok(())
+    }
+
     fn classify_point(
         &mut self,
         _context_key: &str,
@@ -2248,58 +2260,6 @@ impl OperationGuard {
             |error| error,
             |process| process.scroll(context_key, target, deadline_ms),
         )
-    }
-
-    pub(crate) fn classify_point(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        document_epoch: u64,
-        document_url: &str,
-        deadline_ms: u64,
-    ) -> Result<
-        Result<
-            crate::classification::NonTypeClassificationRecord,
-            crate::classification::ClassificationUnavailable,
-        >,
-        NavigationDriveError,
-    > {
-        self.drive(
-            |error| error,
-            |process| {
-                process.classify_point(
-                    context_key,
-                    position,
-                    document_epoch,
-                    document_url,
-                    deadline_ms,
-                )
-            },
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn click_point_classified(
-        &mut self,
-        context_key: &str,
-        position: BrowserClickPosition,
-        document_epoch: u64,
-        document_url: &str,
-        expected: &crate::classification::NonTypeClassificationRecord,
-        deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-    ) -> Result<BrowserClickOutcome, ClickDriveError> {
-        self.drive(ClickDriveError::Navigation, |process| {
-            process.click_point_classified(
-                context_key,
-                position,
-                document_epoch,
-                document_url,
-                expected,
-                deadline_ms,
-                input_dispatched,
-            )
-        })
     }
 
     #[allow(clippy::too_many_arguments)]

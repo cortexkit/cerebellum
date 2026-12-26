@@ -393,6 +393,9 @@ impl BrowserError {
             Self::StaleSnapshot { reason_code: "classification_changed" } => {
                 crate::classification::CLASSIFICATION_CHANGED_REMEDY
             }
+            Self::StaleSnapshot { reason_code: "viewport_transform_changed" } => {
+                refusal_text::for_code("viewport_transform_changed").expect("a text for this reason")
+            }
             Self::StaleSnapshot { .. } => {
                 "This snapshot, or the ref from it, can't be used any more. Take a new one and use only its snapshot_id and refs."
             }
@@ -3560,7 +3563,14 @@ impl BrowserPlane {
         // As in `click`: authorization enforces the floor and reports the
         // severity it computed for this action.
         let requested_severity = parse_severity(object)?;
-        let (position, source_origin, source_document, document_epoch, screenshot_frames) = {
+        let (
+            position,
+            source_origin,
+            source_document,
+            document_epoch,
+            screenshot_frames,
+            image_viewport,
+        ) = {
             let mut state = self.state.lock().await;
             let context = state
                 .contexts
@@ -3611,6 +3621,7 @@ impl BrowserPlane {
                 screenshot.source_document.clone(),
                 screenshot.document_epoch,
                 screenshot.frame_documents.clone(),
+                context.image_viewports.get(snapshot_id).copied(),
             )
         };
 
@@ -3659,8 +3670,11 @@ impl BrowserPlane {
                     });
                 }
                 session_operation
+                    .expect_point_viewport(image_viewport)
+                    .map_err(map_navigation_drive_error)?;
+                session_operation
                     .classify_point(&route_key, position, document_epoch, &origin, deadline_ms)
-                    .map_err(map_navigation_drive_error)?
+                    .map_err(map_point_drive_error)?
                     .map_err(BrowserError::ClassificationUnavailable)
             });
             let frame = session_operation.point_frame_document();
@@ -3780,7 +3794,15 @@ impl BrowserPlane {
                 deadline_ms,
                 &mut input_dispatched,
             );
-            (session_operation, Ok(result))
+            let result = match result {
+                Err(crate::browser_session::ClickDriveError::Navigation(error))
+                    if navigation::page_moved_since_picture(&error) =>
+                {
+                    Err(map_point_drive_error(error))
+                }
+                result => Ok(result),
+            };
+            (session_operation, result)
         })
         .await;
         let (session_operation, drive_result) = match driven {
@@ -5586,6 +5608,15 @@ fn map_journal_error(error: JournalError) -> BrowserError {
     BrowserError::Internal {
         reason_code: error.reason_code,
     }
+}
+
+fn map_point_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
+    if navigation::page_moved_since_picture(&error) {
+        return BrowserError::StaleSnapshot {
+            reason_code: "viewport_transform_changed",
+        };
+    }
+    map_navigation_drive_error(error)
 }
 
 fn map_navigation_drive_error(error: crate::browser_session::NavigationDriveError) -> BrowserError {
@@ -8189,5 +8220,7 @@ mod resource_busy_schema_tests {
 
 #[cfg(test)]
 mod agent_enforcement_tests;
+#[cfg(test)]
+mod click_point_tests;
 #[cfg(test)]
 mod codemode_tests;

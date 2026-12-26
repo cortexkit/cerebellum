@@ -11,11 +11,13 @@ pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
 mod implicit_submit;
 pub(crate) mod native_select;
 mod peers;
+mod point_view;
 mod present;
 mod scroll;
 mod service;
 #[cfg(test)]
 mod service_tests;
+pub(crate) use point_view::page_moved_since_picture;
 pub use service::ConnectionMetadata;
 mod typing;
 pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
@@ -331,6 +333,7 @@ pub struct CdpNavigationDriver<IO> {
     active_frame: Option<crate::snapshot_store::FrameDocument>,
     point_frame: Option<crate::snapshot_store::FrameDocument>,
     point_target: Option<(String, BrowserClickPosition)>,
+    point_viewport: Option<super::screenshot_frame::ImageViewport>,
     downloads_denied: bool,
     prefer_bulk_ax: bool,
     last_snapshot_timings: Option<SnapshotTimings>,
@@ -405,6 +408,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             active_frame: None,
             point_frame: None,
             point_target: None,
+            point_viewport: None,
             downloads_denied: false,
             prefer_bulk_ax: true,
             last_snapshot_timings: None,
@@ -772,6 +776,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .clone()
             .ok_or(NavigationDriveError::CdpFailure)?;
         let visual = self.read_css_visual_viewport(&attachment.session_id, deadline, clock)?;
+        self.check_point_viewport(&visual)?;
         let params = document_hit_params(position, visual)?;
         let response = self.command_response(
             "DOM.getNodeForLocation",
@@ -1486,7 +1491,10 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             ))?;
         let viewport = self
             .read_css_visual_viewport(&attachment.session_id, deadline, clock)
-            .map(|visual| visual.rect)
+            .and_then(|visual| {
+                self.check_point_viewport(&visual)?;
+                Ok(visual.rect)
+            })
             .map_err(ClickPointDriveError::Navigation)?;
         match geometry::require_point_in_viewport(position.x_css, position.y_css, viewport) {
             Ok(()) => {}
