@@ -446,14 +446,22 @@ impl Reconciler {
             read.mark_unlocked(&mut marked);
         }
         let changed = marked != *applied;
-        if changed || state.marks_unwritten {
+        let empty_check_ended = !read.is_empty() && self.checking_empty.load(Acquire);
+        if changed || state.marks_unwritten || empty_check_ended {
             let _commit = self.lock_commit();
             if changed {
                 applied = self.publish_memory(marked);
+                state.marks_unwritten = true;
             }
-            state.marks_unwritten = true;
-            self.persist_applied(&applied)?;
-            state.marks_unwritten = false;
+            // Resume using the installed list once it is no longer reported
+            // empty, but not before publishing any revocations in the reply.
+            if empty_check_ended {
+                self.checking_empty.store(false, Release);
+            }
+            if state.marks_unwritten {
+                self.persist_applied(&applied)?;
+                state.marks_unwritten = false;
+            }
         }
         if older_than_applied || older_than_pending {
             // A delayed pin revocation still counts, but a delayed lock view cannot
