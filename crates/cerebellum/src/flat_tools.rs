@@ -79,6 +79,11 @@ pub enum FlatDispatch {
         capability: String,
         arguments: Value,
     },
+    /// `open_tab` in the Fonso's own browser: the navigation that starts it.
+    /// Never served while that browser runs, see [`OWN_BROWSER_HAS_ONE_PAGE`].
+    BrowserOpenTab {
+        arguments: Value,
+    },
     BrowserKey {
         key: crate::browser::keys::Key,
         arguments: Value,
@@ -93,6 +98,10 @@ pub enum FlatDispatch {
         params: Value,
     },
 }
+
+/// Why `open_tab` is refused in a running browser of the Fonso: it would take
+/// away the page that is open there.
+pub(crate) const OWN_BROWSER_HAS_ONE_PAGE: &str = "Your browser has one page. Use navigate to open the address there; it replaces the page that is open now.";
 
 fn action_name(capability: &str) -> Option<&str> {
     capability.split_once('.').map(|(_, action)| action)
@@ -933,12 +942,20 @@ pub fn translate_browser(arguments: &Value) -> Result<FlatDispatch, InvalidFlatR
             arguments: Value::Object(output),
         });
     }
-    if matches!(action, "open_tab" | "claim_tab") {
+    if action == "open_tab" {
+        let mut arguments = source.clone();
+        arguments.remove("action");
+        arguments.remove("browser");
+        return Ok(FlatDispatch::BrowserOpenTab {
+            arguments: Value::Object(arguments),
+        });
+    }
+    if action == "claim_tab" {
         return Err(InvalidFlatRequest {
             field: "action".into(),
             reason: "unsupported_value",
             remedy: Some(
-                r#"open_tab and claim_tab act only on the person's Chrome (browser: "user"). In your own browser, use navigate: it opens the page and starts the browser if needed."#,
+                r#"claim_tab acts only on the person's Chrome (browser: "user"). In your own browser, use navigate: it opens the page and starts the browser if needed."#,
             ),
         });
     }

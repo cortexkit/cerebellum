@@ -2944,12 +2944,15 @@ async fn own_success_and_refusal_bytes_match_omitted_and_explicit_own() {
         );
         assert!(own.get("browser").is_none());
     }
-    for action in ["open_tab", "claim_tab"] {
+    for (action, reason) in [
+        ("open_tab", "missing_field"),
+        ("claim_tab", "unsupported_value"),
+    ] {
         let (reply, _) = fixture
             .call(1, json!({"action":action,"browser":"own"}), "deny")
             .await;
-        assert_eq!(reply["outcome"], "invalid_request");
-        assert_eq!(reply["detail"]["reason_code"], "unsupported_value");
+        assert_eq!(reply["outcome"], "invalid_request", "{reply}");
+        assert_eq!(reply["detail"]["reason_code"], reason, "{reply}");
     }
     let (reply, _) = fixture
         .call(1, json!({"action":"launch","browser":"user"}), "deny")

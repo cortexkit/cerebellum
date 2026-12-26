@@ -359,6 +359,9 @@ impl<'a> PlaneCall<'a> {
                     arguments,
                 },
             ) => (capability.as_str(), arguments),
+            PlaneDispatch::Flat(FlatDispatch::BrowserOpenTab { arguments }) => {
+                (browser::NAVIGATE, arguments)
+            }
             PlaneDispatch::Flat(FlatDispatch::BrowserKey { arguments, .. }) => {
                 (browser::CLICK, arguments)
             }
@@ -587,7 +590,12 @@ impl<'a> PlaneCall<'a> {
         // before starting anything. A later `no_session` cannot make a call
         // cold if it arrived while the browser was open.
         if self.inner.is_none()
-            && matches!(dispatch, PlaneDispatch::Flat(FlatDispatch::Browser { .. }))
+            && matches!(
+                dispatch,
+                PlaneDispatch::Flat(
+                    FlatDispatch::Browser { .. } | FlatDispatch::BrowserOpenTab { .. }
+                )
+            )
             && capability == browser::BrowserCapability::Navigate
             && crate::browser_queue::may_cold_navigate()
             && result

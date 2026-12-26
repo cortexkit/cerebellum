@@ -227,14 +227,15 @@ fn session_call(body: &Value, facts: &AcceptedBindFacts) -> Option<SessionCall> 
                     return None;
                 }
                 let action = arguments.get("action")?.as_str()?;
-                let capability =
-                    crate::flat_tools::browser_capability(action).or(match action {
-                        "present" => Some(crate::management::PRESENT),
-                        "resume" => Some(crate::management::RESUME),
-                        "import_login" => Some(crate::management::IMPORT_LOGIN),
-                        "capture_login" => Some(crate::management::CAPTURE_LOGIN),
-                        _ => None,
-                    })?;
+                let capability = match action {
+                    // In the Fonso's own browser this is a navigation.
+                    "open_tab" => crate::browser::NAVIGATE,
+                    "present" => crate::management::PRESENT,
+                    "resume" => crate::management::RESUME,
+                    "import_login" => crate::management::IMPORT_LOGIN,
+                    "capture_login" => crate::management::CAPTURE_LOGIN,
+                    _ => crate::flat_tools::browser_capability(action)?,
+                };
                 (plane_capability(capability)?, arguments)
             } else {
                 (plane_capability(name)?, arguments)
@@ -416,7 +417,10 @@ pub(crate) fn arrive(frame: &Frame, planes: &Planes) -> Option<Arrival> {
         // into a cold start. A resumed call keeps the original observation.
         let may_cold_navigate = facts.surface == RouteSurface::Tools
             && body["name"] == crate::flat_tools::BROWSER_USE
-            && body["arguments"]["action"] == "navigate"
+            && matches!(
+                body["arguments"]["action"].as_str(),
+                Some("navigate" | "open_tab")
+            )
             && body["arguments"]["browser"] != "user"
             && crate::browser_held::initial_cold_navigation().unwrap_or_else(|| {
                 !planes
