@@ -312,6 +312,12 @@ impl AbilityPlane {
     }
 
     #[cfg(test)]
+    pub(crate) fn pretend(&mut self, platform: Platform) {
+        self.platform = platform;
+        self.offered = readable_tokens(platform);
+    }
+
+    #[cfg(test)]
     pub(crate) fn as_built_for(platform: Platform) -> Self {
         Self::with_readers(platform, Arc::new(UnavailableSource(platform)), true)
     }

@@ -326,7 +326,7 @@ async fn the_ability_list_marks_an_unconfirmed_mail_withdrawal_until_the_call_re
     Arc::get_mut(&mut f.planes.management)
         .unwrap()
         .abilities
-        .platform = cerebellum_ability::Platform::MacOs;
+        .pretend(cerebellum_ability::Platform::MacOs);
     let rule = allow(&f).await;
     let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
     let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
