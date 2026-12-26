@@ -67,6 +67,8 @@ use crate::computer_grants::{
     shared_runtimes::names_shared_runtime, terminal_apps::names_terminal,
 };
 
+mod app_approval;
+pub(crate) use app_approval::AppApproval;
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
 pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
@@ -350,6 +352,7 @@ pub struct AgentGrants {
     // Mutations take the grant-state lock first, including grant issuance,
     // withdrawal, and clearing an exception after a card answer.
     app_approval_exceptions: Mutex<AppApprovalExceptions>,
+    app_approval: app_approval::CurrentAppApproval,
     clock: Arc<dyn crate::browser_standing_grants::WallClock>,
     lease_clock: Option<Arc<WebsiteClock>>,
     reports_durable_health: bool,
@@ -407,6 +410,7 @@ impl AgentGrants {
             machine_uuid,
             state: GrantCell::new(storage, state),
             app_approval_exceptions: Mutex::new(AppApprovalExceptions::in_memory()),
+            app_approval: Default::default(),
             clock: Arc::new(crate::browser_standing_grants::SystemWallClock),
             // Every service attaches its own clock. A test that doesn't care
             // gets one that stands still.
@@ -542,6 +546,7 @@ impl AgentGrants {
                     && !self.has_ended(row.holder.agent_id())
                     && relevant(row)
                     && !row.outdated()
+                    && self.setting_allows(row)
             })
             .filter_map(|row| {
                 // A temporary website row lives exactly as long as its
@@ -618,7 +623,10 @@ impl AgentGrants {
         let GrantSubject::App(app) = &row.subject else {
             return Ok(false);
         };
-        if !row.setting_issued() || self.machine_uuid.as_deref() != Some(row.machine_uuid.as_str())
+        // The call read the settings when it began, and they can have changed since.
+        if !row.setting_issued()
+            || !self.signed_apps_need_no_card()
+            || self.machine_uuid.as_deref() != Some(row.machine_uuid.as_str())
         {
             return Ok(false);
         }
@@ -747,13 +755,16 @@ impl AgentGrants {
                 row.is_live(now_ms, self.machine_uuid.as_deref())
             };
             if revocable && matches(&row) {
-                if let GrantSubject::App(app) = &row.subject {
+                // Whoever removes an app expects the next use to ask, whatever the
+                // setting says and wherever the permission came from. The setting
+                // never applies to a worker.
+                if let (GrantSubject::App(app), GrantHolder::Head { agent_id }, true) =
+                    (&row.subject, &row.holder, why != Why::Replaced)
+                {
+                    let saved = lock(&self.app_approval_exceptions).withdraw(agent_id, app, now_ms);
+                    // A permission from a card goes in any case.
                     if row.setting_issued() {
-                        lock(&self.app_approval_exceptions).withdraw(
-                            row.holder.agent_id(),
-                            app,
-                            now_ms,
-                        )?;
+                        saved?;
                     }
                 }
                 removed.push(row.id);
@@ -796,6 +807,7 @@ impl AgentGrants {
         // So whoever removes them hears that something failed, and trying again
         // saves it.
         current.removals.flush()?;
+        lock(&self.app_approval_exceptions).flush()?;
         Ok(removed)
     }
 
@@ -831,6 +843,7 @@ impl AgentGrants {
         // wall expiry.
         next.grants
             .retain(|row| self.temporary_here(row) || row.unexpired(now_ms));
+        next.grants.retain(|row| !self.ended_by_setting(row));
         next.check()?;
         self.save_transition(state, &mut next, written)?;
         let ready = enforcement::classification::prepare(

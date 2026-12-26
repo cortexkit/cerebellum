@@ -119,6 +119,9 @@ fn a_terminals_card_offers_no_lasting_choice() {
 #[test]
 fn a_runtime_that_many_apps_share_gets_no_lasting_choice_of_its_own() {
     let grants = grants();
+    grants
+        .agent_grants()
+        .apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let caller = GrantCaller::new("conversation".into(), FONSO.into(), true);
     for runtime in [
         "com.apple.python3",
@@ -297,6 +300,9 @@ fn only_a_whole_computer_yes_that_ends_covers_a_terminal() {
 #[tokio::test]
 async fn the_signed_apps_setting_lets_no_terminal_through() {
     let (grants, file) = saved(vec![]);
+    grants
+        .agent_grants()
+        .apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let service = CardService::new();
     let mut consent = context(TestCarrier::new(&service));
     consent.approvals.signed_apps = true;
@@ -1338,6 +1344,7 @@ async fn an_ended_yes_does_not_keep_the_signed_apps_setting_from_working() {
     ended.expires_at_ms = Some(START + 30 * MINUTE);
     let store = clocks.grants.agent_grants();
     store.seed_grant(ended, START).unwrap();
+    store.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     let caller = &clocks.consent.caller;
     clocks.uptime.advance_ms(30 * MINUTE);
     let used = clocks.grants.grant_signed_app(caller, &need(EDITOR));

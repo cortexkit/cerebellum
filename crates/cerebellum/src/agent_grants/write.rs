@@ -20,6 +20,7 @@ impl AgentGrants {
         }
         state.stored().as_ref().map_err(Clone::clone)?;
         let _ = state.removals.flush();
+        let _ = super::lock(&self.app_approval_exceptions).flush();
         let result = state.retry_cleanup();
         self.refresh_durable_health(state);
         result

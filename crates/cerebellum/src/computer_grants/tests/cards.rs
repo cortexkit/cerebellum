@@ -1,5 +1,5 @@
 use super::*;
-use crate::agent_grants::{GrantHolder, GrantSubject};
+use crate::agent_grants::{AppApproval, GrantHolder, GrantSubject};
 use cerebellum_ability::label::clean_publisher;
 
 mod deleted_fonso;
@@ -152,6 +152,9 @@ async fn safety_level_signed_apps_skip_the_card_but_ad_hoc_apps_still_ask() {
     let mut consent = context(TestCarrier::new(&service));
     consent.approvals.signed_apps = true;
     let grants = grants();
+    grants
+        .agent_grants()
+        .apply_app_approval(AppApproval::SignedApps);
     let signed = approval_fixture_app(false);
     let admitted = tokio::time::timeout(
         HANG_GUARD,
@@ -193,6 +196,9 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
     let service = CardService::new();
     let mut consent = context(TestCarrier::new(&service));
     let grants = grants();
+    grants
+        .agent_grants()
+        .apply_app_approval(AppApproval::SignedApps);
     let granted = approval_fixture_app(false);
     let mut from_setting = approval_fixture_app(false);
     let GrantNeed::App {
@@ -539,7 +545,14 @@ async fn safety_level_app_withdrawal_survives_restart_until_a_card_is_approved()
     consent.approvals.signed_apps = true;
     let need = approval_fixture_app(false);
     let cancel = CancelHandle::pending();
-    let grants = reopen_settings_fixture_grants(&service.root);
+    let reopen = || {
+        let grants = reopen_settings_fixture_grants(&service.root);
+        grants
+            .agent_grants()
+            .apply_app_approval(AppApproval::SignedApps);
+        grants
+    };
+    let grants = reopen();
     let first = tokio::time::timeout(HANG_GUARD, grants.require(&need, &consent, &cancel))
         .await
         .unwrap()
@@ -552,7 +565,7 @@ async fn safety_level_app_withdrawal_survives_restart_until_a_card_is_approved()
         .unwrap());
     drop(grants);
 
-    let grants = reopen_settings_fixture_grants(&service.root);
+    let grants = reopen();
     approve_settings_fixture_card(&service, &grants, &need, &consent, ALLOW_ALWAYS).await;
     let rows = grants
         .agent_grants()
@@ -566,12 +579,199 @@ async fn safety_level_app_withdrawal_survives_restart_until_a_card_is_approved()
         .unwrap());
     drop(grants);
 
-    let grants = reopen_settings_fixture_grants(&service.root);
-    let last = tokio::time::timeout(HANG_GUARD, grants.require(&need, &consent, &cancel))
-        .await
-        .expect("the manual approval should have cleared the exception")
+    // Whoever removes the permission from the card expects the next use to ask, too.
+    let grants = reopen();
+    approve_settings_fixture_card(&service, &grants, &need, &consent, ALLOW_ALWAYS).await;
+    let rows = grants
+        .agent_grants()
+        .live_rows(None, grants.agent_grants().now_ms())
         .unwrap();
-    assert!(last.row.unwrap().row().setting_issued());
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].setting_issued());
+}
+
+fn signed_app(bundle: &str) -> GrantNeed {
+    let mut need = approval_fixture_app(false);
+    let GrantNeed::App {
+        bundle_identity, ..
+    } = &mut need
+    else {
+        unreachable!()
+    };
+    *bundle_identity = bundle.into();
+    need
+}
+
+/// Use an app where nobody can be asked. `None` means that a card was needed.
+async fn use_without_asking(
+    grants: &Arc<ComputerGrants>,
+    caller: &GrantCaller,
+    bundle: &str,
+    signed_apps: bool,
+) -> Option<crate::agent_grants::GrantUse> {
+    let mut consent = ConsentContext::without_carrier(caller.clone());
+    consent.approvals.signed_apps = signed_apps;
+    let cancel = CancelHandle::pending();
+    let admitted = grants.require(&signed_app(bundle), &consent, &cancel).await;
+    admitted.ok().map(|admitted| admitted.row.unwrap())
+}
+
+/// The setting is an exception while it stands and leaves no permission behind.
+#[tokio::test]
+async fn an_app_used_by_the_signed_apps_setting_asks_when_the_setting_is_gone() {
+    for restart in [false, true] {
+        let service = CardService::new();
+        let consent = context(TestCarrier::new(&service));
+        let caller = &consent.caller;
+        let mut grants = reopen_settings_fixture_grants(&service.root);
+        let restarted = |grants: Arc<ComputerGrants>| {
+            if !restart {
+                return grants;
+            }
+            drop(grants);
+            reopen_settings_fixture_grants(&service.root)
+        };
+        let set = |grants: &ComputerGrants, setting| {
+            grants.agent_grants().apply_app_approval(setting);
+        };
+        let listed = |grants: &ComputerGrants| {
+            let store = grants.agent_grants();
+            let rows = store.live_rows(None, store.now_ms()).unwrap();
+            let mut apps: Vec<_> = rows
+                .into_iter()
+                .map(|row| match row.subject {
+                    GrantSubject::App(app) => app,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            apps.sort();
+            apps
+        };
+        let in_file = |app: &str| {
+            let saved = fs::read_to_string(service.root.join("agent-grants.json")).unwrap();
+            saved.contains(app)
+        };
+        let remove = |grants: &ComputerGrants, bundle: &str| {
+            let store = grants.agent_grants();
+            let app = GrantSubject::App(bundle.into());
+            let removed = store.revoke_matching(store.now_ms(), |row| row.subject == app);
+            assert_eq!(removed.unwrap().len(), 1, "{bundle}");
+        };
+
+        set(&grants, AppApproval::EachApp);
+        for card in ["by.card", "card.removed"] {
+            let need = signed_app(card);
+            approve_settings_fixture_card(&service, &grants, &need, &consent, ALLOW_ALWAYS).await;
+        }
+        assert!(use_without_asking(&grants, caller, "by.setting", true)
+            .await
+            .is_none());
+
+        set(&grants, AppApproval::SignedApps);
+        let mut running = Vec::new();
+        for app in ["by.card", "by.setting", "removed.early"] {
+            let used = use_without_asking(&grants, caller, app, true).await;
+            running.push(used.expect(app));
+        }
+        assert_eq!(
+            listed(&grants),
+            ["by.card", "by.setting", "card.removed", "removed.early"]
+        );
+        remove(&grants, "removed.early");
+
+        // An app that is in use when the setting is switched back is stopped like one
+        // whose permission was removed.
+        assert!(running[1].is_live());
+        set(&grants, AppApproval::EachApp);
+        assert!(running[0].is_live());
+        assert!(!running[1].is_live());
+        drop(running);
+        grants = restarted(grants);
+        if restart {
+            // Before the settings have arrived.
+            assert!(!grants.holds(caller, &signed_app("by.setting")));
+        }
+        set(&grants, AppApproval::EachApp);
+        assert_eq!(listed(&grants), ["by.card", "card.removed"]);
+        for (app, works) in [("by.card", true), ("by.setting", false)] {
+            let used = use_without_asking(&grants, caller, app, false).await;
+            assert_eq!(used.is_some(), works, "{app}");
+        }
+        assert!(in_file("by.setting"));
+        remove(&grants, "card.removed");
+        assert!(!in_file("by.setting"));
+        assert!(in_file("by.card"));
+
+        grants = restarted(grants);
+        set(&grants, AppApproval::SignedApps);
+        for (app, works) in [
+            ("by.card", true),
+            ("by.setting", true),
+            ("removed.early", false),
+            ("card.removed", false),
+        ] {
+            let used = use_without_asking(&grants, caller, app, true).await;
+            assert_eq!(used.is_some(), works, "{app}, restart: {restart}");
+        }
+    }
+}
+
+/// While the settings can't be read nothing counts by them, and nothing is deleted.
+#[tokio::test]
+async fn unread_settings_let_no_app_through_and_keep_the_list() {
+    let service = CardService::new();
+    let caller = context(TestCarrier::new(&service)).caller;
+    let grants = reopen_settings_fixture_grants(&service.root);
+    let store = grants.agent_grants();
+    store.apply_app_approval(AppApproval::SignedApps);
+    for app in ["one", "two"] {
+        assert!(use_without_asking(&grants, &caller, app, true)
+            .await
+            .is_some());
+    }
+    store.apply_app_approval(AppApproval::Unread);
+    assert!(use_without_asking(&grants, &caller, "one", true)
+        .await
+        .is_none());
+    assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);
+    let two = GrantSubject::App("two".into());
+    store
+        .revoke_matching(store.now_ms(), |row| row.subject == two)
+        .unwrap();
+    store.apply_app_approval(AppApproval::SignedApps);
+    let rows = store.live_rows(None, store.now_ms()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].subject, GrantSubject::App("one".into()));
+}
+
+/// The permission goes first. The app asks as long as the module runs, and the next
+/// attempt saves that it does.
+#[tokio::test]
+async fn a_cards_permission_goes_also_when_the_exception_cant_be_saved() {
+    let service = CardService::new();
+    let consent = context(TestCarrier::new(&service));
+    let grants = reopen_settings_fixture_grants(&service.root);
+    let store = grants.agent_grants();
+    let need = approval_fixture_app(false);
+    approve_settings_fixture_card(&service, &grants, &need, &consent, ALLOW_ALWAYS).await;
+    store.apply_app_approval(AppApproval::SignedApps);
+    let file = service.root.join("app-approval-exceptions.json");
+    fs::create_dir(&file).unwrap();
+    assert!(store.revoke_matching(store.now_ms(), |_| true).is_err());
+    let asks = |grants: Arc<ComputerGrants>, caller: GrantCaller| async move {
+        use_without_asking(&grants, &caller, "fixture.signed", true)
+            .await
+            .is_none()
+    };
+    assert!(asks(grants.clone(), consent.caller.clone()).await);
+
+    fs::remove_dir(&file).unwrap();
+    store.revoke_matching(store.now_ms(), |_| true).unwrap();
+    let reopened = reopen_settings_fixture_grants(&service.root);
+    reopened
+        .agent_grants()
+        .apply_app_approval(AppApproval::SignedApps);
+    assert!(asks(reopened, consent.caller.clone()).await);
 }
 
 #[tokio::test]

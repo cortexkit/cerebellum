@@ -9,6 +9,7 @@ use subc_protocol::config::CONFIG_GATE_CAPABILITY;
 use tokio::task::JoinHandle;
 
 use super::*;
+use crate::agent_grants::AppApproval;
 use crate::settings::{LiveSettings, Session, StartupSettings};
 
 pub(crate) mod shared_bus;
@@ -235,7 +236,12 @@ pub(super) async fn run(
             // serve loop drops any unconfirmed report with the settings session.
             tokio::select! {
                 result = serve => result,
-                () = session.live(&writer, report, move |settings| apply_live(&planes, settings)) => unreachable!("settings live loop ends with the connection"),
+                () = session.live(
+                    &writer,
+                    report,
+                    |settings| apply_live(&planes, settings),
+                    || settings_unreadable(&planes),
+                ) => unreachable!("settings live loop ends with the connection"),
             }
         } else {
             serve.await
@@ -453,7 +459,24 @@ pub(super) async fn offer_control(
     Ok(false)
 }
 
+/// Only what lets an app be used without asking is taken back. The other settings
+/// stay as they were.
+fn settings_unreadable(planes: &Planes) {
+    planes
+        .management
+        .agent_grants()
+        .apply_app_approval(AppApproval::Unread);
+}
+
 fn apply_live(planes: &Planes, settings: LiveSettings) {
+    planes
+        .management
+        .agent_grants()
+        .apply_app_approval(if settings.approvals.signed_apps {
+            AppApproval::SignedApps
+        } else {
+            AppApproval::EachApp
+        });
     #[cfg(takeover_timed_approval_reviewed)]
     planes
         .management

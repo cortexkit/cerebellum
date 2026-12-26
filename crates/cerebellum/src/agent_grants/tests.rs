@@ -823,6 +823,7 @@ fn an_answer_from_before_a_removal_keeps_the_app_exception() {
         Arc::new(InMemoryAgentGrantStorage::default()),
         &empty_legacy(),
     );
+    store.apply_app_approval(AppApproval::SignedApps);
     let mut setting = row();
     setting.card_ref = Some(SETTING_APP_APPROVAL.into());
     assert!(store.issue_from_app_setting(setting.clone(), NOW).unwrap());
@@ -855,6 +856,7 @@ fn an_answer_from_before_a_removal_keeps_the_app_exception() {
     // An answer given now has no earlier time.
     store.upsert_app_answer(row(), NOW).unwrap();
     assert_eq!(store.live_rows(None, NOW).unwrap().len(), 1);
+    // The card's permission ended the exception. Removing that one begins it anew.
     store.revoke_matching(NOW, |_| true).unwrap();
-    assert!(store.issue_from_app_setting(setting, NOW).unwrap());
+    assert!(!store.issue_from_app_setting(setting, NOW).unwrap());
 }

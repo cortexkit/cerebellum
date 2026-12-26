@@ -943,6 +943,7 @@ async fn always_allow_that_is_being_saved_does_not_survive() {
     assert!(grants.upsert(worker, 11).is_err());
     let mut by_setting = row(GONE);
     by_setting.card_ref = Some(crate::agent_grants::SETTING_APP_APPROVAL.into());
+    grants.apply_app_approval(crate::agent_grants::AppApproval::SignedApps);
     assert!(grants.issue_from_app_setting(by_setting, now).is_err());
     for effect in [Effect::Allow, Effect::Block] {
         assert!(add_rule(&planes, GONE, effect).await.is_err());
