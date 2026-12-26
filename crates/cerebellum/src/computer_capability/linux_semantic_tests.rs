@@ -689,7 +689,7 @@ async fn text_floor_verdicts_share_ancestors_only_within_one_read() {
         .linux_session
         .as_ref()
         .unwrap();
-    let (grant, _) = session.select("Floor Editor").await.unwrap();
+    let (grant, _) = session.select("Floor Editor", true).await.unwrap();
     let read = || {
         let source = Source(session.clone());
         let grant = grant.clone();
@@ -741,7 +741,7 @@ async fn a_tree_read_asks_one_elements_questions_together_and_once_each() {
         .linux_session
         .as_ref()
         .unwrap();
-    let (grant, _) = session.select("Question Editor").await.unwrap();
+    let (grant, _) = session.select("Question Editor", true).await.unwrap();
     let before = editor.effects.label_questions.load(Ordering::SeqCst);
     let questions = || editor.effects.label_questions.load(Ordering::SeqCst) - before;
 
