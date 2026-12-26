@@ -402,6 +402,25 @@ test("a restarted worker keeps every group, handle and moved window", async t =>
   assert.equal(restarted.groups.size, 2);
 });
 
+test("a restarted worker opens a tab in the group an agent used last", async t => {
+  const f = await claimed(t);
+  await f.tabs.join(41, "handed");
+  let writes = 0;
+  const set = f.chrome.storage.session.set;
+  f.chrome.storage.session.set = async value => { if ("agentGroup" in value) writes += 1; return set(value); };
+  await f.fresh();
+  await settle();
+  assert.equal(writes, 1);
+  await f.fresh();
+  await settle();
+  assert.equal(writes, 1, "a further use of the same group changes nothing");
+  const restarted = new AgentTabs(f.chrome);
+  await restarted.ready;
+  assert.equal(groupOf(f.chrome, (await restarted.open()).tabId), 7);
+  // Which group the person touched last, and so where the toolbar button puts a tab, is unchanged.
+  assert.deepEqual([...restarted.groups].map(({ touched }) => touched), [...f.tabs.groups].map(({ touched }) => touched));
+});
+
 test("after a reload each group is judged on its own", async t => {
   const f = await claimed(t);
   await f.tabs.join(41, "handed");

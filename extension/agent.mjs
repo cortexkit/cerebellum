@@ -206,7 +206,7 @@ export class Agent {
 
   noteUse(route, tabId, record) {
     this.lastUsed.set(route, tabId);
-    this.tabs.groups.use(this.tabs.groups.get(record.groupId));
+    this.tabs.used(this.tabs.groups.get(record.groupId));
   }
 
   dropClaim(tabId) {

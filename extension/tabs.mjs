@@ -294,6 +294,15 @@ export class AgentTabs {
     this.saveLater();
   }
 
+  // An agent worked in this group. Stored only when another group was used last,
+  // so that a restarted worker still knows it without a write for every action.
+  used(group) {
+    if (!group) return;
+    const latest = this.groups.latest();
+    this.groups.use(group);
+    if (group !== latest) this.saveLater();
+  }
+
   saveLater() { void this.save().catch(() => {}); } // Event listeners cannot await persistence.
 
   // Checked before every action on a tab: Chrome must report it in one of the
