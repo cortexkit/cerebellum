@@ -558,37 +558,39 @@ async fn a_new_process_is_watched_and_the_old_notice_taken_back() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_process_that_never_comes_is_given_up() {
+async fn a_process_that_fails_to_start_is_retried_every_ten_minutes() {
     let test = Test::with(Arc::default(), |mac| {
         mac.process = None;
         mac.startable = false;
     })
     .await;
-    test.at(3600).await;
+    test.at(300).await;
     let looks = test.mac.state().looks;
     assert_eq!(test.mac.state().starts.len(), 5);
-    test.at(36_000).await;
-    assert_eq!(test.mac.state().looks, looks, "a timer without a watch");
+    test.at(830).await;
+    assert_eq!(
+        test.mac.state().looks,
+        looks,
+        "no quick retries after five failures"
+    );
     test.mac.state().startable = true;
-    test.notices.look_again();
-    test.settle().await;
+    test.at(860).await;
     assert_eq!(test.mac.state().watches.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]
-async fn without_the_accessibility_permission_there_is_no_watch() {
+async fn the_watch_starts_by_itself_after_accessibility_is_allowed() {
     let test = Test::with(Arc::default(), |mac| mac.permitted = false).await;
-    test.at(36_000).await;
+    test.at(599).await;
     {
         let state = test.mac.state();
         assert_eq!(state.looks, 1, "it is not asked again and again");
         assert!(state.starts.is_empty() && state.watches.is_empty());
     }
     assert!(test.taken().is_empty());
-    // It was given later, and somebody asks for the state of the permissions.
+    // Nothing opens the permissions page or otherwise prompts a retry.
     test.mac.state().permitted = true;
-    test.notices.look_again();
-    test.settle().await;
+    test.at(601).await;
     assert_eq!(test.mac.state().watches.len(), 1);
     assert_eq!(test.taken(), ["resolve"]);
 }

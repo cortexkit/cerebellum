@@ -70,8 +70,8 @@ impl PermissionNotices {
     }
 
     /// Try to watch again, if there is no watch now. Without the Accessibility
-    /// permission there is none, and macOS doesn't say when it is given. So
-    /// this is called when somebody asks for the state of the permissions.
+    /// permission there is none. Asking for the state of the permissions can
+    /// prompt a retry sooner than the next scheduled check.
     pub(crate) fn look_again(&self) {
         self.look.notify_one();
     }
