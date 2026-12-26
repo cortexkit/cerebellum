@@ -2491,8 +2491,8 @@ async fn serve_browser_with_consent_inner(
                 standing_caller(facts),
                 browser::with_grant_reply_store(
                     planes.management.unified_agent_grants().cloned(),
-                    browser::login_press::with_own_chat(
-                        browser::login_press::in_own_chat(facts),
+                    browser::login_press::with_login_press(
+                        browser::login_press::may_press(facts),
                         Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
                     ),
                 ),

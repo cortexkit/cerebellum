@@ -108,12 +108,12 @@ fn planes() -> Planes {
     Planes::new(Arc::new(HealthState::new())).with_synthetic_browser_dispatch()
 }
 
-/// The approval of a saved login covers a press only for the Fonso itself. An
-/// ability's call, an automation, a program that isn't bound to the Fonso's chat
-/// and a helper that the Fonso started get none.
+/// The approval of a saved login can cover a press only for a Fonso and its
+/// workers. An ability's call, an automation and a program that isn't bound to
+/// their chat get none.
 #[tokio::test]
 async fn only_a_fonso_acts_in_its_own_chat() {
-    use crate::browser::login_press::in_own_chat;
+    use crate::browser::login_press::{in_own_chat, may_press};
     let principal = crate::session_caller_principal_for_test().unwrap();
     let agent = "fixture-ability-agent";
     let own = AcceptedBindFacts::from_bind(
@@ -130,30 +130,41 @@ async fn only_a_fonso_acts_in_its_own_chat() {
             .with_owner_authorized(true)
             .with_attributes(ScopeAttributes::new().with_agent_id(Some(agent.into()))),
     ));
-    assert!(in_own_chat(&own));
+    assert!(in_own_chat(&own) && may_press(&own));
 
     let mut automation = own.clone();
     automation.flow_id = Some("fixture-flow".into());
-    assert!(!in_own_chat(&automation));
+    assert!(!in_own_chat(&automation) && !may_press(&automation));
 
     let mut run = own.clone();
     run.call_mode = subc_protocol::call_mode::CallMode::Codemode;
-    assert!(!in_own_chat(&run));
+    assert!(!in_own_chat(&run) && !may_press(&run));
     assert!(
         in_own_chat(&run.with_codemode_head(&own)),
         "a program that the Fonso runs in its own chat"
     );
 
-    let mut helper = own.clone();
-    helper.scope.as_mut().unwrap().kind = ScopeKind::Worker;
-    assert!(!in_own_chat(&helper));
+    let mut worker = own.clone();
+    let stamp = worker.scope.as_mut().unwrap();
+    stamp.kind = ScopeKind::Worker;
+    assert!(!may_press(&worker), "a worker of nobody");
+    let stamp = worker.scope.as_mut().unwrap();
+    stamp.parent = Some(ScopeParent::new(stamp.owner.clone(), PARENT, 1));
+    assert!(!in_own_chat(&worker) && may_press(&worker));
+    let mut automation = worker.clone();
+    automation.flow_id = Some("fixture-flow".into());
+    assert!(!may_press(&automation), "a worker of an automation");
+    let mut run = worker.clone();
+    run.call_mode = subc_protocol::call_mode::CallMode::Codemode;
+    assert!(!may_press(&run));
 
     let planes = planes();
     let cancel = planes.cancellations.register(REQUEST);
     crate::grant_enforcement::scope(cancel.handle.clone(), async {
         assert!(in_own_chat(&own));
         crate::grant_enforcement::track_invocation(&guard());
-        assert!(!in_own_chat(&own), "an ability's call");
+        assert!(!in_own_chat(&own) && !may_press(&own), "an ability's call");
+        assert!(!may_press(&worker), "a worker's ability");
     })
     .await;
 }

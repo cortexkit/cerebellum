@@ -4,14 +4,16 @@
 //!
 //! A fill that ends well leaves a [`LoginPress`] in the tab. It allows one press
 //! of that form's only submit button, on that same page, if nothing else was put
-//! into the page before or after. Every other press asks as if it weren't there.
+//! into the form before or after and the page didn't change the form. What goes
+//! into the rest of the page, such as closing a cookie notice, doesn't count.
+//! Every other press asks as if it weren't there.
 //!
 //! It never stands above the ordinary authorization. `click` turns to it only
 //! after the ordinary authorization has refused for a missing approval, so a
 //! refusal for any other reason stands, and so does the person's no to the site
 //! ([`DeclinedSites`]). It's kept in memory only.
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Instant, SystemTime};
 
@@ -34,14 +36,13 @@ pub(crate) const COVERS_ONE_PRESS: &str =
     "The person's approval of this login also covers pressing this form's sign-in button once.";
 
 tokio::task_local! {
-    /// Whether the call at hand comes from a Fonso in its own chat. The browser
-    /// plane doesn't see the route, so the code that does sets it.
-    static OWN_CHAT: bool;
+    /// Whether the call at hand may use such a permission, see [`may_press`].
+    /// The browser plane doesn't see the route, so the code that does sets it.
+    static MAY_PRESS: bool;
 }
 
 /// Whether a Fonso makes this call in its own chat, itself or with a program that
-/// it runs there. An ability and an automation act without the person looking on,
-/// so the approval of a login covers no press of theirs.
+/// it runs there.
 pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
     facts.flow_id.is_none()
         && !crate::codemode::legacy_run(facts)
@@ -49,8 +50,23 @@ pub(crate) fn in_own_chat(facts: &AcceptedBindFacts) -> bool {
         && crate::grant_enforcement::current_invocation().is_none()
 }
 
-pub(crate) async fn with_own_chat<F: std::future::Future>(own_chat: bool, future: F) -> F::Output {
-    OWN_CHAT.scope(own_chat, future).await
+/// Whether a Fonso or one of its workers makes this call. An ability and an
+/// automation act without the person looking on, so the approval of a login
+/// covers no press of theirs. Whether it covers one of a worker's is for the
+/// vault to say.
+pub(crate) fn may_press(facts: &AcceptedBindFacts) -> bool {
+    in_own_chat(facts)
+        || (facts.flow_id.is_none()
+            && !crate::codemode::legacy_run(facts)
+            && crate::permission_scope::worker_parent(facts.head_context()).is_some()
+            && crate::grant_enforcement::current_invocation().is_none())
+}
+
+pub(crate) async fn with_login_press<F: std::future::Future>(
+    allowed: bool,
+    future: F,
+) -> F::Output {
+    MAY_PRESS.scope(allowed, future).await
 }
 
 /// The form that a login was filled into.
@@ -61,6 +77,8 @@ pub(super) struct LoginForm {
     filled: [String; 2],
     /// The form's fields for passwords, codes and payment details.
     marked: Vec<AssociatedFormControl>,
+    /// How the form was sent when the login went in, if that was certain.
+    press: Option<FormPress>,
     /// The one site that the vault released the login for.
     origin: String,
 }
@@ -86,6 +104,7 @@ impl LoginForm {
             frame: password.frame.clone(),
             filled: [username, password].map(|field| field.classification.node_identity.clone()),
             marked: marked_controls(&password.classification),
+            press: password.classification.form_press.clone(),
             origin: origin.to_owned(),
         })
     }
@@ -95,12 +114,12 @@ impl LoginForm {
         record.form_owner.as_ref() == Some(&self.form)
             && authorization::target_hazards(Action::Click, Some(record))
                 .is_ok_and(|hazards| hazards == login_only)
-            && record.form_press
-                == Some(FormPress {
-                    // A GET would put the password into the address.
-                    method: FormMethod::Post,
-                    destination_origin: self.origin.clone(),
-                })
+            && record.activation_invokes_form_submit
+            && record.form_press == self.press
+            && self.press.as_ref().is_some_and(|press| {
+                // A GET would put the password into the address.
+                press.method == FormMethod::Post && press.destination_origin == self.origin
+            })
             && record
                 .activation_destination_origin
                 .as_ref()
@@ -112,6 +131,27 @@ impl LoginForm {
                     .any(|control| control.node_identity == *field)
             })
             && marked_controls(record) == self.marked
+    }
+}
+
+/// One input into a page: where it went.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PageInput {
+    frame: Option<String>,
+    forms: Option<Vec<String>>,
+}
+
+impl PageInput {
+    /// Whether it went into this form, or may have.
+    fn reached(&self, form: &LoginForm) -> bool {
+        let form_frame = form.frame.as_ref().map(|frame| &frame.frame_id);
+        self.forms
+            .as_ref()
+            .is_none_or(|forms| forms.contains(&form.form))
+            // Which form an embedded page stands in can't be told from inside it.
+            || (self.frame.is_some()
+                && self.frame.as_ref() != form_frame
+                && form.press.as_ref().is_some_and(|press| press.holds_frame))
     }
 }
 
@@ -201,16 +241,27 @@ struct Press<'a> {
 #[derive(Debug, Default)]
 pub(super) struct LoginPresses {
     open: Option<LoginPress>,
-    /// The loaders of the pages that something was typed, chosen or pressed in.
-    used_pages: HashSet<String>,
+    /// What was typed, chosen or pressed in each page, by the page's loader.
+    inputs: HashMap<String, HashSet<PageInput>>,
 }
 
 impl LoginPresses {
     /// Something else was put into this page.
-    pub(super) fn note_input(&mut self, page: Option<&CommittedDocument>) {
-        self.open = None;
-        self.used_pages
-            .extend(page.map(|page| page.loader_id.clone()));
+    fn note_input(&mut self, page: Option<&CommittedDocument>, input: PageInput) {
+        self.open
+            .take_if(|open| page.is_none() || input.reached(&open.form));
+        if let Some(page) = page {
+            self.inputs
+                .entry(page.loader_id.clone())
+                .or_default()
+                .insert(input);
+        }
+    }
+
+    fn has_input(&self, press: &LoginPress) -> bool {
+        self.inputs
+            .get(&press.document.loader_id)
+            .is_some_and(|inputs| inputs.iter().any(|input| input.reached(&press.form)))
     }
 
     pub(super) fn forget(&mut self) {
@@ -257,7 +308,7 @@ impl BrowserPlane {
         else {
             return false;
         };
-        if presses.used_pages.contains(&press.document.loader_id) {
+        if presses.has_input(&press) {
             return false;
         }
         presses.open = Some(press);
@@ -276,7 +327,7 @@ impl BrowserPlane {
         frame: Option<&FrameDocument>,
     ) -> Option<LoginPress> {
         if !refusal.is_missing_approval()
-            || !OWN_CHAT.try_with(|own_chat| *own_chat).unwrap_or(false)
+            || !MAY_PRESS.try_with(|allowed| *allowed).unwrap_or(false)
             || crate::grant_enforcement::current_invocation().is_some()
         {
             return None;
@@ -331,7 +382,13 @@ impl BrowserPlane {
         &self,
         identity: &RouteIdentity,
         page: Option<&CommittedDocument>,
+        frame: Option<&FrameDocument>,
+        target: &NonTypeClassificationRecord,
     ) {
+        let input = PageInput {
+            frame: frame.map(|frame| frame.frame_id.clone()),
+            forms: target.input_forms.clone(),
+        };
         if let Some(context) = self
             .state
             .lock()
@@ -339,7 +396,7 @@ impl BrowserPlane {
             .contexts
             .get_mut(&identity.conversation_key)
         {
-            context.login_presses.note_input(page);
+            context.login_presses.note_input(page, input);
         }
     }
 

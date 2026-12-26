@@ -304,7 +304,7 @@ async fn fill_released(
             identity,
             plan,
             material,
-            crate::browser::login_press::in_own_chat(facts),
+            crate::browser::login_press::may_press(facts),
         )
         .await
 }

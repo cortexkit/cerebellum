@@ -3745,8 +3745,13 @@ impl BrowserPlane {
             self.unpin_snapshot(identity, snapshot_id).await;
             return Err(error);
         }
-        self.note_page_input(identity, source_document.as_ref())
-            .await;
+        self.note_page_input(
+            identity,
+            source_document.as_ref(),
+            frame_document.as_ref(),
+            &classification,
+        )
+        .await;
         let activated_element = json!({"identity":classification.activation_target_identity,"kind":classification.target_kind});
         let state = Arc::clone(&self.state);
         let route_key = identity.conversation_key.clone();

@@ -423,8 +423,15 @@ impl BrowserPlane {
             self.unpin_snapshot(identity, snapshot_id).await;
             return Err(error);
         }
-        self.note_page_input(identity, source_document.as_ref())
+        if let Ok(record) = &classification {
+            self.note_page_input(
+                identity,
+                source_document.as_ref(),
+                frame_document.as_ref(),
+                record,
+            )
             .await;
+        }
         {
             let mut state = self.state.lock().await;
             Self::op(

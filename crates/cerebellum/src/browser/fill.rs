@@ -1516,14 +1516,14 @@ impl BrowserPlane {
     /// Check the fields again on the live page and insert the login. The
     /// material is consumed: every buffer holding it is wiped when this
     /// returns, except the material kept for the tab's fill window redaction.
-    /// `own_chat` says whether a Fonso fills the login in its own chat; only then
+    /// `may_press` says whether a Fonso or its worker fills the login; only then
     /// can the person's approval cover the press that sends it as well.
     pub(crate) async fn fill_planned_login(
         &self,
         identity: &RouteIdentity,
         plan: FillPlan,
         mut material: LoginMaterial,
-        own_chat: bool,
+        may_press: bool,
     ) -> Result<Value, BrowserError> {
         let _lane = self.lane(&identity.conversation_key).await;
         {
@@ -1574,7 +1574,7 @@ impl BrowserPlane {
                 value,
             });
         }
-        let form = LoginForm::of(&targets, &origin).filter(|_| material.sign_in && own_chat);
+        let form = LoginForm::of(&targets, &origin).filter(|_| material.sign_in && may_press);
         let secrets = targets.iter().map(|target| target.value.clone()).collect();
         drop(material);
         let filled: Vec<FilledField> = targets
