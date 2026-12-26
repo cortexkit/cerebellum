@@ -1,0 +1,40 @@
+name: Mac check
+on:
+  push:
+    branches: ["train/mac-check-all15-1226"]
+permissions:
+  contents: read
+concurrency:
+  group: mac-check-all15-1226
+  cancel-in-progress: true
+jobs:
+  check:
+    name: all15-1226
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "a5e0fe50bb1b58cb469d6600008a7f558a000bcf"
+          r=0; cargo clippy --locked --workspace --all-targets -- -D warnings || r=1; CEREBELLUM_DESK_TEST_SKIP_OK=1 cargo test --locked --workspace --no-fail-fast || r=1; exit $r
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
