@@ -15,6 +15,7 @@ mod records;
 mod removal;
 pub(crate) mod signed_mail;
 mod taps;
+mod uncounted;
 mod unlisted;
 
 use std::path::PathBuf;

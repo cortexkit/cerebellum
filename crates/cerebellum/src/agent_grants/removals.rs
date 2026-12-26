@@ -273,7 +273,7 @@ impl Removals {
 pub(crate) type Removed = (GrantHolder, Option<BrowserTarget>, GrantSubject);
 
 /// Whether an answer for one of these would give back a part of the other.
-pub(super) fn overlap(one: &GrantSubject, other: &GrantSubject) -> bool {
+pub(crate) fn overlap(one: &GrantSubject, other: &GrantSubject) -> bool {
     use GrantSubject::{AllSites, App, Domain, Origin, WholeComputer};
     match (one, other) {
         // An app's card also offers the whole computer, which includes the app.

@@ -15,16 +15,16 @@ use crate::email_rules::matching::{Path as Way, Refusal as SendRefusal, SendScop
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::grant_revokes::FirstDrain;
 
-const ADA: &str = "ada@work.example";
+pub(super) const ADA: &str = "ada@work.example";
 const BOSS: &str = "boss@acme.com";
-const ACME: &str = "domain:acme.com";
+pub(super) const ACME: &str = "domain:acme.com";
 const MARBLE: &str = "agent-marble";
 
-fn here() -> ComputerId {
+pub(super) fn here() -> ComputerId {
     ComputerId::from_connected_devices_self(HERE.into()).unwrap()
 }
 
-fn cutoff() -> Instant {
+pub(super) fn cutoff() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
@@ -32,7 +32,7 @@ fn strings(to: &[&str]) -> Vec<String> {
     to.iter().map(|to| (*to).to_owned()).collect()
 }
 
-fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
+pub(super) fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
     SendScope {
         agent_id: agent,
         mail_account_id: "account",

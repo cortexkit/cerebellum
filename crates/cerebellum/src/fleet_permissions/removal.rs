@@ -12,10 +12,11 @@ use cortexkit_fleet_guard::{Cancel, Class, Env, OwnKind, Refusal, Scope, Tap, Wa
 
 use super::rules::Website;
 use super::store::{self, RequestedRemoval, WishedRemoval};
-use super::{random, rules, Problem, Records, Work};
+use super::{random, rules, Problem, Records, State, Work};
 use crate::agent_grants::shared_rows::row_id;
+use crate::agent_grants::Removed as Gone;
 use crate::agent_grants::{
-    AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
+    overlap, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
 };
 use crate::email_rules::shared::{is_about_mail, record_of};
 use crate::mail_handoffs::Settlement;
@@ -113,6 +114,13 @@ pub(super) fn not_removed(problem: Problem) -> Problem {
     }
 }
 
+/// A website that a shared permission is about. Such a one is always for the browser that
+/// the Fonso has for itself.
+pub(super) fn in_own_browser((agent_id, site): Website) -> Gone {
+    let holder = GrantHolder::Head { agent_id };
+    (holder, Some(BrowserTarget::AgentProfile), site)
+}
+
 /// One row of a permission that counts or still can.
 pub(super) struct Kept {
     /// The group of the permission, which this computer need not be in now.
@@ -125,6 +133,17 @@ pub(super) struct Kept {
 }
 
 impl Kept {
+    /// Whether this one gives back a part of what `gone` allowed.
+    fn takes_the_place_of(&self, gone: &Self) -> bool {
+        match (&self.website, &gone.website) {
+            (Some((agent, site)), Some((of, old))) => agent == of && overlap(site, old),
+            (None, None) => {
+                rules::sender_of_key(&self.row_key) == rules::sender_of_key(&gone.row_key)
+            }
+            _ => false,
+        }
+    }
+
     fn cancel(&self) -> Cancel {
         cancel(&self.grant_id, &self.row_key)
     }
@@ -156,7 +175,12 @@ impl Work<'_> {
     /// while this computer isn't in the group of the permission. Each of these can count
     /// later without another answer of the person.
     pub(super) fn kept(&self, which: impl Fn(&Kept) -> bool) -> Vec<Kept> {
-        let groups: BTreeSet<_> = store::permissions(&self.state).into_values().collect();
+        self.kept_in(&self.state, which)
+    }
+
+    /// The same of another state than the current one.
+    fn kept_in(&self, state: &State, which: impl Fn(&Kept) -> bool) -> Vec<Kept> {
+        let groups: BTreeSet<_> = store::permissions(state).into_values().collect();
         let mut kept = Vec::new();
         for group in &groups {
             // The library answers only about the group that the computer is in, so it's
@@ -177,7 +201,7 @@ impl Work<'_> {
                 index,
                 website,
             };
-            let counting = self.guard.recheck(&self.state, &env).in_effect;
+            let counting = self.guard.recheck(state, &env).in_effect;
             for counts in counting.iter().flat_map(|in_effect| &in_effect.rows) {
                 for grant in &counts.grants {
                     let placed = self.guard.rules().place_of(&grant.id, &counts.row_key);
@@ -188,10 +212,10 @@ impl Work<'_> {
                     );
                 }
             }
-            for waiting in self.guard.waiting(&self.state, &env) {
+            for waiting in self.guard.waiting(state, &env) {
                 for (index, of) in waiting.payload.rows().iter().enumerate() {
                     let row = row(&waiting.id, of.row_key(), index, rules::website_of(of));
-                    if which(&row) && self.still_has(&waiting, of.row_key(), &env) {
+                    if which(&row) && self.still_has(state, &waiting, of.row_key(), &env) {
                         kept.push(row);
                     }
                 }
@@ -203,10 +227,10 @@ impl Work<'_> {
     /// Whether no removal has taken this row of a waiting permission yet. The library
     /// names only the whole permission. So this takes all of its other rows away, only
     /// to see whether the permission still waits.
-    fn still_has(&self, waiting: &Waiting, row_key: &str, env: &Env<'_>) -> bool {
+    fn still_has(&self, state: &State, waiting: &Waiting, row_key: &str, env: &Env<'_>) -> bool {
         let rows = waiting.payload.rows().iter().map(|row| row.row_key());
         let others = rows.filter(|key| *key != row_key);
-        let mut state = self.state.clone();
+        let mut state = state.clone();
         for what in in_records(others.map(|key| cancel(&waiting.id, key))) {
             let mut random = random(self.random_failed);
             let step = self
@@ -219,6 +243,31 @@ impl Work<'_> {
         }
         let still = self.guard.waiting(&state, env);
         still.iter().any(|grant| grant.id == waiting.id)
+    }
+
+    /// The keys of the rows that didn't count in the state `before`, because the records
+    /// paused or the permission waited, and that are gone now without another one in their
+    /// place. Somebody removed them, here or on another computer.
+    ///
+    /// The rows that counted are compared where they are put in force. This costs a look at
+    /// every record, so it's done only if there can be such a row.
+    pub(super) fn removed_uncounted(&self, before: &State) -> Vec<String> {
+        if *before == self.state
+            || (!self.guard.paused(before, &self.env)
+                && self.guard.waiting(before, &self.env).is_empty())
+        {
+            return Vec::new();
+        }
+        let (old, new) = (self.kept_in(before, |_| true), self.kept(|_| true));
+        let is_in = |rows: &[Kept], row: &Kept| {
+            let mut rows = rows.iter();
+            rows.any(|other| other.grant_id == row.grant_id && other.row_key == row.row_key)
+        };
+        let came: Vec<_> = new.iter().filter(|row| !is_in(&old, row)).collect();
+        let gone = old.iter().filter(|row| {
+            !is_in(&new, row) && !came.iter().any(|other| other.takes_the_place_of(row))
+        });
+        gone.map(|row| row.row_key.clone()).collect()
     }
 
     /// Carry out what the person removed while this computer wasn't in the group that
@@ -307,6 +356,8 @@ impl Work<'_> {
         unseen: Option<String>,
     ) -> Result<usize, Refusal> {
         let count = picked.len();
+        let keys = picked.iter().map(|row| &row.row_key).chain(&unseen);
+        self.removed_rows.extend(keys.cloned());
         let (here, elsewhere): (Vec<_>, Vec<_>) =
             picked.into_iter().partition(|row| self.is_here(row));
         let mut what: Vec<_> = here.iter().map(Kept::cancel).collect();
@@ -426,12 +477,8 @@ impl AgentGrants {
         row_key: Option<&str>,
         asked_ms: u64,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        let of_agent = |(agent_id, site)| {
-            let holder = GrantHolder::Head { agent_id };
-            (holder, Some(BrowserTarget::AgentProfile), site)
-        };
         let named = match row_key {
-            Some(key) => rules::website_of_key(key).map(of_agent),
+            Some(key) => rules::website_of_key(key).map(in_own_browser),
             None => {
                 let stand_ins = self.stand_ins().into_iter().map(|(row, _)| row);
                 let shared = self.shared_rows().into_iter().chain(self.waiting_rows());
@@ -596,6 +643,7 @@ impl AgentGrants {
             if work.wishes.iter().any(waits) {
                 return Ok(Ok((true, None)));
             }
+            work.removed_rows.insert(request.row_key.to_owned());
             let there = work.kept(|row| row.row_key == request.row_key);
             let removed = !there.is_empty();
             // If nothing is left here, an earlier removal may have told the other computers

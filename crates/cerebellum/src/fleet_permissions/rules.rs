@@ -107,6 +107,15 @@ pub(super) fn website_of_key(row_key: &str) -> Option<Website> {
     known.then(|| (agent.to_owned(), site))
 }
 
+/// The Fonso and the sending address of the row with this key, if it's about emails.
+pub(super) fn sender_of_key(row_key: &str) -> Option<(String, String)> {
+    let mut parts = row_key.split('|').map(plain);
+    let (agent, subject) = (parts.next()?, parts.next()?);
+    let sender = subject.strip_prefix(&format!("connection:{ACCOUNT_PREFIX}"))?;
+    let agent = agent.strip_prefix("agent:")?;
+    valid_row_key(row_key).then(|| (agent.to_owned(), sender.to_owned()))
+}
+
 /// What the library's list of rows in effect leaves out.
 struct ReadGrant {
     issued_at_ms: u64,

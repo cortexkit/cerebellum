@@ -165,6 +165,14 @@ impl State {
         self.end_tied(|id| id == changed.rule_id);
     }
 
+    pub(super) fn withdraw_reviews_of(&self, agent: &str, sender: &str) {
+        for review in self.reviews.values() {
+            if review.agent_id == agent && review.sender.eq_ignore_ascii_case(sender) {
+                review.withdraw();
+            }
+        }
+    }
+
     /// Let the approval of this review end with this permission.
     pub(super) fn tie(&mut self, review_id: &str, permission: String) {
         if let Some(review) = self.reviews.get_mut(review_id) {

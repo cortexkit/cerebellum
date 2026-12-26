@@ -76,7 +76,7 @@ pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 use older_answers::Requested;
 use publication::{GrantCell, GrantState, GrantWriter};
 use removals::Removals;
-pub(crate) use removals::Removed;
+pub(crate) use removals::{overlap, Removed};
 use row_identity::RowIdentity;
 use website_lease::WebsiteLeases;
 

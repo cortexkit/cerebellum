@@ -9,7 +9,10 @@
 //! person has removed it everywhere.
 
 use super::removals::{overlap, Removed};
-use super::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantState, GrantSubject};
+use super::{
+    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantState,
+    GrantSubject,
+};
 use crate::authorization::{HazardClass, Severity};
 use crate::fleet_permissions::SignedRow;
 
@@ -135,10 +138,29 @@ impl AgentGrants {
         self.state.lock().websites.stand_ins()
     }
 
+    /// Remember that these permissions were removed, also one that doesn't count now, and save
+    /// that. Call it before they go. After an error nothing is remembered.
+    pub(crate) fn note_removed(
+        &self,
+        mut removed: Vec<Removed>,
+    ) -> Result<(), AgentGrantStoreError> {
+        removed.retain(|(holder, ..)| !self.has_ended(holder.agent_id()));
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let at = self.moment();
+        let removals = &mut self.state.lock().removals;
+        let before = removals.record(removed, at);
+        removals.flush().inspect_err(|_| removals.undo(before))
+    }
+
     /// Which permissions go when these rows and stand-ins are put in force: an answer
     /// that is older than this doesn't bring them back. That the computer left its group
     /// counts as well. A row whose place another one takes wasn't taken away, and the
     /// answer that brought the other one is older than this moment and has to count.
+    ///
+    /// Only rows that counted. A row that didn't is noted by whoever knows why it goes, see
+    /// [`Self::note_removed`].
     fn taken_away(
         &self,
         state: &GrantState,

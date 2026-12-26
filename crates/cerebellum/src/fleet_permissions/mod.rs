@@ -446,6 +446,9 @@ struct Work<'a> {
     wishes: Vec<WishedRemoval>,
     /// Rows for 30 minutes that the person takes back in this step.
     taken_back: Vec<String>,
+    /// The keys of the rows that the person removes in this step, whether or not they count
+    /// now. No answer from before may bring them back.
+    removed_rows: BTreeSet<String>,
     random_failed: &'a Cell<bool>,
 }
 
@@ -729,6 +732,7 @@ impl AgentGrants {
             requested: Vec::new(),
             wishes: before.wished_removals.clone(),
             taken_back: Vec::new(),
+            removed_rows: BTreeSet::new(),
             random_failed: &failed,
         };
         if records.group_changed && !moved {
@@ -757,6 +761,7 @@ impl AgentGrants {
                 work.wishes,
             ) = before_run;
             work.taken_back.clear();
+            work.removed_rows.clear();
         }
         if failed.get() {
             return Err(Problem::NotSaved);
@@ -775,7 +780,7 @@ impl AgentGrants {
         records: &mut Records,
         before: Saved,
         computer: Computer,
-        work: Work<'_>,
+        mut work: Work<'_>,
     ) -> Result<Vec<String>, Problem> {
         let paused = work.guard.paused(&work.state, &work.env);
         let ends_here = work.in_effect.as_ref().map(|_| {
@@ -809,6 +814,13 @@ impl AgentGrants {
             taken_away = mail.tied_records();
             taken_away.retain(|id| work.was_taken_away(id));
         }
+        // Before anything goes. If the computer stops in between, the Fonso asks once more, and
+        // nothing that was removed comes back.
+        let mut removed = std::mem::take(&mut work.removed_rows);
+        removed.extend(work.removed_uncounted(&before.state));
+        let websites = removed.iter().filter_map(|key| rules::website_of_key(key));
+        self.note_removed(websites.map(removal::in_own_browser).collect())
+            .map_err(|_| Problem::NotSaved)?;
         let not_applied = work.in_effect.as_ref().map(|in_effect| {
             let unread = !in_effect.unread_denies.is_empty();
             (unread, mail::some_deny_has_no_effect(in_effect))
@@ -847,6 +859,9 @@ impl AgentGrants {
         }
         if some_unconfirmed {
             self.fleet.carried_out.notify_one();
+        }
+        for (agent, sender) in removed.iter().filter_map(|key| rules::sender_of_key(key)) {
+            mail.withdraw_reviews_of(&agent, &sender);
         }
         // From here on nothing can fail, so what is allowed for websites and what is
         // allowed for Apple Mail always come from the same records.
