@@ -1,5 +1,6 @@
 use cortexkit_test_support::ScratchDir;
 
+use crate::ability_catalog::lookup::{Absent, Lookup};
 use crate::ability_grants::{AbilityGrants, AccessState, GrantRow, Picks, Reach, STORE_FILE};
 
 use super::*;
@@ -71,7 +72,7 @@ async fn first_revoke_after_removal_publishes_only_the_dropped_rows() {
             .revoke_named(
                 AGENT,
                 ABILITY,
-                || Ok::<Option<()>, std::convert::Infallible>(None),
+                || Lookup::<(), ()>::Absent(Absent::for_test(ABILITY)),
                 |_| Default::default(),
                 |change| publisher.ability_access_changed(change),
             )

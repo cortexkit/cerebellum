@@ -4,6 +4,7 @@ mod app_commands;
 mod hidden_builtins;
 mod mail_address;
 
+use crate::ability_catalog::lookup::Lookup;
 use crate::ability_grants::{
     card_text::FleetIdentity,
     turn_on::{CallAnswer, CallChoices, TurnOnSettlement},
@@ -801,7 +802,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
             .unwrap();
         let settlement = TurnOnSettlement {
             grants: f.store(),
-            resolve: &|_| Some(version.clone()),
+            resolve: &|_| Lookup::Available(version.clone()),
             choices: &source,
             publish: &|change| f.planes.calls.events.ability_access_changed(change),
             catalog: None,

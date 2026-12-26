@@ -5,14 +5,41 @@ use cerebellum_ability::{
     Platform,
 };
 
+use super::{Absent, Lookup};
+
+/// Look for the package `name` in a test's folder. The caller supplies the
+/// validated lowercase parts of the name.
 pub(super) fn resolve(
     folder: &Path,
-    scope: &str,
-    package: &str,
+    name: &str,
+    parts: (&str, &str),
     platform: Platform,
-) -> Result<Option<Package>, PackageError> {
-    // The caller supplies validated lowercase name parts. Only the applied catalog,
-    // not the fixture folder, can supply a non-built-in first-party ability.
+) -> Lookup<Package, PackageError> {
+    let package = match load(folder, parts) {
+        Ok(Some(package)) => package,
+        Ok(None) => return Lookup::Absent(Absent::new(name)),
+        Err(error) => return Lookup::Failed(error),
+    };
+    let system = match platform {
+        Platform::MacOs => "macos",
+        Platform::Windows => "windows",
+        Platform::Linux => "linux",
+    };
+    let supported = package.manifest()["platforms"]
+        .as_array()
+        .expect("validated platforms")
+        .iter()
+        .any(|platform| platform == system);
+    if supported {
+        Lookup::Available(package)
+    } else {
+        Lookup::NotOffered
+    }
+}
+
+fn load(folder: &Path, (scope, package): (&str, &str)) -> Result<Option<Package>, PackageError> {
+    // Only the applied catalog, not the fixture folder, can supply a
+    // non-built-in first-party ability.
     if scope == "@cortexkit" {
         return Ok(None);
     }
@@ -24,19 +51,7 @@ pub(super) fn resolve(
     if !real_directory(&path)? {
         return Ok(None);
     }
-
-    let package = load_dir(path)?;
-    let system = match platform {
-        Platform::MacOs => "macos",
-        Platform::Windows => "windows",
-        Platform::Linux => "linux",
-    };
-    let supported = package.manifest()["platforms"]
-        .as_array()
-        .expect("validated platforms")
-        .iter()
-        .any(|platform| platform == system);
-    Ok(supported.then_some(package))
+    load_dir(path).map(Some)
 }
 
 fn real_directory(path: &Path) -> Result<bool, PackageError> {

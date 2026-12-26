@@ -65,7 +65,7 @@ pub(crate) fn builtin(name: &str) -> bool {
 
 /// The personal store that the built-in ability `name` reads, whether or not
 /// this build offers it.
-pub(crate) fn builtin_reader(name: &str) -> Option<Token> {
+fn builtin_reader(name: &str) -> Option<Token> {
     static BUILTINS: OnceLock<Vec<(Token, String)>> = OnceLock::new();
     BUILTINS
         .get_or_init(|| {

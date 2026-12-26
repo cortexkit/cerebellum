@@ -8,9 +8,9 @@
 use cerebellum_ability::package::{HostBuiltin, HOST_BUILTINS};
 use serde_json::{json, Map, Value};
 
-use super::{covering, invalid, member, pointer, resolve_local};
+use super::{covering, invalid, member, pointer};
 use crate::{
-    ability::hidden_builtin,
+    ability_catalog::lookup,
     ability_grants::{turn_on::AbilityVersion, RowsForAbilities, StoreError},
     Planes,
 };
@@ -54,16 +54,12 @@ fn read(planes: &Planes) -> Result<(bool, Vec<Value>), StoreError> {
             .iter()
             .filter(|row| row.ability == builtin.name)
             .peekable();
-        if hidden_builtin(planes.management.abilities.platform, builtin.name) {
+        let Some(found) = lookup::find(planes, builtin.name).available() else {
             // The permission stays saved for a build that offers the ability.
             complete &= rows.peek().is_none();
             continue;
-        }
-        let package = resolve_local(planes, builtin.name)
-            .ok()
-            .flatten()
-            .expect("an offered built-in ability resolves");
-        let version = AbilityVersion::from_package(&package);
+        };
+        let version = AbilityVersion::from_package(found.package());
         items.extend(
             rows.filter(|row| covering(Some(row), &version).is_some())
                 .map(|row| {

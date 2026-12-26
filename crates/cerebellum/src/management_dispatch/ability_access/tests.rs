@@ -16,7 +16,11 @@ use std::{
     time::Duration,
 };
 
-use cerebellum_ability::{page::ScopeChoice, Platform, Token};
+use cerebellum_ability::{
+    package::{builtin_manifest, parse_builtin},
+    page::ScopeChoice,
+    Platform, Token,
+};
 use cortexkit_test_support::ScratchDir;
 use subc_protocol::{
     peer::{encode_route_bind, OperatorApp, RouteBindPeer},

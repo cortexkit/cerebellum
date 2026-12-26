@@ -1,6 +1,9 @@
 use std::collections::BTreeSet;
 
-use crate::private_content::ReplaceError;
+use crate::{
+    ability_catalog::lookup::{Absent, Lookup},
+    private_content::ReplaceError,
+};
 
 use super::{
     AbilityGrants, AccessState, CommittedChange, Pair, ProcessState, Publishing, Rows, Snapshot,
@@ -10,6 +13,8 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MissingAbility {
     NotInstalled,
+    /// No ability that this agent may know of. This is also the answer for one
+    /// that the build has but doesn't offer, so the caller can't tell.
     Unknown,
 }
 
@@ -29,8 +34,10 @@ pub enum NamedResolution<T, E> {
     Invalid(E),
 }
 
-struct Lookup<T, E> {
+struct Resolved<T, E> {
     resolution: NamedResolution<T, E>,
+    /// The lookup said that no such package is installed.
+    absent: bool,
     stored: Rows,
     changes: Vec<CommittedChange>,
 }
@@ -54,36 +61,36 @@ struct Removal {
 }
 
 impl AbilityGrants {
-    /// Resolve a name for a call, choices, grant or get. `Ok(None)` from the
-    /// resolver means the ability is missing; a package error is separate.
+    /// Resolve a name for a call, choices, grant or get. Only the answer that
+    /// the package is absent removes rows, and it removes those of every agent.
     ///
     /// The resolver and offer invalidator run under the store lock. Neither
     /// may reenter the store. The invalidator drops all offers for the ability
     /// and returns the agent IDs that had pending offers. Publication runs unlocked.
-    pub fn resolve_named<T, E>(
+    pub(crate) fn resolve_named<T, E>(
         &self,
         agent_id: &str,
         ability: &str,
-        resolve: impl FnOnce() -> Result<Option<T>, E>,
+        resolve: impl FnOnce() -> Lookup<T, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         publish: impl FnMut(CommittedChange),
     ) -> Result<NamedResolution<T, E>, StoreError> {
-        let lookup = {
+        let resolved = {
             let mut state = self.lock()?;
             let pair = Pair::new(agent_id, ability);
             self.lookup_locked(&mut state, &pair, resolve, invalidate_offers)?
         };
-        lookup.changes.into_iter().for_each(publish);
-        Ok(lookup.resolution)
+        resolved.changes.into_iter().for_each(publish);
+        Ok(resolved.resolution)
     }
 
-    /// Revoke a named ability. If it is missing, Removal is the entire mutation;
-    /// there is no second revoke and no second notice for the requested pair.
-    pub fn revoke_named<T, E>(
+    /// Withdraw a named ability and publish its notice at once.
+    #[cfg(test)]
+    pub(crate) fn revoke_named<T, E>(
         &self,
         agent_id: &str,
         ability: &str,
-        resolve: impl FnOnce() -> Result<Option<T>, E>,
+        resolve: impl FnOnce() -> Lookup<T, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         mut publish: impl FnMut(CommittedChange),
     ) -> Result<AccessState, StoreError> {
@@ -126,12 +133,14 @@ impl AbilityGrants {
     /// Withdraw a named ability, capturing the work it has to wait for before
     /// the lock is released. The returned notice is not published yet. Rows
     /// dropped because their package is gone are published here: a missing
-    /// ability cannot have work in progress.
+    /// ability cannot have work in progress. That removal is then the entire
+    /// change, with no second notice for the named pair. An ability that this
+    /// build doesn't offer, or that can't be read, loses only the named row.
     pub(crate) fn revoke_named_then<T, E, D>(
         &self,
         agent_id: &str,
         ability: &str,
-        resolve: impl FnOnce() -> Result<Option<T>, E>,
+        resolve: impl FnOnce() -> Lookup<T, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
         publish: impl FnMut(CommittedChange),
         capture: impl FnOnce() -> D,
@@ -139,20 +148,20 @@ impl AbilityGrants {
         let (changes, revoked) = {
             let mut state = self.lock()?;
             let pair = Pair::new(agent_id, ability);
-            let mut lookup = self.lookup_locked(&mut state, &pair, resolve, invalidate_offers)?;
-            let revoked = if matches!(lookup.resolution, NamedResolution::Missing(_)) {
-                if self.machine_uuid.is_some() && lookup.changes.is_empty() {
+            let mut resolved = self.lookup_locked(&mut state, &pair, resolve, invalidate_offers)?;
+            let revoked = if resolved.absent {
+                if self.machine_uuid.is_some() && resolved.changes.is_empty() {
                     self.grants
                         .publish(&mut state)
-                        .confirm_survivor(&lookup.stored)?;
+                        .confirm_survivor(&resolved.stored)?;
                 }
-                if self.machine_uuid.is_none() && lookup.stored.contains_key(&pair) {
+                if self.machine_uuid.is_none() && resolved.stored.contains_key(&pair) {
                     Err(StoreError::MachineUnknown)
                 } else {
                     Ok(None)
                 }
             } else {
-                self.revoke_locked(&mut state, &mut lookup.stored, pair.clone())
+                self.revoke_locked(&mut state, &mut resolved.stored, pair.clone())
             };
             let revoked = revoked.map(|change| {
                 let owed = change
@@ -163,7 +172,7 @@ impl AbilityGrants {
                     });
                 (owed, capture())
             });
-            (lookup.changes, revoked)
+            (resolved.changes, revoked)
         };
         changes.into_iter().for_each(publish);
         revoked
@@ -173,36 +182,40 @@ impl AbilityGrants {
         &self,
         state: &mut ProcessState,
         pair: &Pair,
-        resolve: impl FnOnce() -> Result<Option<T>, E>,
+        resolve: impl FnOnce() -> Lookup<T, E>,
         invalidate_offers: impl FnOnce(&str) -> BTreeSet<String>,
-    ) -> Result<Lookup<T, E>, StoreError> {
+    ) -> Result<Resolved<T, E>, StoreError> {
         let mut stored = self.load_locked(state)?;
-        let mut removal = if state.removal_owed(&pair.ability) {
-            // Retry before consulting the resolver, even if the package is back.
-            let mut publishing = self.grants.publish(state);
-            Some(self.finish_removal(&mut publishing, &mut stored, &pair.ability)?)
-        } else {
-            None
+        let mut removal = match state.owed_removal(&pair.ability) {
+            Some(owed) => {
+                // Retry before consulting the resolver, even if the package is back.
+                let mut publishing = self.grants.publish(state);
+                Some(self.finish_removal(&mut publishing, &mut stored, &owed)?)
+            }
+            None => None,
         };
+        let mut absent = false;
         let resolution = match resolve() {
-            Ok(Some(ability)) => NamedResolution::Resolved {
+            Lookup::Available(ability) => NamedResolution::Resolved {
                 ability,
                 grant: Box::new(self.tracked_snapshot_locked(state, &stored, pair)),
             },
-            Err(error) => NamedResolution::Invalid(error),
-            Ok(None) => {
+            Lookup::NotOffered => NamedResolution::Missing(MissingAbility::Unknown),
+            Lookup::Failed(error) => NamedResolution::Invalid(error),
+            Lookup::Absent(uninstalled) => {
+                absent = true;
                 let removed = match &removal {
                     Some(removed) => removed,
                     None => {
-                        let mut pending = state.offers.remove_ability(&pair.ability);
-                        pending.extend(invalidate_offers(&pair.ability));
+                        let mut pending = state.offers.remove_ability(uninstalled.name());
+                        pending.extend(invalidate_offers(uninstalled.name()));
                         // The offer callback runs before the publication starts.
                         let mut publishing = self.grants.publish(state);
-                        publishing.owe_removal(&pair.ability, pending);
+                        publishing.owe_removal(uninstalled.clone(), pending);
                         removal.insert(self.finish_removal(
                             &mut publishing,
                             &mut stored,
-                            &pair.ability,
+                            &uninstalled,
                         )?)
                     }
                 };
@@ -218,19 +231,22 @@ impl AbilityGrants {
                 })
             }
         };
-        Ok(Lookup {
+        Ok(Resolved {
             resolution,
+            absent,
             stored,
             changes: removal.map_or_else(Vec::new, |removed| removed.changes),
         })
     }
 
+    /// Remove this computer's rows of an uninstalled ability, for every agent.
     fn finish_removal(
         &self,
         publishing: &mut Publishing<'_>,
         stored: &mut Rows,
-        ability: &str,
+        uninstalled: &Absent,
     ) -> Result<Removal, StoreError> {
+        let ability = uninstalled.name();
         let rows = if self.machine_uuid.is_some() {
             &mut *stored
         } else {

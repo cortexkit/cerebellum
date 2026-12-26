@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 
 use super::storage::Fault;
 use super::*;
+use crate::ability_catalog::lookup::{Absent, Lookup};
 
 mod app_commands;
 mod coverage;
@@ -90,12 +91,17 @@ fn save(store: &AbilityGrants, row: GrantRow) -> CommittedChange {
     store.compare_and_write(row, expected).unwrap().unwrap()
 }
 
+/// What the lookup answers once the package of [`ABILITY`] is uninstalled.
+fn uninstalled<E>() -> Lookup<(), E> {
+    Lookup::Absent(Absent::for_test(ABILITY))
+}
+
 fn remove_ability(store: &AbilityGrants) -> Result<Vec<CommittedChange>, StoreError> {
     let mut changes = Vec::new();
     store.resolve_named(
         AGENT,
         ABILITY,
-        || Ok::<Option<()>, std::convert::Infallible>(None),
+        uninstalled::<()>,
         |_| BTreeSet::new(),
         |change| changes.push(change),
     )?;
@@ -547,7 +553,13 @@ fn a_named_revoke_is_unavailable_only_for_a_stored_pair_it_cannot_identify() {
         store.revoke_named(
             agent,
             ABILITY,
-            || Ok::<_, std::convert::Infallible>(installed.then_some(())),
+            || {
+                if installed {
+                    Lookup::Available(())
+                } else {
+                    uninstalled::<()>()
+                }
+            },
             |_| Default::default(),
             |change| panic!("no withdrawal completed: {change:?}"),
         )
@@ -569,7 +581,7 @@ fn the_latest_withdrawal_owes_the_off_notice_until_it_is_claimed_or_access_is_gr
                 .revoke_named_then(
                     AGENT,
                     ABILITY,
-                    || Ok::<_, std::convert::Infallible>(Some(())),
+                    || Lookup::<_, ()>::Available(()),
                     |_| Default::default(),
                     |change| panic!("published before it settled: {change:?}"),
                     || (),
@@ -619,7 +631,7 @@ fn a_newer_grant_cannot_queue_its_notice_before_the_off_notice() {
         .revoke_named_then(
             AGENT,
             ABILITY,
-            || Ok::<_, std::convert::Infallible>(Some(())),
+            || Lookup::<_, ()>::Available(()),
             |_| Default::default(),
             |_| {},
             || (),

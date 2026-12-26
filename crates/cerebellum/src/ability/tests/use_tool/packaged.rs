@@ -51,10 +51,10 @@ fn fixture_with_source(folder: &Path, source: FakeStore) -> Fixture {
 
 #[cfg(feature = "test-support")]
 fn seed(fixture: &Fixture) {
-    let package = crate::management_dispatch::ability_access::resolve_local(&fixture.planes, NAME)
-        .unwrap()
+    let found = crate::ability_catalog::lookup::find(&fixture.planes, NAME)
+        .available()
         .unwrap();
-    let version = AbilityVersion::from_package(&package);
+    let version = AbilityVersion::from_package(found.package());
     let snapshot = fixture.store().snapshot(AGENT, NAME).unwrap();
     let row = GrantRow {
         agent_id: AGENT.into(),
@@ -132,6 +132,34 @@ async fn missing_package_runs_removal_before_a_restored_package_can_resolve() {
         .await;
     assert_eq!(reply["outcome"], "ability_unknown_action");
     assert_eq!(reply["detail"]["operations"], json!(["echo"]));
+}
+
+/// The package is there, so nobody uninstalled it.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_package_for_another_system_keeps_every_saved_permission() {
+    let folder = ScratchDir::new("packaged-off-platform");
+    let fixture = fixture(folder.path());
+    write_package(folder.path(), NAME, MANIFEST.as_bytes(), VALID_WASM);
+    seed(&fixture);
+    let mut other = fixture.store().snapshot(AGENT, NAME).unwrap().row.unwrap();
+    other.agent_id = "other-agent".into();
+    let stamp = fixture.store().snapshot("other-agent", NAME).unwrap().stamp;
+    fixture
+        .store()
+        .compare_and_write(other, stamp)
+        .unwrap()
+        .unwrap();
+
+    let mut manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    manifest["platforms"] = json!(["macos", "windows"]);
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    write_package(folder.path(), NAME, &manifest, VALID_WASM);
+    assert_eq!(echo(&fixture, NAME).await["outcome"], "ability_unknown");
+    for agent in [AGENT, "other-agent"] {
+        let kept = fixture.store().snapshot(agent, NAME).unwrap().row;
+        assert!(kept.is_some(), "{agent}");
+    }
 }
 
 #[cfg(feature = "test-support")]

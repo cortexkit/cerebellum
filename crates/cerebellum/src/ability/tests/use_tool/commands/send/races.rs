@@ -823,7 +823,7 @@ async fn settings_withdrawal_serializes_with_each_final_issue_and_regrant_cannot
                         .resolve_named(
                             AGENT,
                             "@cortexkit/ability-mail",
-                            || Ok::<_, ()>(Some(())),
+                            || crate::ability_catalog::lookup::Lookup::<_, ()>::Available(()),
                             |_| Default::default(),
                             |_| {},
                         )

@@ -2,6 +2,7 @@
 
 mod check;
 pub(crate) mod copy_store;
+pub(crate) mod lookup;
 pub(crate) mod marker_watch;
 mod module_load;
 mod package_health;

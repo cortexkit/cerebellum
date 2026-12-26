@@ -10,6 +10,7 @@ use crate::ability_grants::{
 
 use super::{
     super::report_intent::{Intent, Kind},
+    builtin,
     records::{copy_references, AppliedSnapshot, Pending},
     Failure, Reconciler, DEADLINE, UNAVAILABLE,
 };
@@ -176,6 +177,12 @@ impl Reconciler {
             };
             effects.retire.sort_unstable();
             for row in rows {
+                if builtin(&row.ability) {
+                    // The record can still hold a package from before this build
+                    // took its name for a built-in ability. That ability isn't
+                    // uninstalled with the package, even if it isn't offered here.
+                    continue;
+                }
                 let pair = GrantPair::from(row);
                 if let Some(version) = versions.get(row.ability.as_str()) {
                     if let Some(narrowed) = row.narrowed_for(version) {

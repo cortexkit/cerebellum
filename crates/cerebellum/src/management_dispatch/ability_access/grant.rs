@@ -1,8 +1,11 @@
 use super::{
-    catalog_refusal, desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_local,
-    resolve_named, GrantItem, GrantParams, RequestedPicks, ResolvedPackage,
+    catalog_refusal, desktop_operator, invalid, mail_address, pick_refusal, refusal, resolve_named,
+    GrantItem, GrantParams, RequestedPicks,
 };
-use crate::ability_catalog::reconcile::{self, CatalogIdentity, Reconciler, SelectionError};
+use crate::ability_catalog::{
+    lookup::{self, ResolvedPackage},
+    reconcile::{self, CatalogIdentity, Reconciler, SelectionError},
+};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest},
     card_text,
@@ -186,10 +189,10 @@ impl Call<'_> {
         let current = if identity.is_some() {
             version.clone()
         } else {
-            let Ok(Some(current)) = resolve_local(self.planes, &version.ability) else {
+            let Some(current) = lookup::find(self.planes, &version.ability).available() else {
                 return changed();
             };
-            AbilityVersion::from_package(&current)
+            AbilityVersion::from_package(current.package())
         };
         if current.reach_digest != version.reach_digest || current.acts != version.acts {
             return changed();

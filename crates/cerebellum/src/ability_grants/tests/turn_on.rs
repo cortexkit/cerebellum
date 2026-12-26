@@ -261,7 +261,7 @@ async fn joined_turn_on_preserves_registry_and_original_offer() {
     let seen = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(resolved.clone()),
+        resolve: &|_| Lookup::Available(resolved.clone()),
         choices: &sources(&["a", "b"]),
         publish: &|change| seen.lock().unwrap().push(change),
         catalog: None,
@@ -326,7 +326,7 @@ async fn filing_is_serialized_and_revoke_while_rpc_is_held_voids_the_offer() {
     };
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(version.clone()),
+        resolve: &|_| Lookup::Available(version.clone()),
         choices: &sources(&["a"]),
         publish: &|_| panic!("stale offer published"),
         catalog: None,
@@ -374,7 +374,7 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
     save(&store, management_row);
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(version.clone()),
+        resolve: &|_| Lookup::Available(version.clone()),
         choices: &Sources::default(),
         publish: &|_| panic!("second grant published"),
         catalog: None,
@@ -456,7 +456,7 @@ async fn invalid_allow_reasons_and_decline_leave_no_row() {
         }
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Some(current.clone()),
+            resolve: &|_| Lookup::Available(current.clone()),
             choices: &fresh,
             publish: &|_| panic!("rejected answer published"),
             catalog: None,
@@ -520,7 +520,7 @@ async fn raising_session_drain_awaits_fresh_choices_in_feed_order_before_lookup(
     let publish = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(version.clone()),
+        resolve: &|_| Lookup::Available(version.clone()),
         choices: &choices,
         publish: &|change| publish.lock().unwrap().push(change),
         catalog: None,
@@ -638,7 +638,7 @@ async fn late_mark_applied_failure_redelivers_the_result_without_restoring_a_rev
     let publish = Mutex::new(Vec::new());
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(version.clone()),
+        resolve: &|_| Lookup::Available(version.clone()),
         choices: &sources(&["a"]),
         catalog: None,
         publish: &|change| {
@@ -706,7 +706,7 @@ async fn durable_write_failure_refuses_in_call_and_leaves_late_answer_unacknowle
     store.grants.storage_mut().fault = Some(Fault::Write);
     let seen = Mutex::new(Vec::new());
     let choices = sources(&["a"]);
-    let resolve = |_: &str| Some(version.clone());
+    let resolve = |_: &str| Lookup::Available(version.clone());
     let publish = |change| seen.lock().unwrap().push(change);
     {
         let settle = TurnOnSettlement {
@@ -787,7 +787,7 @@ async fn restart_refuses_rejoin_and_removal_drops_pending_only_offer() {
                 .resolve_named(
                     AGENT,
                     ABILITY,
-                    || Ok::<Option<()>, ()>(None),
+                    uninstalled::<()>,
                     |_| BTreeSet::new(),
                     |_| panic!("no row to remove"),
                 )
@@ -808,7 +808,7 @@ async fn restart_refuses_rejoin_and_removal_drops_pending_only_offer() {
         ));
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Some(version.clone()),
+            resolve: &|_| Lookup::Available(version.clone()),
             choices: &Sources::default(),
             publish: &|_| panic!("no live offer"),
             catalog: None,
@@ -838,7 +838,7 @@ async fn unanswered_and_settled_offers_expire_on_separate_clocks() {
     let version = AbilityVersion::from_package(&package);
     let settle = TurnOnSettlement {
         grants: &store,
-        resolve: &|_| Some(version.clone()),
+        resolve: &|_| Lookup::Available(version.clone()),
         choices: &sources(&["a"]),
         publish: &|_| {},
         catalog: None,
@@ -1031,7 +1031,7 @@ async fn a_messages_card_answer_settles_to_the_settings_grant_of_all_chats() {
         );
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Some(version.clone()),
+            resolve: &|_| Lookup::Available(version.clone()),
             choices: &MessagesReady,
             publish: &|_| {},
             catalog: None,
@@ -1080,7 +1080,7 @@ async fn a_messages_card_refuses_an_answer_made_for_the_settings_offer() {
         );
         let settle = TurnOnSettlement {
             grants: &store,
-            resolve: &|_| Some(version.clone()),
+            resolve: &|_| Lookup::Available(version.clone()),
             choices: &MessagesReady,
             publish: &|_| panic!("nothing is granted"),
             catalog: None,

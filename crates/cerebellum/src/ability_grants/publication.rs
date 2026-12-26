@@ -19,13 +19,15 @@ use std::{
 };
 
 use super::{storage::Filesystem, turn_on, Pair, Rows, Stamp, StoreError};
-use crate::private_content::ReplaceError;
+use crate::{ability_catalog::lookup::Absent, private_content::ReplaceError};
 
 pub(super) struct ProcessState {
     rows: Rows,
     generations: BTreeMap<Pair, u64>,
     removal_epochs: BTreeMap<String, u64>,
-    removal_owed: BTreeMap<String, BTreeSet<String>>,
+    /// Uninstalled abilities whose rows are not removed yet, with the agents
+    /// that had offers.
+    removal_owed: BTreeMap<Absent, BTreeSet<String>>,
     catalog_commit: Option<String>,
     /// Agents that no longer exist. No row is saved for them, and a row they
     /// still have allows nothing.
@@ -91,6 +93,12 @@ impl ProcessState {
 
     pub(super) fn removal_owed(&self, ability: &str) -> bool {
         self.removal_owed.contains_key(ability)
+    }
+
+    /// The proof that an earlier lookup gave for a removal that is still owed.
+    pub(super) fn owed_removal(&self, ability: &str) -> Option<Absent> {
+        let (uninstalled, _) = self.removal_owed.get_key_value(ability)?;
+        Some(uninstalled.clone())
     }
 
     /// Whether a saved row for `pair` counts: no cleanup of its ability is owed,
@@ -287,13 +295,14 @@ impl Publishing<'_> {
         self.state.signal_invocations(|key| key == &pair);
     }
 
-    /// Hide the ability's rows until their cleanup is saved. `pending` are the
-    /// agents that had offers for it.
-    pub(super) fn owe_removal(&mut self, ability: &str, pending: BTreeSet<String>) {
+    /// Hide the uninstalled ability's rows until their cleanup is saved.
+    /// `pending` are the agents that had offers for it.
+    pub(super) fn owe_removal(&mut self, uninstalled: Absent, pending: BTreeSet<String>) {
+        let ability = uninstalled.name();
         let epoch = self.state.removal_epochs.entry(ability.into()).or_default();
         *epoch = epoch.wrapping_add(1);
-        self.state.removal_owed.insert(ability.into(), pending);
         self.state.signal_invocations(|key| key.ability == ability);
+        self.state.removal_owed.insert(uninstalled, pending);
     }
 
     /// The ability's cleanup is saved. Returns the agents that had offers.

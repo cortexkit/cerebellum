@@ -4,24 +4,22 @@ mod automations;
 mod grant;
 mod listing;
 mod mail_address;
-#[cfg(feature = "test-support")]
-mod packaged;
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use cerebellum_ability::{
-    address::same_pick,
-    package::{
-        builtin_guide, builtin_manifest, parse_builtin, Package, PackageError, HOST_BUILTINS,
-    },
-};
+use cerebellum_ability::address::same_pick;
+#[cfg(test)]
+use cerebellum_ability::package::Package;
 use cerebellum_core::identity::{PairedBind, PairedDevice};
 use serde_json::{json, Map, Value};
 use subc_protocol::{call_mode::CallMode, Frame, Principal, RouteTarget};
 use tokio::sync::mpsc;
 
-use crate::ability::AbilityPlane;
-use crate::ability_catalog::{reconcile, wording::refusal_text};
+use crate::ability_catalog::{
+    lookup::{self, ability_name_parts, ResolutionError, ResolvedPackage},
+    reconcile,
+    wording::refusal_text,
+};
 use crate::ability_grants::{
     card_picks::{OfferedPicks, PickError, PickRequest, Target},
     turn_on::AbilityVersion,
@@ -328,120 +326,17 @@ fn valid_ability(ability: &str) -> bool {
     ability_name_parts(ability).is_some()
 }
 
-fn ability_name_parts(ability: &str) -> Option<(&str, &str)> {
-    // Same grammar and bounds as the ck-ability/1 package manifest name.
-    fn part(s: &str, max: usize) -> bool {
-        fn alnum(b: u8) -> bool {
-            b.is_ascii_lowercase() || b.is_ascii_digit()
-        }
-        s.len() <= max
-            && s.bytes().next().is_some_and(alnum)
-            && s.bytes().all(|b| alnum(b) || b == b'-')
-    }
-    let (scope, package) = ability.split_once('/')?;
-    (part(scope.strip_prefix('@')?, 64) && part(package.strip_prefix("ability-")?, 56))
-        .then_some((scope, package))
-}
-
-pub(crate) fn builtins(abilities: &AbilityPlane) -> impl Iterator<Item = Package> {
-    builtins_with_guides(abilities).map(|(package, _)| package)
-}
-
-fn builtins_with_guides(abilities: &AbilityPlane) -> impl Iterator<Item = (Package, &'static str)> {
-    let platform = abilities.platform;
-    abilities
-        .offered()
-        .iter()
-        .map(|&token| (builtin_manifest(token), builtin_guide(token)))
-        .chain(HOST_BUILTINS.iter().filter_map(move |builtin| {
-            crate::ability::host_builtin_reviewed(builtin, platform)
-                .then_some((builtin.manifest, builtin.guide))
-        }))
-        .map(|(manifest, guide)| {
-            (
-                parse_builtin(manifest).expect("the compiled-in ability manifest is valid"),
-                guide,
-            )
-        })
-}
-
-pub(crate) enum ResolvedPackage {
-    Local(Package),
-    Applied(reconcile::SelectedCopy),
-}
-
-impl ResolvedPackage {
-    pub(crate) fn package(&self) -> &Package {
-        match self {
-            Self::Local(package) => package,
-            Self::Applied(selected) => &selected.copy.package,
-        }
-    }
-
-    pub(crate) fn selected(&self) -> Option<&reconcile::SelectedCopy> {
-        match self {
-            Self::Local(_) => None,
-            Self::Applied(selected) => Some(selected),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) enum ResolutionError {
-    Local(PackageError),
-    Applied(reconcile::SelectionError),
-}
-
 impl ResolutionError {
     pub(crate) fn reply(self) -> Value {
         match self {
+            Self::Catalog(error) => refusal(error.code()),
+            Self::Applied(error) => catalog_refusal(error.code()),
+            #[cfg(feature = "test-support")]
             Self::Local(error) => json!({"outcome": error.code(), "detail": {
                 "field": error.field, "reason": error.reason.as_str(),
             }}),
-            Self::Applied(error) => catalog_refusal(error.code()),
         }
     }
-}
-
-/// A catalog caller holds `serving` while resolving and pairing a copy with grants.
-pub(crate) fn resolve_package(
-    planes: &Planes,
-    catalog: Option<&reconcile::Reconciler>,
-    name: &str,
-) -> Result<Option<ResolvedPackage>, ResolutionError> {
-    if reconcile::builtin(name) {
-        return Ok(builtins(&planes.management.abilities)
-            .find(|package| package.manifest()["name"] == name)
-            .map(ResolvedPackage::Local));
-    }
-    if let Some(catalog) = catalog {
-        if let Some(selected) = catalog.select(name).map_err(ResolutionError::Applied)? {
-            return Ok(Some(ResolvedPackage::Applied(selected)));
-        }
-    }
-    resolve_local(planes, name)
-        .map(|local| local.map(ResolvedPackage::Local))
-        .map_err(ResolutionError::Local)
-}
-
-pub(crate) fn resolve_local(planes: &Planes, name: &str) -> Result<Option<Package>, PackageError> {
-    let Some((scope, _package)) = ability_name_parts(name) else {
-        return Ok(None);
-    };
-    if reconcile::builtin(name) {
-        return Ok(builtins(&planes.management.abilities).find(|p| p.manifest()["name"] == name));
-    }
-    #[cfg(test)]
-    if let Some(resolve) = &planes.management.ability_access_fixture.resolve {
-        return Ok(resolve(name));
-    }
-    #[cfg(feature = "test-support")]
-    if let Some(folder) = &planes.management.ability_package_folder {
-        let platform = planes.management.abilities.platform;
-        return packaged::resolve(folder, scope, _package, platform);
-    }
-    let _ = scope;
-    Ok(None)
 }
 
 fn state(row: Option<&GrantRow>) -> AccessState {
@@ -668,15 +563,7 @@ async fn dispatch(
                 store.revoke_named_then(
                     params.agent_id,
                     params.ability,
-                    // A hidden built-in doesn't resolve but isn't missing
-                    // either: a missing ability loses every agent's row.
-                    || {
-                        if planes.management.abilities.hides(params.ability) {
-                            Ok(Some(()))
-                        } else {
-                            resolve_local(planes, params.ability).map(|found| found.map(drop))
-                        }
-                    },
+                    || lookup::find(planes, params.ability),
                     invalidate_external,
                     publish,
                     capture_mail,
@@ -818,18 +705,12 @@ fn resolve_named(
     agent_id: &str,
     ability: &str,
 ) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
-    // Answer before the store looks for the package: a build that hides the
-    // ability doesn't resolve it, and a missing package deletes its grants.
-    if planes.management.abilities.hides(ability) {
-        store.check_usable()?;
-        return Ok(Err(refusal("ability_unknown")));
-    }
     let _commit = catalog.map(reconcile::Reconciler::serving).transpose()?;
     Ok(
         match store.resolve_named(
             agent_id,
             ability,
-            || resolve_package(planes, catalog, ability),
+            || lookup::find(planes, ability),
             // The store owns and invalidates its pending turn-on offers under the lock.
             |_: &str| Default::default(),
             |change| planes.calls.events.ability_access_changed(change),
@@ -855,7 +736,7 @@ type TestResolver = Box<dyn Fn(&str) -> Option<Package> + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct Fixtures {
     #[cfg(test)]
-    resolve: Option<TestResolver>,
+    pub(crate) resolve: Option<TestResolver>,
     #[cfg(test)]
     before_grant_commit: Option<crate::RouteTestHandler>,
     pub(crate) invoke_app_command: Option<crate::ability_use::host_command::TestAdapter>,
