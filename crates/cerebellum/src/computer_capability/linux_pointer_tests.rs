@@ -51,7 +51,8 @@ fn window_releases(trace: &[(&'static str, u32, u32)]) -> Vec<(&'static str, u32
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: x11"]
 async fn native_x11_takeover_wire_matrix() {
-    // This matrix checks which window receives the button events. On hosted
+    // This matrix and the two below that click check which window receives the
+    // button events and that the button is released. On hosted
     // runners, AT-SPI checks of the target and sensitive controls can take
     // more than 300 ms. The cutoff gate has separate tests for late posts.
     takeover_wire_matrix(true, None, Some(3_000)).await;
@@ -67,13 +68,13 @@ async fn native_x11_without_record_does_not_complete_a_release() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: x11"]
 async fn native_x11_foreign_grab_does_not_complete_a_release() {
-    takeover_wire_matrix(true, Some("foreign"), None).await;
+    takeover_wire_matrix(true, Some("foreign"), Some(3_000)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "ci: x11"]
 async fn native_x11_catcher_failure_still_releases_button() {
-    takeover_wire_matrix(true, Some("catcher_failure"), None).await;
+    takeover_wire_matrix(true, Some("catcher_failure"), Some(3_000)).await;
 }
 
 fn assert_pointer_refusal(reply: &Value) {

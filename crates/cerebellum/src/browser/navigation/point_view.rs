@@ -17,7 +17,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
     }
 
     /// A scroll keeps the document, so nothing else shows that another element now
-    /// lies under the point.
+    /// lies under the point. This notices a scroll or zoom of the whole page. It
+    /// doesn't notice one inside a list or an embedded page: the call then classifies,
+    /// asks about and names the element that is there now.
     pub(super) fn check_point_viewport(
         &self,
         live: &CssVisualViewport,
