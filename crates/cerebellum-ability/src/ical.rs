@@ -753,10 +753,14 @@ impl Calendar {
     }
 
     fn reminder(&self, object: &Component, list: &str) -> Result<Reminder, ParseError> {
-        let due_ms = object
-            .one("DUE")?
-            .map(|p| DateValue::property(p).and_then(|d| self.resolve(&d)))
-            .transpose()?;
+        let due_ms = if let Some(due) = object.one("DUE")? {
+            Some(self.resolve(&DateValue::property(due)?)?)
+        } else if object.one("DTSTART")?.is_some() && object.one("DURATION")?.is_some() {
+            // The other way that iCalendar writes when a task is due.
+            Some(self.bounds(&self.definition(object)?)?.1)
+        } else {
+            None
+        };
         let completed_ms = object
             .one("COMPLETED")?
             .map(|p| DateValue::property(p).and_then(|d| self.resolve(&d)))
@@ -1825,6 +1829,51 @@ mod tests {
                 ParseError::SourceTimeZone
             );
         }
+    }
+
+    #[test]
+    fn ical_vtodo_with_start_and_duration_is_due_at_its_end() {
+        for (properties, due) in [
+            (
+                "DTSTART:20260101T100000Z\nDURATION:PT1H",
+                Some("20260101T110000Z"),
+            ),
+            // A day keeps the wall time when the clocks change; 24 hours don't.
+            (
+                "DTSTART:20250308T090000\nDURATION:P1D",
+                Some("20250309T130000Z"),
+            ),
+            (
+                "DTSTART:20250308T090000\nDURATION:PT24H",
+                Some("20250309T140000Z"),
+            ),
+            (
+                "DTSTART;VALUE=DATE:20250308\nDURATION:P2D",
+                Some("20250310T040000Z"),
+            ),
+            // An explicit due time wins, and neither half is enough alone.
+            (
+                "DTSTART:20260101T100000Z\nDUE:20260102T100000Z\nDURATION:PT1H",
+                Some("20260102T100000Z"),
+            ),
+            ("DTSTART:20260101T100000Z", None),
+            ("DURATION:PT1H", None),
+            ("SUMMARY:Someday", None),
+        ] {
+            let c = Calendar::parse(
+                &format!("BEGIN:VTODO\nUID:task\n{properties}\nEND:VTODO"),
+                Some("America/New_York"),
+            )
+            .unwrap();
+            let tasks = c.reminders("list").unwrap();
+            assert_eq!(tasks[0].due_ms, due.map(ms), "{properties}");
+        }
+        let c = Calendar::parse(
+            "BEGIN:VTODO\nUID:task\nDTSTART:20260101T100000Z\nDURATION:soon\nEND:VTODO",
+            Some("UTC"),
+        )
+        .unwrap();
+        assert_eq!(c.reminders("list"), Err(ParseError::Unsupported));
     }
 
     #[test]

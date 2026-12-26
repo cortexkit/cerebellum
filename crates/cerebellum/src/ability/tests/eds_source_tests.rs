@@ -1062,3 +1062,29 @@ async fn eds_source_all_day_series_keeps_its_last_day_in_every_zone() {
         );
     }
 }
+
+#[tokio::test]
+async fn eds_source_task_with_start_and_duration_has_a_due_time() {
+    for (properties, due) in [
+        // 2026-01-01T11:00:00Z
+        (
+            "DTSTART:20260101T100000Z\nDURATION:PT1H",
+            json!(1767265200000_i64),
+        ),
+        // 09:00 in New York on both sides of the clock change.
+        (
+            "DTSTART;TZID=America/New_York:20250308T090000\nDURATION:P1D",
+            json!(1741525200000_i64),
+        ),
+        ("SUMMARY:Someday", Value::Null),
+    ] {
+        let object = format!("BEGIN:VTODO\nUID:task\n{properties}\nEND:VTODO");
+        let (planes, _) = eds_fixture(data(Token::Reminders, vec![("task".into(), object)]));
+        let item = body(&list(&planes, Token::Reminders, json!({})).await)["items"][0].clone();
+        assert_eq!(item["due_ms"], due, "{properties}");
+        assert_eq!(
+            body(&get(&planes, Token::Reminders, &item["id"]).await)["item"],
+            item
+        );
+    }
+}
