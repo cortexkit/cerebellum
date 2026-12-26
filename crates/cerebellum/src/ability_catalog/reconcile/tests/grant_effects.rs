@@ -128,6 +128,71 @@ async fn covered_update_intersects_the_row_and_invalidates_the_old_invocation() 
     assert!(install.reports.queued().is_empty());
 }
 
+/// The person allowed the ability's acting operations as they were. An update asks
+/// again only when it adds such an operation or changes one.
+#[tokio::test]
+async fn an_update_asks_again_only_for_a_new_or_changed_acting_operation() {
+    fn operation(name: &str, acts: bool) -> Value {
+        let mut operation = calendar_fixture().ability["operations"][0].clone();
+        operation["name"] = json!(name);
+        operation["acts"] = json!(acts);
+        operation
+    }
+    fn version(operations: &[Value], number: &str) -> (Published, Value) {
+        let mut fixture = calendar_fixture();
+        let acts = operations.iter().filter(|one| one["acts"] == true).count();
+        fixture.ability["operations"] = json!(operations);
+        fixture.ck["body"]["ability"]["actions"] =
+            json!({"reads": operations.len() - acts, "acts": acts});
+        publish_fixture(fixture, ROOT, number, "inc", true)
+    }
+    let (add, list) = (operation("event.add", true), operation("event.list", false));
+    let mut wider = add.clone();
+    wider["summary"] = json!("Adds an event and invites people.");
+    let mut now_acts = list.clone();
+    now_acts["acts"] = json!(true);
+    for (case, updated, kept) in [
+        ("the same operations", vec![add.clone(), list.clone()], true),
+        (
+            "a new acting operation",
+            vec![add.clone(), list.clone(), operation("event.delete", true)],
+            false,
+        ),
+        (
+            "a changed acting operation",
+            vec![wider, list.clone()],
+            false,
+        ),
+        (
+            "a reading operation now acts",
+            vec![add.clone(), now_acts],
+            false,
+        ),
+        (
+            "a new reading operation",
+            vec![add, list.clone(), operation("event.find", false)],
+            true,
+        ),
+        ("a removed acting operation", vec![list.clone()], true),
+    ] {
+        let home = Home::new();
+        let install = home.load();
+        let (old, pin) = version(&[operation("event.add", true), list.clone()], "1.0.0");
+        run(&install, &active(1, "old", &[pin], vec![old]), "1")
+            .await
+            .unwrap();
+        seed(&install, row(&install, "agent").0);
+        let (new, pin) = version(&updated, "2.0.0");
+        run(&install, &next(2, &[pin], vec![new]), "2")
+            .await
+            .unwrap();
+        let after = install.grants.snapshot("agent", ROOT).unwrap().row;
+        assert_eq!(after.is_some(), kept, "{case}");
+        assert_eq!(install.withdrawn("agent", ROOT).unwrap(), !kept, "{case}");
+        assert_eq!(install.reports.queued().len(), usize::from(!kept), "{case}");
+    }
+}
+
 #[tokio::test]
 async fn commit_uses_rows_held_after_ack_including_a_new_checked_grant() {
     let home = Home::new();

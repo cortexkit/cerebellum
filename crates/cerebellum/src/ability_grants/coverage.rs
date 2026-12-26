@@ -57,7 +57,10 @@ fn nonempty<T>(values: &[T]) -> Result<&[T], OutOfReach> {
 impl GrantRow {
     /// Compare the full reach, not the picks. A narrower version can still be
     /// covered even though its reach digest changed.
-    /// `acts` is true if any operation in the current version acts.
+    /// `acts` is true if any operation in the current version acts. Which ones a
+    /// row doesn't say. An update that adds or changes one removes the row when it
+    /// is installed (see the installation commit in `ability_catalog::reconcile`),
+    /// so a row that is still here covers them.
     pub fn covers(&self, current: &Reach, acts: bool) -> bool {
         (self.acts_allowed || !acts)
             && current.apps.iter().all(|app| self.reach.apps.contains(app))
