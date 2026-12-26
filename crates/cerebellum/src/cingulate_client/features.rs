@@ -1,5 +1,7 @@
 //! Unknown peer capabilities must never make an older Cingulate reject a card.
 
+pub(crate) const CATALOG_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CingulateFeatures {
     pub option_group: bool,
@@ -98,13 +100,13 @@ pub(crate) async fn discover(stream: &mut tokio::net::TcpStream) -> Option<Cingu
     from_catalog(&read_entry(stream, "cingulate").await?)
 }
 
-/// Whether this running module names exactly this capability, read afresh on a
-/// connection of its own. `false` also when its entry can't be read.
-pub(crate) async fn module_provides(
+/// Read this running module's declaration once for all the requested capabilities.
+/// If the entry can't be read, none of them count as advertised.
+pub(crate) async fn module_provides<const N: usize>(
     connection_file: &std::path::Path,
     module_id: &str,
-    capability: &str,
-) -> bool {
+    capabilities: [&str; N],
+) -> [bool; N] {
     let entry = async {
         let mut stream = super::route::connect_for_catalog(connection_file).await?;
         let body = read_entry(&mut stream, module_id).await?;
@@ -114,14 +116,18 @@ pub(crate) async fn module_provides(
         }
     };
     let entry = entry.await;
-    entry.is_some_and(|modules| provides(&modules, module_id, capability))
+    capabilities.map(|capability| {
+        entry
+            .as_ref()
+            .is_some_and(|modules| provides(modules, module_id, capability))
+    })
 }
 
 /// The body of the daemon's answer to `catalog.list` for one module.
 async fn read_entry(stream: &mut tokio::net::TcpStream, module_id: &str) -> Option<Vec<u8>> {
     use subc_protocol::{Frame, FrameType};
     use subc_transport::{read_frame, write_frame};
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(CATALOG_DEADLINE, async {
         let request = subc_control::ClientControlRequest::CatalogList {
             module_id: Some(module_id.into()),
         };

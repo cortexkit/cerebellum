@@ -89,8 +89,11 @@ impl Carrier for ConnectedDevices {
 
     fn names_resync(&self) -> Later<'_, bool> {
         Box::pin(async move {
-            let provides = module_provides(&self.connection_file, MODULE, NAMED_RESYNC);
-            tokio::time::timeout(LIMIT, provides).await.unwrap_or(false)
+            let provides = module_provides(&self.connection_file, MODULE, [NAMED_RESYNC]);
+            let [named_resync] = tokio::time::timeout(LIMIT, provides)
+                .await
+                .unwrap_or_default();
+            named_resync
         })
     }
 

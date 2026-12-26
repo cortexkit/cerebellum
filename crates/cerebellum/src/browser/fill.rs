@@ -99,19 +99,32 @@ pub const FILL_WINDOW: Duration = Duration::from_secs(10 * 60);
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretUseRequest {
     pub name: String,
+    pub coverage: SecretUseCoverage,
     pub stamp: Value,
     pub origin: String,
 }
 
-impl SecretUseRequest {
-    /// Cerebellum always asks for the calling scope's own grant.
-    pub const COVERAGE: &'static str = "scope";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretUseCoverage {
+    Scope,
+    AgentAndWorkers,
+}
 
+impl SecretUseCoverage {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scope => "scope",
+            Self::AgentAndWorkers => "agent_and_workers",
+        }
+    }
+}
+
+impl SecretUseRequest {
     /// The request's params, exactly as the vault receives them.
     pub fn params(&self) -> Value {
         json!({
             "name": self.name,
-            "coverage": Self::COVERAGE,
+            "coverage": self.coverage.as_str(),
             "stamp": self.stamp,
             "target": {"origin": self.origin},
         })
@@ -125,12 +138,25 @@ pub struct SourceUnavailable;
 pub type SourceFuture<'a> =
     Pin<Box<dyn Future<Output = Result<SecretUseAnswer, SourceUnavailable>> + Send + 'a>>;
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoginVaultFeatures {
+    pub workers_choice: bool,
+    pub edit: bool,
+}
+
+pub type LoginVaultFeaturesFuture<'a> =
+    Pin<Box<dyn Future<Output = LoginVaultFeatures> + Send + 'a>>;
+
 /// Where login material comes from: the vault's `secret.use`.
 ///
 /// Sources decode directly into zeroizing material, never a JSON `Value` holding
 /// ordinary secret strings, and retain no copy after handing over the answer.
 pub trait LoginMaterialSource: Send + Sync {
     fn secret_use(&self, request: &SecretUseRequest) -> SourceFuture<'_>;
+
+    fn features(&self) -> LoginVaultFeaturesFuture<'_> {
+        Box::pin(std::future::ready(LoginVaultFeatures::default()))
+    }
 
     /// Isolated test sources are admitted; the production source uses the
     /// rollout switch even when it has already been installed on a plane.
@@ -371,6 +397,8 @@ pub enum FillRefusal {
     LoginUnavailable {
         reason: Option<SecretUseRefusalReason>,
     },
+    /// The vault refused another site and supports adding it to the login.
+    OtherDestinationWithEdit,
     /// The vault could not be asked.
     VaultUnavailable,
     /// The page changed or insertion could not be confirmed. Once insertion
@@ -403,6 +431,7 @@ impl FillRefusal {
             Self::ApprovalServiceRefused(_) => "consent_unavailable",
             Self::Origin { .. }
             | Self::LoginUnavailable { .. }
+            | Self::OtherDestinationWithEdit
             | Self::FilledPasswordOnPage
             | Self::WindowExpired
             | Self::PageCameBack
@@ -420,6 +449,7 @@ impl FillRefusal {
                 Some(SecretUseRefusalReason::ComputerRemoved) => "This computer isn't in the person's CortexKit account any more, so what they allowed for all their computers doesn't count here. Tell them. It counts again once they sign in to the same account on this computer.",
                 None => "This Fonso can't use a saved login with this name on this site. Check the name with the person, or ask them to save a login for this site.",
             },
+            Self::OtherDestinationWithEdit => "This saved login is for another site. Check that you're on the right one. If you are, ask the person to add this site to the saved login.",
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
             Self::Aborted { insertion_attempted: false, .. } => "The login wasn't filled, and nothing was typed into the page. Take a new snapshot before you call fill_login again.",
             Self::Aborted { insertion_attempted: true, .. } => "The login wasn't filled completely, and some of it may be on the page. Pictures of it are refused until you open the page again. Do that before you call fill_login again.",
@@ -449,6 +479,10 @@ impl FillRefusal {
                 }),
                 None => json!({"reason_code": "login_unavailable"}),
             },
+            Self::OtherDestinationWithEdit => Self::LoginUnavailable {
+                reason: Some(SecretUseRefusalReason::OtherDestination),
+            }
+            .detail(),
             Self::VaultUnavailable => json!({"reason_code": "vault_unavailable"}),
             Self::Aborted { reason_code, .. } => json!({"reason_code": reason_code}),
             Self::FilledPasswordOnPage => json!({
@@ -1800,6 +1834,7 @@ mod tests {
     fn the_request_is_exactly_the_vaults_closed_shape() {
         let request = SecretUseRequest {
             name: "work".into(),
+            coverage: SecretUseCoverage::Scope,
             stamp: json!({"scope_ref": "sc_head"}),
             origin: "https://login.example".into(),
         };
@@ -1823,6 +1858,7 @@ mod tests {
         for origin in [field_origin(None, &main), field_origin(Some(&child), &top)] {
             let request = SecretUseRequest {
                 name: "work".into(),
+                coverage: SecretUseCoverage::Scope,
                 stamp: json!({"scope_ref": "sc_head"}),
                 origin: origin.unwrap(),
             };
