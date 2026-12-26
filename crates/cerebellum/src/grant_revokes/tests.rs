@@ -114,6 +114,10 @@ impl Delivery for Message {
         Revoke::decode(&self.0)
     }
 
+    fn unread_id(&self) -> Option<String> {
+        mark::unread_id(&self.0)
+    }
+
     fn ack(&self) -> BusFuture<'_, ()> {
         Box::pin(async {
             let mut state = self.1 .0.lock().unwrap();
@@ -263,7 +267,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         .pop()
         .unwrap();
     let drain = &planes.management.agent_grants().revoke_drain;
-    drain.unapplied();
+    drain.unapplied(None).unwrap();
     let device_reads = std::cell::Cell::new(0);
     let to = ["Reader@example.org".into()];
     let evaluation = planes
@@ -305,7 +309,10 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
     let gauges = Gauges::default();
     let saved = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(read_one(&mut bus, &planes, &gauges).await, Err(()));
+    assert_eq!(
+        read_one(&mut bus, &planes, &gauges).await,
+        Err(ReadError::Application)
+    );
     {
         let state = bus.0.lock().unwrap();
         assert!(state.calls.is_empty());
@@ -409,7 +416,7 @@ async fn an_outstanding_covered_send_keeps_the_startup_drain_and_a_malformed_del
             let pass = read_one(&mut bus, &planes, &gauges);
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(1), pass).await,
-                Ok(Err(())),
+                Ok(Err(ReadError::Application)),
                 "the feed went on over an outstanding Send"
             );
             assert!(!drain.ready());
@@ -525,7 +532,7 @@ async fn a_block_rule_revoke_with_the_device_check_removes_it_once_the_store_is_
     bus.0.lock().unwrap().body = Some(body.clone());
     assert_eq!(
         read_one(&mut bus, &planes, &Gauges::default()).await,
-        Err(())
+        Err(ReadError::Application)
     );
     assert!(bus.0.lock().unwrap().calls.is_empty());
     std::fs::write(&path, saved).unwrap();
@@ -615,7 +622,7 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
     fail_next_directory_sync(&path);
     assert_eq!(
         read_one(&mut bus, &planes, &gauges).await,
-        Err(()),
+        Err(ReadError::Application),
         "confirmed a visible Mail withdrawal before syncing its directory"
     );
     assert_unconfirmed(&bus);
@@ -639,7 +646,7 @@ async fn mail_allow_withdrawal_waits_for_directory_sync_before_confirming_or_ack
         fail_next_directory_sync(&path);
         assert_eq!(
             read_one(&mut bus, &reopened, &gauges).await,
-            Err(()),
+            Err(ReadError::Application),
             "confirmed NotFound before syncing the reopened store's directory"
         );
         assert_unconfirmed(&bus);
@@ -799,7 +806,7 @@ async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
     let result = read_one(&mut fixture.bus.clone(), &planes, &gauges).await;
     assert_eq!(
         result,
-        Err(()),
+        Err(ReadError::Application),
         "the revoke succeeded despite a directory sync failure"
     );
     fixture.assert_pending();
@@ -831,7 +838,7 @@ async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_repl
     fail_next_grant_directory_sync();
     assert_eq!(
         read_one(&mut fixture.bus.clone(), &reopened, &gauges).await,
-        Err(()),
+        Err(ReadError::Application),
         "NotFound was confirmed without a durable save",
     );
     assert!(first.is_err(), "the original save reported success");
@@ -880,6 +887,67 @@ async fn publish_failure_leaves_the_revoke_unacked_then_redelivery_drains() {
     assert!(store.authorize(&holder, GrantDemand::Takeover).is_none());
     assert_eq!(gauges.failures.load(Relaxed), 1);
     reader.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_cannot_be_saved_leaves_the_reader_open_for_the_next_removal() {
+    use crate::email_rules::{Effect, Store};
+    let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-removals-continue");
+    let path = scratch.join("journal").join("email-rules.json");
+    let (planes, rule) =
+        planes_with_email_rule(Effect::Allow, Store::isolated_disk(path.clone())).await;
+    std::fs::remove_file(path).unwrap();
+    let first = revoke_event(UNCHECKED_EVENT, &rule.rule_id, None);
+    let drain = &planes.management.agent_grants().revoke_drain;
+    drain.begin();
+    let bus = FakeBus::default();
+    bus.0.lock().unwrap().body = Some(first.clone());
+    let gauges = Arc::new(Gauges::default());
+    let reader = tokio::spawn({
+        let (bus, planes, gauges) = (bus.clone(), planes.clone(), gauges.clone());
+        async move { run(bus, planes, &gauges).await }
+    });
+    tokio::task::yield_now().await;
+    assert_eq!(gauges.failures.load(Relaxed), 1);
+    {
+        let mut bus = bus.0.lock().unwrap();
+        assert_eq!(bus.body.as_ref(), Some(&first));
+        assert!(
+            bus.calls.is_empty(),
+            "the failed removal was acknowledged or confirmed"
+        );
+        // The current reader can still receive a delivery, but it would not
+        // be possible to open a new reader between these removals.
+        bus.attach_refused = true;
+    }
+    bus.ask("missing-computer-grant", None);
+    tokio::time::advance(INITIAL_BACKOFF).await;
+    tokio::task::yield_now().await;
+    let confirms = bus.confirms();
+    assert_eq!(confirms.len(), 1);
+    assert_eq!(confirms[0]["grant_id"], "missing-computer-grant");
+    reader.abort();
+    let _ = reader.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_startup_drain_names_each_reason_earlier_approvals_cannot_count() {
+    let drain = FirstDrain::default();
+    drain.begin();
+    tokio::time::advance(HEALTH_WAIT).await;
+    assert_eq!(drain.health_message(), None);
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(drain.health_message().unwrap().contains("still checking"));
+    drain.queue_unavailable.store(true, Relaxed);
+    assert!(drain.health_message().unwrap().contains("cannot read"));
+    drain.queue_unavailable.store(false, Relaxed);
+    drain.unfinished("failed-removal", Why::NotSaved);
+    assert!(drain.health_message().unwrap().contains("could not save"));
+    drain.unapplied(None).unwrap();
+    assert!(drain
+        .health_message()
+        .unwrap()
+        .contains("update Browser and Computer Use"));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1073,7 +1141,7 @@ pub(crate) async fn confirmed(planes: &Planes, grant_id: &str, fleet: Option<Val
 pub(crate) async fn comes_again(planes: &Planes, grant_id: &str, fleet: Option<Value>) {
     let bus = asking_for(grant_id, fleet);
     let read = read_one(&mut bus.clone(), planes, &Gauges::default()).await;
-    assert_eq!(read, Err(()));
+    assert_eq!(read, Err(ReadError::Application));
     let state = bus.0.lock().unwrap();
     assert!(state.calls.is_empty() && state.confirms.is_empty() && state.body.is_some());
 }

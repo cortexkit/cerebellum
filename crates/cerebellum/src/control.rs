@@ -549,7 +549,7 @@ pub(super) fn health_report(
         let grants = planes.management.agent_grants();
         let held = grants.revoke_drain.health_message();
         if let Some(message) = &held {
-            degrade_health(&mut report, message);
+            show_health_sentence(&mut report, message);
         }
         // The message about cards often ends with one of these.
         let said = |message: &str| held.as_ref().is_some_and(|held| held.contains(message));
