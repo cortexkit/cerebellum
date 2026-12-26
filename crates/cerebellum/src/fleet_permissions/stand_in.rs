@@ -220,6 +220,8 @@ impl AgentGrants {
                     store::add_wish(&mut work.wishes, wish);
                 }
             }
+            let keys = picked.iter().map(|(_, signed)| signed.row_key.clone());
+            work.removed_rows.extend(keys);
             work.taken_back.extend(ids.iter().cloned());
             Ok(())
         });

@@ -724,16 +724,9 @@ async fn a_permission_that_cant_count_yet_allows_30_minutes() {
         AnotherGroup,
         NotSaved,
         ApprovalsSilent,
-        RemovalsOutstanding,
     }
     use Case::*;
-    for case in [
-        NoKeys,
-        AnotherGroup,
-        NotSaved,
-        ApprovalsSilent,
-        RemovalsOutstanding,
-    ] {
+    for case in [NoKeys, AnotherGroup, NotSaved, ApprovalsSilent] {
         let desk = Desk::ready().await;
         let module = module(&desk).await;
         let mut signed = Vec::new();
@@ -748,17 +741,13 @@ async fn a_permission_that_cant_count_yet_allows_30_minutes() {
                     .say(|book| book["fleet_id"] = json!("fleet-two")),
                 NotSaved => undo = Some(Box::new(block(&desk.file()))),
                 ApprovalsSilent => signed = signed_with(grant, &tap_key()),
-                RemovalsOutstanding => desk.grants.revoke_drain.begin(),
             }
             desk.hear().await;
             desk.chosen(ALWAYS, Some(json!([enclosed(&signed)])))
         };
         let reply = module.open_page(&desk, SITE, answer).await;
         assert_eq!(reply["outcome"], "ok", "{reply}");
-        let outstanding = matches!(case, RemovalsOutstanding);
-        if !outstanding {
-            module.opens_without_a_card(SITE).await;
-        }
+        module.opens_without_a_card(SITE).await;
         let [row] = &desk.rows_of_this_computer()[..] else {
             panic!("one row for 30 minutes");
         };
@@ -771,11 +760,6 @@ async fn a_permission_that_cant_count_yet_allows_30_minutes() {
         assert_eq!(row.card_ref.as_deref(), Some(CARD));
         // As with every such answer, it's in memory only.
         assert!(desk.local_rows().is_empty());
-        if outstanding {
-            // The page opened under this very answer. Later calls wait for the removals,
-            // whichever permission they have.
-            continue;
-        }
         assert!(desk.grants.shared_rows().is_empty());
 
         desk.pass(THIRTY_MINUTES_MS + 1);

@@ -157,11 +157,43 @@ async fn an_older_connected_devices_is_asked_as_before() {
         br#"{"method":"callosum.fleet_resync","params":{}}"#
     );
     assert!(!ends_the_pause(&desk, Some("somebody-else")).await);
-    // The end of the watch doesn't take that question back.
+    assert!(ends_the_pause(&desk, None).await);
+}
+
+/// What was sent before Connected Devices went away can't be told from an answer to that
+/// question. So it's asked again, like one with a name.
+#[tokio::test(start_paused = true)]
+async fn a_question_without_a_name_ends_with_the_watch_and_is_asked_again() {
+    let desk = restored().await;
+    desk.outbox(false).await;
     desk.devices.go_silent();
     desk.hear().await;
     desk.devices.say(|_| {});
     desk.hear().await;
+    assert!(!ends_the_pause(&desk, None).await);
+    asks_a_minute_later(&desk).await;
+    assert!(ends_the_pause(&desk, None).await);
+}
+
+/// Nobody can say whether Connected Devices is a new one that gives names back.
+#[tokio::test(start_paused = true)]
+async fn without_an_answer_about_names_nothing_is_asked_and_nothing_ends_the_pause() {
+    let desk = restored_with_names().await;
+    let answers = |answers: bool| desk.devices.names_unknown.store(!answers, Ordering::SeqCst);
+    answers(false);
+    desk.outbox(false).await;
+    assert!(questions(&desk).is_empty());
+    assert!(!ends_the_pause(&desk, None).await);
+    answers(true);
+    asks_a_minute_later(&desk).await;
+    assert!(ends_the_pause(&desk, Some(&last_name(&desk))).await);
+
+    // The same if it's silent only when the call comes.
+    let desk = restored().await;
+    desk.outbox(false).await;
+    desk.devices.names_unknown.store(true, Ordering::SeqCst);
+    assert!(!ends_the_pause(&desk, None).await);
+    desk.devices.names_unknown.store(false, Ordering::SeqCst);
     assert!(ends_the_pause(&desk, None).await);
 }
 
@@ -222,17 +254,17 @@ async fn only_connected_devices_itself_says_whether_it_gives_the_name_back() {
         (
             "callosum",
             vec!["other/v1", "fleet-resync-request/v1"],
-            true,
+            Some(true),
         ),
-        ("callosum", vec!["fleet-resync-request/v10"], false),
-        ("callosum", vec![], false),
-        ("cingulate", vec!["fleet-resync-request/v1"], false),
-        ("callosum", vec!["fleet-resync-request/v1"], true),
+        ("callosum", vec!["fleet-resync-request/v10"], Some(false)),
+        ("callosum", vec![], Some(false)),
+        ("cingulate", vec!["fleet-resync-request/v1"], None),
+        ("callosum", vec!["fleet-resync-request/v1"], Some(true)),
     ];
     let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-resync-names");
     let path = scratch.path().join("connection.json");
     let devices = ConnectedDevices::supervised(path.clone(), "cerebellum".into());
-    assert!(!devices.names_resync().await, "nobody is there");
+    assert_eq!(devices.names_resync().await, None, "nobody is there");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let info = ConnectionInfo {

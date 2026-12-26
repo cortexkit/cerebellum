@@ -15,7 +15,7 @@ use subc_client_rs::consumer::{ConsumerOptions, SubscribeOptions, Subscription};
 use subc_client_rs::SubcConsumer;
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use crate::cingulate_client::features::module_provides;
+use crate::cingulate_client::features::read_module_provides;
 use crate::login_capture::vault::{ClaustrumVault, CookieVault};
 
 pub(super) const KEY_BOOK: &str = "callosum.fleet_keybook_watch";
@@ -42,9 +42,9 @@ pub(crate) type Answered<'a> = Later<'a, Result<Value, NoAnswer>>;
 pub(crate) trait Carrier: Send + Sync {
     fn call(&self, method: &'static str, params: Value) -> Answered<'_>;
 
-    /// Whether [`RESYNC`] may carry a name now. `false` also when nobody can tell. Ask each
+    /// Whether [`RESYNC`] may carry a name now. `None` when nobody can tell. Ask each
     /// time: Connected Devices can be updated or put back while this program runs.
-    fn names_resync(&self) -> Later<'_, bool>;
+    fn names_resync(&self) -> Later<'_, Option<bool>>;
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>>;
 }
@@ -87,13 +87,11 @@ impl Carrier for ConnectedDevices {
         })
     }
 
-    fn names_resync(&self) -> Later<'_, bool> {
+    fn names_resync(&self) -> Later<'_, Option<bool>> {
         Box::pin(async move {
-            let provides = module_provides(&self.connection_file, MODULE, [NAMED_RESYNC]);
-            let [named_resync] = tokio::time::timeout(LIMIT, provides)
-                .await
-                .unwrap_or_default();
-            named_resync
+            let provides = read_module_provides(&self.connection_file, MODULE, [NAMED_RESYNC]);
+            let [named_resync] = tokio::time::timeout(LIMIT, provides).await.ok()??;
+            Some(named_resync)
         })
     }
 

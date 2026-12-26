@@ -15,16 +15,16 @@ use crate::email_rules::matching::{Path as Way, Refusal as SendRefusal, SendScop
 use crate::email_rules::{Add, ComputerId, Effect, RecipientScope, ReviewedAccount};
 use crate::grant_revokes::FirstDrain;
 
-const ADA: &str = "ada@work.example";
+pub(super) const ADA: &str = "ada@work.example";
 const BOSS: &str = "boss@acme.com";
-const ACME: &str = "domain:acme.com";
+pub(super) const ACME: &str = "domain:acme.com";
 const MARBLE: &str = "agent-marble";
 
-fn here() -> ComputerId {
+pub(super) fn here() -> ComputerId {
     ComputerId::from_connected_devices_self(HERE.into()).unwrap()
 }
 
-fn cutoff() -> Instant {
+pub(super) fn cutoff() -> Instant {
     Instant::now() + Duration::from_secs(10)
 }
 
@@ -32,7 +32,7 @@ fn strings(to: &[&str]) -> Vec<String> {
     to.iter().map(|to| (*to).to_owned()).collect()
 }
 
-fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
+pub(super) fn scope<'a>(agent: &'a str, sender: &'a str, to: &'a [String]) -> SendScope<'a> {
     SendScope {
         agent_id: agent,
         mail_account_id: "account",
@@ -646,13 +646,19 @@ async fn the_files_of_the_version_before_this_one_open() {
     crate::agent_grants::save_private_atomic(&desk.mark(), MARK).unwrap();
     desk.devices.go_silent();
     desk.restart();
-    assert!(desk.allows("https://www.example.com", COMPOSE));
-    assert!(!desk.allows("https://example.org", COMPOSE));
+    // That mark doesn't say where it was written, so everything pauses once.
+    let [row] = &desk.grants.shared_rows()[..] else {
+        panic!("one was removed, and the other one is there");
+    };
+    assert!(row.is_paused());
+    assert!(!desk.allows("https://www.example.com", COMPOSE));
     assert_eq!(email_to(&desk, CEDAR, &[BOSS]).await, Asks);
-    assert!(desk.health().is_empty());
-    assert_eq!(std::fs::read(desk.file()).unwrap(), FILE);
     // It goes on from there, and reads what it saves itself.
     desk.devices.say(|_| {});
+    desk.caught_up().await;
+    assert!(desk.allows("https://www.example.com", COMPOSE));
+    assert!(!desk.allows("https://example.org", COMPOSE));
+    assert!(desk.health().is_empty());
     let boss = no(9, one(CEDAR), "exact:boss@acme.com").sign();
     desk.deliver(&boss).await.unwrap();
     desk.restart();

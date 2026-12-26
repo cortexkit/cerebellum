@@ -16,11 +16,23 @@
 //!
 //! `journal/` is backed up as a whole. A journal that comes back from a backup
 //! brings back permissions that the person has removed since, and nothing inside
-//! it can tell. The mark file says which removals this computer knows. It's kept
-//! out of every backup, so after a restore the two don't match, and the shared
-//! permissions pause until every removal was delivered again.
+//! it can tell. The mark file says which removals this computer knows. If it's missing or
+//! doesn't fit, the shared permissions pause until every removal was delivered again.
+//!
+//! CortexKit's own backup and Time Machine leave the mark out. Every other program that
+//! copies the home folder takes both files, and they fit. So the mark also says where it
+//! was written: in this folder, in this very file and on this computer, see [`Bound`]. A
+//! copy that comes back is another file, and mostly in another folder, so it's no mark.
+//!
+//! **What can't be noticed:** a whole disk or a whole virtual machine that is turned back,
+//! or a snapshot of one, because everything in it is as it was. And a program that writes
+//! the old content into the two files that are there, in place of making new ones.
+//!
+//! An older version of this program reads a mark in this form as none and pauses once, as
+//! this one does with a mark in the older form.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,9 +43,10 @@ use cortexkit_fleet_guard::cortexkit_fleet_records::{Cancel, Computers, Record};
 use cortexkit_fleet_guard::{Mark, State, MARK_FILE};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::removal::RemovalRecord;
-use crate::agent_grants::save_private_atomic;
+use crate::agent_grants::{save_private_atomic, save_private_atomic_with};
 use crate::login_capture::BackupExclusion;
 
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("fleet-permissions", 1);
@@ -347,10 +360,16 @@ pub(super) struct Place {
     file: PathBuf,
     mark: PathBuf,
     mark_folder: Arc<MarkFolder>,
+    /// The id of this computer's hardware. Without it no mark is written or believed.
+    machine: Option<String>,
 }
 
 impl Place {
-    pub(super) fn new(module: &Path, exclusion: Option<Box<dyn BackupExclusion>>) -> Self {
+    pub(super) fn new(
+        module: &Path,
+        exclusion: Option<Box<dyn BackupExclusion>>,
+        machine: Option<String>,
+    ) -> Self {
         let folder = module.join(MARK_FOLDER);
         Self {
             file: module.join("journal").join(FILE),
@@ -360,6 +379,7 @@ impl Place {
                 exclusion,
                 proven: Mutex::default(),
             }),
+            machine,
         }
     }
 
@@ -379,11 +399,27 @@ impl Place {
         save_private_atomic(&self.file, &serde_json::to_vec(saved)?)
     }
 
-    /// `None` when the file is missing, damaged, or could have been written by
+    /// `None` when the file is missing, damaged, a copy, or could have been written by
     /// another account. Each of these pauses the shared permissions once.
     pub(super) fn load_mark(&self) -> Option<Mark> {
         let bytes = crate::permission_files::read(&self.mark).ok()?;
-        Mark::parse(std::str::from_utf8(&bytes).ok()?)
+        let (mark, bound) = std::str::from_utf8(&bytes).ok()?.split_once(' ')?;
+        let here = self.bound(&Bound::of_file_at(&self.mark).ok()?).ok()?;
+        (bound == here).then(|| Mark::parse(mark))?
+    }
+
+    /// Where a mark in this file was written, as it stands beside it.
+    fn bound(&self, file: &Bound) -> io::Result<String> {
+        let machine = self.machine.as_deref();
+        let machine = machine.ok_or_else(|| io::Error::other("this computer has no id"))?;
+        let folder = Bound::of_folder_at(&self.mark_folder.folder)?;
+        let mut hash = Sha256::new();
+        for part in [machine, &folder.0, &file.0] {
+            // With its length, so that no two places give the same text.
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part);
+        }
+        Ok(format!("{:x}", hash.finalize()))
     }
 
     /// Write the mark, but only into a folder that is known to stay out of
@@ -393,12 +429,24 @@ impl Place {
     ///
     /// The records are locked meanwhile, so this never asks the operating system about
     /// the folder. It fails until [`MarkFolder::prove`] has done that.
+    ///
+    /// The mark is read back under its real name. If a file system gives the file another
+    /// number with the new name, no mark is left.
     pub(super) fn save_mark(&self, mark: &Mark) -> io::Result<()> {
         let folder = &self.mark_folder;
         let saved = folder.is_left_out().and_then(|()| {
-            save_private_atomic(&self.mark, mark.as_str().as_bytes())?;
+            save_private_atomic_with(&self.mark, |file| {
+                let bound = self.bound(&Bound::of_open_file(file)?)?;
+                Ok(format!("{} {bound}", mark.as_str()).into_bytes())
+            })?;
             // Saving makes the folder anew if it has just disappeared.
-            folder.is_left_out()
+            folder.is_left_out()?;
+            if self.load_mark().as_ref() != Some(mark) {
+                return Err(io::Error::other(
+                    "the mark isn't in the file it was written to",
+                ));
+            }
+            Ok(())
         });
         if saved.is_err() {
             // The old one belongs to a state that is gone.
@@ -424,7 +472,66 @@ pub(super) struct MarkFolder {
     proven: Mutex<Option<FolderId>>,
 }
 
-/// Tells a folder from another one that has its name later.
+/// What tells a file or a folder from a copy of it: its number in the file system, and on
+/// macOS and Linux also when it was made. A few file systems on Linux don't know that.
+///
+/// The number of the device isn't in it, because that can be another one after each start
+/// of the computer. On Windows the time isn't either: a new file gets the time of the one
+/// that had its name just before.
+///
+/// Some file systems, mostly in a network, number their files anew each time. There the
+/// shared permissions pause at each start, until Connected Devices has answered.
+struct Bound(String);
+
+impl Bound {
+    #[cfg(unix)]
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let made = metadata.created().ok();
+        let made = made.and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let made = made.map_or_else(String::new, |at| at.as_nanos().to_string());
+        Self(format!("{}:{made}", metadata.ino()))
+    }
+
+    #[cfg(unix)]
+    fn of_open_file(file: &File) -> io::Result<Self> {
+        Ok(Self::of(&file.metadata()?))
+    }
+
+    #[cfg(windows)]
+    fn of_open_file(file: &File) -> io::Result<Self> {
+        let id = cerebellum_windows::file_identity(file)?.file_id();
+        Ok(Self(u128::from_be_bytes(id).to_string()))
+    }
+
+    #[cfg(unix)]
+    fn of_file_at(path: &Path) -> io::Result<Self> {
+        Ok(Self::of(&std::fs::symlink_metadata(path)?))
+    }
+
+    #[cfg(windows)]
+    fn of_file_at(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        // The first opens a folder as well, the second a link and not what it leads to.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        Self::of_open_file(&file)
+    }
+
+    fn of_folder_at(folder: &Path) -> io::Result<Self> {
+        if !std::fs::symlink_metadata(folder)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Self::of_file_at(folder)
+    }
+}
+
+/// Tells a folder from another one that has its name later, while this module runs.
 type FolderId = (u64, u64, Option<SystemTime>);
 
 fn folder_id(folder: &Path) -> io::Result<FolderId> {

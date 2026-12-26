@@ -506,69 +506,83 @@ pub(crate) async fn park(
         (result, _) => result,
     };
     match result {
-        Some((InCall::Settled(ref ending), record)) => loop {
-            let serialization = session.settlement_lock();
-            let lock = serialization.lock().await;
-            let result = elect(
-                &planes.management,
-                CardKind::WebsiteAccessInCall,
-                id,
-                ending,
-                &completion,
-                record.as_ref().map(|record| WebsiteAnswer {
-                    desk: &planes.consent,
-                    record,
-                }),
-            );
-            match result {
-                Ok(true) => {
-                    if let Some((card, record)) = planes.consent.raised(id).zip(record.as_ref()) {
-                        planes.consent.note_website_answer(&card, record);
-                    }
-                    use crate::cingulate_client::wire::{Execution, ExecutionReason};
-                    let refusal = match completion.result.lock().unwrap().as_ref() {
-                        Some((
-                            Ending::Granted { .. },
-                            BrowserGrantSettlement::NotRecorded { .. },
-                        )) => Some(ExecutionReason::GrantStoreUnavailable),
-                        Some((Ending::Granted { .. }, settlement))
-                            if !matches!(settlement, BrowserGrantSettlement::Granted(_)) =>
+        Some((InCall::Settled(ref ending), record)) => {
+            let removals = &planes.management.agent_grants().revoke_drain;
+            removals.wait().await;
+            loop {
+                let serialization = session.settlement_lock();
+                let lock = serialization.lock().await;
+                let result = elect(
+                    &planes.management,
+                    CardKind::WebsiteAccessInCall,
+                    id,
+                    ending,
+                    &completion,
+                    record.as_ref().map(|record| WebsiteAnswer {
+                        desk: &planes.consent,
+                        record,
+                    }),
+                );
+                match result {
+                    Ok(true) => {
+                        if let Some((card, record)) = planes.consent.raised(id).zip(record.as_ref())
                         {
-                            Some(ExecutionReason::RefusedAtDispatch)
+                            planes.consent.note_website_answer(&card, record);
                         }
-                        Some((
-                            Ending::Declined { .. },
-                            BrowserGrantSettlement::UnrecognizedAnswer
-                            | BrowserGrantSettlement::RemovedSince,
-                        )) => Some(ExecutionReason::RefusedAtDispatch),
-                        _ => None,
-                    };
-                    if let Some(reason) = refusal {
-                        let _ = planes.consent.finish_execution(
-                            id,
-                            Execution::ApprovedNotExecuted,
-                            Some(reason),
+                        use crate::cingulate_client::wire::{Execution, ExecutionReason};
+                        let refusal = match completion.result.lock().unwrap().as_ref() {
+                            Some((
+                                Ending::Granted { .. },
+                                BrowserGrantSettlement::NotRecorded { .. },
+                            )) => Some(ExecutionReason::GrantStoreUnavailable),
+                            Some((Ending::Granted { .. }, settlement))
+                                if !matches!(settlement, BrowserGrantSettlement::Granted(_)) =>
+                            {
+                                Some(ExecutionReason::RefusedAtDispatch)
+                            }
+                            Some((
+                                Ending::Declined { .. },
+                                BrowserGrantSettlement::UnrecognizedAnswer
+                                | BrowserGrantSettlement::RemovedSince,
+                            )) => Some(ExecutionReason::RefusedAtDispatch),
+                            _ => None,
+                        };
+                        if let Some(reason) = refusal {
+                            let _ = planes.consent.finish_execution(
+                                id,
+                                Execution::ApprovedNotExecuted,
+                                Some(reason),
+                            );
+                        }
+                        let _ = planes.consent.mark_applied(id);
+                        completion.done.send_replace(true);
+                        break;
+                    }
+                    Ok(false) => break,
+                    // The next call finds the answer as it was. This one hears what it would
+                    // hear if the permission couldn't be saved.
+                    Err(_) if !removals.ready() => {
+                        let reason = "grant_storage_unavailable";
+                        return (
+                            InCall::Settled(ending.clone()),
+                            BrowserGrantSettlement::NotRecorded { reason },
                         );
                     }
-                    let _ = planes.consent.mark_applied(id);
-                    completion.done.send_replace(true);
-                    break;
-                }
-                Ok(false) => break,
-                Err(_) if tokio::time::Instant::now() < end => {
-                    drop(lock);
-                    tokio::task::yield_now().await;
-                }
-                Err(_) => {
-                    drop(lock);
-                    let _ = session.detach(id).await;
-                    return (
-                        InCall::Pending { ask_id: id.into() },
-                        BrowserGrantSettlement::NotGranted,
-                    );
+                    Err(_) if tokio::time::Instant::now() < end => {
+                        drop(lock);
+                        tokio::task::yield_now().await;
+                    }
+                    Err(_) => {
+                        drop(lock);
+                        let _ = session.detach(id).await;
+                        return (
+                            InCall::Pending { ask_id: id.into() },
+                            BrowserGrantSettlement::NotGranted,
+                        );
+                    }
                 }
             }
-        },
+        }
         Some((result, _)) => {
             if planes.consent.raised(id).is_none() {
                 planes

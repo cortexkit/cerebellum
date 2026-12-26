@@ -13,6 +13,7 @@ pub(crate) mod browser_answer;
 mod deleted;
 mod enforcement;
 mod legacy;
+mod older_answers;
 mod publication;
 mod removals;
 pub(crate) use removals::{REMOVALS_FILE, REMOVALS_FORMAT};
@@ -38,11 +39,11 @@ pub(crate) mod fenced_fixture;
 mod tests;
 
 pub use legacy::{LegacyGrantSource, LegacyGrantStores};
-pub(crate) use storage::save_private_atomic;
 #[cfg(all(test, unix))]
 pub(crate) use storage::{
     clear_grant_write_faults, fail_grant_write_at, fail_next_grant_directory_sync, FaultPoint,
 };
+pub(crate) use storage::{save_private_atomic, save_private_atomic_with};
 pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentGrantStorage};
 #[doc(hidden)]
 pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};
@@ -72,8 +73,10 @@ pub(crate) use app_approval::AppApproval;
 mod app_approval_exceptions;
 use app_approval_exceptions::AppApprovalExceptions;
 pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
+use older_answers::Requested;
 use publication::{GrantCell, GrantState, GrantWriter};
 use removals::Removals;
+pub(crate) use removals::{overlap, Removed};
 use row_identity::RowIdentity;
 use website_lease::WebsiteLeases;
 
@@ -320,12 +323,26 @@ impl AgentGrantStoreState {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentGrantStoreError {
-    Unreadable { detail: String },
-    Corrupt { detail: String },
-    UnknownVersion { found: u64 },
-    Legacy { store: &'static str, detail: String },
-    WriteFailed { detail: String },
+    Unreadable {
+        detail: String,
+    },
+    Corrupt {
+        detail: String,
+    },
+    UnknownVersion {
+        found: u64,
+    },
+    Legacy {
+        store: &'static str,
+        detail: String,
+    },
+    WriteFailed {
+        detail: String,
+    },
     NoMachineIdentity,
+    /// An answer wrote nothing, because the removals that wait in the queue aren't known
+    /// yet. Nothing is wrong with the store. The answer has to be applied again later.
+    RemovalsUnread,
 }
 
 impl std::fmt::Display for AgentGrantStoreError {
@@ -449,6 +466,7 @@ impl AgentGrants {
         grants.app_approval_exceptions = Mutex::new(exceptions);
         grants.legacy = Some(legacy);
         grants.open_removals(&path);
+        grants.note_when_saved(&path);
         grants
     }
 
@@ -580,7 +598,9 @@ impl AgentGrants {
     /// Save the person's answer about an app or the whole computer. One for 30
     /// minutes that have passed on the elapsed clock grants nothing, and neither
     /// does one without a clock to measure them. An answer from before this
-    /// permission or one that includes it was removed doesn't bring it back.
+    /// permission or one that includes it was removed doesn't bring it back. Nothing is
+    /// written while the removals in the queue aren't known, see
+    /// [`Self::while_removals_are_known`].
     pub(crate) fn upsert_app_answer(
         &self,
         row: AgentGrant,
@@ -595,25 +615,46 @@ impl AgentGrants {
         };
         let agent_id = row.holder.agent_id().to_owned();
         let mut state = self.state.write();
-        if !state.removals.permit(&row, self.moment()) {
-            return Ok(());
-        }
-        self.recover_for_write(&mut state)?;
-        let deadline = if row.expires_at_ms.is_some() {
-            let Some(deadline) = state.websites.sample(self).answer_deadline(&row) else {
+        self.while_removals_are_known(|| {
+            if !state.removals.permit(&row, self.moment()) {
                 return Ok(());
+            }
+            self.recover_for_write(&mut state)?;
+            let deadline = if row.expires_at_ms.is_some() {
+                let Some(deadline) = state.websites.sample(self).answer_deadline(&row) else {
+                    return Ok(());
+                };
+                Some(deadline)
+            } else {
+                None
             };
-            Some(deadline)
-        } else {
-            None
-        };
-        let mut next = state.stored().as_ref().map_err(Clone::clone)?.clone();
-        let id = upsert_row(&mut next, row)?;
-        self.publish(&mut state, next, now_ms, &[id], deadline.as_ref())?;
-        if let Some(app) = app {
-            lock(&self.app_approval_exceptions).clear(&agent_id, &app);
-        }
-        Ok(())
+            let mut next = state.stored().as_ref().map_err(Clone::clone)?.clone();
+            let id = upsert_row(&mut next, row)?;
+            self.publish(&mut state, next, now_ms, &[id], deadline.as_ref())?;
+            if let Some(app) = app {
+                lock(&self.app_approval_exceptions).clear(&agent_id, &app);
+            }
+            Ok(())
+        })
+    }
+
+    /// Write what an answer allows, but only if the queue with the removals was read. One
+    /// that waits there can be newer than the answer, and nobody could tell. Otherwise
+    /// the caller has to leave the answer as it is, so that the next call finds it again.
+    ///
+    /// Call it with the lock of the rows, and don't ask the queue again in `write`. The
+    /// queue can't begin to be unread in between.
+    fn while_removals_are_known<T>(
+        &self,
+        write: impl FnOnce() -> Result<T, AgentGrantStoreError>,
+    ) -> Result<T, AgentGrantStoreError> {
+        self.revoke_drain.while_checking_ready(|known| {
+            if known {
+                write()
+            } else {
+                Err(AgentGrantStoreError::RemovalsUnread)
+            }
+        })
     }
 
     pub(crate) fn issue_from_app_setting(
@@ -707,7 +748,7 @@ impl AgentGrants {
         now_ms: u64,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(now_ms, Why::Removed { exact: false }, matches, || {})
+        self.revoke_matching_inner(now_ms, Why::Removed { exact: false }, None, matches, |_| {})
     }
 
     /// Drop rows that a new permission makes pointless. Nothing was taken away from
@@ -716,15 +757,34 @@ impl AgentGrants {
         &self,
         matches: impl Fn(&AgentGrant) -> bool,
     ) -> Result<Vec<String>, AgentGrantStoreError> {
-        self.revoke_matching_inner(self.now_ms(), Why::Replaced, matches, || {})
+        self.revoke_matching_inner(self.now_ms(), Why::Replaced, None, matches, |_| {})
     }
 
+    /// Note that the person removed these permissions, which no row here is, and take away
+    /// what older answers wrote about the same since `asked_ms`, when they asked for it. Call
+    /// it before the permissions themselves go. Returns the ids of the rows that went.
+    pub(crate) fn remove_older_answers(
+        &self,
+        named: Vec<Removed>,
+        asked_ms: u64,
+    ) -> Result<Vec<String>, AgentGrantStoreError> {
+        let requested = Requested {
+            at_ms: asked_ms,
+            named,
+        };
+        let why = Why::Removed { exact: false };
+        self.revoke_matching_inner(self.now_ms(), why, Some(requested), |_| false, |_| {})
+    }
+
+    /// `requested` is the removal that the person asked for earlier. It also takes what
+    /// [`older_answers`] describes. `withdrawal_applied` gets everything that went.
     fn revoke_matching_inner(
         &self,
         now_ms: u64,
         why: Why,
-        mut matches: impl FnMut(&AgentGrant) -> bool,
-        withdrawal_applied: impl FnOnce(),
+        requested: Option<Requested>,
+        matches: impl Fn(&AgentGrant) -> bool,
+        withdrawal_applied: impl FnOnce(&[Removed]),
     ) -> Result<Vec<String>, AgentGrantStoreError> {
         let exact_withdrawal = why == Why::Removed { exact: true };
         let mut current = self.state.write();
@@ -733,10 +793,27 @@ impl AgentGrants {
         let mut next = current.stored().as_ref().map_err(Clone::clone)?.clone();
         let mut removed = Vec::new();
         let mut subjects = Vec::new();
+        let mut older = HashSet::new();
+        let asked_earlier = requested.is_some();
+        if let Some(Requested { at_ms, named }) = requested {
+            subjects = named;
+            subjects.extend(
+                next.grants
+                    .iter()
+                    .filter(|row| matches(row))
+                    .map(subject_of),
+            );
+            if subjects.is_empty() {
+                // For example a permission for 30 minutes, which ended with the last start.
+                current.removals.record_unknown(at_ms);
+            }
+            older = current.older_answers(&next.grants, &subjects, at_ms, self.moment());
+        }
         // Write the exception first. A crash between the two files may
         // leave a grant to revoke again, but can't recreate a deleted grant.
         let mut retained = Vec::new();
         for row in std::mem::take(&mut next.grants) {
+            let named = matches(&row);
             // A temporary website row can be withdrawn while its elapsed
             // lease lasts, whatever the wall clock says. One that counts in the place
             // of a signed permission goes only together with that one.
@@ -746,7 +823,7 @@ impl AgentGrants {
                 // Exact withdrawal also removes the expired predecessor.
                 // Publication checks the exact row under this same lock, so
                 // a pending answer cannot reuse the revoked identity.
-                exact_withdrawal || current.websites.issuance(&row).is_some()
+                (exact_withdrawal && named) || current.websites.issuance(&row).is_some()
             } else if self.leased_here(&row) {
                 // Also while the clock is set back to before the answer: the
                 // row doesn't count then, but would again later.
@@ -755,7 +832,7 @@ impl AgentGrants {
             } else {
                 row.is_live(now_ms, self.machine_uuid.as_deref())
             };
-            if revocable && matches(&row) {
+            if revocable && (named || older.contains(&row.id)) {
                 // Whoever removes an app expects the next use to ask, whatever the
                 // setting says and wherever the permission came from. The setting
                 // never applies to a worker.
@@ -768,10 +845,10 @@ impl AgentGrants {
                         saved?;
                     }
                 }
-                removed.push(row.id);
-                if why != Why::Replaced {
-                    subjects.push((row.holder, row.browser_target, row.subject));
+                if why != Why::Replaced && !(asked_earlier && named) {
+                    subjects.push(subject_of(&row));
                 }
+                removed.push(row.id);
             } else {
                 retained.push(row);
             }
@@ -780,13 +857,14 @@ impl AgentGrants {
         // Saved before the rows go, as the exceptions are.
         let noted = (!subjects.is_empty()).then(|| {
             let at = self.moment();
-            current.removals.record(subjects, at)
+            current.removals.record(subjects.iter().cloned(), at)
         });
+        let nothing_goes = removed.is_empty() && !subjects.is_empty();
         if exact_withdrawal && removed.is_empty() {
             // Save before confirming absence. This also records the current
             // grant state when no grant file has been written yet.
             self.save_transition(&mut current, &mut next, &[])?;
-        } else {
+        } else if !nothing_goes {
             let result = self.publish(&mut current, next, now_ms, &[], None);
             let projection = current.stored().as_ref().ok().or(current.after_recovery());
             let applied = !removed.is_empty()
@@ -798,7 +876,7 @@ impl AgentGrants {
                 });
             if applied {
                 // Also when the write failed and only memory lost the rows.
-                withdrawal_applied();
+                withdrawal_applied(&subjects);
             } else if let Some(before) = noted {
                 current.removals.undo(before);
             }
@@ -847,6 +925,8 @@ impl AgentGrants {
         next.grants.retain(|row| !self.ended_by_setting(row));
         next.check()?;
         self.save_transition(state, &mut next, written)?;
+        let at = self.moment();
+        state.written.note(written, &next, at);
         let ready = enforcement::classification::prepare(
             self,
             state,
@@ -915,6 +995,10 @@ impl AgentGrants {
         state.grants.extend(remaining);
         saved
     }
+}
+
+fn subject_of(row: &AgentGrant) -> Removed {
+    (row.holder.clone(), row.browser_target, row.subject.clone())
 }
 
 /// Replace the row with `row`'s identity, keeping its id even if its previous

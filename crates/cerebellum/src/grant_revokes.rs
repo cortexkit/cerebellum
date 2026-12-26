@@ -42,7 +42,8 @@ const STARTUP_READ_WINDOW: Duration = Duration::from_millis(250);
 const HEALTH_WAIT: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
-    /// The answer just received by an in-call consent handler. That call may
+    /// The answer just received by an in-call consent handler. It was saved while
+    /// the queue was read. If the queue is unread again since, that call may still
     /// proceed under its answer, but a later call cannot reuse the saved row.
     pub(crate) static IN_CALL_ANSWER: String;
     /// Set around the first browser dispatch. It must release its exclusive
@@ -158,6 +159,12 @@ impl FirstDrain {
     fn finish(&self) {
         self.state.send_replace(DrainState::Ready);
         *self.held_by() = None;
+    }
+
+    /// As if the reader had found the queue empty.
+    #[cfg(test)]
+    pub(crate) fn queue_was_read(&self) {
+        self.finish();
     }
 
     fn marks(&self) -> std::sync::MutexGuard<'_, mark::Marks> {
@@ -340,6 +347,10 @@ struct Confirmation {
     grant_id: String,
     outcome: permissions::RevokeOutcome,
     applied_at_ms: u64,
+    /// The other rows that went, because older answers wrote them after the person had
+    /// asked for the removal.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    also_removed: Vec<String>,
     /// The signed removal that goes to the other computers. Approvals looks it up, so
     /// it's only ever one that was really written. Without it, for example because this
     /// computer is in no group and doesn't have the permission, Approvals says that the
@@ -516,6 +527,7 @@ async fn read_one(
             grant_id: done.row_id,
             outcome: permissions::RevokeOutcome::Revoked,
             applied_at_ms: store.now_ms(),
+            also_removed: Vec::new(),
             fleet_revoke: Some(done.record),
         }))
         .await?;
@@ -559,8 +571,19 @@ async fn read_one(
         // An event with no readable identifier cannot be matched to a removal.
         return bounded(delivery.term()).await.map_err(Into::into);
     };
+    let mut also_removed = Vec::new();
     let (outcome, fleet_revoke) = match &event.fleet {
         Some(Everywhere::AllComputers { grant_id, row_key }) => {
+            let asked_ms = event.requested_at_ms;
+            match store.remove_answers_older_than_shared(&event.grant_id, Some(row_key), asked_ms) {
+                Ok(older) => also_removed = older,
+                Err(_) => {
+                    store
+                        .revoke_drain
+                        .unfinished(&event.revoke_id, Why::NotSaved);
+                    return Err(ReadError::Application);
+                }
+            }
             // A repeated event gets the record of the first one.
             let request = EverywhereRequest {
                 revoke_id: &event.revoke_id,
@@ -596,11 +619,12 @@ async fn read_one(
             }
         }
         None => {
-            let revoked = permissions::revoke(
+            let revoked = permissions::revoke_with_older(
                 planes,
                 &event.grant_id,
                 Some(event.requested_at_ms),
                 event.check,
+                &mut also_removed,
             );
             match revoked.await {
                 Ok((outcome, _)) => (outcome, None),
@@ -643,6 +667,7 @@ async fn read_one(
         grant_id: event.grant_id,
         outcome,
         applied_at_ms: store.now_ms(),
+        also_removed,
         fleet_revoke,
     };
     bounded(reader.confirm(&confirmation)).await?;

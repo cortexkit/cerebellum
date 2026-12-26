@@ -17,6 +17,8 @@ fn reason(error: &AgentGrantStoreError) -> &'static str {
         AgentGrantStoreError::UnknownVersion { .. } => "standing_grant_store_version_unknown",
         AgentGrantStoreError::WriteFailed { .. } => "standing_grant_store_write_failed",
         AgentGrantStoreError::NoMachineIdentity => "machine_identity_unavailable",
+        // Only an answer meets this one.
+        AgentGrantStoreError::RemovalsUnread => "standing_grant_store_unreadable",
     }
 }
 

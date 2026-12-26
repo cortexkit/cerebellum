@@ -14,9 +14,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
-    lock, shared_rows::SharedRow, AgentGrant, AgentGrantStorage, AgentGrantStoreError,
-    AgentGrantStoreState, GrantWriteDirection, GrantWriteFailure, PendingGrantHealth, Removals,
-    WebsiteDeadline, WebsiteLeases,
+    lock, older_answers::WrittenRows, shared_rows::SharedRow, AgentGrant, AgentGrantStorage,
+    AgentGrantStoreError, AgentGrantStoreState, GrantWriteDirection, GrantWriteFailure,
+    PendingGrantHealth, Removals, WebsiteDeadline, WebsiteLeases,
 };
 
 pub(super) struct GrantCell {
@@ -36,6 +36,8 @@ pub(super) struct GrantState {
     /// Readers may end a lease that has run out. Issuing one needs a writer.
     pub(super) websites: WebsiteLeases,
     pub(super) removals: Removals,
+    /// When the rows were written, for a removal that comes late.
+    pub(super) written: WrittenRows,
     /// What signed records allow here. [`GrantWriter::save`] takes only the
     /// other list, so none of these can be written into its file.
     shared: Vec<SharedRow>,
@@ -83,6 +85,7 @@ impl GrantCell {
                 after_recovery: None,
                 websites: WebsiteLeases::default(),
                 removals: Removals::default(),
+                written: WrittenRows::default(),
                 shared: Vec::new(),
             }),
             publications: Mutex::new(0),

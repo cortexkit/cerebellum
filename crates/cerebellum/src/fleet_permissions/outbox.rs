@@ -300,7 +300,11 @@ impl super::Fleet {
     /// deliveries and a call of its own, and that call counts only if Connected
     /// Devices has taken this question over.
     pub(super) async fn ask_for_all(&self, group: &str) {
-        let named = self.names_resync().await;
+        let Some(named) = self.names_resync().await else {
+            // A question without a name could be answered by what a newer Connected Devices
+            // had sent before. The next step asks.
+            return;
+        };
         let asked_at = self.records().group_changes;
         let (asked, params) = if named {
             let Some(name) = self.name_of_question() else {
@@ -334,12 +338,10 @@ impl super::Fleet {
         Some(name)
     }
 
-    /// Whether Connected Devices gives the name of a question back, as it says now.
-    pub(super) async fn names_resync(&self) -> bool {
-        match self.carrier.get() {
-            Some(carrier) => carrier.names_resync().await,
-            None => false,
-        }
+    /// Whether Connected Devices gives the name of a question back, as it says now. `None`
+    /// when nobody answers.
+    pub(super) async fn names_resync(&self) -> Option<bool> {
+        self.carrier.get()?.names_resync().await
     }
 
     async fn ask(&self, method: &'static str, params: Value) -> bool {

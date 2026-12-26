@@ -2691,6 +2691,8 @@ impl Context<'_> {
                 return Err(pending);
             }
         };
+        let removals = &self.planes.management.agent_grants().revoke_drain;
+        removals.wait().await;
         let _settlement = serialization.lock().await;
         if !session.is_held() || self.cancel.is_cancelled() {
             if !leave_to_program() {
@@ -2706,7 +2708,15 @@ impl Context<'_> {
                 let record = record
                     .as_ref()
                     .ok_or_else(|| refusal("unrecognized_answer"))?;
-                let grant = self.record_agent_answer(grant, &expected, record, peer, usage)?;
+                let grant = self
+                    .record_agent_answer(grant, &expected, record, peer, usage)
+                    .inspect_err(|_| {
+                        if !removals.ready() && holding.is_last() {
+                            // The next call applies the answer. What it allows has to stay on
+                            // disk until then.
+                            self.planes.consent.set_program_waits(ask_id, true);
+                        }
+                    })?;
                 if self.action == "click_point" {
                     return Err(
                         json!({"browser":"user","outcome":"not_started","detail":{"consent":"approved","ask_id":ask_id},"input_dispatched":false,"remedy":"Approved; call again to run it."}),

@@ -1366,6 +1366,9 @@ enum Settlement {
         reason: &'static str,
         remedy: &'static str,
     },
+    /// Nothing was written, because the removals in the queue aren't known yet. The
+    /// question stays open, and the next call applies its answer.
+    NotYet,
     /// How a login card ended, handed to the calls waiting on it unread: each
     /// login capability turns the ending into its own reply. `allows` says
     /// the answer was one of the card's granting options, which only one
@@ -2186,6 +2189,10 @@ impl ComputerGrants {
             Ending::Settled(Settlement::Ended { reason, remedy }, _) => {
                 Err(ConsentRefusal::Unavailable { reason, remedy })
             }
+            Ending::Settled(Settlement::NotYet, _) => Err(ConsentRefusal::Unavailable {
+                reason: "grant_not_recorded",
+                remedy: ANSWER_NOT_SAVED,
+            }),
             Ending::Settled(Settlement::Login { .. }, _) | Ending::Withdrawn => {
                 Err(ConsentRefusal::Unavailable {
                     reason: "question_withdrawn",
@@ -2538,6 +2545,7 @@ impl ComputerGrants {
         };
         match result {
             Some((InCall::Settled(ending), record)) => {
+                self.agent_grants.revoke_drain.wait().await;
                 let settle = || self.settle(&waiter.ask_id, &ending, Some(waiter.id));
                 // The computer can have slept since the person answered, so 30
                 // minutes don't start now.
@@ -2549,6 +2557,8 @@ impl ComputerGrants {
                     // No waiting call may use the grant before the desk knows it was applied.
                     let _ = desk.mark_applied(&waiter.ask_id);
                     signal.send_replace(true);
+                } else if settled.is_err() && !self.agent_grants.revoke_drain.ready() {
+                    return Ending::Settled(Settlement::NotYet, None);
                 }
                 if !*completion.borrow()
                     && tokio::time::timeout_at(park_end, completion.wait_for(|done| *done))
@@ -2803,6 +2813,15 @@ impl ComputerGrants {
             }
         } else {
             let settlement = self.apply_answer(&open, ending);
+            if settlement == Settlement::NotYet {
+                let mut state = lock(&self.state);
+                if let Some(question) = state.applying.remove(ask_id) {
+                    state.questions.insert(ask_id.to_string(), question);
+                }
+                return Err(ApplyFailed(
+                    "the removals in the queue aren't known yet".into(),
+                ));
+            }
             #[cfg(takeover_timed_approval_reviewed)]
             if executor.is_none() && matches!(settlement, Settlement::Once { .. }) {
                 self.keep_program_takeover(&open);
@@ -2927,6 +2946,9 @@ impl ComputerGrants {
                 Ok(()) => Settlement::Allowed {
                     persisted: matches!(choice_id.as_str(), ALLOW_ALWAYS | COMPUTER_ALWAYS).then_some(Ok(())),
                 },
+                Err(crate::agent_grants::AgentGrantStoreError::RemovalsUnread) => {
+                    Settlement::NotYet
+                }
                 Err(_) => self.grant_not_recorded(),
             },
             Some(DENY) => {
@@ -3457,7 +3479,7 @@ impl ConsentEffects for ComputerGrants {
 const ASK_AGAIN: &str = "The question to the person was taken back before they answered, so nothing was done. Call again to ask once more.";
 /// For an answer that granted nothing: the permission couldn't be written, or its
 /// 30 minutes were over before the answer could be applied.
-const ANSWER_NOT_SAVED: &str = "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.";
+pub(crate) const ANSWER_NOT_SAVED: &str = "The person's answer couldn't be saved, so nothing was done. Call again to ask once more. If it happens again, tell the person.";
 const NOT_ASKED: &str = "The person couldn't be asked, so nothing was done. Call again once. If it's refused again, tell the person what you need.";
 
 fn no_card(why: NoCard) -> ConsentRefusal {

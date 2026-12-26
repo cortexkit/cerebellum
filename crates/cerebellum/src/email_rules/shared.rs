@@ -418,6 +418,12 @@ impl Publisher<'_> {
         }
     }
 
+    /// Close the open cards of this Fonso about emails from this address, because the person
+    /// removed a permission for it. An answer on one of them is from before that.
+    pub(crate) fn withdraw_reviews_of(&mut self, agent: &str, sender: &str) {
+        self.state.withdraw_reviews_of(agent, sender);
+    }
+
     /// The records of the permissions that came with an approved email and that couldn't
     /// count yet.
     pub(crate) fn tied_records(&self) -> Vec<String> {

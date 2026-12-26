@@ -95,6 +95,27 @@ pub(super) fn website_of(row: &Row) -> Option<Website> {
     read_row(row).ok()?.website()
 }
 
+/// The Fonso and the site that the key of a row names. It works for any key, also of a row
+/// that isn't here.
+pub(super) fn website_of_key(row_key: &str) -> Option<Website> {
+    let mut parts = row_key.split('|').map(plain);
+    let (agent, subject, site) = (parts.next()?, parts.next()?, parts.next()?);
+    let known =
+        subject == format!("ability:{BROWSER}") && parts.next().is_none() && valid_row_key(row_key);
+    let agent = agent.strip_prefix("agent:")?;
+    let site = site_of_key(site.strip_prefix("website:")?)?;
+    known.then(|| (agent.to_owned(), site))
+}
+
+/// The Fonso and the sending address of the row with this key, if it's about emails.
+pub(super) fn sender_of_key(row_key: &str) -> Option<(String, String)> {
+    let mut parts = row_key.split('|').map(plain);
+    let (agent, subject) = (parts.next()?, parts.next()?);
+    let sender = subject.strip_prefix(&format!("connection:{ACCOUNT_PREFIX}"))?;
+    let agent = agent.strip_prefix("agent:")?;
+    valid_row_key(row_key).then(|| (agent.to_owned(), sender.to_owned()))
+}
+
 /// What the library's list of rows in effect leaves out.
 struct ReadGrant {
     issued_at_ms: u64,
@@ -420,22 +441,25 @@ pub(super) fn subject_of(row_key: &str) -> Option<String> {
     let subject = row_key.split('|').nth(1)?;
     let known = subject == format!("ability:{BROWSER}")
         || subject.starts_with(&format!("connection:{ACCOUNT_PREFIX}"));
-    // A key writes these three characters differently, and an address may have
-    // each of them. The percent sign has to come last.
-    let plain = || {
-        subject
-            .replace("%7C", "|")
-            .replace("%2A", "*")
-            .replace("%25", "%")
-    };
-    (known && valid_row_key(row_key)).then(plain)
+    (known && valid_row_key(row_key)).then(|| plain(subject))
+}
+
+/// A part of a key as it was before it became one. A key writes these three characters
+/// differently, and an address may have each of them. The percent sign has to come last.
+fn plain(part: &str) -> String {
+    part.replace("%7C", "|")
+        .replace("%2A", "*")
+        .replace("%25", "%")
 }
 
 /// The site, if it's public by the rule that also decides about "eligible public
 /// sites". The name of a machine in somebody's own network means another machine
 /// on every computer.
 fn public_subject(website: &Resource) -> Option<GrantSubject> {
-    let key = website.key.as_str();
+    site_of_key(&website.key)
+}
+
+fn site_of_key(key: &str) -> Option<GrantSubject> {
     if key == "public" {
         return Some(GrantSubject::AllSites);
     }
