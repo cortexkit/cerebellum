@@ -686,7 +686,9 @@ fn read_foreground_pid() -> Option<u32> {
     let hwnd = foreground_window_number()?;
     let root = window_identity_facts(hwnd).ok()?;
     let pid = frame_target_pid(&root, end).ok()?;
-    let process = cerebellum_windows::retain_image_process(pid).ok()?;
+    // Alfonso's desktop app grants other programs no more than these rights, and
+    // it must be recognized when it is in front.
+    let process = cerebellum_windows::retain_process_handle_for_image(pid).ok()?;
     frame_proof(&process, pid, hwnd, end).ok().flatten()?;
     (foreground_window_number()? == hwnd).then_some(pid)
 }
