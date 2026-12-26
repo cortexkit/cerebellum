@@ -2645,14 +2645,13 @@ async fn an_element_action_refuses_a_target_naming_another_application() {
     assert!(plane.result_schema_findings().is_empty());
 }
 
-/// list_apps is served in withholding mode without any application's grant:
-/// one line per running application, the frontmost marked. Its journal row
-/// holds the count alone. The scan that finds no application name is first
-/// shown to find a planted marker the journal does record, the bundle
-/// identity of the application a read was granted for, so its silence
-/// about the names means something.
+/// list_apps is served without any application's grant:
+/// one line per running application, the frontmost marked. Its activity note
+/// holds the count alone.
 #[tokio::test]
-async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
+async fn list_apps_is_served_without_a_grant_and_logs_only_the_count() {
+    use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
+
     const PLANTED: &str = "PlantedPositive9d2c";
     const SECRET_NAME: &str = "Sw0rdf1sh Private Ledger";
     const SECRET_BUNDLE: &str = "com.example.LedgerSecret4e1b";
@@ -2668,11 +2667,18 @@ async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
     if let Some(apps) = desk.state().running.as_mut() {
         apps[0].frontmost = true;
     }
-    let storage = InMemoryJournalStorage::new();
+    let activity = ActivityLog::in_memory();
+    activity.note(
+        Who::new(&identity(), None),
+        Code::new("computer.read_state"),
+        Place::app(&target.bundle_identity),
+        Code::new("completed"),
+    );
     let plane: Plane = ComputerPlane::with_result_schema_enforcement(
-        support::computer::audit_with_storage(storage.clone()),
+        support::computer::audit(),
         ResultSchemaEnforcement::Withhold,
     )
+    .with_activity(activity.clone())
     .with_permission_liveness(super::support::computer::live_permissions())
     .with_app_state_source(desk.source());
     let management = support::computer::management_with(Arc::new(support::computer::Fixed(
@@ -2680,7 +2686,6 @@ async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
     )));
 
     // No grant is held and no question can be asked: the list needs neither.
-    let before = plane.journal_entry_count().await;
     let listed = serve(&plane, &management, "computer.list_apps", json!({})).await;
     assert_eq!(listed["outcome"], "completed", "{listed}");
     assert_eq!(
@@ -2692,47 +2697,24 @@ async fn list_apps_is_served_without_a_grant_and_journals_only_the_count() {
         )
     );
     assert_eq!(listed["apps"].as_array().unwrap().len(), 2);
+    assert!(activity.flush(std::time::Duration::from_secs(1)));
+    let lines = activity.lines();
     assert!(
-        plane.journal_entry_count().await > before,
-        "the listing was not journaled, so its absence of names proves nothing"
+        lines.contains(PLANTED),
+        "the scan cannot find the planted marker in the log"
     );
-
-    // A granted read journals the bundle identity it was granted for.
-    let carrier = ScriptedCarrier::answering(&["allow_30m"]);
-    let (drain_sender, drain) = tokio::sync::watch::channel(false);
-    std::mem::forget(drain_sender);
-    let consent = ConsentContext::new(
-        GrantCaller::new(identity().conversation_key, GRANTEE.into(), false),
-        Some(Arc::new(carrier) as Arc<dyn QuestionCarrier>),
-        Arc::new(cerebellum::computer_grants::AlwaysOpenRoute),
-        drain,
-        None,
-    );
-    let read = serve_as(
-        &plane,
-        &management,
-        identity(),
-        consent,
-        "computer.read_state",
-        json!({"target": target.bundle_identity}),
-        InMemoryCaptureBackend::default(),
-    )
-    .await;
-    assert_eq!(read["outcome"], "completed", "{read}");
-
-    assert!(
-        journal_contains(&storage, PLANTED),
-        "the scan cannot find the planted marker in the journal, so it proves nothing"
-    );
-    assert!(
-        journal_contains(&storage, "app_count"),
-        "the count was not recorded"
-    );
-    for secret in [SECRET_NAME, SECRET_BUNDLE, "Sw0rdf1sh"] {
-        assert!(
-            !journal_contains(&storage, secret),
-            "{secret} reached the journal"
-        );
+    let notes: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["what"] == "computer.list_apps")
+        .collect();
+    assert_eq!(notes.len(), 1, "{lines}");
+    assert_eq!(notes[0]["do"], "note");
+    assert_eq!(notes[0]["how"], "completed");
+    assert_eq!(notes[0]["with"]["items"], 2);
+    assert!(!notes[0].to_string().contains(PLANTED));
+    for secret in [SECRET_NAME, SECRET_BUNDLE] {
+        assert!(!lines.contains(secret), "{secret} reached the log");
     }
 
     // An unreadable list is disclosed, never shown as no applications.

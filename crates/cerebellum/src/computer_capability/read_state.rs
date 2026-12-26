@@ -1,7 +1,8 @@
 use super::*;
-use cerebellum_computer::app_state::image::WindowImageCapture;
+use cerebellum_computer::app_state::image::release_window_image;
 use cerebellum_computer::app_state::render::{render_state_bounded, MAX_STATE_TEXT_BYTES};
 use cerebellum_computer::app_state::source::ReadLimitsHit;
+use cerebellum_computer::platform::ProcessGrant;
 
 #[cfg(all(target_os = "linux", feature = "desk-probe"))]
 use cerebellum_linux::desk_trace as read_state_desk_trace;
@@ -158,10 +159,33 @@ struct LegacyReadBackend<B> {
 
 struct TreeRead {
     raw: Result<RawAppState, StateReadFailure>,
-    manual_accessibility: Option<&'static str>,
     seen: Option<SeenMarks>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     retained_window_number: Option<u32>,
+}
+
+fn read_opening_menus(
+    _leave: cerebellum_computer::dispatch::MayAct,
+    source: &dyn AppStateSource,
+    grant: &ProcessGrant,
+    element: Option<&ElementHandle>,
+) -> Result<RawAppState, StateReadFailure> {
+    if let Some(element) = element {
+        source
+            .read_element_state(grant, element, ReadBounds::default(), true)
+            .map_err(zoom_read_failure)
+    } else {
+        source
+            .read_app_state_expanding_menus(grant, ReadBounds::default())
+            .map_err(StateReadFailure::Application)
+    }
+}
+
+fn zoom_read_failure(error: ElementReadError) -> StateReadFailure {
+    match error {
+        ElementReadError::Gone => StateReadFailure::ZoomGone,
+        ElementReadError::Unreadable => StateReadFailure::ZoomUnreadable,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -243,6 +267,7 @@ where
             return locked;
         }
         let work = quarantine::CallWork::current();
+        work.note_app(&grant.bundle_identity);
         if let Some(mut busy) = work.bind(&self.serializer.quarantine, &grant).await {
             admission.decorate(&mut busy);
             return busy;
@@ -389,16 +414,11 @@ where
         let read_cancel = cancel.clone();
         let read_zoom_element = zoom_element.clone();
         let read_work = work.clone();
+        let witness = identity.witness.clone();
+        let check_permission = crate::grant_enforcement::commit_checker();
         let read = spawn_read_state_worker(move || {
             let _ax = read_work.bound_ax();
-            // Expanding menus presses them, so it is a mutation: a call stopped
-            // while it waited for this worker reads nothing further.
-            let live = if expand_menus {
-                read_work.gate_for(&read_grant).begin_mutation()
-            } else {
-                read_work.process_live(&read_grant)
-            };
-            if !live {
+            if !read_work.process_live(&read_grant) || read_work.must_end() {
                 return None;
             }
             let _scope =
@@ -460,44 +480,52 @@ where
             };
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             let mut reread_shell = reread_shell;
+            let read = |element: Option<&ElementHandle>| {
+                if expand_menus {
+                    // Expanding menus presses them. Check at the point where a
+                    // zoom or full read first asks the app to open a menu.
+                    let leave =
+                        read_work.may_act(Some(&read_grant), &witness, &check_permission)?;
+                    let effect = read_work.begin_effect();
+                    let read = read_opening_menus(leave, source.as_ref(), &read_grant, element);
+                    read_work.effect_returned(effect);
+                    Some(read)
+                } else if let Some(element) = element {
+                    Some(
+                        source
+                            .read_element_state(&read_grant, element, ReadBounds::default(), false)
+                            .map_err(zoom_read_failure),
+                    )
+                } else {
+                    Some(
+                        source
+                            .read_app_state(&read_grant, ReadBounds::default())
+                            .map_err(StateReadFailure::Application),
+                    )
+                }
+            };
             let raw = if let Some((_, element)) = read_zoom_element {
                 match source.element_facts(&element) {
-                    Ok(facts) if facts.pid.is_none_or(|pid| pid == read_grant.pid) => source
-                        .read_element_state(
-                            &read_grant,
-                            &element,
-                            ReadBounds::default(),
-                            expand_menus,
-                        )
-                        .map(|mut zoomed| {
+                    Ok(facts) if facts.pid.is_none_or(|pid| pid == read_grant.pid) => {
+                        read(Some(&element))?.map(|mut zoomed| {
                             // A zoom into a window whose page is still building
                             // re-reads like a full read; any other zoomed
                             // subtree is no shell window, so this is free.
                             reread_shell(&mut zoomed);
                             zoomed
                         })
-                        .map_err(|error| match error {
-                            ElementReadError::Gone => StateReadFailure::ZoomGone,
-                            ElementReadError::Unreadable => StateReadFailure::ZoomUnreadable,
-                        }),
+                    }
                     Ok(_) | Err(ElementActionError::Gone) => Err(StateReadFailure::ZoomGone),
                     Err(_) => Err(StateReadFailure::ZoomUnreadable),
                 }
             } else {
-                let raw = if expand_menus {
-                    source.read_app_state_expanding_menus(&read_grant, ReadBounds::default())
-                } else {
-                    source.read_app_state(&read_grant, ReadBounds::default())
-                };
-                raw.map(|mut raw| {
+                read(None)?.map(|mut raw| {
                     reread_shell(&mut raw);
                     raw
                 })
-                .map_err(StateReadFailure::Application)
             };
             Some(TreeRead {
                 raw,
-                manual_accessibility: cerebellum_computer::audit::AccessibilityReadScope::current(),
                 seen: Some(seen),
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 retained_window_number,
@@ -506,7 +534,6 @@ where
         .await
         .unwrap_or(Some(TreeRead {
             raw: Err(StateReadFailure::Application(AppStateReadError::Unreadable)),
-            manual_accessibility: None,
             seen: None,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             retained_window_number: None,
@@ -516,12 +543,7 @@ where
         };
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         let retained_window_number = read.retained_window_number;
-        let TreeRead {
-            raw,
-            manual_accessibility,
-            seen,
-            ..
-        } = read;
+        let TreeRead { raw, seen, .. } = read;
         // Before the read becomes what this conversation was shown: an
         // interface the lock hid would read as an app with nothing in it, and
         // later replies would report their changes against that.
@@ -560,42 +582,10 @@ where
                 return reply;
             }
             Err(StateReadFailure::Application(error)) => {
-                let summary = cerebellum_computer::app_state::ReadStateSummary {
-                    grant_identity: grant.clone(),
-                    element_count: 0,
-                    unreadable_subtrees: 1,
-                };
-                let mut reply = if self
-                    .journal_state_read(
-                        identity,
-                        summary,
-                        manual_accessibility,
-                        now_ms,
-                        None,
-                        ImageReadPlan {
-                            requested: parsed.include_image,
-                            fronting: Some(foreground.map_or_else(
-                                || {
-                                    fronting::Fronting::untouched(
-                                        app_use::call_mode()
-                                            .unwrap_or(cerebellum_core::config::AppUse::Background),
-                                    )
-                                },
-                                |front| front.fronting,
-                            )),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .is_ok()
-                {
-                    if work.screen_locked() {
-                        screen_locked_reply()
-                    } else {
-                        unreadable_application_reply(error)
-                    }
+                let mut reply = if work.screen_locked() {
+                    screen_locked_reply()
                 } else {
-                    read_audit_unavailable_reply()
+                    unreadable_application_reply(error)
                 };
                 admission.decorate(&mut reply);
                 return reply;
@@ -791,11 +781,7 @@ where
                 .map(|node| 1 + count_elements(&node.children))
                 .sum()
         }
-        let summary = cerebellum_computer::app_state::ReadStateSummary {
-            grant_identity: grant.clone(),
-            element_count: count_elements(&raw.roots),
-            unreadable_subtrees: raw.unreadable_subtrees,
-        };
+        work.note_items_read(count_elements(&raw.roots));
         // Foreground mode uses its ordinary one-way front. Only background
         // mode temporarily brings an app forward for its picture and restores.
         let mut image_hooks = None;
@@ -934,20 +920,6 @@ where
                 hooks.restore_inline_for_test();
             }
         }
-        // What the read's row records of the front, as far as it is known
-        // before the image: a bring_to_front bracket run through the hooks
-        // replaces it with its own outcome once the bracket returns.
-        let planned_fronting = match (&image_hooks, image_fronting) {
-            (Some(_), _) => fronting::Fronting {
-                purpose: fronting::Purpose::NeedsFront,
-                ..fronting::Fronting::untouched(fronting_admission.mode)
-            },
-            (None, Some(stopped)) => stopped,
-            (None, None) => foreground.map_or_else(
-                || fronting::Fronting::untouched(fronting_admission.mode),
-                |front| front.fronting,
-            ),
-        };
         let backend = (!linux_read && parsed.include_image && image_permission_live).then(|| {
             ReadBackend::Legacy(LegacyReadBackend {
                 backend: make_backend(&grant),
@@ -963,27 +935,30 @@ where
         let capture_cancel = cancel.clone();
         #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
         let capture_cancel = cancel;
+        if std::time::Instant::now() >= work.dispatch_deadline() {
+            let mut reply = quarantine::stopped_before_dispatch_reply();
+            admission.decorate(&mut reply);
+            return reply;
+        }
         match self
-            .journal_state_read(
-                identity,
-                summary,
-                manual_accessibility,
-                now_ms,
+            .read_window_image(
+                &grant,
+                &identity.witness,
                 backend,
                 ImageReadPlan {
-                    requested: parsed.include_image,
                     bring_to_front,
                     cancel: Some(capture_cancel),
                     now_ms,
                     gate: None,
                     hooks: image_hooks.clone(),
-                    fronting: Some(planned_fronting),
                     background_picture,
                 },
             )
             .await
         {
-            Ok((Some(image), _, fronting, background_fronting, _capture_owned_by_grant)) => {
+            Ok((Some(image), _, fronting, background_fronting))
+                if !work.must_end() && crate::grant_enforcement::commit_current() =>
+            {
                 image_fronting = background_fronting.or(image_fronting);
                 if let Some(fronting) = &fronting {
                     reply["image_fronting"] = json!(fronting);
@@ -1019,11 +994,11 @@ where
                     "height_px": image.height_px,
                 });
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-                if _capture_owned_by_grant {
+                {
                     picture_to_supplement = Some((image, image_id, background_fronting));
                 }
             }
-            Ok((None, Some((reason, detail, note)), fronting, background_fronting, _)) => {
+            Ok((None, Some((reason, detail, note)), fronting, background_fronting)) => {
                 if let Some(note) = note {
                     crate::tool_result::withheld_picture_note(note);
                 }
@@ -1036,17 +1011,18 @@ where
                     reply["image_fronting"] = json!(fronting);
                 }
             }
-            Ok((None, None, _, _, _)) => {
+            Ok((None, None, _, _)) => {
                 if parsed.include_image && !image_permission_live {
                     reply["image_unavailable"] = json!({
                         "reason": ImageUnavailable::ScreenRecordingNotLive.as_str(),
                     });
                 }
             }
-            Err(_) => {
-                let mut refusal = read_audit_unavailable_reply();
-                admission.decorate(&mut refusal);
-                return refusal;
+            Ok((Some(_), _, _, _)) | Err(ImageUnavailable::CaptureFailed) => {
+                reply["image_unavailable"] = json!({"reason": "capture_failed"});
+            }
+            Err(reason) => {
+                reply["image_unavailable"] = json!({"reason": reason.as_str()});
             }
         }
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
@@ -1081,6 +1057,9 @@ where
         if let Some(seen) = seen {
             sessions.remember_seen(&conversation_key, &grant, seen);
         }
+        if !work.must_end() && crate::grant_enforcement::commit_current() {
+            activity::observation_seen(&identity.witness);
+        }
         admission.decorate(&mut reply);
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         if let (Some((image, image_id, background_fronting)), Some(number)) =
@@ -1106,21 +1085,24 @@ where
                 .await;
             }
         }
+        // Recognition can take long enough for the screen to lock or the
+        // grant to be taken back after the ordinary picture was assembled.
+        if reply.get("image").is_some()
+            && (work.must_end() || !crate::grant_enforcement::commit_current())
+        {
+            reply.as_object_mut().unwrap().remove("image");
+            reply["image_unavailable"] = json!({"reason": "capture_failed"});
+            #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
+            let _ = crate::tool_result::PICTURE_TEXT.try_with(|slot| slot.supplement.take());
+        }
         reply
     }
 
-    /// Finalize one text-free state-read row, with or without an image.
-    /// Pixels are released only through custody, after this same row is final.
-    /// The last field records whether the pid that owned the window when it was
-    /// captured is the grant's pid. The macOS backend already refuses another
-    /// owner before it returns pixels; this second reading only decides whether
-    /// text may be read from the picture.
-    async fn journal_state_read(
+    /// Capture one verified window, then use the JPEG frame's dimensions for the reply.
+    async fn read_window_image(
         &self,
-        identity: JournalIdentity,
-        summary: cerebellum_computer::app_state::ReadStateSummary,
-        manual_accessibility: Option<&'static str>,
-        now_ms: u64,
+        grant: &ProcessGrant,
+        witness: &cerebellum_core::dispatch_witness::DispatchWitness,
         backend: Option<ReadBackend<B>>,
         image_plan: ImageReadPlan,
     ) -> Result<
@@ -1129,13 +1111,15 @@ where
             Option<(ImageUnavailable, Option<Value>, Option<&'static str>)>,
             Option<ImageFronting>,
             Option<fronting::Fronting>,
-            bool,
         ),
         ImageUnavailable,
     > {
-        use cerebellum_computer::app_state::image::ImageCustody;
-        let audit = self.audit.clone();
-        let grant = summary.grant_identity.clone();
+        let Some(backend) = backend else {
+            return Ok((None, None, None, None));
+        };
+        let grant = grant.clone();
+        let witness = witness.clone();
+        let check_permission = crate::grant_enforcement::commit_checker();
         let freshness = self.image_freshness_source.clone();
         let make_driver = self.make_synthetic_driver.clone();
         let own_input = self.own_input.clone();
@@ -1143,66 +1127,31 @@ where
         let work = quarantine::CallWork::current();
         let mut image_plan = image_plan;
         image_plan.gate = Some(work.gate());
-        // The read's own row records any front this call made.
-        fronting::action_row_started();
         #[cfg(all(windows, feature = "desk-probe"))]
         let image_phase = crate::desk_probe::take_windows_image_phase();
         tokio::task::spawn_blocking(move || {
             let _ax = work.bound_ax();
-            let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
-                grant.pid,
-                manual_accessibility,
-            );
+            if work.must_end() || std::time::Instant::now() >= work.dispatch_deadline() {
+                return Err(ImageUnavailable::CaptureFailed);
+            }
             let trace = read_image::ImageReadTrace {
-                evidence: std::cell::RefCell::new(
-                    cerebellum_computer::app_state::ImageReadEvidence {
-                        decision: image_plan.requested.then_some(
-                            cerebellum_computer::app_state::image::ImageDecision::Unknown,
-                        ),
-                        fronting: None,
-                        fronting_record: image_plan
-                            .fronting
-                            .and_then(fronting::Fronting::row_record),
-                        dock_overlay_exemption: None,
-                        notification_center_exemption: None,
-                    },
-                ),
+                fronting: Default::default(),
                 withholding: std::cell::Cell::new(None),
                 fronting_bound_ms: std::cell::Cell::new(None),
                 background_fronting: std::cell::Cell::new(None),
             };
-            let mut custody = AuditImageCustody {
-                audit: &audit,
-                audit_deadline: Some(work.dispatch_deadline()),
-                identity,
-                now_ms,
-                summary,
-                finalized: false,
-                capture_dispatch: None,
-                image_evidence: &trace.evidence,
-            };
-            let Some(backend) = backend else {
-                let reservation = custody
-                    .reserve()
-                    .map_err(|_| ImageUnavailable::AuditUnavailable)?;
-                custody
-                    .finalize_read(reservation, false)
-                    .map_err(|_| ImageUnavailable::AuditUnavailable)?;
-                return Ok((None, None, None, None, false));
-            };
-            let mut capture_owned_by_grant = false;
-            let image = release_through_custody(&mut custody, || {
-                let mut check_owner = |result: Result<WindowImageCapture, ImageUnavailable>| {
-                    result
-                        .inspect(|capture| capture_owned_by_grant = capture.owning_pid == grant.pid)
-                };
+            let capture = || {
+                if work.must_end() || !check_permission() {
+                    return Err(ImageUnavailable::CaptureFailed);
+                }
+                activity::observation_seen(&witness);
                 #[cfg(not(target_os = "linux"))]
                 let ReadBackend::Legacy(legacy) = backend;
                 #[cfg(target_os = "linux")]
                 let legacy = match backend {
                     ReadBackend::Legacy(legacy) => legacy,
                     ReadBackend::Linux(backend) => {
-                        return check_owner(capture_linux_image(
+                        return capture_linux_image(
                             backend,
                             &mut make_driver(),
                             &grant,
@@ -1217,21 +1166,18 @@ where
                                 let own_input = own_input.clone();
                                 move || own_input.end_posting(posting)
                             },
-                        ));
+                        );
                     }
                 };
-                // Substitute pixels only after the backend was admitted and
-                // custody committed the real capture dispatch.
+                // Substitute pixels without skipping the checks for release.
                 #[cfg(test)]
-                if image_plan.requested {
-                    if let Some(picture_text::SyntheticCapture(capture, recorder)) =
-                        legacy.synthetic_capture
-                    {
-                        recorder
-                            .captures
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return check_owner(Ok(capture));
-                    }
+                if let Some(picture_text::SyntheticCapture(capture, recorder)) =
+                    legacy.synthetic_capture
+                {
+                    recorder
+                        .captures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(capture);
                 }
                 let backend = legacy.backend;
                 if let Some(plan) = &image_plan.background_picture {
@@ -1250,7 +1196,7 @@ where
                     if let Some((observed, began)) = image_phase.zip(began) {
                         let _ = observed.send(began.elapsed());
                     }
-                    return check_owner(captured);
+                    return captured;
                 }
                 // The observed bracket posts a heartbeat, just as keys does;
                 // do not mistake that input for the person's next action.
@@ -1276,21 +1222,22 @@ where
                 if let Some(posting) = posting {
                     own_input.end_posting(posting);
                 }
-                check_owner(captured)
+                captured
+            };
+            let image = capture().and_then(|pixels| {
+                if work.must_end() || !work.process_live(&grant) {
+                    return Err(ImageUnavailable::CaptureFailed);
+                }
+                release_window_image(
+                    pixels,
+                    grant.pid,
+                    crate::image_handles::IMAGE_HANDLE_MAX_BYTES,
+                )
             });
-            if !custody.finalized {
-                return Err(ImageUnavailable::AuditUnavailable);
-            }
-            let fronting = trace.evidence.into_inner().fronting;
+            let fronting = trace.fronting.into_inner();
             let background_fronting = trace.background_fronting.get();
             Ok(match image {
-                Ok(image) => (
-                    Some(image),
-                    None,
-                    fronting,
-                    background_fronting,
-                    capture_owned_by_grant,
-                ),
+                Ok(image) => (Some(image), None, fronting, background_fronting),
                 Err(reason) => {
                     let withheld = match reason {
                         ImageUnavailable::FrontingBoundExceeded => None,
@@ -1309,7 +1256,6 @@ where
                         Some((reason, detail, note)),
                         fronting,
                         background_fronting,
-                        false,
                     )
                 }
             })
@@ -1334,7 +1280,6 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
     work: &quarantine::CallWork,
     begin_posting: impl FnOnce() -> F,
 ) -> Result<cerebellum_computer::app_state::image::WindowImageCapture, ImageUnavailable> {
-    use cerebellum_computer::app_state::image::ImageDecision;
     use cerebellum_computer::dispatch::{BracketStop, RestoreStatus};
     use cerebellum_computer::platform::linux::picture::unavailable;
     use std::time::{Duration, Instant};
@@ -1362,7 +1307,6 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
             .backend
             .select_and_acquire(grant, plan.now_ms, &make_fence(None))
             .map_err(unavailable);
-        trace.evidence.borrow_mut().decision = Some(backend.backend.decision());
         backend.finish(pending?)
     };
     let Some(hooks) = plan.hooks.as_ref().filter(|_| {
@@ -1416,15 +1360,7 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
     );
     end_posting();
     let report = report.map_err(|_| ImageUnavailable::FrontingUnavailable)?;
-    let mut evidence = trace.evidence.borrow_mut();
-    evidence.fronting = Some(ImageFronting::from(&report));
-    let mode = plan
-        .fronting
-        .map_or(cerebellum_core::config::AppUse::Background, |front| {
-            front.mode
-        });
-    evidence.fronting_record =
-        fronting::hooked_fronting(mode, fronting::Purpose::NeedsFront, &hooks.peek()).row_record();
+    trace.fronting.set(Some(ImageFronting::from(&report)));
     if matches!(report.restore, RestoreStatus::Failed { .. }) {
         return Err(ImageUnavailable::RestoreFailed);
     }
@@ -1439,12 +1375,6 @@ fn capture_linux_image<D: PlatformDriver, F: FnOnce()>(
         return Err(ImageUnavailable::FrontingUnavailable);
     }
     let pending = captured?;
-    evidence.decision = Some(if report.previous_frontmost == Some(grant.pid) {
-        backend.backend.decision()
-    } else {
-        ImageDecision::FrontedThenVisible
-    });
-    drop(evidence);
     // read_fronted has completed the restore; the encoder only sees the
     // captured bytes, never the now-background window.
     backend.finish(pending)

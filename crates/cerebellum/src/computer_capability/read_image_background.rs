@@ -106,7 +106,6 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
             stop,
         );
         trace.background_fronting.set(Some(fronting));
-        trace.evidence.borrow_mut().fronting_record = fronting.row_record();
         return Err(ImageUnavailable::FrontingUnavailable);
     }
     Err(ImageUnavailable::CaptureFailed)
@@ -137,7 +136,6 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
             FrontingStop::ObserverUnavailable,
         );
         trace.background_fronting.set(Some(refused));
-        trace.evidence.borrow_mut().fronting_record = refused.row_record();
         return Err(ImageUnavailable::FrontingUnavailable);
     }
     let mut captured = Err(ImageUnavailable::CaptureFailed);
@@ -168,12 +166,11 @@ fn capture_fronted<B: CaptureBackend, D: PlatformDriver>(
             },
         )
         .map_err(|_| ImageUnavailable::FrontingUnavailable)?;
-    trace.evidence.borrow_mut().fronting = Some(ImageFronting::from(&report));
+    trace.fronting.set(Some(ImageFronting::from(&report)));
     let ending = hooks.peek();
     let fronting =
         fronting::hooked_fronting(AppUse::Background, fronting::Purpose::NeedsFront, &ending);
     trace.background_fronting.set(Some(fronting));
-    trace.evidence.borrow_mut().fronting_record = fronting.row_record();
     if report.stop == Some(BracketStop::BoundExceeded)
         || (ending.refusal != Some(FrontingStop::FrontFailed)
             && (hooks.cutoff_fired()

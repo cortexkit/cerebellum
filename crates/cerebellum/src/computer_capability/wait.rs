@@ -59,6 +59,8 @@ where
             }
             Err(refusal) => return refusal.reply(&parsed.app),
         };
+        let work = quarantine::CallWork::current();
+        work.note_app(&grant.bundle_identity);
         if let Some(locked) = self.locked_after_wait(admission.waited, &admission) {
             return locked;
         }
@@ -81,37 +83,45 @@ where
             let timeout_ms = parsed.timeout_ms;
             #[cfg(all(test, windows))]
             let windows_app_state = self.windows_app_state_for_test.clone();
-            let work = quarantine::CallWork::current();
             if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
                 return busy;
             }
-            let mut token =
-                audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
+            #[cfg(target_os = "macos")]
+            let check_permission = crate::grant_enforcement::commit_checker();
             match tokio::task::spawn_blocking(move || {
                 let _ax = work.bound_ax();
                 if !work.process_live(&grant) { return None; }
-                let _scope =
-                    cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
                 let lock_work = work.clone();
-                Some(token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-                    #[cfg(all(test, windows))]
-                    if let Some(source) = windows_app_state {
-                        let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant.clone(), Box::new(move || lock_work.screen_locked()));
-                        return wait_until_predicate(&mut poller, predicate, timeout_ms, &|| cancel.is_cancelled());
-                    }
-                    let mut poller = PlatformPredicatePoller::new(
-                        NativeComputerPlatformDriver::default(),
-                        grant.clone(),
-                        Box::new(move || lock_work.screen_locked()),
-                    );
-                    wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
-                        cancel.is_cancelled()
+                #[cfg(all(test, windows))]
+                if let Some(source) = windows_app_state {
+                    let mut poller = cerebellum_computer::platform::windows::app_state::WindowsAppStatePoller::new(source, grant, Box::new(move || lock_work.screen_locked()));
+                    return Some(wait_until_predicate(&mut poller, predicate, timeout_ms, &|| cancel.is_cancelled()));
+                }
+                let driver = NativeComputerPlatformDriver::default();
+                #[cfg(target_os = "macos")]
+                let driver = {
+                    let target = grant.clone();
+                    let witness = identity.witness;
+                    driver.with_wait_opt_in(move |pid| {
+                        if let Some(leave) = work.may_act(Some(&target), &witness, check_permission) {
+                            let effect = work.begin_effect();
+                            prepare_wait_accessibility(leave, pid);
+                            work.effect_returned(effect);
+                        }
                     })
+                };
+                let mut poller = PlatformPredicatePoller::new(
+                    driver,
+                    grant,
+                    Box::new(move || lock_work.screen_locked()),
+                );
+                Some(wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
+                    cancel.is_cancelled()
                 }))
             })
             .await
             {
-                Ok(Some(Ok(result))) => {
+                Ok(Some(result)) => {
                     let mut reply = wait_wire_reply(result);
                     admission.decorate(&mut reply);
                     reply
@@ -126,15 +136,12 @@ where
         {
             #[cfg(target_os = "linux")]
             if let Some(session) = self.linux_session.clone() {
-                let work = quarantine::CallWork::current();
                 if let Some(busy) = work.bind(&self.serializer.quarantine, &grant).await {
                     return busy;
                 }
                 return linux::poll_wait(
                     session,
-                    self.audit.clone(),
                     work,
-                    identity,
                     grant,
                     parsed.predicate,
                     parsed.timeout_ms,
@@ -152,6 +159,11 @@ where
             reply
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_wait_accessibility(_leave: cerebellum_computer::dispatch::MayAct, pid: u32) {
+    cerebellum_macos::prepare_manual_accessibility(pid);
 }
 
 pub(super) fn parse_wait_request(arguments: &Value) -> Result<ParsedWait, Value> {

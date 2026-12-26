@@ -383,7 +383,7 @@ impl Planes {
         };
         let planes = Self {
             health,
-            activity,
+            activity: activity.clone(),
             catalog: None,
             deleted_fonsos,
             permission_setup: Arc::new(permission_setup::Signals::for_planes(journal.is_durable())),
@@ -444,6 +444,7 @@ impl Planes {
                         // post-condition, so their effects remain indeterminate.
                         make_driver,
                     )
+                    .with_activity(activity.clone())
                     .with_launch_history(match journal {
                         JournalPersistence::Durable => {
                             open_app_history::LaunchHistory::production()
@@ -471,6 +472,7 @@ impl Planes {
                 &computer_context.inputs,
                 Arc::clone(&computer_admitted),
                 journal,
+                activity,
             ),
             #[cfg(target_os = "linux")]
             computer_admitted,

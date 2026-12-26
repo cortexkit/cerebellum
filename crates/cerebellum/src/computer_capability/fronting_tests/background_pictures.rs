@@ -296,7 +296,7 @@ async fn windows_picture_restore_panic_completes_the_claimed_obligation() {
     let hooks = plan.hooks_for_test();
     let attempts = Arc::new(AtomicUsize::new(0));
     let trace = ImageReadTrace {
-        evidence: Default::default(),
+        fronting: Default::default(),
         withholding: Default::default(),
         fronting_bound_ms: Default::default(),
         background_fronting: Default::default(),
@@ -771,7 +771,7 @@ async fn each_restore_veto_skips_recognition_without_waiting() {
     let mut plan = PicturePlan::new(Instant::now() + Duration::from_secs(2), Some(Ok(())));
     plan.prepare(Ok(restore_parts(&lock).await));
     let trace = ImageReadTrace {
-        evidence: Default::default(),
+        fronting: Default::default(),
         withholding: Default::default(),
         fronting_bound_ms: Default::default(),
         background_fronting: Default::default(),

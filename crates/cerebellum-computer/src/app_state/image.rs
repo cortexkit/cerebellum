@@ -289,6 +289,54 @@ pub struct ReleasedImage {
     pub mapping: ImageMapping,
 }
 
+/// Turn a single, process-verified window capture into a reply image.
+/// Both the reply and the image-to-desktop map use the dimensions in the JPEG frame.
+pub fn release_window_image(
+    captured: WindowImageCapture,
+    target_pid: u32,
+    max_bytes: usize,
+) -> Result<ReleasedImage, ImageUnavailable> {
+    if target_pid == 0
+        || captured.owning_pid != target_pid
+        || captured.window_id.is_empty()
+        || captured.jpeg.len() > max_bytes
+    {
+        return Err(ImageUnavailable::CaptureFailed);
+    }
+    if captured.captured_px.0 == 0 || captured.captured_px.1 == 0 {
+        return Err(ImageUnavailable::ImageNotScalable);
+    }
+    let dimensions = jpeg_dimensions(&captured.jpeg).ok_or(ImageUnavailable::CaptureFailed)?;
+    if cerebellum_core::vision::fit_within_vision_limits(dimensions.0, dimensions.1)
+        != Some(dimensions)
+    {
+        return Err(ImageUnavailable::ImageNotScalable);
+    }
+    let mut mapping = ImageMapping::for_window(
+        captured.window_origin,
+        captured.window_points,
+        captured.captured_px,
+        dimensions,
+    )
+    .ok_or(ImageUnavailable::ImageNotScalable)?;
+    if captured.exact_axes {
+        mapping.desktop_per_image_y = Some(captured.window_points.1 / f64::from(dimensions.1));
+    }
+    Ok(ReleasedImage {
+        window_id: captured.window_id,
+        window_frame: [
+            captured.window_origin.0,
+            captured.window_origin.1,
+            captured.window_points.0,
+            captured.window_points.1,
+        ],
+        jpeg: captured.jpeg,
+        width_px: dimensions.0,
+        height_px: dimensions.1,
+        mapping,
+    })
+}
+
 /// Why custody would not retain an image. Kept apart from a custody fault,
 /// which says the module itself cannot hold images at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,8 +462,46 @@ pub fn release_through_custody<C: ImageCustody>(
 
 #[cfg(test)]
 mod tests {
-    use super::ImageFronting;
+    use super::{release_window_image, ImageFronting, ImageUnavailable, WindowImageCapture};
     use crate::dispatch::{BracketReport, RestoreStatus};
+
+    fn capture(width: u16, height: u16) -> WindowImageCapture {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0, 7, 8];
+        jpeg.extend(height.to_be_bytes());
+        jpeg.extend(width.to_be_bytes());
+        WindowImageCapture {
+            window_id: "8".into(),
+            owning_pid: 42,
+            window_origin: (4.0, 8.0),
+            window_points: (100.0, 60.0),
+            captured_px: (200, 120),
+            exact_axes: true,
+            jpeg,
+        }
+    }
+
+    #[test]
+    fn releases_only_bounded_pixels_from_the_target_window() {
+        let pixels = capture(50, 20);
+        let len = pixels.jpeg.len();
+        let image = release_window_image(pixels.clone(), 42, len).unwrap();
+        assert_eq!((image.width_px, image.height_px), (50, 20));
+        assert_eq!(image.mapping.pixel_to_desktop(50.0, 20.0), (104.0, 68.0));
+        assert_eq!(
+            release_window_image(pixels.clone(), 43, len),
+            Err(ImageUnavailable::CaptureFailed)
+        );
+        assert_eq!(
+            release_window_image(pixels, 42, len - 1),
+            Err(ImageUnavailable::CaptureFailed)
+        );
+        for pixels in [capture(1600, 20), capture(20, 1600), capture(0, 20)] {
+            assert_eq!(
+                release_window_image(pixels, 42, len),
+                Err(ImageUnavailable::ImageNotScalable)
+            );
+        }
+    }
 
     fn report(restore: RestoreStatus) -> BracketReport {
         BracketReport {

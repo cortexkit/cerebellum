@@ -13,21 +13,26 @@ mod support {
     ));
 }
 
-async fn wait_with_locks(states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, u64) {
+async fn wait_with_locks(states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, Vec<Value>) {
     wait_for("element_absent Identifier=ready", states, timeout_ms).await
 }
 
-async fn wait_for(predicate: &str, states: Vec<Option<bool>>, timeout_ms: u64) -> (Value, u64) {
+async fn wait_for(
+    predicate: &str,
+    states: Vec<Option<bool>>,
+    timeout_ms: u64,
+) -> (Value, Vec<Value>) {
+    let activity = ActivityLog::in_memory();
     let plane: ComputerPlane<InMemoryCaptureBackend, _, _, _> =
         ComputerPlane::with_result_schema_enforcement(
             support::audit(),
             ResultSchemaEnforcement::Withhold,
         )
+        .with_activity(activity.clone())
         .with_permission_liveness(permissions::live_for_test())
         .with_session_locks_for_test(states);
     let management = support::granted_management().await;
     let clock = FakeClock::new();
-    let before = plane.journal_entry_count().await;
     let reply = plane
         .serve(
             servable("computer.wait").unwrap(),
@@ -49,13 +54,13 @@ async fn wait_for(predicate: &str, states: Vec<Option<bool>>, timeout_ms: u64) -
         )
         .await
         .unwrap();
-    for sequence in before..plane.journal_entry_count().await {
-        assert_eq!(
-            plane.obligation_lifecycle(sequence).await,
-            Some(cerebellum_core::journal::LifecycleState::Finalized)
-        );
-    }
-    (reply, plane.journal_entry_count().await - before)
+    assert!(activity.flush(std::time::Duration::from_secs(1)));
+    let lines = activity
+        .lines()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (reply, lines)
 }
 
 /// The first reading admits the call and the next ones are taken around the
@@ -80,7 +85,14 @@ async fn a_wait_ends_when_the_screen_locks_between_or_during_its_reads() {
             "{reply}"
         );
         assert!(reply.get("evidence").is_none(), "{reply}");
-        assert_eq!(rows, 1, "the wait is on record");
+        assert_eq!(rows.last().unwrap()["how"], "screen_locked", "{rows:?}");
+        if rows[0]["do"] == "begin" {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!(rows[1]["id"], rows[0]["id"], "{rows:?}");
+        } else {
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0]["do"], "note", "{rows:?}");
+        }
     }
 }
 
@@ -103,6 +115,8 @@ async fn windows_a_wait_on_a_value_names_the_lock_before_the_missing_reader() {
     for (state, outcome) in [(true, "screen_locked"), (false, "indeterminate")] {
         let (reply, rows) = wait_for(predicate, vec![Some(state)], 0).await;
         assert_eq!(reply["outcome"], outcome, "{reply}");
-        assert_eq!(rows, 0, "nothing was read");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0]["do"], "note", "nothing was dispatched: {rows:?}");
+        assert_eq!(rows[0]["how"], outcome, "{rows:?}");
     }
 }

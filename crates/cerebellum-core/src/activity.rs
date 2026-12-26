@@ -51,6 +51,12 @@ impl ActivityLog {
         let memory = Arc::new(Mutex::new(String::new()));
         Self::start(memory.clone(), Some(memory), CAPACITY, RETRY)
     }
+
+    /// Exercise serving paths against a slow or failing sink without using a disk.
+    #[doc(hidden)]
+    pub fn with_test_writer(writer: impl io::Write + Send + 'static) -> Self {
+        Self::start(disk::TestDisk(writer), None, CAPACITY, RETRY)
+    }
     pub fn off() -> Self {
         Self(None)
     }

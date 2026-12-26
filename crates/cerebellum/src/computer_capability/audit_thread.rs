@@ -139,38 +139,3 @@ where
 pub(super) const FRONT_STOPPED: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
 pub(super) const FRONT_UNKNOWN: &[u8] =
     br#"{"outcome":"dispatch_outcome_unknown","detail":{"dispatched":true}}"#;
-
-/// A text-free row for `list_apps`: the capability and count, never app names.
-pub(super) async fn list_apps<R, T, S>(
-    audit: SharedAudit<R, T, S>,
-    identity: JournalIdentity,
-    summary: Value,
-) -> Result<(), ()>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    let deadline = quarantine::CallWork::current().dispatch_deadline();
-    let material = serde_json::to_vec(&summary).map_err(|_| ())?;
-    wait(
-        deadline,
-        audit.transaction(Some(deadline), move |audit| {
-            // Listing reads no process, so its recorded scope is the whole machine.
-            let capability = ComputerCapability::ListApps;
-            let rung = ContainmentRung::GlobalNone;
-            let observation = ObservationState::HumanUnobserved;
-            let descriptor = ComputerPlaneDescriptor::new(capability, rung, observation);
-            let reservation = audit.reserve(identity, descriptor)?;
-            let dispatch = TypedCaptureDispatch::new(capability, rung, observation)
-                .dispatch_material(capability.capability_id().as_bytes().to_vec());
-            let token =
-                audit.commit_dispatched(reservation, &dispatch, b"session_route".to_vec(), None)?;
-            audit
-                .finalize_dispatched(token, material, Vec::new())
-                .map(drop)
-        }),
-    )
-    .await
-    .map_err(|_| ())
-}

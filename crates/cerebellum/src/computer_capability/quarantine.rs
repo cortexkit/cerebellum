@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cerebellum_computer::app_state::person::{OwnInputLedger, Posting};
-use cerebellum_computer::dispatch::MutationGate;
+use cerebellum_computer::dispatch::{may_act, MayAct, MutationGate};
 use cerebellum_computer::platform::ProcessGrant;
+use cerebellum_core::dispatch_witness::DispatchWitness;
 use serde_json::{json, Value};
 
 use super::screen_lock::ScreenWatch;
@@ -233,6 +234,7 @@ pub(crate) struct CallWork {
     lease: Option<Arc<WorkerLease>>,
     permits: Option<Arc<CallPermits>>,
     disclosures: Arc<Mutex<Vec<String>>>,
+    activity: Option<Arc<super::activity::Activity>>,
 }
 
 tokio::task_local! {
@@ -261,6 +263,7 @@ impl CallWork {
             lease,
             permits,
             disclosures: Arc::default(),
+            activity: None,
         }
     }
 
@@ -291,6 +294,50 @@ impl CallWork {
     pub(super) fn with_cancel(mut self, cancel: CancelHandle) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    pub(super) fn with_activity(
+        mut self,
+        activity: Option<Arc<super::activity::Activity>>,
+    ) -> Self {
+        self.activity = activity;
+        self
+    }
+
+    pub(super) fn note_app(&self, identity: &str) {
+        if let Some(activity) = &self.activity {
+            activity.at_app(identity);
+        }
+    }
+
+    pub(super) fn note_items_read(&self, count: usize) {
+        if let Some(activity) = &self.activity {
+            activity.items_read(count);
+        }
+    }
+
+    pub(super) fn begin_effect(&self) -> Option<cerebellum_core::activity::Begun> {
+        self.activity.as_ref().and_then(|activity| activity.begin())
+    }
+
+    pub(super) fn effect_returned(&self, begun: Option<cerebellum_core::activity::Begun>) {
+        if let (Some(activity), Some(begun)) = (&self.activity, begun) {
+            activity.returned(begun);
+        }
+    }
+
+    pub(super) fn may_act(
+        &self,
+        target: Option<&ProcessGrant>,
+        witness: &DispatchWitness,
+        check_permission: impl FnOnce() -> bool,
+    ) -> Option<MayAct> {
+        if self.cancel.is_cancelled() || Instant::now() >= self.dispatch_deadline() {
+            return None;
+        }
+        let the_gate_asks = self.terminal.is_some();
+        let gate = self.ability_gate(target);
+        may_act(&*gate, || the_gate_asks || check_permission(), witness).ok()
     }
 
     /// Close this call's gates once `screen` finds the screen locked.
@@ -407,6 +454,7 @@ impl CallWork {
         quarantine: &ExecutionQuarantine,
         grant: &ProcessGrant,
     ) -> Option<Value> {
+        self.note_app(&grant.bundle_identity);
         if let Some(lease) = &self.lease {
             let lease = Arc::clone(lease);
             let grant = grant.clone();
