@@ -119,7 +119,7 @@ fn saved_failed_and_recovered_changes_all_exclude_a_launch() {
     // Confirming that a grant is already absent saves without removing a row.
     assert_publishes(&store, || {
         store
-            .revoke_with_stopping("missing", NOW, None, &mut Vec::new(), |_| {})
+            .revoke_with_stopping("missing", NOW, None, |_| {})
             .unwrap()
     });
     let calls = storage.calls.load(Ordering::Relaxed);

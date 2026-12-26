@@ -441,16 +441,15 @@ fn return_to_unknown(store: &AgentGrants) {
     store.state.write().removals.remove_agent("head").unwrap();
 }
 
-/// Remove what `asked_ms` names. Returns the cards of the rows that are left.
-fn remove_late(store: &AgentGrants, id: &str, asked_ms: u64) -> (Vec<String>, Vec<String>) {
-    let mut also = Vec::new();
+/// Carry out a removal that was asked for at `asked_ms`. Returns the cards of the rows that
+/// are left.
+fn remove_late(store: &AgentGrants, id: &str, asked_ms: u64) -> Vec<String> {
     let now = store.now_ms();
     store
-        .revoke_with_stopping(id, now, Some(asked_ms), &mut also, |_| {})
+        .revoke_with_stopping(id, now, Some(asked_ms), |_| {})
         .unwrap();
     let left = store.live_rows(None, now).unwrap();
-    let left = left.into_iter().filter_map(|row| row.card_ref).collect();
-    (left, also)
+    left.into_iter().filter_map(|row| row.card_ref).collect()
 }
 
 /// The queue can't be reached for a while, so the removal comes long after the person
@@ -510,17 +509,13 @@ fn a_late_removal_takes_what_an_older_answer_wrote_since() {
             }
         }
         computer.pass(10 * MINUTE);
-        let (left, also) = remove_late(&store, &id, asked.wall_ms);
+        let left = remove_late(&store, &id, asked.wall_ms);
         let goes = matches!(
             case,
             OlderAnswerWrittenSince | WrittenSinceWhileTheClockWasSetBack
         );
-        assert_eq!(left.is_empty(), goes, "{case:?}");
-        assert_eq!(
-            also.len(),
-            usize::from(goes),
-            "the reply names it: {case:?}"
-        );
+        let expected: &[&str] = if goes { &[] } else { &["other"] };
+        assert_eq!(left, expected, "{case:?}");
         if goes {
             let again = grant(CHROME, &GrantSubject::AllSites, "again");
             assert!(!answer(&store, again, older, Raised::AfterRemovals(0)));
@@ -558,13 +553,11 @@ fn after_a_start_a_late_removal_leaves_what_was_on_the_page() {
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(saved))
             .unwrap();
         computer.pass(MINUTE);
-        let (left, also) = remove_late(&computer.start(), &id, asked.wall_ms);
+        let left = remove_late(&computer.start(), &id, asked.wall_ms);
         if written_since {
             assert_eq!(left, ["app"]);
-            assert_eq!(also.len(), 1);
         } else {
             assert_eq!(left, ["app", "public"]);
-            assert!(also.is_empty());
         }
     }
 }
@@ -579,15 +572,8 @@ fn after_the_removal_of_a_row_that_is_gone_no_older_answer_counts() {
     let asked = computer.next();
     computer.pass(MINUTE);
     let store_now = store.now_ms();
-    let mut also = Vec::new();
     let gone = store
-        .revoke_with_stopping(
-            "grt_gone",
-            store_now,
-            Some(asked.wall_ms),
-            &mut also,
-            |_| {},
-        )
+        .revoke_with_stopping("grt_gone", store_now, Some(asked.wall_ms), |_| {})
         .unwrap();
     assert_eq!(gone.0, crate::permissions::RevokeOutcome::NotFound);
     drop(store);

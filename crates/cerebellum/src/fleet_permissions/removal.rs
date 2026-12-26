@@ -469,14 +469,13 @@ pub(crate) struct Removed {
 impl AgentGrants {
     /// Take away what older answers wrote on this computer since the person asked, at
     /// `asked_ms`, to remove the shared permission of the row `id` or with the key
-    /// `row_key`. Call it before that permission goes. Returns the ids of the rows that
-    /// went.
+    /// `row_key`. Call it before that permission goes.
     pub(crate) fn remove_answers_older_than_shared(
         &self,
         id: &str,
         row_key: Option<&str>,
         asked_ms: u64,
-    ) -> Result<Vec<String>, AgentGrantStoreError> {
+    ) -> Result<(), AgentGrantStoreError> {
         let named = match row_key {
             Some(key) => rules::website_of_key(key).map(in_own_browser),
             None => {
@@ -493,7 +492,7 @@ impl AgentGrants {
             Some(named) => {
                 crate::journal::off_worker(|| self.remove_older_answers(vec![named], asked_ms))
             }
-            None => Ok(Vec::new()),
+            None => Ok(()),
         }
     }
 

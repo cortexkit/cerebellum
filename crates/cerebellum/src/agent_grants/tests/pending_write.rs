@@ -125,7 +125,7 @@ fn recovered_whole_computer_withdrawal_still_notifies_its_cascade() {
     let mut withdrawn = None;
     fail_next_grant_directory_sync();
     assert!(matches!(
-        store.revoke_with_stopping(&id, NOW + 1, None, &mut Vec::new(), |agent| withdrawn =
+        store.revoke_with_stopping(&id, NOW + 1, None, |agent| withdrawn =
             Some(agent.to_owned())),
         Err(AgentGrantStoreError::WriteFailed { .. })
     ));
