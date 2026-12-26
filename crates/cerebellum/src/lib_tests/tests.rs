@@ -4220,6 +4220,14 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         // The heartbeat signal is always declared; the idle sweep only when a
         // browser is configured.
         assert!((1..=2).contains(&restored), "{restored}");
+        // The pins were taken at version 0.1.0; every release has its own.
+        assert_eq!(
+            manifest
+                .as_object_mut()
+                .unwrap()
+                .insert("module_version".into(), json!("0.1.0")),
+            Some(json!(env!("CARGO_PKG_VERSION")))
+        );
         // The fleet display name rides every current HELLO; the pinned
         // digests below predate it. Remove exactly that addition so they
         // still pin every other field.
