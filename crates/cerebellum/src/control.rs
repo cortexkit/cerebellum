@@ -575,6 +575,12 @@ pub(super) fn health_report(
             .and_then(Value::as_u64)
             .unwrap_or(0);
         metrics.insert("detachedWorkers".into(), json!(workers + records));
+        if let Some(planes) = planes {
+            metrics.insert(
+                "consentAnswersUnread".into(),
+                json!(planes.consent.unread_answer_count()),
+            );
+        }
     }
     report
 }
