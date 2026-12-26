@@ -62,7 +62,6 @@ png = "=0.17.16"
 jpeg-encoder = "=0.6.1"
 cortexkit-bus-naming = "=0.5.22"
 cortexkit-bus-client = "=0.7.3"
-cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
@@ -91,7 +90,6 @@ cortexkit-role-tool-provider = "=0.15.39"
 cortexkit-role-tool-display = "=0.1.18"
 getrandom = "=0.2.17"
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 
 # SIGTERM runs the same bounded teardown EOF does and then re-raises itself.
 # Unix only: Windows has no SIGTERM, and keeps ending on EOF alone.
