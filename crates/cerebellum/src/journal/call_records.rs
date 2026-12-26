@@ -1091,6 +1091,7 @@ struct Inner {
     broken: Option<CallRecordError>,
     recovery: Option<recovery::Recovery>,
     retry_after: Option<Instant>,
+    retention_start_ms: u64,
     /// The header actually written, not the highest version this build reads.
     /// It increases only when a record needs newer fields, and never decreases.
     file_version: u64,
@@ -1254,6 +1255,7 @@ impl CallRecords {
                 broken: Some(error),
                 recovery: None,
                 retry_after: None,
+                retention_start_ms: 0,
                 file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
@@ -1272,7 +1274,8 @@ impl CallRecords {
     /// Open over `storage`, reconciling what a previous process left.
     ///
     /// A record still `started` belonged to a process that stopped before the
-    /// call replied; it becomes `unknown`. Records past retention are dropped.
+    /// call replied; it becomes `unknown`. The age limit for records left by
+    /// that process runs from this start, so time offline does not use it up.
     /// If anything changed the file is rewritten at once, so the reconciled
     /// state is what the next start reads too.
     ///
@@ -1318,6 +1321,7 @@ impl CallRecords {
             broken: None,
             recovery: None,
             retry_after: None,
+            retention_start_ms: now_ms,
             file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
@@ -1397,11 +1401,12 @@ impl CallRecords {
     fn apply_retention(inner: &mut Inner, now_ms: u64, keep: Option<&Key>) -> bool {
         let before = inner.entries.len();
         let horizon = now_ms.saturating_sub(RETENTION.as_millis() as u64);
+        let started = inner.retention_start_ms;
         inner.entries.retain(|key, entry| {
             Some(key) == keep
                 || entry.record.state == CallState::Started
                 || late::unacked(&entry.record)
-                || entry.record.last_written_ms() >= horizon
+                || entry.record.last_written_ms().max(started) >= horizon
         });
         if inner.entries.len() > MAX_RECORDS {
             let mut settled: Vec<(u64, Key)> = inner
@@ -2700,7 +2705,7 @@ mod tests {
     }
 
     #[test]
-    fn a_record_past_retention_answers_unknown_call() {
+    fn finished_records_get_their_retention_window_again_after_a_restart() {
         let storage = InMemoryCallRecordStorage::new();
         let first = CallRecords::open(Box::new(storage.clone()), 1_000);
         let ticket = executed(first.begin("direct", "k", "c", 1_000));
@@ -2712,7 +2717,27 @@ mod tests {
         drop(first);
         let later = 1_001 + RETENTION.as_millis() as u64;
         let reopened = CallRecords::open(Box::new(storage), later);
+        assert!(matches!(reopened.lookup("direct", "k"), Lookup::Own(_)));
+        let written_after_start = later + 100;
+        let ticket = executed(reopened.begin("direct", "newer", "c", written_after_start));
+        reopened.settle(
+            ticket,
+            Settlement::from_reply(&reply(json!({"outcome": "ok"})), ran()),
+            written_after_start,
+        );
+        let ttl = RETENTION.as_millis() as u64;
+        assert!(!CallRecords::apply_retention(
+            &mut reopened.lock(),
+            later + ttl,
+            None
+        ));
+        assert!(CallRecords::apply_retention(
+            &mut reopened.lock(),
+            later + ttl + 1,
+            None
+        ));
         assert!(matches!(reopened.lookup("direct", "k"), Lookup::Unknown));
+        assert!(matches!(reopened.lookup("direct", "newer"), Lookup::Own(_)));
     }
 
     #[test]
