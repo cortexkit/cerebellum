@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use super::{lock, CardKind, ConsentDesk, DeskSession, RaisedCard, Record, SessionKey};
 use crate::cingulate_client::features::CingulateFeatures;
 use crate::cingulate_client::live_call::LiveCall;
-use crate::cingulate_client::route::CallError;
+use crate::cingulate_client::route::{BoxFuture, CallError};
 use crate::journal::call_records::CallRecords;
 
 /// What Approvals last said about the module's own route. It is read with every
@@ -50,6 +50,9 @@ pub(crate) enum Admitted {
     Now(Option<Box<dyn Send + Sync>>),
     /// Not yet. The answer stays unacknowledged and comes again.
     Later,
+    /// Not before the removals of permissions are read. A call that joins the card
+    /// can't use the answer until then either.
+    AfterRemovals,
     /// Never: nothing is saved, and the answer is acknowledged.
     Never,
 }
@@ -57,7 +60,10 @@ pub(crate) enum Admitted {
 /// What must hold before the module's reader applies an answer. A call that
 /// reads for its own session has checked these before it got here.
 pub(crate) trait Gate: Send + Sync {
-    fn admit(&self, card: &RaisedCard) -> Admitted;
+    fn admit(&self, card: &RaisedCard, allows: bool) -> Admitted;
+
+    /// Wait a moment for the removals to be read, for a call that is held meanwhile.
+    fn removals(&self) -> BoxFuture<'_, ()>;
 }
 
 /// One pass over the answers to all of this module's cards.
@@ -68,9 +74,11 @@ pub(crate) struct OwnPass<'a> {
 }
 
 impl OwnPass<'_> {
-    pub(super) fn admit(&self, card: &RaisedCard) -> Admitted {
+    pub(super) fn admit(&self, card: &RaisedCard, record: &Record) -> Admitted {
+        let choice = record.answered_choice_id.as_ref();
+        let allows = choice.is_some_and(|choice| card.grant_ids.contains(choice));
         self.gate
-            .map_or(Admitted::Now(None), |gate| gate.admit(card))
+            .map_or(Admitted::Now(None), |gate| gate.admit(card, allows))
     }
 
     /// Whether the call that asked is gone, so that the permission is saved but this
@@ -200,6 +208,21 @@ impl ConsentDesk {
             .filter(|card| !card.applied)
             .cloned()
             .collect()
+    }
+
+    pub(super) fn hold_back(&self, id: &str, held: bool) {
+        let mut held_back = lock(&self.held_back);
+        if held {
+            held_back.insert(id.to_owned());
+        } else {
+            held_back.remove(id);
+        }
+    }
+
+    /// Whether the person allowed something with this card, and a removal that nobody
+    /// has read yet may be later than that.
+    pub(super) fn is_held_back(&self, id: &str) -> bool {
+        lock(&self.held_back).contains(id)
     }
 
     /// The cards that a waiting call settled itself, so that nobody has

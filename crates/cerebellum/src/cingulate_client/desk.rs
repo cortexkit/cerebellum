@@ -337,8 +337,8 @@ pub enum LetGo {
     /// other is withdrawn.
     Stopping,
     /// Nobody is left to want the answer (the conversation is gone, or the
-    /// session said goodbye): the card is withdrawn. A card a program's call is still suspended on is left open
-    /// instead.
+    /// session said goodbye): the card is withdrawn. A card a program's call is
+    /// still suspended on is left open instead.
     Withdraw,
 }
 
@@ -934,6 +934,8 @@ pub struct ConsentDesk {
     filing: std::sync::atomic::AtomicUsize,
     /// Told when a call stops waiting in place on a card.
     left_waiting: tokio::sync::Notify,
+    /// The cards whose yes waits until the removals of permissions are read.
+    held_back: Mutex<BTreeSet<String>>,
 }
 
 struct RegistryUnavailable {
@@ -1009,6 +1011,7 @@ impl ConsentDesk {
             offered: Default::default(),
             filing: Default::default(),
             left_waiting: Default::default(),
+            held_back: Default::default(),
         }
     }
 
@@ -1044,6 +1047,7 @@ impl ConsentDesk {
             offered: Default::default(),
             filing: Default::default(),
             left_waiting: Default::default(),
+            held_back: Default::default(),
         }
     }
 
@@ -2202,6 +2206,11 @@ impl DeskSession<'_> {
             return (InCall::Settled(Ending::DeliveryFailed), None);
         }
         if let Some(ending) = Ending::of_record(&record, &card) {
+            if matches!(ending, Ending::Granted { .. }) && self.desk.is_held_back(elicitation_id) {
+                // The reader saves this older yes once the removals are read.
+                let ask_id = elicitation_id.to_owned();
+                return (InCall::Pending { ask_id }, None);
+            }
             return (InCall::Settled(ending), Some(record));
         }
         self.park_detach(&card).await
@@ -2679,9 +2688,12 @@ impl DeskSession<'_> {
                         continue;
                     }
                     nobody_waits = pass.nobody_waits(&card, self.live);
-                    match pass.admit(&card) {
+                    let admitted = pass.admit(&card, record);
+                    let after_removals = matches!(admitted, Admitted::AfterRemovals);
+                    self.desk.hold_back(&card.elicitation_id, after_removals);
+                    match admitted {
                         Admitted::Now(hold) => _admitted = hold,
-                        Admitted::Later => {
+                        Admitted::Later | Admitted::AfterRemovals => {
                             report.failed.push(card.elicitation_id.clone());
                             continue;
                         }

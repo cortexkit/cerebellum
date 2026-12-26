@@ -2803,7 +2803,25 @@ impl ComputerGrants {
                 allows: matches!(ending, CardEnding::Granted { .. }),
             }
         } else {
+            let removals = self.agent_grants.revoke_drain.unread();
             let settlement = self.apply_answer(&open, ending);
+            if executor.is_none()
+                && matches!(
+                    settlement,
+                    Settlement::Ended {
+                        reason: "grant_not_recorded",
+                        ..
+                    }
+                )
+                && removals.was_unread()
+            {
+                // The removals come first. Nobody used the answer, so it comes again.
+                let mut state = lock(&self.state);
+                if let Some(question) = state.applying.remove(ask_id) {
+                    state.questions.insert(ask_id.to_string(), question);
+                }
+                return Err(ApplyFailed("the removals aren't read yet".into()));
+            }
             #[cfg(takeover_timed_approval_reviewed)]
             if executor.is_none() && matches!(settlement, Settlement::Once { .. }) {
                 self.keep_program_takeover(&open);

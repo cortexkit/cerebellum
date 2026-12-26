@@ -62,6 +62,17 @@ pub(crate) struct FirstDrain {
     queue_unavailable: AtomicBool,
 }
 
+/// See [`FirstDrain::unread`].
+pub(crate) struct Unread(watch::Receiver<DrainState>);
+
+impl Unread {
+    /// Whether the queue of removals wasn't read to its end at any moment since. Then a
+    /// store that refused to write a permission meant "not yet".
+    pub(crate) fn was_unread(&self) -> bool {
+        self.0.has_changed().unwrap_or(true) || *self.0.borrow() != DrainState::Ready
+    }
+}
+
 struct Unfinished {
     revoke_id: String,
     why: Why,
@@ -149,6 +160,11 @@ impl FirstDrain {
             state.wait_for(|state| !matches!(state, DrainState::Draining(_))),
         )
         .await;
+    }
+
+    /// Note the present state before a permission is written, for [`Unread::was_unread`].
+    pub(crate) fn unread(&self) -> Unread {
+        Unread(self.state.subscribe())
     }
 
     /// Resolves when no removal waits any more, however long that takes.

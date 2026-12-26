@@ -523,3 +523,37 @@ async fn another_program_under_the_same_name_gets_nothing_from_the_answer() {
     ask_and_leave(&planes).await;
     assert_eq!(computer.approvals.open(), ["el_2"]);
 }
+
+/// The queue of removals can become unread between the reader's look and the write.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_says_not_yet_leaves_the_answer_for_later() {
+    for website in [false, true] {
+        let computer = Computer::new(true);
+        let planes = computer.start_with(NotYet::grants(&computer));
+        let option = if website {
+            ask_website(&planes).await;
+            WEBSITE_ALWAYS
+        } else {
+            ask_and_leave(&planes).await;
+            "allow_always"
+        };
+        let _reader = reader(&planes);
+        computer.answer("el_1", option);
+        planes.consent_drain.look();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(allowed(&planes), []);
+        assert_eq!(computer.approvals.unacknowledged(), ["el_1"]);
+        assert!(computer.approvals.record("el_1")["execution"].is_null());
+
+        let removals = &planes.management.agent_grants().revoke_drain;
+        removals.finish_for_test();
+        all_acknowledged(&computer.approvals).await;
+        let expected = if website { site() } else { editor() };
+        assert_eq!(allowed(&planes), [expected]);
+        let card = planes.consent.raised("el_1").unwrap();
+        assert_ne!(
+            card.lifecycle.website_effect,
+            Some(crate::cingulate_client::desk::WebsiteEffect::NotApplied)
+        );
+    }
+}

@@ -6,6 +6,11 @@
 //! bus that a card was settled, and where a call reads answers. It never looks by
 //! the clock, and it opens no route while no card is open. A second reason to look
 //! that comes during a pass leads to one more pass, however many there were.
+//!
+//! **Removals come first.** While the queue of removals isn't read, the person can have
+//! removed the very permission that an answer would write. Such a yes is neither saved
+//! nor acknowledged. The end of the queue wakes the reader, and then the store decides
+//! which came first. A no is saved at once.
 
 use tokio::sync::{Mutex, Notify};
 
@@ -17,6 +22,7 @@ use crate::cingulate_client::desk::{
     writes_permission, AbilityAnswers, Admitted, ConsentDesk, Ending, Gate, OwnPass, RaisedCard,
 };
 use crate::cingulate_client::live_call::LiveCall;
+use crate::cingulate_client::route::BoxFuture;
 use crate::journal::call_records::CallRecords;
 use crate::Planes;
 use std::sync::Arc;
@@ -38,11 +44,9 @@ struct PlanesGate {
 }
 
 impl Gate for PlanesGate {
-    fn admit(&self, card: &RaisedCard) -> Admitted {
-        // A removal that still waits in the queue comes before an answer: the
-        // person can have removed what an earlier answer would give back.
-        if writes_permission(card.kind) && !self.grants.revoke_drain.ready() {
-            return Admitted::Later;
+    fn admit(&self, card: &RaisedCard, allows: bool) -> Admitted {
+        if allows && writes_permission(card.kind) && !self.grants.revoke_drain.ready() {
+            return Admitted::AfterRemovals;
         }
         let Some(agent) = card.lifecycle.agent_id.as_deref() else {
             return Admitted::Now(None);
@@ -55,6 +59,10 @@ impl Gate for PlanesGate {
             Err(Refusal::Moved(_)) => Admitted::Never,
             Err(Refusal::Unknown) => Admitted::Later,
         }
+    }
+
+    fn removals(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.grants.revoke_drain.wait())
     }
 }
 
@@ -94,6 +102,9 @@ impl ConsentDrain {
             return Ok(Some(DrainReport::default()));
         }
         let gate = self.own.gate.lock().unwrap().clone();
+        if let Some(gate) = gate.as_ref().filter(|_| live.is_some()) {
+            gate.removals().await;
+        }
         let own = OwnPass {
             gate: gate.as_deref(),
             calls,
@@ -173,23 +184,23 @@ pub(crate) async fn keep_reading(planes: Planes) {
         drain.look();
         loop {
             drain.own.wanted.notified().await;
-            let waiting = read_all(&planes).await;
-            if !waiting.is_empty() {
-                // A call uses these answers first. The bus doesn't say when it's
-                // done.
-                tokio::select! {
-                    () = drain.own.wanted.notified() => {}
-                    () = planes.consent.let_go(&waiting) => {}
-                }
-                drain.look();
+            let removals = &planes.management.agent_grants().revoke_drain;
+            let unread = removals.unread();
+            let DrainReport {
+                waiting, failed, ..
+            } = read_all(&planes).await;
+            // The store can also have refused an answer because of the removals.
+            let held_back = !failed.is_empty() && unread.was_unread();
+            if waiting.is_empty() && !held_back {
+                continue;
             }
-            // A removal that came during the pass goes first, and `read_all` waits
-            // for it.
-            if !planes.management.agent_grants().revoke_drain.ready()
-                && planes.consent.has_own_work(Some(&planes.calls))
-            {
-                drain.look();
+            tokio::select! {
+                () = drain.own.wanted.notified() => {}
+                // A call uses these answers first. The bus doesn't say when it's done.
+                () = planes.consent.let_go(&waiting), if !waiting.is_empty() => {}
+                () = removals.until_ready(), if held_back => {}
             }
+            drain.look();
         }
     };
     tokio::select! {
@@ -198,18 +209,12 @@ pub(crate) async fn keep_reading(planes: Planes) {
     }
 }
 
-/// One look. Returns the cards that it left to a call.
-async fn read_all(planes: &Planes) -> Vec<String> {
+/// One look.
+async fn read_all(planes: &Planes) -> DrainReport {
     let desk = &planes.consent;
     if !desk.has_own_work(Some(&planes.calls)) {
-        return Vec::new();
+        return DrainReport::default();
     }
-    planes
-        .management
-        .agent_grants()
-        .revoke_drain
-        .until_ready()
-        .await;
     if !desk.reads_own_cards() {
         // An older Approvals gets no route that it couldn't use.
         let known = desk.peer_features().await.is_some();
@@ -217,7 +222,7 @@ async fn read_all(planes: &Planes) -> Vec<String> {
             if known {
                 desk.forget_cards_without_a_chat();
             }
-            return Vec::new();
+            return DrainReport::default();
         }
     }
     let report = planes
@@ -226,11 +231,8 @@ async fn read_all(planes: &Planes) -> Vec<String> {
         .await;
     // A program's browser step that waited for this answer runs now.
     crate::browser_held::run_ready(planes).await;
-    match report {
-        Ok(Some(report)) => report.waiting,
-        // The next reason to look finds the answers.
-        Ok(None) | Err(_) => Vec::new(),
-    }
+    // After an error the next reason to look finds the answers.
+    report.ok().flatten().unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -499,6 +499,15 @@ impl ManagementPlane {
         ))
     }
 
+    /// The answer to this card wasn't used after all, so it must not count as the latest
+    /// one for its websites.
+    pub(crate) fn unsettle_agent_website(&self, id: &str) {
+        let order = self.agent_website_order.lock().unwrap();
+        for slot in order.receipts.values().filter_map(Weak::upgrade) {
+            slot.lock().unwrap().take_if(|receipt| receipt.card == id);
+        }
+    }
+
     /// Take up again a card whose question isn't in memory, from what was saved with
     /// it. From here on it is answered and joined like any other.
     pub(crate) fn restore_agent_website(&self, card: &RaisedCard) -> bool {

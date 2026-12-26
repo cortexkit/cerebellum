@@ -976,6 +976,7 @@ impl ConsentDesk {
             Raised::AfterRemovals(offer.before_request.removals_known)
         });
         let raised_at_ms = current.lifecycle.raised_at_ms;
+        let removals = store.revoke_drain.unread();
         let result = applying_recorded_card(record, raised_at_ms, raised, || {
             if answered_at.is_none() {
                 store.insert_legacy_browser_answer(row, now, deadline.as_ref())
@@ -991,6 +992,21 @@ impl ConsentDesk {
                 )
             }
         });
+        if drained && result.is_err() && removals.was_unread() {
+            // The removals come first. Nobody used the answer, so it comes again.
+            {
+                let mut registry = lock(&self.registry);
+                for card in retired.into_iter().chain([current.clone()]) {
+                    registry.insert(card.elicitation_id.clone(), card);
+                }
+            }
+            if let Some(observed) = observed {
+                let id = current.elicitation_id.clone();
+                website.registered.insert(id, observed);
+            }
+            let _ = self.save_with_website(&website);
+            return Err("the removals aren't read yet".into());
+        }
         // Record what the write did, still inside this ordering lock. A store
         // that already holds this card's rows says nothing new, so it leaves
         // the effect unknown. A failed save adds no authority, but a
@@ -1129,6 +1145,33 @@ mod tests {
             *self.cards.lock().unwrap() = cards.to_vec();
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_store_that_says_not_yet_leaves_the_answer_for_later() {
+        use crate::consent_drain::own_cards::tests::{Computer, NotYet};
+        let mut offered = card("el_always", "a", "https://app.example.com", &[ALWAYS]);
+        let intent = offered.lifecycle.user_browser_grant.as_mut().unwrap();
+        intent.first_insert_choices = vec![ALWAYS.into()];
+        offered.lifecycle.user_browser_detached = true;
+        let registry = Arc::new(RefuseEffects {
+            cards: std::sync::Mutex::new(vec![offered.clone()]),
+            refuse: std::sync::atomic::AtomicBool::new(false),
+        });
+        let opener = Arc::new(crate::cingulate_client::double::ScriptedCingulate::new());
+        let desk = ConsentDesk::with_store(opener.clone(), registry);
+        let store = NotYet::grants(&Computer::new(true));
+        let record = Record::parse(serde_json::json!({"elicitation_id":"el_always",
+            "state":"answered","answered_choice_id":ALWAYS,"answered_at_ms":T}))
+        .unwrap();
+        desk.settle_website(&offered, &record, &store, true)
+            .unwrap_err();
+        assert_eq!(desk.raised("el_always"), Some(offered.clone()));
+        store.revoke_drain.finish_for_test();
+        assert!(desk
+            .settle_website(&offered, &record, &store, true)
+            .unwrap());
+        assert!(desk.raised("el_always").unwrap().applied);
     }
 
     #[test]

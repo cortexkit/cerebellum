@@ -1,7 +1,7 @@
 //! An answer counts although no Fonso calls, and only once.
 
 use super::*;
-use crate::agent_grants::{AgentGrants, GrantSubject, REMOVALS_FILE};
+use crate::agent_grants::{AgentGrants, GrantSubject};
 use crate::browser_standing_grants::{ManualWallClock, WallClock};
 use crate::cingulate_client::desk::{ApplyFailed, CardLifecycle, FileRegistryStore, RegistryStore};
 use crate::cingulate_client::double::approvals::{Approvals, Caller};
@@ -89,10 +89,6 @@ impl Computer {
 
     fn saved_grants(&self) -> String {
         std::fs::read_to_string(self.files.path().join("agent-grants.json")).unwrap_or_default()
-    }
-
-    fn removals(&self) -> std::path::PathBuf {
-        self.files.path().join(REMOVALS_FILE)
     }
 }
 
@@ -304,7 +300,7 @@ async fn a_waiting_call_uses_its_answer_first() {
         })
         .await;
     computer.answer("el_1", "allow_30m");
-    assert_eq!(read_all(&planes).await, ["el_1"]);
+    assert_eq!(read_all(&planes).await.waiting, ["el_1"]);
     assert_eq!(allowed(&planes), []);
     assert_eq!(computer.approvals.unacknowledged(), ["el_1"]);
 
@@ -324,7 +320,7 @@ async fn a_call_that_comes_after_the_reader_finds_the_permission() {
     let planes = computer.start();
     ask_and_leave(&planes).await;
     computer.answer("el_1", "allow_30m");
-    assert!(read_all(&planes).await.is_empty());
+    assert_eq!(read_all(&planes).await.applied, ["el_1"]);
     let reply = app::wire_reply(&mut ask(&planes).await).await;
     assert_eq!(reply["outcome"], "granted", "{reply}");
     let asked = computer.approvals.methods(Caller::Session);
@@ -457,21 +453,109 @@ async fn a_record_about_another_fonso_allows_nothing() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_waiting_removal_comes_before_the_answers() {
+async fn a_yes_waits_until_the_removals_are_read_and_a_no_doesnt() {
     let computer = Computer::new(true);
-    let planes = computer.start();
-    ask_and_leave(&planes).await;
+    let (planes, saves) = started_with(&computer, &["el_1", "el_2"]);
     let removals = &planes.management.agent_grants().revoke_drain;
     removals.begin();
     let _reader = reader(&planes);
     computer.answer("el_1", "allow_always");
+    computer.answer("el_2", "deny");
     planes.consent_drain.look();
-    tokio::time::sleep(Duration::from_secs(60)).await;
-    assert_eq!(computer.approvals.opened(Caller::Module), 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(saves.saved().is_empty());
+    assert!(planes.consent.raised("el_2").unwrap().applied);
+    assert_eq!(computer.approvals.unacknowledged(), ["el_1", "el_2"]);
+    let looks = computer.approvals.opened(Caller::Module);
+
+    tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+    assert_eq!(computer.approvals.opened(Caller::Module), looks);
     removals.finish_for_test();
     all_acknowledged(&computer.approvals).await;
+    assert_eq!(saves.saved(), ["el_1"]);
+}
+
+/// The person allowed the app, and removed that while the module was stopped. The
+/// module reads the older yes first and hears of the removal only later.
+#[tokio::test(start_paused = true)]
+async fn a_removal_that_comes_after_an_older_yes_was_read_wins() {
+    let computer = Computer::new(true);
+    let planes = computer.start();
+    ask_and_leave(&planes).await;
+    let before_the_answer = computer.registry().load().unwrap();
+    computer.answer("el_1", "allow_always");
+    read_all(&planes).await;
     assert_eq!(allowed(&planes), [editor()]);
-    assert!(!computer.removals().exists());
+    drop(planes);
+    computer.approvals.forget_acknowledgements();
+    computer.registry().save(&before_the_answer).unwrap();
+
+    let planes = computer.start();
+    let grants = planes.management.agent_grants();
+    grants.revoke_drain.begin();
+    let _reader = reader(&planes);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(computer.approvals.opened(Caller::Module), 2);
+    assert_eq!(computer.approvals.unacknowledged(), ["el_1"]);
+    // A call that joins the card finds the yes, but can't use it either.
+    ask_and_leave(&planes).await;
+
+    computer.pass(MINUTE);
+    grants.revoke_matching(grants.now_ms(), |_| true).unwrap();
+    grants.revoke_drain.finish_for_test();
+    all_acknowledged(&computer.approvals).await;
+    assert_eq!(allowed(&planes), []);
+    assert!(!computer.saved_grants().contains(EDITOR));
+}
+
+/// A store that refuses its first write, because removals came in the meantime.
+pub(crate) struct NotYet {
+    inner: crate::agent_grants::FilesystemAgentGrantStorage,
+    grants: std::sync::OnceLock<std::sync::Weak<AgentGrants>>,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+impl NotYet {
+    pub(crate) fn grants(computer: &Computer) -> Arc<AgentGrants> {
+        let path = computer.files.path().join("agent-grants.json");
+        let storage = Arc::new(Self {
+            inner: crate::agent_grants::FilesystemAgentGrantStorage::new(&path),
+            grants: Default::default(),
+            refused: Default::default(),
+        });
+        let legacy = crate::agent_grants::LegacyGrantStores::beside(&path);
+        let grants = AgentGrants::open(storage.clone(), &legacy, Some("this-computer".into()))
+            .with_clock(computer.wall.clone())
+            .with_lease_clock(computer.uptime.clone());
+        let grants = Arc::new(grants);
+        storage.grants.set(Arc::downgrade(&grants)).unwrap();
+        grants
+    }
+}
+
+impl crate::agent_grants::AgentGrantStorage for NotYet {
+    fn load(
+        &self,
+    ) -> Result<
+        Option<crate::agent_grants::AgentGrantStoreState>,
+        crate::agent_grants::AgentGrantStoreError,
+    > {
+        self.inner.load()
+    }
+
+    fn save(
+        &self,
+        state: &crate::agent_grants::AgentGrantStoreState,
+    ) -> Result<(), crate::agent_grants::AgentGrantStoreError> {
+        if !self.refused.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let grants = self.grants.get().and_then(std::sync::Weak::upgrade);
+            grants.unwrap().revoke_drain.begin();
+            return Err(crate::agent_grants::AgentGrantStoreError::WriteFailed {
+                detail: "not yet".into(),
+            });
+        }
+        self.inner.save(state)
+    }
 }
 
 /// The answer is still in the feed after it was saved, because the module stopped
