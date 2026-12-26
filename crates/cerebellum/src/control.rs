@@ -801,10 +801,6 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
             "computerAuditWriterFailures".into(),
             json!(cerebellum_computer::audit::audit_writer_failures()),
         );
-        metrics.insert(
-            "lateFrontingJournalFailures".into(),
-            json!(computer_capability::late_fronting_journal_failures()),
-        );
         #[cfg(unix)]
         metrics.insert(
             "profileRegistryUnlockFailures".into(),

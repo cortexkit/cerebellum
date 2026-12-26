@@ -967,13 +967,7 @@ pub fn run(
                 return Err(PERSON);
             }
             let front_history = late::History::before_request(&target, old, previous_id);
-            if stopped() || cutoff.closed() || !attempt.hooks.begin_front_attempt(0) {
-                return Err("cancelled");
-            }
-            attempt.pending = true;
-            if !attempt.hooks.target_front_permitted() || stopped() || cutoff.closed() {
-                attempt.hooks.front_attempt_denied();
-                attempt.pending = false;
+            if stopped() || cutoff.closed() || !attempt.hooks.target_front_permitted() {
                 return Err("cancelled");
             }
             // A failed round trip does not establish the WM saw no request.
@@ -983,6 +977,15 @@ pub fn run(
             let _request = trace
                 .as_ref()
                 .map(|trace| trace.phase("bracket", "send _NET_ACTIVE_WINDOW for target"));
+            let leave = attempt.hooks.front_permission().ok_or("cancelled")?;
+            if stopped() || cutoff.closed() {
+                return Err("cancelled");
+            }
+            let _leave = attempt
+                .hooks
+                .begin_front_attempt(0, leave)
+                .ok_or("cancelled")?;
+            attempt.pending = true;
             let request = x.request_active(target.window.id, old);
             // If the send did not round-trip, a later event for this XID
             // cannot be attributed to this request instead of a newer one.
@@ -1814,10 +1817,14 @@ impl FrontingSession for OneWay {
             .and_then(|(active, _)| active)
             .and_then(|id| x.owner_pid(id).ok().flatten())
     }
-    fn request_front(&mut self, _pid: u32) -> bool {
+    fn request_front(&mut self, _pid: u32, _leave: crate::dispatch::MayAct) -> bool {
         false
     }
-    fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+    fn request_granted_front(
+        &mut self,
+        grant: &ProcessGrant,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         let _operation = x11::operation_scope();
         let requested = (|| -> Result<(), &'static str> {
             if self.lane.is_none() {
@@ -1836,6 +1843,7 @@ impl FrontingSession for OneWay {
             if baseline.inputs != self.seat.sample()?.inputs {
                 return Err(PERSON);
             }
+            let _leave = permitted().ok_or("cancelled")?;
             x.request_active(id, old).map_err(|_| FOCUS)?;
             self.destination = Some((record, grant.clone()));
             Ok(())

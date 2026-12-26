@@ -402,12 +402,6 @@ impl CallWork {
         self.gate().begin_mutation()
     }
 
-    // Fronting calls begin_mutation before starting the blocking worker.
-    // The worker checks the process before it brings the window forward.
-    pub(super) fn begin_fronting_work(&self) -> bool {
-        !self.screen_locked() && self.gate.begin_mutation()
-    }
-
     pub(super) fn process_live(&self, process: &ProcessGrant) -> bool {
         self.process_check
             .as_ref()

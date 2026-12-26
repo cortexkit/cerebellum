@@ -316,6 +316,7 @@ where
         #[cfg(windows)]
         let guarded_windows_launch = resume_evidence.is_some();
         let conversation_key = context.identity.conversation_key.clone();
+        let front_witness = context.identity.witness.clone();
         let rejection: &[u8] = br#"{"outcome":"dispatch_stopped"}"#;
         #[cfg(windows)]
         let rejection = if guarded_windows_launch {
@@ -654,11 +655,9 @@ where
                                 input_follows: false,
                             },
                             Some(latch),
+                            &front_witness,
                         )
                         .await;
-                    // The launch's own row, reserved before the launch and
-                    // finalized below, records the outcome after this front.
-                    super::fronting::action_row_started();
                     if let Some(front) = front {
                         if let (true, Some(change)) = (opened.already_running, front.change) {
                             // Nothing was launched; the action was the front,

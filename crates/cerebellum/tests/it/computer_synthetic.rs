@@ -490,7 +490,10 @@ impl cerebellum_computer::dispatch::FrontingBracketHost for FrontingDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         self.front_requests.push(pid);
         if self.refuse_front_of != Some(pid) {
             let latency = if pid == OTHER_APPLICATION_PID {
@@ -589,7 +592,7 @@ impl FrontingRestoreHost for SharedFrontingDesk {
         self.0.lock().unwrap().frontmost
     }
     fn request_front(&mut self, pid: u32) -> bool {
-        self.0.lock().unwrap().request_front(pid)
+        self.0.lock().unwrap().return_to_previous(pid)
     }
     fn hardware_input_snapshot(&mut self) -> Option<HardwareInputSnapshot> {
         self.snapshot()
@@ -616,8 +619,11 @@ impl FrontingBracketHost for SharedFrontingDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.0.lock().unwrap().frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.0.lock().unwrap().request_front(pid)
+    fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
+        self.0.lock().unwrap().return_to_previous(pid)
     }
     fn our_pid(&self) -> i64 {
         7

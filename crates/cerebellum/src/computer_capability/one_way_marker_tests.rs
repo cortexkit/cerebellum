@@ -60,7 +60,24 @@ impl OneWay {
         Result<(), IdleGateRefusal>,
     ) {
         let mut session: Box<dyn FrontingSession> = Box::new(self.clone());
-        let front = front_one_way(&mut session, estimator, &support::grant(), admit);
+        let front = front_one_way(
+            &mut session,
+            estimator,
+            &support::grant(),
+            &mut |host, grant| {
+                if let Some(stop) = admit() {
+                    return Err(stop);
+                }
+                Ok(host.request_granted_front(grant, &mut || {
+                    cerebellum_computer::dispatch::may_act(
+                        &cerebellum_computer::dispatch::OpenGate,
+                        || true,
+                        &crate::fixture_dispatch_witness(),
+                    )
+                    .ok()
+                }))
+            },
+        );
         let until = self.desk().marker_at.unwrap() + after;
         assert!(advance(Duration::from_millis(until - self.at())));
         (front, idle_gate(estimator.user_idle(self.idle(), now())))
@@ -79,10 +96,17 @@ impl FrontingSession for OneWay {
         let landed = self.desk().fronted_at.is_some_and(|at| at <= self.at());
         Some(if landed { TARGET } else { PREVIOUS })
     }
-    fn request_front(&mut self, _pid: u32) -> bool {
+    fn request_front(&mut self, _pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         unreachable!("a one-way front names its granted process")
     }
-    fn request_granted_front(&mut self, _grant: &ProcessGrant) -> bool {
+    fn request_granted_front(
+        &mut self,
+        _grant: &ProcessGrant,
+        permitted: &mut dyn FnMut() -> Option<cerebellum_computer::dispatch::MayAct>,
+    ) -> bool {
+        if permitted().is_none() {
+            return false;
+        }
         let at = self.at();
         let mut desk = self.desk();
         desk.fronted_at = Some(at + desk.front_ms);
@@ -200,9 +224,12 @@ fn a_stopped_one_way_front_leaves_no_carry() {
                 IdleReading::Milliseconds(IDLE_AT_START_MS),
                 Duration::ZERO,
             );
-            let front = front_one_way(&mut session, &mut estimator, &support::grant(), &mut || {
-                Some(FrontingStop::Cancelled)
-            });
+            let front = front_one_way(
+                &mut session,
+                &mut estimator,
+                &support::grant(),
+                &mut |_, _| Err(FrontingStop::Cancelled),
+            );
             let stop = if missed {
                 FrontingStop::ObserverBlind
             } else {

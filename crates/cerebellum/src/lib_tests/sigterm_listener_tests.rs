@@ -80,11 +80,11 @@ async fn computer_audit_writer_failures_are_on_the_health_reply() {
 }
 
 #[tokio::test]
-async fn late_fronting_journal_failures_are_on_the_health_reply() {
-    assert_eq!(
-        health_metrics().await["lateFrontingJournalFailures"],
-        json!(computer_capability::late_fronting_journal_failures())
-    );
+async fn health_does_not_report_late_fronting_journal_failures() {
+    assert!(health_metrics()
+        .await
+        .get("lateFrontingJournalFailures")
+        .is_none());
 }
 
 #[cfg(unix)]

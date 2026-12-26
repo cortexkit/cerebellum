@@ -192,7 +192,10 @@ impl FrontingBracketHost for PressDesk {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: crate::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         self.log.push(if pid == TARGET {
             "front"
         } else {

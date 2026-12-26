@@ -162,7 +162,9 @@ fn record_front(events: Arc<std::sync::Mutex<Vec<&'static str>>>) -> Arc<Picture
                 }),
                 &gate
             ));
-            assert!(hooks.begin_front_attempt(0));
+            assert!(hooks
+                .begin_front_attempt(0, hooks.front_permission().unwrap())
+                .is_some());
             assert!(hooks.target_front_permitted());
             active.store(target.pid, Ordering::Relaxed);
             lifecycle.lock().unwrap().push("front");

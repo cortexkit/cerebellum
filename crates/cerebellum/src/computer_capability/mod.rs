@@ -91,9 +91,6 @@ use cerebellum_core::journal::{
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
-pub(crate) use crate::terminal_arbiter::late_fronting_journal_failures;
-use crate::terminal_arbiter::note_late_fronting_journal_failure;
-
 mod action_effects;
 mod activity;
 mod audit_thread;
@@ -1098,7 +1095,8 @@ where
         enforcement: ResultSchemaEnforcement,
     ) -> Result<Value, CapabilityResultValidationError> {
         element_actions::add_effect_result_line(capability, &mut reply);
-        let reply = cerebellum_computer::audit::FinalFrontingResult::new(reply).into_value();
+        let mut reply = reply;
+        fronting::normalize_fronting_reply(&mut reply);
         match validate_capability_result(capability.capability_id(), &reply) {
             Ok(()) => Ok(reply),
             Err(error) => {
@@ -1241,17 +1239,6 @@ where
                 self.fronting_lock.domain(),
                 std::sync::atomic::Ordering::Release,
             );
-            let audit = Arc::clone(&self.audit);
-            let identity = context.identity.clone();
-            let capability = capability.capability();
-            terminal.set_late_fronting_recorder(Arc::new(move |result| {
-                if audit_thread::queue_late_cleanup(&audit, identity.clone(), capability, result)
-                    .wait_for_completion()
-                    .is_err()
-                {
-                    note_late_fronting_journal_failure();
-                }
-            }));
         }
         let lease =
             self.serializer
@@ -1290,7 +1277,6 @@ where
             return finish(capability.capability(), reply);
         }
         let grant_cancel = context.cancel.clone();
-        let front_identity = context.identity.clone();
         let matched_app = Arc::new(std::sync::Mutex::new(None));
         let preview_call = Arc::new(preview_call::PreviewCall::default());
         // Capability work holds the app-consent wait and eventual platform
@@ -1405,14 +1391,6 @@ where
                             })),
                         )
                         .await;
-                        if let Some(pending) = call_front.unrecorded {
-                            self.journal_unrecorded_front(
-                                front_identity,
-                                capability.capability(),
-                                pending,
-                            )
-                            .await;
-                        }
                         // A reply that returned early, after its one-way
                         // front, reports that front.
                         if let (Some(fronting), Some(object)) =
@@ -1481,33 +1459,6 @@ where
             }
         }
         finish(capability.capability(), reply)
-    }
-
-    /// Journal a foreground front whose action ended before writing a row of
-    /// its own, as a rejected row with outcome `fronted`, through the same
-    /// reject path an element refusal takes. The reply is left as it is: the
-    /// front already happened, and nothing else was done.
-    async fn journal_unrecorded_front(
-        &self,
-        identity: JournalIdentity,
-        capability: ComputerCapability,
-        pending: fronting::PendingFrontRow,
-    ) {
-        let work = quarantine::CallWork::current();
-        let mut audit =
-            audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
-        let _ = tokio::task::spawn_blocking(move || {
-            audit.reject(
-                identity,
-                cerebellum_computer::audit::ComputerPlaneDescriptor::new(
-                    capability,
-                    cerebellum_computer::grounding::ContainmentRung::GlobalNone,
-                    cerebellum_computer::audit::ObservationState::HumanUnobserved,
-                ),
-                fronting::fronted_row_material(&pending),
-            )
-        })
-        .await;
     }
 
     /// Whether the screen is locked now, read fresh from the platform driver.
@@ -1740,12 +1691,7 @@ where
                 return unposted(reply);
             }
         }
-        let front_capability = if replacement.is_some() {
-            ComputerCapability::WriteText
-        } else {
-            capability
-        };
-        let foreground = match self
+        let foreground = self
             .front_for_keyboard(
                 fronting::FrontCall {
                     grant: &grant,
@@ -1755,18 +1701,9 @@ where
                     conversation_key: &identity.conversation_key,
                     input_follows: true,
                 },
-                front_capability,
-                identity.clone(),
+                &identity.witness,
             )
-            .await
-        {
-            Ok(front) => front,
-            Err(requested) => {
-                let mut reply = fronting::foreground_audit_unavailable_reply(requested);
-                admission.decorate(&mut reply);
-                return unposted(reply);
-            }
-        };
+            .await;
         if let Some(mut refusal) =
             foreground.and_then(|front| front.refusal(&management.application_name(&grant)))
         {
@@ -2193,31 +2130,14 @@ where
             let selection = replacement.clone();
             let selection_grant = grant.clone();
             let selection_work = work.clone();
-            let selection_identity = identity.clone();
-            let audit = audit_thread::token(
-                self.audit.clone(),
+            let effects = element_actions::ElementEffects::new(
+                work.clone(),
                 badge_gate.clone(),
-                work.dispatch_deadline(),
+                identity.witness.clone(),
             );
             let selected = tokio::task::spawn_blocking(move || {
                 let _ax = selection_work.bound_ax();
-                let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(
-                    selection_grant.pid,
-                    None,
-                );
-                let mut journal = element_actions::ElementJournal::new(
-                    audit,
-                    selection_identity,
-                    ComputerCapability::WriteText,
-                    &selection_grant,
-                );
-                let result = selection.select(source.as_ref(), &selection_grant, &mut journal);
-                if journal.finish().is_err() {
-                    return Err(synthetic_dispatch_refusal(
-                        &DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
-                    ));
-                }
-                result
+                selection.select(source.as_ref(), &selection_grant, &effects)
             })
             .await;
             match selected {
@@ -2231,8 +2151,6 @@ where
             badge_gate.clone(),
             work.dispatch_deadline(),
         );
-        // The keystrokes' own row, reserved next, records any front.
-        fronting::action_row_started();
         let Some((mut token, request)) =
             audit_thread::reserve_actuation(token, identity.clone(), request, work.clone()).await
         else {
@@ -2550,6 +2468,11 @@ where
             let effect_deadline = element_actions::effect_deadline(capability);
             let mut finished = reply;
             let observe_work = work.clone();
+            let menu_effects = element_actions::ElementEffects::new(
+                work.clone(),
+                work.gate_for(&grant),
+                identity.witness.clone(),
+            );
             (reply, effects) = tokio::task::spawn_blocking(move || {
                 let _ax = observe_work.bound_ax();
                 // Once the call has been answered, its reply is out and this
@@ -2593,7 +2516,7 @@ where
                     &conversation_key,
                     &grant,
                     settle,
-                    sessions.zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref()),
+                    sessions.zoom_expands_menus(&conversation_key, &grant, view.zoom.as_deref()).then_some(&menu_effects),
                     element_actions::PersonWatch::StopWhen(&stopped),
                     None,
                     Some(&mut effects),

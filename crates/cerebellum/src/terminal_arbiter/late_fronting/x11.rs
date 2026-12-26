@@ -1,5 +1,4 @@
 use super::*;
-use cerebellum_computer::platform::linux::input::bracket::LateRestoreStatus;
 
 type WatchKey = ((usize, u32), usize, crate::egress::RequestId, usize);
 static WATCHES: Mutex<BTreeMap<WatchKey, Watch>> = Mutex::new(BTreeMap::new());
@@ -94,35 +93,19 @@ pub(super) fn prepare(
     request: crate::egress::RequestId,
     namespace: usize,
     pending: &PendingRegistration,
-) -> impl FnOnce() -> Option<Value> + Send + 'static {
+) -> impl FnOnce() + Send + 'static {
     let registered = RegisteredWatch::new(target, previous, namespace, request, pending);
     let stop = Arc::clone(&pending.stop);
     // New requests may supersede this watch while it waits. The X11 host
     // orders its final checks with the restore write at the X server.
     drop(lock);
     move || {
-        let result = host.watch_late_x11(
+        let _ = host.watch_late_x11(
             Duration::from_millis(budgets::LATE_ACTIVATION_WATCH_MS),
             &|| stop.load(Ordering::Acquire) != 0,
         );
-        // The recorder can block on persistence. It must not keep the
-        // observer connection alive after the watch ends.
         drop(host);
         drop(registered);
-        result.map(|result| {
-            use LateRestoreStatus::*;
-            let status = match result.status {
-                Restored => "restored",
-                SentWithInputObserved => "sent_with_input_observed",
-                Person => "skipped_person",
-                Coverage => "skipped_coverage",
-                Stale => "skipped_stale",
-                WmRefused => "failed",
-            };
-            json!({"cleanup": "restore", "target_xid": result.target,
-                "previous_xid": result.previous, "restore": status,
-                "person_input_during_fronting": matches!(result.status, Person | SentWithInputObserved)})
-        })
     }
 }
 

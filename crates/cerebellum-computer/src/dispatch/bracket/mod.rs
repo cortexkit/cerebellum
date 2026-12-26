@@ -202,10 +202,30 @@ pub trait FrontingBracketHost {
     fn frontmost_pid(&mut self) -> Option<u32>;
     /// Ask the application `pid` runs to become frontmost. `false` when the
     /// request itself was refused.
-    fn request_front(&mut self, pid: u32) -> bool;
+    fn request_front(&mut self, pid: u32, leave: super::MayAct) -> bool;
     /// Ask to front `pid` only if `permitted` still holds at the native write.
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
-        permitted() && self.request_front(pid)
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<super::MayAct>,
+    ) -> bool {
+        permitted().is_some_and(|leave| self.request_front(pid, leave))
+    }
+    /// Ask for a new target front. Calls using bracket hooks register their
+    /// restore before the native host asks for permission at its write boundary.
+    fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+        self.request_front_while(pid, &mut || {
+            super::may_act(
+                &super::OpenGate,
+                || !stopped(),
+                &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+            )
+            .ok()
+        })
+    }
+    /// Restore the previous application of this bracket, not a new target.
+    fn return_to_previous(&mut self, _previous: u32) -> bool {
+        false
     }
     /// The native request failed and readback still shows the saved window.
     /// A host that cannot prove both facts must keep the activation pending.
@@ -812,7 +832,7 @@ pub(crate) fn run_fronting_bracket_with_predictor<'a, H: FrontingBracketHost>(
         let requested = if plan.target_pid == previous {
             host.borrow_mut().begin_without_switch(previous)
         } else {
-            host.borrow_mut().request_front(plan.target_pid)
+            host.borrow_mut().front_target(plan.target_pid, cancelled)
         };
         let mut front_ok = requested;
         while front_ok {
@@ -1296,8 +1316,14 @@ pub(crate) fn run_fronting_read_with_predictor<'a, H: FrontingBracketHost>(
         fn frontmost_pid(&mut self) -> Option<u32> {
             self.host.frontmost_pid()
         }
-        fn request_front(&mut self, pid: u32) -> bool {
-            self.host.request_front(pid)
+        fn request_front(&mut self, pid: u32, leave: super::MayAct) -> bool {
+            self.host.request_front(pid, leave)
+        }
+        fn front_target(&mut self, pid: u32, stopped: &dyn Fn() -> bool) -> bool {
+            self.host.front_target(pid, stopped)
+        }
+        fn return_to_previous(&mut self, previous: u32) -> bool {
+            self.host.return_to_previous(previous)
         }
         fn begin_without_switch(&mut self, pid: u32) -> bool {
             self.host.begin_without_switch(pid)
@@ -1499,7 +1525,7 @@ fn restore<H: FrontingBracketHost>(
     // A failed request is not given up on at once: the previous application
     // being left behind the target is the failure this exists to prevent, so
     // the whole bound is spent trying before it is reported.
-    let _ = host.borrow_mut().request_front(previous);
+    let _ = host.borrow_mut().return_to_previous(previous);
     let restored = await_front(host, previous, restore_at, bound);
     let now = host.borrow_mut().now_ms();
     report.slowest_restore_ms = report

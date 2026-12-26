@@ -201,15 +201,20 @@ impl<D: Desktop> FrontingBracketHost for WindowsBracketHost<'_, D> {
             None
         }
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        self.request_front_while(pid, &mut || true)
+    fn request_front(&mut self, pid: u32, leave: crate::dispatch::MayAct) -> bool {
+        let mut leave = Some(leave);
+        self.request_front_while(pid, &mut || leave.take())
     }
-    fn request_front_while(&mut self, pid: u32, permitted: &mut dyn FnMut() -> bool) -> bool {
+    fn request_front_while(
+        &mut self,
+        pid: u32,
+        permitted: &mut dyn FnMut() -> Option<crate::dispatch::MayAct>,
+    ) -> bool {
         self.denied = false;
         if pid != self.desk.pid(&self.target)
             || !self.safe_to_start()
-            || !permitted()
             || !self.observer.may_front()
+            || permitted().is_none()
         {
             return false;
         }

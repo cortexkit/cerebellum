@@ -71,8 +71,11 @@ impl FrontingBracketHost for PointerHost {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.base.frontmost_pid()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
-        let result = self.base.request_front(pid);
+    fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
+        let result = self.base.return_to_previous(pid);
         if self.base.0.frontmost() == Some(TARGET) {
             self.base.0.desk.state().topmost_window = Some(WINDOW);
             if self.base.0.state().pointer.input_on_front {

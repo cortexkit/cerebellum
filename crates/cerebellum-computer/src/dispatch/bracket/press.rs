@@ -179,6 +179,12 @@ pub trait FrontingPressHost: FrontingBracketHost {
     /// The front request is about to be made at `front_instant_ms`. `false`
     /// when cleanup already took the obligation, so no front may happen.
     fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool;
+    fn front_press_target(&mut self, pid: u32, at: u64) -> Result<bool, FrontingStop> {
+        if !self.begin_front_attempt(at) {
+            return Err(FrontingStop::CleanupTookObligation);
+        }
+        Ok(self.front_target(pid, &|| false))
+    }
     /// The front request and its wait returned.
     fn front_attempt_returned(&mut self);
     fn front_confirmed(&mut self) {}
@@ -640,11 +646,8 @@ fn front_target<H: FrontingPressHost>(
 
     // 6. The front. The interval is counted from the request.
     let front_instant_ms = host.now_ms();
-    if !host.begin_front_attempt(front_instant_ms) {
-        return Err(FrontingStop::CleanupTookObligation);
-    }
+    let requested = host.front_press_target(plan.target_pid, front_instant_ms)?;
     session.front_instant_ms = Some(front_instant_ms);
-    let requested = host.request_front(plan.target_pid);
     let came_forward =
         requested && wait_for_front(host, plan.target_pid, front_instant_ms, FRONT_WAIT_MS);
     if came_forward {

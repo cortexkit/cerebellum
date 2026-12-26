@@ -1527,6 +1527,11 @@ where
                     }
                 },
                 purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
+                front_effects: Some(super::element_actions::ElementEffects::new(
+                    work.clone(),
+                    work.gate(),
+                    identity.witness.clone(),
+                )),
                 // Takeover pointer fronts restore only through the route
                 // admitted under `takeover_dispatch_review_revision`.
                 restore_fallback: false,

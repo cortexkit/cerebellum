@@ -292,7 +292,7 @@ impl Press {
             CONVERSATION,
             &grant(),
             self.bound,
-            false,
+            None,
             if self.fronted {
                 PersonWatch::Watched(&mut quiet)
             } else {

@@ -1402,7 +1402,10 @@ impl crate::computer::dispatch::FrontingBracketHost for RestoreDecisionHost<'_> 
         self.probe_timing.frontmost_observed(frontmost);
         frontmost
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, _pid: u32, _leave: crate::computer::dispatch::MayAct) -> bool {
+        false
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         let mut check = restore_preparation::NativeWriteCheck {
             deadline: self.write_deadline.as_mut(),
             late_permit: self.late_permit,
@@ -1597,14 +1600,15 @@ pub(crate) use consent_execution_tests::approved_app_cards;
 pub(crate) use late_fronting::take_landings;
 pub(crate) use late_fronting::{
     cancel_late_fronting_all, cancel_late_fronting_request, cancel_late_fronting_route,
-    capture_watch_generation, late_fronting_journal_failures, note_late_fronting_journal_failure,
-    stop_late_fronting_target, WatchGeneration,
+    capture_watch_generation, stop_late_fronting_target, WatchGeneration,
 };
 #[cfg(test)]
 pub(crate) use late_fronting::{
     cancel_late_fronting_target, hold_pending_watch_for_test, hold_watch_for_test,
 };
-type LateFrontingRecorder = Arc<dyn Fn(Value) + Send + Sync>;
+
+#[cfg(any(test, all(windows, feature = "desk-probe")))]
+type LateWatchObserver = Box<dyn FnOnce(crate::computer::dispatch::LateWatchEnd) + Send>;
 
 /// One decision shared by the route task and its workers. A worker retains this
 /// handle when detached, but cannot change a terminal that has already won.
@@ -1625,7 +1629,8 @@ pub struct TerminalArbiter {
     /// computer calls draw badges, so a cancel that finds one here cancelled a
     /// computer call and can hide that agent's badge.
     cursor_agent: std::sync::Mutex<Option<String>>,
-    late_fronting_recorder: std::sync::Mutex<Option<LateFrontingRecorder>>,
+    #[cfg(any(test, all(windows, feature = "desk-probe")))]
+    late_watch_observer: std::sync::Mutex<Option<LateWatchObserver>>,
     pub(crate) fronting_domain: std::sync::atomic::AtomicUsize,
     route_namespace: std::sync::atomic::AtomicUsize,
     host_command: std::sync::atomic::AtomicBool,
@@ -1696,7 +1701,8 @@ impl TerminalArbiter {
             packaged_invocation: std::sync::atomic::AtomicBool::new(false),
             consent_desk: std::sync::Mutex::new(None),
             cursor_agent: std::sync::Mutex::new(None),
-            late_fronting_recorder: std::sync::Mutex::new(None),
+            #[cfg(any(test, all(windows, feature = "desk-probe")))]
+            late_watch_observer: std::sync::Mutex::new(None),
             fronting_domain: std::sync::atomic::AtomicUsize::new(0),
             route_namespace: std::sync::atomic::AtomicUsize::new(0),
             host_command: std::sync::atomic::AtomicBool::new(false),
@@ -1792,21 +1798,24 @@ impl TerminalArbiter {
         result
     }
 
-    pub(crate) fn set_late_fronting_recorder(&self, recorder: LateFrontingRecorder) {
-        *self.late_fronting_recorder.lock().unwrap() = Some(recorder);
+    pub(crate) fn start_late_fronting(&self, restore: Option<&Arc<RestoreCell>>) {
+        self.handoff_late_fronting(restore, None);
     }
 
     #[cfg(test)]
-    pub(crate) fn record_late_fronting_for_test(&self, result: Value) {
-        self.late_fronting_recorder
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()(result);
+    pub(crate) fn observe_late_watch_for_test(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<crate::computer::dispatch::LateWatchEnd> {
+        let (completed, result) = tokio::sync::oneshot::channel();
+        self.observe_late_watch(Box::new(move |observed| {
+            let _ = completed.send(observed);
+        }));
+        result
     }
 
-    pub(crate) fn start_late_fronting(&self, restore: Option<&Arc<RestoreCell>>) {
-        self.handoff_late_fronting(restore, None);
+    #[cfg(any(test, all(windows, feature = "desk-probe")))]
+    pub(crate) fn observe_late_watch(&self, observer: LateWatchObserver) {
+        *self.late_watch_observer.lock().unwrap() = Some(observer);
     }
 
     fn handoff_late_fronting(
@@ -1829,12 +1838,20 @@ impl TerminalArbiter {
             let namespace = self
                 .route_namespace
                 .load(std::sync::atomic::Ordering::Acquire);
-            let recorder = self.late_fronting_recorder.lock().unwrap().clone();
+            #[cfg(any(test, all(windows, feature = "desk-probe")))]
+            let completed = self.late_watch_observer.lock().unwrap().take();
             let weak = Arc::downgrade(&cell);
             let start = move || {
                 if let Some(cell) = weak.upgrade() {
                     late_fronting::handoff(
-                        &cell, request, domain, namespace, cause, recorder, delivery,
+                        &cell,
+                        request,
+                        domain,
+                        namespace,
+                        cause,
+                        delivery,
+                        #[cfg(any(test, all(windows, feature = "desk-probe")))]
+                        completed,
                     );
                 }
             };
@@ -2865,7 +2882,8 @@ fn rebuild_body(frame: Frame, update: impl FnOnce(&mut Value)) -> Frame {
     };
     let mut body = original.clone();
     update(&mut body);
-    let body = cerebellum_computer::audit::FinalFrontingResult::new(body).into_value();
+    let mut body = body;
+    crate::computer_capability::fronting::normalize_fronting_reply(&mut body);
     if body == original {
         return frame;
     }

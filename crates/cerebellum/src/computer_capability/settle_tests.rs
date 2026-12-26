@@ -185,7 +185,7 @@ fn press_reply_with_view(
         CONVERSATION,
         &grant(),
         bound,
-        false,
+        None,
         PersonWatch::NotWatched,
         watch_pressed.then_some(PressedElement {
             element_id: &fleet_id,

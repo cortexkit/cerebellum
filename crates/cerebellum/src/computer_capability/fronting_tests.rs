@@ -399,7 +399,7 @@ async fn a_global_drag_starting_after_guard_zero_waits_until_the_front_finishes(
         () = tokio::task::yield_now() => {}
     }
     assert!(!held.global_send_outstanding());
-    FakeSession(screen.clone()).request_front(4242);
+    screen.front("front", 4242);
     assert_eq!(screen.log(), ["front:4242"]);
     drop(front);
     let ticket = send.await.unwrap();
@@ -489,6 +489,7 @@ struct ScreenState {
     observer: bool,
     comes_forward: bool,
     replacement_during_foreground_resolution: bool,
+    before_granted_front: Option<support::DeskHook>,
     after_granted_front: Option<support::DeskHook>,
     front_delay_ms: Option<u64>,
     pending_front_at: Option<u64>,
@@ -606,6 +607,7 @@ impl Screen {
                 observer: true,
                 comes_forward: true,
                 replacement_during_foreground_resolution: false,
+                before_granted_front: None,
                 after_granted_front: None,
                 front_delay_ms: None,
                 pending_front_at: None,
@@ -862,16 +864,24 @@ impl FrontingSession for FakeSession {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.0.frontmost()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
         self.0.front("front", pid)
     }
-    fn request_granted_front(&mut self, grant: &ProcessGrant) -> bool {
+    fn request_granted_front(
+        &mut self,
+        grant: &ProcessGrant,
+        permitted: &mut dyn FnMut() -> Option<cerebellum_computer::dispatch::MayAct>,
+    ) -> bool {
         let expected = support::grant();
         if self.0.state().replacement_during_foreground_resolution {
             self.0.state().log.push("resolved replacement".into());
             return false;
         }
-        if *grant != expected || !self.0.front("front", grant.pid) {
+        let hook = self.0.state().before_granted_front.take();
+        if let Some(hook) = hook {
+            (hook.0)();
+        }
+        if *grant != expected || permitted().is_none() || !self.0.front("front", grant.pid) {
             return false;
         }
         let hook = self.0.state().after_granted_front.take();
@@ -953,7 +963,10 @@ impl FrontingBracketHost for FakeBracket {
     fn frontmost_pid(&mut self) -> Option<u32> {
         self.0.frontmost()
     }
-    fn request_front(&mut self, pid: u32) -> bool {
+    fn request_front(&mut self, pid: u32, _leave: cerebellum_computer::dispatch::MayAct) -> bool {
+        self.return_to_previous(pid)
+    }
+    fn return_to_previous(&mut self, pid: u32) -> bool {
         let (blocks, cap) = {
             let state = self.0.state();
             let cap = state.target_wait_until.filter(|_| !state.front_ignores_cap);
@@ -1701,6 +1714,7 @@ async fn restore_parts(lock: &FrontingLock) -> ObligationParts {
         mode: FrontingMode::Background,
         purpose: FrontingPurpose::NeedsFront,
         restore_fallback: true,
+        front_effects: None,
     }
 }
 
@@ -2082,10 +2096,6 @@ async fn a_failed_previous_bind_refuses_a_background_chord_before_fronting() {
 
 #[tokio::test]
 async fn a_needs_front_shortcut_accepts_a_150_ms_bracket_but_not_210_ms() {
-    use cerebellum_computer::audit::{
-        ActuationOutcome, FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore,
-        RecordedActuationOutcome,
-    };
     for (interval_ms, target_fronted) in [(150, true), (210, false)] {
         let rig = rig(AppUse::Background, mail_desk()).await;
         rig.read().await;
@@ -2113,26 +2123,6 @@ async fn a_needs_front_shortcut_accepts_a_150_ms_bracket_but_not_210_ms() {
         assert_eq!(rig.screen.log(), ["front:4242", "post", "restore:100"]);
         assert_eq!(rig.screen.state().now, interval_ms);
         assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
-        if interval_ms == 150 {
-            let rows = journal_results(&rig);
-            let actuation = rows
-                .iter()
-                .find(|row| row.get("fronting").is_some() && row["outcome"] == "handler_returned")
-                .unwrap_or_else(|| panic!("no chord actuation row in {rows:?}"));
-            let recorded: RecordedActuationOutcome =
-                serde_json::from_value(actuation.clone()).unwrap();
-            assert_eq!(
-                recorded.outcome,
-                ActuationOutcome::HandlerReturned {
-                    unreadable_subtrees: 0
-                }
-            );
-            let fronting = recorded.fronting.expect("the chord records its front");
-            assert_eq!(fronting.mode, FrontingRecordMode::Background);
-            assert!(fronting.fronted);
-            assert_eq!(fronting.purpose, FrontingRecordPurpose::NeedsFront);
-            assert_eq!(fronting.restore, FrontingRecordRestore::Restored);
-        }
     }
 }
 
@@ -2327,8 +2317,15 @@ impl FrontedDispatchHooks for CleanupFirst {
         }
         registered
     }
-    fn begin_front_attempt(&mut self, front_instant_ms: u64) -> bool {
-        self.0.begin_front_attempt(front_instant_ms)
+    fn front_permission(&self) -> Option<cerebellum_computer::dispatch::MayAct> {
+        self.0.front_permission()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        front_instant_ms: u64,
+        leave: cerebellum_computer::dispatch::MayAct,
+    ) -> Option<cerebellum_computer::dispatch::MayAct> {
+        self.0.begin_front_attempt(front_instant_ms, leave)
     }
     fn front_attempt_returned(&mut self) {
         self.0.front_attempt_returned();
@@ -2368,6 +2365,7 @@ fn only_app_use_needs_front_hooks_opt_into_restore_calibration() {
             mode: FrontingMode::Background,
             purpose,
             restore_fallback,
+            front_effects: None,
         });
         assert_eq!(hooks.uses_needs_front_restore_predictor(), expected);
     }
@@ -2387,6 +2385,7 @@ fn cleanup_before_the_front_leaves_the_worker_unfronted() {
         mode: crate::terminal_arbiter::FrontingMode::Background,
         purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
         restore_fallback: true,
+        front_effects: None,
     });
     let mut cleanup_first = CleanupFirst(hooks.clone());
     let outcome = FakeClock::frozen().run(|| {
@@ -2433,6 +2432,7 @@ fn a_front_refused_while_the_person_is_active_says_so() {
         mode: crate::terminal_arbiter::FrontingMode::Background,
         purpose: crate::terminal_arbiter::FrontingPurpose::NeedsFront,
         restore_fallback: true,
+        front_effects: None,
     });
     let outcome = FakeClock::frozen().run(|| {
         cerebellum_computer::platform::run_hooked_fronted(
@@ -2990,24 +2990,18 @@ async fn a_background_app_grant_image_read_owns_and_restores_a_late_activation()
     assert_eq!(rig.screen.log(), ["front:4242"], "no late capture");
     assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
     assert!(rig.lock.held(), "the pending restore still owns the lock");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    terminal.set_late_fronting_recorder(Arc::new(move |record| {
-        tx.send(record).unwrap();
-    }));
+    let finished = terminal.observe_late_watch_for_test();
     terminal.start_late_fronting(None);
     gate.store(true, std::sync::atomic::Ordering::Release);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(record["restore"], "restored");
-    assert_eq!(record["previous_pid"], PREVIOUS);
-    assert_eq!(record["target_pid"], TARGET);
-    assert_eq!(record["activation_latency_ms"], 800);
+    assert_eq!(record.restore, RestoreStatus::Restored);
+    assert_eq!(record.first_landing_ms, Some(800));
     assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
     assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
     assert!(!rig.lock.held());
-    assert!(rx.try_recv().is_err(), "one cleanup per activation");
 }
 
 #[tokio::test]
@@ -3567,40 +3561,6 @@ async fn two_disabled_buttons(rig: &Rig) -> (String, String) {
     ids
 }
 
-/// The open results of the journal's finalized and rejected rows, in order.
-/// Every entry is decoded with the codec's own entry decoder.
-fn journal_results(rig: &Rig) -> Vec<Value> {
-    let bytes = rig
-        .plane
-        .audit
-        .request(|audit| Ok(audit.journal().export_bytes()))
-        .wait(None)
-        .unwrap();
-    let mut results = Vec::new();
-    for entry in serde_json::Deserializer::from_slice(&bytes).into_iter::<Value>() {
-        let entry = entry.expect("each entry is a JSON object");
-        let entry = cerebellum_computer::audit::ComputerJournalCodec::decode_entry(
-            entry.to_string().as_bytes(),
-        )
-        .expect("the codec decodes every entry");
-        let Some(material) = entry
-            .get("completed_result")
-            .or_else(|| entry.get("rejection_material"))
-        else {
-            continue;
-        };
-        let material: Vec<u8> = serde_json::from_value(material.clone()).unwrap();
-        results.push(serde_json::from_slice(&material).expect("an open JSON result"));
-    }
-    results
-}
-
-/// The `fronting` member of a row, decoded with the journal's record type.
-fn row_fronting(row: &Value) -> cerebellum_computer::audit::FrontingRecord {
-    serde_json::from_value(row["fronting"].clone())
-        .unwrap_or_else(|error| panic!("no fronting record in {row}: {error}"))
-}
-
 /// A batch of two presses on buttons the application disables in the
 /// background brings it forward once, presses both with it in front, and
 /// makes one restore decision after the last press.
@@ -3795,14 +3755,8 @@ async fn rig_again(mode: AppUse) -> Rig {
     rig(mode, mail_desk()).await
 }
 
-/// The rows of a fronted press record how its front ended: the press's
-/// finalized row, and a refusal's rejected row, each carry the fronting the
-/// reply reports, and a still-disabled element is refused once.
 #[tokio::test]
-async fn fronted_press_rows_record_how_the_front_ended() {
-    use cerebellum_computer::audit::{
-        FrontingRecordMode, FrontingRecordPurpose, FrontingRecordRestore,
-    };
+async fn fronted_press_replies_disclose_the_restore_even_when_no_press_was_sent() {
     let rig = rig(AppUse::Background, mail_desk()).await;
     let send = rig.send_id().await;
     rig.desk.state().elements.get_mut(&10).unwrap().enabled = Some(false);
@@ -3815,20 +3769,10 @@ async fn fronted_press_rows_record_how_the_front_ended() {
         )
         .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
-    let rows = journal_results(&rig);
-    let pressed: Vec<_> = rows
-        .iter()
-        .filter(|row| row["outcome"] == "completed")
-        .collect();
-    assert_eq!(pressed.len(), 1, "{rows:?}");
-    let record = row_fronting(pressed[0]);
-    assert_eq!(record.mode, FrontingRecordMode::Background);
-    assert!(record.fronted);
-    assert_eq!(record.purpose, FrontingRecordPurpose::NeedsFront);
-    assert_eq!(record.restore, FrontingRecordRestore::Restored);
-    assert_eq!(record.preview_frames, 0);
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    assert_eq!(rig.desk.state().presses, [10]);
+    assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
 
-    // Still disabled in front: one refusal, written after the restore.
     let rig = rig_again(AppUse::Background).await;
     let send = rig.send_id().await;
     rig.desk.state().elements.get_mut(&10).unwrap().enabled = Some(false);
@@ -3840,36 +3784,19 @@ async fn fronted_press_rows_record_how_the_front_ended() {
         )
         .await;
     assert_eq!(reply["outcome"], "element_disabled", "{reply}");
-    let rows = journal_results(&rig);
-    let refused: Vec<_> = rows
-        .iter()
-        .filter(|row| row["outcome"] == "element_disabled")
-        .collect();
-    assert_eq!(refused.len(), 1, "one refusal, not two: {rows:?}");
-    let record = row_fronting(refused[0]);
-    assert!(record.fronted);
-    assert_eq!(record.restore, FrontingRecordRestore::Restored);
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
+    assert!(rig.desk.state().presses.is_empty());
+    assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
 }
 
-/// A foreground read leaves the app in front and records that in both the
-/// prelude and read summary. A background press that never fronts writes
-/// no `fronting` member.
 #[tokio::test]
-async fn read_and_ordinary_press_rows_record_their_fronting() {
-    use cerebellum_computer::audit::{FrontingRecordPurpose, FrontingRecordRestore};
+async fn read_and_ordinary_press_report_their_fronting() {
     let rig = rig(AppUse::Foreground, mail_desk()).await;
     let reply = rig.read().await;
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
-    let rows = journal_results(&rig);
-    let [prelude, read] = rows.as_slice() else {
-        panic!("expected one prelude and one read: {rows:?}");
-    };
-    assert_eq!(prelude["outcome"], "fronted", "{prelude}");
-    assert!(read.get("element_count").is_some(), "{read}");
-    let record = row_fronting(read);
-    assert!(record.fronted);
-    assert_eq!(record.purpose, FrontingRecordPurpose::ForegroundMode);
-    assert_eq!(record.restore, FrontingRecordRestore::LeftInFront);
+    assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
+    assert_eq!(rig.screen.log(), ["front:4242"]);
 
     let rig = rig_again(AppUse::Background).await;
     let send = rig.send_id().await;
@@ -3877,16 +3804,8 @@ async fn read_and_ordinary_press_rows_record_their_fronting() {
         .call("computer.press_element", json!({"element_id": send}))
         .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
-    let rows = journal_results(&rig);
-    let pressed = rows
-        .iter()
-        .find(|row| row["outcome"] == "completed")
-        .unwrap_or_else(|| panic!("no press row in {rows:?}"));
-    assert!(pressed.get("fronting").is_none(), "{pressed}");
-    assert!(
-        rows.iter().all(|row| row.get("fronting").is_none()),
-        "{rows:?}"
-    );
+    assert!(reply.get("fronting").is_none(), "{reply}");
+    assert!(rig.screen.log().is_empty());
 }
 
 /// In foreground mode even a reply that ended before any front was tried
@@ -3915,254 +3834,62 @@ async fn only_foreground_mode_adds_fronting_to_a_reply_that_never_fronted() {
     }
 }
 
-/// A foreground press records the prelude and the action separately. The
-/// action row still reports how the call used the front of the screen.
 #[tokio::test]
-async fn a_foreground_press_keeps_both_the_prelude_and_action_rows() {
-    use cerebellum_computer::audit::FrontingRecordRestore;
+async fn a_foreground_press_logs_the_front_and_press_separately() {
     let rig = rig(AppUse::Background, mail_desk()).await;
     let send = rig.send_id().await;
-    let rig = rig.with_mode(AppUse::Foreground);
+    let log = ActivityLog::in_memory();
+    let mut rig = rig.with_mode(AppUse::Foreground);
+    Arc::get_mut(&mut rig.plane).unwrap().activity = log.clone();
     let reply = rig
         .call("computer.press_element", json!({"element_id": send}))
         .await;
     assert_eq!(reply["outcome"], "completed", "{reply}");
     assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
-    let rows = journal_results(&rig);
-    let fronted: Vec<_> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row["outcome"] == "fronted")
+    assert_eq!(rig.screen.log(), ["front:4242"]);
+    assert_eq!(rig.desk.state().presses, [10]);
+    assert!(log.flush(crate::test_support::HANG_GUARD));
+    let lines = log.lines();
+    let entries: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(fronted.len(), 1, "{rows:?}");
-    let (index, pressed) = rows
-        .iter()
-        .enumerate()
-        .find(|(_, row)| row["outcome"] == "completed")
-        .unwrap_or_else(|| panic!("no press row in {rows:?}"));
-    assert!(fronted[0].0 < index, "{rows:?}");
-    assert_eq!(
-        row_fronting(fronted[0].1).restore,
-        FrontingRecordRestore::LeftInFront
-    );
-    assert_eq!(
-        row_fronting(pressed).restore,
-        FrontingRecordRestore::LeftInFront
-    );
-}
-
-#[tokio::test]
-async fn restarting_during_a_granted_foreground_front_preserves_an_unknown_outcome() {
-    use crate::test_support::HANG_GUARD;
-    use cerebellum_computer::audit::{AuditWriter, ComputerTerminalKind};
-    use cerebellum_core::journal::{InMemoryJournalStorage, JournalStorage};
-
-    let cases = [
-        ("read_state", ComputerCapability::ReadState, false),
-        ("write_text", ComputerCapability::WriteText, false),
-        ("press_element", ComputerCapability::PressElement, false),
-        // Native Linux temporarily fronts for keys and then restores the previous
-        // app. Windows does not grant permission to bring the app forward here.
-        #[cfg(target_os = "macos")]
-        ("type", ComputerCapability::Type, false),
-        #[cfg(target_os = "macos")]
-        ("keys", ComputerCapability::Keys, false),
-        #[cfg(target_os = "macos")]
-        ("write_text", ComputerCapability::WriteText, true),
-    ];
-    let mut missing = Vec::new();
-    for (action, capability, web) in cases {
-        let desk = if matches!(action, "write_text" | "type" | "keys") {
-            support::focused_text_desk()
-        } else {
-            mail_desk()
-        };
-        if action == "write_text" {
-            let mut state = desk.state();
-            let field = state.roots[0].children.remove(0).titled("Composer");
-            state.roots[0].children = vec![if web {
-                RawElement::fixture(90, "AXWebArea").with_children(vec![field])
-            } else {
-                field
-            }];
-        }
-        let mut rig = rig(AppUse::Background, desk).await;
-        let storage = InMemoryJournalStorage::new();
-        Arc::get_mut(&mut rig.plane).unwrap().audit =
-            AuditWriter::start(support::audit_with_storage(storage.clone()));
-        let args = match action {
-            "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
-            "press_element" => json!({"element_id": rig.send_id().await}),
-            "type" | "keys" => {
-                rig.read().await;
-                if action == "type" {
-                    json!({"target": support::TARGET_BUNDLE_ID, "text": "hi"})
-                } else {
-                    json!({"target": support::TARGET_BUNDLE_ID, "keys": ["escape"]})
-                }
-            }
-            "write_text" => {
-                let shown = rig.read().await;
-                let id = shown["state_text"]
-                    .as_str()
-                    .unwrap()
-                    .lines()
-                    .find(|line| line.contains("Composer"))
-                    .unwrap()
-                    .split_whitespace()
-                    .next()
-                    .unwrap();
-                json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
-            }
-            _ => unreachable!(),
-        };
-        let sequence = rig.plane.journal_entry_count().await;
-        let rig = rig.with_mode(AppUse::Foreground);
-        let (ready, recovered) = std::sync::mpsc::channel();
-        rig.screen.state().after_granted_front = Some(support::DeskHook(Arc::new(move || {
-            let snapshot = InMemoryJournalStorage::from_snapshot(storage.load().unwrap());
-            let mut reopened = support::audit_with_storage(snapshot);
-            reopened.startup_reconcile(11).unwrap();
-            ready
-                .send(
-                    reopened
-                        .read_computer_audit_record(sequence)
-                        .ok()
-                        .map(|entry| (entry.descriptor.capability, entry.terminal_kind)),
-                )
-                .unwrap();
-        })));
-        let reply = rig.call(&format!("computer.{action}"), args).await;
-        let log = rig.screen.log();
-        assert_eq!(
-            log.first().map(String::as_str),
-            Some("front:4242"),
-            "{action} web={web}: {reply}; {log:?}"
-        );
-        if web {
-            assert!(
-                reply["remedy"]
-                    .as_str()
-                    .is_some_and(|remedy| remedy.contains("whole selection can be verified")),
-                "web replacement did not reach the keyboard path: {reply}"
-            );
-        }
-        let row = recovered.recv_timeout(HANG_GUARD).unwrap();
-        if row
-            != Some((
-                capability,
-                Some(ComputerTerminalKind::DispatchOutcomeUnknown),
-            ))
-        {
-            missing.push((action, web, row));
-        }
+    assert_eq!(entries.len(), 4, "{lines}");
+    for (begin, end) in [(0, 2), (1, 3)] {
+        assert_eq!(entries[begin]["do"], "begin", "{lines}");
+        assert_eq!(entries[end]["do"], "end", "{lines}");
+        assert_eq!(entries[begin]["id"], entries[end]["id"], "{lines}");
+        assert_eq!(entries[end]["how"], "completed", "{lines}");
     }
-    assert!(
-        missing.is_empty(),
-        "foreground requests without the expected recovery row (action, web, row): {missing:?}"
-    );
+    assert_eq!(entries[2]["with"]["fronting"], "foreground_mode", "{lines}");
+    assert_eq!(entries[3]["with"]["element"], "AXButton", "{lines}");
 }
 
 #[tokio::test]
-async fn foreground_prelude_refusal_never_sends_a_front() {
-    use crate::test_support::HANG_GUARD;
-    use cerebellum_computer::audit::ComputerAuditError;
-    use cerebellum_core::journal::JournalError;
-
-    let mut unexpected_fronts = Vec::new();
-    let mut missing_evidence = Vec::new();
-    for action in ["read_state", "write_text", "press_element"] {
-        for writer_failed in [true, false] {
-            let desk = if action == "write_text" {
-                support::focused_text_desk()
-            } else {
-                mail_desk()
-            };
-            let rig = rig(AppUse::Background, desk).await;
-            let args = match action {
-                "read_state" => json!({"target": support::TARGET_BUNDLE_ID}),
-                "press_element" => json!({"element_id": rig.send_id().await}),
-                "write_text" => {
-                    let shown = rig.read().await;
-                    let id = shown["state_text"]
-                        .as_str()
-                        .unwrap()
-                        .lines()
-                        .nth(2)
-                        .unwrap()
-                        .split_whitespace()
-                        .next()
-                        .unwrap();
-                    json!({"element_id": id, "text": "hi", "write_mode": "replace_value"})
-                }
-                _ => unreachable!(),
-            };
-            let rig = rig.with_mode(AppUse::Foreground);
-            let audit = &rig.plane.audit;
-            let stalled = if writer_failed {
-                let failed = audit
-                    .transaction::<()>(None, |_| Err(JournalError::StorageUnavailable.into()))
-                    .receive()
-                    .await;
-                assert!(matches!(
-                    failed,
-                    Err(ComputerAuditError::Journal(
-                        JournalError::StorageUnavailable
-                    ))
-                ));
-                None
-            } else {
-                // The blocked job and the 127 jobs behind it take all slots.
-                let (enter, entered) = tokio::sync::oneshot::channel();
-                let (resume, paused) = std::sync::mpsc::channel::<()>();
-                let blocked = audit.request(move |_| {
-                    enter.send(()).unwrap();
-                    let _ = paused.recv_timeout(HANG_GUARD);
-                    Ok(())
-                });
-                tokio::time::timeout(HANG_GUARD, entered)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let queued: Vec<_> = (0..127).map(|_| audit.request(|_| Ok(()))).collect();
-                assert!(matches!(
-                    audit.request(|_| Ok(())).receive().await,
-                    Err(ComputerAuditError::BindingUnavailable)
-                ));
-                Some((resume, blocked, queued))
-            };
-            let reply = rig.call(&format!("computer.{action}"), args).await;
-            let log = rig.screen.log();
-            if !log.is_empty() {
-                unexpected_fronts.push((action, writer_failed, log));
-            }
-            if reply["outcome"] != "audit_unavailable" || reply["detail"]["dispatched"] != false {
-                missing_evidence.push((action, writer_failed, reply));
-            }
-            if let Some((resume, blocked, queued)) = stalled {
-                resume.send(()).unwrap();
-                blocked.receive().await.unwrap();
-                for reply in queued {
-                    reply.receive().await.unwrap();
-                }
-            }
-        }
-    }
-    assert!(
-        unexpected_fronts.is_empty(),
-        "fronts sent without audit admission: {unexpected_fronts:?}"
-    );
-    assert!(
-        missing_evidence.is_empty(),
-        "expected audit_unavailable with dispatched:false: {missing_evidence:?}"
-    );
+async fn a_stop_during_native_preparation_prevents_the_foreground_request() {
+    let rig = rig(AppUse::Background, mail_desk()).await;
+    let send = rig.send_id().await;
+    let rig = rig.with_mode(AppUse::Foreground);
+    let terminal = under_terminal();
+    let stop = terminal.clone();
+    rig.screen.state().before_granted_front = Some(support::DeskHook(Arc::new(move || {
+        stop.stop(crate::terminal_arbiter::TerminalCause::Cancelled);
+    })));
+    let reply = rig
+        .call_under(
+            &terminal,
+            "computer.press_element",
+            json!({"element_id": send}),
+        )
+        .await;
+    assert_ne!(reply["outcome"], "completed", "{reply}");
+    assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
+    assert!(rig.screen.log().is_empty(), "{:?}", rig.screen.log());
+    assert!(rig.desk.state().presses.is_empty());
+    assert!(!terminal.witness.committed());
 }
-
 #[tokio::test]
-async fn served_keyboard_audit_refusals_keep_focus_dispatch_separate_from_posts() {
-    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
-
-    let mut missing = Vec::new();
+async fn served_keyboard_stop_does_not_confuse_a_front_with_a_post() {
     for (action, args) in [
         (
             "computer.type",
@@ -4174,29 +3901,27 @@ async fn served_keyboard_audit_refusals_keep_focus_dispatch_separate_from_posts(
         ),
     ] {
         for front_sent in [false, true] {
-            let mut rig = rig(AppUse::Background, support::focused_text_desk()).await;
-            let shutdown = Arc::new(AuditShutdown::default());
-            Arc::get_mut(&mut rig.plane).unwrap().audit =
-                AuditWriter::with_shutdown(support::audit(), shutdown.clone());
+            let rig = rig(AppUse::Background, support::focused_text_desk()).await;
             rig.read().await;
             let rig = rig.with_mode(AppUse::Foreground);
             let previous = rig.screen.frontmost();
-            // End the isolated writer's waits either before focus admission or
-            // after the fake front lands but before its final acknowledgement.
+            let terminal = under_terminal();
+            let stop = terminal.clone();
+            let hook = support::DeskHook(Arc::new(move || {
+                stop.stop(crate::terminal_arbiter::TerminalCause::Cancelled);
+            }));
             if front_sent {
-                rig.screen.state().after_granted_front =
-                    Some(support::DeskHook(Arc::new(move || shutdown.stop_waiting())));
+                rig.screen.state().after_granted_front = Some(hook);
             } else {
-                shutdown.stop_waiting();
+                rig.screen.state().before_granted_front = Some(hook);
             }
-
-            let reply = rig.call(action, args.clone()).await;
-            assert_eq!(reply["outcome"], "audit_unavailable", "{action}: {reply}");
+            let reply = rig.call_under(&terminal, action, args.clone()).await;
+            assert_ne!(reply["outcome"], "completed", "{action}: {reply}");
+            assert_eq!(reply["posts_returned"], 0, "{action}: {reply}");
             assert_eq!(
-                reply["effect_status"], "not_dispatched",
+                reply["fronting"]["fronted"], front_sent,
                 "{action}: {reply}"
             );
-            assert_eq!(reply["posts_returned"], 0, "{action}: {reply}");
             if front_sent {
                 assert_eq!(rig.screen.log(), ["front:4242"], "{action}: {reply}");
                 assert_ne!(rig.screen.frontmost(), previous, "{action}: {reply}");
@@ -4204,19 +3929,11 @@ async fn served_keyboard_audit_refusals_keep_focus_dispatch_separate_from_posts(
                 assert!(rig.screen.log().is_empty(), "{action}: {reply}");
                 assert_eq!(rig.screen.frontmost(), previous, "{action}: {reply}");
             }
-            if reply["detail"]["dispatched"] != front_sent {
-                missing.push((action, front_sent, reply["detail"].clone()));
-            }
         }
     }
-    assert!(
-        missing.is_empty(),
-        "missing focus dispatch evidence: {missing:?}"
-    );
 }
-
 #[tokio::test]
-async fn foreground_prelude_records_a_sent_but_unlanded_front_as_unknown() {
+async fn a_sent_but_unlanded_front_does_not_report_completion() {
     let rig = rig(AppUse::Foreground, mail_desk()).await;
     let previous = rig.screen.frontmost();
     // The fake acknowledges the request but leaves the previous app active.
@@ -4229,16 +3946,10 @@ async fn foreground_prelude_records_a_sent_but_unlanded_front_as_unknown() {
         reply["fronting"]["not_fronted_reason"], "front_failed",
         "{reply}"
     );
-    let rows = journal_results(&rig);
-    assert_eq!(rows[0]["outcome"], "dispatch_outcome_unknown", "{rows:?}");
-    assert_eq!(rows[0]["detail"]["dispatched"], true, "{rows:?}");
 }
 
-/// A foreground front followed by an early refusal still leaves exactly one
-/// journal entry with outcome `fronted`, even without a row for the keystrokes.
 #[tokio::test]
-async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
-    use cerebellum_computer::audit::FrontingRecordRestore;
+async fn a_front_then_an_early_refusal_still_reports_the_front() {
     // Read in background mode, which fronts nothing, so the keystrokes have
     // something the conversation was shown to check the person against.
     let rig = rig(AppUse::Background, mail_desk()).await;
@@ -4248,7 +3959,6 @@ async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
     // element they would go to cannot be read. Unreadable from the start, it
     // would end the call on Windows before anything is fronted.
     rig.screen.state().focus_on_front = Some((1, support::DeskFocus::Unreadable));
-    let before = journal_results(&rig).len();
     let reply = rig
         .call(
             "computer.type",
@@ -4256,60 +3966,9 @@ async fn a_front_then_an_early_refusal_writes_its_own_fronted_row() {
         )
         .await;
     assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
-    assert_ne!(reply["outcome"], "delivery_unconfirmed", "{reply}");
+    assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "left_in_front", "{reply}");
     assert_eq!(rig.screen.log(), ["front:4242"]);
-    let rows = journal_results(&rig);
-    let fronted: Vec<_> = rows[before..]
-        .iter()
-        .filter(|row| row["outcome"] == "fronted")
-        .collect();
-    assert_eq!(fronted.len(), 1, "{rows:?}");
-    let record = row_fronting(fronted[0]);
-    assert!(record.fronted);
-    assert_eq!(record.restore, FrontingRecordRestore::LeftInFront);
-    assert_eq!(
-        fronted[0]["grant_identity"]["bundle_identity"],
-        support::TARGET_BUNDLE_ID
-    );
-}
-
-/// A background Command chord's actuation row records its temporary front,
-/// and it still decodes with the row type as it was before the record
-/// existed.
-#[tokio::test]
-async fn a_chord_row_records_its_front_and_decodes_with_the_older_type() {
-    use cerebellum_computer::audit::{
-        ActuationOutcome, FrontingRecordPurpose, FrontingRecordRestore, RecordedActuationOutcome,
-    };
-    /// `RecordedActuationOutcome` as it was before it gained `fronting`.
-    #[derive(serde::Deserialize)]
-    struct BeforeFronting {
-        #[serde(flatten)]
-        outcome: ActuationOutcome,
-        #[serde(flatten, default)]
-        #[allow(dead_code)]
-        routes: cerebellum_computer::platform::input_route::InputRouteEvidence,
-    }
-    let rig = rig(AppUse::Background, mail_desk()).await;
-    rig.read().await;
-    let reply = rig
-        .call_under(&under_terminal(), "computer.keys", command_chord())
-        .await;
-    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
-    let rows = journal_results(&rig);
-    let actuation = rows
-        .iter()
-        .find(|row| row.get("fronting").is_some() && row["outcome"] == "handler_returned")
-        .unwrap_or_else(|| panic!("no actuation row with fronting in {rows:?}"));
-    let recorded: RecordedActuationOutcome = serde_json::from_value(actuation.clone()).unwrap();
-    let record = recorded
-        .fronting
-        .expect("the chord's row records its front");
-    assert!(record.fronted);
-    assert_eq!(record.purpose, FrontingRecordPurpose::NeedsFront);
-    assert_eq!(record.restore, FrontingRecordRestore::Restored);
-    let older: BeforeFronting = serde_json::from_value(actuation.clone()).unwrap();
-    assert_eq!(older.outcome, recorded.outcome);
 }
 
 /// The person types into the target while a fronted press settles, moving
@@ -4590,7 +4249,7 @@ mod settle_read_budget {
             CONVERSATION,
             &grant(),
             Duration::from_millis(200),
-            false,
+            None,
             PersonWatch::NotWatched,
             None,
             None,
@@ -4624,7 +4283,7 @@ mod settle_read_budget {
             CONVERSATION,
             &grant(),
             window,
-            false,
+            None,
             PersonWatch::Watched(&mut || false),
             None,
             None,
@@ -4674,10 +4333,7 @@ async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts()
         assert_eq!(reply["fronting"]["fronted"], false);
         assert_eq!(reply["fronting"]["restore"], "failed");
         assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        terminal.set_late_fronting_recorder(Arc::new(move |record| {
-            tx.send(record).unwrap();
-        }));
+        let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
         {
             let mut state = rig.screen.state();
@@ -4689,24 +4345,22 @@ async fn a_pending_chord_landing_after_its_reply_only_restores_and_never_posts()
             }
         }
         gate.store(true, std::sync::atomic::Ordering::Release);
-        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
             .await
             .unwrap()
             .unwrap();
         if evidence == "quiet" {
-            assert_eq!(record["restore"], "restored");
-            assert_eq!(record["activation_latency_ms"], 800);
+            assert_eq!(record.restore, RestoreStatus::Restored);
+            assert_eq!(record.first_landing_ms, Some(800));
             assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
             assert_eq!(rig.screen.log(), ["front:4242", "restore:100"]);
         } else {
-            // A lost observer is recorded apart from person input.
-            let word = if evidence == "input" {
-                "skipped_person"
-            } else {
-                "skipped_coverage"
-            };
-            assert_eq!(record["restore"], word, "{evidence}");
-            assert_eq!(record["person_input_during_fronting"], evidence == "input");
+            assert_eq!(record.coverage_lost, evidence == "unreadable");
+            assert!(matches!(
+                record.restore,
+                RestoreStatus::SkippedPerson { .. }
+            ));
+            assert_eq!(record.person_input, evidence == "input");
             assert_eq!(rig.screen.log(), ["front:4242"]);
         }
         assert!(!rig.screen.log().iter().any(|event| event == "post"));
@@ -4739,27 +4393,21 @@ async fn late_fronting_route_close_restores_only_with_quiet_known_input_coverage
         }
         rig.desk.state().frontmost = Some(TARGET);
         terminal.stop(crate::terminal_arbiter::TerminalCause::RouteClosed);
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        terminal.set_late_fronting_recorder(Arc::new(move |record| {
-            tx.send(record).unwrap();
-        }));
+        let finished = terminal.observe_late_watch_for_test();
         terminal.start_late_fronting(None);
-        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+        let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
             .await
             .unwrap()
             .unwrap();
         if evidence == "quiet" {
-            assert_eq!(record["restore"], "restored");
+            assert_eq!(record.restore, RestoreStatus::Restored);
             assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
         } else {
-            // Person input and a lost observer both leave focus alone, and
-            // the record says which.
-            let word = if evidence == "input" {
-                "skipped_person"
-            } else {
-                "skipped_coverage"
-            };
-            assert_eq!(record["restore"], word, "{evidence}");
+            assert_eq!(record.coverage_lost, evidence == "unreadable");
+            assert!(matches!(
+                record.restore,
+                RestoreStatus::SkippedPerson { .. }
+            ));
             assert_eq!(rig.screen.frontmost(), Some(TARGET));
         }
         assert!(!rig.screen.log().iter().any(|event| event == "post"));
@@ -4776,20 +4424,17 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
         .call_under(&terminal, "computer.keys", command_chord())
         .await;
     assert_eq!(reply["fronting"]["restore"], "failed");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    terminal.set_late_fronting_recorder(Arc::new(move |record| {
-        tx.send(record).unwrap();
-    }));
+    let finished = terminal.observe_late_watch_for_test();
     assert!(crate::terminal_arbiter::cancel_late_fronting_target(
         rig.lock.domain(),
         TARGET
     ));
     terminal.start_late_fronting(None);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(record["restore"], "failed");
+    assert!(matches!(record.restore, RestoreStatus::Failed { .. }));
     assert_eq!(rig.screen.log(), ["front:4242"]);
     assert_eq!(
         rig.screen.state().now,
@@ -4799,11 +4444,11 @@ async fn a_new_app_call_before_watcher_start_still_ends_the_pending_watch() {
 
 /// Serve a needs-front chord whose front lands just after its bound,
 /// then run the late watch the route starts after
-/// the reply, and return the reply and the watch's audit record.
+/// the reply, and return the reply and the observed restore.
 async fn chord_landing_after_its_bound(
     rig: &Rig,
     configure: impl FnOnce(&mut ScreenState),
-) -> (Value, Value) {
+) -> (Value, cerebellum_computer::dispatch::LateWatchEnd) {
     rig.read().await;
     {
         let mut state = rig.screen.state();
@@ -4814,12 +4459,9 @@ async fn chord_landing_after_its_bound(
     let reply = rig
         .call_under(&terminal, "computer.keys", command_chord())
         .await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    terminal.set_late_fronting_recorder(Arc::new(move |record| {
-        tx.send(record).unwrap();
-    }));
+    let finished = terminal.observe_late_watch_for_test();
     terminal.start_late_fronting(None);
-    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+    let record = tokio::time::timeout(crate::test_support::HANG_GUARD, finished)
         .await
         .expect("a late watch follows a landing the call never confirmed")
         .unwrap();
@@ -4841,12 +4483,12 @@ async fn a_late_landing_over_an_app_that_ignores_the_first_route_is_put_back() {
     assert_eq!(
         rig.screen.frontmost(),
         Some(PREVIOUS),
-        "the person's app is back: {reply} {record} {:?}",
+        "the person's app is back: {reply} {record:?} {:?}",
         rig.screen.log()
     );
     assert_eq!(reply["fronting"]["fronted"], false, "{reply}");
-    assert_eq!(record["restore"], "restored", "{record}");
-    assert_eq!(record["person_input_during_fronting"], false);
+    assert_eq!(record.restore, RestoreStatus::Restored, "{record:?}");
+    assert_eq!(record.person_input, false);
     assert!(rig.screen.log().iter().any(|event| event == "fallback:100"));
     assert!(!rig.screen.log().iter().any(|event| event == "post"));
 }
@@ -4865,10 +4507,10 @@ async fn a_landing_restored_in_the_call_that_lands_again_is_put_back_again() {
     assert_eq!(
         rig.screen.frontmost(),
         Some(PREVIOUS),
-        "the second landing was put back: {record} {:?}",
+        "the second landing was put back: {record:?} {:?}",
         rig.screen.log()
     );
-    assert_eq!(record["restore"], "restored", "{record}");
+    assert_eq!(record.restore, RestoreStatus::Restored, "{record:?}");
     assert_eq!(
         rig.screen
             .log()
@@ -4878,59 +4520,4 @@ async fn a_landing_restored_in_the_call_that_lands_again_is_put_back_again() {
         2
     );
     assert!(!rig.screen.log().iter().any(|event| event == "post"));
-}
-
-#[tokio::test]
-async fn failed_late_fronting_journal_writes_increment_the_quiet_health_counter() {
-    for fault in [
-        "advance_allocator",
-        "commit_dispatch",
-        "commit_finalization",
-    ] {
-        let rig = rig_admitting(
-            AppUse::Background,
-            mail_desk(),
-            support::granted_management().await,
-            false,
-            true,
-        );
-        let carrier = support::ScriptedCarrier::answering(&["computer_30m"]);
-        rig.management
-            .computer_grants()
-            .require(
-                &crate::computer_grants::GrantNeed::Takeover,
-                &support::relayed(&carrier),
-                &crate::CancelHandle::pending(),
-            )
-            .await
-            .unwrap();
-        rig.read().await;
-        let terminal = under_terminal();
-        let reply = rig
-            .call_under(&terminal, "computer.keys", command_chord())
-            .await;
-        assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
-        let before = super::late_fronting_journal_failures();
-        rig.plane
-            .audit
-            .request(move |audit| {
-                audit.journal_mut().arm_fault(fault, 1);
-                Ok(())
-            })
-            .receive()
-            .await
-            .unwrap();
-        // The production recorder runs on a native thread, not the async executor.
-        tokio::task::spawn_blocking(move || {
-            terminal
-                .record_late_fronting_for_test(json!({"cleanup":"restore", "restore":"restored"}));
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            super::late_fronting_journal_failures(),
-            before + 1,
-            "fault {fault} was not counted"
-        );
-    }
 }

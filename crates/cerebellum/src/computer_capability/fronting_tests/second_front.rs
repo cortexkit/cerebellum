@@ -32,7 +32,9 @@ async fn measured(
         Box::new(FakeRestore(screen.clone())),
         &gate
     ));
-    assert!(hooks.begin_front_attempt(0));
+    assert!(hooks
+        .begin_front_attempt(0, hooks.front_permission().unwrap())
+        .is_some());
     screen.front("front", TARGET);
     if confirmed {
         hooks.front_confirmed();
@@ -65,7 +67,9 @@ async fn a_second_front_gets_a_new_obligation_and_the_lock_again() {
         hooks.peek().decided.is_none(),
         "the first decision is not this front's"
     );
-    assert!(hooks.begin_front_attempt(1));
+    assert!(hooks
+        .begin_front_attempt(1, hooks.front_permission().unwrap())
+        .is_some());
     screen.front("front", TARGET);
     hooks.front_confirmed();
     hooks.front_attempt_returned();
