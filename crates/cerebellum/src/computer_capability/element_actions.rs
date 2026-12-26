@@ -3263,7 +3263,7 @@ where
                            Nothing was sent. Call read_state again after the hardware observer \
                            recovers to establish a new covered interval. Check hardwareInputObserver \
                            in module health; if Input Monitoring is unavailable, restore access \
-                           and restart the module before reading again.",
+                           and restart Browser and Computer Use with `ck module restart cerebellum` before reading again.",
             })),
         }
     }

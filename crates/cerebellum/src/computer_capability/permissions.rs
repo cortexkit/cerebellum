@@ -311,7 +311,7 @@ fn render_missing(service: PermissionService, state: PermissionLiveness) -> Valu
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
-        "restart cerebellum to use the permission already granted to ck-cerebellum".to_string()
+        "Restart Browser and Computer Use with `ck module restart cerebellum` to use the permission that it already has.".to_string()
     } else {
         missing_permission_remedy(service, _label)
     };
@@ -393,9 +393,9 @@ pub(super) fn running_accessibility_regrant_remedy() -> String {
 }
 
 /// What to do on Windows when a permission or an accessibility read is refused.
-const WINDOWS_PERMISSION_REMEDY: &str = "On Windows, run cerebellum and the target app without \
-     administrator privileges in the same interactive desktop session, then restart cerebellum; \
-     if the permission is still unavailable, report it";
+const WINDOWS_PERMISSION_REMEDY: &str = "On Windows, run Browser and Computer Use and the app without administrator rights in the same \
+     desktop session, then restart Browser and Computer Use with `ck module restart cerebellum`. If the app still can't \
+     be used, tell the person";
 
 #[cfg(target_os = "windows")]
 fn missing_permission_remedy(_service: PermissionService, _label: &str) -> String {
@@ -410,12 +410,12 @@ fn missing_permission_remedy(_service: PermissionService, label: &str) -> String
     if refreshable(_service) {
         return format!(
             "On macOS, grant {label} to {name} in System Settings > Privacy & Security, \
-             then retry; restart cerebellum if the permission is still unavailable"
+             then retry; if the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`"
         );
     }
     format!(
         "On macOS, grant {label} to {name} in System Settings > Privacy & Security, then \
-         restart cerebellum; permission readings are taken only at startup"
+         restart Browser and Computer Use with `ck module restart cerebellum`; permission readings are taken only at startup"
     )
 }
 

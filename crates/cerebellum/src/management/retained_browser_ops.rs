@@ -53,7 +53,7 @@ async fn revoke(
 ) -> Value {
     if let Some(error) = store.store_error() {
         let remedy = store.pending_recovery_remedy().unwrap_or(
-            "repair or remove the standing browser grant store file, then restart the module",
+            "The file with the saved website permissions can't be read. Tell the person to repair or remove it, then to restart Browser and Computer Use with `ck module restart cerebellum`.",
         );
         return json!({"outcome":"store_unavailable","revoked":0,"reason":reason(&error),"remedy":remedy});
     }

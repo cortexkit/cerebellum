@@ -175,7 +175,7 @@ impl ComputerGrants {
             Err(_) => {
                 let remedy = store
                     .pending_recovery_remedy()
-                    .unwrap_or("repair or remove the grant store file, then restart the module");
+                    .unwrap_or("The file with the saved permissions can't be read. Tell the person to repair or remove it, then to restart Browser and Computer Use with `ck module restart cerebellum`.");
                 return serde_json::json!({"outcome":"store_unavailable","reason":"grant_store_unreadable","remedy":remedy});
             }
         };

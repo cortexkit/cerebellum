@@ -827,7 +827,7 @@ impl StandingBrowserGrants {
                     "outcome": "store_unavailable",
                     "revoked": 0,
                     "reason": error.reason_code(),
-                    "remedy": "repair or remove the standing browser grant store file, then restart the module",
+                    "remedy": "The file with the saved website permissions can't be read. Tell the person to repair or remove it, then to restart Browser and Computer Use with `ck module restart cerebellum`.",
                 })
             }
         };

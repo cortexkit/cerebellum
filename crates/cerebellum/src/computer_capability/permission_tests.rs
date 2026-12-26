@@ -451,11 +451,11 @@ mod wire {
                 #[cfg(not(target_os = "macos"))]
                 assert_eq!(
                     remedy,
-                    "restart cerebellum to use the permission already granted to ck-cerebellum"
+                    "Restart Browser and Computer Use with `ck module restart cerebellum` to use the permission that it already has."
                 );
             } else {
                 #[cfg(target_os = "windows")]
-                assert_eq!(remedy, "On Windows, run cerebellum and the target app without administrator privileges in the same interactive desktop session, then restart cerebellum; if the permission is still unavailable, report it");
+                assert_eq!(remedy, "On Windows, run Browser and Computer Use and the app without administrator rights in the same desktop session, then restart Browser and Computer Use with `ck module restart cerebellum`. If the app still can't be used, tell the person");
                 #[cfg(target_os = "macos")]
                 {
                     let label = match permission {
@@ -468,9 +468,9 @@ mod wire {
                         _ => panic!("unknown permission {permission}"),
                     };
                     let next_step = if permission == "screen_recording" {
-                        "restart cerebellum; permission readings are taken only at startup"
+                        "restart Browser and Computer Use with `ck module restart cerebellum`; permission readings are taken only at startup"
                     } else {
-                        "retry; restart cerebellum if the permission is still unavailable"
+                        "retry; if the permission is still unavailable, restart Browser and Computer Use with `ck module restart cerebellum`"
                     };
                     assert_eq!(remedy, format!("On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then {next_step}"));
                 }
@@ -883,9 +883,9 @@ mod accessibility_pane {
     fn the_windows_regrant_remedy_is_the_windows_permission_remedy() {
         assert_eq!(
             accessibility_regrant_remedy("windows", None),
-            "On Windows, run cerebellum and the target app without administrator privileges in \
-             the same interactive desktop session, then restart cerebellum; if the permission is \
-             still unavailable, report it"
+            "On Windows, run Browser and Computer Use and the app without administrator rights in \
+             the same desktop session, then restart Browser and Computer Use with \
+             `ck module restart cerebellum`. If the app still can't be used, tell the person"
         );
     }
 
