@@ -79,7 +79,6 @@ async fn windows_browser_headful_present_and_resume_use_verified_foreground() {
         .lock()
         .unwrap()
         .contains(&"browser taskbar flash requested");
-    println!("present on {arch}: {}", presented["outcome"]);
     if arch == "X64" || presented["outcome"] == "presented" {
         assert_eq!(presented["outcome"], "presented", "{presented}");
         assert!(is_browser_foreground(generation));
