@@ -509,11 +509,14 @@ plan; they are not new caller commands and do not extend that deadline.
 - `Extension.typeClearState` (frame-scoped empty-field check, requires contract revision 37)
 - `Extension.chooseNativeOption` (frame-scoped input, described below)
 
-`Extension.chooseNativeOption` requires a verified frame scope and exactly
-`params:{backendNodeId:<positive integer>}`. The extension creates an isolated
-world in that frame and resolves the option node there. After checking the input
-epoch, it runs the fixed `CHOOSE_OPTION` function on the isolated node and returns
-the CDP function result. The caller cannot supply a world, object ID or function.
+`Extension.chooseNativeOption` requires a verified frame scope. Under negotiated
+contract 43 and later, it takes exactly `params:{backendNodeId:<positive integer>,
+selectBackendNodeId:<positive integer>}` and resolves both nodes in the same
+isolated world. It checks that the person's interaction with the tab has not
+changed since the input baseline, then runs `CHOOSE_OPTION`, which verifies that
+the option still belongs to that select before writing and returns the CDP
+function result. Older contracts take only `backendNodeId` and use the option's
+current select. The caller cannot supply a world, object ID or function.
 
 `Extension.hasFocus` requires the same verified frame scope and backend node
 parameter. It checks the input baseline and frame identity before sampling, then
@@ -767,7 +770,7 @@ conservatively modifying steps and require a fresh input baseline.
 | SELECT | `5642611a1b2f6289d347bf6b0182feca100bb1cd024a91730bf48236a9924689` |
 | APPEND_CARET | `ac62bcd9e6db95e84a42a90a37f286117b8ce6d3b0760ae1d1083c084d96bba7` |
 | HAS_FOCUS | `2cd006d8e531e4e1c03b2e4bfebec513fe642134af0ddc6d7fb602ca9c835ffe` |
-| CHOOSE_OPTION | `eae97f8d3f26c34bb4a39b2e00f70260a5600ffa934904ac9d423862bf7cc738` |
+| CHOOSE_OPTION | `3279e7cf210068d4788752c43e025784258a6347a98fa59697e5ec4d6957be0f` |
 
 <!-- runtime-function-sha256 -->
 ```json
@@ -785,7 +788,7 @@ Exact function declarations (also independently hash-tested in
 const SELECT = "function() { if (typeof this.select === 'function') { this.select(); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } }";
 const APPEND_CARET = "function() { if (typeof this.setSelectionRange === 'function') { const end = this.value.length; this.setSelectionRange(end, end); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); range.collapse(false); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } return true; }";
 const HAS_FOCUS = "function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }";
-const CHOOSE_OPTION = "function() { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } const select = this.closest('select'); if (!select) { throw new Error('option has no select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";
+const CHOOSE_OPTION = "function(select) { if (!(this instanceof HTMLOptionElement)) { throw new Error('target is not an option'); } if (!(select instanceof HTMLSelectElement) || !select.isConnected || this.closest('select') !== select || !Array.prototype.includes.call(select.options, this)) { throw new Error('option is not in the approved select'); } const group = this.closest('optgroup'); if (this.disabled || select.disabled || (group && group.disabled)) { throw new Error('option, optgroup or select is disabled'); } const requested = select.multiple ? !this.selected : true; this.selected = requested; select.dispatchEvent(new Event('input', {bubbles:true})); select.dispatchEvent(new Event('change', {bubbles:true})); if (!select.isConnected || !Array.prototype.includes.call(select.options, this) || this.selected !== requested) { return {selectionConfirmed:false}; } return {selectionConfirmed:true, value:select.value, selectedIndex:select.selectedIndex}; }";
 ```
 
 `Emulation.setFocusEmulationEnabled` emulates document focus for clicking and

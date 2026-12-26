@@ -118,26 +118,35 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .and_then(Value::as_u64)
             .filter(|id| *id != 0)
             .ok_or(ClickDriveError::ClassificationChanged)?;
-        let resolved = self
-            .command_response(
-                "DOM.resolveNode",
-                serde_json::json!({"backendNodeId":identity.backend_node_id,"executionContextId":execution_context})
-                    .as_object()
-                    .cloned(),
-                session.clone(),
-                deadline,
-                None,
-                None,
-                clock,
-            )
-            .map_err(ClickDriveError::Navigation)?;
-        let object = resolved
-            .result
-            .as_ref()
-            .and_then(|result| result.get("object"))
-            .and_then(|object| object.get("objectId"))
-            .and_then(Value::as_str)
+        let select_backend = expected
+            .2
+            .native_option_select
             .ok_or(ClickDriveError::ClassificationChanged)?;
+        let mut resolve = |backend| {
+            let resolved = self
+                .command_response(
+                    "DOM.resolveNode",
+                    serde_json::json!({"backendNodeId":backend,"executionContextId":execution_context})
+                        .as_object()
+                        .cloned(),
+                    session.clone(),
+                    deadline,
+                    None,
+                    None,
+                    clock,
+                )
+                .map_err(ClickDriveError::Navigation)?;
+            resolved
+                .result
+                .as_ref()
+                .and_then(|result| result.get("object"))
+                .and_then(|object| object.get("objectId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(ClickDriveError::ClassificationChanged)
+        };
+        let object = resolve(identity.backend_node_id)?;
+        let select = resolve(select_backend)?;
         let mut tracker = Tracker::default();
         if self.continuously_serviced {
             self.enable_lifecycle_events(deadline, clock)
@@ -160,7 +169,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             ));
         }
         let mut dialogs = Vec::new();
-        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
+        let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"arguments":[{"objectId":select}],"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
             .map_err(ClickDriveError::Navigation)?;
         let selection = response.result
             .and_then(|result| selection_result(&Value::Object(result)))
@@ -205,6 +214,14 @@ mod tests {
         captured_tag: &str,
         value: Value,
     ) -> (Result<BrowserClickOutcome, ClickDriveError>, Vec<Value>) {
+        drive_native_option_with_live_dom(captured_tag, option_dom("option"), value)
+    }
+
+    fn drive_native_option_with_live_dom(
+        captured_tag: &str,
+        live: Value,
+        value: Value,
+    ) -> (Result<BrowserClickOutcome, ClickDriveError>, Vec<Value>) {
         let dom = option_dom("option");
         let identity = BackendNodeIdentity::new("target-own", "main", 3).unwrap();
         let expected = classify_flattened_document(
@@ -216,14 +233,15 @@ mod tests {
         .unwrap();
         let results = [
             json!({}),
-            dom.clone(),
+            dom,
             json!({}),
             json!({}),
             json!({}),
             json!({"executionContextId":42}),
             json!({"object":{"objectId":"option-object"}}),
+            json!({"object":{"objectId":"select-object"}}),
             json!({}),
-            dom,
+            live,
             json!({"result":{"value":value}}),
         ];
         let mut driver = super::super::tests::attached_driver(results.into_iter().enumerate().map(
@@ -280,6 +298,23 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_select_refuses_the_choice_after_the_option_is_resolved() {
+        let mut live = option_dom("option");
+        live["nodes"][1]["backendNodeId"] = json!(20);
+        let (result, writes) = drive_native_option_with_live_dom("option", live, Value::Null);
+        assert!(matches!(
+            result,
+            Err(ClickDriveError::ClassificationChanged)
+        ));
+        assert!(writes
+            .iter()
+            .any(|command| command["method"] == "DOM.resolveNode"));
+        assert!(writes
+            .iter()
+            .all(|command| command["method"] != "Runtime.callFunctionOn"));
+    }
+
+    #[test]
     fn closed_native_option_uses_the_production_click_driver_without_layout() {
         let (result, writes) =
             drive_native_option(json!({"selectionConfirmed":true,"value":"mac","selectedIndex":1}));
@@ -302,6 +337,7 @@ mod tests {
                 "Runtime.enable",
                 "Page.createIsolatedWorld",
                 "DOM.resolveNode",
+                "DOM.resolveNode",
                 "DOM.enable",
                 "DOM.getFlattenedDocument",
                 "Runtime.callFunctionOn"
@@ -310,6 +346,10 @@ mod tests {
         assert_eq!(
             writes.last().unwrap()["params"]["functionDeclaration"],
             crate::user_browser::functions::CHOOSE_OPTION
+        );
+        assert_eq!(
+            writes.last().unwrap()["params"]["arguments"],
+            json!([{"objectId":"select-object"}])
         );
     }
 
@@ -323,11 +363,18 @@ mod tests {
                 && command["sessionId"] == "session-own"
                 && command["params"]["frameId"] == "main"
                 && command["params"].get("grantUniveralAccess").is_none()));
-        let resolve = writes
+        let resolved: Vec<_> = writes
             .iter()
-            .find(|command| command["method"] == "DOM.resolveNode")
-            .unwrap();
-        assert_eq!(resolve["params"]["executionContextId"], 42);
+            .filter(|command| command["method"] == "DOM.resolveNode")
+            .map(|command| &command["params"])
+            .collect();
+        assert_eq!(
+            resolved,
+            [
+                &json!({"backendNodeId":3,"executionContextId":42}),
+                &json!({"backendNodeId":2,"executionContextId":42}),
+            ]
+        );
     }
 
     #[test]

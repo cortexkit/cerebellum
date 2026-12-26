@@ -455,7 +455,7 @@ impl Desk {
             &devices,
             &ended,
             &time_machine,
-            || {},
+            |_| {},
         );
         let setting = Arc::new(Setting::default());
         let approvals = Arc::new(Settings(Arc::clone(&setting)));
@@ -525,7 +525,7 @@ impl Desk {
             &self.devices,
             &self.ended,
             &self.time_machine,
-            || after = between(&self.file()),
+            |_| after = between(&self.file()),
         );
         let approvals = Arc::new(Settings(Arc::clone(&self.setting)));
         self.grants.fleet.set_approvals(approvals);
@@ -613,7 +613,7 @@ fn start(
     devices: &Arc<Devices>,
     ended: &EndedAgents,
     time_machine: &Arc<TimeMachine>,
-    between: impl FnOnce(),
+    between: impl FnOnce(&Fleet),
 ) -> (Arc<AgentGrants>, Arc<EmailRules>) {
     let rules = EmailRules::isolated_disk(module.join("journal").join(crate::email_rules::FILE))
         .with_ended_agents(ended.clone());
@@ -622,7 +622,7 @@ fn start(
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
     let exclusion = Box::new(Tool(time_machine.clone()));
     let fleet = Fleet::open(module, Some(exclusion), Some(machine.to_owned()));
-    between();
+    between(&fleet);
     let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
         .with_lease_clock(uptime.clone())

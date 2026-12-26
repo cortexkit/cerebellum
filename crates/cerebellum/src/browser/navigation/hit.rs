@@ -16,17 +16,34 @@ pub(crate) fn checkable_label_from_capture(
     DomClassificationBatch::new(&nodes).checkable_label(backend)
 }
 
-/// ARIA roles that say what kind of element a person would see.
-const KNOWN_ROLES: &[&str] = &[
+/// A separate control never stands in for the one the person approved.
+const CONTROL_ROLES: &[&str] = &[
+    "button",
+    "checkbox",
+    "combobox",
+    "link",
+    "listbox",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "searchbox",
+    "slider",
+    "spinbutton",
+    "switch",
+    "tab",
+    "textbox",
+];
+
+/// Other ARIA roles that say what kind of element a person would see.
+const OTHER_ROLES: &[&str] = &[
     "alert",
     "alertdialog",
     "article",
     "banner",
-    "button",
     "cell",
-    "checkbox",
     "columnheader",
-    "combobox",
     "complementary",
     "contentinfo",
     "dialog",
@@ -40,37 +57,24 @@ const KNOWN_ROLES: &[&str] = &[
     "heading",
     "image",
     "img",
-    "link",
     "list",
-    "listbox",
     "listitem",
     "main",
     "menu",
     "menubar",
-    "menuitem",
-    "menuitemcheckbox",
-    "menuitemradio",
     "navigation",
-    "option",
     "progressbar",
-    "radio",
     "radiogroup",
     "region",
     "row",
     "rowheader",
     "scrollbar",
     "search",
-    "searchbox",
     "separator",
-    "slider",
-    "spinbutton",
     "status",
-    "switch",
-    "tab",
     "table",
     "tablist",
     "tabpanel",
-    "textbox",
     "timer",
     "toolbar",
     "tooltip",
@@ -78,6 +82,14 @@ const KNOWN_ROLES: &[&str] = &[
     "treegrid",
     "treeitem",
 ];
+
+fn known_role(word: &str) -> Option<&'static str> {
+    CONTROL_ROLES
+        .iter()
+        .chain(OTHER_ROLES)
+        .copied()
+        .find(|role| role.eq_ignore_ascii_case(word))
+}
 
 /// HTML elements. A custom element's name is the page's own choice and is
 /// never one of these.
@@ -105,7 +117,7 @@ fn element_kind(role: Option<&str>, tag: &str) -> Option<Kind> {
     // `role` can list several, of which a browser uses the first it knows.
     role.unwrap_or_default()
         .split_ascii_whitespace()
-        .find_map(|word| known(KNOWN_ROLES, word))
+        .find_map(known_role)
         .map(Kind::Role)
         .or_else(|| known(KNOWN_TAGS, tag).map(Kind::Tag))
 }
@@ -275,8 +287,8 @@ fn role(node: &RawDomNode) -> Option<&'static str> {
         .find_map(|token| {
             ["generic", "none", "presentation"]
                 .into_iter()
-                .chain(KNOWN_ROLES.iter().copied())
                 .find(|role| role.eq_ignore_ascii_case(token))
+                .or_else(|| known_role(token))
         })
 }
 
@@ -284,25 +296,7 @@ fn click_control(node: &RawDomNode) -> bool {
     match node.local_name.as_str() {
         "button" | "input" | "select" | "textarea" | "summary" => true,
         "a" | "area" if node.attributes.contains_key("href") => true,
-        _ => matches!(
-            role(node),
-            Some(
-                "combobox"
-                    | "button"
-                    | "checkbox"
-                    | "radio"
-                    | "switch"
-                    | "option"
-                    | "menuitem"
-                    | "tab"
-                    | "link"
-                    | "textbox"
-                    | "searchbox"
-                    | "spinbutton"
-                    | "slider"
-                    | "listbox"
-            )
-        ),
+        _ => role(node).is_some_and(|role| CONTROL_ROLES.contains(&role)),
     }
 }
 

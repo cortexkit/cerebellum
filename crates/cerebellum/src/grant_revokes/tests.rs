@@ -877,6 +877,64 @@ async fn grant_directory_sync_failure_leaves_revoke_unconfirmed_and_unacked() {
 
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
+async fn an_unfinished_removal_closes_a_previously_read_queue_to_new_answers() {
+    use crate::agent_grants::{fail_next_grant_directory_sync, AgentGrantStoreError};
+    use crate::cingulate_client::answer_time::{applying_card, AnswerTime, Raised};
+
+    let fixture = DiskRevoke::new();
+    let planes = fixture.open();
+    let store = planes.management.agent_grants();
+    let mut reader = fixture.bus.clone();
+    let gauges = Gauges::default();
+    let queued = reader.0.lock().unwrap().body.take();
+    store.revoke_drain.begin();
+    let read = read_one(&mut reader, &planes, &gauges);
+    assert!(tokio::time::timeout(STARTUP_READ_WINDOW * 2, read)
+        .await
+        .is_err());
+    assert!(store.revoke_drain.ready());
+
+    let mut row = store.live_rows(None, store.now_ms()).unwrap().remove(0);
+    row.id.clear();
+    row.holder = GrantHolder::Head {
+        agent_id: "another-agent".into(),
+    };
+    row.card_ref = Some("new-answer".into());
+    row.granted_at_ms = store.now_ms();
+    let answer = || {
+        applying_card(
+            AnswerTime::Answered(row.granted_at_ms),
+            None,
+            Raised::AfterRemovals(0),
+            || store.upsert_app_answer(row.clone(), store.now_ms()),
+        )
+    };
+
+    reader.0.lock().unwrap().body = queued;
+    fail_next_grant_directory_sync();
+    assert_eq!(
+        read_one(&mut reader, &planes, &gauges).await,
+        Err(ReadError::Application)
+    );
+    fixture.assert_pending();
+    assert_eq!(answer(), Err(AgentGrantStoreError::RemovalsUnread));
+
+    read_one(&mut reader, &planes, &gauges).await.unwrap();
+    fixture.assert_confirmed("not_found");
+    let read = read_one(&mut reader, &planes, &gauges);
+    assert!(tokio::time::timeout(STARTUP_READ_WINDOW * 2, read)
+        .await
+        .is_err());
+    assert!(store.revoke_drain.ready());
+    assert!(answer().is_ok());
+    assert_eq!(
+        store.live_rows(None, store.now_ms()).unwrap()[0].card_ref,
+        row.card_ref
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
 async fn grant_directory_sync_failure_leaves_revoke_unacked_after_reopening_replaced_file() {
     use crate::agent_grants::fail_next_grant_directory_sync;
     use crate::email_rules::DenialCheck;

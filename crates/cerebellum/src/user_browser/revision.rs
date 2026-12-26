@@ -36,6 +36,7 @@ const _: () = {
         DOCUMENT_PEERS_MIN_REVISION,
         MINIMUM_EXTENSION_REVISION,
         NATIVE_SELECT_MIN_REVISION,
+        BOUND_NATIVE_SELECT_MIN_REVISION,
     ];
     let mut index = 0;
     while index < minimums.len() {
@@ -65,6 +66,8 @@ pub(super) const MINIMUM_EXTENSION_REVISION: u64 = 4;
 
 /// The oldest revision that handles native option selection in an isolated world.
 pub(super) const NATIVE_SELECT_MIN_REVISION: u64 = 8;
+/// Older extensions still use the original command, which binds only the option.
+pub(super) const BOUND_NATIVE_SELECT_MIN_REVISION: u64 = 43;
 
 /// Cerebellum can't tell a copy from the Chrome Web Store from one loaded from a
 /// folder, because both have the same ID. So this says what to do for each.
