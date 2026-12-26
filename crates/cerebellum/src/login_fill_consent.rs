@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 
 use crate::browser::fill::{
     Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, PendingLimitReason,
-    SecretUseAnswer, SecretUseRequest, SourceUnavailable, VaultCard,
+    SecretUseAnswer, SecretUseCoverage, SecretUseRefusalReason, SecretUseRequest,
+    SourceUnavailable, VaultCard,
 };
 use crate::browser::BrowserError;
 use crate::cingulate_client::card::{CardKind, CardRequest};
@@ -102,11 +103,24 @@ pub(crate) fn register(planes: &Planes) {
         .register(CardKind::SecretUse, Arc::new(SecretUseEffects));
 }
 
-async fn ask(
-    source: &dyn LoginMaterialSource,
-    request: &SecretUseRequest,
-) -> Result<SecretUseAnswer, SourceUnavailable> {
-    source.secret_use(request).await
+struct VaultQuestion<'a> {
+    source: &'a dyn LoginMaterialSource,
+    request: SecretUseRequest,
+    can_edit_login: bool,
+}
+
+impl VaultQuestion<'_> {
+    async fn ask(&self) -> Result<SecretUseAnswer, SourceUnavailable> {
+        self.source.secret_use(&self.request).await
+    }
+
+    fn refused(&self, reason: Option<SecretUseRefusalReason>) -> FillRefusal {
+        if self.can_edit_login && reason == Some(SecretUseRefusalReason::OtherDestination) {
+            FillRefusal::OtherDestinationWithEdit
+        } else {
+            FillRefusal::LoginUnavailable { reason }
+        }
+    }
 }
 
 /// Serve one `browser.fill_login` call.
@@ -209,15 +223,28 @@ async fn serve_inner(
         )
         .await;
     };
-    let secret_use = SecretUseRequest {
-        name: plan.secret.clone(),
-        stamp,
-        origin: plan.origin.clone(),
-    };
     if let Err(error) = browser.check_planned_login(identity, &plan).await {
         return browser.finish_fill_reply(browser.fill_reply(identity, Err(error)).await);
     }
-    let result = match ask(source.as_ref(), &secret_use).await {
+    // Keep the coverage and wording from one catalog read, including while
+    // asking again after the person answers.
+    let features = source.features().await;
+    let coverage = if features.workers_choice && crate::browser::login_press::in_own_chat(facts) {
+        SecretUseCoverage::AgentAndWorkers
+    } else {
+        SecretUseCoverage::Scope
+    };
+    let question = VaultQuestion {
+        source: source.as_ref(),
+        request: SecretUseRequest {
+            name: plan.secret.clone(),
+            coverage,
+            stamp,
+            origin: plan.origin.clone(),
+        },
+        can_edit_login: features.edit,
+    };
+    let result = match question.ask().await {
         Ok(SecretUseAnswer::Released(material)) => {
             fill_released(planes, facts, plan, material).await
         }
@@ -226,7 +253,7 @@ async fn serve_inner(
                 planes,
                 facts,
                 request,
-                (plan, source.as_ref(), &secret_use),
+                (plan, &question),
                 approval,
                 park_limit,
             ))
@@ -237,7 +264,7 @@ async fn serve_inner(
                 planes,
                 facts,
                 request,
-                (plan, source.as_ref(), &secret_use),
+                (plan, &question),
                 card,
                 park_limit,
             ))
@@ -247,9 +274,7 @@ async fn serve_inner(
             pending_limit(reason == Some(PendingLimitReason::Declined)),
         )),
         Ok(SecretUseAnswer::Refused { reason }) => {
-            Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
-                reason,
-            }))
+            Err(BrowserError::FillRefused(question.refused(reason)))
         }
         Err(SourceUnavailable) => Err(BrowserError::FillRefused(FillRefusal::VaultUnavailable)),
     };
@@ -409,7 +434,7 @@ impl VaultWait {
 async fn wait_for_vault(
     planes: &Planes,
     facts: &AcceptedBindFacts,
-    (plan, source, secret_use): (&FillPlan, &dyn LoginMaterialSource, &SecretUseRequest),
+    (plan, question): (&FillPlan, &VaultQuestion<'_>),
     first: Option<VaultCard>,
     limit: Duration,
     stopped: impl std::future::Future<Output = VaultWait>,
@@ -455,7 +480,7 @@ async fn wait_for_vault(
         let answer = tokio::select! {
             biased;
             end = &mut stopped => return end,
-            answer = tokio::time::timeout_at(give_up, ask(source, secret_use)) => answer,
+            answer = tokio::time::timeout_at(give_up, question.ask()) => answer,
         };
         if matches!(answer, Ok(Ok(_))) {
             heard = Heard::now();
@@ -497,9 +522,7 @@ async fn wait_for_vault(
             // the card it had filed is over. The agent's next call files one.
             Ok(Ok(SecretUseAnswer::ApprovalRequired(_))) => return VaultWait::ended("expired"),
             Ok(Ok(SecretUseAnswer::Refused { reason })) => {
-                return VaultWait::Refused(BrowserError::FillRefused(
-                    FillRefusal::LoginUnavailable { reason },
-                ));
+                return VaultWait::Refused(BrowserError::FillRefused(question.refused(reason)));
             }
             // The vault may be restarting; its card stays open meanwhile.
             Ok(Err(SourceUnavailable)) => {}
@@ -513,7 +536,7 @@ async fn wait_for_vault_then_fill(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     request: (u16, u32, u64),
-    (plan, source, secret_use): (FillPlan, &dyn LoginMaterialSource, &SecretUseRequest),
+    (plan, question): (FillPlan, &VaultQuestion<'_>),
     card: Option<VaultCard>,
     park_limit: Duration,
 ) -> Result<Value, CapabilityResultValidationError> {
@@ -568,7 +591,7 @@ async fn wait_for_vault_then_fill(
         Box::pin(wait_for_vault(
             planes,
             facts,
-            (&plan, source, secret_use),
+            (&plan, question),
             card,
             limit,
             stopped,
@@ -590,7 +613,7 @@ async fn approve_then_fill(
     planes: &Planes,
     facts: &AcceptedBindFacts,
     request: (u16, u32, u64),
-    (plan, source, secret_use): (FillPlan, &dyn LoginMaterialSource, &SecretUseRequest),
+    (plan, question): (FillPlan, &VaultQuestion<'_>),
     approval: Approval,
     park_limit: Duration,
 ) -> Result<Value, CapabilityResultValidationError> {
@@ -680,18 +703,14 @@ async fn approve_then_fill(
             // again, it releases the login.
             let result = match browser.check_planned_login(identity, &plan).await {
                 Err(error) => Err(error),
-                Ok(()) => match ask(source, secret_use).await {
+                Ok(()) => match question.ask().await {
                     Ok(SecretUseAnswer::Released(material)) => {
                         fill_released(planes, facts, plan, material).await
                     }
                     Ok(SecretUseAnswer::Refused { reason }) => {
-                        Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
-                            reason,
-                        }))
+                        Err(BrowserError::FillRefused(question.refused(reason)))
                     }
-                    Ok(_) => Err(BrowserError::FillRefused(FillRefusal::LoginUnavailable {
-                        reason: None,
-                    })),
+                    Ok(_) => Err(BrowserError::FillRefused(question.refused(None))),
                     Err(SourceUnavailable) => {
                         Err(BrowserError::FillRefused(FillRefusal::VaultUnavailable))
                     }

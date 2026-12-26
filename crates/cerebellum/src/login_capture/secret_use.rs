@@ -12,10 +12,13 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::vault::{ClaustrumVault, CookieVault, VaultReachError};
+use super::vault_wire::VAULT_MODULE_ID;
 use crate::browser::fill::{
-    Approval, LoginMaterial, LoginMaterialSource, PendingLimitReason, SecretUseAnswer,
-    SecretUseRefusalReason, SecretUseRequest, SourceFuture, SourceUnavailable, VaultCard,
+    Approval, LoginMaterial, LoginMaterialSource, LoginVaultFeatures, LoginVaultFeaturesFuture,
+    PendingLimitReason, SecretUseAnswer, SecretUseRefusalReason, SecretUseRequest, SourceFuture,
+    SourceUnavailable, VaultCard,
 };
+use crate::cingulate_client::features::{module_provides, CATALOG_DEADLINE};
 
 /// Includes connection, authentication, route opening, and the single reply.
 pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);
@@ -23,7 +26,7 @@ pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);
 pub struct VaultLoginSource {
     vault: Arc<dyn CookieVault>,
     deadline: Duration,
-    production: bool,
+    connection_file: Option<PathBuf>,
 }
 
 impl VaultLoginSource {
@@ -31,22 +34,42 @@ impl VaultLoginSource {
         Self {
             vault,
             deadline,
-            production: false,
+            connection_file: None,
         }
     }
 }
 
 pub fn production_source(path: PathBuf, module_id: String) -> Arc<dyn LoginMaterialSource> {
     Arc::new(VaultLoginSource {
-        vault: Arc::new(ClaustrumVault::supervised(path, module_id)),
+        vault: Arc::new(ClaustrumVault::supervised(path.clone(), module_id)),
         deadline: SECRET_USE_DEADLINE,
-        production: true,
+        connection_file: Some(path),
     })
 }
 
 impl LoginMaterialSource for VaultLoginSource {
     fn enabled(&self) -> bool {
-        !self.production || crate::browser::fill::FILL_LOGIN_ENABLED
+        self.connection_file.is_none() || crate::browser::fill::FILL_LOGIN_ENABLED
+    }
+
+    fn features(&self) -> LoginVaultFeaturesFuture<'_> {
+        Box::pin(async {
+            let Some(path) = &self.connection_file else {
+                return LoginVaultFeatures::default();
+            };
+            let provides = module_provides(
+                path,
+                VAULT_MODULE_ID,
+                ["secret-workers-choice/v1", "secret-edit/v1"],
+            );
+            let [workers_choice, edit] = tokio::time::timeout(CATALOG_DEADLINE, provides)
+                .await
+                .unwrap_or_default();
+            LoginVaultFeatures {
+                workers_choice,
+                edit,
+            }
+        })
     }
 
     fn secret_use(&self, request: &SecretUseRequest) -> SourceFuture<'_> {
@@ -112,7 +135,7 @@ struct Target<'a> {
 pub fn encode_params(request: &SecretUseRequest) -> Vec<u8> {
     serde_json::to_vec(&Params {
         name: &request.name,
-        coverage: SecretUseRequest::COVERAGE,
+        coverage: request.coverage.as_str(),
         stamp: &request.stamp,
         target: Target {
             origin: &request.origin,
@@ -504,6 +527,7 @@ mod tests {
         let original: serde_json::Value = serde_json::from_slice(REQUEST).unwrap();
         let request = SecretUseRequest {
             name: original["name"].as_str().unwrap().into(),
+            coverage: crate::browser::fill::SecretUseCoverage::Scope,
             stamp: original["stamp"].clone(),
             origin: original["target"]["origin"].as_str().unwrap().into(),
         };
@@ -519,6 +543,22 @@ mod tests {
         expected.extend_from_slice(EXPLICIT);
         expected.push(b'}');
         assert_eq!(encode_request(&request), expected);
+    }
+
+    #[test]
+    fn fill_login_encodes_worker_choice_without_changing_the_other_params() {
+        use crate::browser::fill::SecretUseCoverage;
+
+        let request = SecretUseRequest {
+            name: "work".into(),
+            coverage: SecretUseCoverage::AgentAndWorkers,
+            stamp: serde_json::json!({"scope_ref": "test-head"}),
+            origin: "https://login.example".into(),
+        };
+        assert_eq!(
+            encode_params(&request),
+            br#"{"name":"work","coverage":"agent_and_workers","stamp":{"scope_ref":"test-head"},"target":{"origin":"https://login.example"}}"#
+        );
     }
 
     #[test]
@@ -871,6 +911,7 @@ mod tests {
     async fn transport_refusals_are_uniform_but_loss_and_timeout_are_unavailable() {
         let request = SecretUseRequest {
             name: "login".into(),
+            coverage: crate::browser::fill::SecretUseCoverage::Scope,
             stamp: serde_json::json!({}),
             origin: "https://x.test".into(),
         };

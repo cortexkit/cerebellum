@@ -61,6 +61,8 @@ mod formless;
 mod sign_in_press;
 #[cfg(not(windows))] // Needs Windows fill_login.
 mod vault_asks;
+#[cfg(not(windows))] // Needs Windows fill_login.
+mod vault_features;
 
 /// The planted secret every leak check scans for.
 const PASSWORD: &str = "hunter2-PLANTED-fill-pw";
