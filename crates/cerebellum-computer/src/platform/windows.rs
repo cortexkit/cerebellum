@@ -54,6 +54,10 @@ pub use person_input::attended as attended_person_input;
 pub mod picture;
 #[cfg(windows)]
 mod sign_in;
+#[cfg(any(windows, test))]
+#[path = "windows/fronting/typed_text.rs"]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod typed_text;
 use crate::capture::{
     BackendError, BackendTeardownProgress, BroadDisplayCaptureRequest, CaptureArtifact,
     CaptureBackend, EnumeratedWindow, WindowCaptureFrame, WindowCaptureRequest, WindowChange,

@@ -1,31 +1,22 @@
 use super::*;
+use crate::platform::windows::held_keys::HeldKeys;
+use crate::platform::windows::typed_text::{
+    tests::{German, GERMAN, PLAIN},
+    FOREIGN_MAX, PIECE_MAX_UTF16,
+};
 use std::cell::{Cell, RefCell};
 
-#[test]
-fn grapheme_boundaries_keep_emoji_flags_and_combining_text_whole() {
-    for (cluster, units) in [("👩‍💻", 5), ("🇳🇱", 4), ("e\u{301}", 2)] {
-        let pieces = split_text(&format!("{}{cluster}z", "a".repeat(31))).unwrap();
-        assert_eq!(pieces.len(), 2);
-        assert_eq!(pieces[0].text.unwrap().body, 31);
-        assert_eq!(pieces[1].text.unwrap().body, units + 1);
-        assert_eq!(pieces[1].events.len(), (units + 1) * 2);
-    }
+fn typing(text: &str) -> Plan {
+    Plan::new(&SyntheticAction::type_text(text), false).unwrap()
 }
 
 #[test]
-fn overlong_grapheme_refuses_the_entire_text() {
-    let text = format!("already a piece\nx{}", "\u{301}".repeat(32));
-    assert_eq!(split_text(&text).err(), Some("grapheme_too_long"));
-}
-
-#[test]
-fn line_breaks_end_pieces_and_learn_cr_or_crlf() {
-    let pieces = split_text("12\n34\r\n56").unwrap();
-    assert_eq!(pieces.len(), 3);
-    assert!(pieces[0].text.unwrap().newline && pieces[1].text.unwrap().newline);
-    assert!(!pieces[2].text.unwrap().newline);
+fn windows_line_break_is_confirmed_as_cr_or_crlf_and_then_expected_so() {
+    let text = TextLength {
+        body: 2,
+        newline: true,
+    };
     for width in [1, 2] {
-        let text = pieces[1].text.unwrap();
         assert_eq!(matches_advance(12 + width, 10, text, None), Some(width));
         assert_eq!(
             matches_advance(12 + width, 10, text, Some(width)),
@@ -86,12 +77,8 @@ impl FrontedApp for SlowApp {
 
 #[test]
 fn windows_later_piece_waits_for_the_focus_of_an_app_that_comes_forward_again() {
-    let plan = |text: &str| Plan {
-        pieces: split_text(text).unwrap(),
-        text: true,
-    };
-    let text = "a".repeat(40);
-    let mut input = Input::behind(plan(&text), None);
+    let mut input = Input::behind(typing(&"a".repeat(40)), None);
+    assert_eq!(input.pieces(), 1, "a text has a first piece");
     let app = SlowApp::come_forward(true);
     assert_eq!(app.asked_by(&mut input), (Ok(()), 4));
     assert_eq!((app.reads.get(), input.sent().is_some()), (1, true));
@@ -112,56 +99,6 @@ fn windows_later_piece_waits_for_the_focus_of_an_app_that_comes_forward_again() 
 }
 
 #[test]
-fn windows_tab_ends_its_piece_so_that_the_field_is_read_again() {
-    let pieces = split_text("user\tsecret\t\tx").unwrap();
-    let bodies: Vec<_> = pieces
-        .iter()
-        .map(|piece| piece.text.unwrap().body)
-        .collect();
-    assert_eq!(bodies, [5, 7, 1, 1]);
-    assert!(pieces.iter().all(|piece| !piece.text.unwrap().newline));
-    assert_eq!(
-        pieces[0].events[8],
-        RawInputPost::Unicode { unit: 9, up: false }
-    );
-}
-
-#[test]
-fn windows_lone_carriage_return_ends_its_piece_like_a_line_break() {
-    let lengths = |text: &str| -> Vec<_> {
-        let pieces = split_text(text).unwrap();
-        pieces
-            .iter()
-            .map(|piece| piece.text.map(|text| (text.body, text.newline)).unwrap())
-            .collect()
-    };
-    assert_eq!(lengths("a\rb"), [(1, true), (1, false)]);
-    assert_eq!(lengths("a\n\r\nb\r"), [(1, true), (0, true), (1, true)]);
-    for text in ["ab\r", "ab\n", "ab\r\n"] {
-        let piece = &split_text(text).unwrap()[0];
-        assert_eq!(
-            piece.events[4..],
-            [vk(0x0D, false, false), vk(0x0D, true, false)],
-            "{text:?} is one press of Return"
-        );
-    }
-}
-
-#[test]
-fn windows_control_characters_are_refused_before_the_first_piece() {
-    for c in (0..=0x9F_u8).map(char::from).filter(|c| c.is_control()) {
-        let split = split_text(&format!("name{c}secret"));
-        if matches!(c, '\t' | '\n' | '\r') {
-            assert!(split.is_ok(), "{c:?}");
-        } else {
-            assert_eq!(split.err(), Some("character_not_typable"), "{c:?}");
-        }
-    }
-    // The edges of the ranges, and characters that only format text.
-    assert!(split_text(" ~\u{A0}\u{200D}\u{AD}é").is_ok());
-}
-
-#[test]
 fn each_key_of_an_action_has_one_release_with_the_code_windows_reports() {
     let chord = chord_events(
         SyntheticKey::KeypadEnter,
@@ -175,19 +112,16 @@ fn each_key_of_an_action_has_one_release_with_the_code_windows_reports() {
         key_releases(&chord),
         [(0x0D, vk(0x0D, true, true)), (0xA2, vk(0xA2, true, false))]
     );
-    assert_eq!(
-        key_releases(&split_text("ab\n").unwrap()[0].events),
-        [
-            (
-                VK_PACKET,
-                RawInputPost::Unicode {
-                    unit: u16::from(b'b'),
-                    up: true
-                }
-            ),
-            (0x0D, vk(0x0D, true, false)),
-        ]
-    );
+    let typed = paired_releases(&SyntheticAction::type_text("ab\n")).unwrap();
+    for release in [
+        (b'A', vk(0x41, true, false)),
+        (0x0D, vk(0x0D, true, false)),
+        (VK_PACKET, RawInputPost::Unicode { unit: 0, up: true }),
+    ] {
+        assert!(typed.contains(&release), "{release:?}");
+    }
+    let keys: std::collections::BTreeSet<_> = typed.iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys.len(), typed.len(), "one release for each key");
 }
 
 #[test]
@@ -222,7 +156,11 @@ fn windows_asks_for_the_very_keys_that_the_shortcut_sends() {
             expected(0x25, control, option, shift)
         );
     }
-    assert_eq!(hot_key(&split_text("a").unwrap()[0].events), None);
+    let packet = Stroke::Unit {
+        unit: 97,
+        up: false,
+    };
+    assert_eq!(hot_key(&[post_for(packet)]), None);
 }
 
 #[test]
@@ -283,8 +221,9 @@ fn a_short_chord_post_releases_only_its_still_down_prefix() {
         false,
     )
     .unwrap();
+    let events = &chord.steps[0].events;
     assert_eq!(
-        releases(&chord.events[..3]),
+        releases(&events[..3]),
         [
             vk(0x41, true, false),
             vk(0xA0, true, false),
@@ -292,10 +231,10 @@ fn a_short_chord_post_releases_only_its_still_down_prefix() {
         ]
     );
     assert_eq!(
-        releases(&chord.events[..4]),
+        releases(&events[..4]),
         [vk(0xA0, true, false), vk(0xA2, true, false)]
     );
-    assert!(releases(&chord.events).is_empty());
+    assert!(releases(events).is_empty());
 }
 
 /// Runs at each thing the sequence asks, with how often it asked that by now.
@@ -311,6 +250,23 @@ struct FakeDesk {
     touched: Cell<bool>,
     tracking: Cell<bool>,
     route_changed: Cell<bool>,
+    keyboard: Cell<Keyboard>,
+    /// A key was down when the observer started.
+    held_before: Cell<bool>,
+    /// What Windows takes of the next batch.
+    takes: Cell<usize>,
+    /// The person presses a key when our hook has seen this many of our events.
+    person_after: Cell<usize>,
+    /// The app keeps the first half of a character to itself.
+    hides_halves: Cell<bool>,
+    /// How many readings of the caret it takes until it has moved.
+    lag: Cell<usize>,
+    reads_until_shown: Cell<usize>,
+    /// Units that the app has and the caret doesn't show yet.
+    unshown: Cell<usize>,
+    hook: HeldKeys,
+    /// How many further steps fit into the time in front.
+    steps_left: Cell<usize>,
     counts: Cell<(usize, usize)>,
     steps: RefCell<Vec<&'static str>>,
     sent: RefCell<Vec<RawInputPost>>,
@@ -330,6 +286,16 @@ impl FakeDesk {
             touched: Default::default(),
             tracking: Default::default(),
             route_changed: Default::default(),
+            keyboard: Cell::new(PLAIN),
+            held_before: Default::default(),
+            takes: Cell::new(usize::MAX),
+            person_after: Cell::new(usize::MAX),
+            hides_halves: Default::default(),
+            lag: Default::default(),
+            reads_until_shown: Default::default(),
+            unshown: Default::default(),
+            hook: Default::default(),
+            steps_left: Cell::new(usize::MAX),
             counts: Default::default(),
             steps: Default::default(),
             sent: Default::default(),
@@ -361,12 +327,29 @@ impl FakeDesk {
 
     /// A sequence of `text`, aimed at the field that has the focus now.
     fn aim(&self, text: &str) -> Sequence {
-        Plan {
-            pieces: split_text(text).unwrap(),
-            text: true,
+        typing(text).aimed_at(self.focus())
+    }
+
+    /// Deliver all pieces, and say how many there were.
+    fn deliver_all(&self, sequence: &mut Sequence) -> usize {
+        let mut index = 0;
+        while index == 0 || index < sequence.pieces.len() {
+            assert_eq!(self.deliver(sequence, index), Ok(()), "piece {index}");
+            index += 1;
         }
-        .aimed_at(self.focus())
-        .unwrap()
+        index
+    }
+
+    /// How often the field was read between each post and the next.
+    fn reads_between_posts(&self) -> Vec<usize> {
+        let steps = self.steps.borrow();
+        let mut parts: Vec<usize> = steps
+            .split(|step| *step == "post")
+            .map(|part| part.iter().filter(|step| **step == "read").count())
+            .collect();
+        parts.pop();
+        parts.remove(0);
+        parts
     }
 
     /// Deliver one piece and name the reason when it is refused.
@@ -380,16 +363,64 @@ impl FakeDesk {
         }
     }
 
-    /// The letters that went out.
+    /// The text that an app makes of what the hook let through, without line
+    /// breaks.
     fn typed(&self) -> String {
+        let mut units = Vec::new();
+        for event in self.sent.borrow().iter() {
+            match *event {
+                RawInputPost::VirtualKey { key, up: false, .. } => {
+                    units.extend(German.character(GERMAN, key as u8))
+                }
+                RawInputPost::Unicode { unit, up: false } => units.push(unit),
+                _ => {}
+            }
+        }
+        String::from_utf16(&units).unwrap()
+    }
+
+    /// How many characters went out without a key of their own.
+    fn packets(&self) -> usize {
         self.sent
             .borrow()
             .iter()
-            .filter_map(|event| match event {
-                RawInputPost::Unicode { unit, up: false } => char::from_u32(u32::from(*unit)),
-                _ => None,
-            })
-            .collect()
+            .filter(|event| matches!(event, RawInputPost::Unicode { up: false, .. }))
+            .count()
+    }
+
+    /// One of our events reaches the hook, and the app if the hook lets it.
+    fn route(&self, event: RawInputPost) {
+        let (key, up, half) = match event {
+            RawInputPost::VirtualKey { key, up, .. } => (u32::from(key), up, false),
+            RawInputPost::Unicode { unit, up } => {
+                let half = self.hides_halves.get() && (0xD800..0xDC00).contains(&unit);
+                (u32::from(VK_PACKET), up, half)
+            }
+            other => panic!("{other:?}"),
+        };
+        let (markers, payload) = self.counts.get();
+        self.counts.set((markers, payload + 1));
+        if payload >= self.person_after.get() {
+            self.person.set(true);
+        }
+        if !self.hook.let_through(key, up, !self.person.get()) {
+            return;
+        }
+        self.sent.borrow_mut().push(event);
+        if !up {
+            self.unshown.set(self.unshown.get() + 1);
+            self.reads_until_shown
+                .set(if half { usize::MAX } else { self.lag.get() });
+        }
+    }
+}
+
+impl LayoutKeys for FakeDesk {
+    fn key_for(&self, layout: usize, unit: u16) -> Option<(u8, u8)> {
+        German.key_for(layout, unit)
+    }
+    fn character(&self, layout: usize, key: u8) -> Option<u16> {
+        German.character(layout, key)
     }
 }
 
@@ -403,7 +434,23 @@ impl PieceDesk for FakeDesk {
         if self.unreadable.get() {
             return Err("focus_unreadable");
         }
+        match self.reads_until_shown.get() {
+            0 => {
+                let shown = self.unshown.take();
+                self.caret
+                    .set(self.caret.get().map(|(at, length)| match shown {
+                        0 => (at, length),
+                        shown => (at + shown, 0),
+                    }));
+            }
+            usize::MAX => {}
+            reads => self.reads_until_shown.set(reads - 1),
+        }
         Ok(self.focus())
+    }
+    fn keyboard(&self) -> Keyboard {
+        self.step("keyboard");
+        self.keyboard.get()
     }
     fn person(&self) -> bool {
         self.person.get()
@@ -412,7 +459,7 @@ impl PieceDesk for FakeDesk {
         self.touched.get()
     }
     fn held(&self) -> bool {
-        false
+        self.held_before.get()
     }
     fn lost(&self) -> bool {
         false
@@ -422,6 +469,11 @@ impl PieceDesk for FakeDesk {
     }
     fn late(&self) -> bool {
         false
+    }
+    fn has_time_for(&self, _: Duration) -> bool {
+        let left = self.steps_left.get();
+        self.steps_left.set(left.saturating_sub(1));
+        left != 0
     }
     fn begin_post(&self) -> bool {
         self.step("begin_post");
@@ -443,39 +495,29 @@ impl PieceDesk for FakeDesk {
         self.counts.get()
     }
     fn post(&self, events: &[RawInputPost]) -> usize {
-        self.sent.borrow_mut().extend(events);
-        let letters = events
-            .iter()
-            .filter(|event| {
-                matches!(
-                    event,
-                    RawInputPost::Unicode { up: false, .. }
-                        | RawInputPost::VirtualKey {
-                            key: 0x0D,
-                            up: false,
-                            ..
-                        }
-                )
-            })
-            .count();
-        self.caret
-            .set(self.caret.get().map(|(at, _)| (at + letters, 0)));
-        let (markers, payload) = self.counts.get();
-        self.counts.set((markers + 1, payload + events.len() - 1));
+        let taken = events.len().min(self.takes.replace(usize::MAX));
+        for event in &events[..taken] {
+            if *event == super::super::observer::MARKER {
+                let (markers, payload) = self.counts.get();
+                self.counts.set((markers + 1, payload));
+            } else {
+                self.route(*event);
+            }
+        }
         self.step("post");
-        events.len()
+        taken
     }
     fn fence(&self, before: (usize, usize), posted: usize) -> bool {
         self.counts.get() == (before.0 + 1, before.1 + posted)
     }
-    fn holds(&self, _: u8) -> bool {
-        false
+    fn holds(&self, key: u8) -> bool {
+        self.hook.holds(key)
     }
     fn holds_any(&self) -> bool {
-        false
+        self.hook.any()
     }
-    fn counted_up(&self, _: &[u8]) -> bool {
-        true
+    fn counted_up(&self, keys: &[u8]) -> bool {
+        !keys.iter().any(|key| self.hook.holds(*key))
     }
 }
 
@@ -485,7 +527,7 @@ fn windows_text_goes_out_piece_by_piece_into_the_field_that_was_read() {
     let text = "a".repeat(40);
     let mut sequence = desk.aim(&text);
     assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
-    assert_eq!(desk.typed().len(), WINDOWS_PIECE_MAX_UTF16);
+    assert_eq!(desk.typed().len(), PIECE_MAX_UTF16);
     assert_eq!(desk.deliver(&mut sequence, 1), Ok(()));
     assert_eq!(desk.typed(), text);
     assert_eq!((sequence.confirmed, sequence.uncertain), (2, None));
@@ -543,7 +585,7 @@ fn windows_next_piece_needs_the_caret_where_the_last_one_left_it() {
             "{caret:?}"
         );
     }
-    assert_eq!(desk.typed().len(), WINDOWS_PIECE_MAX_UTF16);
+    assert_eq!(desk.typed().len(), PIECE_MAX_UTF16);
 }
 
 #[test]
@@ -585,6 +627,7 @@ fn windows_focus_events_count_from_before_the_last_look_until_the_sending() {
             "read",
             "track",
             "read",
+            "keyboard",
             "recipient",
             "begin_post",
             "route"
@@ -632,7 +675,14 @@ fn windows_text_ends_where_its_own_tab_or_return_moved_the_focus() {
     for (text, first) in [("user\tsecret", "user\t"), ("user\rsecret", "user")] {
         // Windows tells of the move while the piece is checked.
         let desk = FakeDesk::new(|desk, step, _| {
-            if step == "post" {
+            let moved = |event: &RawInputPost| {
+                matches!(
+                    event,
+                    RawInputPost::Unicode { unit: 9, .. }
+                        | RawInputPost::VirtualKey { key: 0x0D, .. }
+                )
+            };
+            if step == "post" && desk.sent.borrow().iter().any(moved) {
                 desk.move_focus(PASSWORD);
             }
         });
@@ -658,6 +708,182 @@ fn windows_text_ends_where_its_own_tab_or_return_moved_the_focus() {
 }
 
 #[test]
+fn windows_each_step_waits_until_the_app_has_shown_the_one_before() {
+    let text = "Ab ä€ é C!\nd";
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.lag.set(3);
+    let mut sequence = desk.aim(text);
+    assert_eq!(desk.deliver_all(&mut sequence), 2);
+    assert_eq!(desk.typed(), text.replace('\n', ""));
+    assert_eq!(desk.packets(), 5);
+    let shift = |event: &RawInputPost| {
+        matches!(
+            event,
+            RawInputPost::VirtualKey {
+                key: 0x10 | 0xA0 | 0xA1,
+                ..
+            }
+        )
+    };
+    assert!(!desk.sent.borrow().iter().any(shift));
+    // Three readings show the old caret and one the new one. The next piece
+    // adds the two before its first step.
+    let mut expected = vec![4; 9];
+    expected[8] += 2;
+    assert_eq!(desk.reads_between_posts(), expected);
+}
+
+#[test]
+fn windows_piece_ends_between_two_steps_when_its_time_is_over() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    // A, "b ", ü | C, d
+    desk.steps_left.set(2);
+    let mut sequence = desk.aim("Ab üCd");
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert_eq!(desk.typed(), "Ab ü");
+    assert_eq!((sequence.confirmed, sequence.uncertain), (1, None));
+    assert_eq!(sequence.pieces.len(), 2, "the rest is a new piece");
+    desk.steps_left.set(usize::MAX);
+    assert_eq!(desk.deliver(&mut sequence, 1), Ok(()));
+    assert_eq!((desk.typed().as_str(), sequence.confirmed), ("Ab üCd", 2));
+    assert_eq!(sequence.pieces.len(), 2);
+
+    // Not in the middle of a character.
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.steps_left.set(1);
+    let mut sequence = desk.aim("a😀");
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("piece_uncertain".to_owned())
+    );
+    assert_eq!((sequence.confirmed, sequence.uncertain), (0, Some(1)));
+}
+
+#[test]
+fn windows_keyboard_and_focus_are_read_again_before_each_piece() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let text = "a".repeat(34);
+    let mut sequence = desk.aim(&text);
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert_eq!((desk.packets(), sequence.pieces.len()), (0, 2));
+    // With Caps Lock on, a real key would make a capital.
+    desk.keyboard.set(Keyboard {
+        caps_lock: true,
+        ..PLAIN
+    });
+    assert_eq!(desk.deliver(&mut sequence, 1), Ok(()));
+    assert_eq!((desk.packets(), sequence.pieces.len()), (2, 2));
+    assert_eq!(desk.typed(), text);
+}
+
+#[test]
+fn windows_no_key_is_left_down_by_a_stop_before_its_release() {
+    // A down, A up, B down, B up.
+    for stop in 1..4 {
+        // Windows takes only the first events of the batch.
+        let desk = FakeDesk::new(|_, _, _| ());
+        desk.takes.set(stop);
+        let mut sequence = desk.aim("ab");
+        assert_eq!(
+            desk.deliver(&mut sequence, 0),
+            Err("piece_uncertain".to_owned()),
+            "{stop}"
+        );
+        assert!(!desk.hook.any(), "a key is down after {stop} events");
+        assert_eq!(sequence.uncertain, Some(1));
+
+        // The person presses a key while the batch goes through the hook.
+        let desk = FakeDesk::new(|_, _, _| ());
+        desk.person_after.set(stop);
+        let mut sequence = desk.aim("ab");
+        assert_eq!(
+            desk.deliver(&mut sequence, 0),
+            Err("person_active".to_owned()),
+            "{stop}"
+        );
+        assert!(!desk.hook.any(), "a key is down after {stop} events");
+        assert!("ab".starts_with(&desk.typed()), "{}", desk.typed());
+    }
+}
+
+#[test]
+fn windows_text_waits_while_the_person_holds_a_key() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.held_before.set(true);
+    let mut sequence = desk.aim("text");
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("held_input_unconfirmed".to_owned())
+    );
+    assert!(desk.sent.borrow().is_empty());
+}
+
+#[test]
+fn windows_second_half_of_an_emoji_waits_for_the_first() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.lag.set(4);
+    let mut sequence = desk.aim("😀");
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert_eq!(desk.reads_between_posts(), [5]);
+    assert_eq!((desk.typed().as_str(), sequence.confirmed), ("😀", 1));
+
+    // An app that shows only the whole character is confirmed for all of it.
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.hides_halves.set(true);
+    let mut sequence = desk.aim("😀");
+    let began = Instant::now();
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert!(began.elapsed() >= PART_WAIT);
+    assert_eq!((desk.typed().as_str(), sequence.confirmed), ("😀", 1));
+
+    // The person comes in between.
+    let desk = FakeDesk::new(|desk, step, _| {
+        if step == "post" {
+            desk.person.set(true);
+        }
+    });
+    let mut sequence = desk.aim("😀");
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("person_active".to_owned())
+    );
+    assert_eq!((desk.packets(), sequence.uncertain), (1, Some(1)));
+}
+
+#[test]
+fn windows_text_with_too_many_foreign_characters_is_refused_before_the_first() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    let mut sequence = desk.aim(&format!("word {}", "é".repeat(FOREIGN_MAX + 1)));
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("character_not_typable".to_owned())
+    );
+    assert!(desk.sent.borrow().is_empty());
+    assert_eq!(sequence.uncertain, None);
+}
+
+#[test]
+fn windows_field_without_a_caret_gets_the_whole_piece_unconfirmed() {
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.caret.set(None);
+    let mut sequence = desk.aim("ab😀Cde");
+    assert_eq!(desk.deliver(&mut sequence, 0), Ok(()));
+    assert_eq!((desk.typed().as_str(), desk.packets()), ("ab😀Cde", 3));
+    assert_eq!(desk.reads_between_posts(), [0, 0]);
+    assert_eq!((sequence.confirmed, sequence.unverified), (0, 1));
+
+    // Where the next piece would go can't be checked.
+    let desk = FakeDesk::new(|_, _, _| ());
+    desk.caret.set(None);
+    let mut sequence = desk.aim(&"a".repeat(33));
+    assert_eq!(
+        desk.deliver(&mut sequence, 0),
+        Err("caret_unavailable".to_owned())
+    );
+    assert!(desk.sent.borrow().is_empty());
+}
+
+#[test]
 fn windows_keys_that_make_characters_need_a_field_that_says_what_it_is() {
     let modifiers = |control, option, shift| SyntheticKeyModifiers {
         control,
@@ -668,7 +894,7 @@ fn windows_keys_that_make_characters_need_a_field_that_says_what_it_is() {
     use SyntheticKey::{Digit4, DownArrow, KeypadPlus, Return, Space, Tab, A, E, F5, S, V};
     let enters = |key, modifiers| {
         let events = chord_events(key, modifiers).unwrap();
-        enters_text(&Piece { events, text: None })
+        enters_text(&one_step(events))
     };
     let (none, shift) = (
         modifiers(false, false, false),

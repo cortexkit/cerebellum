@@ -2,7 +2,8 @@
 //!
 //! It types into windows of its own, and with `--notepad` also into a Notepad
 //! that it starts. It changes the keyboard layout of its own window, and
-//! switches Caps Lock on and off again. It writes only to its own output.
+//! switches Caps Lock on and off again. With `--load` it keeps every processor
+//! busy meanwhile. It writes only to its own output.
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
@@ -24,8 +25,8 @@ mod probe {
     use cerebellum_windows::{
         caps_lock_on, child_window_numbers, desktop_window_numbers, foreground_window_number,
         gui_thread_windows, keep_component_system_open, key_character, language_input_methods,
-        layout_is_input_method, layout_key, post_input, set_foreground_window,
-        thread_keyboard_layout, window_owner, window_routing_facts, RawInputPost,
+        layout_key, post_input, set_foreground_window, thread_keyboard_layout, window_owner,
+        window_routing_facts, RawInputPost,
     };
     use std::process::ExitCode;
     use std::ptr::{null, null_mut};
@@ -173,14 +174,14 @@ mod probe {
         }
     }
 
-    /// Real keys for `text`, or `None` if the layout lacks one of them.
+    /// Real keys for `text` with Shift where it is needed, or `None` if the layout
+    /// lacks one of them.
     fn real_keys(layout: usize, text: &str) -> Option<Vec<RawInputPost>> {
         let mut events = Vec::new();
         let mut shifted = false;
         for unit in text.encode_utf16() {
             let found = layout_key(layout, unit).filter(|found| found.modifiers < 2)?;
             let shift = found.modifiers == 1;
-            key_character(layout, found.key, shift).filter(|made| *made == unit)?;
             if shift != shifted {
                 events.push(key(LEFT_SHIFT, shifted));
                 shifted = shift;
@@ -191,6 +192,31 @@ mod probe {
             events.push(key(LEFT_SHIFT, true));
         }
         Some(events)
+    }
+
+    /// `text` as we type it: runs of keys that need no Shift, and a packet for
+    /// each other unit. Each step comes with its length.
+    fn steps(layout: usize, text: &str) -> Vec<(u16, Vec<RawInputPost>)> {
+        let mut steps: Vec<(u16, Vec<RawInputPost>)> = Vec::new();
+        let mut in_run = false;
+        for unit in text.encode_utf16() {
+            let found = layout_key(layout, unit)
+                .filter(|found| found.modifiers == 0)
+                .filter(|found| key_character(layout, found.key) == Some(unit));
+            let events = match found {
+                Some(found) => [false, true].map(|up| key(found.key.into(), up)),
+                None => packet(unit),
+            };
+            match steps.last_mut().filter(|_| in_run && found.is_some()) {
+                Some(run) => {
+                    run.0 += 1;
+                    run.1.extend(events);
+                }
+                None => steps.push((1, events.to_vec())),
+            }
+            in_run = found.is_some();
+        }
+        steps
     }
 
     fn text_of(field: u32) -> String {
@@ -295,12 +321,27 @@ mod probe {
     }
 
     fn in_front(target: Field) -> bool {
+        // Windows lets the program that sent the last input choose the window in
+        // front. This releases a key that no keyboard has.
+        post_input(0, &[key(0xE8, true)]);
+        thread::sleep(Duration::from_millis(50));
         set_foreground_window(target.window);
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(150));
         let focus = gui_thread_windows(target.thread)
             .ok()
             .and_then(|at| at.focus);
-        foreground_window_number() == Some(target.window) && focus == Some(target.field)
+        let front = foreground_window_number();
+        let ready = front == Some(target.window) && focus == Some(target.field);
+        if !ready {
+            let class = front.and_then(|front| window_routing_facts(front).ok());
+            println!(
+                "    in front is {front:?} of class {:?}, focus {focus:?}, wanted {} and {}",
+                class.map(|facts| facts.class),
+                target.window,
+                target.field
+            );
+        }
+        ready
     }
 
     fn verdict(name: &str, how: &str, text: &str, target: Field) {
@@ -331,9 +372,40 @@ mod probe {
                 slow.while_late(&mut || {
                     post_input(0, &keys);
                 });
-                verdict(name, "32 real keys in one batch", TEXT, target);
+                verdict(name, "32 real keys in one batch, with Shift", TEXT, target);
             }
             None => println!("| {name} | no real keys on layout {layout:x?} | | |"),
+        }
+        let plain = "written by a slow computer, 1234";
+        if let Some(keys) = layout.and_then(|layout| real_keys(layout, plain)) {
+            slow.while_late(&mut || {
+                post_input(0, &keys);
+            });
+            verdict(name, "32 real keys without Shift", plain, target);
+        }
+        if let Some(layout) = layout {
+            for text in [TEXT, "Hello Anna! \u{e4}\u{20ac}@\u{e9} Is it 5?"] {
+                let began = Instant::now();
+                let mut at = 0;
+                let mut late = 0;
+                let steps = steps(layout, text);
+                for (units, events) in &steps {
+                    // The app is late for every step.
+                    slow.while_late(&mut || {
+                        post_input(0, events);
+                    });
+                    at += units;
+                    if wait_for_caret(target.field, at, Duration::from_secs(2)).is_none() {
+                        late += 1;
+                    }
+                }
+                println!(
+                    "    {} steps in {:?}, not shown {late}",
+                    steps.len(),
+                    began.elapsed()
+                );
+                verdict(name, "in steps, as we type now", text, target);
+            }
         }
 
         // The app is late once, for the first of the packets.
@@ -412,18 +484,16 @@ mod probe {
             let start = Instant::now();
             let methods = language_input_methods(layout);
             println!(
-                "layout {layout:x}: thread says {seen:x?}, old input method {}, new input methods {methods:?} ({:?})",
-                layout_is_input_method(layout),
+                "layout {layout:x}: thread says {seen:x?}, input methods {methods:?} ({:?})",
                 start.elapsed()
             );
             for character in "aA1!ä€@é^`´'\t\n".chars() {
                 let unit = character as u16;
                 let found = layout_key(layout, unit);
                 let made = found.map(|found| {
-                    key_character(layout, found.key, found.modifiers & 1 != 0)
-                        .map(|unit| char::from_u32(unit.into()))
+                    key_character(layout, found.key).map(|unit| char::from_u32(unit.into()))
                 });
-                println!("    {character:?}: {found:x?} makes {made:?}");
+                println!("    {character:?}: {found:x?} makes {made:?} without Shift");
             }
             for text in ["aA1!", "zZyY-_", "aA1!äÖ"] {
                 if !in_front(target) {
@@ -469,7 +539,13 @@ mod probe {
 
     fn notepad() -> Option<Field> {
         let known = desktop_window_numbers().ok()?;
-        std::process::Command::new("notepad.exe").spawn().ok()?;
+        // Notepad outlives the probe, and must not keep its output open.
+        std::process::Command::new("notepad.exe")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(30) {
             thread::sleep(Duration::from_millis(500));
@@ -500,6 +576,29 @@ mod probe {
 
     pub fn run() -> ExitCode {
         keep_component_system_open().unwrap();
+        for (name, language) in [
+            ("English", 0x0409),
+            ("German", 0x0407),
+            ("Japanese", 0x0411),
+            ("Chinese", 0x0804),
+            ("Korean", 0x0412),
+            ("Vietnamese", 0x042A),
+            ("Hindi", 0x0439),
+        ] {
+            println!(
+                "input methods switched on for {name}: {:?}",
+                language_input_methods(language)
+            );
+        }
+        if std::env::args().any(|arg| arg == "--load") {
+            let processors = thread::available_parallelism().map_or(4, usize::from);
+            println!("{processors} processors kept busy");
+            for _ in 0..processors {
+                thread::spawn(|| loop {
+                    std::hint::spin_loop();
+                });
+            }
+        }
         println!("| app | sent as | text | arrived |");
         for class in ["EDIT", "RICHEDIT50W"] {
             let target = open_field(class);

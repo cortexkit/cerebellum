@@ -661,17 +661,16 @@ pub(in crate::platform::windows) fn run_native(
         NativeWork::Dispatch(action) => {
             let prepared =
                 super::pieces::Plan::new(action, binding.is_shell_desktop()).and_then(|plan| {
-                    let pieces = plan.len();
-                    let input = if behind {
-                        super::pieces::Input::behind(plan, hooks.known_input_fields())
+                    if behind {
+                        let known = hooks.known_input_fields();
+                        Ok(super::pieces::Input::behind(plan, known))
                     } else {
                         super::pieces::Input::in_front(
                             plan,
                             &binding,
                             Instant::now() + FOCUS_READ_IN_FRONT,
-                        )?
-                    };
-                    Ok((pieces, input))
+                        )
+                    }
                 });
             match prepared {
                 Ok(input) => Some(input),
@@ -741,9 +740,13 @@ pub(in crate::platform::windows) fn run_native(
             }),
         );
     }
-    let (pieces, input) = input.as_mut().expect("dispatch has pieces");
-    let report = run_watched_pieces(&observer, *pieces, hooks, cancelled, |index, hooks| {
-        run(
+    let input = input.as_mut().expect("dispatch has input");
+    // Only the keyboard of the field, seen with the first piece, decides how
+    // many there are.
+    let pieces = std::cell::Cell::new(input.pieces());
+    let count = || pieces.get();
+    let report = run_watched_pieces(&observer, count, hooks, cancelled, |index, hooks| {
+        let report = run(
             Arc::clone(&desk),
             || Ok(binding.clone()),
             Some(observer.clone()),
@@ -760,7 +763,9 @@ pub(in crate::platform::windows) fn run_native(
                     observed.cancelled,
                 )
             }),
-        )
+        );
+        pieces.set(input.pieces());
+        report
     })?;
     if let Some(field) = input.found.take() {
         hooks.input_field_found(field);
@@ -811,7 +816,7 @@ fn stop_between_pieces(
 /// to come.
 fn run_watched_pieces(
     observer: &NativeObserver,
-    count: usize,
+    count: impl Fn() -> usize,
     hooks: &mut dyn FrontedDispatchHooks,
     cancelled: &dyn Fn() -> bool,
     run_one: impl FnMut(usize, &mut dyn FrontedDispatchHooks) -> Result<BracketReport, DriverError>,
@@ -827,13 +832,14 @@ fn run_watched_pieces(
 }
 
 fn run_pieces(
-    count: usize,
+    count: impl Fn() -> usize,
     hooks: &mut dyn FrontedDispatchHooks,
     stop: impl Fn() -> Option<BracketStop>,
     mut run_one: impl FnMut(usize, &mut dyn FrontedDispatchHooks) -> Result<BracketReport, DriverError>,
 ) -> Result<BracketReport, DriverError> {
     let mut report = refusal(BracketStop::Cancelled);
-    for index in 0..count {
+    let mut index = 0;
+    while index < count() {
         if let Some(stop) = stop() {
             report.stop = Some(stop);
             break;
@@ -856,6 +862,7 @@ fn run_pieces(
             report.stop = Some(BracketStop::RestoreFailed);
             break;
         }
+        index += 1;
     }
     Ok(report)
 }

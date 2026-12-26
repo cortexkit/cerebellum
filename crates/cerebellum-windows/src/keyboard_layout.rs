@@ -8,12 +8,9 @@ use windows::Win32::UI::TextServices::{
     GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE, TF_IPP_FLAG_ENABLED,
     TF_PROFILETYPE_INPUTPROCESSOR,
 };
-use windows_sys::Win32::UI::Input::{
-    Ime::ImmIsIME,
-    KeyboardAndMouse::{
-        GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, VkKeyScanExW, HKL,
-        MAPVK_VK_TO_VSC, VK_CAPITAL, VK_LSHIFT, VK_SHIFT,
-    },
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, VkKeyScanExW, HKL,
+    MAPVK_VK_TO_VSC, VK_CAPITAL,
 };
 
 /// A virtual key and the modifiers that go with it, as `VkKeyScanExW` gives
@@ -48,18 +45,14 @@ pub fn layout_key(layout: usize, unit: u16) -> Option<LayoutKey> {
     (key != 0xFF).then_some(LayoutKey { key, modifiers })
 }
 
-/// The one UTF-16 unit this key makes, alone or with Shift, while Caps Lock is
+/// The one UTF-16 unit this key makes without a modifier, while Caps Lock is
 /// off. `None` for a key that makes nothing or several units, and for one that
 /// waits for the next key, such as an accent.
-pub fn key_character(layout: usize, key: u8, shift: bool) -> Option<u16> {
+pub fn key_character(layout: usize, key: u8) -> Option<u16> {
     // Without this flag, asking about an accent would leave it waiting for the
     // next key that this thread translates.
     const LEAVE_STATE_ALONE: u32 = 1 << 2;
-    let mut state = [0_u8; 256];
-    if shift {
-        state[usize::from(VK_SHIFT)] = 0x80;
-        state[usize::from(VK_LSHIFT)] = 0x80;
-    }
+    let nothing_held = [0_u8; 256];
     let mut units = [0_u16; 8];
     let key = u32::from(key);
     // SAFETY: Both buffers have the sizes that the call expects or is told.
@@ -68,7 +61,7 @@ pub fn key_character(layout: usize, key: u8, shift: bool) -> Option<u16> {
         ToUnicodeEx(
             key,
             scan,
-            state.as_ptr(),
+            nothing_held.as_ptr(),
             units.as_mut_ptr(),
             units.len() as i32,
             LEAVE_STATE_ALONE,
@@ -78,14 +71,8 @@ pub fn key_character(layout: usize, key: u8, shift: bool) -> Option<u16> {
     (count == 1).then_some(units[0])
 }
 
-/// Whether the layout is one of the older input methods.
-pub fn layout_is_input_method(layout: usize) -> bool {
-    // SAFETY: The call takes no pointers.
-    unsafe { ImmIsIME(handle(layout)) != 0 }
-}
-
-/// How many newer input methods the person has switched on for the language of
-/// this layout. Windows tells which of them is in use only to the thread that
+/// How many input methods the person has switched on for the language of this
+/// layout. Windows tells which of them is in use only to the thread that
 /// uses it. `None` if Windows doesn't say.
 pub fn language_input_methods(layout: usize) -> Option<usize> {
     let language = layout as u16;
@@ -122,4 +109,40 @@ pub fn language_input_methods(layout: usize) -> Option<usize> {
 pub fn caps_lock_on() -> bool {
     // SAFETY: GetKeyState takes only a virtual-key value.
     unsafe { GetKeyState(i32::from(VK_CAPITAL)) & 1 != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    /// Every key that the layout names for a plain letter makes that letter.
+    #[test]
+    fn windows_layout_names_the_keys_that_make_its_letters() {
+        assert_eq!(thread_keyboard_layout(0), None);
+        // SAFETY: The call takes no arguments.
+        let own = thread_keyboard_layout(unsafe { GetCurrentThreadId() });
+        let layout = own.expect("a thread of a session has a layout");
+        let mut checked = 0;
+        for unit in (b'a'..=b'z').map(u16::from) {
+            let Some(found) = layout_key(layout, unit).filter(|found| found.modifiers == 0) else {
+                continue;
+            };
+            assert_eq!(key_character(layout, found.key), Some(unit), "{found:?}");
+            checked += 1;
+        }
+        eprintln!("checked {checked} letters on layout {layout:x}");
+        assert_eq!(
+            layout_key(layout, 0xD83D),
+            None,
+            "no key makes half an emoji"
+        );
+    }
+
+    #[test]
+    fn windows_input_methods_of_a_language_can_be_counted() {
+        crate::keep_component_system_open().unwrap();
+        // US English has none in a new account, and an answer is what counts.
+        assert!(language_input_methods(0x0409_0409).is_some());
+    }
 }

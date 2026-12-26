@@ -262,8 +262,8 @@ pub use input_facts::{
 pub use junction_fixture::create_test_junction;
 #[cfg(windows)]
 pub use keyboard_layout::{
-    caps_lock_on, key_character, language_input_methods, layout_is_input_method, layout_key,
-    thread_keyboard_layout, LayoutKey,
+    caps_lock_on, key_character, language_input_methods, layout_key, thread_keyboard_layout,
+    LayoutKey,
 };
 #[cfg(windows)]
 pub use launch_facts::{
