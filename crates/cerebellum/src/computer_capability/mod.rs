@@ -855,8 +855,8 @@ where
         self
     }
 
-    /// Let a scripted plane serve the rows its wire fixture admits even though
-    /// Windows has no native app identity reader. This does not admit any rows.
+    /// Let wire tests use the scripted plane instead of the native Windows
+    /// app identity reader. The catalog and per-action admission still apply.
     #[cfg(all(test, target_os = "windows"))]
     pub(crate) fn with_wire_dispatch_for_test(mut self) -> Self {
         self.wire_dispatch_for_test = true;

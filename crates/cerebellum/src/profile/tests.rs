@@ -152,7 +152,8 @@ fn dead_attachment_owner() -> crate::profile_custody::SupervisorGeneration {
     }
 }
 
-// Profile custody reads native supervisor generations only on macOS and Linux.
+// On Windows a dead supervisor alone cannot rule out a surviving browser.
+// Windows releases the attachment only after checking the launch journal.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn attached_dead_supervisor_is_released_at_startup() {
@@ -190,7 +191,7 @@ fn attached_dead_supervisor_allows_a_later_launch() {
     launch.rollback_opened(opened).unwrap();
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[test]
 fn attached_live_supervisor_stays_busy() {
     let mut fixture =
@@ -210,14 +211,17 @@ fn a_windows_attachment_stays_busy_without_launch_journal_evidence() {
     use crate::profile_custody::{current_supervisor_generation, SupervisorGeneration};
 
     let current = current_supervisor_generation().unwrap();
-    let recorded = SupervisorGeneration::from_windows_filetime(current.pid, current.start_time + 1);
-    let mut fixture = AttachmentFixture::new(recorded);
-    assert_eq!(fixture.lifecycle.recover_startup().unwrap(), 0);
-    assert!(matches!(
-        fixture.prepare(),
-        PrepareResult::Closed(ProfileOutcome::ProfileBusy { .. })
-    ));
-    assert_eq!(fixture.record().state, ProfileState::Attached);
+    let replaced = SupervisorGeneration::from_windows_filetime(current.pid, current.start_time + 1);
+    let dead = SupervisorGeneration::from_windows_filetime(u32::MAX, 1);
+    for recorded in [replaced, dead] {
+        let mut fixture = AttachmentFixture::new(recorded);
+        assert_eq!(fixture.lifecycle.recover_startup().unwrap(), 0);
+        assert!(matches!(
+            fixture.prepare(),
+            PrepareResult::Closed(ProfileOutcome::ProfileBusy { .. })
+        ));
+        assert_eq!(fixture.record().state, ProfileState::Attached);
+    }
 }
 
 #[cfg(windows)]

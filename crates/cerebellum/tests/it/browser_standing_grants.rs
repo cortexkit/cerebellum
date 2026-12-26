@@ -13,7 +13,7 @@
     allow(
         dead_code,
         unused_imports,
-        reason = "some browser fixtures require the release key or Windows present/resume"
+        reason = "some browser fixtures require the Windows browser review key"
     )
 )]
 
@@ -2293,7 +2293,7 @@ async fn baseline_form_submit_still_asks() {
 }
 
 #[tokio::test]
-#[cfg(not(windows))] // Needs Windows present/resume.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn baseline_signed_in_typing_still_asks() {
     let mut fixture = Fixture::new();
     let route = fixture
@@ -2448,7 +2448,7 @@ async fn baseline_credential_and_payment_typing_remain_hard_refused() {
 }
 
 #[tokio::test]
-#[cfg(not(windows))] // Needs Windows present/resume.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn baseline_login_record_survives_plane_restart() {
     let scratch = cortexkit_test_support::ScratchDir::new("baseline-login-restart");
     let path = scratch.join("browser/signed-in-domains.json");
@@ -2785,7 +2785,7 @@ async fn only_a_frame_of_the_local_network_needs_an_answer_before_a_picture() {
 }
 
 #[tokio::test]
-#[cfg(not(windows))] // Needs Windows present/resume.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
 async fn baseline_seeded_legacy_profiles_require_typing_permission_everywhere() {
     let mut fixture = Fixture::new();
     let route = fixture

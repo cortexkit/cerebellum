@@ -96,6 +96,21 @@ fn config() -> BrowserConfig {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows_agent_browser_reviewed
+))]
+fn isolated_profile_service(
+    config: BrowserConfig,
+) -> cerebellum::browser_launch_service::ProductionLaunchService {
+    cerebellum::browser_launch_service::ProductionLaunchService::open_publishing(
+        config,
+        cerebellum::JournalPersistence::Isolated,
+        &cerebellum::launch_recovery::LaunchRecoveryRegistry::default(),
+    )
+}
+
 fn request(corr: u64, name: &str, arguments: Value) -> Frame {
     Frame::build_with_version(
         PROTOCOL_VERSION,
@@ -469,8 +484,11 @@ enum PageMove {
 struct RecordingLauncher {
     launches: Arc<Mutex<usize>>,
     accepted_launches: Mutex<Vec<cerebellum_core::identity::AcceptedBindFacts>>,
-    // Production profile custody is available only where the browser can launch.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows_agent_browser_reviewed
+    ))]
     profile_service: Option<cerebellum::browser_launch_service::ProductionLaunchService>,
     profile_directories: Mutex<Vec<std::path::PathBuf>>,
     page: CommittedPage,
@@ -537,7 +555,11 @@ impl BrowserSessionLauncher for RecordingLauncher {
         accepted: &cerebellum_core::identity::AcceptedBindFacts,
         _session_id: &str,
     ) -> Result<LaunchedBrowser, Value> {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows_agent_browser_reviewed
+        ))]
         if let Some(service) = &self.profile_service {
             let directory = service.take_and_return_profile_custody(accepted, _session_id)?;
             self.profile_directories.lock().unwrap().push(directory);
@@ -2328,13 +2350,12 @@ async fn unattested_project_cannot_reach_profile_launch() {
 #[cfg(any(not(windows), windows_agent_browser_reviewed))] // Drives a browser, unavailable without the Windows agent browser review.
 async fn an_empty_attested_project_refuses_launch_with_a_typed_reason() {
     let launcher = Arc::new(RecordingLauncher {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        profile_service: Some(
-            cerebellum::browser_launch_service::ProductionLaunchService::open(
-                config(),
-                cerebellum::JournalPersistence::Isolated,
-            ),
-        ),
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows_agent_browser_reviewed
+        ))]
+        profile_service: Some(isolated_profile_service(config())),
         ..RecordingLauncher::default()
     });
     let mut planes = permission_support::planes(
@@ -3022,17 +3043,7 @@ fn take_profile_custody_through_an_isolated_launch_service(data_home: &std::path
         browser_exit_observation_deadline_ms: 5_000,
         navigation_settle_deadline_ms: 10_000,
     };
-    #[cfg(unix)]
-    let service = cerebellum::browser_launch_service::ProductionLaunchService::open(
-        config,
-        cerebellum::JournalPersistence::Isolated,
-    );
-    #[cfg(windows)]
-    let service = cerebellum::browser_launch_service::ProductionLaunchService::open_publishing(
-        config,
-        cerebellum::JournalPersistence::Isolated,
-        &cerebellum::launch_recovery::LaunchRecoveryRegistry::default(),
-    );
+    let service = isolated_profile_service(config);
     let accepted = AcceptedBindFacts {
         identity: RouteIdentity {
             witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
@@ -9010,13 +9021,12 @@ async fn scope_admission_head_launches_for_agent_and_reads_standing_grants() {
     let (mut planes, _) = scope_admission_planes();
     // Exercise production profile selection and custody without starting Chrome.
     let launcher = Arc::new(RecordingLauncher {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        profile_service: Some(
-            cerebellum::browser_launch_service::ProductionLaunchService::open(
-                config(),
-                cerebellum::JournalPersistence::Isolated,
-            ),
-        ),
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            windows_agent_browser_reviewed
+        ))]
+        profile_service: Some(isolated_profile_service(config())),
         ..RecordingLauncher::default()
     });
     planes.launch_service = Some(launcher.clone());
@@ -9028,8 +9038,11 @@ async fn scope_admission_head_launches_for_agent_and_reads_standing_grants() {
     let launched = launcher.accepted_launches.lock().unwrap()[0].clone();
     assert_eq!(launched.identity.agent_project_id, "pj-scope-agent");
     assert!(launched.acts_as_agent);
-    // Windows has no production launcher; keep its route and grant checks below.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows_agent_browser_reviewed
+    ))]
     {
         assert_eq!(launcher.profile_directories.lock().unwrap().len(), 1);
         let service = launcher.profile_service.as_ref().unwrap();
@@ -9095,13 +9108,13 @@ async fn scope_admission_nondelegating_head_has_no_durable_profile_or_standing_a
         accepted.identity.resolve_profile().logical_profile_key,
         None
     );
-    // The direct custody check needs the macOS/Linux production launcher.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        windows_agent_browser_reviewed
+    ))]
     {
-        let service = cerebellum::browser_launch_service::ProductionLaunchService::open(
-            config(),
-            cerebellum::JournalPersistence::Isolated,
-        );
+        let service = isolated_profile_service(config());
         let refusal = service
             .take_and_return_profile_custody(&accepted, "no-profile-session")
             .unwrap_err();

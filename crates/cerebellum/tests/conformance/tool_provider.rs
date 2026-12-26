@@ -692,8 +692,11 @@ async fn export_served_flat_tools() {
     let _ = fs::remove_dir_all(root);
 }
 
-// This compares a live browser_use registration, which only macOS and Linux serve.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    windows_agent_browser_reviewed
+))]
 #[tokio::test]
 async fn live_daemon_catalog_preserves_registered_flat_definition() {
     let Some(home) = managed_settings::fenced_home(

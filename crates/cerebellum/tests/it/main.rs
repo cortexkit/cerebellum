@@ -32,7 +32,7 @@ mod image_resolve_v2;
 mod insulated_health;
 #[cfg(target_os = "macos")]
 mod keyboard_layout_copy;
-#[cfg(not(windows))] // Needs Windows present/resume for the held handoff fixtures.
+#[cfg(any(not(windows), windows_agent_browser_reviewed))]
 mod late_results;
 mod launch_outcome_vocabulary;
 mod mail_events;
