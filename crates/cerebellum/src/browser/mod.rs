@@ -2116,6 +2116,7 @@ impl BrowserPlane {
             Ok(snapshot) => snapshot,
             Err(error) => partial_error_result(&error),
         };
+        activity::at(url);
         let response_object = response
             .as_object_mut()
             .expect("navigation response is an object");

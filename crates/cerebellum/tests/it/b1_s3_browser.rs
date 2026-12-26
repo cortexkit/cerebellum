@@ -3314,7 +3314,7 @@ async fn landing_url_tokens_never_reach_activity() {
             BrowserCapability::Navigate,
             &json!({
                 "url": "https://requested.example.com/",
-                "intent": "drive a refused read into its separate audit ring",
+                "intent": "check a cross-origin redirect without reading the landing page",
                 "wait": "settle",
                 "severity": {"tier": 2, "credential": false, "financial": false},
                 "read_page": true
