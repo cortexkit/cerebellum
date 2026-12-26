@@ -481,16 +481,24 @@ const ANY_FOCUS: FocusNeed = FocusNeed {
 /// Whether a shortcut can put characters into a field.
 fn enters_text(piece: &Piece) -> bool {
     const V: u16 = 0x56;
+    const INSERT: u16 = 0x2D;
+    const CLEAR: u16 = 0x0C;
     let Some(chord) = piece.steps.first().and_then(|step| hot_key(&step.events)) else {
         return true;
     };
+    if chord.shift && !chord.alt && chord.key == INSERT {
+        // The older shortcut for pasting. No key name sends it today.
+        return true;
+    }
     match (chord.control, chord.alt) {
         // Windows sees AltGr as Control and Alt, and it makes characters.
         (false, false) | (true, true) => {
             matches!(chord.key, 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F)
         }
         (true, false) => chord.key == V,
-        (false, true) => false,
+        // Alt with a number of the keypad enters the character with that code when
+        // Alt goes up. Without Num Lock, Clear is the 5 there.
+        (false, true) => matches!(chord.key, CLEAR | 0x60..=0x69),
     }
 }
 
