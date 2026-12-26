@@ -106,6 +106,13 @@ pub struct Section {
     item_noun: &'static str,
 }
 
+impl Section {
+    /// One of the listed items, such as "calendar".
+    pub(crate) fn item_noun(&self) -> &'static str {
+        self.item_noun
+    }
+}
+
 /// The most options a section offers. A covering-scope source caps its own
 /// listing first (by recent activity); this keeps the apps' bound regardless.
 pub const MAX_SECTION_OPTIONS: usize = 1_000;

@@ -1,6 +1,7 @@
 //! Settings operations for per-agent ability access.
 
 mod automations;
+mod chosen;
 mod grant;
 mod listing;
 mod mail_address;

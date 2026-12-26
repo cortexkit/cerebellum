@@ -212,7 +212,7 @@ async fn messages_address_picks_match_the_recorded_samples() {
         ),
         (
             "grant.people",
-            "Turn on Messages for this Fonso",
+            "Turn on Messages for this Fonso: “Ada Abbott”, “+15550100007” and “friend019@example.org”",
             json!(three),
             vec![
                 "h:+15550100007",
@@ -259,7 +259,8 @@ async fn messages_address_picks_match_the_recorded_samples() {
     crate::handle_frame(frame(&request), &writer, &f.planes)
         .await
         .unwrap();
-    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    let summary = "Turn on Messages for this Fonso: “+15550100000” and “+15550100001”";
+    let corr = grant::confirmation(&mut outgoing, summary).await;
     grant::allow(&f, corr);
     let body = response(&mut outgoing).await;
     record.file("grant.old-reader.reply", &body);
@@ -536,7 +537,8 @@ async fn a_saved_messages_grant_never_defaults_to_all_chats_and_keeps_what_survi
     )
     .await
     .unwrap();
-    let corr = grant::confirmation(&mut outgoing, "Turn on Messages for this Fonso").await;
+    let summary = "Turn on Messages for this Fonso: “+15550110000”";
+    let corr = grant::confirmation(&mut outgoing, summary).await;
     grant::allow(&f, corr);
     response(&mut outgoing).await;
     assert_eq!(saved_picks(&f), [ada]);
