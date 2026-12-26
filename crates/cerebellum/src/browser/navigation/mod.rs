@@ -6,6 +6,13 @@ mod classification_golden;
 mod classification_index;
 mod cookies;
 mod fill;
+#[cfg_attr(
+    all(windows, not(windows_agent_browser_reviewed)),
+    allow(
+        dead_code,
+        reason = "a build without the review key has no browser to hand over"
+    )
+)]
 mod handoff;
 
 mod form_press;
