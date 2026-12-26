@@ -3303,7 +3303,7 @@ where
                 return Some(super::linux::semantic_element_refusal(reason));
             }
             let target = target?;
-            return match session.select(&target).await {
+            return match session.select_visible(&target).await {
                 Ok((current, _)) if &current == binding => None,
                 Err(reply) if reply["reason"] == "operator_app_blocked" => Some(reply),
                 Err(reply) if reply["reason"] == APP_UPDATED => {

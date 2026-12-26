@@ -741,6 +741,8 @@ where
                 &identity.conversation_key,
                 &consent.caller,
                 &request,
+                #[cfg(target_os = "linux")]
+                consent.can_ask_for_grants(),
             )
             .await
         {
@@ -789,6 +791,8 @@ where
                     &identity.conversation_key,
                     &consent.caller,
                     &request,
+                    #[cfg(target_os = "linux")]
+                    consent.can_ask_for_grants(),
                 )
                 .await
             {
@@ -987,11 +991,19 @@ where
         conversation_key: &str,
         caller: &GrantCaller,
         request: &TakeoverRequest,
+        #[cfg(target_os = "linux")] can_ask: bool,
     ) -> Result<(ProcessGrant, SyntheticAction, Option<u32>), Value> {
         #[cfg(target_os = "linux")]
         if let Some(session) = self.linux_session.as_ref() {
             return self
-                .place_x11(session, management, conversation_key, caller, request)
+                .place_x11(
+                    session,
+                    management,
+                    conversation_key,
+                    caller,
+                    request,
+                    can_ask,
+                )
                 .await;
         }
         let (image_id, points) = match request {
@@ -1272,6 +1284,7 @@ where
         conversation_key: &str,
         caller: &GrantCaller,
         request: &TakeoverRequest,
+        can_ask: bool,
     ) -> Result<(ProcessGrant, SyntheticAction, Option<u32>), Value> {
         use cerebellum_computer::platform::linux::pointer::UNVERIFIABLE;
         let unverifiable = || {
@@ -1284,7 +1297,7 @@ where
                 axis,
                 lines,
             } => {
-                let (grant, _) = session.select(target).await?;
+                let (grant, _) = session.select(target, can_ask).await?;
                 (
                     grant,
                     SyntheticAction::scroll_along(*axis, SyntheticScrollUnit::Line, *lines),

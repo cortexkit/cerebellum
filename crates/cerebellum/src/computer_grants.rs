@@ -1013,6 +1013,11 @@ pub struct ConsentContext {
 }
 
 impl ConsentContext {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_ask_for_grants(&self) -> bool {
+        !self.unattended && !self.agent_run && self.carrier.is_some()
+    }
+
     pub(crate) fn check_expected_app(
         &self,
         observed: Option<&ExpectedApp>,
@@ -1105,6 +1110,8 @@ pub struct GrantAdmission {
     /// Set when the answer this call waited on was `allow_always`: whether it
     /// was written to the store, or why not.
     pub persisted: Option<Result<(), String>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) accessibility: Option<linux_accessibility::Attempt>,
 }
 
 impl GrantAdmission {
@@ -1130,6 +1137,8 @@ impl GrantAdmission {
     /// The reason goes into `reason` only when the reply does not already
     /// carry one of its own, which would otherwise be overwritten.
     pub fn decorate(&self, reply: &mut Value) {
+        #[cfg(target_os = "linux")]
+        crate::computer_capability::hidden_apps::note_attempt(reply, self.accessibility);
         let (Some(persisted), Some(object)) = (self.persisted.as_ref(), reply.as_object_mut())
         else {
             return;
@@ -2071,6 +2080,8 @@ impl ComputerGrants {
                 _ = cancel.cancelled() => if context.route.route_open() && context.route.conversation_open() { LetGo::Detach } else { LetGo::Withdraw },
             }
         };
+        #[cfg(target_os = "linux")]
+        let mut accessibility = None;
         let result = self
             .wait_on_card(
                 &desk,
@@ -2080,6 +2091,8 @@ impl ComputerGrants {
                 completion,
                 context.park_limit,
                 cancelled,
+                #[cfg(target_os = "linux")]
+                &mut accessibility,
             )
             .await;
         drop(parked);
@@ -2115,6 +2128,8 @@ impl ComputerGrants {
                 }
                 Ok(GrantAdmission {
                     once,
+                    #[cfg(target_os = "linux")]
+                    accessibility,
                     #[cfg(takeover_timed_approval_reviewed)]
                     timed_takeover: timed_takeover.is_some(),
                     waited: true,
@@ -2180,6 +2195,8 @@ impl ComputerGrants {
                     timed_takeover: false,
                     waited: true,
                     persisted,
+                    #[cfg(target_os = "linux")]
+                    accessibility,
                 })
             }
             Ending::Settled(Settlement::Denied, _) => Err(ConsentRefusal::Denied {
@@ -2428,6 +2445,8 @@ impl ComputerGrants {
                     completion,
                     park_end.saturating_duration_since(tokio::time::Instant::now()),
                     cancelled,
+                    #[cfg(target_os = "linux")]
+                    &mut None,
                 )
                 .await;
             drop(parked);
@@ -2528,6 +2547,7 @@ impl ComputerGrants {
         mut completion: watch::Receiver<bool>,
         park: Duration,
         cancelled: impl std::future::Future<Output = LetGo>,
+        #[cfg(target_os = "linux")] accessibility: &mut Option<linux_accessibility::Attempt>,
     ) -> Ending {
         let park_end = tokio::time::Instant::now() + park;
         let raised_at_ms = desk
@@ -2555,7 +2575,17 @@ impl ComputerGrants {
                 };
                 if let Ok(Some(signal)) = settled {
                     // No waiting call may use the grant before the desk knows it was applied.
-                    let _ = desk.mark_applied(&waiter.ask_id);
+                    #[cfg(target_os = "linux")]
+                    let offer = desk
+                        .raised(&waiter.ask_id)
+                        .is_some_and(|card| linux_accessibility::approves_switch(&card, &ending));
+                    let marked = desk.mark_applied(&waiter.ask_id);
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = marked;
+                    #[cfg(target_os = "linux")]
+                    if offer && matches!(marked, Ok(true)) {
+                        *accessibility = Some(linux_accessibility::apply().await);
+                    }
                     signal.send_replace(true);
                 } else if settled.is_err() && !self.agent_grants.revoke_drain.ready() {
                     return Ending::Settled(Settlement::NotYet, None);
@@ -2712,6 +2742,12 @@ impl ComputerGrants {
         {
             card.elicitation_id
         } else {
+            #[cfg(target_os = "linux")]
+            let body = if offered.iter().any(|choice| *choice != DENY) {
+                Box::pin(linux_accessibility::disclose(body)).await
+            } else {
+                body
+            };
             let card = build(&body, deadline, carrier.requester_ref().as_deref(), None)
                 .map_err(|_| card_refusal(&CardEnding::DeliveryFailed))?
                 .everyday(device_check_setting);
@@ -3634,6 +3670,8 @@ pub use cards::AppProvenance;
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]
 pub use process_approval::ProcessApprovalReason;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_accessibility;
 pub(crate) mod shared_runtimes;
 pub(crate) mod terminal_apps;
 #[cfg(takeover_timed_approval_reviewed)]

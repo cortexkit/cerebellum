@@ -221,7 +221,16 @@ impl ConsentDrain {
                 answerable.push(card.clone());
                 continue;
             }
-            if card.kind.single_use() || card.lifecycle.deferred_use || adapter.has_pending(card) {
+            #[cfg(target_os = "linux")]
+            let accessibility_offer =
+                crate::computer_grants::linux_accessibility::pending_offer(card);
+            #[cfg(not(target_os = "linux"))]
+            let accessibility_offer = false;
+            if card.kind.single_use()
+                || card.lifecycle.deferred_use
+                || adapter.has_pending(card)
+                || accessibility_offer
+            {
                 answerable.push(card.clone());
                 continue;
             }

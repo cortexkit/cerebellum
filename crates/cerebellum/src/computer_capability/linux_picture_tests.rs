@@ -404,7 +404,7 @@ async fn native_picture_freshness(
         .linux_session
         .as_ref()
         .unwrap();
-    let (grant, _) = session.select("Picture App").await.unwrap();
+    let (grant, _) = session.select("Picture App", true).await.unwrap();
     let fence = cerebellum_computer::capture::open_fence();
     let mut backend = picture::Backend::new(Ok(desktop.clone()), |_| Ok(()));
     let start = StdInstant::now();

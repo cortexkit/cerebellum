@@ -1484,7 +1484,11 @@ async fn native_x11_binding_during_revalidation_stops_the_return_write() {
     let (_, seat) = rig.live_seat().await;
     let plane = rig.wire.computer.as_ref().unwrap();
     let domain = plane.fronting_lock.domain();
-    let (grant, _) = rig.session().select("Keyboard Fixture").await.unwrap();
+    let (grant, _) = rig
+        .session()
+        .select("Keyboard Fixture", true)
+        .await
+        .unwrap();
     // Let the first call register its restore before admitting the binder.
     // The blocked window manager still keeps revalidation from starting.
     let (release, _) = blocked_activation(&rig).await;

@@ -188,7 +188,7 @@ fn outcome_line(code: &str, object: &Map<String, Value>) -> Option<String> {
         // The app may be open but hidden, which the remedy says.
         "not_running"
             if text(object, "remedy")
-                == Some(crate::computer_capability::hidden_apps::APP_MAY_BE_HIDDEN) =>
+                .is_some_and(crate::computer_capability::hidden_apps::app_might_be_open) =>
         {
             return None
         }

@@ -1,14 +1,18 @@
-//! Read-only logind and session-bus queries. No query starts a D-Bus service.
+//! Logind and session-bus access. No query starts a D-Bus service.
 
 use std::collections::BTreeMap;
 use std::os::fd::AsFd;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::time::{timeout_at, Instant};
-use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant};
+use zbus::address::{transport::UnixSocket, Transport};
+use zbus::{connection::Builder, Connection, DynamicType, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::atspi::{guarded_call, unique_owner, CallError};
 use crate::bridge::{read_peer_credentials, PeerCredentials};
@@ -21,6 +25,9 @@ const LOGIN: &str = "org.freedesktop.login1";
 const LOGIN_PATH: &str = "/org/freedesktop/login1";
 const SYSTEMD: &str = "org.freedesktop.systemd1";
 const A11Y: &str = "org.a11y.Bus";
+const A11Y_PATH: &str = "/org/a11y/bus";
+const A11Y_STATUS: &str = "org.a11y.Status";
+const A11Y_ENABLED: &str = "IsEnabled";
 const SYSTEM_BUS: &str = "unix:path=/run/dbus/system_bus_socket";
 
 /// One entry of logind's `ListSessions`: id, account, account name, seat, path.
@@ -710,21 +717,103 @@ const SWITCH_LIMIT: Duration = Duration::from_millis(500);
 /// are open. `None` when the desktop doesn't answer as expected in time.
 pub async fn read_accessibility_switch(environment: &Environment) -> Option<bool> {
     let read = async {
-        let session = connect(environment.get("DBUS_SESSION_BUS_ADDRESS")?)
-            .await
-            .ok()?;
+        let session = switch_session(environment, effective_uid()).await?;
         let owner = unique_owner(&session, A11Y).await.ok()?;
-        property(
-            &session,
-            &owner,
-            "/org/a11y/bus",
-            "org.a11y.Status",
-            "IsEnabled",
-        )
-        .await
-        .ok()
+        read_switch_on(&session, &owner).await
     };
     timeout_at(Instant::now() + SWITCH_LIMIT, read).await.ok()?
+}
+
+/// Turn the switch on and read it back from the same owner. The two readings
+/// are before and after the write. No service is activated or asked to turn it off.
+pub async fn enable_accessibility_switch(environment: &Environment) -> Option<(bool, bool)> {
+    let enable = async {
+        let uid = effective_uid();
+        let session = switch_session(environment, uid).await?;
+        enable_switch_on(&session, uid).await
+    };
+    timeout_at(Instant::now() + Duration::from_secs(2), enable)
+        .await
+        .ok()?
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no arguments and returns the caller's effective uid.
+    unsafe { libc::geteuid() }
+}
+
+async fn switch_session(environment: &Environment, uid: u32) -> Option<Connection> {
+    let address: zbus::Address = environment.get("DBUS_SESSION_BUS_ADDRESS")?.parse().ok()?;
+    let Transport::Unix(unix) = address.transport() else {
+        return None;
+    };
+    let socket = match unix.path() {
+        UnixSocket::File(path) => SocketAddr::from_pathname(path),
+        UnixSocket::Abstract(name) => SocketAddr::from_abstract_name(name.as_bytes()),
+        _ => return None,
+    }
+    .ok()?;
+    let stream = tokio::net::UnixStream::connect_addr(&socket.into())
+        .await
+        .ok()?;
+    // Check the peer of the very socket used for the call, before D-Bus auth.
+    if stream.peer_cred().ok()?.uid() != uid {
+        return None;
+    }
+    let session = Builder::unix_stream(stream.into_std().ok()?)
+        .build()
+        .await
+        .ok()?;
+    if address
+        .guid()
+        .is_some_and(|guid| guid != session.server_guid().inner())
+    {
+        return None;
+    }
+    Some(session)
+}
+
+async fn read_switch_on(session: &Connection, owner: &str) -> Option<bool> {
+    property(session, owner, A11Y_PATH, A11Y_STATUS, A11Y_ENABLED)
+        .await
+        .ok()
+}
+
+async fn enable_switch_on(session: &Connection, uid: u32) -> Option<(bool, bool)> {
+    let owner = unique_owner(session, A11Y).await.ok()?;
+    if read_switch_on(session, &owner).await? {
+        return Some((true, true));
+    }
+    let owner_uid: u32 = guarded_call(
+        session,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "GetConnectionUnixUser",
+        &(&owner,),
+    )
+    .await
+    .ok()?;
+    if owner_uid != uid || unique_owner(session, A11Y).await.ok()? != owner {
+        return None;
+    }
+    // Never direct the write at the well-known name: a new owner must not
+    // receive a write intended for the owner whose property was read.
+    let written = guarded_call::<_, ()>(
+        session,
+        &owner,
+        A11Y_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        &(A11Y_STATUS, A11Y_ENABLED, Variant::from(true)),
+    )
+    .await
+    .is_ok();
+    let enabled = read_switch_on(session, &owner).await?;
+    if unique_owner(session, A11Y).await.ok()? != owner {
+        return None;
+    }
+    (written || !enabled).then_some((false, enabled))
 }
 
 async fn accessibility_address_on(session: &Connection) -> Result<String, SessionRefusal> {
@@ -741,7 +830,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::linux::net::SocketAddrExt;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::{SocketAddr, UnixListener};
     use std::process::{Child, Command, Stdio};
@@ -750,6 +838,8 @@ mod tests {
     use zbus::Message;
 
     use crate::atspi::reply_fixture::ReplyFixture;
+
+    mod accessibility_switch;
 
     static NEXT_BUS: AtomicUsize = AtomicUsize::new(0);
     const FIRST: &str = "/org/freedesktop/login1/session/first";
