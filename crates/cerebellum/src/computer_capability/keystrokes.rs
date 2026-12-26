@@ -196,8 +196,8 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
     }
 }
 
-/// The way out for a text of which too much would have to go out one character
-/// at a time.
+/// The remedy for a text that holds too many characters that no key of the
+/// field's keyboard layout makes.
 #[cfg(windows)]
 const OTHER_KEYBOARD_REMEDY: &str =
     "This text has many characters that this keyboard layout doesn't have. Use write_text.";
