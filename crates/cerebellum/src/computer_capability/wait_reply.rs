@@ -4,6 +4,16 @@ use cerebellum_computer::dispatch::WaitEvidence;
 use cerebellum_computer::dispatch::{WaitOutcome, WaitResult};
 use serde_json::{json, Value};
 
+/// The reason for refusing an app whose program or library was replaced on
+/// disk while it ran.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub(super) const APP_UPDATED: &str = "image_replaced_since_launch";
+
+/// Such an app stays refused until it has been restarted, so no reply may tell
+/// the agent to wait or to read once more.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub(super) const APP_UPDATED_REMEDY: &str = "The app was updated while it was open, so it can't be used until it starts again. Ask the person to close and open it.";
+
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 pub(super) fn wait_wire_reply(result: WaitResult) -> Value {
     let outcome = match result.outcome {
@@ -32,6 +42,7 @@ pub(super) fn wait_wire_reply(result: WaitResult) -> Value {
             "partial_accessibility_tree" => Some(
                 "Only part of the window could be checked. It may be too large or contain unreadable controls. Use read_state to see what is readable, or retry with a view that contains fewer items.",
             ),
+            APP_UPDATED => Some(APP_UPDATED_REMEDY),
             _ => None,
         };
         if let Some(remedy) = remedy {
