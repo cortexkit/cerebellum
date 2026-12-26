@@ -887,6 +887,7 @@ pub struct ConsentDesk {
     /// Told of each change to the registry. One of them can be the end of a card.
     changed: tokio::sync::Notify,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    started_at_ms: u64,
     /// The grant store's suspend-inclusive clock, read when each reply from
     /// the consent service arrives. A timed website answer is bounded by that
     /// arrival; without it the answer cannot grant a temporary permission.
@@ -961,6 +962,7 @@ impl ConsentDesk {
             waiting: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
+            started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
             unread_answers: Default::default(),
         }
@@ -992,6 +994,7 @@ impl ConsentDesk {
             waiting: Mutex::new(HashMap::new()),
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
+            started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
             unread_answers: Default::default(),
         }
@@ -1211,6 +1214,7 @@ impl ConsentDesk {
 
     #[cfg(test)]
     pub(crate) fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.started_at_ms = clock();
         self.clock = clock;
         self
     }
@@ -2319,7 +2323,10 @@ impl DeskSession<'_> {
                 return;
             }
             if card.lifecycle.settled_at_ms.is_some_and(|settled| {
-                (self.desk.clock)().saturating_sub(settled) >= 24 * 60 * 60 * 1000
+                // Give reports left by an earlier process a full chance to
+                // reach Approvals once this process is running again.
+                (self.desk.clock)().saturating_sub(settled.max(self.desk.started_at_ms))
+                    >= 24 * 60 * 60 * 1000
             }) {
                 if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                     current.lifecycle.report_undeliverable = true;
