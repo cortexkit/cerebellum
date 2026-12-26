@@ -176,6 +176,10 @@ export class NativeBridge {
       let detail = error.detail ?? {};
       // Chrome can say what happened to the tab only after the plan has stopped.
       if (error.reason === "cancelled" && entry.state?.cancelCause) detail = { ...detail, cancel_cause: entry.state.cancelCause };
+      if (detail.interaction_cause && !entry.contract.has(43)) {
+        const { interaction_cause: _cause, ...rest } = detail;
+        detail = rest;
+      }
       // An error without a reason comes from Chrome, outside the plan's own steps.
       if (!error.reason && error.commandMethod) detail = { ...detail, command_error: { method: error.commandMethod, ...debuggerError(error) } };
       // Every refusal carries the contract revision, so cerebellum can tell a

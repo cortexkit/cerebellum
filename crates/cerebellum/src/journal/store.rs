@@ -398,18 +398,28 @@ impl JournalStore {
     /// User-target metadata is confined to this origin-only policy event. The
     /// detail slot is readable by existing journal readers without changing own
     /// browser entries or retaining extension/CDP payloads.
-    pub(crate) fn commit_user_browser(
+    pub(crate) fn commit_user_browser<'a>(
         &mut self,
         identity: JournalIdentity,
         action: &str,
         origin: Option<&str>,
-        outcome: &str,
+        ending: impl Into<super::UserBrowserEnding<'a>>,
         input_dispatched: Option<bool>,
         key: Option<crate::browser::keys::Key>,
     ) -> Result<(), JournalError> {
+        let super::UserBrowserEnding {
+            outcome,
+            reason,
+            cause,
+        } = ending.into();
         let mut detail = serde_json::json!({"browser":"user","action":action,"origin":origin,"outcome":outcome,"input_dispatched":input_dispatched});
         if let Some(key) = key {
             detail["key"] = serde_json::json!(key.name());
+        }
+        for (name, code) in [("reason", reason), ("cause", cause)] {
+            if let Some(code) = code {
+                detail[name] = serde_json::json!(code);
+            }
         }
         let entry = JournalEntry {
             format_version: FORMAT_VERSION.to_string(),

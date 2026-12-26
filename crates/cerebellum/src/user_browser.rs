@@ -1052,51 +1052,6 @@ fn read_again(input_dispatched: bool) -> Value {
     reply
 }
 
-/// The trusted page events the extension's observer (`extension/sentinel.js`)
-/// counts as a person's input. A cause code names one of these.
-const OBSERVED_INPUT_EVENTS: [&str; 14] = [
-    "pointerdown",
-    "pointerup",
-    "mousedown",
-    "mouseup",
-    "click",
-    "dblclick",
-    "keydown",
-    "keypress",
-    "keyup",
-    "beforeinput",
-    "input",
-    "wheel",
-    "touchstart",
-    "touchend",
-];
-
-/// The extension's code for why a tab's interaction epoch last moved, kept
-/// only when it is in the extension's closed vocabulary:
-/// `input.<event>.<main|subframe>` for a person's input event in the main
-/// frame or a child frame, or `navigation.main` for a main-frame navigation
-/// the agent did not start. `navigation.subframe` is also accepted, though
-/// the extension no longer counts child-frame navigations. Any other string
-/// becomes `unrecognized`, so no page-supplied text can reach a reply.
-fn recognized_cause(code: Option<String>) -> Option<String> {
-    let code = code?;
-    let known = match code.split('.').collect::<Vec<_>>().as_slice() {
-        ["input", event, "main" | "subframe"] => OBSERVED_INPUT_EVENTS.contains(event),
-        ["navigation", "main" | "subframe"] => true,
-        _ => false,
-    };
-    Some(if known { code } else { "unrecognized".into() })
-}
-
-/// [`read_again`] when the tab's interaction epoch moved since the read,
-/// naming in `detail` the extension's code for the last thing that moved it
-/// (`unknown` when the extension gave none).
-fn epoch_moved(input_dispatched: bool, cause: Option<&str>) -> Value {
-    let mut reply = read_again(input_dispatched);
-    reply["detail"] = json!({"check":"interaction_epoch","cause":cause.unwrap_or("unknown")});
-    reply
-}
-
 /// [`read_again`] when the tab's committed document differs from the one the
 /// read saw, naming in `detail` which parts of its identity changed. Only
 /// booleans are reported, never the URLs or ids themselves.
@@ -1526,6 +1481,7 @@ fn decode_invocation(
                 {
                     reply["detail"] = json!({ "cancel_cause": word });
                 }
+                counted_input::note(&mut reply, &detail);
                 // Older copies of the extension sent "read again" for
                 // every refusal without a remedy, which tells an agent nothing.
                 let remedy = detail["remedy"]
@@ -2057,7 +2013,7 @@ async fn serve_scoped(
             &facts.identity,
             action,
             record_origin.as_deref(),
-            reply["outcome"].as_str().unwrap_or("refused"),
+            counted_input::ending(&reply),
             reply.get("input_dispatched").and_then(Value::as_bool),
             request_key(action, args),
         )
@@ -4694,7 +4650,11 @@ fn declared_severity(args: &Value) -> Result<Severity, Value> {
 mod agent_enforcement;
 mod argument_text;
 mod chrome_errors;
+mod counted_input;
 use chrome_errors::{cdp_error_detail, command_error, CdpError};
+#[cfg(test)]
+use counted_input::OBSERVED_INPUT_EVENTS;
+use counted_input::{epoch_moved, recognized_cause};
 mod document_peers;
 use document_peers::PeerScope;
 mod embedded_blocks;

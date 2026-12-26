@@ -393,28 +393,42 @@ fn image_caption(object: &Map<String, Value>) -> Option<String> {
     Some(caption)
 }
 
-/// What a person's-browser cause code means, in words. The code comes from the
-/// extension's closed vocabulary: `input.<event>.<main|subframe>` for a
-/// trusted page input event that fell outside the agent's own input windows,
+/// What a person's-browser cause code says happened, in words. The code comes
+/// from the extension's closed vocabulary: `input.<event>.<main|subframe>` for a
+/// trusted page input event that wasn't the agent's own,
 /// `navigation.<main|subframe>` for a navigation the agent did not start,
 /// `unrecognized` when the extension sent a code outside that vocabulary, and
 /// `unknown` when it sent none. `None` for any other text.
 fn cause_meaning(code: &str) -> Option<String> {
-    let frame = |kind: &str| match kind {
-        "main" => Some("the main frame"),
-        "subframe" => Some("a child frame"),
+    let place = |frame: &str, page: &str, embedded: &str| match frame {
+        "main" => Some(page.to_owned()),
+        "subframe" => Some(embedded.to_owned()),
         _ => None,
     };
     Some(match code.split('.').collect::<Vec<_>>().as_slice() {
-        ["input", event, kind] => format!(
-            "a trusted {event} event in {}, outside the Fonso's own input",
-            frame(kind)?
-        ),
-        ["navigation", kind] => {
-            format!("a navigation of {} the Fonso did not start", frame(kind)?)
+        ["input", event, frame] => {
+            let what = match *event {
+                "pointerdown" | "pointerup" | "mousedown" | "mouseup" | "click" => "a click",
+                "dblclick" => "a double click",
+                "keydown" | "keypress" | "keyup" => "a key press",
+                "beforeinput" | "input" => "a change in a field",
+                "wheel" => "a turn of the mouse wheel",
+                "touchstart" | "touchend" => "a touch",
+                _ => return None,
+            };
+            let place = place(frame, "on the page", "in an embedded page")?;
+            format!("After your last read there was {what} {place}, not from you")
         }
-        ["unrecognized"] => "the Alfonso extension sent a code outside the known vocabulary".into(),
-        ["unknown"] => "the Alfonso extension did not say what moved the interaction epoch".into(),
+        ["navigation", frame] => {
+            let place = place(frame, "in the tab", "in an embedded frame")?;
+            format!("After your last read another page was opened {place}, not by you")
+        }
+        ["unrecognized"] => {
+            "The Alfonso extension saw a use of the page, but named it with a word this tool doesn't know".into()
+        }
+        ["unknown"] => {
+            "The Alfonso extension saw a use of the page, but didn't say what it was".into()
+        }
         _ => return None,
     })
 }
@@ -429,7 +443,7 @@ fn signal_line(detail: &Map<String, Value>) -> Option<String> {
         "interaction_epoch" => {
             let cause = text(detail, "cause").unwrap_or("unknown");
             Some(match cause_meaning(cause) {
-                Some(meaning) => format!("Signal: {cause} ({meaning})."),
+                Some(meaning) => format!("{meaning} (signal: {cause})."),
                 None => format!("Signal: {cause}."),
             })
         }

@@ -17,6 +17,9 @@ const problemForMessage = reason => ({
   dispatch_deadline: "sample_timeout",
 })[reason] ?? "sample_failed";
 
+// How long the observer may take to acknowledge the mark of the next input.
+export const MARK_ACK_MS = 1000;
+
 // The trusted event types sentinel.js counts. Keep this list identical to its
 // `types` (a test compares them): a cause code names only one of these.
 export const OBSERVED_INPUT_EVENTS = ["pointerdown", "pointerup", "mousedown", "mouseup", "click", "dblclick", "keydown", "keypress", "keyup", "beforeinput", "input", "wheel", "touchstart", "touchend"];
@@ -109,6 +112,12 @@ export class InteractionEpochs {
       if (info.transitionQualifiers?.includes("client_redirect") && unwatchedMs <= UNWATCHED_LIMIT_MS) return;
     }
     this.countNavigation(record);
+  }
+
+  // The refusal for a tab whose counter moved, with the code of what moved it.
+  moved(tabId) {
+    const { cause } = this.record(tabId);
+    return new Refusal("interaction_epoch_changed", undefined, cause ? { interaction_cause: cause } : {});
   }
 
   // The address changed without a new document, so neither bump nor
@@ -251,7 +260,7 @@ export class InteractionEpochs {
     let acknowledged = false;
     let problem;
     try {
-      const limit = Math.min(250, Math.floor(deadline - start));
+      const limit = Math.min(MARK_ACK_MS, Math.floor(deadline - start));
       if (limit <= 0) {
         problem = "sample_timeout";
         throw unavailable(problem);
@@ -595,7 +604,7 @@ export class InteractionEpochs {
   async check(tabId, expected, continuity) {
     const actual = await this.sample(tabId, "input_check");
     if (Number.isSafeInteger(continuity) && this.record(tabId).continuity !== continuity) throw observerUnavailable();
-    if (!Number.isSafeInteger(expected) || actual !== expected) throw new Refusal("interaction_epoch_changed");
+    if (!Number.isSafeInteger(expected) || actual !== expected) throw this.moved(tabId);
   }
 
   async disable(tabId) {

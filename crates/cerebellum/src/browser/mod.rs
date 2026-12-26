@@ -1937,12 +1937,12 @@ impl BrowserPlane {
 
     /// Record user-target actions without page text, typed text, or URL paths.
     /// Existing own-browser entries are deliberately unchanged.
-    pub(crate) async fn journal_user_browser(
+    pub(crate) async fn journal_user_browser<'a>(
         &self,
         identity: &RouteIdentity,
         action: &str,
         origin: Option<&str>,
-        outcome: &str,
+        ending: impl Into<crate::journal::UserBrowserEnding<'a>>,
         input_dispatched: Option<bool>,
         key: Option<keys::Key>,
     ) -> Result<(), JournalError> {
@@ -1961,7 +1961,7 @@ impl BrowserPlane {
                 journal_identity(identity),
                 action,
                 origin,
-                outcome,
+                ending,
                 input_dispatched,
                 key,
             )

@@ -2086,7 +2086,7 @@ mod tests {
                     DISPATCHED_REMEDY,
                     "Input was dispatched to the person's browser.",
                     "Reason: state changed by person.",
-                    "Signal: input.keydown.main (a trusted keydown event in the main frame, outside the Fonso's own input).",
+                    "After your last read there was a key press on the page, not from you (signal: input.keydown.main).",
                 ],
             ),
             (
@@ -2098,7 +2098,7 @@ mod tests {
                     "Refused.",
                     CHANGED_REMEDY,
                     "Reason: state changed by person.",
-                    "Signal: input.pointerdown.subframe (a trusted pointerdown event in a child frame, outside the Fonso's own input).",
+                    "After your last read there was a click in an embedded page, not from you (signal: input.pointerdown.subframe).",
                 ],
             ),
             (
@@ -2110,7 +2110,7 @@ mod tests {
                     "Refused.",
                     CHANGED_REMEDY,
                     "Reason: state changed by person.",
-                    "Signal: navigation.main (a navigation of the main frame the Fonso did not start).",
+                    "After your last read another page was opened in the tab, not by you (signal: navigation.main).",
                 ],
             ),
             (
@@ -2122,7 +2122,7 @@ mod tests {
                     "Refused.",
                     CHANGED_REMEDY,
                     "Reason: state changed by person.",
-                    "Signal: unrecognized (the Alfonso extension sent a code outside the known vocabulary).",
+                    "The Alfonso extension saw a use of the page, but named it with a word this tool doesn't know (signal: unrecognized).",
                 ],
             ),
             (
@@ -2135,7 +2135,7 @@ mod tests {
                     DISPATCHED_REMEDY,
                     "Input was dispatched to the person's browser.",
                     "Reason: state changed by person.",
-                    "Signal: unknown (the Alfonso extension did not say what moved the interaction epoch).",
+                    "The Alfonso extension saw a use of the page, but didn't say what it was (signal: unknown).",
                 ],
             ),
             (
@@ -2179,7 +2179,7 @@ mod tests {
             [[
                 "The page read was not taken: state changed by person.",
                 "The page changed, or the person used it, after your last read. Take a new snapshot and act on what it shows now.",
-                "Signal: input.wheel.main (a trusted wheel event in the main frame, outside the Fonso's own input).",
+                "After your last read there was a turn of the mouse wheel on the page, not from you (signal: input.wheel.main).",
                 "tab: tab-1",
             ]
             .join("\n")]

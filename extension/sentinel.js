@@ -17,6 +17,11 @@
   let enabled = true;
   let activeMark;
   let lastStamp;
+  // As long as the worker waits for a command's reply (DEADLINES.reply in
+  // errors.mjs). A page can take seconds between the events of one click, in
+  // its own handlers or on a busy computer. Time isn't what tells the agent's
+  // events apart, the stamp is. So this only bounds a mark whose close was lost.
+  const MARK_LIFE_MS = 30000;
   // Only a worker with the probe's diagnostics opt-in asks, in its marks, for
   // the miss code and stamp offset of unattributed events. Without it, history
   // carries no per-event timing of the person's input relative to the agent's
@@ -26,6 +31,7 @@
   let nextAnchor = 0;
   taskEnd.port1.onmessage = ({ data }) => {
     if (activeMark?.anchor?.id === data) delete activeMark.anchor;
+    if (activeMark?.edits?.id === data) delete activeMark.edits;
   };
   const interactions = [];
   // Chrome 152 and later convert the agent's CDP wall-clock stamp W when they
@@ -123,7 +129,9 @@
     || node.localName === "input" && ["submit", "image"].includes(node.type);
   const enterTarget = node => {
     if (button(node) || ["a", "area"].includes(node?.localName) && node.hasAttribute("href")) return node;
-    if (node?.localName !== "input" || !["text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number"].includes(node.type)) return;
+    // Only the click of an implicit submission needs its exact button here. It
+    // has the current time; one on the focused element has the key's stamp.
+    if (node?.localName !== "input" || !["checkbox", "radio", "text", "search", "tel", "url", "email", "password", "date", "month", "week", "time", "datetime-local", "number"].includes(node.type)) return;
     const form = node?.form;
     if (!form) return;
     // Implicit submission chooses the first submit button in tree order with
@@ -137,7 +145,6 @@
     for (const expected of mark.expectations) {
       if (expected.target === "enter") elements.set(expected, enterTarget(focused));
       if (expected.target === "space" && (button(focused) || toggle(focused))) elements.set(expected, focused);
-      if (expected.target === "toggle" && toggle(focused)) elements.set(expected, focused);
       if (expected.target === "range" && focused?.localName === "input" && focused.type === "range") elements.set(expected, focused);
       if (expected.target === "focus") elements.set(expected, focused);
       if (expected.target === "anchor") elements.set(expected, target);
@@ -149,6 +156,18 @@
     && (expected.button === undefined || expected.button === event.button)
     && (expected.x === undefined || Math.abs(expected.x - Math.round(event.clientX)) <= 1 && Math.abs(expected.y - Math.round(event.clientY)) <= 1);
   const stampMatch = (mark, event) => mark.stamp !== undefined && event.timeStamp > 0 && Math.abs(event.timeStamp - mark.stamp) <= 2;
+  // When an event makes Chrome click something else, that click is trusted and
+  // keeps the first event's timeStamp: a label's click on its control, Enter on
+  // a link, Space on a summary. Neither a page nor a person can give an event
+  // the agent's stamp. It must follow the agent's event directly.
+  const echoes = (mark, expected, event) => expected.kind === "click" && (expected.echo || expected.detail === 0)
+    && mark.last === sequence - 1 && stampMatch(mark, event);
+  // A toolbar button often edits text with document.execCommand while the page
+  // handles the click. That sends a trusted `input` without a `beforeinput`,
+  // still in the task of the agent's event. What a person types, pastes, drops
+  // or dictates has a `beforeinput` first, which ends the chain.
+  const pageEdit = (mark, event) => event.type === "input" && typeof event.inputType === "string"
+    && mark.edits?.sequence === sequence - 1;
   // Probe diagnostics only (see `diagnostics`): name the first rule an
   // unattributed event failed, and how far its timeStamp was from the mark's
   // stamp, in tenths of a millisecond. Neither carries page content.
@@ -166,28 +185,40 @@
     && anchor.sequence === sequence - 1 && !anchor.event.defaultPrevented
     && (event.type !== "input" || !expected.requiresBeforeInput || (anchor.beforeInput && !anchor.beforeInput.defaultPrevented))
     && (!expected.inputTypes || expected.inputTypes.includes(event.inputType ?? null))
-    && (expected.data === undefined || event.data === expected.data)
-    && (expected.detail === undefined || event.detail === expected.detail);
+    && (expected.data === undefined || event.data === expected.data);
   const match = event => {
     if (activeMark && performance.now() >= activeMark.expires) dropMark();
     const mark = activeMark;
     if (!mark) return diagnostics ? { miss: "no_mark" } : {};
     const target = event.composedPath?.()[0] ?? event.target;
+    if (pageEdit(mark, event)) {
+      mark.last = mark.edits.sequence = sequence;
+      delete mark.anchor;
+      return { agent: mark.id };
+    }
     const index = mark.expectations.findIndex(expected => expected.kind === event.type && fieldsMatch(expected, event)
-      && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
-      && (expected.anchor ? derivedMatch(mark.anchor, expected, event) : stampMatch(mark, event)));
+      && (expected.detail === undefined || event.detail === expected.detail)
+      && (echoes(mark, expected, event) || !expected.echo
+        && (expected.target === undefined || target && mark.anchor?.elements.get(expected) === target)
+        && (expected.anchor ? derivedMatch(mark.anchor, expected, event) : stampMatch(mark, event))));
     if (index < 0) {
       const miss = diagnostics ? missed(mark, event) : {};
       delete mark.anchor;
+      delete mark.edits;
       return miss;
     }
     const [expected] = mark.expectations.splice(index, 1);
+    mark.last = sequence;
+    if (mark.pageEdits) {
+      mark.edits = { id: ++nextAnchor, sequence };
+      taskEnd.port2.postMessage(mark.edits.id);
+    }
     if (expected.anchor) {
       // Enter activation ends its chain. An implicit submit can follow
       // beforeinput, but it does not then insert a line break in the field.
       if (expected.target === "enter") {
         delete mark.anchor;
-      } else {
+      } else if (mark.anchor) {
         mark.anchor.sequence = sequence;
         if (event.type === "beforeinput") mark.anchor.beforeInput = event;
       }
@@ -202,6 +233,11 @@
   };
   const observe = (event) => {
     if (!event.isTrusted || !isAlive()) return;
+    // Chrome sends this `input` for every change of a checkbox or radio, also
+    // when a page's script clicks it, which it may do at any time. A person's
+    // change comes with a trusted `click`, or the press or key before it, and
+    // those count. So this event alone says nothing about a person.
+    if (event.type === "input" && toggle(event.composedPath?.()[0] ?? event.target)) return;
     sequence += 1;
     const outcome = match(event);
     // Matching fields and element references die with the mark. History keeps
@@ -234,9 +270,9 @@
       const valid = Number.isFinite(stamp) && stamp > 2 && wall - wallStamp >= 1000
         && (lastStamp === undefined || wallStamp - lastStamp >= 5);
       if (valid) lastStamp = wallStamp;
-      const mark = { id: message.mark, stamp: valid ? stamp : undefined, expectations: message.expectations, expires: age + 1000 };
+      const mark = { id: message.mark, stamp: valid ? stamp : undefined, expectations: message.expectations, pageEdits: message.pageEdits === true, expires: age + MARK_LIFE_MS };
       activeMark = mark;
-      mark.timer = setTimeout(() => { if (activeMark === mark) dropMark(); }, 1000);
+      mark.timer = setTimeout(() => { if (activeMark === mark) dropMark(); }, MARK_LIFE_MS);
       reply({ ...observation(), age, mark: mark.id, stampAccepted: valid });
       return;
     }
