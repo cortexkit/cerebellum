@@ -24,8 +24,9 @@ const RUN_LIMIT: Duration = Duration::from_secs(120);
 async fn signed_listener_round_trips_with_real_extension() {
     use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal, UserBrowserBridge};
 
-    // The program closes its process before it listens, and Chrome's native host
-    // still has to recognize it (`main`).
+    // The program closes its process before it listens (`main`), so this session
+    // does, too. A hosted runner's administrator can open closed processes, so a
+    // missing right doesn't fail here: `windows_closed_program.rs` checks that.
     #[cfg(windows)]
     {
         subc_os::windows_acl::restrict_current_process().unwrap();
