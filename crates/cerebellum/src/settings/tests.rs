@@ -15,6 +15,7 @@ fn default_approvals() -> ApprovalSettings {
     ApprovalSettings {
         #[cfg(takeover_timed_approval_reviewed)]
         takeover_timed: true,
+        website_access: WebsiteAccessMode::FullSite,
         ..Default::default()
     }
 }
