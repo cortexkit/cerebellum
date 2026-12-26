@@ -1,5 +1,5 @@
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-use super::UserBrowserBridge;
+use super::{ListenerState, UserBrowserBridge};
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use std::io;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -19,13 +19,21 @@ impl ListenerTask {
         bridge: UserBrowserBridge,
         mut bind: impl FnMut(UserBrowserBridge) -> io::Result<T> + Send + 'static,
     ) -> Self {
-        *bridge.0.listener_starting.lock().unwrap() = Some(tokio::time::Instant::now());
+        *bridge.0.listener_state.lock().unwrap() =
+            ListenerState::Starting(tokio::time::Instant::now());
         Self(tokio::spawn(async move {
             let mut delay = Duration::from_secs(3);
             let _listener = loop {
-                if let Ok(listener) = bind(bridge.clone()) {
-                    *bridge.0.listener_starting.lock().unwrap() = None;
-                    break listener;
+                match bind(bridge.clone()) {
+                    Ok(listener) => {
+                        *bridge.0.listener_state.lock().unwrap() = ListenerState::Idle;
+                        break listener;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                        *bridge.0.listener_state.lock().unwrap() = ListenerState::Unsupported;
+                        return;
+                    }
+                    Err(_) => {}
                 }
                 tokio::time::sleep(delay).await;
                 delay = Duration::from_secs(60);
@@ -142,5 +150,25 @@ mod tests {
         );
         advance(Duration::from_secs(120)).await;
         assert!(times.try_recv().is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn an_unsupported_linux_listener_does_not_retry_or_degrade_health() {
+        let bridge = UserBrowserBridge::new();
+        let (attempts, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let task = ListenerTask::with_bind(bridge.clone(), move |_| {
+            attempts.send(()).unwrap();
+            Err::<(), _>(io::ErrorKind::Unsupported.into())
+        });
+        assert_eq!(observed.recv().await, Some(()));
+        assert_eq!(
+            bridge.not_connected_remedy(),
+            super::super::LISTENER_UNSUPPORTED_REMEDY
+        );
+        tokio::time::advance(Duration::from_secs(300)).await;
+        assert_eq!(bridge.listener_health_message(), None);
+        assert!(task.0.is_finished());
+        assert_eq!(observed.recv().await, None);
     }
 }
