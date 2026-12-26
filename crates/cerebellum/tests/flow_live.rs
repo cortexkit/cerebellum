@@ -827,7 +827,7 @@ async fn assert_missing_computer_grant() {
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "macos"),
-    ignore = "production hardware identity for standing grants is only available on macOS"
+    ignore = "manual: production hardware identity for standing grants is only available on macOS"
 )]
 async fn standing_owner_grant_gets_past_consent_without_asking() {
     let Some(home) = managed_settings::fenced_home(

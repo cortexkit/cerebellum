@@ -200,7 +200,7 @@ fn wait_for_echoes(
 #[test]
 #[cfg_attr(
     target_arch = "aarch64",
-    ignore = "GitHub-hosted Windows Arm64 cannot acquire foreground for the owned fixture"
+    ignore = "manual: GitHub-hosted Windows Arm64 cannot acquire foreground for the owned fixture"
 )]
 fn github_hosted_absolute_mouse_probe_echoes_but_relative_zero_move_does_not() {
     if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
