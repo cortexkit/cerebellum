@@ -126,7 +126,7 @@ A Fonso can also fill a sign-in form in its own browser from a login you saved i
 This works on macOS; on Linux for calendar, reminders and contacts. Each of the five is an ability that you turn on for one Fonso at a time.
 
 1. In the Alfonso desktop app, right-click the Fonso in the list on the left and choose **Details…**. In the row **Made of**, press **Change…** and open the tab **Abilities**.
-2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list.
+2. Tick the box beside the ability, for example Calendar, and choose below it what the Fonso may read: single calendars, reminder lists, contact groups or mailboxes. For Messages, choose all chats or the phone numbers and addresses you list. In Apple Mail, you can also allow an entire account, including new mailboxes; Junk, Spam and Trash normally stay out unless you pick them separately.
 3. Press **Save** and confirm that it's you.
 4. Only on macOS: it asks for its own permission the first time. Calendar, Reminders and Contacts each ask once. Messages and Mail need **Full Disk Access** for the small helper app **Mail and Messages for Fonsos**; Alfonso shows you where to turn it on.
 

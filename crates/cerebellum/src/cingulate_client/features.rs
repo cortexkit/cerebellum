@@ -14,6 +14,8 @@ pub struct CingulateFeatures {
     pub secret_use_approval: bool,
     /// The requester can attach pick sections to a consent card.
     pub card_picks: bool,
+    /// The card's pick options can describe parents and children.
+    pub card_pick_layers: bool,
     /// The requester can require the person's device check on a consent card.
     pub card_presence: bool,
     /// The receiving service enforces Send-once choices on complete temporary previews.
@@ -77,6 +79,7 @@ pub(crate) fn from_catalog(body: &[u8]) -> Option<CingulateFeatures> {
         no_expiry: provides("consent-no-expiry/v1"),
         secret_use_approval: provides("secret-use-approval/v1"),
         card_picks: provides("consent-card-picks/v1"),
+        card_pick_layers: provides("card-pick-layers/v1"),
         card_presence: provides("card-presence/v1"),
         transient_preview_once: provides("transient-preview-once/v1"),
         option_presence: provides("option-presence/v1"),
@@ -231,6 +234,19 @@ mod tests {
             subc_ops: vec![],
         })
         .unwrap()
+    }
+
+    #[test]
+    fn card_pick_layers_requires_the_exact_approvals_declaration() {
+        let read = |module: &str, provides: &[&str]| {
+            from_catalog(&catalog(module, provides))
+                .unwrap()
+                .card_pick_layers
+        };
+        assert!(read("cingulate", &["card-pick-layers/v1"]));
+        assert!(!read("cingulate", &["consent-card-picks/v1"]));
+        assert!(!read("cingulate", &["card-pick-layers/v10"]));
+        assert!(!read("unrelated", &["card-pick-layers/v1"]));
     }
 
     #[test]

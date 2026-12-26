@@ -286,7 +286,7 @@ async fn validation_refuses_before_sending_a_check() {
     let f = Fixture::new();
     {
         let mut choices = f.choices.lock().unwrap();
-        *choices = (0..65)
+        *choices = (0..501)
             .map(|id| ScopeChoice {
                 id: format!("source-{id}"),
                 label: format!("Calendar {id}"),
@@ -747,6 +747,7 @@ async fn settings_grant_and_an_open_turn_on_card_only_commit_once_in_either_orde
         let service = ScriptedCingulate::new().accept_execution_reports();
         service.report_features(Some(CingulateFeatures {
             card_picks: true,
+            card_pick_layers: false,
             card_presence: true,
             no_expiry: true,
             answer_uptime: false,

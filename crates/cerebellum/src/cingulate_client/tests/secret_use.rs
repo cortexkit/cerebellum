@@ -109,6 +109,7 @@ fn dedicated_filing_stays_closed_for_every_generic_feature_combination() {
                     no_expiry,
                     secret_use_approval: true,
                     card_picks: false,
+                    card_pick_layers: false,
                     card_presence: false,
                     transient_preview_once: false,
                     option_presence: false,

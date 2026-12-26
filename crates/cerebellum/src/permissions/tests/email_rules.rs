@@ -226,6 +226,7 @@ async fn direct_block_revoke_keeps_the_rule_when_approvals_does_not_promise_the_
             no_expiry: true,
             secret_use_approval: true,
             card_picks: true,
+            card_pick_layers: false,
             card_presence: true,
             transient_preview_once: true,
             option_presence: false,

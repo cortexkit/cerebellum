@@ -156,7 +156,7 @@ async fn parameter_and_pick_refusals_match_the_wire_samples() {
     for name in ["not_offered", "no_picks", "ability_changed"] {
         sample(&f, name, name).await;
     }
-    *f.choices.lock().unwrap() = (0..65)
+    *f.choices.lock().unwrap() = (0..501)
         .map(|id| ScopeChoice {
             id: format!("source-{id}"),
             label: format!("Calendar {id}"),

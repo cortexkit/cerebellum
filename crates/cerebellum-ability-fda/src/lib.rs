@@ -1727,7 +1727,7 @@ mod tests {
         let first = helper.request(request.clone());
         assert_eq!(
             first["value"]["choices"],
-            json!([{"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"}])
+            json!([{"id":"account:a","label":"Another account 1"}])
         );
         let cursor = first["value"]["next_cursor"].as_str().unwrap();
         db.execute_batch("ALTER TABLE recipients DROP COLUMN position")
