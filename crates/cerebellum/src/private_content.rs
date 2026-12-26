@@ -26,7 +26,9 @@ mod agent_marks;
 mod delivery;
 mod format;
 mod recorder;
+mod restored;
 use format::SessionKey;
+pub(crate) use restored::take_over as take_over_restored;
 #[cfg(test)]
 mod format_tests;
 
