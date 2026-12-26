@@ -1019,9 +1019,8 @@ pub fn identity_inventory(deadline: Instant) -> Result<IdentityInventory, Identi
 
 type ListedIdentity = (u32, LiveIdentity, bool);
 
-/// Listing may omit unreadable identities; target resolution still needs the
-/// entire inventory to rule out another process with the same principal. The
-/// second value tells whether the list has every app: see [`lists_every_app`].
+/// Listing may omit unreadable identities. The second value tells whether the
+/// list has every app: see [`lists_every_app`].
 pub(crate) fn running_list(
     deadline: Instant,
 ) -> Result<(Vec<ListedIdentity>, bool), IdentityError> {
@@ -1404,10 +1403,14 @@ fn exact_identity_in_inventory(
     Ok(app.identity)
 }
 
+/// The running process of `principal`.
+///
+/// One that was found stands, also when the owner of another window couldn't be
+/// read: the app the person approved is the one that was identified. Such a
+/// window is normal, for example that of a program running as administrator, and
+/// must not stop the use of every other app. Only that none was found needs the
+/// whole list, because the unread window may be the app's.
 pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -> TargetResolution {
-    if let Err(reason) = inventory.require_complete() {
-        return TargetResolution::Unreadable(reason);
-    }
     let matches: Vec<_> = inventory
         .apps
         .iter()
@@ -1415,7 +1418,10 @@ pub fn resolve_principal(principal: &Principal, inventory: &IdentityInventory) -
         .collect();
     match matches.as_slice() {
         [app] => TargetResolution::Resolved(app.identity.grant(app.pid)),
-        [] => TargetResolution::NotRunning,
+        [] => match inventory.require_complete() {
+            Ok(()) => TargetResolution::NotRunning,
+            Err(reason) => TargetResolution::Unreadable(reason),
+        },
         apps => TargetResolution::Ambiguous(
             apps.iter()
                 .map(|app| TargetCandidate {
@@ -1782,6 +1788,32 @@ mod tests {
         assert!(exact_identity_in_inventory(&grant, inventory)
             .unwrap()
             .matches_grant(&grant));
+    }
+
+    #[test]
+    fn windows_an_unread_window_hides_only_an_app_that_was_not_found() {
+        let (grant, mut inventory) = exact_fixture();
+        inventory.unattributed_windows = 1;
+        let principal: Principal = grant.bundle_identity.parse().unwrap();
+        assert!(matches!(
+            resolve_principal(&principal, &inventory),
+            TargetResolution::Resolved(found) if found == grant
+        ));
+        let other = Principal::Unsigned {
+            sha256: [1; 32],
+            image_name: "other.exe".into(),
+        };
+        assert!(matches!(
+            resolve_principal(&other, &inventory),
+            TargetResolution::Unreadable(UnreadableReason::PartialWindowList {
+                unreadable_owners: 1
+            })
+        ));
+        inventory.unattributed_windows = 0;
+        assert!(matches!(
+            resolve_principal(&other, &inventory),
+            TargetResolution::NotRunning
+        ));
     }
 
     #[test]

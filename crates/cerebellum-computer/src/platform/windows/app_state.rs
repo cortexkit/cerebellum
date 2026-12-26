@@ -60,14 +60,15 @@ type ReadResult<T> = Result<T, ReadError>;
 /// The refusal word an action that met a locked screen at dispatch carries.
 pub const SCREEN_LOCKED: &str = "screen_locked";
 
+/// The running instances of an app that is about to be opened.
+///
+/// A window whose program couldn't be read doesn't count. If it is the app, for
+/// example as administrator, a second instance starts, which can be used.
 fn instances_for_principal(
     inventory: IdentityInventory,
     principal: &Principal,
     blocked: fn(&LiveIdentity) -> bool,
 ) -> Result<Vec<RunningAppInstance>, AppStateReadError> {
-    inventory
-        .require_complete()
-        .map_err(|_| AppStateReadError::Unreadable)?;
     let mut instances = Vec::new();
     for app in inventory
         .apps
