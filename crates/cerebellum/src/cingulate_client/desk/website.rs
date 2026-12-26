@@ -1157,7 +1157,7 @@ mod tests {
         came: std::sync::atomic::AtomicBool,
     }
 
-    impl RegistryStore for RemovalsComeIn {
+    impl super::super::RegistryStore for RemovalsComeIn {
         fn load(&self) -> Result<Vec<RaisedCard>, String> {
             Ok(self.cards.lock().unwrap().clone())
         }
