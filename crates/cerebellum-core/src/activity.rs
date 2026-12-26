@@ -1,11 +1,13 @@
 //! Best-effort action records. Nothing consults them to decide whether to act.
 
+mod call;
 mod disk;
 mod fields;
 #[cfg(test)]
 mod tests;
 mod worker;
 
+pub use call::CallLog;
 pub use fields::{Code, Detail, Place, Who};
 
 use std::{

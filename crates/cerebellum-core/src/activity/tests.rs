@@ -256,6 +256,53 @@ fn unwinding_and_cancelling_a_pending_action_finish_it_exactly_once() {
 }
 
 #[test]
+fn a_call_has_one_line_or_the_lines_of_its_effects() {
+    let log = ActivityLog::in_memory();
+    let call = |what| CallLog::new(&log, who(), Code::new(what));
+
+    let read = call("computer.read_state");
+    read.at(Place::app("com.apple.TextEdit"));
+    read.end(Code::new("completed"), &[Detail::ItemsRead(3)]);
+
+    let click = call("browser.click");
+    click.at(Place::site("https://example.com/private"));
+    click.begin().end(Code::new("completed"));
+    click.at(Place::site("https://example.org/next"));
+    click.begin().end(Code::new("completed"));
+    click.end(Code::new("completed"), &[]);
+
+    drop(call("browser.read"));
+
+    assert!(log.flush(WAIT));
+    let rows = rows(&log.lines());
+    let said: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let text = |key: &str| row[key].as_str().unwrap_or("").to_owned();
+            (text("do"), text("what"), text("where"), text("how"))
+        })
+        .collect();
+    let expected = [
+        (
+            "note",
+            "computer.read_state",
+            "com.apple.TextEdit",
+            "completed",
+        ),
+        ("begin", "browser.click", "https://example.com", ""),
+        ("end", "", "", "completed"),
+        ("begin", "browser.click", "https://example.org", ""),
+        ("end", "", "", "completed"),
+        ("note", "browser.read", "other", "not_finished"),
+    ];
+    assert_eq!(said.len(), expected.len(), "{rows:?}");
+    for ((a, b, c, d), expected) in said.iter().zip(expected) {
+        assert_eq!((a.as_str(), b.as_str(), c.as_str(), d.as_str()), expected);
+    }
+    assert_eq!(rows[0]["with"]["items"], 3);
+}
+
+#[test]
 fn only_origins_app_ids_bounded_codes_and_closed_detail_fields_are_recorded() {
     const MARKERS: &[&str] = &[
         "PRIVATE URL PATH",
