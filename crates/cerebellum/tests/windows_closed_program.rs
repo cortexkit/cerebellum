@@ -26,7 +26,8 @@ impl Drop for Running {
 /// program has closed itself to others.
 fn running_program() -> (Running, std::io::PipeReader) {
     let (mut manifest, output) = std::io::pipe().unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-cerebellum"));
+    let binary = cortexkit_test_support::ckdev_binary(env!("CARGO_BIN_EXE_ck-cerebellum"));
+    let mut command = Command::new(&binary);
     command
         .arg("--manifest")
         .stdin(Stdio::null())

@@ -15,7 +15,7 @@ fn windows_startup_pins_registration_before_dpi_and_runtime() {
         .expect("main pins the SDK decision");
     for before in [
         "subc_os::windows_acl::restrict_current_process()",
-        "cerebellum_windows::let_own_programs_verify_this_process()",
+        "cerebellum_windows::leave_image_query_to_the_person()",
         "subc_os::protect_current_thread()",
         "print_usage()",
         "cerebellum::doctor::run(",

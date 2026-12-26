@@ -28,7 +28,7 @@ const CLOSED: u32 = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | PROCESS_TE
 /// Windows says which file a process runs only through a handle with
 /// `PROCESS_QUERY_INFORMATION`. This adds that one right, for the person alone.
 /// Memory, handles and threads stay closed to everybody.
-pub fn let_own_programs_verify_this_process() -> io::Result<()> {
+pub fn leave_image_query_to_the_person() -> io::Result<()> {
     let user = crate::current_process_token_user_sid()?;
     let descriptor = Descriptor::new(&access_list(&user))?;
     let list = descriptor.access_list()?;

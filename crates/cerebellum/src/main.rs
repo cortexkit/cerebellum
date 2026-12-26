@@ -73,8 +73,8 @@ fn main() -> Result<std::process::ExitCode, cerebellum::ModuleError> {
         cerebellum::ModuleError::Message(format!("restrict current process: {error}"))
     })?;
     #[cfg(windows)]
-    cerebellum_windows::let_own_programs_verify_this_process().map_err(|error| {
-        cerebellum::ModuleError::Message(format!("let own programs verify this process: {error}"))
+    cerebellum_windows::leave_image_query_to_the_person().map_err(|error| {
+        cerebellum::ModuleError::Message(format!("leave the image query to the person: {error}"))
     })?;
     #[cfg(windows)]
     subc_os::protect_current_thread().map_err(|error| {
