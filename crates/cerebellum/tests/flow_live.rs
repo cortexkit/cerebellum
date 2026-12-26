@@ -743,74 +743,29 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
 }
 
 #[tokio::test]
+#[ignore = "manual: requires a release-attested computer build; on macOS, app resolution can ask ScreenCaptureKit for windows and requires an approved desktop"]
 async fn computer_flow_missing_grant_never_asks() {
     #[cfg(target_os = "macos")]
-    {
-        let opt_in = std::env::var_os("CEREBELLUM_DESK_TESTS");
-        if !run_computer_flow_on_approved_desk(opt_in.as_deref(), assert_missing_computer_grant())
-            .await
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "test computer_flow_missing_grant_never_asks ... SKIPPED: desk test not enabled"
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    assert_missing_computer_grant().await;
-}
+    // A preflight in this process cannot prove that the supervised module has
+    // Screen Recording: the daemon launches it as a separate privacy identity.
+    assert_eq!(
+        std::env::var_os("CEREBELLUM_DESK_TESTS").as_deref(),
+        Some(std::ffi::OsStr::new("1")),
+        "run only on an approved desktop with CEREBELLUM_DESK_TESTS=1"
+    );
 
-// Resolving the app before a grant check can ask ScreenCaptureKit for windows.
-// The daemon launches the module as a separate privacy identity, so a preflight
-// in this test process cannot establish whether the child has Screen Recording.
-#[cfg(target_os = "macos")]
-async fn run_computer_flow_on_approved_desk(
-    opt_in: Option<&std::ffi::OsStr>,
-    run: impl std::future::Future<Output = ()>,
-) -> bool {
-    if opt_in.is_none_or(|value| value != "1") {
-        return false;
-    }
-    run.await;
-    true
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn computer_flow_without_desk_opt_in_does_not_run_the_fixture() {
-    for opt_in in [None, Some("0".as_ref()), Some("true".as_ref())] {
-        assert!(
-            !run_computer_flow_on_approved_desk(opt_in, async {
-                panic!("a computer flow without desk opt-in must not reach the live fixture")
-            })
-            .await
-        );
-    }
-    let ran = std::cell::Cell::new(false);
-    assert!(run_computer_flow_on_approved_desk(Some("1".as_ref()), async { ran.set(true) }).await);
-    assert!(ran.get());
-}
-
-async fn assert_missing_computer_grant() {
     let Some(home) =
         managed_settings::fenced_home("computer_flow_missing_grant_never_asks", HANG_GUARD).await
     else {
         return;
     };
     let fixture = Fixture::start(home, "basal", false).await;
-    if fixture.computer_tools.is_empty() {
-        eprintln!(
-            "computer never-ask not exercised: the binary has no admitted computer capabilities; set CEREBELLUM_FLOW_E2E_BINARY to a release-attested build"
-        );
-        return;
-    }
     assert!(
         fixture
             .computer_tools
             .iter()
             .any(|name| name == "computer.wait"),
-        "computer.wait must be advertised for the app-grant assertion: {:?}",
+        "computer.wait must be advertised; set CEREBELLUM_FLOW_E2E_BINARY to a release-attested build: {:?}",
         fixture.computer_tools
     );
     let (mut client, channel, epoch) = route(&fixture, "basal").await;

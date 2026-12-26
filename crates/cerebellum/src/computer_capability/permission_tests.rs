@@ -56,6 +56,14 @@ fn context(state: PermissionLiveness) -> CapabilityAdvertisementContext {
             takeover_dispatch_review_revision: pin.clone(),
             app_use_fronting_review_revision: pin.clone(),
             windows_actuation_review_revision: pin.clone(),
+            #[cfg(windows)]
+            windows_app_identity_review_revision: pin.clone(),
+            #[cfg(windows)]
+            windows_app_state_review_revision: pin.clone(),
+            #[cfg(windows)]
+            windows_fronting_review_revision: pin.clone(),
+            #[cfg(windows)]
+            windows_input_bracket_review_revision: pin.clone(),
             release_signing_topology_revision: pin,
             vocabulary_digests: VocabularyDigestInputs {
                 manifest_digest: digest.clone(),
@@ -67,6 +75,8 @@ fn context(state: PermissionLiveness) -> CapabilityAdvertisementContext {
         permissions: readings(state),
         startup: StartupCapabilityProbe {
             permissions: readings(state),
+            #[cfg(windows)]
+            windows_elevation: cerebellum_computer::platform::WindowsElevation::Medium,
             ..Default::default()
         },
     }
@@ -117,9 +127,8 @@ fn permission_states_never_change_serialized_tool_definitions() {
             .is_empty(),
         "computer_use is offered exactly when the admitted set is nonempty"
     );
-    // Also build declarations with platform support enabled on every host. On
-    // non-macOS hosts, the HELLO message the module sends the daemon offers no
-    // computer plane at all, leaving every row untested there.
+    // Check platform declarations as well as the final HELLO, including rows
+    // that the module does not advertise.
     let live_declarations = capability_declarations(&context(PermissionLiveness::Live), true);
     #[cfg(not(target_os = "linux"))]
     assert_eq!(
@@ -297,21 +306,18 @@ mod wire {
         // Missing-permission calls must be advertised before they can return a
         // permission refusal. Build the admitted set with the production
         // advertisement function rather than installing a test-only list.
-        #[cfg(target_os = "macos")]
-        {
-            planes.computer_admitted = Arc::new(
-                crate::computer_release_evidence(&context(PermissionLiveness::Unavailable))
-                    .gate_admitted_capabilities
-                    .into_iter()
-                    .collect(),
-            );
-        }
-        // Windows does not yet advertise type. Admit the fixture request to
-        // exercise the shared reply without changing production advertisement.
-        #[cfg(target_os = "windows")]
-        {
-            planes.computer_admitted = Arc::new([format!("computer.{action}")].into());
-        }
+        planes.computer_admitted = Arc::new(
+            crate::computer_release_evidence(&context(PermissionLiveness::Unavailable))
+                .gate_admitted_capabilities
+                .into_iter()
+                .collect(),
+        );
+        assert!(
+            planes
+                .computer_admitted
+                .contains(&format!("computer.{action}")),
+            "the fixture's reviews must admit computer.{action}"
+        );
         planes.routes.insert(
             7,
             1,
