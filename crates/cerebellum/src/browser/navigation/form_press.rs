@@ -15,15 +15,17 @@ const MAX_NAME_BYTES: usize = 1024;
 impl DomClassificationContext<'_> {
     pub(super) fn form_press(&self, record: &NonTypeClassificationRecord) -> Option<FormPress> {
         // Only a form that sends a login can be covered by the login's approval.
-        if !record.activation_invokes_form_submit || !record.credential {
+        let submits = record.activation_invokes_form_submit;
+        if !(submits && record.credential || record.target_password) {
             return None;
         }
-        let button = *self.by_backend_id.get(&record.activation_backend_node_id)?;
-        let form = self.form_owner(button)?;
+        let target = *self.by_backend_id.get(&record.activation_backend_node_id)?;
+        let form = self.form_owner(target)?;
         let controls = self.indexes.controls_by_form.get(&form)?;
         // "Create account" can stand beside "Sign in" in one form.
         let mut submitters = controls.iter().filter(|&&index| self.is_submitter(index));
-        if submitters.next() != Some(&button) || submitters.next().is_some() {
+        let button = *submitters.next()?;
+        if submitters.next().is_some() || submits && button != target {
             return None;
         }
         if !controls
@@ -35,7 +37,66 @@ impl DomClassificationContext<'_> {
         Some(FormPress {
             method: self.submit_method(Some(button), form),
             destination_origin: self.plain_destination(button, form)?,
+            address: [(button, "formaction"), (form, "action")]
+                .into_iter()
+                .map(|(index, name)| self.nodes[index].attributes.get(name).cloned())
+                .chain(self.indexes.base_hrefs.iter().cloned().map(Some))
+                .collect(),
+            button: self.nodes[button].backend_node_id,
+            fields: self.fields(controls),
+            holds_frame: self.indexes.forms_with_frame.contains(&form),
         })
+    }
+
+    /// The controls that hold something the form sends. Other buttons are left
+    /// out, because a page may add one that shows the password.
+    fn fields(&self, controls: &[usize]) -> Vec<u64> {
+        let mut fields: Vec<_> = controls
+            .iter()
+            .map(|&index| &self.nodes[index])
+            .filter(|node| match node.local_name.as_str() {
+                "select" | "textarea" => true,
+                "input" => !node.attributes.get("type").is_some_and(|kind| {
+                    ["button", "reset", "submit", "image"]
+                        .iter()
+                        .any(|button| kind.eq_ignore_ascii_case(button))
+                }),
+                _ => false,
+            })
+            .map(|node| node.backend_node_id)
+            .collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// The forms that input into an element can reach. `path` is the element
+    /// and everything around it, `activated` the control that a click on it
+    /// passes on to. `None` when it can't be told.
+    pub(super) fn input_forms(&self, path: &[usize], activated: u64) -> Option<Vec<String>> {
+        // A click on such an element can land on a form inside it.
+        if self.indexes.holds_form[*path.first()?] {
+            return None;
+        }
+        let activated = *self.by_backend_id.get(&activated)?;
+        let mut forms = Vec::new();
+        for &index in path.iter().chain([&activated]) {
+            let form = if self.nodes[index].local_name == "form" {
+                index
+            } else if let Some(owner) = self.form_owner(index) {
+                if self.nodes[index].attributes.contains_key("form")
+                    && !self.plainly_in_form(index, owner)
+                {
+                    return None;
+                }
+                owner
+            } else {
+                continue;
+            };
+            forms.push(self.identity(form).identity().ok()?);
+        }
+        forms.sort_unstable();
+        forms.dedup();
+        Some(forms)
     }
 
     /// Whether Chrome can't have given the control another form than ours: it
@@ -191,20 +252,16 @@ mod tests {
 
     #[test]
     fn a_plain_form_names_its_method_and_site() {
-        let own = |method| {
-            Some(FormPress {
-                method,
-                destination_origin: OWN.into(),
-            })
+        let sent = |form: &[&str], button: &[&str]| {
+            let press = press(&page(form, button, vec![])).unwrap();
+            assert_eq!(press.destination_origin, OWN);
+            press.method
         };
+        assert_eq!(sent(&["method", "POST"], &[]), FormMethod::Post);
+        assert_eq!(sent(&[], &[]), FormMethod::Get);
         assert_eq!(
-            press(&page(&["method", "POST"], &[], vec![])),
-            own(FormMethod::Post)
-        );
-        assert_eq!(press(&page(&[], &[], vec![])), own(FormMethod::Get));
-        assert_eq!(
-            press(&page(&["method", "post"], &["formmethod", "get"], vec![])),
-            own(FormMethod::Get)
+            sent(&["method", "post"], &["formmethod", "get"]),
+            FormMethod::Get
         );
         assert_eq!(
             press(&page(
@@ -330,5 +387,85 @@ mod tests {
         assert!(press(&dom).is_some());
         dom["nodes"][4]["parentId"] = json!(7);
         assert!(press(&dom).is_none(), "a button in a shadow root");
+    }
+
+    /// The password field and the button describe the same form, and any change
+    /// of what the form sends or of where to makes the two differ.
+    #[test]
+    fn a_changed_form_is_no_longer_the_one_of_its_password_field() {
+        const FORM: &[&str] = &["method", "post", "action", "/in"];
+        let input = |attributes: &[&str]| json!({"nodeId":6,"backendNodeId":6,"parentId":2,"nodeType":1,"localName":"input","attributes":attributes});
+        let filled = press_of(&page(FORM, &[], vec![]), 4);
+        assert!(filled.is_some());
+        assert_eq!(filled, press(&page(FORM, &[], vec![])));
+        assert_eq!(
+            filled,
+            press(&page(FORM, &[], vec![input(&["type", "button"])])),
+            "a button that sends nothing"
+        );
+        let base = json!({"nodeId":6,"backendNodeId":6,"parentId":1,"nodeType":1,"localName":"base","attributes":["href","/app/"]});
+        let frame = json!({"nodeId":6,"backendNodeId":6,"parentId":2,"nodeType":1,"localName":"iframe","attributes":[]});
+        for changed in [
+            page(&["method", "post", "action", "/out"], &[], vec![]),
+            page(&["action", "/in"], &[], vec![]),
+            page(FORM, &["formaction", "/out"], vec![]),
+            page(FORM, &[], vec![input(&["type", "hidden"])]),
+            page(FORM, &[], vec![base]),
+            page(FORM, &[], vec![frame]),
+        ] {
+            assert_ne!(filled, press(&changed), "{changed}");
+        }
+        let mut other_button = page(FORM, &[], vec![]);
+        other_button["nodes"][4]["backendNodeId"] = json!(9);
+        assert_ne!(filled, press_of(&other_button, 9));
+    }
+
+    #[test]
+    fn input_reaches_the_forms_around_an_element_and_its_labels_control() {
+        let reached = |target: u64, more: Vec<Value>| {
+            classify_flattened_document(
+                page(&["id", "in"], &[], more).as_object().unwrap(),
+                &BackendNodeIdentity::new("target", "frame", target).unwrap(),
+                1,
+                OWN,
+            )
+            .unwrap()
+            .input_forms
+        };
+        let node = |id: u64, parent: u64, tag: &str, attributes: &[&str]| json!({"nodeId":id,"backendNodeId":id,"parentId":parent,"nodeType":1,"localName":tag,"attributes":attributes});
+        let form = |id: u64| {
+            NodeIdentityInput::new("target", "frame", id)
+                .identity()
+                .unwrap()
+        };
+        let own = Some(vec![form(2)]);
+        assert_eq!(reached(3, vec![]), own);
+        assert_eq!(reached(6, vec![node(6, 2, "div", &[])]), own);
+        assert_eq!(reached(6, vec![node(6, 1, "input", &["form", "in"])]), own);
+        assert_eq!(reached(6, vec![node(6, 1, "button", &[])]), Some(vec![]));
+        // A label passes its click on to the control that it names.
+        let label = |parent| {
+            vec![
+                node(6, 1, "label", &["for", "keep"]),
+                node(7, parent, "input", &["type", "checkbox", "id", "keep"]),
+            ]
+        };
+        assert_eq!(reached(6, label(2)), own);
+        assert_eq!(reached(6, label(1)), Some(vec![]));
+
+        for (case, inside) in [
+            ("a form", node(7, 6, "form", &[])),
+            ("an embedded page", node(7, 6, "iframe", &[])),
+            ("a control of a form", node(7, 6, "input", &["form", "in"])),
+        ] {
+            let outer = node(6, 1, "div", &[]);
+            assert_eq!(reached(6, vec![outer, inside]), None, "{case}");
+        }
+        assert_eq!(reached(6, vec![node(6, 1, "iframe", &[])]), None);
+        let twice = vec![
+            node(6, 1, "input", &["form", "in"]),
+            node(7, 1, "div", &["id", "in"]),
+        ];
+        assert_eq!(reached(6, twice), None, "two elements with the form's id");
     }
 }

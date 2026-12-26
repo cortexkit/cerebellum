@@ -729,8 +729,21 @@ impl OwnedBrowserProcess for Process {
             ] {
                 let (frame_id, in_frame) = self.field(place);
                 let identity = BackendNodeIdentity::new(TARGET, frame_id, node).unwrap();
+                let frame = frames
+                    .iter()
+                    .find(|frame| in_frame && frame.frame_id == LOGIN_FRAME);
+                let origin = frame.map_or(current_origin, |frame| &frame.origin);
                 let classification =
-                    classify_flattened_document(&dom, &identity, document_epoch, current_origin)
+                    classify_flattened_document(&dom, &identity, document_epoch, origin)
+                        .or_else(|_| {
+                            // An opaque frame has no origin to classify for.
+                            classify_flattened_document(
+                                &dom,
+                                &identity,
+                                document_epoch,
+                                current_origin,
+                            )
+                        })
                         .expect("the login field classifies");
                 let reference = format!("e{node}");
                 let value = page

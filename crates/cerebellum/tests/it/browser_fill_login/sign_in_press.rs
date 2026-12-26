@@ -7,6 +7,8 @@
 //! allows puts a card before the person.
 
 use super::*;
+use crate::image_resolve_v2::{answer_scope_describe, live_scope, scope_of};
+use subc_protocol::scope::{ParentState, ScopeAttributes, ScopeKind, ScopeStamp};
 
 const BUTTON: u64 = 14;
 const EXTRA: u64 = 30;
@@ -60,6 +62,34 @@ fn vault() -> VaultState {
         sign_in: Some(json!(true)),
         ..VaultState::default()
     }
+}
+
+/// Have a worker of the Fonso make the calls from here on.
+async fn call_as_worker(fixture: &Fixture) {
+    let mut facts = fixture
+        .planes
+        .routes
+        .accepted_bind_for_test(CHANNEL, EPOCH)
+        .unwrap();
+    let head = facts.scope.clone().unwrap();
+    let parent = scope_of(&head);
+    facts.scope = Some(
+        ScopeStamp::new(head.owner.clone(), "test-worker", 1, ScopeKind::Worker)
+            .with_owner_authorized(true)
+            .with_attributes(ScopeAttributes::new().with_on_behalf_of_agent(Some(AGENT.into())))
+            .with_parent(Some(parent.clone()))
+            .with_parent_state(Some(ParentState::Linked)),
+    );
+    fixture.planes.routes.insert_for_test(CHANNEL, EPOCH, facts);
+    // Every call of a worker asks the daemon for its Fonso.
+    let (writer, mut output) = mpsc::channel(8);
+    assert!(fixture.planes.scopes.control.connect(&writer));
+    let planes = fixture.planes.clone();
+    tokio::spawn(async move {
+        loop {
+            answer_scope_describe(&planes, &writer, &mut output, &parent, live_scope(&head)).await;
+        }
+    });
 }
 
 /// A severity that names sending a login.
@@ -231,6 +261,26 @@ async fn only_a_vault_that_says_sign_in_lets_the_login_cover_the_press() {
     }
 }
 
+/// The vault says so only when the person's permission covers the worker as well.
+#[tokio::test]
+async fn a_worker_presses_without_a_question_only_if_the_vault_says_sign_in() {
+    for sign_in in [Some(json!(true)), None, Some(json!(false))] {
+        let case = format!("a worker, sign_in: {sign_in:?}");
+        let covered = sign_in == Some(json!(true));
+        let vault = VaultState {
+            sign_in,
+            ..VaultState::default()
+        };
+        let fixture = fixture(sign_in_page(), vault).await;
+        call_as_worker(&fixture).await;
+        fixture.fill_covers(covered, &case).await;
+        if covered {
+            fixture.press_goes_through(&case).await;
+        }
+        fixture.press_asks(&case).await;
+    }
+}
+
 #[tokio::test]
 async fn a_login_with_an_empty_username_leaves_the_question() {
     let vault = VaultState {
@@ -385,18 +435,113 @@ async fn a_click_at_a_point_after_the_fill_brings_the_question_back() {
     fixture.press_asks("a point").await;
 }
 
+/// A page whose cookie notice lies over the sign-in form.
+fn page_with_cookie_notice() -> Page {
+    page_with(|page| {
+        page.more.extend([
+            element(EXTRA, 1, "form", &["id", "cookies"]),
+            named(EXTRA + 1, EXTRA, "button", "Accept", &["type", "button"]),
+            named(EXTRA + 2, 1, "button", "Open sign-in", &[]),
+        ])
+    })
+}
+
 #[tokio::test]
-async fn another_button_of_the_page_brings_the_question_back() {
-    let page = page_with(|page| {
-        page.more
-            .push(named(EXTRA, 1, "button", "Language", &["type", "button"]))
-    });
-    let fixture = fixture(page, vault()).await;
-    fixture.fill_covers(true, "another button").await;
-    let reply = fixture.click_named("Language", ordinary()).await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_eq!(fixture.presses(), [EXTRA]);
-    fixture.press_asks("another button").await;
+async fn closing_a_cookie_notice_or_opening_the_sign_in_box_doesnt_matter() {
+    let fixture = fixture(page_with_cookie_notice(), vault()).await;
+    for name in ["Accept", "Open sign-in"] {
+        let reply = fixture.click_named(name, ordinary()).await;
+        assert_eq!(reply["outcome"], "ok", "{name}: {reply}");
+    }
+    fixture.fill_covers(true, "clicked before").await;
+    for name in ["Accept", "Open sign-in"] {
+        let reply = fixture.click_named(name, ordinary()).await;
+        assert_eq!(reply["outcome"], "ok", "{name}: {reply}");
+    }
+    fixture.press_goes_through("clicked before and after").await;
+}
+
+#[tokio::test]
+async fn a_click_into_the_form_brings_the_question_back() {
+    type Extra = fn() -> Vec<Element>;
+    let extras: [(&str, Extra); 5] = [
+        ("a checkbox", || {
+            vec![named(EXTRA, FORM, "input", "Extra", &["type", "checkbox"])]
+        }),
+        ("a button that shows the password", || {
+            vec![named(EXTRA, FORM, "button", "Extra", &["type", "button"])]
+        }),
+        ("a field that names the form", || {
+            vec![named(EXTRA, 1, "input", "Extra", &["form", "in"])]
+        }),
+        ("a label outside the form for a field in it", || {
+            vec![
+                named(EXTRA, 1, "label", "Extra", &["for", "keep"]),
+                element(
+                    EXTRA + 1,
+                    FORM,
+                    "input",
+                    &["type", "checkbox", "id", "keep"],
+                ),
+            ]
+        }),
+        ("a drawn checkbox", || {
+            vec![named(EXTRA, FORM, "div", "Extra", &["role", "checkbox"])]
+        }),
+    ];
+    for (case, extra) in extras {
+        for before in [true, false] {
+            let page = page_with(|page| {
+                page.form_attributes.extend(words(&["id", "in"]));
+                page.more.extend(extra());
+            });
+            let fixture = fixture(page, vault()).await;
+            if !before {
+                fixture.fill_covers(true, case).await;
+            }
+            let reply = fixture.click_named("Extra", ordinary()).await;
+            assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+            if before {
+                fixture.fill_covers(false, case).await;
+            }
+            fixture.press_asks(case).await;
+        }
+    }
+}
+
+/// Nobody can say which form these clicks reach, so they count as clicks into
+/// the sign-in form.
+#[tokio::test]
+async fn a_click_whose_form_cant_be_told_brings_the_question_back() {
+    type Extra = fn() -> Vec<Element>;
+    let extras: [(&str, Extra); 3] = [
+        ("a form attribute that fits two elements", || {
+            vec![
+                element(EXTRA, 1, "form", &["id", "twice"]),
+                element(EXTRA + 1, 1, "div", &["id", "twice"]),
+                named(EXTRA + 2, 1, "input", "Extra", &["form", "twice"]),
+            ]
+        }),
+        ("an element with a form inside it", || {
+            vec![
+                named(EXTRA, 1, "section", "Extra", &[]),
+                element(EXTRA + 1, EXTRA, "form", &[]),
+            ]
+        }),
+        ("an element with an embedded page inside it", || {
+            vec![
+                named(EXTRA, 1, "section", "Extra", &[]),
+                element(EXTRA + 1, EXTRA, "iframe", &[]),
+            ]
+        }),
+    ];
+    for (case, extra) in extras {
+        let fixture = fixture(page_with(|page| page.more.extend(extra())), vault()).await;
+        fixture.fill_covers(true, case).await;
+        let reply = fixture.click_named("Extra", ordinary()).await;
+        assert_eq!(reply["outcome"], "ok", "{case}: {reply}");
+        fixture.press_asks(case).await;
+    }
 }
 
 #[tokio::test]
@@ -548,6 +693,34 @@ async fn a_form_whose_secret_fields_changed_after_the_fill_asks() {
         } else {
             fixture.press_asks(case).await;
         }
+    }
+}
+
+/// The form still sends a login to the same site, but it isn't the form any more
+/// that the login was filled into.
+#[tokio::test]
+async fn a_form_that_the_page_changed_after_the_fill_asks() {
+    type Change = fn(&mut Page);
+    let changes: [(&str, Change); 4] = [
+        ("another address on the same site", |page| {
+            page.form_attributes = words(&["method", "post", "action", "/close-account"])
+        }),
+        ("an address on the button", |page| {
+            page.more[0].attributes = words(&["formaction", "/close-account"])
+        }),
+        ("another field", |page| {
+            page.more
+                .push(element(EXTRA, FORM, "input", &["type", "hidden"]))
+        }),
+        ("another button", |page| {
+            page.more = vec![named(EXTRA, FORM, "button", "Sign in", &[])]
+        }),
+    ];
+    for (case, change) in changes {
+        let fixture = fixture(sign_in_page(), vault()).await;
+        fixture.fill_covers(true, case).await;
+        change(&mut fixture.page.lock());
+        fixture.press_asks(case).await;
     }
 }
 

@@ -11,7 +11,7 @@ pub(super) use dpkg_status::read_dpkg_package_status_at;
 pub use dpkg_status::DpkgPackageStatus;
 use dpkg_status::{DpkgInventory, DpkgStatus};
 use rpm_reader::RpmQuery;
-pub use rpm_reader::{RpmChromeOwner, RpmChromeStableStatus};
+pub use rpm_reader::{RpmBrowser, RpmBrowserOwner, RpmChromeStableStatus};
 
 const PKG_FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const RPM_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
@@ -1501,7 +1501,7 @@ mod tests {
         assert!(query_rpm(
             &root,
             system_db,
-            RpmQuery::ChromeStableStatus,
+            RpmQuery::BrowserStatus(RpmBrowser::ChromeStable),
             Instant::now() + RPM_QUERY_LIMIT,
         )
         .expect("rpm must confirm the stable package is absent from the private inventory")

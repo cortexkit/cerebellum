@@ -59,7 +59,7 @@ The Alfonso extension works with Google Chrome Stable:
 
 - **On macOS,** without any condition.
 - **On Windows,** when Chrome is installed for everyone on the computer, in `Program Files`. It doesn't work with a Chrome that was installed for your account only.
-- **On Linux,** when Chrome was installed from Google's `.deb` package (as on Ubuntu and Debian) or `.rpm` package (as on Fedora, openSUSE and RHEL). Debian's own Chromium package works, too. With a `.deb` package it needs Linux 5.3 or newer, with the `.rpm` package Linux 5.6 or newer (`uname -r` prints yours); Ubuntu 22.04, Debian 12 and RHEL 9 are new enough. It doesn't work with Chrome from Snap or Flatpak, or with Fedora's own Chromium.
+- **On Linux,** when Chrome was installed from Google's `.deb` package (as on Ubuntu and Debian) or `.rpm` package (as on Fedora, openSUSE and RHEL). Debian's and Fedora's own Chromium packages work, too. With a `.deb` package it needs Linux 5.3 or newer, with an `.rpm` package Linux 5.6 or newer (`uname -r` prints yours); Ubuntu 22.04, Debian 12 and RHEL 9 are new enough. It doesn't work with Chrome or Chromium from Snap or Flatpak.
 
 It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: the folder `cerebellum-extension` in CortexKit's data folder:
 
@@ -115,7 +115,7 @@ When a Fonso reaches a sign-in page in its own browser, it can hand the window t
 
 To save a sign-in in the Credential Vault, a Fonso can ask you to sign in once in a new, empty browser window. Your own browser isn't touched. After you sign in, the session is checked against a page of that site, the temporary window and its folder are deleted, and only then is the signed-in session saved in the vault. Fonsos later use it without seeing it.
 
-A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval. If you allow the login for signing in, you aren't asked again about the sign-in button: the Fonso can press the button of the form it just filled once. It asks as usual if it typed or clicked anything else on that page, if the form goes to another site or has more than one button that sends it, or if you have just answered **Don't allow** for that site.
+A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval. If you allow the login for signing in, you aren't asked again about the sign-in button: the Fonso can press the button of the form it just filled once, and so can a worker of the Fonso if your approval covers it. Closing a cookie notice or opening the sign-in box makes no difference. It asks as usual if it typed or clicked anything else in that form, if the page changed the form in the meantime, if the form goes to another site or has more than one button that sends it, or if you have just answered **Don't allow** for that site.
 
 ### Let a Fonso read your calendar, reminders, contacts, messages or mail
 

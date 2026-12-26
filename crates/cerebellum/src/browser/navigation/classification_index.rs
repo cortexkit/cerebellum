@@ -55,6 +55,10 @@ pub(super) struct DomIndexes {
     /// Document positions of the password inputs, in ascending order.
     password_orders: Vec<usize>,
     contenteditable: Vec<Option<bool>>,
+    /// Whether an element has a form, a control of one or an embedded page
+    /// inside it, so that a click on it can land there.
+    pub(super) holds_form: Vec<bool>,
+    pub(super) forms_with_frame: HashSet<usize>,
 }
 struct PreparedDocument {
     nodes: Vec<RawDomNode>,
@@ -566,6 +570,38 @@ impl PreparedDocument {
                 parent = parents[ancestor];
             }
         }
+        let is_frame =
+            |index: usize| matches!(counted[index].local_name.as_str(), "iframe" | "frame");
+        let forms_with_frame = (0..nodes.len())
+            .filter(|&index| is_frame(index))
+            .filter_map(|index| nearest[index].flatten())
+            .collect();
+        let mut holds_form = vec![false; nodes.len()];
+        for (index, node) in counted.iter().enumerate() {
+            if !is_frame(index)
+                && node.local_name != "form"
+                && !node.attributes.contains_key("form")
+                && !label_controls.contains_key(&index)
+            {
+                continue;
+            }
+            // What such an element itself belongs to can be told, except for an
+            // embedded page.
+            let mut pending = vec![index];
+            let mut start = true;
+            while let Some(current) = pending.pop() {
+                work.step();
+                if (!std::mem::take(&mut start) || is_frame(index))
+                    && std::mem::replace(&mut holds_form[current], true)
+                {
+                    continue;
+                }
+                // Chrome draws an element where its slot is, so both ways up count.
+                let slot = counted[current].assigned_slot_backend_node_id;
+                pending.extend(parents[current]);
+                pending.extend(slot.and_then(|slot| by_backend.get(&slot).copied()));
+            }
+        }
         Ok(Self {
             nodes,
             by_node,
@@ -581,6 +617,8 @@ impl PreparedDocument {
                 preceding_text_inputs,
                 password_orders,
                 contenteditable,
+                holds_form,
+                forms_with_frame,
             },
         })
     }

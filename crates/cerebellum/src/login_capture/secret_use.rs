@@ -4,7 +4,9 @@
 //! decoded by the small closed-shape reader below: even escaped strings are
 //! built directly in zeroizing storage, not in serde's ordinary scratch buffer.
 
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -69,6 +71,19 @@ impl LoginMaterialSource for VaultLoginSource {
                 workers_choice,
                 edit,
             }
+        })
+    }
+
+    fn announces_answers(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async {
+            let Some(path) = &self.connection_file else {
+                return false;
+            };
+            let provides = module_provides(path, "cingulate", ["consent-detach-vault/v1"]);
+            let [announces] = tokio::time::timeout(CATALOG_DEADLINE, provides)
+                .await
+                .unwrap_or_default();
+            announces
         })
     }
 

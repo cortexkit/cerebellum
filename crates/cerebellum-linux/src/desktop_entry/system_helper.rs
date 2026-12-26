@@ -2,7 +2,7 @@ use super::*;
 use std::time::Instant;
 
 pub use crate::identity::packages::{
-    DpkgPackageStatus, PackageSource, RpmChromeOwner, RpmChromeStableStatus,
+    DpkgPackageStatus, PackageSource, RpmBrowser, RpmBrowserOwner, RpmChromeStableStatus,
 };
 
 pub struct SystemHelperReading {
@@ -65,20 +65,22 @@ pub fn read_rpm_chrome_stable_status_until(
         )
 }
 
-/// Read which installed rpm packages own Google Chrome's program file. The list
-/// is empty without an rpm database, or when rpm doesn't have Chrome installed.
+/// Read which installed rpm packages own this browser's program file. The list
+/// is empty without an rpm database, or when rpm doesn't have it installed.
 /// The deadline bounds the rpm queries.
-pub fn read_rpm_chrome_owners_until(
+pub fn read_rpm_browser_owners_until(
     reader: &IdentityReader,
+    browser: RpmBrowser,
     deadline: Instant,
-) -> Result<Vec<RpmChromeOwner>, Refusal> {
+) -> Result<Vec<RpmBrowserOwner>, Refusal> {
     let root = open_path(Path::new("/")).map_err(|_| AppIdentityUnproven)?;
     reader
         .packages
         .lock()
         .map_err(|_| AppIdentityUnproven)?
-        .rpm_chrome_owners(
+        .rpm_browser_owners(
             &root,
+            browser,
             |file, key, algorithm| reader.digest(file, key, algorithm),
             deadline,
         )

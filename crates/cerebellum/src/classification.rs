@@ -319,22 +319,35 @@ pub struct NonTypeClassificationRecord {
     /// Ephemeral backend id used to resolve the exact destination in the DOM capture.
     #[serde(skip)]
     pub(crate) activation_backend_node_id: u64,
-    /// How the form would be sent, for a submit button that the approval of a
-    /// saved login may allow to be pressed. `None` when that isn't certain.
+    /// How the form would be sent: for a submit button that the approval of a
+    /// saved login may allow to be pressed, and for a password field, so that
+    /// the form can be compared later. `None` when that isn't certain.
     #[serde(skip)]
     pub(crate) form_press: Option<FormPress>,
     /// The press was allowed because of `form_press`, so the live check right
     /// before the input has to compare that as well. See [`Self::still_holds`].
     #[serde(skip)]
     pub(crate) bound_to_form_press: bool,
+    /// The forms that input into this element can reach, by identity. `None`
+    /// when that can't be told.
+    #[serde(skip)]
+    pub(crate) input_forms: Option<Vec<String>>,
 }
 
 /// How the only submit button of a form sends it, read strictly: a button whose
 /// form, method or destination could be read in more than one way has none.
+/// Two equal ones mean that the page didn't change the form in between.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FormPress {
     pub(crate) method: FormMethod,
     pub(crate) destination_origin: String,
+    /// Every attribute that has a say in the form's address, as written.
+    pub(crate) address: Vec<Option<String>>,
+    /// The button and the fields, by backend node id.
+    pub(crate) button: u64,
+    pub(crate) fields: Vec<u64>,
+    /// Input into an embedded page can matter to a form that holds one.
+    pub(crate) holds_frame: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -893,6 +906,7 @@ pub fn classify_non_type(
         activation_backend_node_id: activation_target.identity.backend_node_id,
         form_press: None,
         bound_to_form_press: false,
+        input_forms: None,
     };
     record.validate().map_err(|error| match error {
         ClassificationError::CanonicalRecordOutOfBounds => error,

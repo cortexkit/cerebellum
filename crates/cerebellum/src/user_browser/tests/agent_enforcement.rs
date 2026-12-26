@@ -130,7 +130,7 @@ async fn strict_all_sites_checks_the_held_documents_connected_address() {
 }
 
 #[tokio::test]
-async fn strict_all_sites_omits_nonpublic_frames_and_refuses_screenshot() {
+async fn strict_all_sites_omits_nonpublic_frames_and_blacks_them_out() {
     let (fixture, _) = all_sites_fixture(true);
     let tab = fixture.claim(1).await;
     fixture.state.lock().unwrap().child_url_override = Some("https://example.org/secret".into());
@@ -153,17 +153,21 @@ async fn strict_all_sites_omits_nonpublic_frames_and_refuses_screenshot() {
         );
         if !readable {
             assert_eq!(reply["omitted_frames"], 1, "{reply}");
-            let (image, _) = fixture
-                .call(
-                    1,
-                    json!({"browser":"user","action":"screenshot","tab":tab}),
-                    "deny",
-                )
-                .await;
-            assert_eq!(image["reason"], "landing_site_not_authorized", "{image}");
-            assert!(image.get("image").is_none());
         }
+        let image = all_sites_picture(&fixture, &tab).await;
+        assert_eq!(image["outcome"], "ok", "{peer:?}: {image}");
+        assert_eq!(frame_privacy::pixel(&image, 10, 10), [255, 0, 0]);
+        let embedded = if readable { [255, 0, 0] } else { [0, 0, 0] };
+        assert_eq!(frame_privacy::pixel(&image, 40, 35), embedded, "{peer:?}");
     }
+    fixture.state.lock().unwrap().child_peer = None;
+    for main_peer in [Some("10.0.0.4"), None] {
+        fixture.state.lock().unwrap().main_peer = main_peer;
+        let image = all_sites_picture(&fixture, &tab).await;
+        assert_eq!(image["reason"], "landing_site_not_authorized", "{image}");
+        assert!(image.get("image").is_none(), "{main_peer:?}: {image}");
+    }
+    fixture.state.lock().unwrap().main_peer = Some("8.8.8.8");
     fixture.state.lock().unwrap().incomplete_frame_coverage = true;
     let (image, _) = fixture
         .call(
@@ -174,6 +178,49 @@ async fn strict_all_sites_omits_nonpublic_frames_and_refuses_screenshot() {
         .await;
     assert_eq!(image["reason"], "landing_site_not_authorized", "{image}");
     assert!(image.get("image").is_none());
+}
+
+async fn all_sites_picture(fixture: &Fixture, tab: &str) -> Value {
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.screenshot_metrics = Some(image_frames::screenshot_metrics(100, 100));
+        state.screenshot_images = [frame_privacy::red_png(100)].into();
+    }
+    let (image, cards) = fixture
+        .call(
+            1,
+            json!({"browser":"user","action":"screenshot","tab":tab}),
+            "deny",
+        )
+        .await;
+    assert!(cards.is_empty(), "{cards:?}");
+    image
+}
+
+/// The picture is made under the permission for all public sites, which leaves
+/// out what the text leaves out, even if the part's own site is approved.
+#[tokio::test]
+async fn strict_all_sites_blacks_out_an_approved_part_with_an_unknown_address() {
+    let (fixture, store) = all_sites_fixture(true);
+    let site = GrantSubject::Origin("https://example.org".into());
+    seed(&store, BrowserTarget::UserBrowser, site);
+    let tab = fixture.claim(1).await;
+    {
+        let mut state = fixture.state.lock().unwrap();
+        state.child_url_override = Some("https://example.org/secret".into());
+        state.main_peer = Some("8.8.8.8");
+        state.child_peer = None;
+    }
+    let image = all_sites_picture(&fixture, &tab).await;
+    assert_eq!(image["outcome"], "ok", "{image}");
+    assert_eq!(frame_privacy::pixel(&image, 40, 35), [0, 0, 0]);
+
+    // The part moved between the two measurements around the picture.
+    fixture.state.lock().unwrap().frame_change = frame_privacy::FrameChange::OwnerMoved;
+    let image = all_sites_picture(&fixture, &tab).await;
+    assert_eq!(image["outcome"], "ok", "{image}");
+    assert_eq!(frame_privacy::pixel(&image, 10, 10), [0, 0, 0]);
+    assert_eq!(frame_privacy::pixel(&image, 40, 35), [0, 0, 0]);
 }
 
 #[tokio::test]

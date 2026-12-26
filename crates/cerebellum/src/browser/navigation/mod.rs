@@ -3823,12 +3823,14 @@ fn classify_indexed(
     let mut input = NonTypeClassificationInput::new(document_epoch, target, context.current_origin);
     let mut current = element_index;
     let mut visited = HashSet::from([current]);
+    let mut path = vec![current];
     while let Some(parent) = context.composed_parent(current) {
         if !visited.insert(parent) {
             return Err(ClassificationUnavailable::ComposedParentCycle {
                 node_id: nodes[parent].node_id,
             });
         }
+        path.push(parent);
         input.composed_ancestors.push(context.element(parent, true));
         current = parent;
     }
@@ -3875,6 +3877,7 @@ fn classify_indexed(
         });
     }
     record.form_press = context.form_press(&record);
+    record.input_forms = context.input_forms(&path, record.activation_backend_node_id);
     context.with_native_input_effects(record, node)
 }
 

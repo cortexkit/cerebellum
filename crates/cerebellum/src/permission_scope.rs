@@ -76,7 +76,7 @@ pub(crate) fn cursor_session(
     }
 }
 
-fn worker_parent(facts: &AcceptedBindFacts) -> Option<ScopeKey> {
+pub(crate) fn worker_parent(facts: &AcceptedBindFacts) -> Option<ScopeKey> {
     let stamp = facts.scope.as_ref()?;
     let parent = stamp.parent.as_ref()?;
     (stamp.kind == ScopeKind::Worker

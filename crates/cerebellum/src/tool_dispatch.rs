@@ -1883,6 +1883,9 @@ fn replay_action(
         Ok(Some(
             FlatDispatch::Browser { capability, .. } | FlatDispatch::Computer { capability, .. },
         )) => ReplayAction::Plane(capability),
+        Ok(Some(FlatDispatch::BrowserOpenTab { .. })) => {
+            ReplayAction::Plane(browser::NAVIGATE.to_owned())
+        }
         Ok(Some(FlatDispatch::BrowserKey { .. })) => ReplayAction::Plane(browser::CLICK.to_owned()),
         Ok(Some(FlatDispatch::UserBrowser {
             action, capability, ..
@@ -2289,6 +2292,19 @@ pub(super) async fn handle_tool_request_inner(
             return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
         }
     };
+    // This call holds the conversation's place in the queue, so no other call can
+    // start the browser between this check and the navigation.
+    if matches!(
+        translated,
+        Some(flat_tools::FlatDispatch::BrowserOpenTab { .. })
+    ) && planes
+        .sessions
+        .has_open_session(&accepted_facts.identity.conversation_key)
+    {
+        let mut reply = invalid_request_reply("action", "unsupported_value");
+        reply["remedy"] = json!(flat_tools::OWN_BROWSER_HAS_ONE_PAGE);
+        return send_tool_response(writer, ver, channel, epoch, corr, reply).await;
+    }
     if let Some(flat_tools::FlatDispatch::Management { method, params }) = translated.as_ref() {
         let mut management_frame = frame.clone();
         management_frame.body = serde_json::to_vec(&json!({
@@ -2496,8 +2512,8 @@ async fn serve_browser_with_consent_inner(
                 standing_caller(facts),
                 browser::with_grant_reply_store(
                     planes.management.unified_agent_grants().cloned(),
-                    browser::login_press::with_own_chat(
-                        browser::login_press::in_own_chat(facts),
+                    browser::login_press::with_login_press(
+                        browser::login_press::may_press(facts),
                         Box::pin(planes.browser.serve(&facts.identity, capability, arguments)),
                     ),
                 ),

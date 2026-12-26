@@ -241,7 +241,13 @@ impl BrowserPlane {
             return Err(error);
         }
         self.commit(identity, BrowserCapability::Type).await?;
-        self.note_page_input(identity, document.as_ref()).await;
+        self.note_page_input(
+            identity,
+            document.as_ref(),
+            dispatch.frame.as_ref(),
+            &dispatch.classification,
+        )
+        .await;
         let route_key = identity.conversation_key.clone();
         let text = text.to_owned();
         let characters = text.chars().count();

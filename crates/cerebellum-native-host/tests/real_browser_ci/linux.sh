@@ -17,11 +17,14 @@ case "$ID" in
     rpm_test=$(cargo test --locked --release -p cerebellum-bridge-protocol --lib --no-run --message-format=json |
       python3 "$(dirname "$0")/cargo-executable.py" cerebellum_bridge_protocol)
     install -m 755 -- "$rpm_test" /opt/ck-rpm-test
-    rpm_case=linux::rpm::tests::native_rpm_names_the_installed_google_chrome
+    chrome_case=linux::rpm::tests::native_rpm_names_the_installed_google_chrome
+    chromium_case=linux::rpm::tests::native_rpm_names_the_installed_fedora_chromium
     find_rpm_package() {
-      echo "Chrome's package with $1:"
-      runuser -u ck-browser-ci -- /opt/ck-rpm-test "$rpm_case" --exact --ignored --nocapture | tee /tmp/ck-rpm-test.log
-      grep -Fq '1 passed' /tmp/ck-rpm-test.log
+      for rpm_case in "$chrome_case" "$chromium_case"; do
+        echo "$rpm_case with $1:"
+        runuser -u ck-browser-ci -- /opt/ck-rpm-test "$rpm_case" --exact --ignored --nocapture | tee /tmp/ck-rpm-test.log
+        grep -Fq '1 passed' /tmp/ck-rpm-test.log
+      done
     }
     for _ in 1 2 3 4 5; do find_rpm_package 'no dpkg'; done
     # Some people install the dpkg program on Fedora. Its database is then empty in

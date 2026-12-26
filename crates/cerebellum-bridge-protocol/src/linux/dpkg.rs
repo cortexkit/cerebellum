@@ -2,7 +2,7 @@ use crate::{LinuxBrowser, LinuxPackage, LinuxPackageManager};
 use cerebellum_linux::bridge::{
     open_root_image, read_dpkg_file_list_contains, read_dpkg_records, read_dpkg_status,
 };
-use cerebellum_linux::desktop_entry::{read_dpkg_package_status, DpkgPackageStatus};
+use cerebellum_linux::desktop_entry::{read_dpkg_package_status, DpkgPackageStatus, RpmBrowser};
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -21,18 +21,34 @@ struct Browser {
     kind: LinuxBrowser,
     package: &'static str,
     executable: &'static str,
+    /// Whether a .deb package puts the browser at this path.
+    dpkg: bool,
+    /// The .rpm package that puts it there, if there is one.
+    rpm: Option<RpmBrowser>,
 }
 
-const BROWSERS: [Browser; 2] = [
+const BROWSERS: [Browser; 3] = [
     Browser {
         kind: LinuxBrowser::GoogleChrome,
         package: "google-chrome-stable",
-        executable: "/opt/google/chrome/chrome",
+        executable: RpmBrowser::ChromeStable.image(),
+        dpkg: true,
+        rpm: Some(RpmBrowser::ChromeStable),
     },
     Browser {
         kind: LinuxBrowser::Chromium,
         package: "chromium",
         executable: "/usr/lib/chromium/chromium",
+        dpkg: true,
+        rpm: None,
+    },
+    // Fedora's package. Its name is the same as Debian's, but not its path.
+    Browser {
+        kind: LinuxBrowser::Chromium,
+        package: RpmBrowser::FedoraChromium.package(),
+        executable: RpmBrowser::FedoraChromium.image(),
+        dpkg: false,
+        rpm: Some(RpmBrowser::FedoraChromium),
     },
 ];
 
@@ -48,7 +64,7 @@ pub(super) fn verify_image(path: &Path, image: &File) -> io::Result<(LinuxBrowse
     }
     for other in BROWSERS
         .into_iter()
-        .filter(|other| other.kind != browser.kind)
+        .filter(|other| other.executable != browser.executable)
     {
         if open_root_image(Path::new(other.executable))
             .and_then(|file| file.metadata())
@@ -67,7 +83,7 @@ pub(super) fn verify_image(path: &Path, image: &File) -> io::Result<(LinuxBrowse
             read_dpkg_package_status(browser.package)
                 .map_err(|_| invalid("dpkg's record of the browser is damaged or incomplete"))
         },
-        || rpm::chrome_version(deadline),
+        |package| rpm::version(package, deadline),
     )?;
     Ok((browser.kind, package))
 }
@@ -83,16 +99,18 @@ fn installed_package(
     browser: Browser,
     dpkg: io::Result<Option<String>>,
     dpkg_status: impl FnOnce() -> io::Result<DpkgPackageStatus>,
-    rpm: impl FnOnce() -> io::Result<String>,
+    rpm: impl FnOnce(RpmBrowser) -> io::Result<String>,
 ) -> io::Result<LinuxPackage> {
-    let (manager, version) = match dpkg? {
-        Some(version) => (LinuxPackageManager::Dpkg, version),
-        None if browser.kind != LinuxBrowser::GoogleChrome
-            || dpkg_status()? == DpkgPackageStatus::Installed =>
-        {
-            return Err(invalid("no installed dpkg record lists the browser"))
+    let (manager, version) = match (dpkg?, browser.rpm) {
+        (Some(version), _) if browser.dpkg => (LinuxPackageManager::Dpkg, version),
+        (None, Some(package)) if dpkg_status()? != DpkgPackageStatus::Installed => {
+            (LinuxPackageManager::Rpm, rpm(package)?)
         }
-        None => (LinuxPackageManager::Rpm, rpm()?),
+        _ => {
+            return Err(invalid(
+                "no installed package of the expected kind lists the browser",
+            ))
+        }
     };
     Ok(LinuxPackage {
         manager,
@@ -171,6 +189,7 @@ fn package_version(
 mod tests {
     use super::*;
 
+    const FEDORA_CHROMIUM: &str = "/usr/lib64/chromium-browser/chromium-browser";
     const CHROMIUM_RECORD: &str = "Package: chromium\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2:132.0.0-1~deb12u1+test\nDescription: Chromium\n a multiline description\n";
 
     fn listed_version(status: &str, available_list: Option<&str>) -> io::Result<String> {
@@ -195,7 +214,7 @@ mod tests {
             name: "google-chrome-stable".into(),
             version: version.into(),
         };
-        let unasked = || panic!("rpm must not be asked");
+        let unasked = |_| panic!("rpm must not be asked");
         let known = || panic!("dpkg has already named the package");
         assert_eq!(
             installed_package(chrome(), Ok(Some("143.0-1".into())), known, unasked).unwrap(),
@@ -205,7 +224,17 @@ mod tests {
             DpkgPackageStatus::NoDatabase,
             DpkgPackageStatus::NotInstalled,
         ] {
-            let ask = |rpm| installed_package(chrome(), Ok(None), || Ok(absent), || rpm);
+            let ask = |rpm| {
+                installed_package(
+                    chrome(),
+                    Ok(None),
+                    || Ok(absent),
+                    |asked| {
+                        assert_eq!(asked, RpmBrowser::ChromeStable);
+                        rpm
+                    },
+                )
+            };
             assert_eq!(
                 ask(Ok("143.0-2".into())).unwrap(),
                 package(LinuxPackageManager::Rpm, "143.0-2")
@@ -227,6 +256,34 @@ mod tests {
     }
 
     #[test]
+    fn fedoras_chromium_comes_from_rpm_only() {
+        let chromium = || browser_at_path(Path::new(FEDORA_CHROMIUM)).unwrap();
+        let absent = || Ok(DpkgPackageStatus::NoDatabase);
+        let package = installed_package(chromium(), Ok(None), absent, |asked| {
+            assert_eq!(asked, RpmBrowser::FedoraChromium);
+            Ok("159.0-1.fc45".into())
+        });
+        assert_eq!(
+            package.unwrap(),
+            LinuxPackage {
+                manager: LinuxPackageManager::Rpm,
+                name: "chromium".into(),
+                version: "159.0-1.fc45".into(),
+            }
+        );
+        let refused = |_| Err(invalid("rpm"));
+        assert!(installed_package(chromium(), Ok(None), absent, refused).is_err());
+
+        let unasked = |_| panic!("rpm must not be asked");
+        let installed = || Ok(DpkgPackageStatus::Installed);
+        assert!(installed_package(chromium(), Ok(None), installed, unasked).is_err());
+        let damaged = || Err(invalid("dpkg"));
+        assert!(installed_package(chromium(), Ok(None), damaged, unasked).is_err());
+        let from_deb = Ok(Some("159.0-1".into()));
+        assert!(installed_package(chromium(), from_deb, installed, unasked).is_err());
+    }
+
+    #[test]
     fn a_dpkg_error_refuses_without_asking_rpm() {
         let two_records = package_version(
             &format!("{CHROMIUM_RECORD}\n{CHROMIUM_RECORD}"),
@@ -241,7 +298,7 @@ mod tests {
         ] {
             assert!(failed.is_err());
             let absent = || Ok(DpkgPackageStatus::NotInstalled);
-            let unasked = || panic!("rpm must not be asked");
+            let unasked = |_| panic!("rpm must not be asked");
             assert!(installed_package(chrome(), failed, absent, unasked).is_err());
         }
     }
@@ -353,7 +410,14 @@ mod tests {
                 .kind,
             LinuxBrowser::Chromium
         );
+        assert_eq!(
+            browser_at_path(Path::new(FEDORA_CHROMIUM)).unwrap().kind,
+            LinuxBrowser::Chromium
+        );
         for path in [
+            "/usr/lib64/chromium-browser/chromium-browser.sh",
+            "/usr/lib64/chromium-browser/headless_shell",
+            "/usr/bin/chromium-browser",
             "/opt/google/chrome/chrome (deleted)",
             "/opt/google/chrome/chrome-sandbox",
             "/opt/google/chrome/chrome_crashpad_handler",

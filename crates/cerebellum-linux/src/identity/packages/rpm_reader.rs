@@ -8,21 +8,43 @@ pub enum RpmChromeStableStatus {
     Installed,
 }
 
-/// An installed rpm package that owns Google Chrome's program file.
+/// An installed rpm package that owns a browser's program file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RpmChromeOwner {
+pub struct RpmBrowserOwner {
     pub name: String,
     /// `epoch:version-release`, without the epoch when the package has none.
     pub evr: String,
 }
 
-const CHROME_STABLE_PACKAGE: &str = "google-chrome-stable";
-const CHROME_STABLE_IMAGE: &str = "/opt/google/chrome/chrome";
+/// The browser packages that rpm can be asked about. A caller picks one of them
+/// and can't name another package or file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpmBrowser {
+    ChromeStable,
+    FedoraChromium,
+}
+
+impl RpmBrowser {
+    pub const fn package(self) -> &'static str {
+        match self {
+            Self::ChromeStable => "google-chrome-stable",
+            Self::FedoraChromium => "chromium",
+        }
+    }
+
+    /// The program file, not the script that starts it.
+    pub const fn image(self) -> &'static str {
+        match self {
+            Self::ChromeStable => "/opt/google/chrome/chrome",
+            Self::FedoraChromium => "/usr/lib64/chromium-browser/chromium-browser",
+        }
+    }
+}
 
 pub(super) enum RpmQuery<'a> {
     FileOwner(&'a Path),
-    ChromeStableStatus,
-    ChromeImageOwners,
+    BrowserStatus(RpmBrowser),
+    BrowserImageOwners(RpmBrowser),
 }
 
 impl RpmQuery<'_> {
@@ -38,12 +60,12 @@ impl RpmQuery<'_> {
                 .arg(path),
             // rpm cannot report ownership for some missing paths. Ask only
             // about the exact supported package, without accepting a name from callers.
-            Self::ChromeStableStatus => {
-                command.args(["-q", "--qf", "%{NAME}\\n", CHROME_STABLE_PACKAGE])
+            Self::BrowserStatus(browser) => {
+                command.args(["-q", "--qf", "%{NAME}\\n", browser.package()])
             }
             // The caller can't choose the file here either.
-            Self::ChromeImageOwners => {
-                command.args(["--qf", "%{NAME}\\t%{EVR}\\n", "-qf", CHROME_STABLE_IMAGE])
+            Self::BrowserImageOwners(browser) => {
+                command.args(["--qf", "%{NAME}\\t%{EVR}\\n", "-qf", browser.image()])
             }
         };
     }
@@ -53,11 +75,11 @@ impl RpmQuery<'_> {
             && stderr.is_empty()
             && match self {
                 Self::FileOwner(path) => rpm_reports_unowned(stdout, path),
-                Self::ChromeStableStatus => {
-                    stdout == b"package google-chrome-stable is not installed\n"
+                Self::BrowserStatus(browser) => {
+                    stdout == format!("package {} is not installed\n", browser.package()).as_bytes()
                 }
-                Self::ChromeImageOwners => {
-                    rpm_reports_unowned(stdout, Path::new(CHROME_STABLE_IMAGE))
+                Self::BrowserImageOwners(browser) => {
+                    rpm_reports_unowned(stdout, Path::new(browser.image()))
                 }
             }
     }
@@ -74,22 +96,28 @@ impl Database {
             return Ok(RpmChromeStableStatus::NoDatabase);
         };
         let deadline = self.verify_rpm_reader(root, &db, &digest, Some(deadline))?;
-        let output = query_rpm(root, &db, RpmQuery::ChromeStableStatus, deadline)
+        let browser = RpmBrowser::ChromeStable;
+        let output = query_rpm(root, &db, RpmQuery::BrowserStatus(browser), deadline)
             .map_err(|_| AppIdentityUnproven)?;
-        chrome_stable_status(output.as_deref())
+        Ok(if browser_installed(browser, output.as_deref())? {
+            RpmChromeStableStatus::Installed
+        } else {
+            RpmChromeStableStatus::NotInstalled
+        })
     }
 
-    pub(in crate::identity) fn rpm_chrome_owners(
+    pub(in crate::identity) fn rpm_browser_owners(
         &mut self,
         root: &File,
+        browser: RpmBrowser,
         digest: impl Fn(&mut File, ImageKey, Algorithm) -> Result<String, Refusal>,
         deadline: Instant,
-    ) -> Result<Vec<RpmChromeOwner>, Refusal> {
+    ) -> Result<Vec<RpmBrowserOwner>, Refusal> {
         let Some(db) = rpm_database(root)? else {
             return Ok(Vec::new());
         };
         let deadline = self.verify_rpm_reader(root, &db, &digest, Some(deadline))?;
-        single_chrome_owners(|query| {
+        single_browser_owners(browser, |query| {
             query_rpm(root, &db, query, deadline).map_err(|_| AppIdentityUnproven)
         })
     }
@@ -118,31 +146,33 @@ impl Database {
     }
 }
 
-fn chrome_stable_status(output: Option<&[u8]>) -> Result<RpmChromeStableStatus, Refusal> {
-    match output {
-        None => Ok(RpmChromeStableStatus::NotInstalled),
-        Some(b"google-chrome-stable\n") => Ok(RpmChromeStableStatus::Installed),
+fn browser_installed(browser: RpmBrowser, output: Option<&[u8]>) -> Result<bool, Refusal> {
+    match output.map(|output| output.strip_suffix(b"\n")) {
+        None => Ok(false),
+        Some(Some(name)) if name == browser.package().as_bytes() => Ok(true),
         Some(_) => Err(AppIdentityUnproven),
     }
 }
 
 /// `query` is `None` when rpm says plainly that the package isn't installed, or
 /// that no package owns the file.
-fn single_chrome_owners(
+fn single_browser_owners(
+    browser: RpmBrowser,
     query: impl Fn(RpmQuery<'_>) -> Result<Option<Vec<u8>>, Refusal>,
-) -> Result<Vec<RpmChromeOwner>, Refusal> {
+) -> Result<Vec<RpmBrowserOwner>, Refusal> {
     // If the package is installed in two versions, rpm can name only one of them
     // as the file's owner. Asking for the package by name lists both, and that
     // is an error.
-    let status = query(RpmQuery::ChromeStableStatus)?;
-    if chrome_stable_status(status.as_deref())? != RpmChromeStableStatus::Installed {
+    let status = query(RpmQuery::BrowserStatus(browser))?;
+    if !browser_installed(browser, status.as_deref())? {
         return Ok(Vec::new());
     }
-    query(RpmQuery::ChromeImageOwners)?.map_or(Ok(Vec::new()), |output| chrome_owners(&output))
+    query(RpmQuery::BrowserImageOwners(browser))?
+        .map_or(Ok(Vec::new()), |output| browser_owners(&output))
 }
 
 /// Every line of the answer has to be a package name and its version.
-fn chrome_owners(output: &[u8]) -> Result<Vec<RpmChromeOwner>, Refusal> {
+fn browser_owners(output: &[u8]) -> Result<Vec<RpmBrowserOwner>, Refusal> {
     std::str::from_utf8(output)
         .ok()
         .and_then(|output| output.strip_suffix('\n'))
@@ -154,7 +184,7 @@ fn chrome_owners(output: &[u8]) -> Result<Vec<RpmChromeOwner>, Refusal> {
                     && !evr.is_empty()
                     && evr.bytes().all(|byte| byte.is_ascii_graphic()) =>
             {
-                Ok(RpmChromeOwner {
+                Ok(RpmBrowserOwner {
                     name: name.to_owned(),
                     evr: evr.to_owned(),
                 })
@@ -168,35 +198,55 @@ fn chrome_owners(output: &[u8]) -> Result<Vec<RpmChromeOwner>, Refusal> {
 mod tests {
     use super::*;
 
+    const BROWSERS: [RpmBrowser; 2] = [RpmBrowser::ChromeStable, RpmBrowser::FedoraChromium];
+
     #[test]
-    fn two_installed_chrome_versions_are_an_error() {
-        assert_eq!(
-            chrome_stable_status(Some(b"google-chrome-stable\n")),
-            Ok(RpmChromeStableStatus::Installed)
-        );
-        assert!(
-            chrome_stable_status(Some(b"google-chrome-stable\ngoogle-chrome-stable\n")).is_err()
-        );
-        assert!(chrome_stable_status(Some(b"")).is_err());
+    fn two_installed_versions_of_a_browser_are_an_error() {
+        for browser in BROWSERS {
+            let installed = |output: &str| browser_installed(browser, Some(output.as_bytes()));
+            let line = format!("{}\n", browser.package());
+            assert_eq!(installed(&line), Ok(true));
+            assert_eq!(browser_installed(browser, None), Ok(false));
+            assert!(installed(&line.repeat(2)).is_err());
+            for other in ["", "\n", browser.package(), "chromium-common\n"] {
+                assert!(installed(other).is_err(), "{other:?}");
+            }
+        }
     }
 
     /// rpm names one owner of Chrome's file even when two versions are installed.
     #[test]
-    fn the_owner_of_chromes_file_counts_only_if_one_version_is_installed() {
+    fn the_owner_of_a_browsers_file_counts_only_if_one_version_is_installed() {
+        for browser in BROWSERS {
+            owner_counts_only_for_one_version(browser);
+        }
+    }
+
+    fn owner_counts_only_for_one_version(browser: RpmBrowser) {
         let owners = |by_name: Result<Option<&[u8]>, Refusal>, by_file: Option<&[u8]>| {
-            single_chrome_owners(|query| match query {
-                RpmQuery::ChromeStableStatus => by_name.map(|answer| answer.map(<[u8]>::to_vec)),
-                RpmQuery::ChromeImageOwners => Ok(by_file.map(<[u8]>::to_vec)),
-                RpmQuery::FileOwner(path) => panic!("unexpected question about {path:?}"),
+            single_browser_owners(browser, |query| match query {
+                RpmQuery::BrowserStatus(asked) if asked == browser => {
+                    by_name.map(|answer| answer.map(<[u8]>::to_vec))
+                }
+                RpmQuery::BrowserImageOwners(asked) if asked == browser => {
+                    Ok(by_file.map(<[u8]>::to_vec))
+                }
+                _ => panic!("a question about something else"),
             })
         };
-        let one: Option<&[u8]> = Some(b"google-chrome-stable\n");
-        let owner: Option<&[u8]> = Some(b"google-chrome-stable\t143.0-1\n");
+        let name = browser.package();
+        let (one, two, owner) = (
+            format!("{name}\n"),
+            format!("{name}\n{name}\n"),
+            format!("{name}\t143.0-1\n"),
+        );
+        let one = Some(one.as_bytes());
+        let two = Some(two.as_bytes());
+        let owner = Some(owner.as_bytes());
         let found = owners(Ok(one), owner).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].evr, "143.0-1");
 
-        let two: Option<&[u8]> = Some(b"google-chrome-stable\ngoogle-chrome-stable\n");
         assert_eq!(owners(Ok(two), owner), Err(AppIdentityUnproven));
         assert_eq!(
             owners(Err(AppIdentityUnproven), owner),
@@ -207,13 +257,13 @@ mod tests {
     }
 
     #[test]
-    fn chrome_owners_keep_every_record_and_refuse_malformed_lines() {
-        let owner = |name: &str, evr: &str| RpmChromeOwner {
+    fn owners_keep_every_record_and_refuse_malformed_lines() {
+        let owner = |name: &str, evr: &str| RpmBrowserOwner {
             name: name.into(),
             evr: evr.into(),
         };
         assert_eq!(
-            chrome_owners(b"google-chrome-stable\t143.0.7499.169-1\nother\t1:2-3\n"),
+            browser_owners(b"google-chrome-stable\t143.0.7499.169-1\nother\t1:2-3\n"),
             Ok(vec![
                 owner("google-chrome-stable", "143.0.7499.169-1"),
                 owner("other", "1:2-3")
@@ -230,13 +280,13 @@ mod tests {
             b"google-chrome-stable\t143.0-1\n\n",
             b"google-chrome-stable\t143.0-\xff\n",
         ] {
-            assert!(chrome_owners(malformed).is_err(), "{malformed:?}");
+            assert!(browser_owners(malformed).is_err(), "{malformed:?}");
         }
     }
 
     #[test]
     fn an_unowned_chrome_image_needs_rpms_exact_answer() {
-        let query = RpmQuery::ChromeImageOwners;
+        let query = RpmQuery::BrowserImageOwners(RpmBrowser::ChromeStable);
         let unowned = b"file /opt/google/chrome/chrome is not owned by any package\n";
         assert!(query.confirms_absence(Some(1), unowned, b""));
         assert!(!query.confirms_absence(Some(1), unowned, b"error: db"));
@@ -249,7 +299,7 @@ mod tests {
 
     #[test]
     fn chrome_status_requires_exact_absence_with_exit_one_and_no_stderr() {
-        let query = RpmQuery::ChromeStableStatus;
+        let query = RpmQuery::BrowserStatus(RpmBrowser::ChromeStable);
         let absent = b"package google-chrome-stable is not installed\n";
         assert!(query.confirms_absence(Some(1), absent, b""));
         for code in [None, Some(0), Some(2)] {

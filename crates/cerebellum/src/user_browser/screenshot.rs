@@ -31,8 +31,8 @@ pub(super) async fn capture(
     if !grants.covers_with_peer(context, &top_origin, top_peer) {
         return Err(top_peer.refusal());
     }
-    check_frame_peers(context, document, once)?;
-    let hidden = frame_privacy::hidden(context, document, grants);
+    check_frame_coverage(context, document, once)?;
+    let hidden = frame_privacy::blacked_out(context, document, grants);
     let roots: Vec<_> = hidden
         .iter()
         .filter_map(|(id, name)| name.as_ref().map(|_| id))
@@ -193,13 +193,13 @@ pub(super) async fn capture(
     if !grants.covers_with_peer(context, &top_origin, top_peer) {
         return Err(top_peer.refusal());
     }
-    if frame_privacy::hidden(context, &confirmed, grants)
+    if frame_privacy::blacked_out(context, &confirmed, grants)
         .keys()
         .ne(hidden.keys())
     {
         return Err(geometry_unavailable());
     }
-    check_frame_peers(context, &confirmed, once)?;
+    check_frame_coverage(context, &confirmed, once)?;
     if required_cover {
         crate::grant_enforcement::reply_release::covered_picture();
     }
@@ -353,26 +353,15 @@ fn paint_to_jpeg(
     Some(output)
 }
 
-fn check_frame_peers(
+/// A part that Chrome didn't list can't be blacked out, so under a permission for
+/// all public sites a page with one is refused.
+fn check_frame_coverage(
     context: &Context<'_>,
     document: &Document,
     grant: &InvocationGrant,
 ) -> Result<(), Value> {
-    if context.restrict_frames(grant) {
-        if !document.frame_coverage_complete {
-            return Err(PeerScope::Unknown.refusal());
-        }
-        for frame in &document.frames {
-            let site = if frame.parent_id.is_none() {
-                origin(&document.committed.url)?
-            } else {
-                frame.origin.clone()
-            };
-            let peer = context.peer_scope(&site, frame.network);
-            if peer != PeerScope::Eligible {
-                return Err(peer.refusal());
-            }
-        }
+    if context.restrict_frames(grant) && !document.frame_coverage_complete {
+        return Err(PeerScope::Unknown.refusal());
     }
     Ok(())
 }
