@@ -1030,3 +1030,35 @@ async fn eds_source_an_object_with_an_oversized_id_is_counted_once() {
     assert_eq!(reply["items"].as_array().unwrap().len(), 1);
     assert_eq!(reply["omitted"], 1);
 }
+
+#[tokio::test]
+async fn eds_source_all_day_series_keeps_its_last_day_in_every_zone() {
+    for zone in ["America/Los_Angeles", "UTC", "Asia/Tokyo"] {
+        let mut fake = data(
+            Token::Calendar,
+            vec![bare_event(
+                "series",
+                "DTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;UNTIL=20260103",
+            )],
+        );
+        fake.zone = Some(zone.into());
+        let (planes, _) = eds_fixture(fake);
+        // 30 December 2025 to 5 January 2026, UTC.
+        let window = json!({"from_ms":1767052800000_i64,"to_ms":1767571200000_i64});
+        let reply = body(&list(&planes, Token::Calendar, window).await);
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| &item["start_date"])
+                .collect::<Vec<_>>(),
+            ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "{zone}"
+        );
+        assert_eq!(
+            body(&get(&planes, Token::Calendar, &items[2]["id"]).await)["item"],
+            items[2],
+            "{zone}"
+        );
+    }
+}

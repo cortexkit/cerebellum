@@ -1203,7 +1203,10 @@ impl Calendar {
         Ok(items)
     }
     fn until_ms(&self, until: &DateValue, start: &DateValue) -> Result<i64, ParseError> {
-        if until.date_only {
+        // An all-day series ends on a calendar date, like it starts on one, so
+        // both are resolved in the source's zone. UTC midnight would cut off
+        // the last day west of UTC.
+        if until.date_only && !start.date_only {
             return Ok(until.local.and_utc().timestamp_millis());
         }
         let mut until = until.clone();
@@ -1837,6 +1840,37 @@ mod tests {
             c.event("source", &events[0].id).unwrap().as_ref(),
             Some(&events[0])
         );
+    }
+
+    #[test]
+    fn ical_date_only_until_includes_its_day_in_every_zone() {
+        for zone in [
+            "America/Los_Angeles",
+            "UTC",
+            "Asia/Tokyo",
+            "Pacific/Auckland",
+        ] {
+            let c = Calendar::parse("BEGIN:VEVENT\nUID:date\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;UNTIL=20260103\nEND:VEVENT", Some(zone)).unwrap();
+            let events = list(&c, "20251230T000000Z", "20260108T000000Z").unwrap();
+            let starts: Vec<_> = events
+                .iter()
+                .map(|e| e.start_date.as_deref().unwrap())
+                .collect();
+            assert_eq!(starts, ["2026-01-01", "2026-01-02", "2026-01-03"], "{zone}");
+            for event in &events {
+                assert_eq!(
+                    c.event("source", &event.id).unwrap().as_ref(),
+                    Some(event),
+                    "{zone}"
+                );
+            }
+        }
+        // A timed end stays an instant, inclusive to the second.
+        for (until, count) in [("20260103T170000Z", 3), ("20260103T165959Z", 2)] {
+            let c = Calendar::parse(&format!("BEGIN:VEVENT\nUID:timed\nDTSTART;TZID=America/Los_Angeles:20260101T090000\nRRULE:FREQ=DAILY;UNTIL={until}\nEND:VEVENT"), Some("America/Los_Angeles")).unwrap();
+            let events = list(&c, "20251230T000000Z", "20260108T000000Z").unwrap();
+            assert_eq!(events.len(), count, "{until}");
+        }
     }
 
     #[test]
