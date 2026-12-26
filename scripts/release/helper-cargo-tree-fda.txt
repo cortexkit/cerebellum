@@ -32,9 +32,9 @@ proc-macro2 v1.0.107
 quote v1.0.47
 quoted_printable v0.5.2
 rusqlite v0.37.0
-serde v1.0.229
-serde_core v1.0.229
-serde_derive v1.0.229 (proc-macro)
+serde v1.0.230
+serde_core v1.0.230
+serde_derive v1.0.230 (proc-macro)
 serde_json v1.0.151
 sha2 v0.10.9
 siphasher v1.0.4
