@@ -1674,6 +1674,7 @@ mod tests {
         let missing_report = evaluate_unfenceable_gates(&missing);
         assert_eq!(missing_report.missing_inputs(), vec!["b1_journal_pin"]);
         assert!(missing_report.implementation_failures().is_empty());
+        assert!(!missing_report.passed());
 
         // Implementation failure: the B1 pin is present but conformance failed.
         let failed = UnfenceableReleaseInputs {
@@ -1691,6 +1692,7 @@ mod tests {
             vec!["b1_journal_pin"]
         );
         assert!(failed_report.missing_inputs().is_empty());
+        assert!(!failed_report.passed());
 
         // The two outcomes are distinct variants for the same gate (index 1).
         assert_ne!(
