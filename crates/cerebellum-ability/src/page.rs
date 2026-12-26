@@ -9,7 +9,7 @@ use crate::{
     ids::validate_id,
     items::{GroupKind, Item},
     order::{matches_since_ms, sort_items, sort_key, SortKey},
-    schema::{DEFAULT_LIMIT, MAX_LIMIT},
+    schema::{counts_omitted, DEFAULT_LIMIT, MAX_LIMIT},
     tokens::{ScopeCheck, COVERING_SCOPE_MEMBER},
     BoundScope, Token, ValidatedArgs, ValidationError,
 };
@@ -63,10 +63,14 @@ pub fn validate_result(
     let object = value.as_object().ok_or_else(invalid)?;
     let operation = token.operation(op).expect("validated operation");
     let (items, cursor) = if operation.is_list {
-        if object
-            .keys()
-            .any(|key| key != "items" && key != "next_cursor")
-        {
+        let known = |(key, value): (&String, &Value)| match key.as_str() {
+            "items" | "next_cursor" => true,
+            "omitted" => {
+                counts_omitted(operation.item_kind) && value.as_u64().is_some_and(|n| n > 0)
+            }
+            _ => false,
+        };
+        if !object.iter().all(known) {
             return Err(invalid());
         }
         (
@@ -1049,6 +1053,53 @@ mod tests {
                 .is_ok(),
                 accepted
             );
+        }
+    }
+
+    #[test]
+    fn a_list_may_say_how_many_records_it_left_out() {
+        let calendar = validate_scope(Token::Calendar, &json!({"calendar": ["bound"]})).unwrap();
+        let messages = validate_scope(Token::Messages, &json!({"conversation": ["all"]})).unwrap();
+        let window = json!({"from_ms": 0, "to_ms": 1000});
+        for (token, op, args, scope, omitted, accepted) in [
+            (
+                Token::Calendar,
+                "events.list",
+                &window,
+                &calendar,
+                json!(2),
+                true,
+            ),
+            (
+                Token::Calendar,
+                "events.list",
+                &window,
+                &calendar,
+                json!(0),
+                false,
+            ),
+            (
+                Token::Calendar,
+                "events.list",
+                &window,
+                &calendar,
+                json!("2"),
+                false,
+            ),
+            // This source leaves out no single record.
+            (
+                Token::Messages,
+                "conversations.list",
+                &json!({}),
+                &messages,
+                json!(2),
+                false,
+            ),
+        ] {
+            let args = validate_args(token, op, args).unwrap();
+            let page = json!({"items": [], "omitted": omitted});
+            let checked = validate_result(token, op, &args, scope, page.clone());
+            assert_eq!(checked.ok(), accepted.then_some(page), "{op} {omitted}");
         }
     }
 

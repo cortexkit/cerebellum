@@ -6,6 +6,7 @@ use std::path::Path;
 /// systemd, from D-Bus. It isn't part of a home folder, so a copy of one doesn't
 /// carry it along. `man machine-id` asks programs not to show or store it as it
 /// is: derive something from it instead.
+#[cfg(target_os = "linux")]
 pub fn machine_id() -> Option<String> {
     ["/etc/machine-id", "/var/lib/dbus/machine-id"]
         .iter()

@@ -1345,6 +1345,8 @@ mod tests {
         .unwrap();
         let items = page["items"].as_array().unwrap();
         assert_eq!(items.len(), 5);
+        // The one without an identity is counted, the one of an unbound calendar isn't.
+        assert_eq!(page["omitted"], 1);
         for (series, original, calendar, start) in [
             ("single", 1000, "work", 1000),
             ("series", 10000, "work", 2000),

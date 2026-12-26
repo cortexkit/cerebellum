@@ -226,6 +226,15 @@ pub fn shortenable_members(kind: ItemKind) -> &'static [&'static str] {
     }
 }
 
+/// Whether a list of these items says how many records it left out because it
+/// couldn't read them. The other sources leave out no single record.
+pub(crate) fn counts_omitted(kind: ItemKind) -> bool {
+    matches!(
+        kind,
+        ItemKind::Contact | ItemKind::Event | ItemKind::Reminder
+    )
+}
+
 pub fn result_schema(op: &Operation) -> Value {
     if op.is_list {
         let mut properties = vec![
@@ -235,11 +244,7 @@ pub fn result_schema(op: &Operation) -> Value {
             ),
             ("next_cursor", json!({"type": "string"})),
         ];
-        // Only these sources leave out single records that they can't read.
-        if matches!(
-            op.item_kind,
-            ItemKind::Contact | ItemKind::Event | ItemKind::Reminder
-        ) {
+        if counts_omitted(op.item_kind) {
             properties.push(("omitted", json!({"type": "integer", "minimum": 1})));
         }
         object(properties, &["items"])
