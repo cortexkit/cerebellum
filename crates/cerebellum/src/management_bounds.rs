@@ -189,7 +189,7 @@ async fn poll_handoff_turn(
     if let Ok(polled) = tokio::time::timeout(bound, &mut job).await {
         return HandoffPollTurn::Polled(polled);
     }
-    let detached = planes.health.enter_detached_worker();
+    let detached = planes.enter_detached_worker();
     if let Ok(polled) = tokio::time::timeout_at(stop_at, &mut job).await {
         return HandoffPollTurn::Polled(polled);
     }

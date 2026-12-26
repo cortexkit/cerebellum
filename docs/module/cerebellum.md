@@ -210,6 +210,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Permissions that count on several of your computers** (`journal/fleet-permissions.json`): for websites and for sending emails with Apple Mail. They are signed by your phone or computer, and their removals are kept with them. For emails they hold the addresses. Beside them, in the folder `fleet-guard`, is one number that says which removals this computer knows.
 - **Which Fonsos read private content, and when**, without the content. Other parts of CortexKit use this to protect it.
 - **To whom your Fonsos may send emails without asking**, with the addresses.
+- **For which macOS permissions it restarted itself**, so that it doesn't do that again and again when a restart doesn't help.
 - **Two short notes about Apple Mail**: that an email's text may still be among Mail's signatures, and that Alfonso is restarting Mail.
 - **Which emails your Fonsos answered** at the address you gave them, so that the card for a second answer can say so. Each entry is a time and a code that can't be turned back into the email: no address, subject or text. At most 5,000 entries are kept.
 - **Approval cards you haven't answered yet**, with the site or app each one is about.
@@ -217,7 +218,7 @@ Its data folder is `cortexkit/cerebellum` inside your data folder: `~/.local/sha
 - **Fonsos that moved** to or from another computer: the steps of the move, and which Fonsos have left this computer.
 - **Browser profiles** for your Fonsos, including signed-in sessions.
 
-CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, and how long apps took to return to the front.
+CortexKit's backups include the audit journals, your approvals, the list of sites your Fonsos have signed in to, unanswered cards, the notes about private content, the addresses you allowed for emails, the notes about Apple Mail, the list of answered emails, the records of answered calls and of moves, and how long apps took to start. They leave out browser profiles, installed abilities, the rows waiting to be shown, how long apps took to return to the front, and the list of permissions it restarted for.
 
 They also leave out the `fleet-guard` folder, and on macOS so does Time Machine. After you restore a backup, permissions that count on several computers therefore pause, and your Fonsos ask again, until Connected Devices has delivered every removal. So a permission that you removed after the backup doesn't come back, if its removal had left this computer: Connected Devices had taken it over before you restored the backup. A removal that only this computer knew is lost with the restore, and you have to remove the permission again.
 
@@ -425,7 +426,7 @@ When an ability from the Catalog can't be installed because its package breaks a
 
 ### Common refusals
 
-- **A macOS permission is missing.** Desktop actions on macOS need Accessibility (called Device Control and Data Access from macOS 27), Screen Recording and Input Monitoring for **Browser and Computer Use**. Grant the one named in System Settings > Privacy & Security, then restart the module: permissions are read only when it starts. If you already granted it, restart the module.
+- **A macOS permission is missing.** Desktop actions on macOS need Accessibility (called Device Control and Data Access from macOS 27), Screen Recording and Input Monitoring for **Browser and Computer Use**. Grant the one named in System Settings > Privacy & Security, then try again. If only a new start can use the permission, Browser and Computer Use restarts by itself as soon as no Fonso uses a browser or an app. If it still can't use the permission after that, switch it off and on again, and if that doesn't help, restart the Mac.
 - **A Mail read failed.** The Mail reader needs its store files to be readable. Those files may not be readable while Mail is closed, so open Mail and try again.
 - **A Fonso can't write or read mail in Apple Mail.** Mail has to be open, and macOS has to allow Browser and Computer Use to control it: System Settings > Privacy & Security > Automation. If Mail has reached its limit for emails made by programs, quit it and open it again.
 - **The screen is locked.** Desktop actions are refused while the screen is locked. Unlock it and try again, or have the Fonso use the site's web version in its own browser, which works while the screen is locked. On Linux, only the desktop's own screen lock is recognised, not simple lockers such as i3lock or slock.

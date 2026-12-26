@@ -8,10 +8,10 @@ use std::{
 
 use cerebellum_computer::platform::native::SetupPermission;
 
+use super::{planned_restart::Seen, Permission};
+
 const ARG: &str = "--permission-preflight-copy";
 const ANSWER_LEN: usize = 7;
-pub(crate) const REMEDY: &str = "You have already allowed this. Browser and Computer Use has to \
-    restart before it can use it. Tell the person and don't repeat the action until it restarts.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Grants([bool; 3]);
@@ -78,6 +78,72 @@ fn entry(
             ExitCode::FAILURE
         },
     )
+}
+
+pub(crate) fn permission(setup: SetupPermission) -> Permission {
+    match setup {
+        SetupPermission::Accessibility => Permission::Accessibility,
+        SetupPermission::ScreenRecording => Permission::ScreenRecording,
+        SetupPermission::InputMonitoring => Permission::InputMonitoring,
+    }
+}
+
+pub(crate) fn setup_permission(permission: Permission) -> Option<SetupPermission> {
+    match permission {
+        Permission::Accessibility => Some(SetupPermission::Accessibility),
+        Permission::ScreenRecording => Some(SetupPermission::ScreenRecording),
+        Permission::InputMonitoring => Some(SetupPermission::InputMonitoring),
+        _ => None,
+    }
+}
+
+/// What a fresh copy of the program says about a permission that this process
+/// can't use. `None` when there is no answer from a copy.
+pub(crate) fn seen_by_copy(copy: Option<Grants>, permission: SetupPermission) -> Option<Seen> {
+    copy.map(|grants| {
+        if grants.allows(permission) {
+            Seen::Pending
+        } else {
+            Seen::Off
+        }
+    })
+}
+
+/// If an earlier process asked for a restart because of a permission, see
+/// whether it helped.
+#[cfg(not(test))]
+pub(crate) fn look_at_start(planes: &crate::Planes) {
+    use cerebellum_computer::platform::native::SetupPermissionStatus;
+
+    let asked = planes.permission_setup.restart.remembered();
+    if asked.is_empty() {
+        return;
+    }
+    let planes = planes.clone();
+    tokio::spawn(async move {
+        let Ok(plane) = &planes.computer else { return };
+        let needs: Vec<_> = asked.into_iter().filter_map(setup_permission).collect();
+        let Ok(readings) = plane.setup_readings(needs).await else {
+            return;
+        };
+        let usable = |status: &SetupPermissionStatus| *status == SetupPermissionStatus::Granted;
+        let copy = match plane.setup_attribution() {
+            Some(attribution) if !readings.values().all(usable) => fresh_grants(attribution).await,
+            _ => None,
+        };
+        let seen: Vec<_> = readings
+            .iter()
+            .filter_map(|(need, status)| {
+                let seen = if usable(status) {
+                    Seen::Usable
+                } else {
+                    seen_by_copy(copy, *need)?
+                };
+                Some((permission(*need), seen))
+            })
+            .collect();
+        planes.permission_setup.restart.saw(&planes, &seen).await;
+    });
 }
 
 mod worker;

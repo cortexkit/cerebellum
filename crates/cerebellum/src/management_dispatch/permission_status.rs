@@ -273,7 +273,7 @@ pub(super) async fn serve(
     }
 
     #[cfg(target_os = "macos")]
-    let probe = Some(|rows| macos::probe(_planes.computer.as_deref().ok(), rows));
+    let probe = Some(|rows| macos::probe(_planes, rows));
     #[cfg(not(target_os = "macos"))]
     let probe = None::<fn(Vec<Row>) -> std::future::Ready<Result<Vec<Reading>, ()>>>;
 

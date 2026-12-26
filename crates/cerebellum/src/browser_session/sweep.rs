@@ -50,6 +50,25 @@ impl BrowserSessions {
         }
     }
 
+    /// Whether any browser is starting, running or being closed.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn any_open(&self) -> bool {
+        self.active_cells_recovering()
+            .iter()
+            .any(|cell| !recovered(cell.meta()).lifecycle.is_settled())
+    }
+
+    /// Call it without the registry's lock, which those who wait take next.
+    pub(super) fn tell_settled(&self) {
+        self.registry.1.notify_all();
+        self.registry.2.notify_waiters();
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn settled(&self) -> &tokio::sync::Notify {
+        &self.registry.2
+    }
+
     /// Tear down sessions whose browsers have exited. First check each for
     /// an overdue CDP command that requires killing the browser process.
     ///

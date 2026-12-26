@@ -1,4 +1,5 @@
-//! Claims that ended with their connection to Chrome.
+//! How claims end, and what is kept of those that ended with their connection to
+//! Chrome.
 //!
 //! The extension forgets every claim when its connection ends, and so does the
 //! module. The agent that held one learns it from the refusal of its next call,
@@ -54,5 +55,69 @@ impl State {
             reply["remedy"] = json!(remedy);
         }
         reply
+    }
+}
+
+impl UserBrowser {
+    /// Whether a tab of the person's Chrome is handed over to a Fonso.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn any_claim(&self) -> bool {
+        !self.state().claims.is_empty()
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn claims_ended(&self) -> &tokio::sync::Notify {
+        &self.claims_ended
+    }
+
+    /// Hand a tab over without a browser.
+    #[cfg(test)]
+    pub(crate) fn claim_for_test(&self, tab: &str, route: Route) {
+        self.state().claims.insert(tab.into(), Arc::new(route));
+    }
+
+    /// Whether `route` held any claim.
+    pub(crate) fn release(&self, route: Route) -> bool {
+        let mut state = self.state();
+        let before = state.claims.len();
+        state.claims.retain(|_, owner| **owner != route);
+        let released = state.claims.len() < before;
+        let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
+        state.ended_claims.retain(|_, ended| ended.route != route);
+        state.opened.retain(|tab| claimed.contains(tab));
+        state.prompts.retain(|tab, _| claimed.contains(tab));
+        state.unobserved_blank.retain(|tab| claimed.contains(tab));
+        state.settlement_noted.retain(|tab| claimed.contains(tab));
+        state
+            .snapshots
+            .retain(|_, snapshot| snapshot.route != route);
+        let retained: BTreeSet<_> = state.snapshots.keys().cloned().collect();
+        state.snapshot_order.retain(|id| retained.contains(id));
+        drop(state);
+        self.claims_ended.notify_waiters();
+        released
+    }
+
+    pub(crate) fn end_route(&self, route: Route) -> bool {
+        self.mark_ended(route);
+        self.release(route)
+    }
+
+    pub(crate) fn disconnect(&self) {
+        let mut state = self.state();
+        let ended_routes = std::mem::take(&mut state.ended_routes);
+        let in_flight = std::mem::take(&mut state.in_flight);
+        let executions = std::mem::take(&mut state.executions);
+        state.end_claims();
+        let ended_claims = std::mem::take(&mut state.ended_claims);
+        *state = State {
+            ended_routes,
+            in_flight,
+            executions,
+            ended_claims,
+            ..State::default()
+        };
+        drop(state);
+        self.claims_ended.notify_waiters();
     }
 }

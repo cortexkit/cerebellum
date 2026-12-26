@@ -499,6 +499,14 @@ impl RaisedCard {
         self.lifecycle.program_waits = false;
     }
 
+    /// Whether the answer to this site card can no longer grant anything.
+    fn site_answer_is_void(&self) -> bool {
+        self.kind == CardKind::UserBrowserSite
+            && (!self.lifecycle.deferred_use
+                || self.lifecycle.ended
+                || self.lifecycle.user_browser_grant.is_none())
+    }
+
     /// A grant intent may outlive this process only once no call can cancel
     /// the card any more: it was detached, or it belongs to a program's call.
     /// Cancelling that call leaves the card answerable, so its answer may
@@ -828,6 +836,8 @@ pub struct ConsentDesk {
     website: Mutex<WebsiteState>,
     /// How many calls wait in place on each card right now, by elicitation id.
     waiting: Mutex<HashMap<String, usize>>,
+    /// Told of each change to the registry. One of them can be the end of a card.
+    changed: tokio::sync::Notify,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// The grant store's suspend-inclusive clock, read when each reply from
     /// the consent service arrives. A timed website answer is bounded by that
@@ -868,6 +878,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             waiting: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
         }
@@ -892,6 +903,7 @@ impl ConsentDesk {
             settlements: Mutex::new(HashMap::new()),
             website: Mutex::new(WebsiteState::default()),
             waiting: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
         };
@@ -998,6 +1010,23 @@ impl ConsentDesk {
             .collect()
     }
 
+    /// Whether a card of ours still waits for an answer that counts. An answer
+    /// that no call has fetched yet isn't known here, so its card still waits.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn any_waiting(&self) -> bool {
+        lock(&self.registry).values().any(|card| {
+            !card.applied
+                && !card.lifecycle.answered
+                && !card.lifecycle.ended
+                && !card.site_answer_is_void()
+        })
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn changed(&self) -> &tokio::sync::Notify {
+        &self.changed
+    }
+
     /// End a person's-Chrome site card's ability to grant, whatever the
     /// consent service later says about it: its call stopped holding it
     /// (turn-stop, or the route closed), and the card's answer belongs only to
@@ -1031,10 +1060,7 @@ impl ConsentDesk {
                 !card.applied
                     && card.session == *session
                     && card.subject == subject
-                    && !(card.kind == CardKind::UserBrowserSite
-                        && (!card.lifecycle.deferred_use
-                            || card.lifecycle.ended
-                            || card.lifecycle.user_browser_grant.is_none()))
+                    && !card.site_answer_is_void()
             })
             .cloned()
     }
@@ -1181,6 +1207,7 @@ impl ConsentDesk {
             _ => Ok(()),
         };
         *unsaved = saved.is_err();
+        self.changed.notify_waiters();
         saved
     }
 

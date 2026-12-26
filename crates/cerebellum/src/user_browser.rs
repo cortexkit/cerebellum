@@ -535,6 +535,8 @@ pub(crate) struct UserBrowser {
     next_ref: std::sync::atomic::AtomicU64,
     grants: Arc<StandingBrowserGrants>,
     workers: crate::blocking_permits::PermitPool,
+    /// Told when a tab may no longer be handed over.
+    claims_ended: tokio::sync::Notify,
 }
 
 impl UserBrowser {
@@ -548,6 +550,7 @@ impl UserBrowser {
             workers: crate::blocking_permits::PermitPool::new(
                 crate::budgets::MAX_BLOCKING_WORKERS_BROWSER,
             ),
+            claims_ended: tokio::sync::Notify::new(),
         }
     }
 
@@ -555,47 +558,6 @@ impl UserBrowser {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether `route` held any claim.
-    pub(crate) fn release(&self, route: Route) -> bool {
-        let mut state = self.state();
-        let before = state.claims.len();
-        state.claims.retain(|_, owner| **owner != route);
-        let released = state.claims.len() < before;
-        let claimed: BTreeSet<_> = state.claims.keys().cloned().collect();
-        state.ended_claims.retain(|_, ended| ended.route != route);
-        state.opened.retain(|tab| claimed.contains(tab));
-        state.prompts.retain(|tab, _| claimed.contains(tab));
-        state.unobserved_blank.retain(|tab| claimed.contains(tab));
-        state.settlement_noted.retain(|tab| claimed.contains(tab));
-        state
-            .snapshots
-            .retain(|_, snapshot| snapshot.route != route);
-        let retained: BTreeSet<_> = state.snapshots.keys().cloned().collect();
-        state.snapshot_order.retain(|id| retained.contains(id));
-        released
-    }
-
-    pub(crate) fn end_route(&self, route: Route) -> bool {
-        self.mark_ended(route);
-        self.release(route)
-    }
-
-    pub(crate) fn disconnect(&self) {
-        let mut state = self.state();
-        let ended_routes = std::mem::take(&mut state.ended_routes);
-        let in_flight = std::mem::take(&mut state.in_flight);
-        let executions = std::mem::take(&mut state.executions);
-        state.end_claims();
-        let ended_claims = std::mem::take(&mut state.ended_claims);
-        *state = State {
-            ended_routes,
-            in_flight,
-            executions,
-            ended_claims,
-            ..State::default()
-        };
     }
 
     pub(crate) fn quarantine(
@@ -703,6 +665,7 @@ impl UserBrowser {
                 ended_claims,
                 ..State::default()
             };
+            self.claims_ended.notify_waiters();
         }
     }
 

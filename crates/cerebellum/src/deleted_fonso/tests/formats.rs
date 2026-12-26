@@ -79,6 +79,10 @@ const FORMATS: &[(&str, Then)] = &[
         Kept("it says how fast apps start, not for whom"),
     ),
     (
+        "permission-restart",
+        Kept("it names macOS permissions of this program, not a Fonso"),
+    ),
+    (
         "private-content-marks",
         Kept("old chats stay readable, and losing its mark makes one less careful"),
     ),

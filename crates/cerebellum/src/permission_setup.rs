@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use cerebellum_core::format_floor::DurableFormat;
 use serde_json::Value;
 use subc_protocol::{call_mode::CallMode, Frame, ModuleHelloAckBody};
 use tokio::{sync::mpsc, time::Instant};
@@ -15,8 +16,13 @@ use tokio::{sync::mpsc, time::Instant};
 use crate::{AcceptedBindFacts, RouteSurface};
 
 mod daemon;
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod planned_restart;
 #[cfg(target_os = "macos")]
 pub(crate) mod restart;
+
+/// Of the file that says for which permissions we asked for a restart.
+pub(crate) const RESTART_FORMAT: DurableFormat = DurableFormat::new("permission-restart", 1);
 
 /// Switches both the advertisement and the requests to the daemon.
 pub(crate) const SETUP_BACKEND_AVAILABLE: bool = true;
@@ -153,18 +159,21 @@ pub(crate) fn reader_observation(feature: Feature, reply: &Value) -> Option<Obse
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RequestId(pub(crate) String);
 
-/// Why a guide request failed. This never reaches a tool reply.
+/// Why a request to the service failed. This never reaches a tool reply.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Error {
     /// This connection's daemon didn't advertise the operation. Nothing was sent.
     Unsupported,
     InvalidParams,
     NotSent,
-    /// The request was sent and no answer came. The guide may be open.
+    /// The request was sent and no answer came. The service may have done it.
     OutcomeUnknown,
     Protocol,
     Refused {
-        #[cfg_attr(not(test), allow(dead_code, reason = "only tests read it"))]
+        #[cfg_attr(
+            not(any(test, target_os = "macos")),
+            allow(dead_code, reason = "only a restart for a macOS permission reads it")
+        )]
         code: String,
     },
 }
@@ -253,6 +262,8 @@ pub(crate) struct Signals {
     /// can never move to another one.
     backend: OnceLock<Arc<dyn Backend>>,
     slots: [Mutex<Slot>; Feature::ALL.len()],
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) restart: Arc<planned_restart::PlannedRestart>,
 }
 
 impl Signals {
@@ -260,27 +271,58 @@ impl Signals {
     fn new(backend: Arc<dyn Backend>) -> Self {
         Self {
             backend: OnceLock::from(backend),
-            slots: Default::default(),
+            ..Self::default()
         }
     }
 
-    /// Start asking for guides on a connection whose daemon accepted this
+    /// `durable` planes keep on disk what has to outlive this process.
+    pub(crate) fn for_planes(durable: bool) -> Self {
+        #[cfg(target_os = "macos")]
+        if durable {
+            return Self {
+                restart: Arc::new(planned_restart::PlannedRestart::production()),
+                ..Self::default()
+            };
+        }
+        let _ = durable;
+        Self::default()
+    }
+
+    /// Start asking for guides and restarts on a connection whose daemon accepted this
     /// module's HELLO. Nothing is ever sent outside macOS, or to a daemon that
     /// doesn't advertise the operation.
     pub(crate) fn connect(&self, writer: &mpsc::Sender<Frame>, ack: &ModuleHelloAckBody) {
-        self.connect_on(cfg!(target_os = "macos"), writer, ack);
+        let supervised = crate::launch_nonce::started_by_the_service();
+        self.connect_on(cfg!(target_os = "macos"), supervised, writer, ack);
     }
 
-    fn connect_on(&self, macos: bool, writer: &mpsc::Sender<Frame>, ack: &ModuleHelloAckBody) {
-        if !SETUP_BACKEND_AVAILABLE || !macos {
+    /// `supervised`: whether the service started this process. It restarts no other.
+    fn connect_on(
+        &self,
+        macos: bool,
+        supervised: bool,
+        writer: &mpsc::Sender<Frame>,
+        ack: &ModuleHelloAckBody,
+    ) {
+        if !macos {
             return;
         }
-        if let Some(backend) = daemon::DaemonBackend::advertised(writer, ack) {
-            let _ = self.backend.set(Arc::new(backend));
+        let service = Arc::new(daemon::DaemonBackend::new(writer, ack));
+        #[cfg(any(test, target_os = "macos"))]
+        if supervised && service.restarts_modules() {
+            self.restart.connect(Arc::clone(&service));
+        }
+        let _ = supervised;
+        if SETUP_BACKEND_AVAILABLE && service.shows_guides() {
+            let _ = self.backend.set(service);
         }
     }
 
     pub(crate) fn deliver(&self, frame: &Frame) -> bool {
+        #[cfg(any(test, target_os = "macos"))]
+        if self.restart.deliver(frame) {
+            return true;
+        }
         self.backend
             .get()
             .is_some_and(|backend| backend.deliver(frame))

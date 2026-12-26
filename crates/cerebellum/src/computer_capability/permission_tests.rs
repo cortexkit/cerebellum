@@ -273,6 +273,22 @@ mod wire {
     }
 
     async fn call(name: &str, action: &str, report: PermissionLivenessReport) -> (Value, usize) {
+        let (reply, lookups, _) = call_on(name, action, report, |_, _| {}).await;
+        (reply, lookups)
+    }
+
+    type Connection = (
+        tokio::sync::mpsc::Sender<Frame>,
+        tokio::sync::mpsc::Receiver<Frame>,
+    );
+
+    /// Also returns the connection, for what the module sends after its reply.
+    async fn call_on(
+        name: &str,
+        action: &str,
+        report: PermissionLivenessReport,
+        prepare: impl FnOnce(&mut crate::Planes, &tokio::sync::mpsc::Sender<Frame>),
+    ) -> (Value, usize, Connection) {
         let mut planes = crate::Planes::with_browser_config_journaling(
             Arc::new(cerebellum_core::health::HealthState::default()),
             None,
@@ -351,6 +367,7 @@ mod wire {
             arguments["action"] = json!(action);
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        prepare(&mut planes, &tx);
         let journal_before = planes
             .computer
             .as_ref()
@@ -392,7 +409,7 @@ mod wire {
                 .await,
             journal_before
         );
-        (reply, lookups.load(Ordering::SeqCst))
+        (reply, lookups.load(Ordering::SeqCst), (tx, rx))
     }
 
     async fn assert_refuses(
@@ -486,6 +503,32 @@ mod wire {
             PermissionLiveness::GrantedPendingRelaunch,
         )
         .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_permission_that_only_needs_a_restart_gets_it_after_the_refusal() {
+        let (reply, _, (_writer, mut wire)) = call_on(
+            "computer_use",
+            "type",
+            readings(PermissionLiveness::GrantedPendingRelaunch),
+            crate::permission_setup::planned_restart::tests::connect_to_a_service,
+        )
+        .await;
+        assert_eq!(reply["outcome"], "permission_missing", "{reply}");
+        assert_eq!(
+            reply["remedy"],
+            "You have already allowed this. Browser and Computer Use restarts now. Try again in ten seconds."
+        );
+        let asked = tokio::time::timeout(HANG_GUARD, wire.recv())
+            .await
+            .expect("a request for a restart")
+            .unwrap();
+        assert_eq!(asked.header.channel, 0);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&asked.body).unwrap(),
+            json!({"op":"module.restart_self", "reason":"os_permission_granted"})
+        );
     }
 
     #[cfg(target_os = "macos")]

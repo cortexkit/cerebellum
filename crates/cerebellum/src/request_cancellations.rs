@@ -5,7 +5,11 @@ type RequestKey = (u16, u32, u64);
 type RequestCancelMap = std::collections::BTreeMap<RequestKey, CancelHandle>;
 
 #[derive(Clone, Default)]
-pub(super) struct RequestCancellations(pub(super) Arc<std::sync::Mutex<RequestCancelMap>>);
+pub(super) struct RequestCancellations(
+    pub(super) Arc<std::sync::Mutex<RequestCancelMap>>,
+    /// Told of each request that has ended, after its reply was sent.
+    pub(super) Arc<tokio::sync::Notify>,
+);
 
 pub(super) struct RequestCancellationGuard {
     pub(super) registry: RequestCancellations,
@@ -25,6 +29,10 @@ impl RequestCancellations {
             key,
             handle,
         }
+    }
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn running(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
     pub(super) fn get(&self, key: (u16, u32, u64)) -> Option<CancelHandle> {
         self.0.lock().unwrap().get(&key).cloned()
@@ -57,5 +65,7 @@ impl Drop for RequestCancellationGuard {
         {
             registry.remove(&self.key);
         }
+        drop(registry);
+        self.registry.1.notify_waiters();
     }
 }
