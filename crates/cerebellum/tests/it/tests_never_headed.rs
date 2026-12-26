@@ -257,6 +257,12 @@ fn fixture_binding(path: &str, before: &[Token], name: &str) -> bool {
         // Offline CLI inspection launches the module fixture, never a browser.
         || (path == "cerebellum/tests/manifest_flag.rs"
             && expression.starts_with(&["support", "::", "daemon_binary", "(", "ckdev-cerebellum-manifest"]))
+        // Here the module prints its manifest and stops at a full pipe.
+        || (path == "cerebellum/tests/windows_closed_program.rs"
+            && expression.starts_with(&[
+                "cortexkit_test_support", "::", "ckdev_binary", "(",
+                "env", "!", "(", "CARGO_BIN_EXE_ck-cerebellum", ")", ")", ";",
+            ]))
         // The ACL proof starts the CI-built module; its registration pipe never
         // acknowledges HELLO, so the browser service is not started.
         || (path == WINDOWS_PROCESS_SECURITY_TEST && name == "binary"

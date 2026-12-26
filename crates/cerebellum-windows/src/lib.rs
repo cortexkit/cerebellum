@@ -293,7 +293,7 @@ pub use process_readings::system_time_100ns;
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use process_rights::fixture as process_rights_fixture;
 #[cfg(windows)]
-pub use process_rights::let_own_programs_verify_this_process;
+pub use process_rights::leave_image_query_to_the_person;
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]
 #[doc(hidden)]
 pub use program_names::open_session_folder;
