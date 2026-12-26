@@ -60,6 +60,24 @@ const PARAGRAPHS: &[&str] = &[
 /// Table cells: a space keeps neighbouring cells' words apart.
 const CELLS: &[&str] = &["td", "th"];
 
+/// Elements that make no line or space of their own but, like the ones above,
+/// can only stand in the body.
+const INLINE: &[&str] = &[
+    "a", "abbr", "b", "bdi", "bdo", "big", "button", "cite", "code", "del", "em", "font", "i",
+    "iframe", "img", "input", "ins", "kbd", "label", "mark", "map", "picture", "q", "s", "samp",
+    "select", "small", "span", "strike", "strong", "sub", "sup", "svg", "textarea", "time", "tt",
+    "u", "var", "video",
+];
+
+/// Whether a start tag ends a `head` that was never closed. Elements that a
+/// `head` may hold, and unknown ones such as Outlook's `xml`, don't.
+fn starts_body(name: &str) -> bool {
+    matches!(name, "body" | "br")
+        || [BLOCKS, PARAGRAPHS, CELLS, INLINE]
+            .iter()
+            .any(|names| names.contains(&name))
+}
+
 /// Converts `html` to plain text: tags are removed; `head`, scripts, styles
 /// and comments are dropped; character references are decoded; `br` and
 /// block elements become line breaks; runs of whitespace collapse to one
@@ -83,12 +101,14 @@ pub(crate) fn to_text(html: &str) -> String {
                 } else if let Some(tag) = Tag::read(bytes, at) {
                     at = tag.end;
                     let name = tag.name.as_str();
+                    if in_head && !tag.closing && starts_body(name) {
+                        // Both `</head>` and `<body>` may be left out.
+                        in_head = false;
+                    }
                     if !tag.closing && SKIPPED.contains(&name) {
                         at = skip_raw_text(bytes, at, name);
                     } else if name == "head" {
                         in_head = !tag.closing;
-                    } else if name == "body" && !tag.closing {
-                        in_head = false;
                     } else if !in_head {
                         if name == "br" {
                             out.line_break(1, true);
@@ -482,6 +502,16 @@ mod tests {
             ("  spaced \t\r\n  out  ", "spaced out"),
             ("<HEAD><TITLE>t</TITLE></HEAD><BODY>Upper</BODY>", "Upper"),
             ("<head><meta charset=utf-8>head text</head>shown", "shown"),
+            // The first element that belongs in the body ends an open head.
+            (
+                "<!doctype html><html><head><title>T</title><p>42</p></html>",
+                "42",
+            ),
+            ("<head><title>t</title><style>p{}</style><meta x><link y><base z><script>s</script><DIV>shown", "shown"),
+            ("<head><title>t</title><span>one</span> <b>two</b>", "one two"),
+            ("<head><title>t</title><br>shown", "shown"),
+            ("<head><title>t</title><p>one</p></head>two", "one\n\ntwo"),
+            ("<head><title><p>t</p></title><xml><o:a>hidden</o:a></xml></p>hidden<body>shown", "shown"),
             (
                 "before<script type=\"x\">if (a < b) { c(\"</p>\") }</script>after",
                 "beforeafter",
