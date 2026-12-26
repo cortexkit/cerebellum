@@ -224,6 +224,33 @@ test("open_tab without an opener opens beside the tab its session used last", as
   assert.equal(f.chrome.groups.size, 2, "no window got a second group");
 });
 
+for (const step of ["create", "group"]) for (const stop of ["cancel", "goodbye", "disconnect"]) {
+  test(`a tab that arrives after ${stop} ended its call during tabs.${step} leaves the group and stays open`, async t => {
+    const f = await claimed(t);
+    const original = f.chrome.tabs[step];
+    const asked = deferred(), answer = deferred();
+    f.chrome.tabs[step] = async options => {
+      asked.resolve();
+      await answer.promise;
+      return original(options);
+    };
+    const state = await f.agent.prepare(route, { version: 2, action: "open_tab" }, f.agent.connectionEpoch);
+    const ended = assert.rejects(f.agent.execute(state), { reason: "cancelled" });
+    await asked.promise;
+    if (stop === "cancel") await f.agent.cancel(state);
+    else if (stop === "goodbye") await f.agent.goodbye(route);
+    else await f.agent.disconnect();
+    answer.resolve();
+    await ended;
+    await settle();
+    // The fake Chrome's first new tab is 10. It refuses to close any tab.
+    assert.equal(groupOf(f.chrome, 10), -1);
+    assert.equal(f.tabs.tabs.has(10), false);
+    assert.equal(f.agent.claims.has(10), false);
+    assert.equal(groupOf(f.chrome, 2), 7, "the person's tab stays handed over");
+  });
+}
+
 test("open_tab falls back when its session's last tab was taken back, and works with no group at all", async t => {
   const f = await claimed(t);
   await f.tabs.join(41, "handed");

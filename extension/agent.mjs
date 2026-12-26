@@ -1119,6 +1119,9 @@ export class Agent {
       if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
     }
     const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
+    // The call can end while Chrome makes the tab. Without a claim, status would
+    // never name it, so it leaves the group. It stays open: nothing here closes a tab.
+    if (state.cancelled || this.connectionEpoch !== state.epoch) await this.returnOpened(tab.tabId, tab.record);
     state.tabId = tab.tabId;
     state.tabRecord = tab.record;
     this.alive(state);
