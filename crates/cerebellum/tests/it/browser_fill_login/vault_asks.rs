@@ -252,7 +252,7 @@ async fn the_login_is_filled_when_the_vault_releases_it_and_no_card_is_filed() {
         assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD);
         assert_eq!(vault.seconds(), [0, 2, 4, 6]);
         assert_no_card_and_valid_reply(&fixture);
-        let journal = fixture.planes.browser.journal_export_for_test().await;
+        let journal = fixture.planes.activity_lines_for_test();
         assert!(journal.contains("browser.fill_login"));
         for secret in [USERNAME, PASSWORD] {
             assert!(!reply.to_string().contains(secret));

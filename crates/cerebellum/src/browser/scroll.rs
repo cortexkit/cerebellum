@@ -99,9 +99,6 @@ impl BrowserPlane {
         } else {
             (page.expect("page target parsed"), None)
         };
-        self.reserve_journal(identity, BrowserCapability::Scroll, true)
-            .await?;
-        self.commit(identity, BrowserCapability::Scroll).await?;
         let route = identity.conversation_key.clone();
         let expected = invocation.as_ref().map(|_| source.clone());
         let (operation, driven, after) = tokio::task::spawn_blocking(move || {
@@ -139,15 +136,7 @@ impl BrowserPlane {
         })?;
         operation.finish();
         driven?;
-        self.confirm_read_document(identity, BrowserCapability::Scroll, &source, after)
-            .await?;
-        self.finalize(
-            identity,
-            BrowserCapability::Scroll,
-            Outcome::Success,
-            json!({"outcome":"ok","scroll_dispatched":true}),
-        )
-        .await?;
+        Self::confirm_read_document(&source, after)?;
         Ok(json!({"outcome":"ok","scroll_dispatched":true}))
     }
 }

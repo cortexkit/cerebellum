@@ -524,13 +524,10 @@ async fn an_ability_read_is_two_saves_and_an_event_of_the_persons_chrome_one() {
 
     planes
         .browser
-        .journal_user_browser(
+        .write_legacy_browser_event_for_test(
             &flow().identity,
             "read_page",
             Some("https://example.com"),
-            "read_committed",
-            None,
-            None,
         )
         .await
         .unwrap();
@@ -576,7 +573,7 @@ async fn a_slow_journal_does_not_hold_up_the_runtime_during_a_read_or_an_event()
     tokio::spawn(async move {
         writer
             .browser
-            .journal_user_browser(&flow().identity, "tabs", None, "read_committed", None, None)
+            .write_legacy_browser_event_for_test(&flow().identity, "tabs", None)
             .await
     })
     .await

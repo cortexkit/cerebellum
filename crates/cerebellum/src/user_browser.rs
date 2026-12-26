@@ -1918,6 +1918,38 @@ pub(crate) async fn serve(
     let Some(budget) = crate::budgets::user_browser_call(action, args) else {
         return static_refusal(invalid("action", "unsupported_value"));
     };
+    let what = format!("browser.{action}");
+    let detail =
+        request_key(action, args).map(|key| cerebellum_core::activity::Detail::Key(key.name()));
+    crate::browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        &what,
+        detail,
+        Box::pin(serve_with_budget(
+            planes, facts, writer, request, route, action, args, budget,
+        )),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_with_budget(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    request: (u16, u32, u64),
+    route: Route,
+    action: &str,
+    args: &Value,
+    budget: &'static crate::budgets::ActionBudget,
+) -> Value {
+    if matches!(action, "navigate" | "open_tab") {
+        if let Some(url) = args["url"].as_str() {
+            crate::browser::activity::at(url);
+        }
+    }
     let _work = planes.user_browser.target().begin_work(route);
     let Some(permits) = planes.user_browser.target().workers.try_call() else {
         return static_refusal(
@@ -1937,7 +1969,7 @@ pub(crate) async fn serve(
             tokio::select! {
                 biased;
                 _ = execution.expired() => None,
-                reply = serve_scoped(planes, facts, writer, request, route, action, args) => Some(reply),
+                reply = Box::pin(serve_scoped(planes, facts, writer, request, route, action, args)) => Some(reply),
             }
         })),
     ).await;
@@ -2003,43 +2035,8 @@ async fn serve_scoped(
     }
     reply = dispatched_outcome(reply);
     note_settlement_once(planes.user_browser.target(), &reply);
-    let record_origin = args
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(|url| origin(url).ok());
-    if planes
-        .browser
-        .journal_user_browser(
-            &facts.identity,
-            action,
-            record_origin.as_deref(),
-            counted_input::ending(&reply),
-            reply.get("input_dispatched").and_then(Value::as_bool),
-            request_key(action, args),
-        )
-        .await
-        .is_err()
-    {
-        let mut failure = refusal("journal_unavailable");
-        // Only a reply made without running a plan leaves this out, so the
-        // refusal's `false` is right for it.
-        if let Some(input) = reply.get("input_dispatched") {
-            failure["input_dispatched"] = input.clone();
-        }
-        failure = dispatched_outcome(failure);
-        if failure["outcome"] != "refused" && reply["outcome"] != "ok" {
-            failure["outcome"] = reply["outcome"].clone();
-        }
-        if action == "release_tab"
-            && (reply["outcome"] == "ok" || reply["effect_status"] == "effect_indeterminate")
-        {
-            failure["effect_status"] = json!("effect_indeterminate");
-            failure["remedy"] = json!(release_tab::STATUS_REMEDY);
-        }
-        if POPUP_SEEN.with(Cell::get) {
-            failure["popup_activated_briefly"] = json!(true);
-        }
-        return static_refusal(failure);
+    for detail in counted_input::ending_details(&reply) {
+        crate::browser::activity::detail(detail);
     }
     reply
 }
@@ -2728,35 +2725,8 @@ impl Context<'_> {
         commands: Vec<Value>,
         policy: Option<&navigation_guard::Policy>,
     ) -> Result<Plan, Value> {
-        let browser = &self.planes.browser;
-        // The audit row for a dispatch also makes a stopped call report that
-        // its action may have run. Giving the page focus is not that yet.
-        let only_focus = focus_hold::begins();
-        if !only_focus && mutating_commands(&commands) {
-            browser
-                .journal_user_browser_dispatch(&self.facts.identity, self.action, self.key, || {
-                    prompts::guard_dispatch(self, tab)
-                })
-                .await
-                .map_err(|_| refusal("journal_unavailable"))??;
-            // A handoff can begin during the journal write itself. Do not send
-            // a mutating plan after the person takes control.
+        if focus_hold::begins() || mutating_commands(&commands) {
             prompts::guard_dispatch(self, tab)?;
-        } else {
-            browser
-                .journal_user_browser(
-                    &self.facts.identity,
-                    self.action,
-                    None,
-                    "read_committed",
-                    None,
-                    self.key,
-                )
-                .await
-                .map_err(|_| refusal("journal_unavailable"))?;
-            if only_focus {
-                prompts::guard_dispatch(self, tab)?;
-            }
         }
         plan(
             self.bridge(),
@@ -2807,6 +2777,11 @@ impl Context<'_> {
                 // commit. Retry only that incomplete read, never stale input.
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 continue;
+            }
+            if !matches!(self.action, "navigate" | "open_tab") {
+                if let Ok(document) = &observed {
+                    crate::browser::activity::at(&document.committed.url);
+                }
             }
             return observed;
         }
@@ -3026,18 +3001,6 @@ async fn serve_inner(
                 fields.remove("url");
             }
         }
-        planes
-            .browser
-            .journal_user_browser(
-                &facts.identity,
-                action,
-                None,
-                "dispatch_committed",
-                None,
-                None,
-            )
-            .await
-            .map_err(|_| refusal("journal_unavailable"))?;
         opened_tab::set(opened_tab::Stage::MayBeOpen);
         let (raw, _) = invoke(
             bridge,

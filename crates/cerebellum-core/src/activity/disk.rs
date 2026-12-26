@@ -13,6 +13,14 @@ pub(super) trait Disk: Send + 'static {
     fn write(&mut self, batch: &str) -> io::Result<()>;
 }
 
+pub(super) struct TestWriter<W>(pub W);
+
+impl<W: Write + Send + 'static> Disk for TestWriter<W> {
+    fn write(&mut self, batch: &str) -> io::Result<()> {
+        self.0.write_all(batch.as_bytes())
+    }
+}
+
 pub(super) struct FileDisk {
     folder: PathBuf,
     file: Option<File>,

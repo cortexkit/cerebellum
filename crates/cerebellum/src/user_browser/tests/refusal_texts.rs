@@ -123,7 +123,7 @@ fn a_click_that_the_extension_refused_for_the_persons_input_says_what_it_saw() {
 }
 
 #[tokio::test]
-async fn the_journal_keeps_why_a_click_ended_as_codes_only() {
+async fn activity_keeps_why_a_click_ended_as_codes_only() {
     for (cause, kept) in [
         (Some("input.click.main"), Some("input.click.main")),
         (Some("https://private.example/typed"), Some("unrecognized")),
@@ -145,33 +145,36 @@ async fn the_journal_keeps_why_a_click_ended_as_codes_only() {
         let args = click(&tab, &snapshot, &reference(&snapshot, "Go"));
         let (reply, _) = fixture.call(1, args, "allow_30m").await;
         assert_eq!(reply["reason"], "interaction_epoch_changed", "{reply}");
-        let journal = fixture.planes.browser.journal_export_for_test().await;
-        let closing: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
-        assert_eq!(closing["format_version"], "ck-browser-journal/v7");
-        let detail = &closing["detail"];
-        assert_eq!(detail["action"], "click", "{detail}");
-        assert_eq!(detail["outcome"], reply["outcome"], "{detail}");
+        let log = fixture.planes.activity_lines_for_test();
+        let closing: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let detail = &closing["with"];
+        assert!(log.contains("browser.click"), "{log}");
+        assert_eq!(closing["how"], reply["outcome"], "{closing}");
         assert_eq!(detail["reason"], "interaction_epoch_changed", "{detail}");
         assert_eq!(detail["cause"].as_str(), kept, "{detail}");
-        assert!(!journal.contains("private"), "{journal}");
+        let planted =
+            json!({"page": "https://private.example/typed", "remedy":"private words"}).to_string();
+        for marker in ["https://private.example/typed", "private words"] {
+            assert!(planted.contains(marker));
+            assert!(!log.contains(marker), "{log}");
+        }
     }
 }
 
-/// A call that worked keeps the row it always had.
+/// A successful click does not invent a reason or a person's input event.
 #[tokio::test]
-async fn the_journal_names_no_reason_for_a_click_that_worked() {
+async fn activity_names_no_reason_for_a_click_that_worked() {
     let fixture = Fixture::new();
     let tab = fixture.claim(1).await;
     let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
     let args = click(&tab, &snapshot, &reference(&snapshot, "Go"));
     let (reply, _) = fixture.call(1, args, "allow_30m").await;
     assert_eq!(reply["outcome"], "ok", "{reply}");
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    let closing: Value = serde_json::from_str(journal.lines().last().unwrap()).unwrap();
-    assert_eq!(
-        closing["detail"],
-        json!({"browser":"user","action":"click","origin":null,"outcome":"ok","input_dispatched":true})
-    );
+    let log = fixture.planes.activity_lines_for_test();
+    let closing: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(closing["how"], "ok", "{log}");
+    assert!(closing["with"]["reason"].is_null(), "{log}");
+    assert!(closing["with"]["cause"].is_null(), "{log}");
 }
 
 #[test]

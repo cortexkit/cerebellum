@@ -1,6 +1,5 @@
 //! Route-owned browser session lifecycle, leases, and the common teardown ladder.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
@@ -17,7 +16,9 @@ use serde_json::{json, Value};
 
 use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
 
+mod drive_context;
 mod handoff;
+pub(crate) use drive_context::{drive_context, DriveContext, DriveScope};
 pub(crate) use handoff::{handoff_close_deadline, handoff_present_deadline};
 
 pub const BROWSER_LAUNCH: &str = "browser.launch";
@@ -242,7 +243,6 @@ pub struct HandoffClose {
     pub origin: String,
     pub outcome: HandoffOutcome,
     pub cookie_names_added: usize,
-    pub should_journal: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1242,50 +1242,6 @@ impl DriverWatch {
     }
 }
 
-/// The context of one CDP driver call. `terminal` is the terminal decision of
-/// the call it serves, if any; every mutating command must pass that
-/// decision's dispatch gate. `watch` is the session's `DriverWatch`.
-#[derive(Clone)]
-pub(crate) struct DriveContext {
-    pub(crate) terminal: Option<Arc<crate::TerminalArbiter>>,
-    pub(crate) watch: Arc<DriverWatch>,
-}
-
-thread_local! {
-    static DRIVE_CONTEXT: RefCell<Option<DriveContext>> = const { RefCell::new(None) };
-}
-
-/// The context of the driver call running on this thread, if any. The CDP
-/// driver reads it here because the process adapters between the session and
-/// the driver carry only each capability's own arguments.
-pub(crate) fn drive_context() -> Option<DriveContext> {
-    DRIVE_CONTEXT.with(|context| context.borrow().clone())
-}
-
-/// Installs a drive context for one driver call and restores the previous
-/// one when dropped.
-pub(crate) struct DriveScope(Option<DriveContext>);
-
-impl DriveScope {
-    pub(crate) fn enter(
-        terminal: Option<Arc<crate::TerminalArbiter>>,
-        watch: &Arc<DriverWatch>,
-    ) -> Self {
-        let context = DriveContext {
-            terminal,
-            watch: Arc::clone(watch),
-        };
-        Self(DRIVE_CONTEXT.with(|slot| slot.borrow_mut().replace(context)))
-    }
-}
-
-impl Drop for DriveScope {
-    fn drop(&mut self) {
-        let previous = self.0.take();
-        DRIVE_CONTEXT.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
 /// The one blocking-work permit the browser plane (all browser sessions of
 /// this module) keeps outside its ordinary pool, so closing a session in
 /// execution quarantine still works when stuck work holds every other one.
@@ -1905,10 +1861,10 @@ impl SessionCell {
     /// for cookie names, committed URL and credential-field classification.
     fn handoff_job<T: Send + 'static>(
         &self,
-        terminal: Option<Arc<crate::TerminalArbiter>>,
+        context: DriveContext,
         call: impl FnOnce(&mut dyn OwnedBrowserProcess) -> T + Send + 'static,
     ) -> Result<T, NavigationDriveError> {
-        let _scope = DriveScope::enter(terminal, &self.watch);
+        let _scope = DriveScope::install(context);
         #[cfg(any(unix, windows))]
         if let Some(worker) = self.worker.get() {
             return worker.invoke(false, move |process| {
@@ -2093,7 +2049,7 @@ pub struct OperationGuard {
     /// The terminal decision of the call that admitted this operation, when
     /// it was admitted inside one. Its dispatch gate guards every mutating
     /// CDP command the operation sends.
-    terminal: Option<Arc<crate::TerminalArbiter>>,
+    drive_context: DriveContext,
     operation_id: u64,
     finished: bool,
 }
@@ -2124,7 +2080,7 @@ impl OperationGuard {
             }
             drop(meta);
             let mut handle = worker.clone();
-            let _context = DriveScope::enter(self.terminal.clone(), &self.cell.watch);
+            let _context = DriveScope::install(self.drive_context.clone());
             return call(&mut handle);
         }
         let mut driver = self
@@ -2143,7 +2099,7 @@ impl OperationGuard {
         let process = driver
             .as_mut()
             .ok_or_else(|| refused(NavigationDriveError::Unavailable))?;
-        let _context = DriveScope::enter(self.terminal.clone(), &self.cell.watch);
+        let _context = DriveScope::install(self.drive_context.clone());
         call(process.as_mut())
     }
 
@@ -2519,7 +2475,7 @@ impl BrowserSessions {
             sessions: self.clone(),
             cell: Arc::clone(cell),
             handoff_reservation,
-            terminal,
+            drive_context: DriveContext::capture(terminal, &cell.watch),
             operation_id,
             finished: false,
         }
@@ -3872,12 +3828,11 @@ pub fn handoff_login_observed(
         && main_frame_origin(main_frame_url) == handoff_origin
 }
 
-fn handoff_close(closed: &ClosedHandoff, should_journal: bool) -> HandoffClose {
+fn handoff_close(closed: &ClosedHandoff) -> HandoffClose {
     HandoffClose {
         origin: closed.handoff.origin.clone(),
         outcome: closed.outcome,
         cookie_names_added: closed.handoff.cookie_names_added,
-        should_journal,
     }
 }
 

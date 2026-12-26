@@ -262,9 +262,14 @@ pub struct LoginImportPlan {
     settings: ImportSettings,
     presence: Vec<BrowserPresence>,
     observer: Arc<dyn ProfileWriteObserver>,
+    effect: Option<crate::browser::activity::EffectContext>,
 }
 
 impl LoginImportPlan {
+    pub(crate) fn with_effect(mut self, effect: crate::browser::activity::EffectContext) -> Self {
+        self.effect = Some(effect);
+        self
+    }
     pub fn presence(&self) -> &[BrowserPresence] {
         &self.presence
     }
@@ -377,6 +382,7 @@ impl LoginImportPlan {
                         0,
                         Some("close every browser session using this durable profile, then retry"),
                     ),
+                    Err(TransferError::Cancelled) => self.cancelled(),
                     Err(TransferError::TimedOut) => {
                         let mut result = self.result("transfer_failed", Some(browser_id.to_string()), 0, Some("cookie transfer timed out; retry once the local SQLite service responds"));
                         result.reason = Some("transfer_timed_out");
@@ -469,13 +475,16 @@ impl LoginImportPlan {
             &self.domains,
             self.observer.as_ref(),
             deadline,
+            self.effect.as_ref(),
         )
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut {
-                TransferError::TimedOut
-            } else {
-                TransferError::Failed
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::TimedOut => TransferError::TimedOut,
+            io::ErrorKind::PermissionDenied
+                if error.get_ref().is_some_and(|e| e.is::<EffectStopped>()) =>
+            {
+                TransferError::Cancelled
             }
+            _ => TransferError::Failed,
         });
         let released = locks.release_exact(&claim);
         if !matches!(released, Ok(ProfileCustodyRelease::Released)) {
@@ -569,6 +578,7 @@ pub(crate) fn import_question(origin: &str, host: &str, presence: &[BrowserPrese
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransferError {
+    Cancelled,
     ProfileBusy,
     ResourceBusy(cortexkit_resource_busy::ResourceBusy),
     TimedOut,
@@ -611,6 +621,7 @@ pub fn prepare_import(
     let domains = domain_candidates(&host);
     let presence = discover_presence(&settings, launch_executable, &domains);
     PreparedImport::Ready(LoginImportPlan {
+        effect: None,
         origin: origin.to_string(),
         host,
         domains,
@@ -757,6 +768,7 @@ fn transfer_store(
     domains: &[String],
     observer: &dyn ProfileWriteObserver,
     deadline: Instant,
+    effect: Option<&crate::browser::activity::EffectContext>,
 ) -> io::Result<u64> {
     let temporary = PrivateTempDir::new("transfer")?;
     let pruned = temporary.path().join("Cookies");
@@ -791,7 +803,7 @@ fn transfer_store(
             let _ = fs::remove_file(&staging);
             return Err(error);
         }
-        match fs::rename(&staging, target_store) {
+        match write_profile(effect, || fs::rename(&staging, target_store)) {
             Ok(()) => return Ok(rows),
             Err(error) => {
                 let _ = fs::remove_file(&staging);
@@ -820,8 +832,44 @@ fn transfer_store(
          COMMIT; DETACH DATABASE imported;",
         sql_literal(&attached_uri)
     );
-    sqlite_write_until(sqlite_program, target_store, &sql, deadline)?;
+    write_profile(effect, || {
+        sqlite_write_until(sqlite_program, target_store, &sql, deadline)
+    })?;
     Ok(rows)
+}
+
+#[derive(Debug)]
+struct EffectStopped;
+
+impl std::fmt::Display for EffectStopped {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("the login import stopped before writing the browser profile")
+    }
+}
+
+impl std::error::Error for EffectStopped {}
+
+fn write_profile<T>(
+    context: Option<&crate::browser::activity::EffectContext>,
+    write: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match context {
+        Some(context) => {
+            let admission = context
+                .admit()
+                .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, EffectStopped))?;
+            context.perform(admission, write)
+        }
+        None => {
+            let admission = cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls(),
+            )
+            .expect("a standalone import has no call to stop");
+            crate::browser::activity::perform(admission, write)
+        }
+    }
 }
 
 fn cookie_columns(

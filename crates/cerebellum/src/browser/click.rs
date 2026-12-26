@@ -14,7 +14,7 @@ const UNCONFIRMED_SELECTION_REMEDY: &str =
 
 /// Copy only action metadata. Option values, download filenames and embedded
 /// diagnostics belong in the reply, not the durable journal.
-pub(super) fn navigation_journal_detail(reply: &Value) -> Value {
+pub(super) fn action_metadata(reply: &Value) -> Value {
     let mut detail: serde_json::Map<String, Value> = [
         "outcome",
         "navigation",
@@ -402,11 +402,8 @@ impl BrowserPlane {
             return Err(error);
         }
 
-        if let Ok(decision) = &authorization {
-            self.remember_authorization(identity, decision).await;
-        }
-
-        let reservation = self.reserve(identity, BrowserCapability::Click).await;
+        activity::at(&source_origin);
+        let reservation = self.admit_operation(identity, BrowserCapability::Click);
         let mut session_operation = match reservation {
             Ok(Some(operation)) => operation,
             Ok(None) => {
@@ -418,11 +415,6 @@ impl BrowserPlane {
                 return Err(error);
             }
         };
-        if let Err(error) = self.commit(identity, BrowserCapability::Click).await {
-            session_operation.finish();
-            self.unpin_snapshot(identity, snapshot_id).await;
-            return Err(error);
-        }
         if let Ok(record) = &classification {
             self.note_page_input(
                 identity,
@@ -560,9 +552,7 @@ impl BrowserPlane {
         };
         session_operation.finish();
         self.unpin_snapshot(identity, snapshot_id).await;
-        let (drive_result, key_attempted) = self
-            .refuse_moved_page(identity, BrowserCapability::Click, drive_result)
-            .await?;
+        let (drive_result, key_attempted) = drive_result?;
 
         let mut response = match drive_result {
             Ok(outcome) => self.click_reply(identity, outcome).await,
@@ -590,30 +580,7 @@ impl BrowserPlane {
         if key.is_none() && response["outcome"] != "dispatch_outcome_unknown" {
             response["activated_element"] = activated_element.unwrap_or(Value::Null);
         }
-        self.finish_click(identity, BrowserCapability::Click, &response)
-            .await?;
         Ok(response)
-    }
-
-    pub(super) async fn finish_click(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        response: &Value,
-    ) -> Result<(), BrowserError> {
-        self.finalize(
-            identity,
-            capability,
-            if response["outcome"] == "dispatch_outcome_unknown" {
-                Outcome::InternalError
-            } else if response["outcome"] == "unsupported_download" {
-                Outcome::Denied
-            } else {
-                Outcome::Success
-            },
-            navigation_journal_detail(response),
-        )
-        .await
     }
 }
 
@@ -685,59 +652,9 @@ mod tests {
             ..Tracker::default()
         };
         let reply = navigate_reply(&tracker, true);
-        let detail = navigation_journal_detail(&reply);
+        let detail = action_metadata(&reply);
         assert_eq!(reply["suggested_filename"], "invoice-acct-4471.pdf");
         assert_eq!(detail["outcome"], "unsupported_download");
         assert!(!detail.to_string().contains("invoice-acct-4471.pdf"));
-    }
-
-    #[tokio::test]
-    async fn native_option_value_and_index_stay_out_of_completed_click_journal() {
-        let plane = BrowserPlane::new().with_in_memory_journal(journal::JournalConfig {
-            journal_retention_bytes: 64_000,
-            journal_max_entry_bytes: 8_000,
-        });
-        let mut route = route();
-        let capability = BrowserCapability::Click;
-        let reply = plane
-            .click_reply(
-                &route,
-                BrowserClickOutcome::NativeOption {
-                    selection: Some(("acct-4471".into(), 1)),
-                    navigation: Some(ClickNavigation::NoneObserved { window_ms: 100 }),
-                },
-            )
-            .await;
-        assert_eq!(reply["value"], "acct-4471");
-        assert_eq!(reply["selectedIndex"], 1);
-
-        for control in [true, false] {
-            route.witness = crate::fixture_dispatch_witness();
-            plane
-                .reserve_journal(&route, capability, true)
-                .await
-                .unwrap();
-            plane.commit(&route, capability).await.unwrap();
-            if control {
-                // Persist the unsplit reply once to prove the decoded-entry scan can detect it.
-                plane
-                    .finalize(&route, capability, Outcome::Success, reply.clone())
-                    .await
-                    .unwrap();
-            } else {
-                plane
-                    .finish_click(&route, capability, &reply)
-                    .await
-                    .unwrap();
-            }
-            let export = plane.journal_export_for_test().await;
-            let entry: Value = serde_json::from_str(export.lines().last().unwrap()).unwrap();
-            assert_eq!(entry["outcome"], "success", "{entry}");
-            let detail = &entry["detail"];
-            assert_eq!(detail["navigation"], "none_observed", "{entry}");
-            assert_eq!(entry.to_string().contains("acct-4471"), control, "{entry}");
-            assert_eq!(detail.get("value").is_some(), control, "{entry}");
-            assert_eq!(detail.get("selectedIndex").is_some(), control, "{entry}");
-        }
     }
 }

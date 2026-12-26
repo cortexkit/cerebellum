@@ -220,6 +220,18 @@ pub(crate) fn commit_current() -> bool {
         .unwrap_or(true)
 }
 
+pub(crate) fn current_grants() -> Option<Arc<CallGrants>> {
+    CALL_GRANTS.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn inherit_blocking<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let grants = current_grants();
+    move || match grants {
+        Some(grants) => CALL_GRANTS.sync_scope(grants, work),
+        None => work(),
+    }
+}
+
 /// A blocking launch worker has no task-local grant scope. Carry the selected
 /// uses and invocation from its calling task rather than selecting new grants.
 #[cfg(any(windows, test))]

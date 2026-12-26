@@ -577,10 +577,14 @@ impl<'a> PlaneCall<'a> {
                 format!("'{name}' is not served here: {}", withheld.remedy()),
             );
         };
-        // These browser capabilities all pass `BrowserPlane::commit` before any
-        // browser command. `wait_for` has no dispatch commitment, so for it an
-        // unmarked witness proves nothing.
-        if capability != browser::BrowserCapability::WaitFor {
+        // A missing dispatch witness proves that no page mutation took place.
+        // Reads and waits don't mark it, even when they complete successfully.
+        if !matches!(
+            capability,
+            browser::BrowserCapability::WaitFor
+                | browser::BrowserCapability::Snapshot
+                | browser::BrowserCapability::Screenshot
+        ) {
             call.commit_point_follows();
         }
         let serve = || {

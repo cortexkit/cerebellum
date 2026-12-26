@@ -251,8 +251,7 @@ impl ConnectionWorker {
             {
                 Err(E::unavailable())
             } else {
-                let _scope =
-                    context.map(|context| DriveScope::enter(context.terminal, &context.watch));
+                let _scope = context.map(DriveScope::install);
                 call(process)
             };
             let _ = tx.send(result);
@@ -547,8 +546,7 @@ impl ConnectionWorker {
                     let _ = tx.send(Reply::Done(Err(E::unavailable())));
                     return;
                 }
-                let _scope =
-                    context.map(|context| DriveScope::enter(context.terminal, &context.watch));
+                let _scope = context.map(DriveScope::install);
                 let result = call(driver, &mut |event| {
                     let (ack, wait) = std::sync::mpsc::sync_channel(0);
                     if tx.send(Reply::Input(event, ack)).is_ok() {

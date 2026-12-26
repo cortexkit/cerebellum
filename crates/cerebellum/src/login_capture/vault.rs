@@ -109,6 +109,7 @@ pub trait VaultRoute: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DepositEnd {
     Stored(Deposited),
+    Cancelled,
     /// The vault refused. For a transient refusal, after the retries ran out.
     Refused(vault_wire::VaultRefusal),
     Unreachable,
@@ -138,6 +139,10 @@ pub enum DepositEnd {
 /// ends, whatever the ending: retries reuse the one buffer rather than
 /// rebuilding it, because the cookie it was built from is already gone.
 pub async fn deposit(
+    admit: impl Fn() -> Result<
+        cerebellum_computer::dispatch::MayAct,
+        cerebellum_computer::dispatch::MayNotAct,
+    >,
     vault: &dyn CookieVault,
     request: SecretBytes,
     credential_id: &str,
@@ -159,8 +164,15 @@ pub async fn deposit(
         };
         let mut retries = backoff.iter();
         loop {
+            let Ok(admission) = admit() else {
+                return DepositEnd::Cancelled;
+            };
             sent.store(true, Ordering::Release);
-            let reply = match route.call(request.as_bytes()).await {
+            let reply = match crate::browser::activity::perform(admission, || {
+                route.call(request.as_bytes())
+            })
+            .await
+            {
                 Ok(reply) => reply,
                 Err(VaultReachError::CallFailed { code: Some(code) })
                     if code == vault_wire::INVALID_PARAMS =>
