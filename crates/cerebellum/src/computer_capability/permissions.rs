@@ -351,6 +351,14 @@ fn running_macos_major() -> Option<u32> {
     }
 }
 
+/// The accessibility pane's name for the description of a setting. Only a Mac
+/// shows that setting. The version of another computer says nothing about it, so
+/// there it gets both names.
+#[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+pub(crate) fn settings_pane_name() -> &'static str {
+    accessibility_pane_name(running_macos_major())
+}
+
 /// The accessibility pane name to show in refusals on this host. On macOS it
 /// follows the running version. Other platforms keep the wording they have
 /// always shown.
@@ -410,14 +418,21 @@ fn missing_permission_remedy(_service: PermissionService, label: &str) -> String
     #[cfg(target_os = "macos")]
     if refreshable(_service) {
         return format!(
-            "On macOS, grant {label} to {name} in System Settings > Privacy & Security, \
-             then retry; restart cerebellum if the permission is still unavailable"
+            "{} Restart cerebellum if the permission is still unavailable.",
+            turn_on_in_settings(name, label)
         );
     }
     format!(
-        "On macOS, grant {label} to {name} in System Settings > Privacy & Security, then \
-         restart cerebellum; permission readings are taken only at startup"
+        "{} Restart cerebellum before that; permission readings are taken only at startup.",
+        turn_on_in_settings(name, label)
     )
+}
+
+/// Where the person gives a missing permission: `pane` lists the program under
+/// `name`.
+#[cfg(any(test, not(any(target_os = "windows", target_os = "linux"))))]
+pub(super) fn turn_on_in_settings(name: &str, pane: &str) -> String {
+    format!("Turn on {name} in System Settings > Privacy & Security > {pane}, then try again.")
 }
 
 /// The name under which macOS lists this program in System Settings. A release

@@ -167,6 +167,8 @@ pub use operator_apps::{ExecutableReader, ProgramLocationUnreadable};
 #[cfg(test)]
 mod permission_tests;
 mod permissions;
+#[cfg(all(permission_notice_reviewed, any(target_os = "macos", test)))]
+pub(crate) use permissions::settings_pane_name;
 pub(crate) use permissions::setup_observation;
 #[cfg(any(target_os = "linux", windows))]
 mod platform_precheck;

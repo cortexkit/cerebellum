@@ -445,11 +445,11 @@ mod wire {
                         _ => panic!("unknown permission {permission}"),
                     };
                     let next_step = if permission == "screen_recording" {
-                        "restart cerebellum; permission readings are taken only at startup"
+                        "Restart cerebellum before that; permission readings are taken only at startup."
                     } else {
-                        "retry; restart cerebellum if the permission is still unavailable"
+                        "Restart cerebellum if the permission is still unavailable."
                     };
-                    assert_eq!(remedy, format!("On macOS, grant {label} to ck-cerebellum in System Settings > Privacy & Security, then {next_step}"));
+                    assert_eq!(remedy, format!("Turn on ck-cerebellum in System Settings > Privacy & Security > {label}, then try again. {next_step}"));
                 }
             }
             if action == "type" || action == "keys" {
@@ -767,6 +767,17 @@ mod accessibility_pane {
     use crate::computer_capability::permissions::{
         accessibility_pane_name, accessibility_regrant_remedy,
     };
+
+    #[test]
+    fn a_missing_permission_names_the_program_and_its_pane() {
+        assert_eq!(
+            crate::computer_capability::permissions::turn_on_in_settings(
+                "Browser and Computer Use",
+                accessibility_pane_name(Some(27))
+            ),
+            "Turn on Browser and Computer Use in System Settings > Privacy & Security > Device Control and Data Access, then try again."
+        );
+    }
 
     #[test]
     fn macos_26_names_the_accessibility_pane() {

@@ -180,8 +180,11 @@ fn schema_declaration() -> Value {
             field(
                 "boolean",
                 "Tell you when your Mac asks for a permission",
-                "Send a notice to your phone when macOS waits for your answer and nobody is at the Mac. \
-                 It works once \"Browser and Computer Use\" is allowed under Privacy & Security → Accessibility.",
+                &format!(
+                    "Send a notice to your phone when macOS waits for your answer and nobody is at the Mac. \
+                     It works once \"Browser and Computer Use\" is allowed under Privacy & Security → {}.",
+                    crate::computer_capability::settings_pane_name(),
+                ),
                 json!(true),
                 Live,
             ),

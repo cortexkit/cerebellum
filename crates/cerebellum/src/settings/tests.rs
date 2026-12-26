@@ -491,6 +491,20 @@ fn permission_notices_are_on_by_default_and_only_in_reviewed_builds() {
             properties["permission_notices"]["x-ck-platforms"],
             json!(["macos"])
         );
+        // The pane has a new name since macOS 27. Tests don't run only on a Mac.
+        let description = properties["permission_notices"]["description"]
+            .as_str()
+            .unwrap();
+        let pane = crate::computer_capability::settings_pane_name();
+        assert!(
+            description.ends_with(&format!("Privacy & Security → {pane}.")),
+            "{description}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            pane,
+            "Device Control and Data Access (called Accessibility before macOS 27)"
+        );
         assert!(config_apply(&view).unwrap().permission_notices);
         view.effective["computer_use"]["permission_notices"] = json!(false);
         assert!(!config_apply(&view).unwrap().permission_notices);
