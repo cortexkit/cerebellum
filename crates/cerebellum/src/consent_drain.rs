@@ -174,6 +174,7 @@ impl ConsentDrain {
         // Cards whose answer can still have an effect; the others are withdrawn
         // here, or were already settled.
         let mut answerable = Vec::new();
+        let mut failed_withdrawals = Vec::new();
         // No call records are in scope here, so a card forgotten in this pass
         // settles the calls suspended on it explicitly.
         let settle_forgotten = |id: &str| {
@@ -237,10 +238,10 @@ impl ConsentDrain {
                 // If withdrawal races an answer, keep the settled card for the
                 // answer feed to acknowledge without minting a permission.
                 // withdraw forgets cards refused as NotOwner or NotFound.
-                if let Err(ending) = session.withdraw(&card.elicitation_id).await {
-                    if desk.raised(&card.elicitation_id).is_some() {
-                        return Err(ending);
-                    }
+                if session.withdraw(&card.elicitation_id).await.is_err()
+                    && desk.raised(&card.elicitation_id).is_some()
+                {
+                    failed_withdrawals.push(card.elicitation_id.clone());
                 }
                 settle_forgotten(&card.elicitation_id);
             }
@@ -305,7 +306,10 @@ impl ConsentDrain {
         for completion in completions {
             completion.send_replace(true);
         }
-        result
+        result.map(|mut report| {
+            report.failed.extend(failed_withdrawals);
+            report
+        })
     }
 }
 
@@ -748,6 +752,41 @@ mod tests {
         assert_eq!(cingulate.methods(), [wire::CONSENT_ANSWERS]);
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
         assert!(!planes.consent.raised("el_1").unwrap().applied);
+    }
+
+    #[tokio::test]
+    async fn a_failed_withdrawal_does_not_hide_another_cards_answer() {
+        let cingulate = ScriptedCingulate::new();
+        let abandoned = RaisedCard {
+            elicitation_id: "el_abandoned".into(),
+            ..card(CardKind::AppControl)
+        };
+        cingulate
+            .then(
+                wire::CONSENT_GET,
+                Reply::Result(json!({"elicitation_id":"el_abandoned", "state":"pending"})),
+            )
+            .then(wire::CONSENT_WITHDRAW, Reply::Transport);
+        feed(&cingulate);
+        let (planes, _dir, store) = planes(
+            &[abandoned, card(CardKind::LoginImport)],
+            Arc::new(cingulate.clone()),
+        );
+        planes
+            .consent_drain
+            .register(CardKind::AppControl, Effects::new(false));
+        planes
+            .consent_drain
+            .register(CardKind::LoginImport, Effects::new(true));
+        ordinary_reply(&invoke(&planes, 1).await);
+        let cards = store.load().unwrap();
+        assert!(cards
+            .iter()
+            .any(|card| card.elicitation_id == "el_1" && card.applied));
+        assert!(cards
+            .iter()
+            .any(|card| card.elicitation_id == "el_abandoned" && !card.applied));
+        assert_eq!(cingulate.methods().last().unwrap(), wire::CONSENT_ACK);
     }
 
     #[tokio::test]

@@ -804,6 +804,8 @@ pub struct DrainReport {
     /// Settlements of cards cerebellum did not raise on this session, which
     /// were not applied.
     pub ignored: Vec<String>,
+    /// Cards that could not be withdrawn, applied or saved in this pass.
+    pub failed: Vec<String>,
     /// The cursor acknowledged, when the pass got that far.
     pub acked: Option<i64>,
 }
@@ -2436,6 +2438,9 @@ impl DeskSession<'_> {
                     can_ack &= card.lifecycle.acked;
                     continue;
                 }
+                if report.failed.contains(&card.elicitation_id) {
+                    continue;
+                }
                 seen.push(card.elicitation_id.clone());
                 if card.kind == CardKind::UserBrowserSite
                     && website_walk.duplicate(&card.elicitation_id)
@@ -2469,7 +2474,7 @@ impl DeskSession<'_> {
                                 }))
                     }) {
                         if stored(&card, &ending).is_err() {
-                            return Ok(report);
+                            report.failed.push(card.elicitation_id.clone());
                         }
                     }
                     continue;
@@ -2519,8 +2524,10 @@ impl DeskSession<'_> {
                 };
                 let (applied, execution) = match result {
                     Ok(result) => result,
-                    // Not acknowledged: the next call reads it again.
-                    Err(ApplyFailed(_)) => return Ok(report),
+                    Err(ApplyFailed(_)) => {
+                        report.failed.push(card.elicitation_id.clone());
+                        continue;
+                    }
                 };
                 // Whoever waits for this answer hears that it allows nothing, whether the
                 // removal was found before the answer was applied or only then.
@@ -2577,7 +2584,8 @@ impl DeskSession<'_> {
                     .mark_applied_with_report(&card.elicitation_id, execution)
                     .is_err()
                 {
-                    return Ok(report);
+                    report.failed.push(card.elicitation_id.clone());
+                    continue;
                 }
                 if (turn_on || execution.is_some()) && record.state == CardState::Answered {
                     self.retry_reports_for(Some(&card.elicitation_id)).await;
@@ -2587,7 +2595,8 @@ impl DeskSession<'_> {
                         .then(|| self.desk.raised(&card.elicitation_id))
                         .flatten();
                     if stored(saved.as_ref().unwrap_or(&card), &ending).is_err() {
-                        return Ok(report);
+                        report.failed.push(card.elicitation_id.clone());
+                        continue;
                     }
                 }
                 if record.state == CardState::Answered && matches!(ending, Ending::Declined { .. })
@@ -2643,7 +2652,10 @@ impl DeskSession<'_> {
                 break cursor;
             }
         };
+        // The cursor covers the entire walk, not just the cards saved here.
+        // Leave it unacknowledged so a failed card comes back on the next call.
         if can_ack
+            && report.failed.is_empty()
             && self
                 .route
                 .call(wire::CONSENT_ACK, wire::ack_params(cursor))

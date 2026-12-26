@@ -1277,6 +1277,79 @@ async fn a_detached_card_settled_later_is_picked_up_on_the_next_call() {
     assert!(desk.raised("el_1").unwrap().lifecycle.acked);
 }
 
+#[tokio::test]
+async fn a_failed_answer_in_the_middle_leaves_the_cursor_but_not_the_later_answers() {
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+    let mut session = desk.session(&live).await.unwrap();
+    let ids = ["el_1", "el_2", "el_3"];
+    let mut records = Vec::new();
+    for id in ids {
+        let mut pending = pending();
+        pending["elicitation_id"] = json!(id);
+        cingulate.then(wire::CONSENT_REQUEST, Reply::Result(pending));
+        // Put both website answers in the deferred walk, on different pages.
+        let kind = if id == "el_1" {
+            CardKind::AppControl
+        } else {
+            CardKind::WebsiteAccessInCall
+        };
+        session.raise_fixture(vector_card(kind), id).await.unwrap();
+        let mut record = answered();
+        record["elicitation_id"] = json!(id);
+        records.push(record);
+    }
+    cingulate
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({
+                "records": records[..2], "cursor": 2, "continuation": 2
+            })),
+        )
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({
+                "records": records[2..], "cursor": 3
+            })),
+        );
+    let report = session
+        .drain_answers_recording(&mut |_, _, _| Ok(Apply::Applied), &mut |card, _| {
+            if card.elicitation_id == "el_2" {
+                return Err(super::desk::ApplyFailed(
+                    "could not save the call record".into(),
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(report.applied, ["el_1", "el_3"]);
+    assert_eq!(report.failed, ["el_2"]);
+    assert_eq!(report.acked, None);
+    assert!(!cingulate.methods().contains(&wire::CONSENT_ACK.to_owned()));
+
+    cingulate
+        .then(
+            wire::CONSENT_ANSWERS,
+            Reply::Result(json!({"records": records, "cursor": 3})),
+        )
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let mut stored = Vec::new();
+    let report = session
+        .drain_answers_recording(
+            &mut |_, _, _| panic!("effect already applied"),
+            &mut |card, _| {
+                stored.push(card.elicitation_id.clone());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored, ids);
+    assert_eq!(report.acked, Some(3));
+}
+
 /// An answer in the feed to a card this desk did not raise on this session
 /// is never applied, whatever it chose: only cards cerebellum raised mint
 /// grants.
