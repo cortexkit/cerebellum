@@ -89,10 +89,9 @@ impl CallPermissions {
             (state, Some(attribution), Some(permission))
                 if state != PermissionLiveness::GrantedPendingRelaunch =>
             {
-                if fresh_copy_allows(_cancel, attribution, permission).await {
-                    PermissionLiveness::GrantedPendingRelaunch
-                } else {
-                    state
+                match fresh_copy_sees(_cancel, attribution, permission).await {
+                    Some(Seen::Pending) => PermissionLiveness::GrantedPendingRelaunch,
+                    _ => state,
                 }
             }
             _ => state,
@@ -306,7 +305,7 @@ fn render_missing(service: PermissionService, state: PermissionLiveness) -> Valu
     };
     #[cfg(target_os = "macos")]
     let remedy = if state == PermissionLiveness::GrantedPendingRelaunch {
-        crate::permission_setup::restart::REMEDY.to_string()
+        crate::permission_setup::planned_restart::HAS_TO_RESTART.to_string()
     } else {
         missing_permission_remedy(service, _label)
     };
@@ -453,6 +452,12 @@ use cerebellum_computer::platform::native::{
 };
 
 #[cfg(target_os = "macos")]
+use crate::permission_setup::{
+    planned_restart::Seen,
+    restart::{fresh_grants, seen_by_copy, setup_permission},
+};
+
+#[cfg(target_os = "macos")]
 fn passive_service(service: PermissionService) -> Option<SetupPermission> {
     match service {
         PermissionService::Accessibility => Some(SetupPermission::Accessibility),
@@ -464,17 +469,30 @@ fn passive_service(service: PermissionService) -> Option<SetupPermission> {
 }
 
 #[cfg(target_os = "macos")]
-async fn fresh_copy_allows(
+async fn fresh_copy_sees(
     cancel: &crate::CancelHandle,
     attribution: &str,
     permission: SetupPermission,
-) -> bool {
+) -> Option<Seen> {
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => false,
-        copy = crate::permission_setup::restart::fresh_grants(attribution) => {
-            copy.is_some_and(|grants| grants.allows(permission))
-        }
+        _ = cancel.cancelled() => None,
+        copy = fresh_grants(attribution) => seen_by_copy(copy, permission),
+    }
+}
+
+/// The permission that an admission refusal names as pending a restart.
+#[cfg(target_os = "macos")]
+fn pending_in(reply: &Value) -> Option<Permission> {
+    let detail = &reply["detail"];
+    if reply["outcome"] != "permission_missing" || detail["state"] != "granted_pending_relaunch" {
+        return None;
+    }
+    match detail["permission"].as_str()? {
+        "accessibility" => Some(Permission::Accessibility),
+        "screen_recording" => Some(Permission::ScreenRecording),
+        "input_monitoring" => Some(Permission::InputMonitoring),
+        _ => None,
     }
 }
 
@@ -484,37 +502,49 @@ impl super::RunningComputerPlane {
         self.permissions.setup_attribution()
     }
 
-    /// Some permissions can fail during the operation, after the admission
-    /// check (for example, reading an app's Accessibility tree).
-    pub(crate) async fn explain_late_permission_refusal(
+    /// Whether this reply lacks a permission that only needs a restart. Then the
+    /// restart is planned, and the reply says what the Fonso can expect.
+    pub(crate) async fn explain_pending_restart(
         &self,
+        planes: &crate::Planes,
         capability: ComputerCapability,
         reply: &mut Value,
         cancel: &crate::CancelHandle,
     ) -> bool {
-        // Admission refusals already checked their exact permission service.
-        if reply["outcome"] == "permission_missing" {
-            return false;
-        }
-        let Some(Observation::Missing(permission)) = setup_observation(capability, reply) else {
+        let restart = &planes.permission_setup.restart;
+        let (permission, seen) = if let Some(permission) = pending_in(reply) {
+            (permission, Seen::Pending)
+        } else {
+            let Some(Observation::Missing(permission)) = setup_observation(capability, reply)
+            else {
+                return false;
+            };
+            // An admission refusal already asked a copy. Its answer is needed
+            // again only if an entry may go because the permission is off. Other
+            // permissions fail during the operation (for example, reading an
+            // app's Accessibility tree), and nobody asked a copy yet.
+            if reply["outcome"] == "permission_missing"
+                && !restart.remembered().contains(&permission)
+            {
+                return false;
+            }
+            let (Some(need), Some(attribution)) =
+                (setup_permission(permission), self.setup_attribution())
+            else {
+                return false;
+            };
+            let Some(seen) = fresh_copy_sees(cancel, attribution, need).await else {
+                return false;
+            };
+            (permission, seen)
+        };
+        let Some(sentence) = restart.saw(planes, &[(permission, seen)]).await else {
             return false;
         };
-        let need = match permission {
-            Permission::Accessibility => SetupPermission::Accessibility,
-            Permission::ScreenRecording => SetupPermission::ScreenRecording,
-            Permission::InputMonitoring => SetupPermission::InputMonitoring,
-            _ => return false,
-        };
-        let Some(attribution) = self.setup_attribution() else {
-            return false;
-        };
-        if !fresh_copy_allows(cancel, attribution, need).await {
-            return false;
-        }
         // A partially successful read can report absent pixels without a
         // remedy field. Keep that result shape; just don't open a guide.
         if let Some(remedy) = reply.get_mut("remedy") {
-            *remedy = crate::permission_setup::restart::REMEDY.into();
+            *remedy = sentence.into();
         }
         true
     }

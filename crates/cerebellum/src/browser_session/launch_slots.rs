@@ -88,7 +88,7 @@ impl BrowserSessions {
         if let Some(cell) = removed {
             cell.notify();
         }
-        self.registry.1.notify_all();
+        self.tell_settled();
     }
 }
 

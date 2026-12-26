@@ -3,10 +3,15 @@
 use super::{Reading, Row, State};
 use crate::{
     computer_capability::RunningComputerPlane,
-    permission_setup::restart::{fresh_grants, Grants},
+    permission_setup::{
+        planned_restart::Seen,
+        restart::{fresh_grants, permission, seen_by_copy, Grants},
+        Permission,
+    },
+    Planes,
 };
 use cerebellum_computer::platform::native::{SetupPermission as Need, SetupPermissionStatus};
-use std::{collections::BTreeMap, future::Future};
+use std::{collections::BTreeMap, future::Future, sync::OnceLock};
 
 fn need(row: Row) -> Option<Need> {
     match row {
@@ -30,9 +35,35 @@ fn state(status: SetupPermissionStatus) -> State {
     }
 }
 
-pub(super) async fn probe(
+/// The page reads this while the person sets the switches. So a permission that
+/// only needs a restart gets it, and the next reading says that it works.
+pub(super) async fn probe(planes: &Planes, rows: Vec<Row>) -> Result<Vec<Reading>, ()> {
+    let copy = OnceLock::new();
+    let readings = look(planes.computer.as_deref().ok(), rows, &copy).await?;
+    let seen = seen(&readings, copy.into_inner());
+    planes.permission_setup.restart.saw(planes, &seen).await;
+    Ok(readings)
+}
+
+fn seen(readings: &[Reading], copy: Option<Grants>) -> Vec<(Permission, Seen)> {
+    readings
+        .iter()
+        .filter_map(|reading| {
+            let need = need(reading.row)?;
+            let seen = match reading.relaunch_required {
+                Some(false) => Seen::Usable,
+                _ => seen_by_copy(copy, need)?,
+            };
+            Some((permission(need), seen))
+        })
+        .collect()
+}
+
+/// `copy` gets the answer of a fresh copy of the program, if one was needed.
+async fn look(
     plane: Option<&RunningComputerPlane>,
     rows: Vec<Row>,
+    copy: &OnceLock<Grants>,
 ) -> Result<Vec<Reading>, ()> {
     read(
         rows,
@@ -45,7 +76,10 @@ pub(super) async fn probe(
                     .collect()),
             }
         },
-        || async { fresh_grants(plane?.setup_attribution()?).await },
+        || async {
+            let grants = fresh_grants(plane?.setup_attribution()?).await?;
+            Some(*copy.get_or_init(|| grants))
+        },
     )
     .await
 }
@@ -103,7 +137,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_computer_plane_cannot_attribute_a_main_process_grant() {
-        let response = collect_status(vec![Row::Accessibility], |rows| probe(None, rows))
+        let copy = OnceLock::new();
+        let response = collect_status(vec![Row::Accessibility], |rows| look(None, rows, &copy))
             .await
             .unwrap();
         assert_eq!(
@@ -116,6 +151,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_checklist_for_readers_needs_no_computer_or_personal_data() {
+        let copy = OnceLock::new();
         let response = collect_status(
             vec![
                 Row::MailFullDiskAccess,
@@ -124,7 +160,7 @@ mod tests {
                 Row::Reminders,
                 Row::MessagesFullDiskAccess,
             ],
-            |rows| probe(None, rows),
+            |rows| look(None, rows, &copy),
         )
         .await
         .unwrap();
@@ -231,6 +267,33 @@ mod tests {
                 {"feature":"computer-use","permission":"screen-recording","state":"granted","relaunch_required":false},
                 {"feature":"computer-use","permission":"input-monitoring","state":"not_requested"}
             ]}})
+        );
+    }
+
+    #[test]
+    fn only_an_answer_of_the_copy_says_that_a_permission_is_off_or_waits() {
+        let reading = |row, relaunch_required| Reading {
+            row,
+            state: State::Unknown,
+            relaunch_required,
+        };
+        let readings = [
+            reading(Row::Accessibility, Some(true)),
+            reading(Row::ScreenRecording, Some(false)),
+            reading(Row::InputMonitoring, None),
+            reading(Row::Calendars, None),
+        ];
+        assert_eq!(
+            seen(&readings, Grants::decode(b"CP1110\n")),
+            [
+                (Permission::Accessibility, Seen::Pending),
+                (Permission::ScreenRecording, Seen::Usable),
+                (Permission::InputMonitoring, Seen::Off),
+            ]
+        );
+        assert_eq!(
+            seen(&readings, None),
+            [(Permission::ScreenRecording, Seen::Usable)]
         );
     }
 

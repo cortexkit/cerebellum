@@ -73,6 +73,11 @@ pub(crate) fn for_consumer_identity() -> Option<String> {
         .map(|nonce| nonce.value().to_string())
 }
 
+/// Whether the CortexKit service started this process, and not a person by hand.
+pub(crate) fn started_by_the_service() -> bool {
+    subc_os::registration_channel::supervised() || for_consumer_identity().is_some()
+}
+
 /// Where this process read its nonce from, as module provenance reports it
 /// (`fd`, `pipe` or `env`). `None` when there is no nonce or it could not be
 /// read: then there is no source to claim.

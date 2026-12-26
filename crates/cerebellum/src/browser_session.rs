@@ -1981,8 +1981,8 @@ struct Registry {
 
 #[derive(Clone, Default)]
 pub struct BrowserSessions {
-    /// L1 and the registry's condition variable.
-    registry: Arc<(Mutex<Registry>, Condvar)>,
+    /// L1, and two signals that a session has settled: for threads and for tasks.
+    registry: Arc<(Mutex<Registry>, Condvar, tokio::sync::Notify)>,
     /// Told of each new active session, for the sweeper that sleeps without one.
     activated: Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -3923,7 +3923,7 @@ impl BrowserSessions {
             meta.cleanup_failure = Some(CleanupStage::CustodyHeld);
         }
         cell.notify();
-        self.registry.1.notify_all();
+        self.tell_settled();
     }
 
     /// L3, always taken last.
@@ -4057,7 +4057,7 @@ impl BrowserSessions {
             removed
         };
         cell.notify();
-        self.registry.1.notify_all();
+        self.tell_settled();
         // Release remaining ownership only after every lock is released. An
         // unverified child or unjoined connection owner stays in recovery;
         // all other process handles keep their normal destructor cleanup.

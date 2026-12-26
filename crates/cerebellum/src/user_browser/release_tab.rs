@@ -52,6 +52,7 @@ impl Attempt<'_> {
             ..
         } = state;
         snapshot_order.retain(|id| snapshots.contains_key(id));
+        self.target.claims_ended.notify_waiters();
     }
 }
 

@@ -1,8 +1,8 @@
-//! Sends permission guide requests to the daemon on channel 0 of this module's
-//! own registration connection.
+//! Sends permission guide requests, and the request for a planned restart, to
+//! the daemon on channel 0 of this module's own registration connection.
 //!
-//! The rules are those of `ModuleHandle::setup_show` and `setup_withdraw` in
-//! `subc-client-rs`, which this module can't call because it drives its own
+//! The rules are those of `ModuleHandle::setup_show`, `setup_withdraw` and
+//! `restart_self` in `subc-client-rs`, which this module can't call because it drives its own
 //! connection: send only what this connection's daemon advertised, never move a
 //! request to another connection, and report an unanswered one as unknown.
 
@@ -17,6 +17,8 @@ use subc_control::{
     PermissionSetupInvalidParams, PermissionSetupRequestId, PermissionSetupShowReply,
     PermissionSetupShowRequest, PermissionSetupWithdrawReply, PermissionSetupWithdrawRequest,
 };
+#[cfg(any(test, target_os = "macos"))]
+use subc_protocol::session::{ModuleRestartSelf, ModuleRestartSelfReply, MODULE_RESTART_SELF_OP};
 use subc_protocol::{ErrorBody, Frame, FrameType, ModuleHelloAckBody};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -50,21 +52,32 @@ impl Drop for Forget<'_> {
 }
 
 impl DaemonBackend {
-    /// `None` when this connection's daemon can't show a guide.
-    pub(super) fn advertised(
-        writer: &mpsc::Sender<Frame>,
-        ack: &ModuleHelloAckBody,
-    ) -> Option<Self> {
-        let backend = Self {
+    pub(super) fn new(writer: &mpsc::Sender<Frame>, ack: &ModuleHelloAckBody) -> Self {
+        Self {
             writer: writer.downgrade(),
             version: ack.negotiated_ver,
             advertised: ack.subc_ops.clone(),
             correlations: Correlations::new(CorrelationRange::PermissionSetup),
             pending: Mutex::default(),
-        };
-        backend
-            .advertises(PermissionSetupShowRequest::OP)
-            .then_some(backend)
+        }
+    }
+
+    pub(super) fn shows_guides(&self) -> bool {
+        self.advertises(PermissionSetupShowRequest::OP)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn restarts_modules(&self) -> bool {
+        self.advertises(MODULE_RESTART_SELF_OP)
+    }
+
+    /// Ask for one planned restart of this process. `Ok` means that the service
+    /// will do it when nothing stands in the way. Until then this process goes on.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) async fn restart_self(&self) -> Result<(), Error> {
+        let request = ModuleRestartSelf::new(super::planned_restart::REASON);
+        let _: ModuleRestartSelfReply = self.call(MODULE_RESTART_SELF_OP, request).await?;
+        Ok(())
     }
 
     fn advertises(&self, op: &str) -> bool {

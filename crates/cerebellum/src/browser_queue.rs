@@ -542,7 +542,7 @@ async fn release_held_input(call: &SessionCall, planes: &Planes) -> bool {
     {
         Ok(released) => released.unwrap_or(false),
         Err(_) => {
-            let detached = planes.health.enter_detached_worker();
+            let detached = planes.enter_detached_worker();
             tokio::spawn(async move {
                 let _detached = detached;
                 let _ = release.await;

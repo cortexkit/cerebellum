@@ -259,7 +259,8 @@ mod tests {
     /// restore must bring back head marks, which never expire, and the in-use
     /// marker, which keeps answers marked after an unclean stop. The mark of the
     /// shared permissions is excluded, because it only helps while it doesn't
-    /// come back together with the journal.
+    /// come back together with the journal. What we asked a restart for is
+    /// excluded, because it says nothing about another Mac.
     #[test]
     fn the_catalog_declares_every_tree_with_profiles_excluded_and_journal_portable() {
         let descriptor = parsed();
@@ -276,7 +277,8 @@ mod tests {
                 ("fleet-guard", Class::Excluded),
                 ("private-content", Class::Portable),
                 ("agent-data", Class::Portable),
-                ("restore-latency", Class::DeviceLocal)
+                ("restore-latency", Class::DeviceLocal),
+                ("permission-restart", Class::Excluded)
             ]
         );
         // Every tree that keeps a format floor holds durable data the module

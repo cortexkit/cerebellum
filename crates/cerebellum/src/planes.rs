@@ -374,7 +374,7 @@ impl Planes {
             health,
             catalog: None,
             deleted_fonsos,
-            permission_setup: Arc::default(),
+            permission_setup: Arc::new(permission_setup::Signals::for_planes(journal.is_durable())),
             mail_address: None,
             agent_data: Arc::new(match journal {
                 JournalPersistence::Durable => crate::agent_data::Participant::production(),

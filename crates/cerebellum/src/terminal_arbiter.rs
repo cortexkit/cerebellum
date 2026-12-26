@@ -2777,7 +2777,7 @@ pub(crate) async fn run_arbitrated_route(
             // The worker sent no reply. After a bounded wait for a restore
             // decision, abandon only if the owner did not take the host.
             // An owner already deciding must keep the lock until it ends.
-            let detached = planes.health.enter_detached_worker();
+            let detached = planes.enter_detached_worker();
             let decision = tokio::task::spawn_blocking(move || {
                 let give_up =
                     std::time::Instant::now() + Duration::from_millis(OWNER_GONE_AFTER_MS);
@@ -2806,7 +2806,7 @@ pub(crate) async fn run_arbitrated_route(
     drop(cancellation);
     // Keep the route future and its lane leases alive until it really ends.
     // A detached worker cannot replace a terminal decision.
-    let detached = (!finished).then(|| planes.health.enter_detached_worker());
+    let detached = (!finished).then(|| planes.enter_detached_worker());
     tokio::spawn(async move {
         let mut detached = detached;
         if silent.is_some() {
@@ -2832,7 +2832,7 @@ pub(crate) async fn run_arbitrated_route(
 
 /// Keep a release that outlived its window running detached until it ends.
 fn detach_release(release_job: tokio::task::JoinHandle<HeldState>, planes: &Planes) {
-    let detached = planes.health.enter_detached_worker();
+    let detached = planes.enter_detached_worker();
     tokio::spawn(async move {
         let _detached = detached;
         let _ = release_job.await;

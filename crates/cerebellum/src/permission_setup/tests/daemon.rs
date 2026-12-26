@@ -6,7 +6,7 @@ use super::*;
 const SHOW: &str = "permission.setup_show";
 const WITHDRAW: &str = "permission.setup_withdraw";
 
-/// One line, counted from 1, of the sample subc-control 0.52.7 publishes.
+/// One line, counted from 1, of the sample subc-control 0.52.25 publishes.
 fn published(line: usize) -> &'static str {
     include_str!("../../../tests/vectors/permission-setup-v1/permission_setup.jsonl")
         .lines()
@@ -35,7 +35,7 @@ struct Connection {
 fn connected(ops: &[&str]) -> Connection {
     let (writer, wire) = mpsc::channel(8);
     let signals = Arc::new(Signals::default());
-    signals.connect_on(true, &writer, &ack(ops));
+    signals.connect_on(true, true, &writer, &ack(ops));
     Connection {
         signals,
         writer,
@@ -169,7 +169,7 @@ async fn permission_setup_sends_nothing_unless_a_macos_daemon_advertises_it() {
 
     let (writer, _wire) = mpsc::channel(1);
     let elsewhere = Arc::new(Signals::default());
-    elsewhere.connect_on(false, &writer, &ack(&[SHOW, WITHDRAW]));
+    elsewhere.connect_on(false, true, &writer, &ack(&[SHOW, WITHDRAW]));
     unused(&elsewhere);
 
     let here = Signals::default();
@@ -241,7 +241,7 @@ async fn permission_setup_never_moves_to_another_connection() {
     let (writer, mut second) = mpsc::channel(1);
     daemon
         .signals
-        .connect_on(true, &writer, &ack(&[SHOW, WITHDRAW]));
+        .connect_on(true, true, &writer, &ack(&[SHOW, WITHDRAW]));
     let call = tokio::spawn(show(daemon.backend()));
     let request = daemon.sent().await;
     daemon.answer(&request, FrameType::Response, published(2));
@@ -369,7 +369,7 @@ async fn permission_setup_answers_arrive_through_the_module_connection() {
     let (writer, mut wire) = mpsc::channel(1);
     planes
         .permission_setup
-        .connect_on(true, &writer, &ack(&[SHOW]));
+        .connect_on(true, true, &writer, &ack(&[SHOW]));
     let backend = Arc::clone(planes.permission_setup.backend.get().unwrap());
     let call = tokio::spawn(show(backend));
     let request = tokio::time::timeout(crate::test_support::HANG_GUARD, wire.recv())

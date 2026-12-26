@@ -177,6 +177,8 @@ pub(super) async fn run(
         };
         let planes = prepared.planes.clone();
         planes.permission_setup.connect(&writer, &ack);
+        #[cfg(all(target_os = "macos", not(test)))]
+        crate::permission_setup::restart::look_at_start(&planes);
         *ready_slot = Some(prepared);
         #[cfg(all(target_os = "macos", mail_reviewed, not(test)))]
         if real_module {

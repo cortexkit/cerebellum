@@ -494,7 +494,8 @@ impl<'a> PlaneCall<'a> {
                 let mut result = result;
                 let restart_needed = match &mut result {
                     Ok(reply) if !self.suppressed(false) => {
-                        Box::pin(plane.explain_late_permission_refusal(
+                        Box::pin(plane.explain_pending_restart(
+                            planes,
                             servable.capability(),
                             reply,
                             &setup_cancel,
