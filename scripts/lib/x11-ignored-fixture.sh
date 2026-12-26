@@ -9,11 +9,13 @@ kind=$1
 shift
 test_args=("$@" --ignored --exact --color never --show-output)
 xvfb=(xvfb-run -a)
+# Every display has -noreset. Without it, Xvfb starts over when its last program
+# leaves, and a test that connects again at that moment loses its connection.
 case "$kind" in
-    plain) ;;
+    plain) xvfb+=(-s '-screen 0 1280x1024x24 -noreset') ;;
     noreset) xvfb+=(-s '-screen 0 1024x768x24 -noreset') ;;
-    no-record) xvfb+=(-s '-screen 0 1024x768x24 -extension RECORD') ;;
-    two-screens) xvfb+=(-s '-screen 0 1024x768x24 -screen 1 800x600x24') ;;
+    no-record) xvfb+=(-s '-screen 0 1024x768x24 -extension RECORD -noreset') ;;
+    two-screens) xvfb+=(-s '-screen 0 1024x768x24 -screen 1 800x600x24 -noreset') ;;
     two-displays|window-manager) ;;
     *) echo "Unknown X11 fixture: $kind" >&2; exit 2 ;;
 esac
