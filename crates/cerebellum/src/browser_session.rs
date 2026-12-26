@@ -17,6 +17,9 @@ use serde_json::{json, Value};
 
 use cerebellum_core::identity::{AcceptedBindFacts, ProfileDisposition};
 
+mod handoff;
+pub(crate) use handoff::{handoff_close_deadline, handoff_present_deadline};
+
 pub const BROWSER_LAUNCH: &str = "browser.launch";
 pub const BROWSER_STATUS: &str = "browser.status";
 pub const BROWSER_CLOSE: &str = "browser.close";
@@ -186,6 +189,8 @@ struct Handoff {
     origin: String,
     opened_at: MonoInstant,
     expires_at: MonoInstant,
+    mark: Option<crate::browser_signed_in::HandoffMark>,
+    read_failed: bool,
     opening_cookie_names: BTreeSet<String>,
     saw_credential_field: bool,
     cookie_names_added: usize,
@@ -208,6 +213,7 @@ impl Drop for HandoffPollPending<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HandoffState {
     Open(Handoff),
+    Closing(ClosedHandoff),
     Closed(ClosedHandoff),
 }
 
@@ -637,6 +643,25 @@ pub trait OwnedBrowserProcess: Send {
         _context_key: &str,
         _origin: &str,
         _deadline_ms: u64,
+    ) -> Result<BTreeSet<String>, NavigationDriveError> {
+        Err(NavigationDriveError::Unavailable)
+    }
+
+    fn begin_handoff_evidence(
+        &mut self,
+        _route: &str,
+        _deadline: Instant,
+    ) -> Result<(), NavigationDriveError> {
+        Err(NavigationDriveError::Unavailable)
+    }
+
+    fn sample_handoff_evidence(&mut self, _deadline: Instant) -> Result<(), NavigationDriveError> {
+        Ok(())
+    }
+
+    fn finish_handoff_evidence(
+        &mut self,
+        _deadline: Instant,
     ) -> Result<BTreeSet<String>, NavigationDriveError> {
         Err(NavigationDriveError::Unavailable)
     }
@@ -2026,6 +2051,7 @@ pub enum LaunchSlot {
 
 pub enum DispatchAdmission {
     Accepted(OperationGuard),
+    Handoff(HumanInControl),
     LaunchPending,
     NoSession,
     /// The session table's lock is poisoned, so whether a session exists is
@@ -2399,28 +2425,6 @@ impl OperationGuard {
 impl Drop for OperationGuard {
     fn drop(&mut self) {
         self.release();
-    }
-}
-
-/// Close an open handoff with `outcome`, leaving any other state in place.
-fn close_open_handoff(
-    handoff: &mut Option<HandoffState>,
-    outcome: HandoffOutcome,
-) -> Option<HandoffClose> {
-    match handoff.take() {
-        Some(HandoffState::Open(open)) => {
-            let closed = ClosedHandoff {
-                handoff: open,
-                outcome,
-            };
-            let result = handoff_close(&closed, true);
-            *handoff = Some(HandoffState::Closed(closed));
-            Some(result)
-        }
-        other => {
-            *handoff = other;
-            None
-        }
     }
 }
 
@@ -2827,314 +2831,6 @@ impl BrowserSessions {
 
     /// Bring the browser's page to the front for a person to log in.
     ///
-    /// An admitted operation: it passes the call fence, counts as pending (so
-    /// idle expiry and teardown wait for it), and reserves the handoff so a
-    /// second `present` is refused while this one runs. Its CDP calls hold
-    /// only this session's driver lock. It commits only if the session is
-    /// still ready and admitting calls.
-    pub fn present<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        origin: &str,
-        deadline_ms: u64,
-        clock: &C,
-    ) -> Result<PresentedHandoff, PresentRefusal> {
-        self.present_for_profile(route_key, route_key, "default", origin, deadline_ms, clock)
-    }
-
-    pub fn present_for_profile<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        profile: &str,
-        profile_name: &str,
-        origin: &str,
-        deadline_ms: u64,
-        clock: &C,
-    ) -> Result<PresentedHandoff, PresentRefusal> {
-        let cell = self
-            .active_cell(route_key)
-            .ok()
-            .flatten()
-            .ok_or(PresentRefusal::NoSession)?;
-        let mut admission = {
-            let mut meta = cell.meta().map_err(|_| PresentRefusal::NoSession)?;
-            if !meta.admits_calls() || held_idle::idle_expired(&mut meta, clock, clock.now()) {
-                return Err(PresentRefusal::NoSession);
-            }
-            if meta.handoff_opening || matches!(meta.handoff, Some(HandoffState::Open(_))) {
-                return Err(PresentRefusal::HandoffOpen);
-            }
-            meta.handoff_opening = true;
-            self.admit(&cell, &mut meta, true)
-        };
-
-        let job_route = route_key.to_owned();
-        let job_origin = origin.to_owned();
-        let signed_in = Arc::clone(&self.signed_in);
-        let (job_profile, job_profile_name) = (profile.to_owned(), profile_name.to_owned());
-        let (opening_cookie_names, saw_credential_field) = cell
-            .handoff_job(admission.terminal.clone(), move |process| {
-                let route_key = job_route.as_str();
-                let origin = job_origin.as_str();
-                let current_url =
-                    process
-                        .main_frame_url(route_key, deadline_ms)
-                        .map_err(|error| PresentRefusal::PresentFailed {
-                            error_text: navigation_drive_error_text(error),
-                        })?;
-                let current_origin = main_frame_origin(&current_url);
-                if current_origin != origin {
-                    return Err(PresentRefusal::OriginMismatch { current_origin });
-                }
-                // While the person has the window, they can sign in here or
-                // anywhere else, and nothing reliably sees it: the browser can
-                // quit first, or the page checks don't recognize the login.
-                // Saved before the window shows, the record holds however the
-                // handoff ends.
-                signed_in
-                    .record_handoff(&job_profile, &job_profile_name, origin)
-                    .map_err(|_| PresentRefusal::LoginNotRecorded)?;
-                process.present(route_key, deadline_ms).map_err(|error| {
-                    PresentRefusal::PresentFailed {
-                        error_text: navigation_drive_error_text(error),
-                    }
-                })?;
-                let cookie_names = process
-                    .cookie_names_for_origin(route_key, origin, deadline_ms)
-                    .map_err(|error| PresentRefusal::PresentFailed {
-                        error_text: navigation_drive_error_text(error),
-                    })?;
-                // A quick sign-in can finish before the first background tick. Keep
-                // the credential step seen at handover as the classifier's baseline.
-                // An unreadable field is not evidence of a credential step; later
-                // polls can still observe it without refusing the window handover.
-                let credential_field = process
-                    .has_credential_field(route_key, deadline_ms)
-                    .unwrap_or(false);
-                Ok((cookie_names, credential_field))
-            })
-            .map_err(|error| PresentRefusal::PresentFailed {
-                error_text: navigation_drive_error_text(error),
-            })??;
-
-        let mut meta = cell.meta().map_err(|_| PresentRefusal::NoSession)?;
-        if !meta.admits_calls() {
-            return Err(PresentRefusal::NoSession);
-        }
-        let opened_at = clock.now();
-        let expires_at = opened_at.saturating_add(Duration::from_millis(HANDOFF_DURATION_MS));
-        meta.next_handoff_generation = meta.next_handoff_generation.saturating_add(1);
-        let generation = meta.next_handoff_generation;
-        meta.lease.renew(clock);
-        meta.handoff = Some(HandoffState::Open(Handoff {
-            generation,
-            origin: origin.to_string(),
-            opened_at,
-            expires_at,
-            opening_cookie_names,
-            saw_credential_field,
-            cookie_names_added: 0,
-        }));
-        admission.release_locked(&mut meta);
-        drop(meta);
-        cell.notify();
-        Ok(PresentedHandoff {
-            generation,
-            expires_in_ms: HANDOFF_DURATION_MS,
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn expire_handoff_for_test<C: MonotonicClock>(&self, route_key: &str, clock: &C) {
-        let cell = self.active_cell(route_key).unwrap().unwrap();
-        let Ok(mut meta) = cell.meta() else {
-            panic!("handoff metadata lock is poisoned");
-        };
-        let Some(HandoffState::Open(handoff)) = meta.handoff.as_mut() else {
-            panic!("no open handoff to expire");
-        };
-        handoff.expires_at = clock.now();
-    }
-
-    pub fn resume<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        clock: &C,
-    ) -> Result<HandoffClose, ResumeRefusal> {
-        let cell = self
-            .active_cell(route_key)
-            .ok()
-            .flatten()
-            .ok_or(ResumeRefusal::NoHandoff)?;
-        let mut meta = cell.meta().map_err(|_| ResumeRefusal::NoHandoff)?;
-        let handoff = meta.handoff.take().ok_or(ResumeRefusal::NoHandoff)?;
-        let (closed, should_journal) = match handoff {
-            HandoffState::Open(handoff) => (
-                ClosedHandoff {
-                    outcome: if clock.now() >= handoff.expires_at {
-                        HandoffOutcome::Expired
-                    } else {
-                        HandoffOutcome::ClosedByCaller
-                    },
-                    handoff,
-                },
-                true,
-            ),
-            HandoffState::Closed(closed) => (closed, false),
-        };
-        Ok(handoff_close(&closed, should_journal))
-    }
-
-    pub fn human_in_control<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        clock: &C,
-    ) -> Option<HumanInControl> {
-        let cell = self.active_cell(route_key).ok()??;
-        let meta = cell.meta().ok()?;
-        match meta.handoff.as_ref()? {
-            HandoffState::Open(handoff) => Some(HumanInControl {
-                origin: handoff.origin.clone(),
-                expires_in_ms: remaining_ms(handoff.expires_at, clock.now()),
-            }),
-            HandoffState::Closed(closed) if closed.outcome == HandoffOutcome::Expired => {
-                Some(HumanInControl {
-                    origin: closed.handoff.origin.clone(),
-                    expires_in_ms: 0,
-                })
-            }
-            HandoffState::Closed(_) => None,
-        }
-    }
-
-    /// Check an open handoff for a completed login.
-    ///
-    /// An admitted operation like `present`: its three CDP reads hold only
-    /// this session's driver lock, and its result is committed only if the
-    /// same handoff is still open and the session still admits calls.
-    pub fn poll_handoff<C: MonotonicClock>(
-        &self,
-        route_key: &str,
-        generation: u64,
-        deadline_ms: u64,
-        clock: &C,
-    ) -> HandoffPollResult {
-        let Ok(Some(cell)) = self.active_cell(route_key) else {
-            return HandoffPollResult::Gone;
-        };
-        let (mut admission, origin, opening_cookie_names, saw_credential_field, expires_in_ms) = {
-            let Ok(mut meta) = cell.meta() else {
-                return HandoffPollResult::Gone;
-            };
-            let handoff = match meta.handoff.as_ref() {
-                Some(HandoffState::Open(handoff)) => handoff,
-                Some(HandoffState::Closed(closed)) if closed.handoff.generation == generation => {
-                    // Another caller may have noticed the deadline first. The
-                    // poller still needs the handoff's closed result, but must
-                    // not journal that result twice.
-                    return HandoffPollResult::Closed(handoff_close(closed, false));
-                }
-                _ => return HandoffPollResult::Gone,
-            };
-            if handoff.generation != generation {
-                return HandoffPollResult::Gone;
-            }
-            if clock.now() >= handoff.expires_at {
-                return close_open_handoff(&mut meta.handoff, HandoffOutcome::Expired)
-                    .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed);
-            }
-            let origin = handoff.origin.clone();
-            let opening_cookie_names = handoff.opening_cookie_names.clone();
-            let saw_credential_field = handoff.saw_credential_field;
-            let expires_in_ms = remaining_ms(handoff.expires_at, clock.now());
-            if !meta.admits_calls() {
-                return HandoffPollResult::Gone;
-            }
-            if cell
-                .handoff_poll_pending
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return HandoffPollResult::Open;
-            }
-            let admission = self.admit(&cell, &mut meta, false);
-            (
-                admission,
-                origin,
-                opening_cookie_names,
-                saw_credential_field,
-                expires_in_ms,
-            )
-        };
-
-        let _pending = HandoffPollPending(&cell.handoff_poll_pending);
-        let job_route = route_key.to_owned();
-        let job_origin = origin.clone();
-        let job_cell = Arc::downgrade(&cell);
-        let deadline = Instant::now() + Duration::from_millis(deadline_ms.min(expires_in_ms));
-        let polled = cell.handoff_job(admission.terminal.clone(), move |process| {
-            let remaining = || -> Result<u64, NavigationDriveError> {
-                let cell = job_cell.upgrade().ok_or(NavigationDriveError::Unavailable)?;
-                let meta = cell.meta().map_err(|_| NavigationDriveError::StateUnavailable)?;
-                if !meta.admits_calls() || !matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if handoff.generation == generation) {
-                    return Err(NavigationDriveError::Unavailable);
-                }
-                let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
-                if left == 0 { return Err(NavigationDriveError::Unavailable); }
-                Ok(left)
-            };
-            let names = process.cookie_names_for_origin(&job_route, &job_origin, remaining()?)?;
-            let url = process.main_frame_url(&job_route, remaining()?)?;
-            let fields = process.has_credential_field(&job_route, remaining()?)?;
-            Ok::<_, NavigationDriveError>((names, url, fields))
-        });
-
-        let Ok(mut meta) = cell.meta() else {
-            return HandoffPollResult::Gone;
-        };
-        let still_open = matches!(
-            meta.handoff.as_ref(),
-            Some(HandoffState::Open(handoff)) if handoff.generation == generation
-        );
-        if !still_open || !meta.admits_calls() {
-            return HandoffPollResult::Gone;
-        }
-        if matches!(meta.handoff.as_ref(), Some(HandoffState::Open(handoff)) if clock.now() >= handoff.expires_at)
-        {
-            return close_open_handoff(&mut meta.handoff, HandoffOutcome::Expired)
-                .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed);
-        }
-        let Ok(Ok((current_cookie_names, main_frame_url, has_credential_field_now))) = polled
-        else {
-            return HandoffPollResult::Open;
-        };
-        let cookie_names_added = current_cookie_names
-            .difference(&opening_cookie_names)
-            .count();
-        let observed = handoff_login_observed(
-            saw_credential_field,
-            has_credential_field_now,
-            &opening_cookie_names,
-            &current_cookie_names,
-            &main_frame_url,
-            &origin,
-        );
-        if let Some(HandoffState::Open(handoff)) = meta.handoff.as_mut() {
-            handoff.saw_credential_field |= has_credential_field_now;
-            handoff.cookie_names_added = cookie_names_added;
-        }
-        let result = if observed {
-            close_open_handoff(&mut meta.handoff, HandoffOutcome::LoginObserved)
-                .map_or(HandoffPollResult::Gone, HandoffPollResult::Closed)
-        } else {
-            HandoffPollResult::Open
-        };
-        admission.release_locked(&mut meta);
-        drop(meta);
-        cell.notify();
-        result
-    }
-
     /// Report the route's session. Never takes a driver lock, so it answers
     /// at once even while a call on this route or another is in progress.
     pub fn status<C: MonotonicClock>(
@@ -3353,7 +3049,12 @@ impl BrowserSessions {
             .ok_or(IdleCloseRefusal::Unavailable)?;
         {
             let mut meta = cell.meta().map_err(|_| IdleCloseRefusal::Unavailable)?;
-            if meta.handoff_opening || matches!(meta.handoff, Some(HandoffState::Open(_))) {
+            if meta.handoff_opening
+                || matches!(
+                    meta.handoff,
+                    Some(HandoffState::Open(_) | HandoffState::Closing(_))
+                )
+            {
                 return Err(IdleCloseRefusal::Presented);
             }
             if meta.pending_operations != 0 {
@@ -4090,6 +3791,13 @@ impl BrowserSessions {
             cell.wait_settled();
             return;
         };
+        let open_mark = match recovered(cell.meta()).handoff.as_mut() {
+            Some(HandoffState::Open(open)) => open.mark.take(),
+            _ => None,
+        };
+        if let Some(mark) = open_mark {
+            self.signed_in.finish_handoff(mark, None);
+        }
         // The meta lock is released above before the driver lock is taken.
         // No operation is admitted and the fence refuses new ones, so the
         // driver lock is free unless another terminalizer is taking it too.
@@ -5795,11 +5503,39 @@ mod tests {
         main_frame_url: Arc<Mutex<String>>,
         credential_field: Arc<Mutex<bool>>,
         observations: Arc<Mutex<Vec<&'static str>>>,
+        end_evidence: Arc<Mutex<Option<BTreeSet<String>>>>,
+        before_final_read: Arc<Mutex<Option<BeforeFinalRead>>>,
     }
+
+    type BeforeFinalRead = Box<dyn FnOnce() + Send>;
 
     struct HandoffProcess(HandoffFacts);
 
     impl OwnedBrowserProcess for HandoffProcess {
+        fn begin_handoff_evidence(
+            &mut self,
+            _: &str,
+            _: Instant,
+        ) -> Result<(), NavigationDriveError> {
+            Ok(())
+        }
+
+        fn finish_handoff_evidence(
+            &mut self,
+            _: Instant,
+        ) -> Result<BTreeSet<String>, NavigationDriveError> {
+            let before = self.0.before_final_read.lock().unwrap().take();
+            if let Some(before) = before {
+                before();
+            }
+            self.0
+                .end_evidence
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(NavigationDriveError::Unavailable)
+        }
+
         fn present(&mut self, _: &str, _: u64) -> Result<(), NavigationDriveError> {
             self.0.observations.lock().unwrap().push("present");
             Ok(())
@@ -5852,6 +5588,8 @@ mod tests {
             main_frame_url: Arc::new(Mutex::new("https://login.example/account".to_string())),
             credential_field: Arc::new(Mutex::new(true)),
             observations: Arc::new(Mutex::new(Vec::new())),
+            end_evidence: Arc::new(Mutex::new(Some(BTreeSet::new()))),
+            before_final_read: Arc::default(),
         };
         let _ = sessions.acquire_launch_slot("route");
         sessions

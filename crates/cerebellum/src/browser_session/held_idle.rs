@@ -118,6 +118,9 @@ impl BrowserSessions {
         if !meta.admits_calls() || idle_expired(&mut meta, clock, clock.now()) {
             return DispatchAdmission::NoSession;
         }
+        if let Some(handoff) = meta.handoff.as_ref().and_then(|state| state.human(clock)) {
+            return DispatchAdmission::Handoff(handoff);
+        }
         meta.lease.renew(clock);
         DispatchAdmission::Accepted(self.admit(&cell, &mut meta, false))
     }

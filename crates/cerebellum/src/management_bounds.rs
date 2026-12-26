@@ -1,6 +1,6 @@
 //! Bounded blocking work on the browser management paths.
 //!
-//! `browser.present` and the idle close before a login import run their
+//! `browser.present`, `browser.resume` and the idle close before a login import run their
 //! blocking browser work on the blocking pool, inside the call's terminal
 //! decision, never on the call's async task. The background poll that watches
 //! a presented handoff takes one browser work permit per job, counts a stuck
@@ -75,9 +75,9 @@ enum HandoffPollTurn {
 /// ending, and record that ending against the keyed call that presented it.
 ///
 /// The poll belongs to no call, and its result is never a call's terminal.
-/// It stops by `HANDOFF_DURATION_MS` after it starts, whatever the record
-/// write returns: its last turn falls at that moment, when the handoff has
-/// expired, and that turn is itself bounded. A record left unwritten stays
+/// Its last turn falls at `HANDOFF_DURATION_MS`, when the handoff expires.
+/// That turn can still read the closing evidence and save the result under
+/// its own bound. A record left unwritten stays
 /// `Started` and is read as an unknown outcome when the store next opens.
 pub(crate) fn spawn_handoff_poll(
     planes: &Planes,
@@ -178,14 +178,14 @@ async fn poll_handoff_turn(
         let _permit = permit;
         sessions.poll_handoff(&route_key, generation, deadline_ms, clock.as_ref())
     });
-    // How long the job may take: its three reads at `deadline_ms` each, plus
-    // `WRITE_BACKSTOP_SLACK`, the time the write backstop lets a command run
-    // past its own cap. A job still running after that has a command the
-    // backstop is ending, and the session refuses other calls meanwhile; the
-    // job is counted in health as a detached worker and waited for only
-    // until the poll's stop.
-    let bound = Duration::from_millis(deadline_ms.saturating_mul(3))
-        + browser_session::WRITE_BACKSTOP_SLACK;
+    // A turn can check for login and then close. Each group of reads has one
+    // deadline, and closing can save the sign-in record. A hung write can
+    // run until its cutoff; the work permit stays with the job.
+    let bound = Duration::from_millis(
+        deadline_ms.min(crate::budgets::HANDOFF_CLOSE_MS)
+            + crate::budgets::HANDOFF_CLOSE_MS
+            + crate::budgets::STORE_MS,
+    ) + browser_session::WRITE_BACKSTOP_SLACK;
     if let Ok(polled) = tokio::time::timeout(bound, &mut job).await {
         return HandoffPollTurn::Polled(polled);
     }
@@ -237,6 +237,8 @@ mod tests {
         held: Mutex<Option<&'static str>>,
         wake: Condvar,
         passed: Mutex<Vec<&'static str>>,
+        evidence_start_times_out: bool,
+        finish_thread: Mutex<Option<std::thread::ThreadId>>,
     }
 
     impl StepHold {
@@ -294,6 +296,30 @@ mod tests {
     struct HeldProcess(Arc<StepHold>);
 
     impl OwnedBrowserProcess for HeldProcess {
+        fn begin_handoff_evidence(
+            &mut self,
+            _: &str,
+            _: std::time::Instant,
+        ) -> Result<(), NavigationDriveError> {
+            self.0.pass("begin_evidence");
+            if self.0.evidence_start_times_out {
+                Err(NavigationDriveError::CommandDeadline {
+                    method: "Page.getNavigationHistory".into(),
+                    command_sent: true,
+                })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn finish_handoff_evidence(
+            &mut self,
+            _: std::time::Instant,
+        ) -> Result<BTreeSet<String>, NavigationDriveError> {
+            *self.0.finish_thread.lock().unwrap() = Some(std::thread::current().id());
+            Ok(BTreeSet::new())
+        }
+
         fn present(&mut self, _: &str, _: u64) -> Result<(), NavigationDriveError> {
             self.0.pass("present");
             Ok(())
@@ -365,6 +391,7 @@ mod tests {
         planes.sessions = planes
             .sessions
             .clone()
+            .with_signed_in_domains(Arc::clone(&planes.signed_in))
             .with_blocking_workers_for_test(workers);
         let route = planes
             .routes
@@ -399,6 +426,71 @@ mod tests {
             serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
         )
         .unwrap()
+    }
+
+    fn identity_with_fresh_profile(planes: &Planes) -> RouteIdentity {
+        let identity = planes.routes.get(4, 1).unwrap().identity.clone();
+        planes
+            .signed_in
+            .initialize_profile(
+                &identity.agent_project_id,
+                &crate::browser_signed_in::SignedInDomains::profile_name(&identity),
+                "new-profile",
+                true,
+            )
+            .unwrap();
+        identity
+    }
+
+    #[tokio::test]
+    async fn a_present_that_cannot_save_its_held_call_closes_off_the_async_thread() {
+        let hold = Arc::new(StepHold::default());
+        let (planes, route) = planes_with_session(&hold, 2);
+        let identity = identity_with_fresh_profile(&planes);
+        let caller = std::thread::current().id();
+        let scope = journal::call_records::ScopeIdentity {
+            owner: "fixture".into(),
+            reference: route.clone(),
+            scope_epoch: 0,
+        };
+        let reply = crate::management_dispatch::present_browser_handoff(
+            &planes,
+            &identity,
+            ORIGIN,
+            Some(("fixture".into(), "no-record".into(), scope)),
+        )
+        .await;
+        assert_eq!(reply["outcome"], "internal_failure");
+        assert_eq!(hold.reached("present"), 1);
+        let cleanup = hold.finish_thread.lock().unwrap().expect("closing read");
+        assert_ne!(cleanup, caller);
+        assert!(planes
+            .sessions
+            .human_in_control(&route, planes.lease_clock.as_ref())
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_timeout_reading_opening_evidence_does_not_stop_the_window_from_showing() {
+        let hold = Arc::new(StepHold {
+            evidence_start_times_out: true,
+            ..StepHold::default()
+        });
+        let (planes, _) = planes_with_session(&hold, 2);
+        let identity = identity_with_fresh_profile(&planes);
+        let result =
+            crate::management_dispatch::present_browser_handoff(&planes, &identity, ORIGIN, None)
+                .await;
+        assert_eq!(result["outcome"], "presented");
+        assert_eq!(hold.reached("begin_evidence"), 1);
+        assert_eq!(hold.reached("present"), 1);
+        let result = crate::management_dispatch::resume_browser_handoff(&planes, &identity).await;
+        assert_eq!(result["outcome"], "resumed");
+        assert!(planes.signed_in.is_signed_in(
+            &identity.agent_project_id,
+            &crate::browser_signed_in::SignedInDomains::profile_name(&identity),
+            "https://unrelated.test",
+        ));
     }
 
     /// Wait, in real time, until `done` holds. Yields to the runtime between
@@ -633,11 +725,8 @@ mod tests {
         );
     }
 
-    /// A poll job blocked in the browser counts as a detached worker once it
-    /// has run past its three reads at `deadline_ms` each plus
-    /// `WRITE_BACKSTOP_SLACK` (the time the write backstop lets a command
-    /// overrun before ending the browser). The poll still stops by the
-    /// handoff's duration, leaving the job counted until it ends.
+    /// Once the time for checking for a login and closing has passed, a
+    /// blocked poll still counts against capacity, even after its handoff ends.
     #[tokio::test(start_paused = true)]
     async fn a_stuck_handoff_poll_is_a_detached_worker_and_the_poll_still_stops() {
         let hold = Arc::new(StepHold::default());
@@ -688,7 +777,11 @@ mod tests {
         assert!(
             started.elapsed()
                 <= Duration::from_millis(
-                    browser_session::HANDOFF_POLL_INTERVAL_MS + 3 * deadline_ms + 100
+                    browser_session::HANDOFF_POLL_INTERVAL_MS
+                        + deadline_ms
+                        + budgets::HANDOFF_CLOSE_MS
+                        + budgets::STORE_MS
+                        + 100
                 ) + browser_session::WRITE_BACKSTOP_SLACK,
             "counted late: {:?}",
             started.elapsed()

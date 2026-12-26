@@ -5,6 +5,9 @@ use crate::browser_signed_in::SignedInDomains;
 
 const SITE: &str = "https://login.example";
 const OTHER_SITE: &str = "https://elsewhere.example";
+// Let the real filesystem sync finish. The fake clock controls the handoff's
+// expiry, not how long the fixture's disk happens to take.
+const PRESENT_BUDGET_MS: u64 = crate::budgets::HANDOFF_PRESENT_MS;
 
 fn fresh_profile(sessions: &BrowserSessions) {
     sessions
@@ -15,26 +18,51 @@ fn fresh_profile(sessions: &BrowserSessions) {
     assert!(!sessions.signed_in.is_signed_in("route", "default", SITE));
 }
 
-/// The person can sign in to the site that the window shows or to any other,
-/// and no check has to notice it. However the handoff ends, the browser never
-/// counts as signed out again, also not after a restart.
 #[test]
-fn a_handoff_counts_as_a_possible_login_everywhere_however_it_ends() {
-    for ending in ["resumed", "expired", "browser closed", "still open"] {
+fn an_orderly_handoff_keeps_the_sites_read_at_the_end_but_an_incomplete_one_keeps_all_sites() {
+    for ending in [
+        "resumed",
+        "expired",
+        "login observed",
+        "read failed",
+        "browser closed",
+        "still open",
+    ] {
         let scratch = cortexkit_test_support::ScratchDir::new("handoff-login-record");
         let path = scratch.join("signed-in-domains.json");
         let sessions = BrowserSessions::default()
             .with_signed_in_domains(Arc::new(SignedInDomains::open(path.clone())));
         let mut clock = FakeClock::new();
-        let _ = handoff_session(&sessions, &clock);
+        let process = handoff_session(&sessions, &clock);
         fresh_profile(&sessions);
-        let presented = sessions.present("route", SITE, 10, &clock).unwrap();
+        let presented = sessions
+            .present("route", SITE, PRESENT_BUDGET_MS, &clock)
+            .unwrap();
+        let open_store = SignedInDomains::open(path.clone());
+        assert!(open_store.is_signed_in("route", "default", OTHER_SITE));
+        assert!(sessions
+            .signed_in
+            .is_signed_in("route", "default", OTHER_SITE));
+        let carried = "https://account.example.net";
+        *process.end_evidence.lock().unwrap() = (ending != "read failed")
+            .then(|| BTreeSet::from([SignedInDomains::domain(carried).unwrap()]));
         match ending {
-            "resumed" => {
+            "resumed" | "read failed" => {
                 assert_eq!(
                     sessions.resume("route", &clock).unwrap().outcome,
                     HandoffOutcome::ClosedByCaller
                 );
+            }
+            "login observed" => {
+                *process.credential_field.lock().unwrap() = false;
+                process.cookie_names.lock().unwrap().insert("new".into());
+                assert!(matches!(
+                    sessions.poll_handoff("route", presented.generation, PRESENT_BUDGET_MS, &clock),
+                    HandoffPollResult::Closed(HandoffClose {
+                        outcome: HandoffOutcome::LoginObserved,
+                        ..
+                    })
+                ));
             }
             "expired" => {
                 clock.advance(Duration::from_millis(HANDOFF_DURATION_MS));
@@ -63,27 +91,107 @@ fn a_handoff_counts_as_a_possible_login_everywhere_however_it_ends() {
         }
         for facts in [
             Arc::clone(&sessions.signed_in),
-            Arc::new(SignedInDomains::open(path)),
+            Arc::new(SignedInDomains::open(path.clone())),
         ] {
             assert!(facts.has_login_evidence("route", "default"), "{ending}");
             assert!(facts.is_signed_in("route", "default", SITE), "{ending}");
-            assert!(
+            let incomplete = matches!(ending, "read failed" | "browser closed" | "still open");
+            assert_eq!(
                 facts.is_signed_in("route", "default", OTHER_SITE),
+                incomplete,
                 "{ending}"
             );
+            assert!(facts.is_signed_in("route", "default", carried), "{ending}");
             // The next start of the browser finds the same profile, with its
             // cookies, and must not start its history over.
             for fresh in [false, true] {
                 facts
                     .initialize_profile("route", "default", "fresh", fresh)
                     .unwrap();
-                assert!(
+                assert_eq!(
                     facts.is_signed_in("route", "default", OTHER_SITE),
+                    incomplete,
                     "{ending}"
                 );
             }
         }
+        // A restart while the window was open, or an earlier failed reading,
+        // cannot be repaired by the next orderly handoff.
+        if matches!(ending, "read failed" | "browser closed" | "still open") {
+            let reloaded = SignedInDomains::open(path);
+            assert!(reloaded
+                .record_handoff("route", "default", SITE)
+                .unwrap()
+                .is_none());
+            assert!(reloaded.is_signed_in("route", "default", OTHER_SITE));
+        }
     }
+}
+
+#[test]
+fn the_fonso_is_fenced_during_the_final_read_and_the_last_sites_are_saved() {
+    let scratch = cortexkit_test_support::ScratchDir::new("handoff-final-read");
+    let path = scratch.join("signed-in-domains.json");
+    let sessions = BrowserSessions::default()
+        .with_signed_in_domains(Arc::new(SignedInDomains::open(path.clone())));
+    let clock = FakeClock::new();
+    let process = handoff_session(&sessions, &clock);
+    fresh_profile(&sessions);
+    sessions
+        .present("route", SITE, PRESENT_BUDGET_MS, &clock)
+        .unwrap();
+    let (reading, wait_reading) = std::sync::mpsc::channel();
+    let (continue_read, finish_read) = std::sync::mpsc::channel();
+    *process.before_final_read.lock().unwrap() = Some(Box::new(move || {
+        reading.send(()).unwrap();
+        finish_read
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+    }));
+
+    std::thread::scope(|scope| {
+        let closing = scope.spawn(|| sessions.resume("route", &clock));
+        wait_reading
+            .recv_timeout(crate::test_support::HANG_GUARD)
+            .unwrap();
+        let admission = sessions.accept_dispatch("route", &clock);
+        let during =
+            SignedInDomains::open(path.clone()).is_signed_in("route", "default", OTHER_SITE);
+        let last = "https://last.example.org";
+        *process.end_evidence.lock().unwrap() =
+            Some(BTreeSet::from([SignedInDomains::domain(last).unwrap()]));
+        continue_read.send(()).unwrap();
+        closing.join().unwrap().unwrap();
+        assert!(matches!(admission, DispatchAdmission::Handoff(_)));
+        assert!(during);
+        let reopened = SignedInDomains::open(path);
+        assert!(reopened.is_signed_in("route", "default", last));
+        assert!(!reopened.is_signed_in("route", "default", OTHER_SITE));
+    });
+}
+
+#[test]
+fn a_resume_does_not_read_chrome_after_its_deadline() {
+    let sessions = BrowserSessions::default();
+    let clock = FakeClock::new();
+    let process = handoff_session(&sessions, &clock);
+    fresh_profile(&sessions);
+    sessions
+        .present("route", SITE, PRESENT_BUDGET_MS, &clock)
+        .unwrap();
+    *process.before_final_read.lock().unwrap() = Some(Box::new(|| {
+        panic!("the browser was read after the deadline")
+    }));
+    let closed = sessions
+        .prepare_resume("route", &clock, Instant::now())
+        .unwrap()
+        .consume()
+        .unwrap();
+    assert_eq!(closed.outcome, HandoffOutcome::ClosedByCaller);
+    assert!(sessions
+        .signed_in
+        .is_signed_in("route", "default", OTHER_SITE));
+    assert!(process.before_final_read.lock().unwrap().is_some());
 }
 
 /// A window without a record would let a later page count as signed out, so
@@ -99,7 +207,7 @@ fn a_handoff_whose_possible_login_cannot_be_saved_shows_no_window() {
     let facts = handoff_session(&sessions, &clock);
     facts.observations.lock().unwrap().clear();
     assert_eq!(
-        sessions.present("route", SITE, 10, &clock),
+        sessions.present("route", SITE, PRESENT_BUDGET_MS, &clock),
         Err(PresentRefusal::LoginNotRecorded)
     );
     assert_eq!(facts.observations.lock().unwrap().as_slice(), ["url"]);

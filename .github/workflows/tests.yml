@@ -599,6 +599,7 @@ jobs:
         shell: bash
         env:
           AUTOMATIC_CASE: ${{ matrix.automatic_case }}
+          CK_HANDOFF_TEST_CHROME: /opt/google/chrome/chrome
         run: |
           set -euo pipefail
           scratch=$(mktemp -d /tmp/ck-automatic-browser.XXXXXXXX)
@@ -617,6 +618,7 @@ jobs:
           cases=(
             "browser_choice::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
             login_capture::tests::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
+            browser::navigation::handoff::real_chrome_test::real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes
           )
           failed=0
           for test_case in "${cases[@]}"; do

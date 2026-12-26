@@ -1536,7 +1536,10 @@ pub(super) async fn present_browser_handoff(
     let deadline_ms = planes
         .browser_config
         .as_ref()
-        .map_or(30_000, |config| config.navigation_settle_deadline_ms);
+        .map_or(crate::budgets::HANDOFF_PRESENT_MS, |config| {
+            config.navigation_settle_deadline_ms
+        });
+    let deadline = browser_session::handoff_present_deadline(deadline_ms);
     // Fronting the window and reading its cookies are blocking CDP commands
     // under the session's driver lock, so they run on the blocking pool, never
     // on this async task. The call took its work permit when it got its turn
@@ -1553,12 +1556,12 @@ pub(super) async fn present_browser_handoff(
     // Even a handoff that fails can have put the window before the person.
     planes.browser.forget_login_press(identity).await;
     let presented = on_call_blocking_pool(move || {
-        sessions.present_for_profile(
+        sessions.present_for_profile_until(
             &route_key,
             &profile,
             &profile_name,
             &present_origin,
-            deadline_ms,
+            deadline,
             clock.as_ref(),
         )
     })
@@ -1603,9 +1606,7 @@ pub(super) async fn present_browser_handoff(
         .await
         .is_err()
     {
-        let _ = planes
-            .sessions
-            .resume(&identity.conversation_key, planes.lease_clock.as_ref());
+        undo_present_browser_handoff(planes, identity, deadline).await;
         return json!({"outcome":"internal_failure"});
     }
 
@@ -1625,9 +1626,7 @@ pub(super) async fn present_browser_handoff(
         })
         .await;
         if !matches!(saved, Ok(Ok(()))) {
-            let _ = planes
-                .sessions
-                .resume(&identity.conversation_key, planes.lease_clock.as_ref());
+            undo_present_browser_handoff(planes, identity, deadline).await;
             return json!({"outcome":"internal_failure"});
         }
     }
@@ -1659,6 +1658,25 @@ pub(super) async fn present_browser_handoff(
     }
 }
 
+async fn undo_present_browser_handoff(
+    planes: &Planes,
+    identity: &RouteIdentity,
+    deadline: std::time::Instant,
+) {
+    let sessions = planes.sessions.clone();
+    let clock = Arc::clone(&planes.lease_clock);
+    let route = identity.conversation_key.clone();
+    // The failed present still owns its work permit. Its cleanup shares the
+    // remaining browser time rather than making the caller wait for a new cap.
+    let deadline = deadline.min(browser_session::handoff_close_deadline());
+    let _ = on_call_blocking_pool(move || {
+        sessions
+            .prepare_resume(&route, clock.as_ref(), deadline)?
+            .consume()
+    })
+    .await;
+}
+
 pub(super) fn handoff_ending(
     outcome: browser_session::HandoffOutcome,
 ) -> journal::call_records::HandoffEnding {
@@ -1675,10 +1693,10 @@ pub(super) async fn resume_browser_handoff(planes: &Planes, identity: &RouteIden
     let sessions = planes.sessions.clone();
     let clock = Arc::clone(&planes.lease_clock);
     let conversation = identity.conversation_key.clone();
-    let resumed = tokio::task::spawn_blocking(move || {
-        calls.resume_handoff(&conversation, wall_clock_ms(), || {
-            sessions.resume(&conversation, clock.as_ref())
-        })
+    let deadline = browser_session::handoff_close_deadline();
+    let resumed = on_call_blocking_pool(move || {
+        let prepared = sessions.prepare_resume(&conversation, clock.as_ref(), deadline)?;
+        calls.resume_handoff(&conversation, wall_clock_ms(), || prepared.consume())
     })
     .await;
     let close = match resumed {

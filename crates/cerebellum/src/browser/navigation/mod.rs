@@ -4,7 +4,10 @@ mod capture;
 #[cfg(test)]
 mod classification_golden;
 mod classification_index;
+mod cookies;
 mod fill;
+mod handoff;
+
 mod form_press;
 mod frames;
 mod hit;
@@ -351,6 +354,7 @@ pub struct CdpNavigationDriver<IO> {
     lifecycle_events_enabled: bool,
     read_settlement: Tracker,
     quiet_read_epoch: u64,
+    handoff_evidence: Option<handoff::Evidence>,
 }
 
 impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
@@ -423,6 +427,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             lifecycle_events_enabled: false,
             read_settlement: Tracker::default(),
             quiet_read_epoch: 0,
+            handoff_evidence: None,
         }
     }
 
@@ -434,104 +439,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
 
     pub fn last_snapshot_timings(&self) -> Option<&SnapshotTimings> {
         self.last_snapshot_timings.as_ref()
-    }
-
-    pub fn cookie_names_for_origin(
-        &mut self,
-        context_key: &str,
-        origin: &str,
-        deadline_ms: u64,
-    ) -> Result<BTreeSet<String>, NavigationDriveError> {
-        let mut clock = SystemNavigationClock;
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, &mut clock)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        let mut params = Map::new();
-        params.insert(
-            "urls".into(),
-            Value::Array(vec![Value::String(origin.to_string())]),
-        );
-        let result = self.command(
-            "Network.getCookies",
-            Some(params),
-            Some(attachment.session_id),
-            deadline,
-            None,
-            &mut clock,
-        )?;
-        let cookies = result
-            .get("cookies")
-            .and_then(Value::as_array)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        cookies
-            .iter()
-            .map(|cookie| {
-                cookie
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .ok_or(NavigationDriveError::CdpFailure)
-            })
-            .collect()
-    }
-
-    /// The request `Cookie:` header Chrome would send to `url`, in the order
-    /// CDP returns the cookies. Only `browser.capture_login` reads values, and
-    /// only through the capture browser; the header type cannot be formatted
-    /// or serialized, so the value cannot leave through an error or a reply.
-    pub fn cookie_request_header_for_url(
-        &mut self,
-        context_key: &str,
-        url: &str,
-        deadline_ms: u64,
-    ) -> Result<
-        Result<crate::login_capture::CookieHeader, crate::login_capture::CookieHeaderError>,
-        NavigationDriveError,
-    > {
-        let mut clock = SystemNavigationClock;
-        let deadline = clock
-            .now()
-            .checked_add(Duration::from_millis(deadline_ms))
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        self.ensure_attached(context_key, deadline, &mut clock)?;
-        let attachment = self
-            .attachment
-            .clone()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        let mut params = Map::new();
-        params.insert(
-            "urls".into(),
-            Value::Array(vec![Value::String(url.to_string())]),
-        );
-        let result = self.command(
-            "Network.getCookies",
-            Some(params),
-            Some(attachment.session_id),
-            deadline,
-            None,
-            &mut clock,
-        )?;
-        let cookies = result
-            .get("cookies")
-            .and_then(Value::as_array)
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        let pairs = cookies
-            .iter()
-            .map(|cookie| {
-                Some((
-                    cookie.get("name").and_then(Value::as_str)?,
-                    cookie.get("value").and_then(Value::as_str)?,
-                ))
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(NavigationDriveError::CdpFailure)?;
-        Ok(crate::login_capture::CookieHeader::from_pairs(pairs))
     }
 
     /// Load `url` in a new background tab, report where it ended, and close
@@ -3096,13 +3003,36 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         };
 
         let mut matched = None;
-        for frame in self.decoder.push(&self.read_buffer[..bytes]) {
+        let frames = self.decoder.push(&self.read_buffer[..bytes]);
+        let overflowed = self.decoder.take_overflow();
+        let handoff_read = self.handoff_evidence.is_some();
+        if handoff_read {
+            // A handoff's cookie read can have values in the ordinary CDP
+            // buffers. Leave only the parsed reply for the cookie reader.
+            use zeroize::Zeroize;
+            self.read_buffer[..bytes].zeroize();
+        }
+        if overflowed {
+            if let Some(evidence) = &mut self.handoff_evidence {
+                evidence.mark_incomplete();
+            }
+        }
+        for mut frame in frames {
             // Parsed once, by the transport's own parser (it accepts the
             // unpaired surrogates Chrome sends for page text that serde_json
             // alone refuses); the transport validates and moves this value
             // rather than parsing the frame again.
-            let value = crate::cdp::parse_json_message(&frame)
-                .map_err(|_| NavigationDriveError::CdpFailure)?;
+            let value = crate::cdp::parse_json_message(&frame);
+            if handoff_read {
+                use zeroize::Zeroize;
+                frame.zeroize();
+            }
+            let value = value.map_err(|_| {
+                if let Some(evidence) = &mut self.handoff_evidence {
+                    evidence.mark_incomplete();
+                }
+                NavigationDriveError::CdpFailure
+            })?;
             if value.get("id").is_some() {
                 let response = self
                     .transport
@@ -3124,6 +3054,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 .take_event(value)
                 .map_err(|_| NavigationDriveError::CdpFailure)?;
             self.observe_frame_session(&event);
+            if let Some(evidence) = &mut self.handoff_evidence {
+                evidence.observe(&event);
+            }
             self.observe_document_peer(&event);
             // Events from the session-verification tab update only that tab's
             // load record; they are never applied to the person's page or to a

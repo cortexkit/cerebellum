@@ -1,8 +1,8 @@
 //! Login facts for the agent's browser profiles, not cookie or page inspection.
 //!
 //! A profile is keyed by its agent project and durable/disposable profile name.
-//! Records are monotonic: signing out does not erase a previously observed login,
-//! and a profile whose login history is incomplete never becomes complete again.
+//! Signing out does not erase a previously observed login. Only an orderly end
+//! can narrow the temporary mark made for an open handoff.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -25,6 +25,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub enum SignedInCoverage {
     Complete,
     Incomplete,
+    // Older readers reject this word and treat the store as unreadable. Writing
+    // Complete while the window is open would let an older build miss a login.
+    HandoffOpen,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +36,15 @@ struct ProfileFacts {
     domains: BTreeSet<String>,
     signed_in_coverage: SignedInCoverage,
     profile_uuid: Option<String>,
+    #[serde(skip)]
+    handoff_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffMark {
+    agent: String,
+    profile: String,
+    id: u64,
 }
 
 #[derive(Debug, Default)]
@@ -128,7 +140,7 @@ fn load(path: &Path) -> Result<State, LoadError> {
             ));
         }
     }
-    let state: State = match serde_json::from_value(value) {
+    let mut state: State = match serde_json::from_value(value) {
         Ok(state) => state,
         Err(error) => return Err(LoadError::Damaged(bytes, error.to_string())),
     };
@@ -140,6 +152,17 @@ fn load(path: &Path) -> Result<State, LoadError> {
         .any(|domain| crate::public_suffix::registrable_domain(domain).as_deref() != Some(domain))
     {
         return Err(LoadError::Damaged(bytes, "invalid signed-in domain".into()));
+    }
+    // A restart loses the first cookie reading and the sites seen in closed
+    // tabs. No later handoff can finish the one the old process left open.
+    for facts in state
+        .profiles
+        .values_mut()
+        .flat_map(|profiles| profiles.values_mut())
+    {
+        if facts.signed_in_coverage == SignedInCoverage::HandoffOpen {
+            facts.signed_in_coverage = SignedInCoverage::Incomplete;
+        }
     }
     Ok(state)
 }
@@ -300,6 +323,7 @@ impl SignedInDomains {
                         domains: BTreeSet::new(),
                         signed_in_coverage: coverage,
                         profile_uuid: Some(uuid.to_string()),
+                        handoff_id: None,
                     },
                 );
             }
@@ -375,7 +399,7 @@ impl SignedInDomains {
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
                     .is_none_or(|facts| {
-                        facts.signed_in_coverage == SignedInCoverage::Incomplete
+                        facts.signed_in_coverage != SignedInCoverage::Complete
                             || facts.domains.contains(&domain)
                     }),
                 _ => true,
@@ -397,7 +421,7 @@ impl SignedInDomains {
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
                     .is_none_or(|facts| {
-                        facts.signed_in_coverage == SignedInCoverage::Incomplete
+                        facts.signed_in_coverage != SignedInCoverage::Complete
                             || !facts.domains.is_empty()
                     }),
                 _ => true,
@@ -409,18 +433,18 @@ impl SignedInDomains {
     /// Record a person signing in, a copied browser login, or vault credentials
     /// about to be inserted into a page, whether or not they are submitted.
     pub fn record(&self, agent: &str, profile: &str, origin: &str) -> Result<(), String> {
-        self.record_login(agent, profile, origin, false)
+        self.record_login(agent, profile, origin, false).map(|_| ())
     }
 
     /// Record that the person is about to get this browser's window. They may
-    /// sign in to the site it shows, or to any other site from there, so the
-    /// profile's login history is incomplete from then on.
+    /// sign in anywhere in the profile. A mark may be narrowed only by the
+    /// handoff that made it and only if the previous history was complete.
     pub(crate) fn record_handoff(
         &self,
         agent: &str,
         profile: &str,
         origin: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<HandoffMark>, String> {
         self.record_login(agent, profile, origin, true)
     }
 
@@ -429,8 +453,8 @@ impl SignedInDomains {
         agent: &str,
         profile: &str,
         origin: &str,
-        maybe_elsewhere: bool,
-    ) -> Result<(), String> {
+        handoff: bool,
+    ) -> Result<Option<HandoffMark>, String> {
         let domain = Self::domain(origin);
         let mut locked = self
             .state
@@ -464,21 +488,94 @@ impl SignedInDomains {
                 domains: BTreeSet::new(),
                 signed_in_coverage: SignedInCoverage::Incomplete,
                 profile_uuid: None,
+                handoff_id: None,
             });
-        let mut changed = false;
+        let previous = facts.signed_in_coverage;
+        let mut mark = None;
         // IP addresses and origins without a registrable domain still cannot
         // prove the profile clean after credentials reach it.
-        if maybe_elsewhere || domain.is_none() {
-            changed = facts.signed_in_coverage == SignedInCoverage::Complete;
+        if domain.is_none() || (handoff && previous == SignedInCoverage::HandoffOpen) {
+            facts.signed_in_coverage = SignedInCoverage::Incomplete;
+            facts.handoff_id = None;
+        } else if handoff && previous == SignedInCoverage::Complete {
+            let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            facts.signed_in_coverage = SignedInCoverage::HandoffOpen;
+            facts.handoff_id = Some(id);
+            mark = Some(HandoffMark {
+                agent: agent.into(),
+                profile: profile.into(),
+                id,
+            });
+        }
+        let inserted = domain
+            .as_ref()
+            .is_some_and(|domain| facts.domains.insert(domain.clone()));
+        let changed = facts.signed_in_coverage != previous || inserted;
+        if changed || state.dirty {
+            if let Err(error) = self.persist(state) {
+                // The handoff cannot show its window. Do not let a failed
+                // save turn the next successful handoff into a second one.
+                if let Some(facts) = state
+                    .profiles
+                    .get_mut(agent)
+                    .and_then(|profiles| profiles.get_mut(profile))
+                    .filter(|facts| {
+                        mark.as_ref()
+                            .is_some_and(|mark| facts.handoff_id == Some(mark.id))
+                    })
+                {
+                    facts.signed_in_coverage = previous;
+                    facts.handoff_id = None;
+                    if let Some(domain) = domain.filter(|_| inserted) {
+                        facts.domains.remove(&domain);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(mark)
+    }
+
+    pub(crate) fn finish_handoff(&self, mark: HandoffMark, domains: Option<BTreeSet<String>>) {
+        let Ok(mut locked) = self.state.lock() else {
+            return;
+        };
+        if self.ended.contains(&mark.agent) {
+            return;
+        }
+        let Ok(state) = locked.as_mut() else { return };
+        let Some(facts) = state
+            .profiles
+            .get_mut(&mark.agent)
+            .and_then(|profiles| profiles.get_mut(&mark.profile))
+        else {
+            return;
+        };
+        if facts.handoff_id != Some(mark.id) {
+            return;
+        }
+        facts.handoff_id = None;
+        if let Some(domains) = domains.filter(|domains| {
+            domains.iter().all(|domain| {
+                crate::public_suffix::registrable_domain(domain).as_deref() == Some(domain)
+            })
+        }) {
+            facts.signed_in_coverage = SignedInCoverage::Complete;
+            facts.domains.extend(domains);
+        } else {
             facts.signed_in_coverage = SignedInCoverage::Incomplete;
         }
-        if let Some(domain) = domain {
-            changed |= facts.domains.insert(domain);
+        if self.persist(state).is_err() {
+            // Until a later save succeeds, the store refuses to prove a site
+            // signed out. A restart also treats a surviving open mark as incomplete.
+            if let Some(facts) = state
+                .profiles
+                .get_mut(&mark.agent)
+                .and_then(|profiles| profiles.get_mut(&mark.profile))
+            {
+                facts.signed_in_coverage = SignedInCoverage::Incomplete;
+            }
         }
-        if !changed && !state.dirty {
-            return Ok(());
-        }
-        self.persist(state)
     }
 
     /// Every agent that the file names.
@@ -677,5 +774,37 @@ mod tests {
             .is_err());
         assert!(store.is_signed_in("agent", "default", "https://example.org"));
         assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_open_handoff_cannot_be_read_as_complete_by_the_previous_reader() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "snake_case")]
+        enum PreviousCoverage {
+            Complete,
+            Incomplete,
+        }
+
+        let scratch = cortexkit_test_support::ScratchDir::new("handoff-old-reader");
+        let path = scratch.join(FILE_NAME);
+        let store = SignedInDomains::open(path.clone());
+        store
+            .initialize_profile("agent", "default", "fresh", true)
+            .unwrap();
+        let mark = store
+            .record_handoff("agent", "default", "https://example.com")
+            .unwrap()
+            .unwrap();
+        let previous = || {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            serde_json::from_value::<PreviousCoverage>(
+                value["profiles"]["agent"]["default"]["signed_in_coverage"].clone(),
+            )
+        };
+        assert!(previous().is_err());
+        store.finish_handoff(mark, Some(BTreeSet::new()));
+        assert_eq!(previous().unwrap(), PreviousCoverage::Complete);
+        assert!(!store.is_signed_in("agent", "default", "https://example.org"));
     }
 }

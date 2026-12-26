@@ -135,6 +135,17 @@ pub(crate) fn spawn_barred(
     Ok(child)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_barred(
+    executable: &std::path::Path,
+    arguments: &[OsString],
+    command_fd: std::os::fd::RawFd,
+    response_fd: std::os::fd::RawFd,
+) -> Result<cerebellum_linux::BarredChild, cerebellum_linux::SpawnError> {
+    assert_headless(arguments);
+    cerebellum_linux::spawn_barred(executable, arguments, &[], command_fd, response_fd)
+}
+
 #[cfg(target_os = "macos")]
 fn record(executable: &std::path::Path, arguments: &[OsString], pid: Option<u32>) {
     use std::io::Write;

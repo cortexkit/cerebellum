@@ -48,6 +48,21 @@ macro_rules! delegate_cdp_operations {
                 .cookie_names_for_origin(context_key, origin, deadline_ms)
         }
 
+        fn begin_handoff_evidence(&mut self, route: &str, deadline: std::time::Instant) -> Result<(), crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut().ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .begin_handoff_evidence(route, deadline)
+        }
+
+        fn sample_handoff_evidence(&mut self, deadline: std::time::Instant) -> Result<(), crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut().ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .sample_handoff_evidence(deadline)
+        }
+
+        fn finish_handoff_evidence(&mut self, deadline: std::time::Instant) -> Result<std::collections::BTreeSet<String>, crate::browser_session::NavigationDriveError> {
+            self.cdp_driver_mut().ok_or(crate::browser_session::NavigationDriveError::Unavailable)?
+                .finish_handoff_evidence(deadline)
+        }
+
         fn main_frame_url(
             &mut self,
             context_key: &str,

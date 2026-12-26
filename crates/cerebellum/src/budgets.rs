@@ -145,6 +145,11 @@ pub const MAX_ELEMENT_PRESSES: u64 = 8;
 // Variable traversals share one phase deadline; no iteration renews it.
 pub const CDP_STEP_MS: u64 = 5_000;
 pub const NAVIGATION_SETTLE_MS: u64 = 30_000;
+// Origin, evidence and fronting share the present phase. The evidence gets
+// less time so a missing reading cannot use up the time to show the window.
+pub const HANDOFF_PRESENT_MS: u64 = NAVIGATION_SETTLE_MS;
+pub const HANDOFF_OPEN_EVIDENCE_MS: u64 = 10_000;
+pub const HANDOFF_CLOSE_MS: u64 = 10_000;
 pub const FRAME_DISCOVERY_PHASE_MS: u64 = 30_000;
 pub const FRAME_SNAPSHOT_PHASE_MS: u64 = 30_000;
 pub const AX_CHILDREN_PHASE_MS: u64 = 30_000;
@@ -867,13 +872,13 @@ budget!(
     management::PRESENT,
     [
         ("preflight", PREFLIGHT_MS, 1),
-        ("attachment", CDP_STEP_MS, 3),
-        ("Page.getNavigationHistory", CDP_STEP_MS, 1),
-        ("bring_to_front", CDP_STEP_MS, 1),
-        ("Target.activateTarget", CDP_STEP_MS, 1),
-        ("Network.getCookies", CDP_STEP_MS, 1),
-        ("store", STORE_MS, 1),
+        ("browser", HANDOFF_PRESENT_MS, 1),
+        ("sign_in_record", STORE_MS, 1),
         ("journal", STORE_MS, 1),
+        // A scope can end just before the keyed hold is saved. The store
+        // then saves both the pending hold and its ending.
+        ("held_call", STORE_MS, 2),
+        ("sign_in_cleanup", STORE_MS, 1),
     ]
 );
 budget!(
@@ -881,7 +886,9 @@ budget!(
     management::RESUME,
     [
         ("metadata", GRANT_LOOKUP_MS, 1),
-        ("store", STORE_MS, 1),
+        ("browser", HANDOFF_CLOSE_MS, 1),
+        ("sign_in_record", STORE_MS, 1),
+        ("held_call", STORE_MS, 1),
         ("journal", STORE_MS, 1),
     ]
 );
@@ -1606,9 +1613,12 @@ mod tests {
             ),
             (
                 MANAGEMENT_PRESENT,
-                PREFLIGHT_MS + ATTACHMENT_MS + 4 * CDP_STEP_MS + 2 * STORE_MS,
+                PREFLIGHT_MS + HANDOFF_PRESENT_MS + 5 * STORE_MS,
             ),
-            (MANAGEMENT_RESUME, GRANT_LOOKUP_MS + 2 * STORE_MS),
+            (
+                MANAGEMENT_RESUME,
+                GRANT_LOOKUP_MS + HANDOFF_CLOSE_MS + 3 * STORE_MS,
+            ),
             (
                 MANAGEMENT_IMPORT_LOGIN,
                 PREFLIGHT_MS
