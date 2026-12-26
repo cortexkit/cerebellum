@@ -210,8 +210,10 @@ struct UserCall {
 
 fn user_call(body: &Value) -> Option<UserCall> {
     let args = &body["arguments"];
-    (body["name"] == crate::flat_tools::BROWSER_USE && args["browser"] == "user").then(|| UserCall {
-        tab: args["tab"].as_str().map(str::to_owned),
+    (body["name"] == crate::flat_tools::BROWSER_USE && args["browser"] == "user").then(|| {
+        UserCall {
+            tab: args["tab"].as_str().map(str::to_owned),
+        }
     })
 }
 

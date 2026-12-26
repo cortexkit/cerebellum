@@ -178,7 +178,11 @@ fn a_command_waits_on_the_pipe_for_its_answer() {
     assert_eq!(driver.pipe.waits.len(), COMMANDS, "one wait per answer");
     assert_eq!(driver.pipe.empty_reads, COMMANDS);
     // Between two waits the driver looks whether the call was stopped.
-    assert!(driver.pipe.waits.iter().all(|limit| *limit <= POLL_INTERVAL));
+    assert!(driver
+        .pipe
+        .waits
+        .iter()
+        .all(|limit| *limit <= POLL_INTERVAL));
 }
 
 struct Clock {
