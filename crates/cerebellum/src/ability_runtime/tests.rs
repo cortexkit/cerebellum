@@ -109,8 +109,8 @@ fn planes() -> Planes {
 }
 
 /// The approval of a saved login covers a press only for the Fonso itself. An
-/// ability's call, an automation, an old-style program run and a helper that the
-/// Fonso started get none.
+/// ability's call, an automation, a program that isn't bound to the Fonso's chat
+/// and a helper that the Fonso started get none.
 #[tokio::test]
 async fn only_a_fonso_acts_in_its_own_chat() {
     use crate::browser::login_press::in_own_chat;

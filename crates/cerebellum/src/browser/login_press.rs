@@ -398,7 +398,7 @@ impl DeclinedSites {
         self.lock().retain(|(noted, _)| noted != conversation);
     }
 
-    fn contains(&self, conversation: &str, origin: &str) -> bool {
+    pub(crate) fn contains(&self, conversation: &str, origin: &str) -> bool {
         self.lock()
             .iter()
             .any(|(noted, declined)| noted == conversation && declined == origin)

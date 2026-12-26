@@ -4433,6 +4433,41 @@ mod tests {
         assert_eq!(plane.browser_grant_count().await, 0);
     }
 
+    /// The approval of a saved login asks about this note before it lets a Fonso
+    /// press the sign-in button.
+    #[tokio::test]
+    async fn a_no_to_a_site_is_remembered_until_the_person_allows_the_site() {
+        const SITE: &str = "https://example.test";
+        let plane = plane(TargetResolution::NotRunning);
+        for (decision, declined) in [("deny", true), ("allow_30m", false)] {
+            let question = plane
+                .browser_grant_question_for_test(
+                    "conversation",
+                    vec![SITE.to_string()],
+                    vec![HazardClass::CredentialFormSubmit],
+                )
+                .await;
+            plane
+                .settle_browser_grant(&question.ask_id, Some(&json!({"decision": decision})))
+                .await;
+            assert_eq!(
+                plane.declined_sites.contains("conversation", SITE),
+                declined,
+                "{decision}"
+            );
+            assert!(!plane.declined_sites.contains("another", SITE));
+            assert!(
+                plane
+                    .browser_grants()
+                    .lock()
+                    .await
+                    .declined_sites()
+                    .contains("conversation", SITE)
+                    == declined
+            );
+        }
+    }
+
     #[tokio::test]
     async fn browser_grant_refusal_and_no_agent_each_leave_the_store_empty() {
         let plane = plane(TargetResolution::NotRunning);
