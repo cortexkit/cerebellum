@@ -363,9 +363,28 @@ impl BrowserPlane {
                     Ok(decision)
                 })
         };
-        if let Err(error) = authorization {
+        let mut login_press = None;
+        if let (Err(refusal), Ok(record), Some(read), None) =
+            (&authorization, &classification, &source_document, key)
+        {
+            // Boxed so that the rare path takes no stack in every click.
+            login_press = Box::pin(self.take_login_press(
+                identity,
+                refusal,
+                record,
+                requested_severity,
+                read,
+                frame_document.as_ref(),
+            ))
+            .await;
+        }
+        if let Some(error) = authorization
+            .as_ref()
+            .err()
+            .filter(|_| login_press.is_none())
+        {
             self.unpin_snapshot(identity, snapshot_id).await;
-            let mut error = map_authorization_error(error);
+            let mut error = map_authorization_error(error.clone());
             if let (
                 BrowserError::HazardNotDisclosed {
                     classification_unavailable,
@@ -383,11 +402,9 @@ impl BrowserPlane {
             return Err(error);
         }
 
-        self.remember_authorization(
-            identity,
-            authorization.as_ref().expect("authorization succeeded"),
-        )
-        .await;
+        if let Ok(decision) = &authorization {
+            self.remember_authorization(identity, decision).await;
+        }
 
         let reservation = self.reserve(identity, BrowserCapability::Click).await;
         let mut session_operation = match reservation {
@@ -406,6 +423,8 @@ impl BrowserPlane {
             self.unpin_snapshot(identity, snapshot_id).await;
             return Err(error);
         }
+        self.note_page_input(identity, source_document.as_ref())
+            .await;
         {
             let mut state = self.state.lock().await;
             Self::op(
@@ -422,7 +441,10 @@ impl BrowserPlane {
         };
         let state = Arc::clone(&self.state);
         let route_key = identity.conversation_key.clone();
-        let expected_classification = classification.ok();
+        let mut expected_classification = classification.ok();
+        if let Some(record) = &mut expected_classification {
+            record.bound_to_form_press = login_press.is_some();
+        }
         let origin = source_origin;
         let invocation = crate::grant_enforcement::current_invocation();
         let refusals = crate::ability_runtime::CommitRefusals::current();
@@ -457,6 +479,17 @@ impl BrowserPlane {
                     return (
                         session_operation,
                         Err(ability_reach::refuse_site(&refusals, refusal)),
+                    );
+                }
+            }
+            // The page can have gone away and come back since the press was allowed.
+            if let (Some(press), Ok(live)) = (login_press, &live) {
+                if !press.is_on(live) {
+                    return (
+                        session_operation,
+                        Err(BrowserError::StaleSnapshot {
+                            reason_code: "classification_changed",
+                        }),
                     );
                 }
             }

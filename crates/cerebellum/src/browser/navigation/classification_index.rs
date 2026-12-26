@@ -45,6 +45,11 @@ pub(super) struct DomIndexes {
     pub(super) label_controls: HashMap<usize, usize>,
     pub(super) controls_by_form: HashMap<usize, Vec<usize>>,
     pub(super) base_href: Option<String>,
+    /// Every `<base href>` of the document. Chrome uses the first in document
+    /// order, which a capture doesn't promise to list first.
+    pub(super) base_hrefs: Vec<String>,
+    /// Ids that a `form` attribute names and that more than one element has.
+    pub(super) ambiguous_form_ids: HashSet<String>,
     pub(super) document_order: Vec<Option<usize>>,
     pub(super) preceding_text_inputs: Vec<usize>,
     /// Document positions of the password inputs, in ascending order.
@@ -364,6 +369,8 @@ impl PreparedDocument {
         let mut forms = HashMap::new();
         let mut labelable = HashMap::new();
         let mut base_href = None;
+        let mut base_hrefs = Vec::new();
+        let mut form_ids: HashMap<String, usize> = HashMap::new();
         for (index, node) in counted.iter().enumerate() {
             if by_node.insert(node.node_id, index).is_some() {
                 return Err(ClassificationUnavailable::DuplicateNodeId {
@@ -383,10 +390,29 @@ impl PreparedDocument {
                     labelable.entry(id.clone()).or_insert(index);
                 }
             }
-            if base_href.is_none() && node.local_name == "base" {
-                base_href = node.attributes.get("href").cloned();
+            if node.local_name == "base" {
+                if base_href.is_none() {
+                    base_href = node.attributes.get("href").cloned();
+                }
+                base_hrefs.extend(node.attributes.get("href").cloned());
+            }
+            if let Some(form) = node.attributes.get("form") {
+                form_ids.entry(form.clone()).or_default();
             }
         }
+        for node in counted.iter() {
+            if let Some(uses) = node
+                .attributes
+                .get("id")
+                .and_then(|id| form_ids.get_mut(id))
+            {
+                *uses += 1;
+            }
+        }
+        let ambiguous_form_ids = form_ids
+            .into_iter()
+            .filter_map(|(id, uses)| (uses > 1).then_some(id))
+            .collect();
         let parents = counted
             .iter()
             .map(|node| node.parent_id.and_then(|id| by_node.get(&id).copied()))
@@ -549,6 +575,8 @@ impl PreparedDocument {
                 label_controls,
                 controls_by_form,
                 base_href,
+                base_hrefs,
+                ambiguous_form_ids,
                 document_order,
                 preceding_text_inputs,
                 password_orders,

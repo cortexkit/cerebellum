@@ -787,6 +787,7 @@ pub(super) fn facts(
                 ),
                 None => format!("Filled from the saved login: {}.", fields.join(", ")),
             });
+            lines.extend(text(object, "note").map(str::to_owned));
         }
     }
     if text(object, "browser") != Some("user") && text(object, "outcome") == Some("ready") {

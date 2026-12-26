@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use crate::agent_grants::{
     AgentGrant, AgentGrants, BrowserTarget, GrantDemand, GrantHolder, GrantUse, RefusedAddress,
 };
+use crate::browser::login_press::DeclinedSites;
 use crate::browser_standing_grants::StandingBrowserGrants;
 use crate::classification::{
     canonical_grant_origin, canonical_origin, NonTypeClassificationFingerprint,
@@ -573,6 +574,9 @@ pub struct GrantStore {
     /// [`with_standing_caller`]).
     standing: Option<Arc<StandingBrowserGrants>>,
     signed_in: Option<Arc<crate::browser_signed_in::SignedInDomains>>,
+    /// The sites that the person said no to. Only the approval of a saved login
+    /// asks about them, see [`DeclinedSites`].
+    declined: Arc<DeclinedSites>,
 }
 
 pub type AuthorizationStore = GrantStore;
@@ -612,6 +616,15 @@ impl SiteAddress {
 }
 
 impl GrantStore {
+    pub(crate) fn with_declined_sites(mut self, declined: Arc<DeclinedSites>) -> Self {
+        self.declined = declined;
+        self
+    }
+
+    pub(crate) fn declined_sites(&self) -> &Arc<DeclinedSites> {
+        &self.declined
+    }
+
     pub fn with_agent_grants(mut self, grants: Arc<AgentGrants>) -> Self {
         self.agent_grants = Some(grants);
         self
@@ -1495,6 +1508,20 @@ pub enum AuthorizationError {
     InvalidOrigin,
     DuplicateOrigin,
     InvalidInvocationAssociation,
+}
+
+impl AuthorizationError {
+    /// Whether only an approval for the site is missing, so that the person could
+    /// be asked for one. Every other refusal stands, whatever else was allowed.
+    pub(crate) fn is_missing_approval(&self) -> bool {
+        matches!(
+            self,
+            Self::NoGrantForAction { .. }
+                | Self::GrantSeverityInsufficient { .. }
+                | Self::OriginScope { .. }
+                | Self::HazardNotDisclosed { .. }
+        )
+    }
 }
 
 impl fmt::Display for AuthorizationError {

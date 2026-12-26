@@ -4,6 +4,7 @@ mod capture;
 mod classification_golden;
 mod classification_index;
 mod fill;
+mod form_press;
 mod frames;
 mod hit;
 pub(crate) use hit::{checkable_label_from_capture, click_destination, ClickHit};
@@ -1104,7 +1105,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             // geometry so a removed input is not mistaken for a hidden input.
             let actual = build_non_type_classification(&nodes, identity, epoch, origin)
                 .map_err(|_| ClickDriveError::ClassificationChanged)?;
-            if Some(&actual) != expected {
+            if !expected.is_some_and(|expected| expected.still_holds(&actual)) {
                 return Err(ClickDriveError::ClassificationChanged);
             }
             match native_select::target(&nodes, identity, &actual) {
@@ -1437,7 +1438,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 .map_err(ClickDriveError::Navigation)?;
             // Authorization binds the complete original record, including its
             // source node and activated ancestor, rather than just its severity.
-            if actual.as_ref().ok() != expected {
+            let holds = match (expected, &actual) {
+                (Some(expected), Ok(actual)) => expected.still_holds(actual),
+                (None, Err(_)) => true,
+                _ => false,
+            };
+            if !holds {
                 return Err(ClickDriveError::ClassificationChanged);
             }
         }
@@ -3862,6 +3868,7 @@ fn classify_indexed(
             formless_preceding_passwords: context.formless_preceding_passwords(target_index),
         });
     }
+    record.form_press = context.form_press(&record);
     context.with_native_input_effects(record, node)
 }
 

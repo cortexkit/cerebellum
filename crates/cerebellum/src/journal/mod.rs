@@ -355,7 +355,8 @@ pub struct Severity {
 }
 
 /// The grant-decision block. An allowed baseline decision names
-/// `public_web_baseline`; person-issued grants retain a null reason.
+/// `public_web_baseline`, and a press that the approval of a saved login covered
+/// names `saved_login`; person-issued grants retain a null reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GrantDecision {
@@ -762,6 +763,22 @@ mod tests {
         let json = r#"{"format_version":"ck-browser-journal/v2","sequence":1,"phase":"dispatched","identity":{"principal":"p","conversation_key":"c","agent_project_id":"a","session_kind":"primary","profile_uuid":null,"profile_name":null},"capability":null,"intent_redacted":null,"requested_severity":null,"effective_severity":null,"grant_decision":{"outcome":"not_reached","reason":null},"governing_observation":{"kind":"none","reason":"observation_not_required"},"action":null,"locator":null,"snapshot_ids":[],"outcome":null,"extra":1}"#;
         let parsed: Result<JournalEntry, _> = serde_json::from_str(json);
         assert!(parsed.is_err());
+    }
+
+    /// A press that a saved login covered is written with a new word in the
+    /// existing field, so a reader that doesn't know the word must keep the entry.
+    #[test]
+    fn an_entry_with_an_unknown_reason_word_is_read_and_kept() {
+        let json = format!(
+            r#"{{"format_version":"{FORMAT_VERSION}","sequence":1,"phase":"dispatched","identity":{{"principal":"p","conversation_key":"c","agent_project_id":"a","session_kind":"primary","profile_uuid":null,"profile_name":null}},"capability":"browser.click","intent_redacted":null,"requested_severity":null,"effective_severity":null,"grant_decision":{{"outcome":"allowed","reason":"a word from a later version"}},"governing_observation":{{"kind":"none","reason":"observation_not_required"}},"action":null,"locator":null,"snapshot_ids":[],"outcome":null}}"#
+        );
+        let entry: JournalEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            entry.grant_decision.reason.as_deref(),
+            Some("a word from a later version")
+        );
+        let again: JournalEntry = serde_json::from_str(&entry.export_line()).unwrap();
+        assert_eq!(again, entry);
     }
 
     #[test]

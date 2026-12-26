@@ -115,7 +115,7 @@ When a Fonso reaches a sign-in page in its own browser, it can hand the window t
 
 To save a sign-in in the Credential Vault, a Fonso can ask you to sign in once in a new, empty browser window. Your own browser isn't touched. After you sign in, the session is checked against a page of that site, the temporary window and its folder are deleted, and only then is the signed-in session saved in the vault. Fonsos later use it without seeing it.
 
-A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval.
+A Fonso can also fill a sign-in form in its own browser from a login you saved in the vault. It names the saved login and the fields; it never sees the password, and the vault asks for your approval. If you allow the login for signing in, you aren't asked again about the sign-in button: the Fonso can press the button of the form it just filled once. It asks as usual if it typed or clicked anything else on that page, if the form goes to another site or has more than one button that sends it, or if you have just answered **Don't allow** for that site.
 
 ### Let a Fonso read your calendar, reminders, contacts, messages or mail
 
@@ -234,7 +234,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 ### What it asks you to approve
 
 - **Each site**, at the Browse, Edit or Full site access level shown on the card. The Fonso's own browser and your Chrome are approved separately.
-- **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions. On a page without a form, the click that signs in counts as an ordinary click. The permission for the saved login is what allows it.
+- **Submitting sign-in, payment or unchecked forms**, which requires Full site access for that site. An approval for all sites never covers those submissions. A saved login that you allow for signing in covers sending the form it was filled into, once. On a page without a form, the click that signs in counts as an ordinary click. The permission for the saved login is what allows it.
 - **Sites that aren't on the public internet**, such as addresses on your local network, which always need an approval for that exact site. In the Fonso's own browser there is one exception: a page shown inside another page comes with the site you allowed on this computer. An approval for `example.com`, also one you gave earlier, lets the Fonso see what `example.com` shows from your own network. If the Fonso asks because of such a page, the card says so. Without such an approval, that page is left out of the text the Fonso reads, and no picture is taken. An approval for all public sites, or one you gave on another computer, isn't enough.
   - Pictures and videos from your own network inside a public page aren't recognized, so they can be in a picture the Fonso takes.
   - A page with a public name that leads into your own network isn't always recognized inside another page.
@@ -243,7 +243,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
 - **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
 - **Bringing apps to the front** for foreground app use.
-- **Filling in a saved login** from the vault, which the vault asks you to approve.
+- **Signing in with a saved login** from the vault, which the vault asks you to approve.
 
 Automations run with nobody there to answer a card, so a flow can use only approvals you have already given that last; anything else is refused. A flow can't use a terminal at all.
 

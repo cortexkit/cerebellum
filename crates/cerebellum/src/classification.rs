@@ -319,6 +319,22 @@ pub struct NonTypeClassificationRecord {
     /// Ephemeral backend id used to resolve the exact destination in the DOM capture.
     #[serde(skip)]
     pub(crate) activation_backend_node_id: u64,
+    /// How the form would be sent, for a submit button that the approval of a
+    /// saved login may allow to be pressed. `None` when that isn't certain.
+    #[serde(skip)]
+    pub(crate) form_press: Option<FormPress>,
+    /// The press was allowed because of `form_press`, so the live check right
+    /// before the input has to compare that as well. See [`Self::still_holds`].
+    #[serde(skip)]
+    pub(crate) bound_to_form_press: bool,
+}
+
+/// How the only submit button of a form sends it, read strictly: a button whose
+/// form, method or destination could be read in more than one way has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormPress {
+    pub(crate) method: FormMethod,
+    pub(crate) destination_origin: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +403,13 @@ pub struct AssociatedFormControl {
 }
 
 impl NonTypeClassificationRecord {
+    /// Whether `live` is still what this record was authorized as. Equality
+    /// leaves `form_press` out, so that a page changing it doesn't make ordinary
+    /// clicks stale; only a press that depends on it is held to it.
+    pub(crate) fn still_holds(&self, live: &Self) -> bool {
+        self == live && (!self.bound_to_form_press || self.form_press == live.form_press)
+    }
+
     pub(crate) fn with_native_input_tag(mut self, tag: &str) -> Self {
         self.native_option = tag == "option";
         self.with_native_select(tag == "select")
@@ -868,6 +891,8 @@ pub fn classify_non_type(
         ) && activation_target.effective_input_type.as_deref() == Some("reset"),
         native_multiline: false,
         activation_backend_node_id: activation_target.identity.backend_node_id,
+        form_press: None,
+        bound_to_form_press: false,
     };
     record.validate().map_err(|error| match error {
         ClassificationError::CanonicalRecordOutOfBounds => error,
@@ -975,18 +1000,27 @@ fn type_named_field_reason(record: &NonTypeClassificationRecord) -> Option<&'sta
         ) || (token == "pin" && numeric_or_password)
     }) {
         Some("credential_field")
-    } else if tokens.iter().any(|token| {
-        matches!(
-            token.as_str(),
-            "card" | "cc" | "ccnum" | "cardnumber" | "cvv" | "cvc" | "csc" | "iban"
-        )
-    }) {
-        // Expiry/exp is sensitive when paired with card or cc, already covered
-        // by those tokens. An unrelated expiry setting is not a payment field.
+    } else if tokens.iter().any(|token| payment_name_token(token)) {
         Some("payment_field")
     } else {
         None
     }
+}
+
+/// Expiry/exp is sensitive when paired with card or cc, already covered by these
+/// tokens. An unrelated expiry setting is not a payment field.
+fn payment_name_token(token: &str) -> bool {
+    matches!(
+        token,
+        "card" | "cc" | "ccnum" | "cardnumber" | "cvv" | "cvc" | "csc" | "iban"
+    )
+}
+
+/// Whether a field's `name` or `id` alone says that it takes payment details.
+pub(crate) fn names_payment(name_or_id: &str) -> bool {
+    type_name_tokens(name_or_id)
+        .iter()
+        .any(|token| payment_name_token(token))
 }
 
 /// Split identifier words rather than matching substrings such as card in discard.

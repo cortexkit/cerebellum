@@ -2544,6 +2544,10 @@ mod tests {
                 vec!["Filled from the saved login on https://login.example: username, password, one-time code."],
             ),
             (
+                json!({"outcome": "ok", "origin": "https://login.example", "filled": ["username", "password"], "note": crate::browser::login_press::COVERS_ONE_PRESS, "context": context}),
+                vec!["Filled from the saved login on https://login.example: username, password.", "The person's approval of this login also covers pressing this form's sign-in button once."],
+            ),
+            (
                 pending,
                 vec!["Waiting for the person to answer a consent question (ask_id el_1)."],
             ),

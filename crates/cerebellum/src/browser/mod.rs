@@ -16,6 +16,7 @@ pub mod fill;
 pub(crate) mod filtered_wait;
 pub mod geometry;
 pub(crate) mod keys;
+pub(crate) mod login_press;
 pub(crate) mod navigate_request;
 pub mod navigation;
 mod refs;
@@ -1472,6 +1473,7 @@ struct ContextState {
     /// The loaders of the pages a login was filled into before. Chrome can bring such a
     /// page back with its fields still filled, when the person or the page goes back.
     filled_pages: std::collections::HashSet<String>,
+    login_presses: login_press::LoginPresses,
 }
 
 /// 128 bits from the OS random source, drawn once per page context.
@@ -1525,6 +1527,7 @@ impl ContextState {
             refs: refs::StableRefs::default(),
             fill_window: None,
             filled_pages: Default::default(),
+            login_presses: Default::default(),
         }
     }
     fn snapshot_id(&mut self, kind: SnapshotKind) -> String {
@@ -1785,7 +1788,11 @@ impl BrowserPlane {
     /// both, and the two constructors each reach `Self::default()` for the
     /// half they do not set -- so calling one after the other would discard
     /// whichever was applied first.
-    pub fn with_grants_installed(mut self, grants: GrantStore) -> Self {
+    pub fn with_grants_installed(mut self, mut grants: GrantStore) -> Self {
+        // Other grants change nothing about what the person has said no to.
+        if let Ok(previous) = self.grants.try_lock() {
+            grants = grants.with_declined_sites(Arc::clone(previous.declined_sites()));
+        }
         self.grants = Arc::new(Mutex::new(grants));
         self
     }
@@ -2744,6 +2751,7 @@ impl BrowserPlane {
                 let _ = context
                     .epoch
                     .replace(DocumentTransition::TopLevelDocumentReplaced);
+                context.login_presses.forget();
                 context.tracker = Tracker::default();
                 context.tracker.token("navigation_started");
                 (context.tracker.clone(), context.fill_window.is_some())
@@ -3733,6 +3741,8 @@ impl BrowserPlane {
             self.unpin_snapshot(identity, snapshot_id).await;
             return Err(error);
         }
+        self.note_page_input(identity, source_document.as_ref())
+            .await;
         let activated_element = json!({"identity":classification.activation_target_identity,"kind":classification.target_kind});
         let state = Arc::clone(&self.state);
         let route_key = identity.conversation_key.clone();

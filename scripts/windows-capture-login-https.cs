@@ -98,6 +98,18 @@ public static class CaptureLoginHttpsFixture
   });
 </script>";
 
+    // The answer goes into a frame, so the form stays on the page and a second press
+    // would arrive as well.
+    private const string SignInPage = @"<!doctype html>
+<form method=post action=/session target=answer>
+  <label>Sign-in username <input type=email name=username autocomplete=username></label>
+  <label>Sign-in password <input type=password name=password autocomplete=current-password></label>
+  <button>Sign in to the fixture</button>
+</form>
+<iframe name=answer title='Fixture answer'></iframe>";
+
+    private static int formsReceived;
+
     // Chrome loads a page anew when it kept no copy of it, and then puts back the user
     // name, but not the password. An unload handler rules a copy out, but Chrome
     // ignores such a handler unless the page's Permissions-Policy header asks for it.
@@ -180,10 +192,13 @@ public static class CaptureLoginHttpsFixture
                     {
                         string request = reader.ReadLine() ?? "";
                         bool signedIn = false;
+                        int bodyLength = 0;
                         for (int i = 0; i < 64; i++)
                         {
                             string header = reader.ReadLine();
                             if (String.IsNullOrEmpty(header)) break;
+                            if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                Int32.TryParse(header.Substring(15).Trim(), out bodyLength);
                             if (header.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase))
                             {
                                 foreach (string value in header.Substring(7).Split(';'))
@@ -218,6 +233,15 @@ public static class CaptureLoginHttpsFixture
                             body = FillOwnerPage;
                         else if (request.StartsWith("GET /fill-formless ", StringComparison.Ordinal))
                             body = FormlessPage;
+                        else if (request.StartsWith("GET /fill-sign-in ", StringComparison.Ordinal))
+                            body = SignInPage;
+                        else if (request.StartsWith("POST /session ", StringComparison.Ordinal))
+                        {
+                            // Closing with the form unread would reset the connection.
+                            reader.ReadBlock(new char[Math.Min(bodyLength, 4096)], 0, Math.Min(bodyLength, 4096));
+                            body = "<!doctype html><p>Fixture forms received: " +
+                                System.Threading.Interlocked.Increment(ref formsReceived) + "</p>";
+                        }
                         else if (request.StartsWith("GET /fill-kept ", StringComparison.Ordinal))
                         {
                             // Chrome may keep only a page that allows storing.

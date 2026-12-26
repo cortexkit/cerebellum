@@ -89,6 +89,11 @@ impl BrowserPlane {
             state.invocations.remove(&key);
             drop(state);
             self.journal.lock().await.invocations.remove(&key);
+            self.grants
+                .lock()
+                .await
+                .declined_sites()
+                .end_conversation(&key);
         }
         Ok(result)
     }
@@ -130,6 +135,11 @@ impl BrowserPlane {
             state.late_events.remove(key);
         }
         self.journal.lock().await.invocations.remove(key);
+        self.grants
+            .lock()
+            .await
+            .declined_sites()
+            .end_conversation(key);
         drop(lane);
         self.lanes
             .lock()
