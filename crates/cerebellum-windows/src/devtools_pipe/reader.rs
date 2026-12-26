@@ -3,6 +3,7 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{addr_of_mut, null, null_mut};
 use std::sync::Arc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NO_DATA,
@@ -181,6 +182,17 @@ impl DevToolsReadiness {
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } {
             WAIT_OBJECT_0 => Ok(false),
             result if result == WAIT_OBJECT_0 + 1 => Ok(true),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Wait for the armed read to complete, at most for `limit`.
+    pub fn wait_for(&self, limit: Duration) -> io::Result<()> {
+        // A whole millisecond at least, so that a short wait is not a busy loop.
+        let limit = limit.as_micros().div_ceil(1000).clamp(1, 60_000) as u32;
+        // SAFETY: The event is live for the duration of the call.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), limit) } {
+            WAIT_OBJECT_0 | WAIT_TIMEOUT => Ok(()),
             _ => Err(io::Error::last_os_error()),
         }
     }

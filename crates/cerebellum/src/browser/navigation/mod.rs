@@ -63,6 +63,7 @@ const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// catches a start the renderer reports late on a loaded machine without
 /// making every non-navigating click wait long.
 const CLICK_NAVIGATION_WINDOW: Duration = Duration::from_millis(100);
+/// How long a wait for Chrome goes on before it looks whether the call was stopped.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 type CommandEncoder<'a> = dyn Fn(&crate::cdp::CdpCommand) -> Result<zeroize::Zeroizing<Vec<u8>>, crate::cdp::CdpError>
     + 'a;
@@ -2328,8 +2329,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 self.read_turn(None, None, clock.now())?,
                 ReadTurn::WouldBlock
             ) {
-                let remaining = deadline.saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
+                self.wait_for_chrome(deadline, clock)?;
             }
         }
         let status = self.verification.as_ref().and_then(|load| load.status);
@@ -2696,8 +2696,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 return Ok(());
             }
             if matches!(turn, ReadTurn::WouldBlock) {
-                let remaining = deadline.saturating_duration_since(clock.now());
-                clock.sleep(cmp::min(POLL_INTERVAL, remaining));
+                self.wait_for_chrome(deadline, clock)?;
             }
         }
         tracker.poll_settlement(clock.now());
@@ -3019,10 +3018,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             match response {
                 ReadTurn::Progress(Some(response)) => break response,
                 ReadTurn::Progress(None) => {}
-                ReadTurn::WouldBlock => {
-                    let remaining = deadline.saturating_duration_since(clock.now());
-                    clock.sleep(cmp::min(POLL_INTERVAL, remaining));
-                }
+                ReadTurn::WouldBlock => self.wait_for_chrome(deadline, clock)?,
             }
         };
         if let Some(context) = &context {
@@ -3065,9 +3061,21 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(())
     }
 
+    /// Wait for Chrome's next bytes, at most until the next look for a stop or `until`.
+    fn wait_for_chrome<C: NavigationClock>(
+        &mut self,
+        until: Instant,
+        clock: &mut C,
+    ) -> Result<(), NavigationDriveError> {
+        let remaining = until.saturating_duration_since(clock.now());
+        clock
+            .wait_readable(&mut self.pipe, cmp::min(POLL_INTERVAL, remaining))
+            .map_err(|_| NavigationDriveError::ConnectorFailure)
+    }
+
     // Keep each drain turn to one read (at most READ_CHUNK_BYTES). Callers
     // recheck their absolute deadline and cancellation between these bounded
-    // turns, including under a continuous event stream, and sleep only when
+    // turns, including under a continuous event stream, and wait only when
     // the pipe reports WouldBlock, never merely because no reply matched.
     fn read_turn(
         &mut self,
@@ -4936,6 +4944,15 @@ fn optional_result_number(
 pub(crate) trait NavigationClock {
     fn now(&mut self) -> Instant;
     fn sleep(&mut self, duration: Duration);
+    /// A clock of its own time lets it pass. The system's waits on the pipe.
+    fn wait_readable<IO: CdpPipeIo>(
+        &mut self,
+        _pipe: &mut IO,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        self.sleep(limit);
+        Ok(())
+    }
 }
 
 struct SystemNavigationClock;
@@ -4947,6 +4964,14 @@ impl NavigationClock for SystemNavigationClock {
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn wait_readable<IO: CdpPipeIo>(
+        &mut self,
+        pipe: &mut IO,
+        limit: Duration,
+    ) -> std::io::Result<()> {
+        pipe.wait_readable(limit)
     }
 }
 

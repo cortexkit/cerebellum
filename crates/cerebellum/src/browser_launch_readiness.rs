@@ -273,6 +273,12 @@ pub trait CdpPipeIo {
         ))
     }
     fn read(&mut self, destination: &mut [u8]) -> io::Result<PipeRead>;
+    /// After a read that found nothing, wait until there may be something to read, at
+    /// most for `limit`. Returning early is fine: the caller reads again.
+    fn wait_readable(&mut self, limit: Duration) -> io::Result<()> {
+        std::thread::sleep(limit);
+        Ok(())
+    }
 }
 
 pub trait HandshakeClock {
@@ -468,6 +474,8 @@ where
 pub struct UnixCdpPipe {
     command: std::os::unix::net::UnixStream,
     response: std::os::unix::net::UnixStream,
+    /// A byte that `wait_readable` received, for the next read.
+    waited: Option<u8>,
     #[cfg(test)]
     write_timeout_observer: Option<std::sync::mpsc::Sender<Duration>>,
 }
@@ -482,6 +490,7 @@ impl UnixCdpPipe {
         Ok(Self {
             command,
             response,
+            waited: None,
             #[cfg(test)]
             write_timeout_observer: None,
         })
@@ -542,12 +551,51 @@ impl CdpPipeIo for UnixCdpPipe {
     }
 
     fn read(&mut self, destination: &mut [u8]) -> io::Result<PipeRead> {
+        if destination.is_empty() {
+            return Ok(PipeRead::WouldBlock);
+        }
+        if let Some(byte) = self.waited.take() {
+            destination[0] = byte;
+            // An end or a failure after this byte shows again at the next read.
+            let more = self.response.read(&mut destination[1..]).unwrap_or(0);
+            return Ok(PipeRead::Bytes(1 + more));
+        }
         match self.response.read(destination) {
             Ok(0) => Ok(PipeRead::Closed),
             Ok(bytes) => Ok(PipeRead::Bytes(bytes)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(PipeRead::WouldBlock),
             Err(error) => Err(error),
         }
+    }
+
+    fn wait_readable(&mut self, limit: Duration) -> io::Result<()> {
+        if self.waited.is_some() || limit.is_zero() {
+            return Ok(());
+        }
+        if self.response.set_read_timeout(Some(limit)).is_err() {
+            // macOS refuses the option once the other end is closed. The next read
+            // reports that end.
+            std::thread::sleep(limit);
+            return Ok(());
+        }
+        // The standard library has no wait without a read, so receive one byte.
+        let mut byte = [0];
+        self.response.set_nonblocking(false)?;
+        let received = self.response.read(&mut byte);
+        self.response.set_nonblocking(true)?;
+        match received {
+            Ok(1) => self.waited = Some(byte[0]),
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 }
 
@@ -588,6 +636,41 @@ pub(crate) mod tests {
         .expect("serialize response");
         bytes.push(0);
         bytes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wait_ends_when_chrome_answers_and_loses_no_byte() {
+        use std::os::unix::net::UnixStream;
+
+        const LIMIT: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(1);
+        let (command, _chrome_command) = UnixStream::pair().expect("command pipe");
+        let (response, mut chrome) = UnixStream::pair().expect("response pipe");
+        let mut pipe = UnixCdpPipe::new(command, response).expect("pipe");
+        let mut bytes = [0; 8];
+        assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::WouldBlock);
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            chrome.write_all(b"xyz").unwrap();
+            chrome
+        });
+        let started = Instant::now();
+        pipe.wait_readable(LIMIT).unwrap();
+        // There is something to read, so a second wait has nothing to wait for.
+        pipe.wait_readable(LIMIT).unwrap();
+        assert!(started.elapsed() < LIMIT, "the wait ran to its limit");
+        let chrome = answer.join().unwrap();
+        assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::Bytes(3));
+        assert_eq!(&bytes[..3], b"xyz");
+
+        pipe.wait_readable(SHORT).unwrap();
+        assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::WouldBlock);
+        drop(chrome);
+        for _ in 0..2 {
+            pipe.wait_readable(SHORT).unwrap();
+            assert_eq!(pipe.read(&mut bytes).unwrap(), PipeRead::Closed);
+        }
     }
 
     fn new_handshake() -> (PipeHandshake, Instant) {

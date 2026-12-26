@@ -1,5 +1,5 @@
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cerebellum_windows::{DevToolsPipeReader, DevToolsReadiness, OverlappedPipe};
 
@@ -85,6 +85,11 @@ impl CdpPipeIo for WindowsCdpPipe {
             }
         }
     }
+
+    fn wait_readable(&mut self, limit: Duration) -> io::Result<()> {
+        // The read that found nothing left one armed, which signals this event.
+        self.response.readiness().wait_for(limit)
+    }
 }
 
 #[cfg(test)]
@@ -92,7 +97,37 @@ mod tests {
     use super::*;
     use cerebellum_windows::PreparedDevToolsPipe;
     use std::io::Write;
-    use std::time::Duration;
+
+    #[test]
+    fn a_wait_ends_when_chrome_answers() {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let (command, response, _child_command, mut child_response) =
+            PreparedDevToolsPipe::new().unwrap().into_local_test_ends();
+        let mut pipe = WindowsCdpPipe::new(command, response);
+        assert!(matches!(pipe.read(&mut [0]).unwrap(), PipeRead::WouldBlock));
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            child_response.write_all(b"xy").unwrap();
+            child_response
+        });
+        let started = Instant::now();
+        pipe.wait_readable(LIMIT).unwrap();
+        assert!(started.elapsed() < LIMIT, "the wait ran to its limit");
+        let mut bytes = [0; 2];
+        assert!(matches!(pipe.read(&mut bytes).unwrap(), PipeRead::Bytes(2)));
+        assert_eq!(&bytes, b"xy");
+        // Nothing more is there, so the next wait ends at its limit.
+        assert!(matches!(
+            pipe.read(&mut bytes).unwrap(),
+            PipeRead::WouldBlock
+        ));
+        pipe.wait_readable(Duration::from_millis(1)).unwrap();
+        assert!(matches!(
+            pipe.read(&mut bytes).unwrap(),
+            PipeRead::WouldBlock
+        ));
+        drop(answer.join().unwrap());
+    }
 
     #[test]
     fn windows_cdp_reads_buffered_bytes_then_reports_closed() {
