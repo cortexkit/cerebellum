@@ -196,6 +196,10 @@ impl Participant {
         self.path.as_deref().map(released::path_beside)
     }
 
+    pub(crate) fn released_health_message(&self) -> Option<&'static str> {
+        self.released.health_message()
+    }
+
     /// Admit a tool call on a route, or refuse it because its agent was
     /// released from this computer. Keep the returned hold until the call
     /// has delivered its reply and written its private-content flags.

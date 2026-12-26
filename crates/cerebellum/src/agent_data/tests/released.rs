@@ -1105,3 +1105,30 @@ async fn an_unreadable_record_refuses_every_agents_calls() {
     assert_eq!(e["code"], "unavailable");
     assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
 }
+
+#[tokio::test(start_paused = true)]
+async fn calls_retry_an_unreadable_released_list_after_the_cooldown() {
+    let scratch = Scratch::new();
+    let door = Arc::new(FakeDoor::default());
+    let path = released_file(&scratch);
+    cerebellum_core::private_fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"unreadable").unwrap();
+    let planes = durable_planes(&scratch, &door);
+    let other = bind(&planes, 2, OTHER);
+    let moved = bind(&planes, 3, AGENT);
+    assert!(!admitted(&planes, &other));
+    let report = crate::control::health_report(&planes.health, &planes.routes, Some(&planes));
+    let subc_protocol::session::ModuleControlResponse::HealthCheck { detail, .. } = report else {
+        panic!("expected a health report");
+    };
+    assert!(detail
+        .unwrap()
+        .contains("can't read which Fonsos have moved"));
+    let repaired = json!({"v":1,"agents":{(AGENT):{"cut":CUT,"to":"computer"}}});
+    std::fs::write(&path, serde_json::to_vec(&repaired).unwrap()).unwrap();
+    assert!(!admitted(&planes, &other));
+    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    assert!(admitted(&planes, &other));
+    assert!(!admitted(&planes, &moved));
+    assert_eq!(planes.agent_data.released_health_message(), None);
+}
