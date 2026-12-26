@@ -113,6 +113,55 @@ async fn an_empty_catalog_stops_use_but_waits_a_minute_on_the_same_route_to_remo
 }
 
 #[tokio::test]
+async fn a_nonempty_catalog_restores_use_even_when_its_update_cannot_be_applied() {
+    for stale in [false, true] {
+        let home = Home::new();
+        let install = home.load();
+        install.set_host_reviewed(true);
+        let (old, pin) = selectable(ROOT, "1.0.0", "root");
+        let pins = std::slice::from_ref(&pin);
+        run(&install, &active(10, "old", pins, vec![old]), "install")
+            .await
+            .unwrap();
+        let identity = selected(&install, ROOT);
+        let mut empty = Route::new(view(11, Value::Null, vec![], &[]), vec![]);
+        // Feed both readings on the same reconciliation state, as when the
+        // catalog on the open route corrects its empty reply.
+        {
+            let mut state = install.reconcile_lock.lock().await;
+            install
+                .reconcile_once(
+                    &mut state,
+                    &mut empty,
+                    None,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            install.select(ROOT),
+            Err(SelectionError::Checking)
+        ));
+
+        let corrected = if stale {
+            active(9, "old", pins, vec![])
+        } else {
+            let (mut damaged, pin) = selectable(ROOT, "2.0.0", "root");
+            let ready = generation("next", "ready", &[pin]);
+            damaged.archive[0] ^= 1;
+            Route::new(
+                view(12, generation("old", "active", pins), vec![ready], pins),
+                vec![damaged],
+            )
+        };
+        let result = run(&install, &corrected, "corrected").await;
+        assert_eq!(result.is_ok(), stale);
+        assert_eq!(selected(&install, ROOT), identity);
+    }
+}
+
+#[tokio::test]
 async fn lost_ack_and_restart_refuse_staged_removals_and_updates_only() {
     let home = Home::new();
     let install = home.load();

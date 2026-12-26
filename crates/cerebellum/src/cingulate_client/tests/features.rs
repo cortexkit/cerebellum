@@ -194,7 +194,7 @@ async fn catalog_discovery_decodes_protocol_types_and_rechecks_absent_error_and_
 }
 
 #[test]
-fn answer_uptime_capability_does_not_change_raw_records_or_trust_parsed_only_records() {
+fn a_parsed_only_record_has_no_verified_answer_uptime() {
     let raw = json!({
         "elicitation_id":"example",
         "state":"answered",
@@ -205,16 +205,10 @@ fn answer_uptime_capability_does_not_change_raw_records_or_trust_parsed_only_rec
     assert_eq!(parsed.answered_uptime_ms(), None);
     assert_eq!(parsed.raw, raw);
 
-    for (features, expected) in [
-        (None, None),
-        (Some(CingulateFeatures::default()), None),
-        (test_answer_uptime(), Some(25)),
-    ] {
-        let received = parsed.clone().received_at(Some(26_000_000), features);
-        assert_eq!(received.answered_uptime_ms(), expected);
-        assert_eq!(received.received_uptime_ns, Some(26_000_000));
-        assert_eq!(received.raw, raw);
-    }
+    let received = parsed.received_at(Some(26_000_000));
+    assert_eq!(received.answered_uptime_ms(), Some(25));
+    assert_eq!(received.received_uptime_ns, Some(26_000_000));
+    assert_eq!(received.raw, raw);
 }
 
 async fn check_filed_cards(reported: Option<CingulateFeatures>, full: bool) {

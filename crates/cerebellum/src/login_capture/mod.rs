@@ -1371,7 +1371,7 @@ pub struct CaptureModule {
     #[cfg(test)]
     detached: std::sync::atomic::AtomicBool,
     /// Told each time the capture slot is released.
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     slot_released: Arc<tokio::sync::Notify>,
 }
 
@@ -1465,7 +1465,7 @@ struct InProgress {
 
 struct SlotHold {
     busy: Arc<Mutex<bool>>,
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "macos"))]
     released: Arc<tokio::sync::Notify>,
 }
 
@@ -1475,6 +1475,9 @@ impl Drop for SlotHold {
             .busy
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        #[cfg(any(test, target_os = "macos"))]
+        self.released.notify_waiters();
+        // Capture tests can also look for a release that already happened.
         #[cfg(test)]
         self.released.notify_one();
     }
@@ -1495,7 +1498,7 @@ impl CaptureModule {
             journal_finalization: Mutex::new(None),
             #[cfg(test)]
             detached: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, target_os = "macos"))]
             slot_released: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -1543,6 +1546,25 @@ impl CaptureModule {
     )]
     pub(crate) async fn slot_released(&self) {
         self.slot_released.notified().await;
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn in_progress(&self) -> bool {
+        *self
+            .in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(any(test, target_os = "macos"))]
+    pub(crate) fn capture_ended(&self) -> tokio::sync::futures::Notified<'_> {
+        self.slot_released.notified()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_slot_for_test(&self) -> impl FnOnce() + use<> {
+        let slot = self.try_begin().expect("capture slot should be free");
+        move || drop(slot)
     }
 
     /// Publish what the checked cleanup reads about leftover capture
@@ -1632,7 +1654,7 @@ impl CaptureModule {
         Some(InProgress {
             _hold: Arc::new(SlotHold {
                 busy: Arc::clone(&self.in_progress),
-                #[cfg(test)]
+                #[cfg(any(test, target_os = "macos"))]
                 released: Arc::clone(&self.slot_released),
             }),
         })

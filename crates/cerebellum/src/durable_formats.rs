@@ -41,6 +41,7 @@ pub fn readable_formats() -> Vec<DurableFormat> {
         // would do wrong without the second one, the version of the email rules stops.
         crate::deleted_fonso::ENDED_FORMAT,
         crate::fleet_permissions::FORMAT,
+        // It raises no floor: an older build finds the removal in the queue itself.
         crate::grant_revokes::UNREAD_FORMAT,
         crate::mail_leftovers::FORMAT,
         crate::mail_replies::FORMAT,

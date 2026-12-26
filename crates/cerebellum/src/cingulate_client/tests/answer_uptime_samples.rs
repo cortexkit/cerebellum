@@ -75,15 +75,15 @@ fn result(name: &str) -> Value {
 
 /// A single-record reply read as `DeskSession::record` reads every get,
 /// await and withdraw reply.
-fn read_record(name: &str, features: Option<CingulateFeatures>) -> Record {
+fn read_record(name: &str) -> Record {
     Record::parse(result(name))
         .unwrap_or_else(|| panic!("{name}: not a record"))
-        .received_at(Some(ARRIVAL_NS), features)
+        .received_at(Some(ARRIVAL_NS))
 }
 
 /// An answers-feed page read as `DeskSession::drain_answers_with_ability`
 /// reads one: every record gets the page's single arrival reading.
-fn read_page(name: &str, features: Option<CingulateFeatures>) -> Vec<Record> {
+fn read_page(name: &str) -> Vec<Record> {
     let raw = result(name);
     let page = AnswersPage::parse(&raw).unwrap_or_else(|| panic!("{name}: not a page"));
     assert_eq!(
@@ -93,7 +93,7 @@ fn read_page(name: &str, features: Option<CingulateFeatures>) -> Vec<Record> {
     );
     page.records
         .into_iter()
-        .map(|record| record.received_at(Some(ARRIVAL_NS), features))
+        .map(|record| record.received_at(Some(ARRIVAL_NS)))
         .collect()
 }
 
@@ -226,17 +226,14 @@ fn requester_samples() -> Vec<(String, Body, Vec<Want>)> {
 }
 
 /// Read every requester reply under `features`, check each record against
-/// its expectation (uptime only when `uptime_on`), and return the records by
+/// its expectation, and return the records by
 /// file. Single records are also read by a real desk session, which must agree.
-async fn read_requester_samples(
-    features: Option<CingulateFeatures>,
-    uptime_on: bool,
-) -> Vec<(String, Vec<Record>)> {
+async fn read_requester_samples(features: Option<CingulateFeatures>) -> Vec<(String, Vec<Record>)> {
     let mut read = Vec::new();
     for (name, body, wants) in requester_samples() {
         let records = match body {
             Body::Single(method) => {
-                let record = read_record(&name, features);
+                let record = read_record(&name);
                 let desk = desk_read(&name, method, features).await;
                 assert_eq!(desk.raw, record.raw, "{name}");
                 assert_eq!(desk.state, record.state, "{name}");
@@ -248,7 +245,7 @@ async fn read_requester_samples(
                 );
                 vec![record]
             }
-            Body::Page => read_page(&name, features),
+            Body::Page => read_page(&name),
         };
         assert_eq!(records.len(), wants.len(), "{name}");
         for (record, want) in records.iter().zip(&wants) {
@@ -268,7 +265,7 @@ async fn read_requester_samples(
             );
             assert_eq!(
                 record.answered_uptime_ms(),
-                want.uptime.filter(|_| uptime_on),
+                want.uptime,
                 "{name} {}",
                 want.id
             );
@@ -281,18 +278,22 @@ async fn read_requester_samples(
 
 #[tokio::test]
 async fn an_advertising_route_reads_each_devices_answer_uptime_from_every_requester_reply() {
-    read_requester_samples(test_answer_uptime(), true).await;
+    read_requester_samples(test_answer_uptime()).await;
 }
 
 #[tokio::test]
-async fn without_the_capability_no_uptime_is_read_and_records_are_otherwise_identical() {
-    let present = read_requester_samples(test_answer_uptime(), true).await;
+async fn routes_with_or_without_the_capability_read_the_same_records() {
+    let present = read_requester_samples(test_answer_uptime()).await;
     for features in [None, Some(CingulateFeatures::default())] {
-        let absent = read_requester_samples(features, false).await;
+        let absent = read_requester_samples(features).await;
         assert_eq!(absent.len(), present.len());
         for ((name, without), (_, with)) in absent.iter().zip(&present) {
             for (without, with) in without.iter().zip(with) {
-                assert_eq!(without.answered_uptime_ms(), None, "{name} {features:?}");
+                assert_eq!(
+                    without.answered_uptime_ms(),
+                    with.answered_uptime_ms(),
+                    "{name} {features:?}"
+                );
                 assert_eq!(without.elicitation_id, with.elicitation_id, "{name}");
                 assert_eq!(without.state, with.state, "{name}");
                 assert_eq!(
@@ -365,7 +366,7 @@ fn operator_replies_carry_no_answer_uptime_in_either_spelling() {
 }
 
 #[test]
-fn a_catalog_entry_providing_exactly_answer_uptime_turns_the_reader_on() {
+fn a_catalog_entry_advertises_answer_uptime() {
     use subc_control::{CatalogEntry, ClientControlResponse};
     use subc_protocol::manifest::CapabilityDeclarations;
     let entry = CatalogEntry::new("cingulate", vec![], vec![]).with_capabilities(Some(
@@ -384,11 +385,11 @@ fn a_catalog_entry_providing_exactly_answer_uptime_turns_the_reader_on() {
     let features = from_catalog(&body);
     assert_eq!(features, test_answer_uptime());
     assert_eq!(
-        read_record("phone-requester-get-reply.json", features).answered_uptime_ms(),
+        read_record("phone-requester-get-reply.json").answered_uptime_ms(),
         Some(123)
     );
     assert_eq!(
-        read_page("core-outcomes-reply.json", features)
+        read_page("core-outcomes-reply.json")
             .iter()
             .map(Record::answered_uptime_ms)
             .collect::<Vec<_>>(),

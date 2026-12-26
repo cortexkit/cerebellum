@@ -58,6 +58,7 @@ struct Step {
     unfinished: bool,
     /// Where in the text it begins, in bytes.
     from: usize,
+    batched: bool,
 }
 
 /// What is sent after one look at the field, while the app is in front once.
@@ -96,6 +97,7 @@ pub(super) struct Sequence {
     pub(super) confirmed: usize,
     pub(super) unverified: usize,
     pub(super) uncertain: Option<usize>,
+    pub(super) batched: bool,
 }
 
 pub(super) fn failure(reason: &'static str) -> SequencePostFailure {
@@ -127,8 +129,8 @@ fn text_pieces(
     keyboard: Keyboard,
     paced: bool,
     keys: &impl LayoutKeys,
-) -> Result<Vec<Piece>, &'static str> {
-    Ok(split_text(text, from, keyboard, keys)?
+) -> Vec<Piece> {
+    split_text(text, from, keyboard, keys)
         .into_iter()
         .map(|piece| {
             let steps = if paced {
@@ -141,13 +143,14 @@ fn text_pieces(
                 units: step.units,
                 unfinished: step.unfinished,
                 from: step.from,
+                batched: step.batched,
             });
             Piece {
                 steps: steps.collect(),
                 newline: piece.newline,
             }
         })
-        .collect())
+        .collect()
 }
 
 fn key_code(key: SyntheticKey) -> Option<(u16, bool)> {
@@ -312,6 +315,7 @@ fn one_step(events: Vec<RawInputPost>) -> Piece {
             units: 0,
             unfinished: false,
             from: 0,
+            batched: false,
         }],
         newline: false,
     }
@@ -579,6 +583,7 @@ impl Plan {
             confirmed: 0,
             unverified: 0,
             uncertain: None,
+            batched: false,
         }
     }
 }
@@ -1067,8 +1072,7 @@ impl Sequence {
             if self.focus.caret.is_some() != focus.caret.is_some() {
                 return Err(failure("caret_unavailable"));
             }
-            self.cut_for(desk.keyboard(), index, focus.caret.is_some(), desk)
-                .map_err(failure)?;
+            self.cut_for(desk.keyboard(), index, focus.caret.is_some(), desk);
             if self.pieces.len() > 1 && focus.caret.is_none() {
                 return Err(failure("caret_unavailable"));
             }
@@ -1094,22 +1098,16 @@ impl Sequence {
 
     /// Cut what is left of the text, from piece `index` on, into pieces for this
     /// keyboard. Nothing changes if it is the one that they were cut for.
-    fn cut_for(
-        &mut self,
-        keyboard: Keyboard,
-        index: usize,
-        paced: bool,
-        keys: &impl LayoutKeys,
-    ) -> Result<(), &'static str> {
+    fn cut_for(&mut self, keyboard: Keyboard, index: usize, paced: bool, keys: &impl LayoutKeys) {
         if self.keyboard == Some(keyboard) {
-            return Ok(());
+            return;
         }
         let from = self
             .pieces
             .get(index)
             .and_then(|piece| piece.steps.first())
             .map_or(0, |step| step.from);
-        self.cut_rest(keyboard, index, from, paced, keys)
+        self.cut_rest(keyboard, index, from, paced, keys);
     }
 
     /// Put the text from byte `from` on into pieces that follow the first
@@ -1121,11 +1119,11 @@ impl Sequence {
         from: usize,
         paced: bool,
         keys: &impl LayoutKeys,
-    ) -> Result<(), &'static str> {
+    ) {
         let Some(text) = self.text.as_deref() else {
-            return Ok(());
+            return;
         };
-        let rest = text_pieces(text, from, keyboard, paced, keys)?;
+        let rest = text_pieces(text, from, keyboard, paced, keys);
         cerebellum_windows::desk_note!(
             "input_pieces.cut",
             "kept={kept} further={} {keyboard:x?}",
@@ -1134,7 +1132,6 @@ impl Sequence {
         self.pieces.truncate(kept);
         self.pieces.extend(rest);
         self.keyboard = Some(keyboard);
-        Ok(())
     }
 
     fn send(
@@ -1192,6 +1189,7 @@ impl Sequence {
         };
         let mut part_wait = PART_WAIT;
         let mut longest = Duration::ZERO;
+        let mut batched = false;
         for (number, step) in steps.iter().enumerate() {
             let began = Instant::now();
             if number != 0 {
@@ -1201,7 +1199,7 @@ impl Sequence {
                     let Some(keyboard) = self.keyboard.filter(|_| shown) else {
                         return Err("piece_uncertain");
                     };
-                    self.cut_rest(keyboard, index + 1, step.from, true, desk)?;
+                    self.cut_rest(keyboard, index + 1, step.from, true, desk);
                     self.pieces[index].steps.truncate(number);
                     self.pieces[index].newline = false;
                     break;
@@ -1209,6 +1207,8 @@ impl Sequence {
             }
             let batch = send_batch(index, &step.events, desk);
             sent(&batch);
+            batched |= step.batched && batch.payload != 0;
+            self.batched |= batched;
             // The person comes first. Their input also keeps our hook from
             // seeing all of our own events, and then the reply has to name the
             // person as the reason, not the hook.
@@ -1239,9 +1239,14 @@ impl Sequence {
         }
         if start.is_none() {
             self.watch_field(desk, false, |_| Some(()))?;
-            self.unverified += 1;
         } else {
             self.confirmed_caret = caret;
+        }
+        // A batch can advance the caret by the right amount and still have
+        // entered the wrong characters.
+        if start.is_none() || batched {
+            self.unverified += 1;
+        } else {
             self.confirmed += 1;
         }
         Ok(())

@@ -33,11 +33,13 @@ impl Planes {
 #[cfg(any(test, target_os = "macos"))]
 impl Planes {
     /// Whether a Fonso would lose something: an open agent browser, a tab of the
-    /// person's Chrome, a card that waits for an answer, or a running call. Up to
-    /// `own_calls` running calls don't count, because they are the caller's own.
+    /// person's Chrome, a login capture, a card that waits for an answer, or a
+    /// running call. Up to `own_calls` running calls don't count, because they
+    /// are the caller's own.
     pub(crate) fn work_is_open(&self, own_calls: usize) -> bool {
         self.sessions.any_open()
             || self.user_browser.target().any_claim()
+            || self.capture.in_progress()
             || self.consent.any_waiting()
             || self.cancellations.running() > own_calls
             || self.health.detached_workers() > 0
@@ -51,12 +53,14 @@ impl Planes {
         let tab = self.user_browser.target().claims_ended().notified();
         let card = self.consent.changed().notified();
         let call = self.cancellations.1.notified();
+        let capture = self.capture.capture_ended();
         async move {
             tokio::select! {
                 () = browser => {}
                 () = tab => {}
                 () = card => {}
                 () = call => {}
+                () = capture => {}
             }
         }
     }

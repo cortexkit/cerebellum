@@ -183,6 +183,14 @@ pub struct ActionOutcome {
 pub(crate) const NOT_CONNECTED_REMEDY: &str = "The Alfonso extension in Chrome isn't connected, so the person's tabs can't be reached. Ask the person to check that Chrome is open and that the Alfonso extension is turned on in chrome://extensions. Then call status.";
 const LISTENER_STARTING_REMEDY: &str =
     "The connection for the Alfonso extension isn't ready yet. Try again in a minute.";
+const LISTENER_UNSUPPORTED_REMEDY: &str =
+    "This version of Linux is too old for Browser and Computer Use to connect to the Alfonso extension in Chrome.";
+
+enum ListenerState {
+    Idle,
+    Starting(tokio::time::Instant),
+    Unsupported,
+}
 
 impl ActionOutcome {
     fn finish(&mut self, terminal: Terminal, reason: Option<Reason>) {
@@ -456,7 +464,7 @@ struct Inner {
     lane: tokio::sync::Mutex<()>,
     target: crate::user_browser::UserBrowser,
     gauges: &'static ConnectionGauges,
-    listener_starting: Mutex<Option<tokio::time::Instant>>,
+    listener_state: Mutex<ListenerState>,
 }
 
 #[derive(Clone)]
@@ -620,22 +628,25 @@ impl UserBrowserBridge {
             lane: tokio::sync::Mutex::new(()),
             target: crate::user_browser::UserBrowser::new(grants),
             gauges,
-            listener_starting: Mutex::new(None),
+            listener_state: Mutex::new(ListenerState::Idle),
         }))
     }
 
     pub(crate) fn not_connected_remedy(&self) -> &'static str {
-        if self.0.listener_starting.lock().unwrap().is_some() {
-            LISTENER_STARTING_REMEDY
-        } else {
-            NOT_CONNECTED_REMEDY
+        match *self.0.listener_state.lock().unwrap() {
+            ListenerState::Starting(_) => LISTENER_STARTING_REMEDY,
+            ListenerState::Unsupported if cfg!(target_os = "linux") => LISTENER_UNSUPPORTED_REMEDY,
+            _ => NOT_CONNECTED_REMEDY,
         }
     }
 
     pub(crate) fn listener_health_message(&self) -> Option<&'static str> {
-        self.0.listener_starting.lock().unwrap().filter(|since| since.elapsed() >= Duration::from_secs(3 * 60)).map(|_| {
-            "The connection for the Alfonso extension in Chrome hasn't started. Browser and Computer Use will keep trying."
-        })
+        match *self.0.listener_state.lock().unwrap() {
+            ListenerState::Starting(since) if since.elapsed() >= Duration::from_secs(3 * 60) => Some(
+                "The connection for the Alfonso extension in Chrome hasn't started. Browser and Computer Use will keep trying.",
+            ),
+            _ => None,
+        }
     }
 
     pub(crate) fn target(&self) -> &crate::user_browser::UserBrowser {

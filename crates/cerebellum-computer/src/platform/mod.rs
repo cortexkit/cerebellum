@@ -2362,6 +2362,7 @@ pub struct WindowsInputProgress {
     pub confirmed: usize,
     pub unverified: usize,
     pub uncertain: Option<usize>,
+    pub batched: bool,
     pub person_input_swallowed: bool,
 }
 

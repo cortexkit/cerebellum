@@ -784,6 +784,7 @@ fn input_progress(
     WindowsInputProgress {
         confirmed: sent.map_or(0, |sequence| sequence.confirmed),
         unverified: sent.map_or(0, |sequence| sequence.unverified),
+        batched: sent.is_some_and(|sequence| sequence.batched),
         uncertain: sent.and_then(|sequence| sequence.uncertain),
         // What the hooks saw of the person they kept from the app, also when
         // they may have missed something else.

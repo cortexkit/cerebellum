@@ -1051,23 +1051,21 @@ async fn service_restart_cannot_recover_temporary_answers_even_at_minute_one() {
 }
 
 #[tokio::test]
-async fn timed_answer_from_route_without_answer_uptime_grants_nothing() {
+async fn timed_answer_uses_the_record_even_when_the_route_did_not_advertise_uptime() {
     let time = Time::new();
     let mut rig = Rig::fresh(BrowserTarget::UserBrowser, ORIGIN, &time).await;
     let Driver::Chrome { fixture, .. } = &rig.driver else {
         unreachable!()
     };
-    // The reply still carries a clock reading, but the route does not vouch for it.
+    // The reply still carries a clock reading.
     fixture.site.features.lock().unwrap().answer_uptime = false;
 
     let reply = rig
         .call(navigate(ORIGIN, Severity::new(1, false, false)), Some(SITE))
         .await;
-    assert_eq!(reply["outcome"], "refused", "{reply}");
-    assert_eq!(reply["reason"], "grant_not_recorded", "{reply}");
-    assert_eq!(reply["input_dispatched"], false, "{reply}");
-    assert!(rig.rows().is_empty());
-    assert_eq!(rig.navigations(), 0);
+    assert_ok(&reply);
+    assert_eq!(rig.rows().len(), 1);
+    assert_eq!(rig.navigations(), 1);
 }
 
 #[tokio::test]

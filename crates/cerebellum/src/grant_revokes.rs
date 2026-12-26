@@ -164,8 +164,22 @@ impl FirstDrain {
         self.marks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn check_queue(&self) -> bool {
-        self.draining() || self.marks().could_clear_after_reading()
+    fn check_queue(&self, now: u64) -> bool {
+        self.draining()
+            || self
+                .marks()
+                .time_until_check(now)
+                .is_some_and(|wait| wait.is_zero())
+    }
+
+    async fn wait_until_mark_check(&self, now: u64) {
+        let delay = self.marks().time_until_check(now);
+        if let Some(delay) = delay {
+            // Recheck the wall clock in case it changed while the reader waited.
+            tokio::time::sleep(delay.min(Duration::from_secs(60 * 60))).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn remove_mark(&self, id: &str) -> BusResult<()> {
@@ -185,9 +199,9 @@ impl FirstDrain {
         Ok(())
     }
 
-    fn finish_reading(&self) -> BusResult<bool> {
+    fn finish_reading(&self, now: u64) -> BusResult<bool> {
         let mut marks = self.marks();
-        marks.clear_after_reading().map_err(|_| ())?;
+        marks.clear_after_reading(now).map_err(|_| ())?;
         if marks.blocking() {
             return Ok(false);
         }
@@ -261,7 +275,7 @@ impl FirstDrain {
         })
     }
 
-    fn unapplied(&self, id: Option<String>) -> BusResult<()> {
+    fn unapplied(&self, id: Option<String>, now: u64) -> BusResult<()> {
         self.state.send_if_modified(|state| {
             let since = match *state {
                 DrainState::Unapplied(_) => return false,
@@ -271,7 +285,7 @@ impl FirstDrain {
             *state = DrainState::Unapplied(since);
             true
         });
-        self.marks().note(id).map_err(|_| ())
+        self.marks().note(id, now).map_err(|_| ())
     }
 }
 
@@ -469,7 +483,7 @@ async fn read_one(
     let handoffs = &planes.management.email_rules.handoffs;
     // An empty server count is stronger than a local read timeout: a revoke
     // awaiting redelivery is still outstanding even when none arrives now.
-    let empty = if store.revoke_drain.check_queue() {
+    let empty = if store.revoke_drain.check_queue(store.now_ms()) {
         let empty = bounded(reader.empty()).await?;
         store.revoke_drain.queue_unavailable.store(false, Relaxed);
         empty
@@ -485,7 +499,7 @@ async fn read_one(
             .map_err(|_| ReadError::Application)?;
         if store
             .revoke_drain
-            .finish_reading()
+            .finish_reading(store.now_ms())
             .map_err(|_| ReadError::Application)?
         {
             gauges.drained.fetch_add(1, Relaxed);
@@ -509,7 +523,8 @@ async fn read_one(
         gauges.confirmed.fetch_add(1, Relaxed);
         return Ok(());
     }
-    let delivery = if store.revoke_drain.check_queue() {
+    let now = store.now_ms();
+    let delivery = if store.revoke_drain.check_queue(now) {
         // EventReader::next waits across empty pulls. Poll the server counts
         // again if the last acknowledgement has settled but no event follows it.
         let Ok(delivery) = tokio::time::timeout(STARTUP_READ_WINDOW, reader.next()).await else {
@@ -520,6 +535,7 @@ async fn read_one(
         tokio::select! {
             delivery = reader.next() => delivery?,
             () = store.removal_carried_out() => return Ok(()),
+            () = store.revoke_drain.wait_until_mark_check(now) => return Ok(()),
         }
     };
     let Some(event) = delivery.revoke() else {
@@ -528,7 +544,7 @@ async fn read_one(
         let can_redeliver = unread_id.is_some();
         store
             .revoke_drain
-            .unapplied(unread_id)
+            .unapplied(unread_id, store.now_ms())
             .map_err(|_| ReadError::Application)?;
         // A malformed delivery cannot identify which agent lost access. Leave it
         // to be delivered again while any covered send is still outstanding.

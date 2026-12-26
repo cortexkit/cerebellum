@@ -277,7 +277,7 @@ async fn email_rules_revoke_is_not_confirmed_or_acked_until_the_store_is_readabl
         .pop()
         .unwrap();
     let drain = &planes.management.agent_grants().revoke_drain;
-    drain.unapplied(None).unwrap();
+    drain.unapplied(None, 0).unwrap();
     let device_reads = std::cell::Cell::new(0);
     let to = ["Reader@example.org".into()];
     let evaluation = planes
@@ -1001,7 +1001,7 @@ async fn a_long_startup_drain_names_each_reason_earlier_approvals_cannot_count()
     drain.queue_unavailable.store(false, Relaxed);
     drain.unfinished("failed-removal", Why::NotSaved);
     assert_eq!(said(), Some(Sentence::RemovalNotSaved));
-    drain.unapplied(None).unwrap();
+    drain.unapplied(None, 0).unwrap();
     assert_eq!(said(), Some(Sentence::RemovalNewer));
 }
 

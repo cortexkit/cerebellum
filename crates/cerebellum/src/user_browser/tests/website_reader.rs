@@ -1226,10 +1226,9 @@ async fn both_classifying_holders_can_use_the_same_answer_but_the_live_drain_can
         let card = desk.raised(ID).unwrap();
         clock.advance_ms(1);
         let answer = answer_accepted(&store, ID, SITE, Some(T + 3));
-        let record = Record::parse(answer.clone()).unwrap().received_at(
-            store.arrival_uptime_ns(),
-            crate::cingulate_client::features::test_answer_uptime(),
-        );
+        let record = Record::parse(answer.clone())
+            .unwrap()
+            .received_at(store.arrival_uptime_ns());
         // Background answer processing must defer to the two waiting calls.
         // The old permission remains live until a waiting call applies the answer.
         assert!(SiteCardEffects {
@@ -1590,10 +1589,7 @@ async fn restarting_after_publishing_a_timed_successor_before_watcher_rearm_leav
             clock.advance_ms(1);
             let record = Record::parse(answer_accepted(&store, ID, SITE, Some(T + 3)))
                 .unwrap()
-                .received_at(
-                    store.arrival_uptime_ns(),
-                    crate::cingulate_client::features::test_answer_uptime(),
-                );
+                .received_at(store.arrival_uptime_ns());
             assert!(desk.settle_website(&card, &record, &store, false).unwrap());
             assert!(read.is_live(), "the desk published a working handoff");
             assert!(!selected.is_live(), "the timed predecessor was replaced");

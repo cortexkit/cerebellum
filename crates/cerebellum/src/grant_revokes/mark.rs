@@ -1,13 +1,15 @@
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
-use cerebellum_core::format_floor::{DurableFormat, FormatFloor};
+use cerebellum_core::format_floor::DurableFormat;
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "grant-revokes-unread.json";
 pub(crate) const FORMAT: DurableFormat = DurableFormat::new("grant-revokes-unread", 1);
 const MAX_MARKS: usize = 64;
 const MAX_ID_BYTES: usize = 128;
+const MAX_AGE_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -38,13 +40,22 @@ impl Build {
     }
 }
 
-/// A removal the previous reader could not interpret. An absent identifier
-/// cannot be matched to a later delivery; only a different reader can clear it.
+/// A removal the reader could not interpret. An absent identifier cannot be
+/// matched to a later delivery, but the mark can still expire.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Unread {
     build: Build,
     revoke_id: Option<String>,
+    marked_at_ms: u64,
+}
+
+impl Unread {
+    fn time_until_expiry(&self, now: u64) -> Duration {
+        // A clock set back by days must not keep the mark for years. Expiry
+        // still needs confirmation that the server has no removal waiting.
+        Duration::from_millis(MAX_AGE_MS.saturating_sub(now.abs_diff(self.marked_at_ms)))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,7 +68,7 @@ struct File {
 pub(super) struct Marks {
     path: Option<PathBuf>,
     build: Build,
-    /// `None` means the file could not be read and must not be overwritten.
+    /// `None` means the old file could neither be read nor safely set aside.
     unread: Option<Vec<Unread>>,
     dirty: bool,
 }
@@ -76,7 +87,7 @@ impl Default for Marks {
 impl Marks {
     pub(super) fn production() -> Self {
         match cerebellum_core::journal::journal_data_path(FILE) {
-            Ok(path) => Self::open(path, Build::current()),
+            Ok(path) => Self::open(path, Build::current(), crate::wall_clock_ms()),
             Err(_) => Self {
                 unread: None,
                 ..Self::default()
@@ -84,7 +95,7 @@ impl Marks {
         }
     }
 
-    fn open(path: PathBuf, build: Build) -> Self {
+    fn open(path: PathBuf, build: Build, now: u64) -> Self {
         let unread = match crate::permission_files::read(&path) {
             Ok(bytes) => serde_json::from_slice::<File>(&bytes)
                 .ok()
@@ -101,12 +112,35 @@ impl Marks {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
             Err(_) => None,
         };
-        Self {
+        let mut marks = Self {
             path: Some(path),
             build,
             unread,
             dirty: false,
+        };
+        if marks.unread.is_none() {
+            marks.recover_unreadable(now);
         }
+        marks
+    }
+
+    fn recover_unreadable(&mut self, now: u64) {
+        let path = self.path.as_ref().expect("opened mark file");
+        // Keep the unreadable file before replacing it, so a stopped process
+        // never leaves a gap with no mark on disk.
+        let mut nonce = [0; 16];
+        if crate::permission_files::check(path).is_err()
+            || getrandom::getrandom(&mut nonce).is_err()
+            || std::fs::hard_link(
+                path,
+                path.with_extension(format!("{:032x}.unreadable", u128::from_be_bytes(nonce))),
+            )
+            .is_err()
+        {
+            return;
+        }
+        self.unread = Some(Vec::new());
+        let _ = self.note(None, now);
     }
 
     #[cfg(all(test, unix))]
@@ -117,6 +151,7 @@ impl Marks {
                 revision: revision.to_owned(),
                 ..Build::current()
             },
+            crate::wall_clock_ms(),
         )
     }
 
@@ -124,13 +159,21 @@ impl Marks {
         self.dirty || self.unread.as_ref().is_none_or(|unread| !unread.is_empty())
     }
 
-    pub(super) fn could_clear_after_reading(&self) -> bool {
+    pub(super) fn time_until_check(&self, now: u64) -> Option<Duration> {
         self.unread
-            .as_ref()
-            .is_some_and(|unread| unread.iter().any(|mark| self.build.can_retry(&mark.build)))
+            .as_ref()?
+            .iter()
+            .map(|mark| {
+                if self.build.can_retry(&mark.build) {
+                    Duration::ZERO
+                } else {
+                    mark.time_until_expiry(now)
+                }
+            })
+            .min()
     }
 
-    pub(super) fn note(&mut self, id: Option<String>) -> io::Result<()> {
+    pub(super) fn note(&mut self, id: Option<String>, now: u64) -> io::Result<()> {
         let Some(mut unread) = self.unread.clone() else {
             return Err(io::Error::other(
                 "the mark for unread removals cannot be read",
@@ -139,17 +182,24 @@ impl Marks {
         let mut mark = Unread {
             build: self.build.clone(),
             revoke_id: id.filter(|id| valid_id(id)),
+            marked_at_ms: now,
         };
-        if unread.contains(&mark)
-            || unread
-                .iter()
-                .any(|known| known.build == self.build && known.revoke_id.is_none())
+        let known_here = |known: &Unread| known.build == self.build;
+        if mark.revoke_id.is_some()
+            && unread.iter().any(|known| {
+                known_here(known)
+                    && (known.revoke_id == mark.revoke_id || known.revoke_id.is_none())
+            })
         {
             return if self.dirty {
                 self.save(unread)
             } else {
                 Ok(())
             };
+        }
+        if mark.revoke_id.is_none() {
+            // An unidentifiable delivery could be new, not a repeat.
+            unread.retain(|known| !known_here(known) || known.revoke_id.is_some());
         }
         if unread.len() >= MAX_MARKS {
             // A bounded file still remembers that this build did not understand
@@ -175,9 +225,10 @@ impl Marks {
         self.clear(|_, mark| mark.revoke_id.as_deref() == Some(id))
     }
 
-    pub(super) fn clear_after_reading(&mut self) -> io::Result<()> {
-        // A different build also clears marks for removals that expired in the queue.
-        self.clear(|build, mark| build.can_retry(&mark.build))
+    pub(super) fn clear_after_reading(&mut self, now: u64) -> io::Result<()> {
+        self.clear(|build, mark| {
+            build.can_retry(&mark.build) || mark.time_until_expiry(now).is_zero()
+        })
     }
 
     fn clear(&mut self, remove: impl Fn(&Build, &Unread) -> bool) -> io::Result<()> {
@@ -206,9 +257,6 @@ impl Marks {
                     cerebellum_core::private_fs::sync_directory(directory)?;
                 }
             } else {
-                FormatFloor::governing(path)
-                    .raise(FORMAT)
-                    .map_err(io::Error::other)?;
                 let bytes = serde_json::to_vec(&File {
                     version: FORMAT.version,
                     unread: unread.clone(),
@@ -237,6 +285,8 @@ mod tests {
     use super::*;
     use crate::grant_revokes::FirstDrain;
 
+    const NOW: u64 = 10 * MAX_AGE_MS;
+
     fn build(revision: &str) -> Build {
         Build {
             version: [0, 1, 0],
@@ -249,24 +299,24 @@ mod tests {
         let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-unread-removal");
         let path = scratch.join(FILE);
         let current = build("original");
-        let first = FirstDrain::with_marks(Marks::open(path.clone(), current.clone()));
-        first.unapplied(Some("removal-one".into())).unwrap();
-        first.unapplied(Some("removal-two".into())).unwrap();
+        let first = FirstDrain::with_marks(Marks::open(path.clone(), current.clone(), NOW));
+        first.unapplied(Some("removal-one".into()), NOW).unwrap();
+        first.unapplied(Some("removal-two".into()), NOW).unwrap();
         drop(first);
 
-        let restarted = FirstDrain::with_marks(Marks::open(path.clone(), current));
+        let restarted = FirstDrain::with_marks(Marks::open(path.clone(), current, NOW));
         assert!(!restarted.ready());
-        assert!(!restarted.finish_reading().unwrap());
+        assert!(!restarted.finish_reading(NOW).unwrap());
         restarted.remove_mark("different-removal").unwrap();
         restarted.remove_mark("removal-one").unwrap();
-        assert!(!restarted.finish_reading().unwrap());
+        assert!(!restarted.finish_reading(NOW).unwrap());
         assert!(path.exists());
         restarted.remove_mark("removal-two").unwrap();
         assert!(
             !restarted.ready(),
             "other deliveries could still be waiting"
         );
-        assert!(restarted.finish_reading().unwrap());
+        assert!(restarted.finish_reading(NOW).unwrap());
         assert!(restarted.ready());
         assert!(!path.exists());
     }
@@ -275,28 +325,52 @@ mod tests {
     fn a_different_build_at_the_same_version_clears_the_mark_after_reading_the_queue() {
         let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-unread-upgrade");
         let path = scratch.join(FILE);
-        let first = FirstDrain::with_marks(Marks::open(path.clone(), build("original")));
-        first.unapplied(None).unwrap();
+        let first = FirstDrain::with_marks(Marks::open(path.clone(), build("original"), NOW));
+        first.unapplied(None, NOW).unwrap();
         drop(first);
 
-        let upgraded = FirstDrain::with_marks(Marks::open(path.clone(), build("next")));
+        let upgraded = FirstDrain::with_marks(Marks::open(path.clone(), build("next"), NOW));
         assert!(!upgraded.ready());
-        assert!(upgraded.check_queue());
-        assert!(upgraded.finish_reading().unwrap());
+        assert!(upgraded.check_queue(NOW));
+        assert!(upgraded.finish_reading(NOW).unwrap());
         assert!(upgraded.ready());
         assert!(!path.exists());
     }
 
     #[test]
-    fn an_unreadable_mark_is_neither_ignored_nor_overwritten() {
+    fn an_unreadable_mark_is_preserved_and_starts_a_new_eight_day_wait() {
         let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-unread-mark");
         let path = scratch.join(FILE);
         let bytes = b"{\"version\":99,\"unread\":[]}";
         std::fs::write(&path, bytes).unwrap();
-        let drain = FirstDrain::with_marks(Marks::open(path.clone(), build("current")));
+        let drain = FirstDrain::with_marks(Marks::open(path.clone(), build("current"), NOW));
         assert!(!drain.ready());
-        assert!(!drain.finish_reading().unwrap());
-        assert!(drain.unapplied(None).is_err());
-        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(!drain.finish_reading(NOW + MAX_AGE_MS - 1).unwrap());
+        assert!(drain.finish_reading(NOW + MAX_AGE_MS).unwrap());
+        assert!(!path.exists());
+        let backups: Vec<_> = std::fs::read_dir(scratch.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read(&backups[0]).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_mark_expires_in_the_same_build_only_after_the_queue_check() {
+        for expire_at in [NOW + MAX_AGE_MS, NOW - MAX_AGE_MS] {
+            let scratch = cortexkit_test_support::ScratchDir::new("cerebellum-unread-expiry");
+            let path = scratch.join(FILE);
+            let mut first = Marks::open(path.clone(), build("current"), NOW);
+            first.note(Some("removal".into()), NOW).unwrap();
+            first.note(Some("removal".into()), NOW + 1000).unwrap();
+            let drain = FirstDrain::with_marks(Marks::open(path.clone(), build("current"), NOW));
+            assert!(!drain.check_queue(NOW + MAX_AGE_MS - 1));
+            assert!(drain.check_queue(expire_at));
+            assert!(!drain.ready());
+            assert!(drain.finish_reading(expire_at).unwrap());
+            assert!(drain.ready());
+            assert!(!path.exists());
+        }
     }
 }

@@ -34,9 +34,9 @@ fn accepted(id: &str, choice: BrowserGrantChoice, stamp: u64, accepted: u64) -> 
 }
 
 #[tokio::test]
-async fn profile_direct_answer_uptime_capability_controls_timed_grants_only() {
+async fn profile_direct_answers_use_the_elapsed_time_the_record_carries() {
     for (choice, capability, granted) in [
-        (SiteThirtyMinutes, false, false),
+        (SiteThirtyMinutes, false, true),
         (SiteThirtyMinutes, true, true),
         (OriginAlways, false, true),
     ] {
@@ -64,10 +64,10 @@ async fn profile_direct_answer_uptime_capability_controls_timed_grants_only() {
 }
 
 #[tokio::test]
-async fn profile_delayed_answer_uptime_capability_is_read_on_the_receiving_route() {
+async fn profile_delayed_answers_use_the_elapsed_time_the_record_carries() {
     for (choice, receiving, granted) in [
-        (SiteThirtyMinutes, Some(false), false),
-        (SiteThirtyMinutes, None, false),
+        (SiteThirtyMinutes, Some(false), true),
+        (SiteThirtyMinutes, None, true),
         (SiteThirtyMinutes, Some(true), true),
         (OriginAlways, None, true),
     ] {

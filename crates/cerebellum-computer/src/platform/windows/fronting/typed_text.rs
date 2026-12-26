@@ -7,16 +7,15 @@
 //! the last packet, so 32 packets in a row can arrive as 32 times the last one.
 //!
 //! So text never presses Shift. Characters that a key makes alone go out
-//! together as real keys, and each other one as a packet by itself, only after
-//! the app has shown what came before. The decision is made here from what
-//! Windows says about the keyboard, so every host can test it.
+//! together as real keys. The other characters normally go as single packets
+//! after the app has shown what came before. Long runs that the layout can't
+//! type use batches instead, whose text a caret check alone can't confirm.
 
 use std::ops::RangeInclusive;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub(super) const PIECE_MAX_UTF16: usize = 32;
-/// How many characters that the layout doesn't have a text may hold. The app is
-/// looked at for each of them, so a text in another alphabet takes too long.
+/// How many characters that the layout can't type are sent one at a time.
 pub(super) const FOREIGN_MAX: usize = 200;
 
 pub(super) const RETURN: u8 = 0x0D;
@@ -107,6 +106,9 @@ pub(super) struct Step {
     pub(super) strokes: Vec<Stroke>,
     /// The next step continues the same character.
     pub(super) unfinished: bool,
+    foreign: bool,
+    /// Contains multiple packets sent together to keep long text moving.
+    pub(super) batched: bool,
 }
 
 impl Step {
@@ -140,11 +142,13 @@ impl TextPiece {
                 units,
                 strokes: strokes.collect(),
                 unfinished: false,
+                foreign: false,
+                batched: false,
             }),
         }
     }
 
-    fn send_alone(&mut self, from: usize, units: &[u16]) {
+    fn send_alone(&mut self, from: usize, units: &[u16], foreign: bool) {
         for (at, unit) in units.iter().enumerate() {
             self.steps.push(Step {
                 from,
@@ -153,6 +157,8 @@ impl TextPiece {
                     .map(|up| Stroke::Unit { unit: *unit, up })
                     .to_vec(),
                 unfinished: at + 1 != units.len(),
+                foreign,
+                batched: false,
             });
         }
     }
@@ -170,10 +176,7 @@ enum Typed {
 }
 
 fn typed(unit: u16, keyboard: Keyboard, keys: &impl LayoutKeys) -> Typed {
-    let Some(layout) = keyboard
-        .layout
-        .filter(|_| !keyboard.input_method && !keyboard.caps_lock)
-    else {
+    let Some(layout) = keyboard.layout else {
         return Typed::Foreign;
     };
     match keys.key_for(layout, unit) {
@@ -190,14 +193,13 @@ fn typed(unit: u16, keyboard: Keyboard, keys: &impl LayoutKeys) -> Typed {
 
 /// Cut `text` from byte `from` on into the pieces that suit this keyboard.
 ///
-/// `text` has passed [`check_text`]. A text of which the layout lacks too much
-/// is refused.
+/// `text` has passed [`check_text`].
 pub(super) fn split_text(
     text: &str,
     from: usize,
     keyboard: Keyboard,
     keys: &impl LayoutKeys,
-) -> Result<Vec<TextPiece>, &'static str> {
+) -> Vec<TextPiece> {
     let mut pieces = Vec::new();
     let mut piece = TextPiece {
         steps: Vec::new(),
@@ -226,18 +228,23 @@ pub(super) fn split_text(
                 .iter()
                 .map(|unit| typed(*unit, keyboard, keys))
                 .collect();
-            let real: Option<Vec<u8>> = typed
-                .iter()
-                .map(|typed| match typed {
-                    Typed::Key(key) => Some(*key),
-                    _ => None,
-                })
-                .collect();
+            let lacks_key = grapheme != "\t" && typed.contains(&Typed::Foreign);
+            let real: Option<Vec<u8>> = if keyboard.input_method || keyboard.caps_lock {
+                None
+            } else {
+                typed
+                    .iter()
+                    .map(|typed| match typed {
+                        Typed::Key(key) => Some(*key),
+                        _ => None,
+                    })
+                    .collect()
+            };
             match real {
                 Some(real) => piece.press(index, units.len(), real),
-                None => piece.send_alone(index, &units),
+                None => piece.send_alone(index, &units, lacks_key),
             }
-            if grapheme != "\t" && typed.contains(&Typed::Foreign) {
+            if lacks_key {
                 foreign += 1;
             }
         }
@@ -253,21 +260,32 @@ pub(super) fn split_text(
         pieces.push(piece);
     }
     if foreign > FOREIGN_MAX {
-        return Err("character_not_typable");
+        for piece in &mut pieces {
+            piece.steps = merge_packets(std::mem::take(&mut piece.steps), true);
+        }
     }
-    Ok(pieces)
+    pieces
 }
 
 /// The steps of a piece for a field that shows no caret. Nothing can be waited
 /// for there, so packets that follow each other go out together as well.
 pub(super) fn without_waiting(steps: Vec<Step>) -> Vec<Step> {
+    merge_packets(steps, false)
+}
+
+fn merge_packets(steps: Vec<Step>, foreign_only: bool) -> Vec<Step> {
     let mut merged: Vec<Step> = Vec::new();
     for step in steps {
         match merged.last_mut() {
-            Some(last) if last.is_packet() && step.is_packet() => {
+            Some(last)
+                if last.is_packet()
+                    && step.is_packet()
+                    && (!foreign_only || (last.foreign && step.foreign)) =>
+            {
                 last.units += step.units;
                 last.strokes.extend(step.strokes);
                 last.unfinished = step.unfinished;
+                last.batched |= foreign_only || step.batched;
             }
             _ => merged.push(step),
         }
@@ -313,6 +331,8 @@ pub(super) mod tests {
                 '^' => (0xDC, 0),
                 '€' => (b'E', 6),
                 '@' => (b'Q', 6),
+                '{' => (b'7', 6),
+                '}' => (b'0', 6),
                 // On the number pad, which text isn't typed with.
                 '/' => (0x6F, 0),
                 '\t' => (0x09, 0),
@@ -333,7 +353,7 @@ pub(super) mod tests {
     };
 
     fn split(text: &str, keyboard: Keyboard) -> Vec<TextPiece> {
-        split_text(text, 0, keyboard, &German).unwrap()
+        split_text(text, 0, keyboard, &German)
     }
 
     /// The steps of each piece as text, with `[]` around a packet. The units of
@@ -495,23 +515,46 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn windows_more_than_200_characters_the_layout_lacks_are_refused() {
+    fn windows_only_batches_past_the_foreign_character_limit() {
         let text = |count: usize| format!("{}{}", "Word ".repeat(100), "é".repeat(count));
-        assert!(split_text(&text(200), 0, PLAIN, &German).is_ok());
-        assert_eq!(
-            split_text(&text(201), 0, PLAIN, &German),
-            Err("character_not_typable")
-        );
-        // Every keyboard has these.
-        for text in ["\t\n".repeat(300), "CAPITALS ".repeat(100)] {
-            assert!(split_text(&text, 0, PLAIN, &German).is_ok());
+        let batched = |text: &str| {
+            split(text, PLAIN)
+                .into_iter()
+                .flat_map(|piece| piece.steps)
+                .filter(|step| step.batched)
+                .map(|step| step.units)
+                .sum::<usize>()
+        };
+        assert_eq!(batched(&text(200)), 0);
+        assert_eq!(batched(&text(201)), 201);
+    }
+
+    #[test]
+    fn windows_long_text_with_caps_lock_or_an_input_method_stays_paced() {
+        let text = "Word 12 ".repeat(384);
+        for keyboard in [
+            Keyboard {
+                caps_lock: true,
+                ..PLAIN
+            },
+            Keyboard {
+                input_method: true,
+                ..PLAIN
+            },
+        ] {
+            let pieces = split(&text, keyboard);
+            let steps: Vec<_> = pieces.iter().flat_map(|piece| &piece.steps).collect();
+            assert_eq!(steps.len(), text.len(), "{keyboard:?}");
+            assert!(steps
+                .iter()
+                .all(|step| step.is_packet() && step.units == 1 && !step.batched));
         }
     }
 
     #[test]
     fn windows_rest_of_a_text_is_split_for_the_keyboard_it_meets() {
         let text = "aé bcé";
-        let rest = split_text(text, "aé ".len(), PLAIN, &German).unwrap();
+        let rest = split_text(text, "aé ".len(), PLAIN, &German);
         let starts: Vec<_> = rest[0].steps.iter().map(|step| step.from).collect();
         assert_eq!(starts, ["aé ".len(), "aé bc".len()]);
     }

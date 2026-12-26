@@ -1097,6 +1097,8 @@ pub struct GrantAdmission {
     process: Option<process_approval::ProcessApprovalUse>,
     /// Set when the answer allows this call only.
     once: Option<once::OnceUse>,
+    #[cfg(takeover_timed_approval_reviewed)]
+    timed_takeover: bool,
     /// Whether the call had to wait for an answer. A call that waited must
     /// re-resolve its target: the process may have changed while it waited.
     pub waited: bool,
@@ -1995,6 +1997,12 @@ impl ComputerGrants {
         session
             .everyday_device_check(context.approvals.device_check)
             .map_err(|ending| card_refusal(&ending))?;
+        #[cfg(takeover_timed_approval_reviewed)]
+        let timed_takeover = timed_takeover.filter(|_| {
+            session
+                .features()
+                .is_some_and(|features| features.answer_uptime)
+        });
         let identity = match need {
             GrantNeed::App { code, .. } => {
                 Some(code.identity().map_err(|unreadable| unreadable.refusal())?)
@@ -2104,6 +2112,8 @@ impl ComputerGrants {
                 }
                 Ok(GrantAdmission {
                     once,
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    timed_takeover: timed_takeover.is_some(),
                     waited: true,
                     ..GrantAdmission::default()
                 })
@@ -2163,6 +2173,8 @@ impl ComputerGrants {
                     #[cfg(any(windows, test))]
                     process: None,
                     once: None,
+                    #[cfg(takeover_timed_approval_reviewed)]
+                    timed_takeover: false,
                     waited: true,
                     persisted,
                 })
@@ -2244,7 +2256,7 @@ impl ComputerGrants {
         Ok(TakeoverDispatch {
             #[cfg(takeover_timed_approval_reviewed)]
             timed: timed_takeover
-                .filter(|_| admission.waited && admission.row.is_none())
+                .filter(|_| admission.timed_takeover)
                 .map(timed_takeover::Question::approval),
             admission,
             token: OnceDispatchToken::admitted_by_takeover_grant(action),
@@ -2618,7 +2630,14 @@ impl ComputerGrants {
                 completion,
             ));
         }
-        let offered = self.offered_choices(caller, need, identity.as_ref());
+        let mut offered = self.offered_choices(caller, need, identity.as_ref());
+        if matches!(need, GrantNeed::Takeover)
+            && !session
+                .features()
+                .is_some_and(|features| features.answer_uptime)
+        {
+            offered.retain(|choice| *choice != COMPUTER_30M);
+        }
         #[cfg(any(windows, test))]
         let offered = if matches!(subject, Subject::AppProcess { .. }) {
             if caller.holder.is_some() && !caller.conversation_key.is_empty() {

@@ -2170,10 +2170,7 @@ async fn user_browser_writer_rejects_broad_or_worker_permanent_answers() {
         }
         let record = Record::parse(answer_accepted(&store, "el_card", choice, Some(T)))
             .unwrap()
-            .received_at(
-                store.arrival_uptime_ns(),
-                crate::cingulate_client::features::test_answer_uptime(),
-            );
+            .received_at(store.arrival_uptime_ns());
         let lock = fixture.planes.consent.settlement_lock(&card.session);
         let _settlement = lock.lock().await;
         let settled = fixture

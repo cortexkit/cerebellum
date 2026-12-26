@@ -2,7 +2,7 @@ use super::*;
 use crate::platform::windows::held_keys::HeldKeys;
 use crate::platform::windows::typed_text::{
     tests::{German, GERMAN, PLAIN},
-    FOREIGN_MAX, PIECE_MAX_UTF16,
+    PIECE_MAX_UTF16,
 };
 use std::cell::{Cell, RefCell};
 
@@ -259,6 +259,8 @@ struct FakeDesk {
     person_after: Cell<usize>,
     /// The app keeps the first half of a character to itself.
     hides_halves: Cell<bool>,
+    /// Like an app translating a whole batch of Unicode packets late.
+    repeats_last_packet: Cell<bool>,
     /// How many readings of the caret it takes until it has moved.
     lag: Cell<usize>,
     reads_until_shown: Cell<usize>,
@@ -291,6 +293,7 @@ impl FakeDesk {
             takes: Cell::new(usize::MAX),
             person_after: Cell::new(usize::MAX),
             hides_halves: Default::default(),
+            repeats_last_packet: Default::default(),
             lag: Default::default(),
             reads_until_shown: Default::default(),
             unshown: Default::default(),
@@ -496,12 +499,25 @@ impl PieceDesk for FakeDesk {
     }
     fn post(&self, events: &[RawInputPost]) -> usize {
         let taken = events.len().min(self.takes.replace(usize::MAX));
+        let last_packet = if self.repeats_last_packet.get() {
+            events[..taken].iter().rev().find_map(|event| match event {
+                RawInputPost::Unicode { unit, .. } => Some(*unit),
+                _ => None,
+            })
+        } else {
+            None
+        };
         for event in &events[..taken] {
             if *event == super::super::observer::MARKER {
                 let (markers, payload) = self.counts.get();
                 self.counts.set((markers + 1, payload));
             } else {
-                self.route(*event);
+                self.route(match (last_packet, event) {
+                    (Some(unit), RawInputPost::Unicode { up, .. }) => {
+                        RawInputPost::Unicode { unit, up: *up }
+                    }
+                    _ => *event,
+                });
             }
         }
         self.step("post");
@@ -851,15 +867,30 @@ fn windows_second_half_of_an_emoji_waits_for_the_first() {
 }
 
 #[test]
-fn windows_text_with_too_many_foreign_characters_is_refused_before_the_first() {
-    let desk = FakeDesk::new(|_, _, _| ());
-    let mut sequence = desk.aim(&format!("word {}", "é".repeat(FOREIGN_MAX + 1)));
-    assert_eq!(
-        desk.deliver(&mut sequence, 0),
-        Err("character_not_typable".to_owned())
-    );
-    assert!(desk.sent.borrow().is_empty());
-    assert_eq!(sequence.uncertain, None);
+fn windows_long_text_is_sent_but_batches_are_not_confirmed_by_the_caret() {
+    for (keyboard, text) in [
+        (PLAIN, "{}".repeat(250)),
+        (
+            Keyboard {
+                layout: None,
+                ..PLAIN
+            },
+            "Word 12 ".repeat(384),
+        ),
+    ] {
+        let desk = FakeDesk::new(|_, _, _| ());
+        desk.keyboard.set(keyboard);
+        desk.repeats_last_packet.set(true);
+        let mut sequence = desk.aim(&text);
+        let pieces = desk.deliver_all(&mut sequence);
+        assert_eq!(pieces, text.len().div_ceil(PIECE_MAX_UTF16));
+        assert_eq!(desk.reads_between_posts().len(), pieces - 1);
+        assert!(desk.reads_between_posts().iter().all(|reads| *reads > 0));
+        assert_eq!(desk.caret.get(), Some((text.len(), 0)));
+        assert_ne!(desk.typed(), text);
+        assert_eq!((sequence.confirmed, sequence.unverified), (0, pieces));
+        assert!(sequence.batched);
+    }
 }
 
 #[test]
