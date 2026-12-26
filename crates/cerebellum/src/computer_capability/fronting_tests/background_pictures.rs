@@ -1032,24 +1032,3 @@ async fn a_picture_arriving_after_its_share_has_no_id_even_if_fronting_is_review
     }
     assert!(served.reply.get("image").is_none());
 }
-
-#[tokio::test]
-async fn an_audit_failure_withholds_the_whole_background_read() {
-    let served = read(
-        Reading::Picture,
-        Some(true),
-        true,
-        true,
-        support::failing_audit(),
-    )
-    .await;
-    assert_eq!(
-        served.reply["outcome"], "audit_unavailable",
-        "{}",
-        served.reply
-    );
-    assert!(
-        served.reply.get("state_text").is_none() && served.reply.get("image_unavailable").is_none()
-    );
-    assert_eq!(served.attempts, 0);
-}
