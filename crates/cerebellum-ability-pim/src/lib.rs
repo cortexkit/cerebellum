@@ -585,6 +585,7 @@ fn event_call<I: Iterator<Item = EventReading>>(
     let from = args.as_json()["from_ms"].as_i64().ok_or(FAILED)?;
     let to = args.as_json()["to_ms"].as_i64().ok_or(FAILED)?;
     let mut items = Vec::new();
+    let mut omitted = 0;
     if let Some((from, to)) = clamp_span((from, to), bounds) {
         for mut event in query(from, to) {
             let Some(calendar) = event
@@ -595,13 +596,18 @@ fn event_call<I: Iterator<Item = EventReading>>(
                 continue;
             };
             let Some((series, original)) = event_identity(&event) else {
+                omitted += 1;
                 continue;
             };
             let id = occurrence_id(series, original).map_err(|_| FAILED)?;
             items.push(project_event(event, zone, calendar, id)?);
         }
     }
-    item_page(op, args, scope, items)
+    let mut page = item_page(op, args, scope, items)?;
+    if omitted != 0 {
+        page["omitted"] = serde_json::json!(omitted);
+    }
+    Ok(page)
 }
 
 fn reminder_due(due: DueDateComponents) -> Result<ReminderDue> {
@@ -1455,6 +1461,34 @@ mod tests {
             )])),
             expected
         );
+    }
+
+    #[test]
+    fn event_list_counts_appointments_without_an_occurrence_identity() {
+        let args = validate_args(
+            Token::Calendar,
+            "events.list",
+            &json!({"from_ms":0,"to_ms":3000}),
+        )
+        .unwrap();
+        let page = event_call(
+            "events.list",
+            &args,
+            &calendar_scope(),
+            zone("Etc/UTC"),
+            BOUNDS,
+            |_, _| {
+                [
+                    event(Some("known"), "work", 1000, 2000, Some(1000)),
+                    event(None, "work", 1000, 2000, Some(1000)),
+                    event(None, "unbound", 1000, 2000, Some(1000)),
+                ]
+                .into_iter()
+            },
+        )
+        .unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["omitted"], 1);
     }
 
     #[test]
