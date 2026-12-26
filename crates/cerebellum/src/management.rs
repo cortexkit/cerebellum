@@ -4438,33 +4438,38 @@ mod tests {
     #[tokio::test]
     async fn a_no_to_a_site_is_remembered_until_the_person_allows_the_site() {
         const SITE: &str = "https://example.test";
-        let plane = plane(TargetResolution::NotRunning);
-        for (decision, declined) in [("deny", true), ("allow_30m", false)] {
-            let question = plane
-                .browser_grant_question_for_test(
+        let plane = plane(TargetResolution::NotRunning).with_agent_grants(Arc::new(
+            crate::agent_grants::AgentGrants::in_memory(Some("machine-test".into()))
+                .with_test_website_clock(),
+        ));
+        for allowed in [false, true] {
+            let (_, question) = plane
+                .open_browser_grant_at_tier(
                     "conversation",
                     vec![SITE.to_string()],
                     vec![HazardClass::CredentialFormSubmit],
+                    None,
+                    true,
+                    Some("head"),
                 )
-                .await;
-            plane
-                .settle_browser_grant(&question.ask_id, Some(&json!({"decision": decision})))
-                .await;
-            assert_eq!(
-                plane.declined_sites.contains("conversation", SITE),
-                declined,
-                "{decision}"
-            );
-            assert!(!plane.declined_sites.contains("another", SITE));
-            assert!(
+                .await
+                .unwrap();
+            let question = question.unwrap();
+            plane.record_prepared_consent(&question, &question.ask_id);
+            if allowed {
+                answer_browser_grant(&plane, &question, BrowserGrantChoice::SiteThirtyMinutes)
+                    .await;
+            } else {
                 plane
-                    .browser_grants()
-                    .lock()
-                    .await
-                    .declined_sites()
-                    .contains("conversation", SITE)
-                    == declined
-            );
+                    .settle_browser_grant(&question.ask_id, Some(&json!({"decision": "deny"})))
+                    .await;
+            }
+            // The browser plane reads the note through the grants that it shares.
+            let grants = plane.browser_grants();
+            let grants = grants.lock().await;
+            let declined = grants.declined_sites();
+            assert_eq!(declined.contains("conversation", SITE), !allowed);
+            assert!(!declined.contains("another", SITE));
         }
     }
 
