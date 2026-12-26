@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod addresses;
 mod cleanup;
 mod drive;
 #[cfg(unix)]
@@ -221,6 +222,8 @@ pub struct CaptureRequest {
 pub struct InvalidCaptureRequest {
     pub field: String,
     pub reason: &'static str,
+    /// What to give instead, where the reason alone doesn't say it.
+    pub remedy: Option<String>,
 }
 
 const FIELDS: [&str; 4] = ["credential_domain", "account", "fetch_url", "login_url"];
@@ -242,6 +245,7 @@ pub fn parse_request(params: &Map<String, Value>) -> Result<CaptureRequest, Inva
         return Err(InvalidCaptureRequest {
             field: field.clone(),
             reason: "unknown_field",
+            remedy: None,
         });
     }
     let mut values = Vec::with_capacity(FIELDS.len());
@@ -249,10 +253,12 @@ pub fn parse_request(params: &Map<String, Value>) -> Result<CaptureRequest, Inva
         let value = params.get(field).ok_or_else(|| InvalidCaptureRequest {
             field: field.to_string(),
             reason: "missing_field",
+            remedy: None,
         })?;
         let text = value.as_str().ok_or_else(|| InvalidCaptureRequest {
             field: field.to_string(),
             reason: "wrong_type",
+            remedy: None,
         })?;
         values.push(text.to_string());
     }
@@ -260,17 +266,29 @@ pub fn parse_request(params: &Map<String, Value>) -> Result<CaptureRequest, Inva
         values.try_into().map_err(|_| InvalidCaptureRequest {
             field: "params".to_string(),
             reason: "wrong_type",
+            remedy: None,
         })?;
     if !valid_domain(&credential_domain) {
         return Err(InvalidCaptureRequest {
             field: "credential_domain".to_string(),
             reason: "unsupported_value",
+            remedy: None,
+        });
+    }
+    if crate::public_suffix::registrable_domain(&credential_domain).is_none() {
+        return Err(InvalidCaptureRequest {
+            field: "credential_domain".to_string(),
+            reason: "unsupported_value",
+            remedy: Some(format!(
+                "Many separate sites end in {credential_domain}, so name the one you mean, for example name.{credential_domain}."
+            )),
         });
     }
     if !valid_account(&account) {
         return Err(InvalidCaptureRequest {
             field: "account".to_string(),
             reason: "unsupported_value",
+            remedy: None,
         });
     }
     Ok(CaptureRequest {
@@ -2640,6 +2658,21 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
     let browser_fact = format!("{BROWSER_FACT}. On Windows, the temporary sign-in folder isn't excluded from backup programs other than Windows' own, for the few minutes it exists.");
     #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
     let browser_fact = BROWSER_FACT;
+    let mut facts = vec![Fact::new("Account", &request.account)];
+    if let Some(host) = addresses::sign_in_host(request) {
+        facts.push(Fact::new("Sign-in page", host));
+    }
+    if let Some(page) = addresses::opened_page(request) {
+        facts.push(Fact::new("Opened after sign-in", page));
+    }
+    facts.extend([
+        Fact::new("Browser", browser_fact),
+        Fact::new("Storage", "Your CortexKit login store."),
+        Fact::new(
+            "Other browsers",
+            "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
+        ),
+    ]);
     ConsentCard {
         title: "Save a login".into(),
         prompt: format!("Save your {site} login in the Credential Vault?"),
@@ -2647,15 +2680,7 @@ pub fn consent_question(request: &CaptureRequest) -> Value {
             kind: TargetKind::Site,
             label: site.clone(),
         },
-        facts: vec![
-            Fact::new("Account", &request.account),
-            Fact::new("Browser", browser_fact),
-            Fact::new("Storage", "Your CortexKit login store."),
-            Fact::new(
-                "Other browsers",
-                "Some sites allow one sign-in at a time; signing in here may sign you out of this site in your other browsers.",
-            ),
-        ],
+        facts,
         grants: vec![ConsentOption::grant(ALLOW_DECISION, "Allow")],
         decline: ConsentOption::decline(DENY_DECISION, "Don't allow"),
         expires_in: crate::consent_card::LOGIN_CARD_LIFETIME,

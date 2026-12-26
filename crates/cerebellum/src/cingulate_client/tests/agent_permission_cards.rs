@@ -194,9 +194,9 @@ fn exported_permission_cards_match_goldens_and_fail_closed() {
                 // but every other field is still pinned by their original files.
                 let mut params: Value = serde_json::from_str(&shared).unwrap();
                 let windows: Value = serde_json::from_str(&windows).unwrap();
-                assert_eq!(params["facts"][1]["label"], "Browser");
-                assert_eq!(windows["facts"][1]["label"], "Browser");
-                params["facts"][1]["value"] = windows["facts"][1]["value"].clone();
+                assert_eq!(params["facts"][2]["label"], "Browser");
+                assert_eq!(windows["facts"][2]["label"], "Browser");
+                params["facts"][2]["value"] = windows["facts"][2]["value"].clone();
                 format!("{}\n", serde_json::to_string_pretty(&params).unwrap())
             }
         } else {
