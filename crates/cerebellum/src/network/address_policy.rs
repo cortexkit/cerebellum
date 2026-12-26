@@ -563,6 +563,47 @@ mod tests {
         assert_eq!(policy.classify("::ffff:8.8.8.8".parse().unwrap()), None);
     }
 
+    /// Only `::ffff:a.b.c.d` is an IPv4 address in IPv6 form. An IPv4-compatible
+    /// address, a translated one and any other IPv6 address stay what they are,
+    /// or the policy would judge them by the wrong family's ranges.
+    #[test]
+    fn only_a_mapped_address_becomes_the_ipv4_address_inside_it() {
+        let cases = [
+            // Mapped.
+            ("::ffff:8.8.8.8", "8.8.8.8"),
+            ("::ffff:127.0.0.1", "127.0.0.1"),
+            ("::ffff:0.0.0.0", "0.0.0.0"),
+            ("::ffff:255.255.255.255", "255.255.255.255"),
+            // Compatible.
+            ("::8.8.8.8", "::8.8.8.8"),
+            ("::", "::"),
+            ("::1", "::1"),
+            // Translated.
+            ("::ffff:0:808:808", "::ffff:0:808:808"),
+            ("64:ff9b::808:808", "64:ff9b::808:808"),
+            // Native.
+            ("2606:4700:4700::1111", "2606:4700:4700::1111"),
+            ("fe80::1", "fe80::1"),
+            ("8.8.8.8", "8.8.8.8"),
+        ];
+        for (source, expected) in cases {
+            let source: IpAddr = source.parse().unwrap();
+            let expected: IpAddr = expected.parse().unwrap();
+            assert_eq!(canonical_address_for_connector(source), expected, "{source}");
+            assert_eq!(source.to_canonical(), expected, "{source}");
+        }
+
+        let mapped: Ipv6Addr = "::ffff:8.8.8.8".parse().unwrap();
+        assert_eq!(mapped_ipv4(mapped), mapped.to_ipv4_mapped());
+        for index in 0..12 {
+            let mut octets = mapped.octets();
+            octets[index] ^= 1;
+            let other = Ipv6Addr::from(octets);
+            assert_eq!(mapped_ipv4(other), None, "{other}");
+            assert_eq!(other.to_ipv4_mapped(), None, "{other}");
+        }
+    }
+
     #[test]
     fn noncanonical_or_redundant_prefixes_are_rejected() {
         let mut artifact: AddressPolicyArtifact =
