@@ -188,7 +188,6 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
             grant_id: revoke.grant_id,
             outcome: permissions::RevokeOutcome::Revoked,
             applied_at_ms: 1_500_200,
-            also_removed: Vec::new(),
             fleet_revoke: None,
     };
         if id == "grt_02" {
@@ -224,7 +223,6 @@ fn a_removal_on_all_computers_confirms_the_record_that_was_made_for_it() {
         grant_id: "fleet:1:0".into(),
         outcome: permissions::RevokeOutcome::Revoked,
         applied_at_ms: 1_500_200,
-        also_removed: Vec::new(),
         fleet_revoke: Some(RemovalRecord {
             id: "1".repeat(32),
             digest: "2".repeat(64),
@@ -491,7 +489,6 @@ fn check_required_confirmation_has_the_contract_sample_shape() {
         grant_id: "plxr_deny".into(),
         outcome: permissions::RevokeOutcome::CheckRequired,
         applied_at_ms: 1_060_000,
-        also_removed: Vec::new(),
         fleet_revoke: None,
     };
     assert_eq!(
@@ -1261,7 +1258,7 @@ fn event_for(grant_id: &str, fleet: Option<Value>) -> Vec<u8> {
 /// The request is dated ahead of this computer's clock, so nothing can be compared with
 /// it, and the app that the same Fonso may use goes as well.
 #[tokio::test]
-async fn the_confirmation_names_every_row_that_went() {
+async fn a_removal_from_the_queue_takes_an_overlapping_row_that_cant_be_ordered() {
     let (planes, holder, whole) = planes_with_takeover();
     let store = planes.management.agent_grants();
     let app = AgentGrant {
@@ -1278,9 +1275,9 @@ async fn the_confirmation_names_every_row_that_went() {
         team_id: None,
         designated_requirement: Some("signed requirement".into()),
     };
-    let app = store.upsert(app, store.now_ms()).unwrap();
+    store.upsert(app, store.now_ms()).unwrap();
     let confirmed = confirmed(&planes, &whole, None).await;
     assert_eq!(confirmed["outcome"], "revoked");
     assert_eq!(confirmed["grant_id"], whole);
-    assert_eq!(confirmed["also_removed"], json!([app]));
+    assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);
 }

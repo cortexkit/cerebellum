@@ -496,14 +496,12 @@ impl AgentGrants {
     }
 
     /// Remove this row. `requested_at_ms` is when the person asked for it, if that was
-    /// earlier. `also_removed` then gets the rows that go with it because older answers
-    /// wrote them since.
+    /// earlier. What older answers wrote about the same since then goes with it.
     pub(crate) fn revoke_with_stopping(
         &self,
         id: &str,
         now_ms: u64,
         requested_at_ms: Option<u64>,
-        also_removed: &mut Vec<String>,
         on_whole_computer_withdrawal: impl FnOnce(&str),
     ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
         use crate::permissions::RevokeOutcome;
@@ -544,7 +542,6 @@ impl AgentGrants {
             on_whole_computer_withdrawal(&agent);
         }
         let removed = result?;
-        also_removed.extend(removed.iter().filter(|other| *other != id).cloned());
         if removed.is_empty() {
             return Ok((RevokeOutcome::NotFound, false));
         }

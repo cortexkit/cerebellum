@@ -121,7 +121,6 @@ async fn exact_revoke_decodes_and_confirmation_waits_for_the_publish_receipt() {
         grant_id: revoke.grant_id,
         outcome: permissions::RevokeOutcome::Revoked,
         applied_at_ms: 1_500_200,
-        also_removed: Vec::new(),
         fleet_revoke: None,
     };
     for expected in [Err(()), Ok(())] {

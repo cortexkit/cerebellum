@@ -789,7 +789,7 @@ impl Clocks {
         assert_eq!(rows.len(), 1);
         let store = self.grants.agent_grants();
         store
-            .revoke_with_stopping(&rows[0].id, store.now_ms(), None, &mut Vec::new(), |_| {})
+            .revoke_with_stopping(&rows[0].id, store.now_ms(), None, |_| {})
             .unwrap();
         assert_eq!(self.rows(), []);
     }

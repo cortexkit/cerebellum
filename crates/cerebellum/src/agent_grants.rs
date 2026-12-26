@@ -762,18 +762,19 @@ impl AgentGrants {
 
     /// Note that the person removed these permissions, which no row here is, and take away
     /// what older answers wrote about the same since `asked_ms`, when they asked for it. Call
-    /// it before the permissions themselves go. Returns the ids of the rows that went.
+    /// it before the permissions themselves go.
     pub(crate) fn remove_older_answers(
         &self,
         named: Vec<Removed>,
         asked_ms: u64,
-    ) -> Result<Vec<String>, AgentGrantStoreError> {
+    ) -> Result<(), AgentGrantStoreError> {
         let requested = Requested {
             at_ms: asked_ms,
             named,
         };
         let why = Why::Removed { exact: false };
         self.revoke_matching_inner(self.now_ms(), why, Some(requested), |_| false, |_| {})
+            .map(|_| ())
     }
 
     /// `requested` is the removal that the person asked for earlier. It also takes what
