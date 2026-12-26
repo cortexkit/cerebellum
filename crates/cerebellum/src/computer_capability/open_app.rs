@@ -190,12 +190,7 @@ where
             Err(mut reply) => {
                 let _ = context.consent.check_expected_app(None);
                 if !listed.complete && reply["outcome"] == "no_installed_app_named" {
-                    #[cfg(target_os = "windows")]
-                    let remedy =
-                        "the installed list is incomplete; retry list_apps, then open_app again";
-                    #[cfg(not(target_os = "windows"))]
-                    let remedy = "the application may be in the unreadable part of the installed inventory; restore access and retry, or use the exact name or app identity (a bundle id on macOS) of an app shown by list_apps";
-                    reply["remedy"] = json!(remedy);
+                    reply["remedy"] = json!(missing_app_remedy(false, cfg!(windows)));
                 }
                 return reply;
             }
@@ -1305,7 +1300,41 @@ pub(super) struct ResolvedInstalled {
 }
 
 fn no_installed_app(wanted: &str) -> Value {
-    json!({"outcome":"no_installed_app_named", "target":wanted, "remedy":"list_apps shows installed applications; use an exact name or app identity (a bundle id on macOS)"})
+    json!({"outcome":"no_installed_app_named", "target":wanted, "remedy":missing_app_remedy(true, cfg!(windows))})
+}
+
+/// What to do when no installed app has the name. `complete` says whether the
+/// whole list of installed apps could be read.
+///
+/// On Windows the list holds no app from the Microsoft Store, so looking for
+/// another name can't find one. A single unreadable Start menu entry already
+/// makes the list incomplete there, so that answer asks nobody to restore
+/// access.
+fn missing_app_remedy(complete: bool, windows: bool) -> String {
+    let advice = match (windows, complete) {
+        (true, true) => "list_apps shows installed applications; use an exact name or app identity",
+        (true, false) => "the installed list is incomplete; retry list_apps, then open_app again",
+        (false, true) => "list_apps shows installed applications; use an exact name or app identity (a bundle id on macOS)",
+        (false, false) => "the application may be in the unreadable part of the installed inventory; restore access and retry, or use the exact name or app identity (a bundle id on macOS) of an app shown by list_apps",
+    };
+    if windows {
+        format!("{advice}. Apps from the Microsoft Store can't be opened by this tool. Ask the person to open it.")
+    } else {
+        advice.to_owned()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_windows_says_that_store_apps_need_the_person() {
+    const STORE: &str =
+        "Apps from the Microsoft Store can't be opened by this tool. Ask the person to open it.";
+    for complete in [true, false] {
+        let remedy = missing_app_remedy(complete, true);
+        assert!(remedy.ends_with(STORE), "{remedy}");
+        assert!(!remedy.contains("restore access"), "{remedy}");
+        assert!(!missing_app_remedy(complete, false).contains("Microsoft Store"));
+    }
 }
 
 pub(super) fn resolve_installed(
