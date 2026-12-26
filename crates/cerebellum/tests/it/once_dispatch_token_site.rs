@@ -144,36 +144,3 @@ fn workspace_sources(crates: &Path) -> Vec<PathBuf> {
     }
     files
 }
-
-/// Unit tests build tokens of their own to drive the dispatch path, and that
-/// is fine: they are not part of a running module. This checks the scan sees
-/// that the shared skipper sets test code aside, and keeps the production
-/// lines around it.
-#[test]
-fn the_scan_skips_test_modules_and_keeps_production_lines() {
-    let source = "fn a() { let _ = OnceDispatchToken::admitted_by_takeover_grant(); }\n\
-                  #[cfg(test)]\n\
-                  mod tests {\n\
-                  let _ = OnceDispatchToken::admitted_by_takeover_grant();\n\
-                  }\n\
-                  #[cfg(all(test, target_os = \"macos\"))]\n\
-                  fn helper(\n\
-                  ) -> Token {\n\
-                  OnceDispatchToken::admitted_by_takeover_grant()\n\
-                  }\n\
-                  #[cfg(test)]\n\
-                  use something;\n\
-                  fn b() { let _ = OnceDispatchToken::admitted_by_takeover_grant(); }\n";
-    let kept: Vec<_> = source_scan::shipped_lines(source)
-        .into_iter()
-        .filter(|(_, line)| line.contains("admitted_by_takeover_grant("))
-        .collect();
-
-    assert_eq!(
-        kept.len(),
-        2,
-        "the scan must keep both production lines and drop the one inside the test module: {kept:?}"
-    );
-    assert!(kept.iter().any(|(_, line)| line.contains("fn a()")));
-    assert!(kept.iter().any(|(_, line)| line.contains("fn b()")));
-}

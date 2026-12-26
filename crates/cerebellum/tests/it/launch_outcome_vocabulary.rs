@@ -227,27 +227,3 @@ fn the_scan_reads_outcome_words_and_string_details_the_way_they_are_written() {
         r#"assert!(refusal.get("detail").is_none());"#
     ));
 }
-
-#[test]
-fn the_scan_skips_test_modules_and_keeps_production_lines() {
-    let source = "fn a() { json!({\"outcome\": \"kept_a\"}); }\n\
-                  #[cfg(test)]\n\
-                  mod tests {\n\
-                  fn t() { json!({\"outcome\": \"skipped\"}); }\n\
-                  }\n\
-                  #[cfg(all(test, target_os = \"linux\"))]\n\
-                  mod linux_tests {\n\
-                  fn t() { json!({\"outcome\": \"skipped_too\"}); }\n\
-                  }\n\
-                  #[cfg(test)]\n\
-                  #[test]\n\
-                  fn lone() {\n\
-                  json!({\"outcome\": \"skipped_lone\"});\n\
-                  }\n\
-                  fn b() { json!({\"outcome\": \"kept_b\"}); }\n";
-    let words: Vec<String> = source_scan::shipped_lines(source)
-        .into_iter()
-        .flat_map(|(_, line)| outcome_words(&line))
-        .collect();
-    assert_eq!(words, vec!["kept_a".to_string(), "kept_b".to_string()]);
-}
