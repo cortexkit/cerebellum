@@ -62,7 +62,8 @@ impl Records {
         self.group_known |= learned;
         // A computer that never shared anything has nothing to look at, and it gets no
         // file from a message alone.
-        let something_there = self.saved.is_some() || self.something_was_shared;
+        let something_there =
+            self.saved.is_some() || self.something_was_shared || self.restore_note.is_some();
         if (taken.changed() || learned) && something_there && self.computer().is_some() {
             self.look_again = true;
         }

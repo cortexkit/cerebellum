@@ -168,6 +168,8 @@ struct Records {
     mark: Option<Mark>,
     /// Whether the mark or the email rules said at the start that something was shared.
     something_was_shared: bool,
+    /// The service's restore notice. The backed-up records may lack later removals or refusals.
+    restore_note: Option<std::path::PathBuf>,
     /// Answers that Connected Devices hasn't taken over, by record.
     answers: BTreeMap<String, Answer>,
     /// Which keys count and which group this computer is in, as Connected Devices last
@@ -235,7 +237,16 @@ impl Records {
     /// Whether there are records, or were some, that the library hasn't looked at
     /// yet in this start.
     fn unopened(&self) -> bool {
-        !self.opened && !self.nothing_shared && (self.saved.is_some() || self.something_was_shared)
+        !self.opened
+            && !self.nothing_shared
+            && (self.saved.is_some() || self.something_was_shared || self.restore_note.is_some())
+    }
+
+    fn acknowledge_restore(&mut self) {
+        if let Some(note) = self.restore_note.take() {
+            // If deletion fails, the next start treats the notice as new and pauses again.
+            let _ = std::fs::remove_file(note);
+        }
     }
 }
 
@@ -349,15 +360,21 @@ impl Fleet {
     ) -> Self {
         let place = Place::new(module, exclusion, machine);
         let mark = place.load_mark();
+        let note = module.join("restored.json");
+        let restore_note = note.try_exists().unwrap_or(true).then_some(note);
         let mut records = Records {
             something_was_shared: mark.is_some(),
-            mark,
+            mark: if restore_note.is_some() { None } else { mark },
+            restore_note,
             ..Records::default()
         };
         match place.load() {
             Ok(saved) => {
                 let group = saved.as_ref().map(|saved| saved.computer.fleet_id.clone());
-                records.group_known = group.is_some();
+                // A backup that predates joining a group doesn't prove there is no group now.
+                records.group_known = group.is_some()
+                    && (records.restore_note.is_none()
+                        || group.as_ref().is_some_and(Option::is_some));
                 records.book = Arc::new(CarrierBook::new(group.flatten()));
                 records.saved = saved;
             }
@@ -665,6 +682,15 @@ impl AgentGrants {
         self.fleet.show_health(&records);
         if let Some(unusable) = records.unusable {
             mail.hold_back(Problem::Unusable(unusable).no_email_leaves());
+        } else if records.restore_note.is_some() {
+            // Ask about each send even when the group isn't known or the pause can't be saved.
+            mail.pause_allows();
+            records.paused = true;
+            if records.computer().is_some() {
+                let stepped = self.fleet_step_locked(&mut mail, &mut records, None, |_| Ok(()));
+                records.look_again |= stepped.is_err();
+            }
+            self.fleet.show_health(&records);
         } else if records.saved.is_some() {
             mail.hold_back(Problem::NotSaved.no_email_leaves());
             // Works without asking anybody: what was proven once stays proven. If
@@ -713,6 +739,8 @@ impl AgentGrants {
             // So nothing is written either. The start may have held the emails back until
             // this was known.
             records.look_again = false;
+            records.paused = false;
+            records.acknowledge_restore();
             mail.publish(Shared::default());
             self.fleet.show_health(records);
             return Err(Refusal::NoCurrentFleet.into());
@@ -869,6 +897,7 @@ impl AgentGrants {
                 if records.stop_after_save {
                     panic!("stopped after saving fleet records");
                 }
+                records.acknowledge_restore();
             }
             records.saved = Some(next);
         }
