@@ -8,7 +8,7 @@ use super::{Fleet, Problem, Records, Unusable};
 use crate::health_sentences::Sentence;
 
 /// What the person removed or refused, and what couldn't be saved.
-pub(crate) const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
+const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
 
 /// Connected Devices may restart or be updated. That's no reason to say anything.
 const SILENT_FOR: Duration = Duration::from_secs(5 * 60);
