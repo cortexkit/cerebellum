@@ -490,6 +490,11 @@ fn every_small_authority_store_reports_decode_failure_and_valid_bytes_do_not() {
             "private-content/private-content-marks.json",
             br#"{"version":2,"heads":{},"runs":{}}"#.as_slice(),
         ),
+        (
+            "cingulate_raised",
+            "journal/cingulate_raised.json",
+            br#"{"version":1,"cards":[]}"#.as_slice(),
+        ),
     ];
     for (code, relative, valid) in stores {
         fixture.write(relative, valid);

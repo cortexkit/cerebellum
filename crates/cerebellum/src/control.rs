@@ -538,6 +538,9 @@ pub(super) fn health_report(
             let message = "Browser and Computer Use cannot save its call records; if this lasts, free up disk space, then run `ck module restart cerebellum`.";
             show_health_sentence(&mut report, message);
         }
+        if let Some(message) = planes.consent.registry_health_message() {
+            show_health_sentence(&mut report, message);
+        }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes.management.email_rules.leftovers.health_message();
         if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {

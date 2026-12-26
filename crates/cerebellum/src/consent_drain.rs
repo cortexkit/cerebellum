@@ -153,6 +153,10 @@ impl ConsentDrain {
     ) -> Result<DrainReport, Ending> {
         let lock = desk.settlement_lock(live.session());
         let _pass = lock.lock().await;
+        // An empty in-memory list does not mean there are no answers if the
+        // file couldn't be read on startup.
+        desk.require_registry()
+            .map_err(|error| Ending::of_refusal(&error))?;
         let mut cards = desk.unapplied_for(live);
         if ability.is_none() {
             cards.retain(|card| card.kind != CardKind::AbilityTurnOn);
