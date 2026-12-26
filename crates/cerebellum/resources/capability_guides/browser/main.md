@@ -82,7 +82,7 @@ The person's Chrome stops ungranted page, frame and popup loads and redirects du
 
 ### What the person sees
 
-"Allow browser access" asks "Allow use of shop.example.com in the Fonso browser?" The person's Chrome asks "Allow access in your Chrome". The card lists the sites, actions and duration. Always can include subdomains. Depending on settings, either browser can offer access across public sites. That never covers lasting changes, or sign-in, payment or unverifiable forms.
+"Allow browser access" asks, for example, "Fonso's own browser: allow Edit access?" The person's Chrome: "Allow access in your Chrome". The card lists the sites, actions and duration. Always can include subdomains. Depending on settings, either browser can offer access across public sites. That never covers lasting changes, or sign-in, payment or unverifiable forms.
 
 ### Refusals name their remedy
 

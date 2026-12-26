@@ -39,7 +39,7 @@ In its own browser, a Fonso can read public pages, click ordinary buttons and fo
 
 Actions the browser recognizes as lasting changes, sign-in or payment submissions, and access to private sites need approval. A site can save changes automatically after a click or edit.
 
-The Fonso's browser closes automatically after a period of inactivity (see `/browser/browser_idle_timeout_ms`).
+The Fonso's browser closes automatically after a period of inactivity (see `/browser/browser_idle_timeout_minutes`).
 
 ### Hand a tab in your own Chrome to a Fonso
 
@@ -105,7 +105,11 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 ### Approve a mouse takeover
 
-Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again. Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
+Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again.
+
+If **Takeover approval** in Settings is set to 30 minutes, the card asks instead: "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
+
+Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
 Once a takeover sees you touch the mouse or keyboard, it sends nothing further, and nothing is sent if you used them in the last second. It then tries to release any button it was holding; on Linux X11 that release can fail (see below), and the result is reported as unknown.
 
@@ -241,7 +245,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
-- **Each mouse takeover**: moving, clicking, dragging and scrolling your real pointer.
+- **Mouse takeover**: moving, clicking, dragging and scrolling your real pointer. You approve each action, or 30 minutes in one app (see `/computer_use/takeover_approval`).
 - **Bringing apps to the front** for foreground app use.
 - **Signing in with a saved login** from the vault, which the vault asks you to approve.
 
@@ -326,13 +330,13 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/takeover_approval`
 
-**Takeover approval.** With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+**Takeover approval.** With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. A program that the Fonso runs for your chat uses the same approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
 
 Withdrawing an approval stops every action that hasn't started yet. An action that has started can finish. It counts as started from the moment it prepares the app, shortly before its first key or click.
 
 ### `/computer_use/permission_notices`
 
-**Tell you when your Mac asks for a permission.** macOS asks in a window whether a program may, for example, read your Downloads folder. The program waits until somebody answers. When such a window has been open for 20 seconds and nobody is using the Mac, your phone gets a notice with macOS's question. You still answer at the Mac; nothing is clicked for you. The notice goes away once the window is closed. It works once "Browser and Computer Use" is allowed under Privacy & Security → Accessibility, because macOS shows such a window only to programs with that permission. Default `true`. Only macOS shows such windows, so the setting exists only there. Applies right away.
+**Tell you when your Mac asks for a permission.** macOS asks in a window whether a program may, for example, read your Downloads folder. The program waits until somebody answers. When such a window has been open for 20 seconds and nobody is using the Mac, your phone gets a notice with macOS's question. You still answer at the Mac; nothing is clicked for you. The notice goes away once the window is closed. It works once "Browser and Computer Use" is allowed under Privacy & Security → Accessibility (called Device Control and Data Access from macOS 27), because macOS shows such a window only to programs with that permission. Default `true`. Only macOS shows such windows, so the setting exists only there. Applies right away.
 
 ### `/browser/mode`
 
