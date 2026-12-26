@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::{schema, tokens::Token, ValidationError};
 
-pub const MAX_BOUND_IDS: usize = 64;
+pub const MAX_BOUND_IDS: usize = 500;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct BoundScope {
@@ -30,6 +30,16 @@ impl BoundScope {
     }
     pub fn contains(&self, id: &str) -> bool {
         self.ids.contains(id)
+    }
+    /// Match a returned or requested container, not a scope id. Apple Mail
+    /// account picks cover mailbox URLs; other store ids still match exactly.
+    pub fn contains_container(&self, id: &str) -> bool {
+        if self.token != Token::Mail {
+            return self.contains(id);
+        }
+        !crate::mailboxes::is_account_id(id)
+            && (self.contains(id)
+                || crate::mailboxes::covering_account(id).is_some_and(|id| self.contains(&id)))
     }
     pub fn is_subset_of(&self, other: &Self) -> bool {
         self.token == other.token && self.ids.is_subset(&other.ids)
@@ -66,7 +76,7 @@ mod tests {
                 json!({key: ["id"], "extra": []}),
                 json!({key: "id"}),
                 json!({key: []}),
-                json!({key: (0..65).map(|i| i.to_string()).collect::<Vec<_>>()}),
+                json!({key: (0..501).map(|i| i.to_string()).collect::<Vec<_>>()}),
                 json!({key: [1]}),
                 json!({key: [""]}),
                 json!({key: ["id", "id"]}),
@@ -81,15 +91,15 @@ mod tests {
                 );
             }
             assert!(validate_scope(info.token, &Value::Null).is_err());
-            let ids = (0..64)
-                .map(|n| format!("{n:02}{}", "é".repeat(1023)))
+            let ids = (0..500)
+                .map(|n| format!("{n:04}{}", "é".repeat(1022)))
                 .collect::<Vec<_>>();
             assert_eq!(
                 validate_scope(info.token, &json!({key: ids}))
                     .unwrap()
                     .ids()
                     .len(),
-                64
+                500
             );
         }
     }

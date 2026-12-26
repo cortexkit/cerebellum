@@ -46,7 +46,11 @@ impl TaggedItem {
 }
 
 pub fn retain_in_scope(scope: &BoundScope, mut tagged: TaggedItem) -> Option<Item> {
-    if tagged.container_ids.is_disjoint(scope.ids()) {
+    if !tagged
+        .container_ids
+        .iter()
+        .any(|id| scope.contains_container(id))
+    {
         return None;
     }
     if let Item::Contact(contact) = &mut tagged.item {
@@ -63,9 +67,10 @@ pub fn retain_in_scope(scope: &BoundScope, mut tagged: TaggedItem) -> Option<Ite
 /// Contact helpers carry the bound account/group tags in `groups`.
 pub fn check_page_scope(scope: &BoundScope, items: &[Item]) -> Result<(), ValidationError> {
     if items.iter().any(|item| {
-        TaggedItem::from_item(item.clone())
+        !TaggedItem::from_item(item.clone())
             .container_ids
-            .is_disjoint(scope.ids())
+            .iter()
+            .any(|id| scope.contains_container(id))
     }) {
         return Err(ValidationError::new(
             "items",
