@@ -235,7 +235,11 @@ pub fn result_schema(op: &Operation) -> Value {
             ),
             ("next_cursor", json!({"type": "string"})),
         ];
-        if op.item_kind == ItemKind::Contact {
+        // Only these sources leave out single records that they can't read.
+        if matches!(
+            op.item_kind,
+            ItemKind::Contact | ItemKind::Event | ItemKind::Reminder
+        ) {
             properties.push(("omitted", json!({"type": "integer", "minimum": 1})));
         }
         object(properties, &["items"])

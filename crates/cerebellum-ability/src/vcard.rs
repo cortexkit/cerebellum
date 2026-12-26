@@ -1,7 +1,7 @@
 //! Host-neutral vCard 3.0/4.0 text projection, without native address-book APIs.
 
 use crate::{
-    ical::{components, split_quoted, unescape, ParseError, Property},
+    ical::{components_joining, split_quoted, unescape, ParseError, Property},
     items::{Contact, LabeledValue},
 };
 
@@ -9,7 +9,8 @@ use crate::{
 /// actual source memberships before the shared scope filter sees the contact.
 /// Binary/encoded text is refused rather than presented as a guessed name.
 pub fn parse(text: &str) -> Result<Vec<Contact>, ParseError> {
-    components(text)?
+    // vCard allows a label to be spelled as one TYPE list or as several TYPEs.
+    components_joining(text, Some("TYPE"))?
         .into_iter()
         .map(|card| {
             if card.name != "VCARD" || !card.children.is_empty() {
@@ -111,6 +112,26 @@ mod tests {
         assert_eq!(cards[1].phones[0].value, "+456");
         assert_eq!(cards[1].emails[0].value, "jane@example.test");
         assert!(cards.iter().all(|c| c.groups.is_empty()));
+    }
+    #[test]
+    fn repeated_types_read_like_one_list_and_other_repeats_are_refused() {
+        let card = |line: &str| {
+            parse(&format!(
+                "BEGIN:VCARD\nVERSION:3.0\nUID:one\nN:Doe;Jane;;;\n{line}\nEND:VCARD"
+            ))
+        };
+        let listed = card("TEL;TYPE=WORK,VOICE:123").unwrap();
+        assert_eq!(listed[0].phones[0].label.as_deref(), Some("WORK,VOICE"));
+        assert_eq!(card("TEL;TYPE=WORK;TYPE=VOICE:123").unwrap(), listed);
+        assert_eq!(card("TEL;TYPE=WORK;type=\"VOICE\":123").unwrap(), listed);
+        assert_eq!(
+            card("TEL;VALUE=text;VALUE=uri:123"),
+            Err(ParseError::Syntax)
+        );
+        // Only vCards may repeat it; calendar text stays strict.
+        assert!(
+            crate::ical::components("BEGIN:VEVENT\nATTACH;TYPE=a;TYPE=b:x\nEND:VEVENT").is_err()
+        );
     }
     #[test]
     fn malformed_or_encoded_vcard_text_is_not_guessed() {

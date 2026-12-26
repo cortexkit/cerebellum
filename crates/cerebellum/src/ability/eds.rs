@@ -5,13 +5,13 @@
 #[cfg(target_os = "linux")]
 mod native;
 
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, collections::BTreeSet, sync::Arc};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cerebellum_ability::{
     events::parse_occurrence_id,
     filter::TaggedItem,
-    ical::{Calendar, ParseError},
+    ical::{Calendar, Listing, ParseError},
     ids::validate_id,
     items::{Contact, Container, Group, GroupKind},
     time::SourceTimeZone,
@@ -88,10 +88,13 @@ pub(super) trait Bus {
 /// attachment, not from the request scope or from a scope-wide multi-source view.
 pub(super) trait Client {
     fn source_uid(&self) -> &str;
-    /// Each string is one vCard, or a calendar snapshot including complete UID
-    /// series: masters, detached overrides and referenced VTIMEZONE definitions.
+    /// Each string is one object as EDS returned it: a vCard, or a calendar
+    /// component with or without a VCALENDAR around it. All together they hold
+    /// complete UID series, masters and detached overrides.
     fn objects(&mut self) -> Result<Vec<String>, Refusal>;
     fn object(&mut self, uid: &str) -> Result<Option<String>, Refusal>;
+    /// The VTIMEZONE definition that a calendar's objects refer to as `id`.
+    fn time_zone(&mut self, id: &str) -> Result<Option<String>, Refusal>;
 }
 
 pub(super) struct EdsSource {
@@ -279,6 +282,7 @@ impl ReadAccess for Access {
         if get && target.is_none() {
             return Ok(read);
         }
+        let (mut readable, mut unreadable) = (0, None);
         for source in sources.iter().filter(|s| scope.ids().contains(&s.uid)) {
             if get && target.as_ref().is_some_and(|(s, _)| s != &source.uid) {
                 continue;
@@ -292,7 +296,7 @@ impl ReadAccess for Access {
                 continue;
             }
             self.check()?;
-            let objects = if let Some((_, local)) = &target {
+            let objects: Vec<_> = if let Some((_, local)) = &target {
                 let uid = if token == Token::Calendar {
                     parse_occurrence_id(local)
                         .map(|(uid, _)| uid)
@@ -304,34 +308,42 @@ impl ReadAccess for Access {
             } else {
                 client.objects()?
             };
-            for text in objects {
-                if token == Token::Contacts {
-                    // Each EDS object should contain exactly one vCard. A get
-                    // must fail if that one card cannot be read.
-                    let Some([mut contact]): Option<[Contact; 1]> = vcard::parse(&text)
-                        .ok()
-                        .and_then(|cards| cards.try_into().ok())
-                    else {
-                        if get {
-                            return Err(Refusal::SourceFailed);
-                        }
-                        read.omitted += 1;
-                        continue;
-                    };
-                    contact.id = encode_id(&actual_source, &contact.id)?;
-                    contact.groups = vec![actual_source.clone()];
-                    read.records.push(record(Item::Contact(contact)));
+            if token != Token::Contacts {
+                let calendar = read_calendar(client.as_mut(), &objects, read.time_zone.as_deref())?;
+                if let Some((_, local)) = &target {
+                    read.records
+                        .extend(project_one(token, &actual_source, &calendar, local)?);
                     continue;
                 }
-                read.records.extend(project(
-                    token,
-                    args,
-                    &actual_source,
-                    &text,
-                    read.time_zone.as_deref(),
-                    target.as_ref().map(|(_, id)| id.as_str()),
-                )?);
+                let listing = project_all(token, args, &actual_source, &calendar)?;
+                read.records.extend(listing.items);
+                read.omitted += listing.omitted;
+                readable += listing.read;
+                unreadable = unreadable.or(listing.error);
+                continue;
             }
+            for text in objects {
+                // Each EDS object should contain exactly one vCard. A get
+                // must fail if that one card cannot be read.
+                let Some([mut contact]): Option<[Contact; 1]> = vcard::parse(&text)
+                    .ok()
+                    .and_then(|cards| cards.try_into().ok())
+                else {
+                    if get {
+                        return Err(Refusal::SourceFailed);
+                    }
+                    read.omitted += 1;
+                    continue;
+                };
+                contact.id = encode_id(&actual_source, &contact.id)?;
+                contact.groups = vec![actual_source.clone()];
+                read.records.push(record(Item::Contact(contact)));
+            }
+        }
+        // An empty list would say that nothing is planned. Refuse instead when
+        // some event or task may belong in it and none at all could be read.
+        if let (0, 1.., Some(error)) = (readable, read.omitted, unreadable) {
+            return Err(refused(token, error));
         }
         Ok(read)
     }
@@ -344,69 +356,115 @@ fn record(item: Item) -> SourceRecord {
     }
 }
 
-fn project(
-    token: Token,
-    args: &ValidatedArgs,
-    source: &str,
-    text: &str,
-    zone: Option<&str>,
-    target: Option<&str>,
-) -> Result<Vec<SourceRecord>, Refusal> {
-    let failed = |error| match error {
+fn read_calendar(
+    client: &mut dyn Client,
+    objects: &[String],
+    computer_zone: Option<&str>,
+) -> Result<Calendar, Refusal> {
+    let mut calendar = Calendar::new(computer_zone).map_err(|_| Refusal::SourceFailed)?;
+    for text in objects {
+        calendar.add(text);
+    }
+    for id in calendar.missing_time_zones() {
+        if let Some(text) = client.time_zone(&id)? {
+            calendar.add_time_zone(&id, &text);
+        }
+    }
+    Ok(calendar)
+}
+
+fn refused(token: Token, error: ParseError) -> Refusal {
+    match error {
         ParseError::Unsupported if token == Token::Calendar => Refusal::RecurrenceUnsupported,
         ParseError::Unsupported
         | ParseError::Syntax
         | ParseError::SourceTimeZone
         | ParseError::IdTooLong => Refusal::SourceFailed,
-    };
-    let items: Vec<Item> = match token {
-        Token::Calendar | Token::Reminders => {
-            // Parse one UID at a time, keeping its master and overrides together.
-            let calendar = Calendar::parse(text, zone).map_err(failed)?;
-            if token == Token::Calendar {
-                let events = if let Some(id) = target {
-                    calendar
-                        .event(source, id)
-                        .map_err(failed)?
-                        .into_iter()
-                        .collect()
-                } else {
-                    calendar
-                        .events(
-                            source,
-                            args.as_json()["from_ms"]
-                                .as_i64()
-                                .ok_or(Refusal::ArgsInvalid)?,
-                            args.as_json()["to_ms"]
-                                .as_i64()
-                                .ok_or(Refusal::ArgsInvalid)?,
-                        )
-                        .map_err(failed)?
-                };
-                events.into_iter().map(Item::Event).collect()
-            } else {
-                calendar
-                    .reminders(source)
-                    .map_err(failed)?
-                    .into_iter()
-                    .map(Item::Reminder)
-                    .collect()
-            }
-        }
-        _ => return Err(Refusal::SourceFailed),
-    };
+    }
+}
+
+/// A get names one object, so any reading error is that object's own.
+fn project_one(
+    token: Token,
+    source: &str,
+    calendar: &Calendar,
+    id: &str,
+) -> Result<Vec<SourceRecord>, Refusal> {
+    let items: Vec<Item> = if token == Token::Calendar {
+        calendar
+            .event(source, id)
+            .map(|event| event.into_iter().map(Item::Event).collect())
+    } else {
+        calendar
+            .list_reminders(source, true)
+            .complete()
+            .map(|reminders| reminders.into_iter().map(Item::Reminder).collect())
+    }
+    .map_err(|error| refused(token, error))?;
     items
         .into_iter()
-        .map(|mut item| {
-            let encoded = encode_id(source, item.id())?;
-            match &mut item {
-                Item::Event(e) => e.id = encoded,
-                Item::Reminder(r) => r.id = encoded,
-                _ => return Err(Refusal::SourceFailed),
-            }
-            Ok(record(item))
-        })
+        .map(|item| identified(source, item))
         .collect()
+}
+
+fn project_all(
+    token: Token,
+    args: &ValidatedArgs,
+    source: &str,
+    calendar: &Calendar,
+) -> Result<Listing<SourceRecord>, Refusal> {
+    fn wrap<T>(listing: Listing<T>, item: fn(T) -> Item) -> Listing<Item> {
+        Listing {
+            items: listing.items.into_iter().map(item).collect(),
+            omitted: listing.omitted,
+            read: listing.read,
+            error: listing.error,
+        }
+    }
+    let listing = if token == Token::Calendar {
+        let bound = |key: &str| args.as_json()[key].as_i64().ok_or(Refusal::ArgsInvalid);
+        calendar
+            .list_events(source, bound("from_ms")?, bound("to_ms")?)
+            .map(|events| wrap(events, Item::Event))
+            .map_err(|error| refused(token, error))?
+    } else {
+        wrap(
+            calendar.list_reminders(source, args.include_completed()),
+            Item::Reminder,
+        )
+    };
+    let mut records = Vec::new();
+    // An id that doesn't fit can't be given out, so its object counts as
+    // unreadable: once, however many occurrences it has in the window.
+    let mut too_long = BTreeSet::new();
+    for item in listing.items {
+        let uid =
+            parse_occurrence_id(item.id()).map_or_else(|_| item.id().to_owned(), |(uid, _)| uid);
+        match identified(source, item) {
+            Ok(record) => records.push(record),
+            Err(_) => {
+                too_long.insert(uid);
+            }
+        }
+    }
+    Ok(Listing {
+        items: records,
+        omitted: listing.omitted + too_long.len(),
+        read: listing.read - too_long.len(),
+        error: listing
+            .error
+            .or((!too_long.is_empty()).then_some(ParseError::IdTooLong)),
+    })
+}
+
+fn identified(source: &str, mut item: Item) -> Result<SourceRecord, Refusal> {
+    let encoded = encode_id(source, item.id())?;
+    match &mut item {
+        Item::Event(event) => event.id = encoded,
+        Item::Reminder(reminder) => reminder.id = encoded,
+        _ => return Err(Refusal::SourceFailed),
+    }
+    Ok(record(item))
 }
 
 /// Include the actual source UID because EDS object UIDs need not be unique

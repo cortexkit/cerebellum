@@ -104,37 +104,43 @@ impl ContactsStore {
         }
     }
 
-    /// Fetch individual records in one group. Run on the helper's store
-    /// worker, which bounds the request. `Err(None)` means Contacts reported
-    /// failure without an NSError.
+    /// Fetch individual records in one group, or only the one whose identifier
+    /// is `only`. Run on the helper's store worker, which bounds the request.
+    /// `Err(None)` means Contacts reported failure without an NSError.
     pub fn contacts_in_group(
         &self,
         id: &str,
+        only: Option<&str>,
     ) -> Result<Vec<ContactReading>, Option<FrameworkError>> {
-        self.contacts(ContactSource::Group(id))
+        self.contacts(ContactSource::Group(id), only)
     }
 
-    /// Fetch individual records in one container. Run on the helper's store
-    /// worker, which bounds the request. `Err(None)` means Contacts reported
-    /// failure without an NSError.
+    /// Fetch individual records in one container, or only the one whose
+    /// identifier is `only`. Run on the helper's store worker, which bounds the
+    /// request. `Err(None)` means Contacts reported failure without an NSError.
     pub fn contacts_in_container(
         &self,
         id: &str,
+        only: Option<&str>,
     ) -> Result<Vec<ContactReading>, Option<FrameworkError>> {
-        self.contacts(ContactSource::Container(id))
+        self.contacts(ContactSource::Container(id), only)
     }
 
     fn contacts(
         &self,
         source: ContactSource<'_>,
+        only: Option<&str>,
     ) -> Result<Vec<ContactReading>, Option<FrameworkError>> {
         autoreleasepool(|_| {
+            let only = only.map(NSString::from_str);
             let request = contact_request(source);
             let (sender, receiver) = mpsc::channel();
             let block = RcBlock::new(move |contact: NonNull<CNContact>, _: NonNull<Bool>| {
                 // SAFETY: Contacts supplies a live contact for this call.
-                let reading = read_contact(unsafe { contact.as_ref() });
-                let _ = sender.send(reading);
+                let contact = unsafe { contact.as_ref() };
+                if let Some(reading) = read_wanted(contact, only.as_deref(), read_contact) {
+                    let _ = sender.send(reading);
+                }
             });
             let mut error = None;
             // SAFETY: the request contains a Contacts predicate and keys; the
@@ -216,6 +222,19 @@ pub struct ContactReading {
     pub phones: Vec<LabeledValue>,
 }
 
+/// Compare the identifier before converting anything else. The predicate for a
+/// group or container can't be combined with one for an identifier, so a single
+/// lookup is still handed every record there.
+fn read_wanted<T>(
+    contact: &CNContact,
+    only: Option<&NSString>,
+    read: impl FnOnce(&CNContact) -> T,
+) -> Option<T> {
+    // SAFETY: every fetch requests the identifier key.
+    let wanted = only.is_none_or(|only| *unsafe { contact.identifier() } == *only);
+    wanted.then(|| read(contact))
+}
+
 fn read_contact(contact: &CNContact) -> ContactReading {
     autoreleasepool(|_| {
         // SAFETY: the fetch explicitly requested all six keys, so every
@@ -250,6 +269,29 @@ fn read_contact(contact: &CNContact) -> ContactReading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lookup_converts_only_the_wanted_contact() {
+        autoreleasepool(|_| {
+            // SAFETY: new contacts are made in memory, without opening a store,
+            // and each has an identifier of its own.
+            let contacts = [(); 3].map(|()| unsafe { CNContact::new() });
+            // SAFETY: a new contact has all its keys.
+            let wanted = unsafe { contacts[1].identifier() };
+            let converted = |only: Option<&NSString>| {
+                let mut converted = Vec::new();
+                for contact in &contacts {
+                    // SAFETY: as above.
+                    let read = |contact: &CNContact| unsafe { contact.identifier() }.to_string();
+                    converted.extend(read_wanted(contact, only, read));
+                }
+                converted
+            };
+            assert_eq!(converted(None).len(), 3);
+            assert_eq!(converted(Some(&wanted)), [wanted.to_string()]);
+            assert!(converted(Some(&NSString::from_str("missing"))).is_empty());
+        });
+    }
 
     #[test]
     fn contact_requests_use_a_predicate_and_keep_individual_records() {

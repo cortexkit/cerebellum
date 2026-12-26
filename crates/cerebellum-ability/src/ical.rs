@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
 use chrono_tz::{GapInfo, Tz};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 
 use crate::{
     events::{occurrence_id, overlaps_window, parse_occurrence_id},
@@ -73,142 +73,173 @@ impl Component {
     }
 }
 
-fn eds_components(texts: &[String]) -> Result<Vec<Component>, ParseError> {
-    let mut result = Vec::new();
-    for text in texts {
-        for root in components(text)? {
-            if root.name == "VCALENDAR" {
-                result.extend(root.children);
-            } else {
-                result.push(root);
-            }
-        }
-    }
-    Ok(result)
-}
-
-/// EDS can return bare components without their VTIMEZONE definitions. Fetch
-/// only referenced definitions not already carried by the source snapshot.
-pub fn eds_missing_time_zones(texts: &[String]) -> Result<Vec<String>, ParseError> {
-    fn collect(component: &Component, ids: &mut BTreeSet<String>) {
-        for p in &component.properties {
-            if let Some(id) = p.params.get("TZID") {
-                ids.insert(id.clone());
-            }
-        }
-        for child in &component.children {
-            collect(child, ids);
-        }
-    }
-    let components = eds_components(texts)?;
-    let mut referenced = BTreeSet::new();
-    let mut defined = BTreeSet::new();
-    for component in components {
-        if component.name == "VTIMEZONE" {
-            defined.insert(component.text("TZID")?.ok_or(ParseError::Unsupported)?);
-        } else {
-            collect(&component, &mut referenced);
-        }
-    }
-    Ok(referenced.difference(&defined).cloned().collect())
-}
-
-/// Join one EDS source's object list before projecting it. Detached overrides
-/// must be parsed with their masters, not as independent events. Repeated,
-/// identical zone definitions are harmless; conflicting ones fail closed.
-pub fn join_eds_objects(texts: &[String]) -> Result<String, ParseError> {
-    fn render(component: &Component, out: &mut String) -> Result<(), ParseError> {
-        out.push_str(&format!("BEGIN:{}\r\n", component.name));
-        for p in &component.properties {
-            out.push_str(&p.name);
-            for (key, value) in &p.params {
-                if value.contains('"') {
-                    return Err(ParseError::Unsupported);
-                }
-                out.push_str(&format!(";{key}=\"{value}\""));
-            }
-            out.push(':');
-            out.push_str(&p.value);
-            out.push_str("\r\n");
-        }
-        for child in &component.children {
-            render(child, out)?;
-        }
-        out.push_str(&format!("END:{}\r\n", component.name));
-        Ok(())
-    }
-    let mut zones = BTreeMap::new();
-    let mut output = String::new();
-    for component in eds_components(texts)? {
-        if component.name == "VTIMEZONE" {
-            let id = component.text("TZID")?.ok_or(ParseError::Unsupported)?;
-            if let Some(prior) = zones.insert(id, component.clone()) {
-                if prior != component {
-                    return Err(ParseError::Unsupported);
-                }
-                continue;
-            }
-        } else if !matches!(component.name.as_str(), "VEVENT" | "VTODO") {
-            return Err(ParseError::Unsupported);
-        }
-        render(&component, &mut output)?;
-    }
-    Ok(output)
-}
-
 #[cfg(test)]
-mod eds_tests {
+mod source_tests {
     use super::*;
 
-    #[test]
-    fn ical_eds_object_lists_keep_overrides_with_masters_and_deduplicate_equal_zones() {
-        let zone = "BEGIN:VTIMEZONE\nTZID:Private/Zone\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE";
-        let master = "BEGIN:VEVENT\nUID:series\nDTSTART;TZID=Private/Zone:20250101T090000\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT";
-        let detached = "BEGIN:VEVENT\nUID:series\nRECURRENCE-ID;TZID=Private/Zone:20250102T090000\nDTSTART;TZID=Private/Zone:20250102T110000\nDURATION:PT1H\nEND:VEVENT";
-        assert_eq!(
-            eds_missing_time_zones(&[master.into(), detached.into()]).unwrap(),
-            ["Private/Zone"]
-        );
-        let texts = [
-            format!("BEGIN:VCALENDAR\n{master}\n{zone}\nEND:VCALENDAR"),
-            format!("BEGIN:VCALENDAR\n{zone}\n{detached}\nEND:VCALENDAR"),
-        ];
-        assert!(eds_missing_time_zones(&texts).unwrap().is_empty());
-        let joined = join_eds_objects(&texts).unwrap();
-        let calendar = Calendar::parse(&joined, Some("Europe/Berlin")).unwrap();
-        let events = calendar
-            .events("source", 1_735_689_600_000, 1_735_948_800_000)
-            .unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].start_ms, Some(1_735_718_400_000));
-        assert_eq!(events[1].start_ms, Some(1_735_812_000_000));
-        for event in events {
-            assert_eq!(calendar.event("source", &event.id).unwrap(), Some(event));
+    const FROM: i64 = 1_735_689_600_000; // 2025-01-01T00:00:00Z
+    const TO: i64 = 1_735_948_800_000; // 2025-01-04T00:00:00Z
+    const ZONE: &str = "BEGIN:VTIMEZONE\nTZID:Private/Zone\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE";
+    const ZONED: &str = "BEGIN:VEVENT\nUID:zoned\nDTSTART;TZID=Private/Zone:20250101T090000\nDURATION:PT1H\nEND:VEVENT";
+    const GOOD: &str = "BEGIN:VEVENT\nUID:good\nDTSTART:20250102T090000Z\nEND:VEVENT";
+
+    fn gather(texts: &[&str]) -> Calendar {
+        let mut calendar = Calendar::new(Some("Europe/Berlin")).unwrap();
+        for text in texts {
+            calendar.add(text);
         }
-        assert_eq!(
-            join_eds_objects(&[texts[0].clone(), zone.replace("+0100", "+0200")]),
-            Err(ParseError::Unsupported)
-        );
+        calendar
+    }
+    fn list(calendar: &Calendar) -> Listing<Event> {
+        calendar.list_events("source", FROM, TO).unwrap()
+    }
+    fn ids(listing: &Listing<Event>) -> Vec<&str> {
+        listing
+            .items
+            .iter()
+            .map(|event| event.id.as_str())
+            .collect()
     }
 
     #[test]
-    fn ical_eds_unresolved_zones_and_malformed_snapshots_never_become_utc() {
-        let text = "BEGIN:VEVENT\nUID:zone\nDTSTART;TZID=Unknown/Zone:20250101T090000\nEND:VEVENT";
-        let joined = join_eds_objects(&[text.into()]).unwrap();
-        let calendar = Calendar::parse(&joined, Some("Europe/Berlin")).unwrap();
-        assert_eq!(
-            calendar.events("source", 1_735_689_600_000, 1_735_948_800_000),
-            Err(ParseError::Unsupported)
-        );
-        assert_eq!(
-            join_eds_objects(&["BEGIN:VEVENT\nEND:VTODO".into()]),
-            Err(ParseError::Syntax)
-        );
+    fn ical_source_objects_keep_overrides_with_masters_and_share_equal_zones() {
+        let master = "BEGIN:VEVENT\nUID:series\nDTSTART;TZID=Private/Zone:20250101T090000\nDURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT";
+        let detached = "BEGIN:VEVENT\nUID:series\nRECURRENCE-ID;TZID=Private/Zone:20250102T090000\nDTSTART;TZID=Private/Zone:20250102T110000\nDURATION:PT1H\nEND:VEVENT";
+        let mut bare = gather(&[master, detached]);
+        assert_eq!(bare.missing_time_zones(), ["Private/Zone"]);
+        bare.add_time_zone("Private/Zone", ZONE);
+        assert!(bare.missing_time_zones().is_empty());
+        let wrapped = gather(&[
+            &format!("BEGIN:VCALENDAR\n{master}\n{ZONE}\nEND:VCALENDAR"),
+            &format!("BEGIN:VCALENDAR\n{ZONE}\n{detached}\nEND:VCALENDAR"),
+        ]);
+        assert!(wrapped.missing_time_zones().is_empty());
+        for calendar in [bare, wrapped] {
+            let events = list(&calendar).complete().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].start_ms, Some(1_735_718_400_000));
+            assert_eq!(events[1].start_ms, Some(1_735_812_000_000));
+            for event in events {
+                assert_eq!(calendar.event("source", &event.id).unwrap(), Some(event));
+            }
+        }
+    }
+
+    #[test]
+    fn ical_conflicting_unreadable_or_unknown_zones_leave_out_only_their_events() {
+        let other = ZONE.replace("+0100", "+0200");
+        for zones in [vec![ZONE, &other], vec![ZONE, &other, ZONE], vec![]] {
+            let mut calendar = gather(&[ZONED, GOOD]);
+            for zone in &zones {
+                calendar.add(zone);
+            }
+            let listing = list(&calendar);
+            assert_eq!(ids(&listing), ["good"]);
+            assert_eq!((listing.omitted, listing.read), (1, 1));
+            assert_eq!(listing.error, Some(ParseError::Unsupported));
+        }
+        // A broken definition must not be replaced by the rules that happen to
+        // be known under the same name.
+        let named = ZONED.replace("Private/Zone", "Europe/Berlin");
+        let mut calendar = gather(&[&named, GOOD]);
+        assert_eq!(ids(&list(&calendar)), ["zoned", "good"]);
+        calendar.add_time_zone("Europe/Berlin", "BEGIN:VTIMEZONE\nbroken\nEND:VTIMEZONE");
+        assert_eq!(ids(&list(&calendar)), ["good"]);
+    }
+
+    #[test]
+    fn ical_an_unreadable_object_is_counted_once_and_the_others_are_listed() {
+        for bad in [
+            // Each has no readable time at all.
+            "BEGIN:VEVENT\nEND:VTODO",
+            "BEGIN:VEVENT\nUID:bad\nno colon\nDTSTART:20190101T090000Z\nEND:VEVENT",
+            "BEGIN:VEVENT\nUID:bad\nDTSTART:never\nEND:VEVENT",
+            "BEGIN:VJOURNAL\nUID:bad\nEND:VJOURNAL",
+            // These say that they are in the window.
+            "BEGIN:VEVENT\nDTSTART:20250102T090000Z\nEND:VEVENT",
+            "BEGIN:VEVENT\nUID:bad\nDTSTART:20250102T090000Z\nSUMMARY:bad \\escape\nEND:VEVENT",
+            // A series and its override are one event.
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART:20250101T090000Z\nRRULE:FREQ=HOURLY\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nRECURRENCE-ID:20250102T090000Z\nDTSTART:bad\nEND:VEVENT\nEND:VCALENDAR",
+        ] {
+            for texts in [[bad, GOOD], [GOOD, bad]] {
+                let listing = list(&gather(&texts));
+                assert_eq!(ids(&listing), ["good"], "{bad}");
+                assert_eq!((listing.omitted, listing.read), (1, 1), "{bad}");
+                assert!(listing.error.is_some(), "{bad}");
+            }
+        }
+    }
+
+    #[test]
+    fn ical_an_unreadable_event_is_counted_only_if_it_can_touch_the_window() {
+        for (properties, omitted) in [
+            // Unknown zone, but years before, days before, too close, and after.
+            ("DTSTART;TZID=No/Zone:20190101T090000", 0),
+            ("DTSTART;TZID=No/Zone:20241229T090000", 0),
+            ("DTSTART;TZID=No/Zone:20241230T090000", 1),
+            ("DTSTART;TZID=No/Zone:20250105T090000", 1),
+            ("DTSTART;TZID=No/Zone:20250107T090000", 0),
+            // The end, not the start, reaches the window.
+            ("DTSTART;TZID=No/Zone:20190101T090000\nDTEND;TZID=No/Zone:20250102T090000", 1),
+            ("DTSTART;TZID=No/Zone:20241201T090000\nDURATION:P5W", 1),
+            ("DTSTART;TZID=No/Zone:20241201T090000\nDURATION:P1W", 0),
+            ("DTSTART;TZID=No/Zone:20190101T090000\nDTEND:bad", 1),
+            // A rule counts until its end; without one it may still go on.
+            ("DTSTART;VALUE=DATE:20190101\nRRULE:FREQ=DAILY;BYHOUR=9;UNTIL=20200101", 0),
+            ("DTSTART;VALUE=DATE:20190101\nRRULE:FREQ=DAILY;BYHOUR=9;UNTIL=20250101", 1),
+            ("DTSTART:20190101T090000Z\nRRULE:FREQ=HOURLY", 1),
+            ("DTSTART:20190101T090000Z\nRRULE:FREQ=HOURLY;COUNT=2", 1),
+            ("DTSTART:20260101T090000Z\nRRULE:FREQ=HOURLY;UNTIL=bad", 1),
+            ("DTSTART;TZID=No/Zone:20260101T090000\nRRULE:FREQ=HOURLY", 0),
+            // So does an extra date.
+            ("DTSTART;TZID=No/Zone:20190101T090000\nRDATE:20190102T090000Z,20250102T090000Z", 1),
+            ("DTSTART;TZID=No/Zone:20190101T090000\nRDATE:20190102T090000Z", 0),
+            ("DTSTART;TZID=No/Zone:20190101T090000\nRDATE;VALUE=PERIOD:20190102T090000Z/20250102T090000Z", 1),
+        ] {
+            let bad = format!("BEGIN:VEVENT\nUID:bad\n{properties}\nEND:VEVENT");
+            let listing = list(&gather(&[&bad, GOOD]));
+            assert_eq!(ids(&listing), ["good"], "{properties}");
+            assert_eq!(listing.omitted, omitted, "{properties}");
+            // Counted or not, it wasn't read.
+            assert_eq!(listing.read, 1, "{properties}");
+            assert!(listing.error.is_some(), "{properties}");
+        }
+        for (moved, omitted) in [("20250102T090000Z", 1), ("20190103T090000Z", 0)] {
+            let series = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:bad\nDTSTART;TZID=No/Zone:20190101T090000\nEND:VEVENT\nBEGIN:VEVENT\nUID:bad\nRECURRENCE-ID:20190101T090000Z\nDTSTART:{moved}\nEND:VEVENT\nEND:VCALENDAR");
+            assert_eq!(list(&gather(&[&series, GOOD])).omitted, omitted, "{moved}");
+        }
+    }
+
+    #[test]
+    fn ical_an_unreadable_task_is_counted_unless_it_is_known_to_be_unwanted() {
+        let task = |uid: &str, rest: &str| format!("BEGIN:VTODO\nUID:{uid}\n{rest}\nEND:VTODO");
+        let calendar = gather(&[
+            &task("good", "SUMMARY:Good"),
+            &task("bad", "DUE:bad"),
+            &task("done", "DUE:bad\nSTATUS:COMPLETED"),
+            &task("done-at", "COMPLETED:bad"),
+        ]);
+        for (include_completed, omitted) in [(false, 1), (true, 3)] {
+            let listing = calendar.list_reminders("list", include_completed);
+            assert_eq!(listing.items.len(), 1);
+            assert_eq!(listing.items[0].id, "good");
+            assert_eq!((listing.omitted, listing.read), (omitted, 1));
+            assert_eq!(listing.error, Some(ParseError::Unsupported));
+        }
     }
 }
 
 /// Unfold before splitting content lines; quoted parameter delimiters are data.
 pub(crate) fn components(text: &str) -> Result<Vec<Component>, ParseError> {
+    components_joining(text, None)
+}
+
+/// As `components`, but a property may repeat the parameter `joined`. Its
+/// values are kept as one comma-separated list; other repeats are refused.
+pub(crate) fn components_joining(
+    text: &str,
+    joined: Option<&str>,
+) -> Result<Vec<Component>, ParseError> {
     let mut lines: Vec<String> = Vec::new();
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -241,13 +272,20 @@ pub(crate) fn components(text: &str) -> Result<Vec<Component>, ParseError> {
         let mut params = BTreeMap::new();
         for field in &fields[1..] {
             let (key, value) = field.split_once('=').ok_or(ParseError::Syntax)?;
-            if key.is_empty()
-                || value.is_empty()
-                || params
-                    .insert(key.to_ascii_uppercase(), value.trim_matches('"').to_owned())
-                    .is_some()
-            {
+            if key.is_empty() || value.is_empty() {
                 return Err(ParseError::Syntax);
+            }
+            let value = value.trim_matches('"');
+            match params.entry(key.to_ascii_uppercase()) {
+                Entry::Vacant(entry) => {
+                    entry.insert(value.to_owned());
+                }
+                Entry::Occupied(mut entry) if joined == Some(entry.key().as_str()) => {
+                    let list: &mut String = entry.get_mut();
+                    list.push(',');
+                    list.push_str(value);
+                }
+                Entry::Occupied(_) => return Err(ParseError::Syntax),
             }
         }
         if name == "BEGIN" {
@@ -459,71 +497,203 @@ impl Span {
     }
 }
 
-/// Parsed calendar. Keep all detached overrides for a UID in the same object;
+/// What a list could read from one source, and what it had to leave out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    /// Unreadable objects that may belong in `items`. One that is readable
+    /// enough to show that it doesn't is not counted.
+    pub omitted: usize,
+    /// Objects read in full, including those that don't belong in `items`.
+    pub read: usize,
+    /// Why the first unreadable object failed, whether it was counted or not.
+    pub error: Option<ParseError>,
+}
+impl<T> Listing<T> {
+    fn leave_out(&mut self, error: ParseError, may_belong: bool) {
+        self.omitted += usize::from(may_belong);
+        self.error.get_or_insert(error);
+    }
+
+    /// The items, or the first reading error if any object was unreadable.
+    pub fn complete(self) -> Result<Vec<T>, ParseError> {
+        self.error.map_or(Ok(self.items), Err)
+    }
+}
+
+type Series<'a> = BTreeMap<String, Vec<&'a Component>>;
+type Unnamed<'a> = Vec<(&'a Component, ParseError)>;
+
+/// One source's objects. Add a series' master and all its detached overrides;
 /// otherwise neither expansion nor the unsupported-event exclusion proof is safe.
 #[derive(Clone, Debug)]
 pub struct Calendar {
     objects: Vec<Component>,
-    zones: BTreeMap<String, Component>,
+    /// `None` marks a zone whose definitions contradict each other or can't be
+    /// read. Times in it stay unresolved.
+    zones: BTreeMap<String, Option<Component>>,
     source_zone: SourceTimeZone,
+    /// One error for each added object that could not be read at all.
+    unparsed: Vec<ParseError>,
 }
 impl Calendar {
-    pub fn parse(text: &str, computer_zone: Option<&str>) -> Result<Self, ParseError> {
-        let source_zone = SourceTimeZone::from_iana_name(computer_zone)
-            .map_err(|_| ParseError::SourceTimeZone)?;
-        let roots = components(text)?;
-        let mut objects = Vec::new();
-        let mut zones = BTreeMap::new();
-        for root in roots {
-            let children = if root.name == "VCALENDAR" {
-                root.children
-            } else {
-                vec![root]
-            };
-            for child in children {
-                match child.name.as_str() {
-                    "VTIMEZONE" => {
-                        let id = child.text("TZID")?.ok_or(ParseError::Unsupported)?;
-                        if zones.insert(id, child).is_some() {
-                            return Err(ParseError::Unsupported);
-                        }
-                    }
-                    "VEVENT" | "VTODO" => objects.push(child),
-                    _ => return Err(ParseError::Unsupported),
-                }
-            }
-        }
+    pub fn new(computer_zone: Option<&str>) -> Result<Self, ParseError> {
         Ok(Self {
-            objects,
-            zones,
-            source_zone,
+            objects: Vec::new(),
+            zones: BTreeMap::new(),
+            source_zone: SourceTimeZone::from_iana_name(computer_zone)
+                .map_err(|_| ParseError::SourceTimeZone)?,
+            unparsed: Vec::new(),
         })
     }
 
-    pub fn events(
+    /// Read one object's text once. Only the error is kept from an object that
+    /// can't be read, so that it doesn't take the source's other objects along.
+    pub fn add(&mut self, text: &str) {
+        let roots = match components(text) {
+            Ok(roots) => roots,
+            Err(error) => {
+                self.unparsed.push(error);
+                return;
+            }
+        };
+        for child in roots.into_iter().flat_map(calendar_children) {
+            match child.name.as_str() {
+                "VTIMEZONE" => self.define_zone(child),
+                "VEVENT" | "VTODO" => self.objects.push(child),
+                _ => self.unparsed.push(ParseError::Unsupported),
+            }
+        }
+    }
+
+    /// The zones that the added objects name without defining them. EDS can
+    /// return components without their VTIMEZONE definitions.
+    pub fn missing_time_zones(&self) -> Vec<String> {
+        fn collect<'a>(component: &'a Component, ids: &mut BTreeSet<&'a String>) {
+            ids.extend(
+                component
+                    .properties
+                    .iter()
+                    .filter_map(|p| p.params.get("TZID")),
+            );
+            for child in &component.children {
+                collect(child, ids);
+            }
+        }
+        let mut ids = BTreeSet::new();
+        for object in &self.objects {
+            collect(object, &mut ids);
+        }
+        ids.into_iter()
+            .filter(|id| !self.zones.contains_key(*id))
+            .cloned()
+            .collect()
+    }
+
+    /// Add the definition fetched for `id`. An unreadable one leaves only the
+    /// events in that zone unresolved.
+    pub fn add_time_zone(&mut self, id: &str, text: &str) {
+        match components(text) {
+            Ok(roots) => {
+                for child in roots.into_iter().flat_map(calendar_children) {
+                    if child.name == "VTIMEZONE" {
+                        self.define_zone(child);
+                    }
+                }
+            }
+            Err(_) => {
+                self.zones.insert(id.to_owned(), None);
+            }
+        }
+    }
+
+    fn define_zone(&mut self, zone: Component) {
+        // No event can refer to a definition without a readable name.
+        let Ok(Some(id)) = zone.text("TZID") else {
+            return;
+        };
+        match self.zones.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(zone));
+            }
+            // Objects of one source often repeat the same definition.
+            Entry::Occupied(mut entry) => {
+                if entry.get().as_ref() != Some(&zone) {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+
+    /// Read one text whose every object must be readable.
+    #[cfg(test)]
+    fn parse(text: &str, computer_zone: Option<&str>) -> Result<Self, ParseError> {
+        let mut calendar = Self::new(computer_zone)?;
+        calendar.add(text);
+        match calendar.unparsed.first() {
+            Some(&error) => Err(error),
+            None => Ok(calendar),
+        }
+    }
+
+    #[cfg(test)]
+    fn events(&self, calendar: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, ParseError> {
+        self.list_events(calendar, from_ms, to_ms)?.complete()
+    }
+
+    #[cfg(test)]
+    fn reminders(&self, list: &str) -> Result<Vec<Reminder>, ParseError> {
+        self.list_reminders(list, true).complete()
+    }
+
+    fn listing<T>(&self) -> Listing<T> {
+        Listing {
+            items: Vec::new(),
+            omitted: self.unparsed.len(),
+            read: 0,
+            error: self.unparsed.first().copied(),
+        }
+    }
+
+    /// A series counts as one object: if any part of it can't be read, none of
+    /// its occurrences is certain.
+    pub fn list_events(
         &self,
         calendar: &str,
         from_ms: i64,
         to_ms: i64,
-    ) -> Result<Vec<Event>, ParseError> {
+    ) -> Result<Listing<Event>, ParseError> {
         if from_ms >= to_ms {
             return Err(ParseError::Syntax);
         }
-        let mut output = Vec::new();
-        for (uid, objects) in self.series()? {
-            let master = master(&objects)?;
-            match self.expand(&uid, master, &objects, calendar, from_ms, to_ms) {
-                Ok(items) => output.extend(items),
-                Err(_) if self.proved_outside(master, &objects, from_ms, to_ms) => {}
-                Err(e) => return Err(e),
+        let mut listing = self.listing();
+        let (series, unnamed) = self.series();
+        for (object, error) in unnamed {
+            listing.leave_out(error, may_touch(&[object], from_ms, to_ms));
+        }
+        for (uid, objects) in series {
+            let items = master(&objects).and_then(|master| {
+                match self.expand(&uid, master, &objects, calendar, from_ms, to_ms) {
+                    Err(_) if self.proved_outside(master, &objects, from_ms, to_ms) => {
+                        Ok(Vec::new())
+                    }
+                    expanded => expanded,
+                }
+            });
+            match items {
+                Ok(items) => {
+                    listing.read += 1;
+                    listing.items.extend(items);
+                }
+                Err(error) => listing.leave_out(error, may_touch(&objects, from_ms, to_ms)),
             }
         }
-        output.sort_by(|a, b| {
+        listing.items.sort_by(|a, b| {
             a.start_ms
                 .cmp(&b.start_ms)
                 .then(a.id.as_bytes().cmp(b.id.as_bytes()))
         });
-        Ok(output)
+        Ok(listing)
     }
 
     /// Lookup validates the complete series, then verifies original-start membership.
@@ -534,7 +704,13 @@ impl Calendar {
             .as_ref()
             .map(|(uid, _)| uid.as_str())
             .unwrap_or(id);
-        let series = self.series()?;
+        if let Some(&error) = self.unparsed.first() {
+            return Err(error);
+        }
+        let (series, unnamed) = self.series();
+        if let Some(&(_, error)) = unnamed.first() {
+            return Err(error);
+        }
         let Some(objects) = series.get(uid) else {
             return Ok(None);
         };
@@ -571,46 +747,151 @@ impl Calendar {
         Ok(None)
     }
 
-    pub fn reminders(&self, list: &str) -> Result<Vec<Reminder>, ParseError> {
-        self.objects
-            .iter()
-            .filter(|o| o.name == "VTODO")
-            .map(|o| {
-                let due_ms = o
-                    .one("DUE")?
-                    .map(|p| DateValue::property(p).and_then(|d| self.resolve(&d)))
-                    .transpose()?;
-                let completed_ms = o
-                    .one("COMPLETED")?
-                    .map(|p| DateValue::property(p).and_then(|d| self.resolve(&d)))
-                    .transpose()?;
-                Ok(Reminder {
-                    id: o.text("UID")?.ok_or(ParseError::Unsupported)?,
-                    list: list.to_owned(),
-                    title: o.text("SUMMARY")?,
-                    notes: o.text("DESCRIPTION")?,
-                    due_ms,
-                    completed: Some(
-                        o.text("STATUS")?.as_deref() == Some("COMPLETED") || completed_ms.is_some(),
-                    ),
-                    completed_ms,
-                    ..Reminder::default()
-                })
-            })
-            .collect()
+    /// `include_completed` says whether the caller wants completed tasks; one
+    /// that is only readable enough to say that it is completed isn't counted
+    /// as omitted otherwise.
+    pub fn list_reminders(&self, list: &str, include_completed: bool) -> Listing<Reminder> {
+        let mut listing = self.listing();
+        for object in self.objects.iter().filter(|o| o.name == "VTODO") {
+            match self.reminder(object, list) {
+                Ok(reminder) => {
+                    listing.read += 1;
+                    listing.items.push(reminder);
+                }
+                Err(error) => {
+                    let completed = object.all("STATUS").any(|p| p.value == "COMPLETED")
+                        || object.all("COMPLETED").next().is_some();
+                    listing.leave_out(error, include_completed || !completed);
+                }
+            }
+        }
+        listing
     }
 
-    fn series(&self) -> Result<BTreeMap<String, Vec<&Component>>, ParseError> {
-        let mut series: BTreeMap<String, Vec<&Component>> = BTreeMap::new();
-        for object in self.objects.iter().filter(|o| o.name == "VEVENT") {
-            let uid = object
-                .text("UID")?
-                .filter(|s| !s.is_empty())
-                .ok_or(ParseError::Unsupported)?;
-            series.entry(uid).or_default().push(object);
-        }
-        Ok(series)
+    fn reminder(&self, object: &Component, list: &str) -> Result<Reminder, ParseError> {
+        let due_ms = if let Some(due) = object.one("DUE")? {
+            Some(self.resolve(&DateValue::property(due)?)?)
+        } else if object.one("DTSTART")?.is_some() && object.one("DURATION")?.is_some() {
+            // The other way that iCalendar writes when a task is due.
+            Some(self.bounds(&self.definition(object)?)?.1)
+        } else {
+            None
+        };
+        let completed_ms = object
+            .one("COMPLETED")?
+            .map(|p| DateValue::property(p).and_then(|d| self.resolve(&d)))
+            .transpose()?;
+        Ok(Reminder {
+            id: object.text("UID")?.ok_or(ParseError::Unsupported)?,
+            list: list.to_owned(),
+            title: object.text("SUMMARY")?,
+            notes: object.text("DESCRIPTION")?,
+            due_ms,
+            completed: Some(
+                object.text("STATUS")?.as_deref() == Some("COMPLETED") || completed_ms.is_some(),
+            ),
+            completed_ms,
+            ..Reminder::default()
+        })
     }
+
+    /// Events by UID, and those whose UID is missing or unreadable.
+    fn series(&self) -> (Series<'_>, Unnamed<'_>) {
+        let mut series = Series::new();
+        let mut unnamed = Unnamed::new();
+        for object in self.objects.iter().filter(|o| o.name == "VEVENT") {
+            match object.text("UID") {
+                Ok(Some(uid)) if !uid.is_empty() => series.entry(uid).or_default().push(object),
+                Ok(_) => unnamed.push((object, ParseError::Unsupported)),
+                Err(error) => unnamed.push((object, error)),
+            }
+        }
+        (series, unnamed)
+    }
+}
+fn calendar_children(root: Component) -> Vec<Component> {
+    if root.name == "VCALENDAR" {
+        root.children
+    } else {
+        vec![root]
+    }
+}
+
+/// Whether an unreadable series could have an occurrence in the window, going
+/// only by its dates as written. A date that can't be read leaves it open.
+fn may_touch(objects: &[&Component], from: i64, to: i64) -> bool {
+    // The real instants are less than two days from the written times: up to a
+    // day for the time zone, known or not, and one for an all-day end.
+    let ms = |local: NaiveDateTime| local.and_utc().timestamp_millis();
+    match written_span(objects) {
+        Ok((first, last)) => {
+            ms(first) - 2 * DAY_MS < to && last.is_none_or(|last| ms(last) + 2 * DAY_MS >= from)
+        }
+        Err(_) => true,
+    }
+}
+
+/// The earliest and the latest time written in a series. The latest is `None`
+/// when a rule doesn't say when it ends.
+fn written_span(
+    objects: &[&Component],
+) -> Result<(NaiveDateTime, Option<NaiveDateTime>), ParseError> {
+    fn written(text: &str) -> Result<NaiveDateTime, ParseError> {
+        Ok(DateValue::bare(text)?.local)
+    }
+    fn later(start: NaiveDateTime, duration: &str) -> Result<NaiveDateTime, ParseError> {
+        let span = Span::parse(duration)?;
+        Duration::try_days(span.days)
+            .zip(Duration::try_seconds(span.seconds))
+            .and_then(|(days, seconds)| start.checked_add_signed(days)?.checked_add_signed(seconds))
+            .ok_or(ParseError::Unsupported)
+    }
+    let mut times = Vec::new();
+    let mut open_ended = false;
+    for object in objects {
+        // Such an override moves every later occurrence, too.
+        if object
+            .all("RECURRENCE-ID")
+            .any(|p| p.params.contains_key("RANGE"))
+        {
+            return Err(ParseError::Unsupported);
+        }
+        let start = written(&object.required("DTSTART")?.value)?;
+        let end = match (object.one("DTEND")?, object.one("DURATION")?) {
+            (Some(end), _) => written(&end.value)?,
+            (None, Some(duration)) => later(start, &duration.value)?,
+            (None, None) => start,
+        };
+        times.extend([start, end]);
+        let length = (end - start).max(Duration::zero());
+        for text in object.all("RDATE").flat_map(|p| p.value.split(',')) {
+            let (start, end) = text
+                .split_once('/')
+                .map_or((text, None), |(start, end)| (start, Some(end)));
+            let start = written(start)?;
+            times.push(start);
+            times.push(match end {
+                Some(end) if end.starts_with('P') => later(start, end)?,
+                Some(end) => written(end)?,
+                None => start
+                    .checked_add_signed(length)
+                    .ok_or(ParseError::Unsupported)?,
+            });
+        }
+        for rule in object.all("RRULE") {
+            match parts(&rule.value)?.get("UNTIL") {
+                Some(until) => times.push(
+                    written(until)?
+                        .checked_add_signed(length)
+                        .ok_or(ParseError::Unsupported)?,
+                ),
+                None => open_ended = true,
+            }
+        }
+    }
+    let first = times.iter().min().ok_or(ParseError::Unsupported)?;
+    let last = times.iter().max().filter(|_| !open_ended);
+    Ok((*first, last.copied()))
 }
 fn master<'a>(objects: &[&'a Component]) -> Result<&'a Component, ParseError> {
     let mut masters = Vec::new();
@@ -942,7 +1223,10 @@ impl Calendar {
         Ok(items)
     }
     fn until_ms(&self, until: &DateValue, start: &DateValue) -> Result<i64, ParseError> {
-        if until.date_only {
+        // An all-day series ends on a calendar date, like it starts on one, so
+        // both are resolved in the source's zone. UTC midnight would cut off
+        // the last day west of UTC.
+        if until.date_only && !start.date_only {
             return Ok(until.local.and_utc().timestamp_millis());
         }
         let mut until = until.clone();
@@ -1086,8 +1370,9 @@ impl Calendar {
         if zone == "UTC" {
             return Ok(value.local.and_utc().timestamp_millis());
         }
-        if let Some(zone) = self.zones.get(zone) {
-            return resolve_custom(zone, value.local);
+        if let Some(definition) = self.zones.get(zone) {
+            let definition = definition.as_ref().ok_or(ParseError::Unsupported)?;
+            return resolve_custom(definition, value.local);
         }
         let zone: Tz = zone.parse().map_err(|_| ParseError::Unsupported)?;
         match zone.from_local_datetime(&value.local) {
@@ -1563,6 +1848,51 @@ mod tests {
     }
 
     #[test]
+    fn ical_vtodo_with_start_and_duration_is_due_at_its_end() {
+        for (properties, due) in [
+            (
+                "DTSTART:20260101T100000Z\nDURATION:PT1H",
+                Some("20260101T110000Z"),
+            ),
+            // A day keeps the wall time when the clocks change; 24 hours don't.
+            (
+                "DTSTART:20250308T090000\nDURATION:P1D",
+                Some("20250309T130000Z"),
+            ),
+            (
+                "DTSTART:20250308T090000\nDURATION:PT24H",
+                Some("20250309T140000Z"),
+            ),
+            (
+                "DTSTART;VALUE=DATE:20250308\nDURATION:P2D",
+                Some("20250310T040000Z"),
+            ),
+            // An explicit due time wins, and neither half is enough alone.
+            (
+                "DTSTART:20260101T100000Z\nDUE:20260102T100000Z\nDURATION:PT1H",
+                Some("20260102T100000Z"),
+            ),
+            ("DTSTART:20260101T100000Z", None),
+            ("DURATION:PT1H", None),
+            ("SUMMARY:Someday", None),
+        ] {
+            let c = Calendar::parse(
+                &format!("BEGIN:VTODO\nUID:task\n{properties}\nEND:VTODO"),
+                Some("America/New_York"),
+            )
+            .unwrap();
+            let tasks = c.reminders("list").unwrap();
+            assert_eq!(tasks[0].due_ms, due.map(ms), "{properties}");
+        }
+        let c = Calendar::parse(
+            "BEGIN:VTODO\nUID:task\nDTSTART:20260101T100000Z\nDURATION:soon\nEND:VTODO",
+            Some("UTC"),
+        )
+        .unwrap();
+        assert_eq!(c.reminders("list"), Err(ParseError::Unsupported));
+    }
+
+    #[test]
     fn ical_all_day_uses_source_dates_and_missing_midnight_first_instant() {
         let c = Calendar::parse("BEGIN:VEVENT\nUID:date\nDTSTART;VALUE=DATE:20181104\nDTEND;VALUE=DATE:20181105\nRRULE:FREQ=DAILY;COUNT=2\nEND:VEVENT", Some("America/Sao_Paulo")).unwrap();
         let events = list(&c, "20181104T000000Z", "20181107T000000Z").unwrap();
@@ -1575,6 +1905,37 @@ mod tests {
             c.event("source", &events[0].id).unwrap().as_ref(),
             Some(&events[0])
         );
+    }
+
+    #[test]
+    fn ical_date_only_until_includes_its_day_in_every_zone() {
+        for zone in [
+            "America/Los_Angeles",
+            "UTC",
+            "Asia/Tokyo",
+            "Pacific/Auckland",
+        ] {
+            let c = Calendar::parse("BEGIN:VEVENT\nUID:date\nDTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;UNTIL=20260103\nEND:VEVENT", Some(zone)).unwrap();
+            let events = list(&c, "20251230T000000Z", "20260108T000000Z").unwrap();
+            let starts: Vec<_> = events
+                .iter()
+                .map(|e| e.start_date.as_deref().unwrap())
+                .collect();
+            assert_eq!(starts, ["2026-01-01", "2026-01-02", "2026-01-03"], "{zone}");
+            for event in &events {
+                assert_eq!(
+                    c.event("source", &event.id).unwrap().as_ref(),
+                    Some(event),
+                    "{zone}"
+                );
+            }
+        }
+        // A timed end stays an instant, inclusive to the second.
+        for (until, count) in [("20260103T170000Z", 3), ("20260103T165959Z", 2)] {
+            let c = Calendar::parse(&format!("BEGIN:VEVENT\nUID:timed\nDTSTART;TZID=America/Los_Angeles:20260101T090000\nRRULE:FREQ=DAILY;UNTIL={until}\nEND:VEVENT"), Some("America/Los_Angeles")).unwrap();
+            let events = list(&c, "20251230T000000Z", "20260108T000000Z").unwrap();
+            assert_eq!(events.len(), count, "{until}");
+        }
     }
 
     #[test]

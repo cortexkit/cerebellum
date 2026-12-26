@@ -247,7 +247,12 @@ trait ContactSource {
     fn group_readings(&self) -> Result<Vec<GroupReading>>;
     fn account_readings(&self) -> Result<Vec<ContainerReading>>;
     fn group_accounts(&self, id: &str) -> Result<Vec<ContainerReading>>;
-    fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>>;
+    /// The container's records, or only the one whose identifier is `only`.
+    fn records(
+        &self,
+        container: &ContactContainer,
+        only: Option<&str>,
+    ) -> Result<Vec<ContactReading>>;
 }
 
 impl ContactSource for ContactsStore {
@@ -263,10 +268,16 @@ impl ContactSource for ContactsStore {
         self.containers_for_group(id).map_err(|_| FAILED)
     }
 
-    fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>> {
+    fn records(
+        &self,
+        container: &ContactContainer,
+        only: Option<&str>,
+    ) -> Result<Vec<ContactReading>> {
         match container {
-            ContactContainer::Group(group) => self.contacts_in_group(&group.identifier),
-            ContactContainer::Account(account) => self.contacts_in_container(&account.identifier),
+            ContactContainer::Group(group) => self.contacts_in_group(&group.identifier, only),
+            ContactContainer::Account(account) => {
+                self.contacts_in_container(&account.identifier, only)
+            }
         }
         .map_err(|_| FAILED)
     }
@@ -371,10 +382,7 @@ fn contact_call(
     let only_id = args.as_json()["id"].as_str();
     let mut contacts = BTreeMap::new();
     for (id, container) in bound {
-        for reading in source.records(&container)? {
-            if only_id.is_some_and(|id| id != reading.identifier) {
-                continue;
-            }
+        for reading in source.records(&container, only_id)? {
             // A successful bound predicate is membership evidence for the
             // individual record it returned, not for other linked records.
             let contact = contacts
@@ -682,7 +690,10 @@ mod contacts_setup_tests {
     use std::{
         io::{Read, Write},
         os::unix::net::UnixStream,
-        sync::{Arc, Mutex},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        },
         thread::{self, JoinHandle},
         time::Duration,
     };
@@ -701,6 +712,7 @@ mod contacts_setup_tests {
 
     struct FixtureContacts {
         trace: Trace,
+        converted: AtomicUsize,
         second_group: bool,
     }
 
@@ -767,12 +779,16 @@ mod contacts_setup_tests {
             }])
         }
 
-        fn records(&self, container: &ContactContainer) -> Result<Vec<ContactReading>> {
+        fn records(
+            &self,
+            container: &ContactContainer,
+            only: Option<&str>,
+        ) -> Result<Vec<ContactReading>> {
             let id = container.id();
             self.record(ReadOp::Records(id.clone()));
             let local = || record("10-linked-local", "Alex", "alex@bound.example");
             let neighbor = || record("11-linked-remote", "Alex", "alex@unbound.example");
-            Ok(match id.as_str() {
+            let mut records = match id.as_str() {
                 "g:local" => vec![local()],
                 "a:local" => vec![
                     record("20-account-only", "Alexander", "p@bound.example"),
@@ -781,7 +797,10 @@ mod contacts_setup_tests {
                 ],
                 "g:neighbor" | "a:neighbor" => vec![neighbor()],
                 _ => panic!("invented container: {id}"),
-            })
+            };
+            records.retain(|record| only.is_none_or(|only| only == record.identifier));
+            self.converted.fetch_add(records.len(), Ordering::Relaxed);
+            Ok(records)
         }
     }
 
@@ -798,6 +817,7 @@ mod contacts_setup_tests {
                 completion: None,
                 contacts: FixtureContacts {
                     trace: Trace::default(),
+                    converted: AtomicUsize::new(0),
                     second_group: false,
                 },
             }
@@ -1046,6 +1066,25 @@ mod contacts_setup_tests {
                     ReadOp::Records("a:local".into()),
                     ReadOp::Records("g:local".into()),
                 ]
+            );
+        }
+    }
+
+    #[test]
+    fn a_contact_lookup_converts_only_that_contact() {
+        for (op, args, converted) in [
+            ("contacts.list", json!({}), 4),
+            // Once in the group and once in the account that both hold it.
+            ("contacts.get", json!({"id":"10-linked-local"}), 2),
+            ("contacts.get", json!({"id":"20-account-only"}), 1),
+            ("contacts.get", json!({"id":"invented"}), 0),
+        ] {
+            let mut store = PimStore(FixtureFramework::new(3));
+            let _ = call(&mut store, op, args.clone());
+            assert_eq!(
+                store.0.contacts.converted.load(Ordering::Relaxed),
+                converted,
+                "{op} {args}"
             );
         }
     }

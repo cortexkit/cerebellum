@@ -813,6 +813,13 @@ mod tests {
         assert_eq!(parsed.body.as_deref(), Some(expected));
         assert_eq!(parsed.body_state, BodyState::Html);
         assert_eq!(parsed.body_failure, None);
+        // HTML allows both `</head>` and `<body>` to be left out.
+        let parsed = parse(
+            b"Content-Type: text/html\r\n\r\n<!doctype html><html><head><title>T</title><p>42</p></html>",
+        )
+        .unwrap();
+        assert_eq!(parsed.body.as_deref(), Some("42"));
+        assert_eq!(parsed.body_state, BodyState::Html);
         // An HTML alternative that comes first still loses to plain text.
         let alternative = format!(
             "Content-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\n{html}\r\n\

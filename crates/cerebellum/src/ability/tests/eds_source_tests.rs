@@ -11,6 +11,7 @@ struct FakeData {
     _activatable: Vec<String>,
     sources: Vec<EdsContainer>,
     objects: BTreeMap<String, Vec<(String, String)>>,
+    zones: BTreeMap<String, String>,
     redirected: Option<String>,
     zone: Option<String>,
     calls: Arc<Mutex<Vec<String>>>,
@@ -23,6 +24,7 @@ impl Default for FakeData {
             _activatable: ACCEPTED_BUS_NAMES.map(str::to_owned).into(),
             sources: vec![],
             objects: BTreeMap::new(),
+            zones: BTreeMap::new(),
             redirected: None,
             zone: Some("UTC".into()),
             calls: Arc::new(Mutex::new(vec![])),
@@ -57,6 +59,7 @@ impl Bus for FakeData {
         let actual = self.redirected.as_ref().unwrap_or(&source.uid).clone();
         Ok(Box::new(FakeClient {
             objects: self.objects.get(&actual).cloned().unwrap_or_default(),
+            zones: self.zones.clone(),
             source: actual,
             calls: self.calls.clone(),
         }))
@@ -66,6 +69,7 @@ impl Bus for FakeData {
 struct FakeClient {
     source: String,
     objects: Vec<(String, String)>,
+    zones: BTreeMap<String, String>,
     calls: Arc<Mutex<Vec<String>>>,
 }
 impl Client for FakeClient {
@@ -89,6 +93,13 @@ impl Client for FakeClient {
             .iter()
             .find(|(id, _)| id == uid)
             .map(|(_, text)| text.clone()))
+    }
+    fn time_zone(&mut self, id: &str) -> Result<Option<String>, Refusal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("zone:{}:{id}", self.source));
+        Ok(self.zones.get(id).cloned())
     }
 }
 
@@ -777,10 +788,23 @@ async fn eds_source_calendar_get_parses_only_its_uid_and_redirected_get_does_not
         ],
     );
     let (planes, _) = eds_fixture(fake);
-    assert_refusal(
+    let listed = body(
         &reserved(
             &planes,
             call(Token::Calendar, "events.list", args(Token::Calendar)),
+        )
+        .await,
+    );
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["omitted"], 1);
+    assert_refusal(
+        &reserved(
+            &planes,
+            call(
+                Token::Calendar,
+                "events.get",
+                json!({"id":eds::encode_id("bound", "bad").unwrap()}),
+            ),
         )
         .await,
         "ability_source_failed",
@@ -838,4 +862,259 @@ async fn eds_source_oversized_recurring_id_refuses_source_failed_not_recurrence(
         .await,
         "ability_source_failed",
     );
+}
+
+/// One list call for the bound source.
+async fn list(planes: &Planes, token: Token, args: Value) -> Frame {
+    reserved(planes, call(token, list_op(token), args)).await
+}
+async fn get(planes: &Planes, token: Token, id: &Value) -> Frame {
+    reserved(planes, call(token, get_op(token), json!({"id":id}))).await
+}
+fn bare_event(uid: &str, rest: &str) -> (String, String) {
+    (
+        uid.into(),
+        format!("BEGIN:VEVENT\nUID:{uid}\n{rest}\nEND:VEVENT"),
+    )
+}
+
+#[tokio::test]
+async fn eds_source_attendee_with_two_delegates_is_listed_with_the_other_events() {
+    let mut fake = data(
+        Token::Calendar,
+        vec![
+            bare_event("delegated", "DTSTART:20250102T090000Z\nSUMMARY:Delegated\nATTENDEE;CN=\"Doe, Jane\";DELEGATED-TO=\"mailto:a@example.invalid\",\"mailto:b@example.invalid\":mailto:c@example.invalid"),
+            bare_event("plain", "DTSTART;TZID=Private/Zone:20250101T090000\nSUMMARY:Plain"),
+        ],
+    );
+    fake.zones.insert(
+        "Private/Zone".into(),
+        "BEGIN:VTIMEZONE\nTZID:Private/Zone\nBEGIN:STANDARD\nDTSTART:19700101T000000\nTZOFFSETFROM:+0100\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE".into(),
+    );
+    let (planes, calls) = eds_fixture(fake);
+    // The first day has only the other event; the second day has both.
+    for (days, titles) in [(1, vec!["Plain"]), (2, vec!["Plain", "Delegated"])] {
+        let mut window = args(Token::Calendar);
+        window["to_ms"] = json!(1735689600000_i64 + days * 86_400_000);
+        let reply = body(&list(&planes, Token::Calendar, window).await);
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(
+            items.iter().map(|item| &item["title"]).collect::<Vec<_>>(),
+            titles
+        );
+        assert_eq!(items[0]["start_ms"], 1735718400000_i64);
+        assert!(reply.get("omitted").is_none());
+        for item in items {
+            assert_eq!(
+                body(&get(&planes, Token::Calendar, &item["id"]).await)["item"],
+                *item
+            );
+        }
+    }
+    // One zone query for each read that saw the event naming the zone.
+    assert_eq!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| *call == "zone:bound:Private/Zone")
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn eds_source_lists_count_unreadable_objects_on_every_page() {
+    for (token, bad) in [
+        (
+            Token::Calendar,
+            "BEGIN:VEVENT\nUID:bad\nDTSTART:20250101T090000Z\nRRULE:FREQ=HOURLY\nEND:VEVENT",
+        ),
+        (
+            Token::Calendar,
+            "BEGIN:VEVENT\nUID:bad\nDTSTART;TZID=No/Zone:20250101T090000\nEND:VEVENT",
+        ),
+        (Token::Reminders, "BEGIN:VTODO\nUID:bad\nDUE:bad\nEND:VTODO"),
+    ] {
+        let (planes, _) = eds_fixture(data(
+            token,
+            vec![
+                ("a".into(), text(token, "a")),
+                ("bad".into(), bad.into()),
+                ("b".into(), text(token, "b")),
+            ],
+        ));
+        let mut page = args(token);
+        page["limit"] = json!(1);
+        for last in [false, true] {
+            let reply = body(&list(&planes, token, page.clone()).await);
+            assert_eq!(reply["items"].as_array().unwrap().len(), 1, "{bad}");
+            assert_eq!(reply["omitted"], 1, "{bad}");
+            assert_eq!(reply.get("next_cursor").is_none(), last, "{bad}");
+            if !last {
+                page["cursor"] = reply["next_cursor"].clone();
+            }
+        }
+        assert_refusal(
+            &get(
+                &planes,
+                token,
+                &json!(eds::encode_id("bound", "bad").unwrap()),
+            )
+            .await,
+            if token == Token::Calendar {
+                "ability_recurrence_unsupported"
+            } else {
+                "ability_source_failed"
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn eds_source_unreadable_events_outside_the_window_are_not_counted() {
+    let old =
+        (0..10).map(|n| bare_event(&format!("old{n}"), "DTSTART;TZID=No/Zone:20190101T090000"));
+    let (planes, _) = eds_fixture(data(
+        Token::Calendar,
+        old.clone()
+            .chain([("good".into(), text(Token::Calendar, "good"))])
+            .collect(),
+    ));
+    let reply = body(&list(&planes, Token::Calendar, args(Token::Calendar)).await);
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert!(reply.get("omitted").is_none());
+
+    // Alone, they say as clearly that the window is empty.
+    let (planes, _) = eds_fixture(data(Token::Calendar, old.collect()));
+    let reply = body(&list(&planes, Token::Calendar, args(Token::Calendar)).await);
+    assert_eq!(reply["items"], json!([]));
+    assert!(reply.get("omitted").is_none());
+}
+
+#[tokio::test]
+async fn eds_source_an_unreadable_calendar_does_not_take_another_one_along() {
+    let mut fake = data(Token::Calendar, vec![bare_event("bad", "DTSTART:bad")]);
+    fake.sources.push(source(Token::Calendar, "other"));
+    let mut request = call(Token::Calendar, "events.list", args(Token::Calendar));
+    request["params"]["scope"][Token::Calendar.info().scope_key] = json!(["bound", "other"]);
+    // Nothing is readable while the second calendar is empty.
+    let (planes, _) = eds_fixture(fake.clone());
+    assert_refusal(
+        &reserved(&planes, request.clone()).await,
+        "ability_recurrence_unsupported",
+    );
+    fake.objects.insert(
+        "other".into(),
+        vec![("good".into(), text(Token::Calendar, "good"))],
+    );
+    let (planes, _) = eds_fixture(fake);
+    let reply = body(&reserved(&planes, request).await);
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["omitted"], 1);
+}
+
+#[tokio::test]
+async fn eds_source_an_object_with_an_oversized_id_is_counted_once() {
+    let uid = "u".repeat(1500);
+    // Each occurrence id fits by itself, but not with its calendar's id added.
+    let series = bare_event(&uid, "DTSTART:20250101T090000Z\nRRULE:FREQ=DAILY;COUNT=3");
+    let (planes, _) = eds_fixture(data(
+        Token::Calendar,
+        vec![series, ("good".into(), text(Token::Calendar, "good"))],
+    ));
+    let mut window = args(Token::Calendar);
+    window["to_ms"] = json!(1735689600000_i64 + 3 * 86_400_000);
+    let reply = body(&list(&planes, Token::Calendar, window).await);
+    assert_eq!(reply["items"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["omitted"], 1);
+}
+
+#[tokio::test]
+async fn eds_source_all_day_series_keeps_its_last_day_in_every_zone() {
+    for zone in ["America/Los_Angeles", "UTC", "Asia/Tokyo"] {
+        let mut fake = data(
+            Token::Calendar,
+            vec![bare_event(
+                "series",
+                "DTSTART;VALUE=DATE:20260101\nRRULE:FREQ=DAILY;UNTIL=20260103",
+            )],
+        );
+        fake.zone = Some(zone.into());
+        let (planes, _) = eds_fixture(fake);
+        // 30 December 2025 to 5 January 2026, UTC.
+        let window = json!({"from_ms":1767052800000_i64,"to_ms":1767571200000_i64});
+        let reply = body(&list(&planes, Token::Calendar, window).await);
+        let items = reply["items"].as_array().unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| &item["start_date"])
+                .collect::<Vec<_>>(),
+            ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "{zone}"
+        );
+        assert_eq!(
+            body(&get(&planes, Token::Calendar, &items[2]["id"]).await)["item"],
+            items[2],
+            "{zone}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn eds_source_task_with_start_and_duration_has_a_due_time() {
+    for (properties, due) in [
+        // 2026-01-01T11:00:00Z
+        (
+            "DTSTART:20260101T100000Z\nDURATION:PT1H",
+            json!(1767265200000_i64),
+        ),
+        // 09:00 in New York on both sides of the clock change.
+        (
+            "DTSTART;TZID=America/New_York:20250308T090000\nDURATION:P1D",
+            json!(1741525200000_i64),
+        ),
+        ("SUMMARY:Someday", Value::Null),
+    ] {
+        let object = format!("BEGIN:VTODO\nUID:task\n{properties}\nEND:VTODO");
+        let (planes, _) = eds_fixture(data(Token::Reminders, vec![("task".into(), object)]));
+        let item = body(&list(&planes, Token::Reminders, json!({})).await)["items"][0].clone();
+        assert_eq!(item["due_ms"], due, "{properties}");
+        assert_eq!(
+            body(&get(&planes, Token::Reminders, &item["id"]).await)["item"],
+            item
+        );
+    }
+}
+
+#[tokio::test]
+async fn eds_source_contact_with_two_phone_types_is_listed_and_read() {
+    let card = |uid: &str, phone: &str| {
+        (
+            uid.to_owned(),
+            format!("BEGIN:VCARD\nVERSION:3.0\nUID:{uid}\nN:{uid};Given;;;\n{phone}\nEND:VCARD"),
+        )
+    };
+    let (planes, _) = eds_fixture(data(
+        Token::Contacts,
+        vec![
+            card("list", "TEL;TYPE=WORK,VOICE:123"),
+            card("repeated", "TEL;TYPE=WORK;TYPE=VOICE:123"),
+        ],
+    ));
+    let reply = body(&list(&planes, Token::Contacts, json!({})).await);
+    assert!(reply.get("omitted").is_none());
+    let items = reply["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert_eq!(
+            item["phones"],
+            json!([{"label":"WORK,VOICE","value":"123"}])
+        );
+        assert_eq!(
+            body(&get(&planes, Token::Contacts, &item["id"]).await)["item"],
+            *item
+        );
+    }
 }
