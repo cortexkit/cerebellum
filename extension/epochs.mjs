@@ -138,6 +138,18 @@ export class InteractionEpochs {
     this.countNavigation(record);
   }
 
+  // The navigation guard stopped a page load in an embedded frame, and Chrome
+  // shows its error page there. That page never has an observer, but it replaced
+  // the one the person could use, whose observer reported their input as it
+  // happened. So samples can skip it, and what was read of the rest of the tab
+  // stays valid. A new page in the frame has another document and needs an
+  // observer again. If Chrome didn't name a new document, nothing was replaced.
+  embeddedLoadStopped(tabId, frameId, documentId) {
+    const record = this.records.get(tabId);
+    if (!record || frameId === 0 || !documentId || record.confirmedDocuments.get(frameId) === documentId) return;
+    record.errorDocuments.set(frameId, documentId);
+  }
+
   beginAction(tabId) {
     const record = this.record(tabId);
     const action = { record, marks: new Map() };
@@ -369,7 +381,7 @@ export class InteractionEpochs {
       requireMember();
       const request = timeout => bounded(this.chrome.tabs.sendMessage(tabId, { kind: "agent-sentinel", operation: "sample" }, frame.documentId ? { documentId: frame.documentId } : { frameId: frame.frameId }), "dispatch", timeout);
       const errorDocument = () => !!frame.documentId && record.errorDocuments.get(frame.frameId) === frame.documentId;
-      if (errorDocument()) continue;
+      if (errorDocument()) { record.documents.delete(frame.frameId); continue; }
       const saved = record.documents.get(frame.frameId);
       let observation;
       try { observation = await request(); }
