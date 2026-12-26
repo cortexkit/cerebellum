@@ -56,7 +56,9 @@ pub async fn fenced_home(test: &str, hang_guard: Duration) -> Option<PathBuf> {
     );
     let mut command = tokio::process::Command::new(exe);
     command
-        .args(["--exact", test, "--nocapture"])
+        // The parent already selected this exact test. An explicitly selected
+        // ignored test must not be skipped on the second invocation.
+        .args(["--exact", test, "--include-ignored", "--nocapture"])
         .envs(cortexkit_test_support::fenced_subc_daemon_env(home.path()))
         .env(FIXTURE_HOME, home.path())
         .env(PHASE_LOG_ENV, &phase_log)

@@ -743,6 +743,24 @@ async fn browser_flow_missing_grant_never_asks_or_launches() {
 }
 
 #[tokio::test]
+async fn fenced_home_runs_an_explicitly_selected_ignored_test() {
+    assert!(
+        managed_settings::fenced_home("fenced_home_ignored_fixture", HANG_GUARD)
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[ignore = "helper: child of fenced_home_runs_an_explicitly_selected_ignored_test"]
+async fn fenced_home_ignored_fixture() {
+    let home = managed_settings::fenced_home("fenced_home_ignored_fixture", HANG_GUARD)
+        .await
+        .expect("the parent supplied a fenced home");
+    assert!(home.is_dir());
+}
+
+#[tokio::test]
 #[ignore = "manual: requires a release-attested computer build; on macOS, app resolution can ask ScreenCaptureKit for windows and requires an approved desktop"]
 async fn computer_flow_missing_grant_never_asks() {
     #[cfg(target_os = "macos")]
