@@ -28,6 +28,10 @@ const HISTORY_LOAD_MS = 250;
 const LEAVE_MS = 5000;
 const COUNTERS_MS = 1000;
 const DETACH_RETRY_MS = 50;
+// How long Chrome gets to end a session itself that it doesn't let us end, and
+// how often we ask again after that (see letGoOfTab).
+const SELF_END_MS = 500;
+const LINGER_MS = [1000, 30000];
 const BLANK = "about:blank";
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -166,6 +170,8 @@ export class Agent {
     this.popupFlags = new Set();
     this.pendingAttaches = new Set();
     this.focusHolds = new Map();
+    // Tabs where a session of ours is over for us, but not yet for Chrome.
+    this.lingering = new Map();
   }
 
   connect(epoch, contract = new ServiceContract()) {
@@ -822,22 +828,49 @@ export class Agent {
   }
 
   // Chrome refuses to end our session while the tab holds a document that we may not
-  // touch, for example another extension's frame. It ends the session itself then, and
-  // its notice can come after the refusal, or even before its answer to our attach. A
-  // failure here would cost every agent the connection, so ask again until the session
-  // is over.
+  // touch, for example another extension's frame. Mostly it ends the session itself then,
+  // and its notice can come after the refusal, or even before its answer to our attach.
+  //
+  // A session that began in the very moment the frame came can stay (seen in Chrome 156
+  // and 159). Chrome then refuses every command of ours for as long as it refuses to end
+  // the session, so nothing of ours can happen in that tab, and other tabs have sessions
+  // of their own. A failure here would cost every agent the connection. So the plan is
+  // over, and the session is ended as soon as Chrome allows it.
   async letGoOfTab(state) {
-    for (let left = DETACH_MS / DETACH_RETRY_MS; ; left--) {
+    for (let left = SELF_END_MS / DETACH_RETRY_MS; ; left--) {
       try { return await this.chrome.debugger.detach({ tabId: state.tabId }); }
       catch (error) {
         const kind = attachFailureKind(error);
         if (!state.attached || kind === "not_attached" || kind === "tab_gone") return;
-        if (left <= 0 || kind !== "extension_page" && kind !== "browser_page") throw error;
+        if (kind !== "extension_page" && kind !== "browser_page") throw error;
         if (state.sessionEnded) return;
+        if (left <= 0) return this.endLater(state.tabId);
       }
       await new Promise(resolve => setTimeout(resolve, DETACH_RETRY_MS));
       if (!state.attached) return;
     }
+  }
+
+  // Until then the tab says what a read says about such a frame. Once the frame is gone,
+  // the next plan's attach takes the session over (see attach), unless this was sooner.
+  endLater(tabId, wait = LINGER_MS[0]) {
+    clearTimeout(this.lingering.get(tabId));
+    this.lingering.set(tabId, setTimeout(async () => {
+      const again = () => this.endLater(tabId, Math.min(wait * 2, LINGER_MS[1]));
+      // A plan on this tab may have taken the session over, and ends it itself.
+      if ([...this.active].some(state => state.tabId === tabId)) return again();
+      try { await this.chrome.debugger.detach({ tabId }); }
+      catch (error) {
+        const kind = attachFailureKind(error);
+        if (kind === "extension_page" || kind === "browser_page") return again();
+      }
+      this.sessionOver(tabId);
+    }, wait));
+  }
+
+  sessionOver(tabId) {
+    clearTimeout(this.lingering.get(tabId));
+    this.lingering.delete(tabId);
   }
 
   async detach(state) {

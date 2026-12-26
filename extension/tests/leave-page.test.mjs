@@ -34,7 +34,11 @@ async function extension(t, contract = EXTENSION_REVISION) {
   const bridge = new NativeBridge(f.chrome, f.agent);
   bridge.connect();
   const port = f.chrome.ports.at(-1);
-  t.after(async () => { bridge.drop(); await bridge.disconnecting; });
+  t.after(async () => {
+    bridge.drop();
+    await bridge.disconnecting;
+    for (const tabId of f.agent.lingering.keys()) f.agent.sessionOver(tabId);
+  });
   const relay = (id, body) => port.onMessage.emit({ type: "relay", message: { id, epoch: 60, body } });
   port.onMessage.emit({ type: "host_accepted", protocol: 1, epoch: 60 });
   relay(0, { type: "contract", revision: contract });
@@ -344,6 +348,65 @@ test("Chrome can say that a session has ended before it has answered our request
   assert.equal(f.bridge.port, f.port, "still connected");
   assert.equal(f.agent.active.size, 0);
   assert.equal((await f.ask(f.cdp([read]))).refused.attach_reason, "extension_frame");
+});
+
+// In the very moment that the frame comes, Chrome can still accept our attach. Then it
+// neither ends that session nor lets us end it until the frame is gone.
+async function stuck(t) {
+  const f = await extension(t);
+  f.page.foreign = false;
+  const { attach, detach, sendCommand } = f.chrome.debugger;
+  let session = false;
+  f.chrome.debugger.attach = async target => {
+    await attach(target);
+    if (session) throw new Error(`Another debugger is already attached to the tab with id: ${target.tabId}.`);
+    session = true;
+  };
+  f.chrome.debugger.detach = async target => {
+    await detach(target);
+    if (f.page.foreign) throw new Error(FOREIGN);
+    if (!session) throw new Error(`Debugger is not attached to the tab with id: ${target.tabId}.`);
+    session = false;
+  };
+  f.chrome.debugger.sendCommand = async (...command) => {
+    if (f.page.arrives) f.page.foreign = true;
+    if (f.page.foreign) throw new Error(FOREIGN);
+    return sendCommand(...command);
+  };
+  f.page.arrives = true;
+  const started = performance.now();
+  const { refused, result } = await f.ask(f.cdp([read]));
+  assert.ok(refused || result.results[0].error, JSON.stringify(result));
+  assert.ok(performance.now() - started < 2000, "nobody waits for that tab");
+  f.page.arrives = false;
+  assert.equal(f.bridge.port, f.port, "still connected");
+  assert.equal(f.agent.active.size, 0);
+  assert.equal((await f.ask(f.cdp([read]))).refused.attach_reason, "extension_frame");
+  assert.equal(session, true);
+  return { ...f, attached: () => session };
+}
+
+test("a session that Chrome neither ends nor lets us end costs no agent the connection", async t => {
+  const f = await stuck(t);
+  f.page.foreign = false;
+  // The next plan takes the session over and ends it with its own.
+  const { result, refused } = await f.ask(f.cdp([read]));
+  assert.ok(result, JSON.stringify(refused));
+  assert.equal(f.attached(), false);
+});
+
+test("such a session is ended when the frame is gone, also without another plan", { timeout: 10000 }, async t => {
+  const f = await stuck(t);
+  f.page.foreign = false;
+  while (f.attached()) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(f.agent.lingering.size, 0);
+});
+
+test("such a session isn't asked for any more once Chrome has ended it", async t => {
+  const f = await stuck(t);
+  assert.equal(f.agent.lingering.size, 1);
+  f.chrome.debugger.onDetach.emit({ tabId: 2 }, "target_closed");
+  assert.equal(f.agent.lingering.size, 0);
 });
 
 test("a session that Chrome never ends gives up the connection as before", async t => {
