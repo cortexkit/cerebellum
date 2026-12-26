@@ -738,7 +738,6 @@ impl ConsentEffects for BrowserEffects {
             ));
         };
         let desk = self.1.upgrade();
-        let removals = management.agent_grants().revoke_drain.unread();
         let elected = elect(
             &management,
             card.kind,
@@ -747,22 +746,6 @@ impl ConsentEffects for BrowserEffects {
             &completion,
             desk.as_deref().map(|desk| WebsiteAnswer { desk, record }),
         )?;
-        let refused = matches!(
-            completion.result.lock().unwrap().as_ref(),
-            Some((_, BrowserGrantSettlement::NotRecorded { .. }))
-        );
-        if elected && refused && card.write().is_some() && removals.was_unread() {
-            // The removals come first. Nobody used the answer, so it comes again, and
-            // its question is put together again from the saved card.
-            management
-                .browser_consent
-                .forget(std::slice::from_ref(&card.elicitation_id));
-            management.unsettle_agent_website(&card.elicitation_id);
-            if let Some(desk) = &desk {
-                desk.forget_website_effect(&card.elicitation_id);
-            }
-            return Err(ApplyFailed("the removals aren't read yet".into()));
-        }
         if !elected && !*completion.done.borrow() {
             return Err(ApplyFailed(
                 "the elected browser caller has not marked its effect applied".into(),

@@ -281,3 +281,54 @@ test("an attach that times out after the page was left says so and keeps the con
   assert.equal(f.agent.active.size, 0);
   assert.notEqual(f.bridge.port, null);
 });
+
+test("a frame that comes during a read costs no agent the connection", async t => {
+  // Chrome ends the session itself and refuses ours. Its notice comes before that, after
+  // it, or not at all.
+  for (const [name, notice] of [["before", 0], ["after", 120], ["never", undefined]]) {
+    await t.test(name, async t => {
+      const f = await extension(t);
+      f.page.foreign = false;
+      const { detach } = f.chrome.debugger;
+      let refusals = 0, ended = false;
+      f.chrome.debugger.detach = async target => {
+        await detach(target);
+        if (ended && notice === undefined && refusals > 2) throw new Error(`Debugger is not attached to the tab with id: ${target.tabId}.`);
+        if (ended) { refusals++; throw new Error(FOREIGN); }
+      };
+      const arrive = () => {
+        f.page.foreign = ended = true;
+        const tell = () => f.chrome.debugger.onDetach.emit({ tabId: 2 }, "target_closed");
+        if (notice === 0) tell();
+        else if (notice) setTimeout(tell, notice);
+      };
+      const { sendCommand } = f.chrome.debugger;
+      f.chrome.debugger.sendCommand = async (...command) => {
+        const result = await sendCommand(...command);
+        if (!ended) arrive();
+        return result;
+      };
+      const { result, refused } = await f.ask(f.cdp([read]));
+      // What was read before the frame came is still true, unless the session ended in the
+      // middle of the read.
+      if (notice === 0) assert.ok(refused, JSON.stringify(result));
+      else assert.ok(result, JSON.stringify(refused));
+      assert.equal(refusals > 0, notice !== 0);
+      assert.equal(f.bridge.port, f.port, "still connected");
+      assert.equal(f.agent.active.size, 0);
+      assert.equal((await f.ask(f.cdp([read]))).refused.attach_reason, "extension_frame");
+    });
+  }
+});
+
+test("a session that Chrome never ends gives up the connection as before", async t => {
+  const f = await extension(t);
+  f.page.foreign = false;
+  f.chrome.debugger.detach = async () => { throw new Error("Chrome detach failed"); };
+  const dropped = deferred();
+  const drop = f.bridge.drop.bind(f.bridge);
+  f.bridge.drop = (...port) => { drop(...port); dropped.resolve(); };
+  void f.ask(f.cdp([read]));
+  await dropped.promise;
+  assert.equal(f.bridge.port, null);
+});

@@ -559,24 +559,20 @@ impl LinuxSession {
         .unwrap_or(Err("focus_unreadable"))
     }
 
-    /// Whether the desktop's accessibility support is known to be off, so that
-    /// an open app can be missing here. This module never turns it on: that
-    /// changes every app the person uses.
-    async fn hides_apps(&self) -> bool {
+    /// What is known about the switch now. An app opened before a consent card
+    /// turned it on can stay hidden until the person opens it again.
+    async fn accessibility_switch(&self) -> Option<bool> {
         match self.refresh_with_environment().await {
-            Ok((_, _, environment)) => {
-                session::read_accessibility_switch(&environment).await == Some(false)
-            }
-            Err(_) => false,
+            Ok((_, _, environment)) => session::read_accessibility_switch(&environment).await,
+            Err(_) => None,
         }
     }
 
     /// Say in a list of apps that open ones may be missing from it.
-    pub(super) async fn name_hidden_apps(&self, reply: &mut Value) {
-        if !self.hides_apps().await {
+    pub(super) async fn name_hidden_apps(&self, reply: &mut Value, can_ask: bool) {
+        let Some(note) = hidden_app_remedy(self.accessibility_switch().await, can_ask, true) else {
             return;
-        }
-        let note = super::hidden_apps::SOME_ARE_HIDDEN;
+        };
         let text = reply[super::STATE_TEXT_FIELD].as_str().unwrap_or_default();
         reply[super::STATE_TEXT_FIELD] = json!(format!("{text}{note}\n"));
         // The text an agent reads is built from `apps` and `remedy`.
@@ -586,17 +582,22 @@ impl LinuxSession {
     pub(super) async fn select(
         self: &Arc<Self>,
         target: &str,
+        can_ask: bool,
     ) -> Result<(ProcessGrant, String), Value> {
         let mut selected = self.select_visible(target).await;
         if let Err(refusal) = &mut selected {
-            if refusal["outcome"] == "not_running" && self.hides_apps().await {
-                refusal["remedy"] = json!(super::hidden_apps::APP_MAY_BE_HIDDEN);
+            if refusal["outcome"] == "not_running" {
+                if let Some(note) =
+                    hidden_app_remedy(self.accessibility_switch().await, can_ask, false)
+                {
+                    refusal["remedy"] = json!(note);
+                }
             }
         }
         selected
     }
 
-    async fn select_visible(
+    pub(super) async fn select_visible(
         self: &Arc<Self>,
         target: &str,
     ) -> Result<(ProcessGrant, String), Value> {
@@ -705,7 +706,10 @@ impl LinuxSession {
         consent: &ConsentContext,
         cancel: &CancelHandle,
     ) -> Result<(ProcessGrant, GrantAdmission), AppRefusal> {
-        let (grant, display_name) = self.select(target).await.map_err(AppRefusal::Resolution)?;
+        let (grant, display_name) = self
+            .select(target, consent.can_ask_for_grants())
+            .await
+            .map_err(AppRefusal::Resolution)?;
         self.admit_bound(management, grant, Some(display_name), consent, cancel)
             .await
     }
@@ -1763,6 +1767,12 @@ where
         if context.cancel.is_cancelled() {
             return launch_failure("cancelled");
         }
+        let accessibility =
+            if context.consent.can_ask_for_grants() && admission.accessibility.is_none() {
+                session::read_accessibility_switch(&environment).await
+            } else {
+                None
+            };
         let work = super::quarantine::CallWork::current();
         let latch = super::open_app::arm_launch(&work, &context.cancel);
         let reservation = match super::open_app::reserve_open_app_audit(
@@ -1868,8 +1878,31 @@ where
         .await
         .unwrap_or_else(|_| launch_failure("backend_unavailable"));
         admission.decorate(&mut reply);
+        use crate::computer_grants::linux_accessibility::{self, Attempt};
+        if admission.accessibility == Some(Attempt::Enabled)
+            || ((accessibility == Some(true)
+                || admission.accessibility == Some(Attempt::AlreadyOn))
+                && linux_accessibility::switched_on())
+        {
+            super::hidden_apps::append_remedy(&mut reply, super::hidden_apps::REOPEN_AFTER_LAUNCH);
+        } else if accessibility == Some(false) {
+            // This call already had permission or its card didn't offer the
+            // switch. Calling open_app again would just reuse that permission.
+            super::hidden_apps::note_attempt(&mut reply, Some(Attempt::Off));
+        }
         reply
     }
+}
+
+fn hidden_app_remedy(switch: Option<bool>, can_ask: bool, list: bool) -> Option<&'static str> {
+    use crate::computer_grants::linux_accessibility;
+    super::hidden_apps::linux_remedy(
+        switch,
+        can_ask,
+        list,
+        linux_accessibility::switched_on(),
+        linux_accessibility::switch_failed(),
+    )
 }
 
 fn launch_failure(reason: &'static str) -> Value {

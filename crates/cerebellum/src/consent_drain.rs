@@ -312,8 +312,13 @@ async fn sweep_card(
         settle_forgotten(&card.elicitation_id);
         return Ok(true);
     }
+    #[cfg(target_os = "linux")]
+    let accessibility_offer = crate::computer_grants::linux_accessibility::pending_offer(card);
+    #[cfg(not(target_os = "linux"))]
+    let accessibility_offer = false;
     if card.kind.single_use()
         || card.lifecycle.deferred_use
+        || accessibility_offer
         || adapter.has_pending(card)
         || (desk.reads_own_cards() && adapter.restore(card))
     {

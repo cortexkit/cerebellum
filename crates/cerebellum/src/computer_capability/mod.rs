@@ -2803,8 +2803,10 @@ where
                 let mut reply = json!({"outcome":"completed", STATE_TEXT_FIELD:text, "apps":apps, "truncated":truncated,"running_list":running_list,"installed_list":list_state(installed.complete)});
                 #[cfg(target_os = "linux")]
                 if let Some(session) = &self.linux_session {
-                    if running.is_empty() || !listed_running.complete {
-                        session.name_hidden_apps(&mut reply).await;
+                    if running.is_empty() || !inactive.is_empty() || !listed_running.complete {
+                        session
+                            .name_hidden_apps(&mut reply, context.consent.can_ask_for_grants())
+                            .await;
                     }
                 }
                 reply

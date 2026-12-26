@@ -105,13 +105,6 @@ pub(crate) fn tolerant<'de, D: Deserializer<'de>>(
 }
 
 impl ConsentDesk {
-    /// Nothing came of an answer yet, because it was left for later.
-    pub(crate) fn forget_website_effect(&self, id: &str) {
-        if let Some(card) = lock(&self.registry).get_mut(id) {
-            card.lifecycle.website_effect = None;
-        }
-    }
-
     /// Set the effect on the card `expected` names, in memory only; the
     /// caller's next registry save stores it. Returns whether it was set. A
     /// card keeps the first effect recorded for it, so a replayed or duplicate

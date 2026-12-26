@@ -289,7 +289,7 @@ const CANCEL_CAUSES: &[(&str, &str, &str)] = &[
     ("tab_left_group", "The tab was taken out of the Fonso group in Chrome during the call, so you can't use it any more.", "Call status to see which tabs you can use. To get this one back, ask the person to hand it over again."),
     ("tab_replaced", "Chrome replaced the page in this tab with one it had prepared, and that ended the call. Your claim on the tab is still valid.", "Take a new snapshot of the same tab and act on that."),
     ("debugging_ended_by_person", "Someone closed the bar in Chrome that says the Alfonso extension is debugging the browser. That stops this tool on every tab.", "Don't try again by yourself. Ask the person whether you should go on."),
-    ("debugger_detached", "Chrome ended this tool's connection to the tab during the call. That happens when the tab closes or goes to a page that extensions can't use.", "Call status to see whether the tab is still there, then take a snapshot. If that's refused too, stop and tell the person."),
+    ("debugger_detached", "Chrome ended this tool's connection to the tab during the call. That happens when the tab closes, when it goes to a page that extensions can't use, or when another extension opens a panel of its own in the page.", "Call status to see whether the tab is still there, then take a snapshot. If that's refused too, stop and tell the person."),
     ("tabs_released", "Your tabs were given back during the call.", "Call status, then claim_tab for the tab you need."),
 ];
 

@@ -1713,6 +1713,8 @@ mod worker;
 
 mod holders;
 
+#[cfg(target_os = "linux")]
+mod accessibility_switch;
 mod agent_app_ops;
 pub(crate) mod cards;
 mod terminal_apps;

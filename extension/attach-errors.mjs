@@ -6,6 +6,7 @@ export function attachFailureKind(error) {
   const message = chromeMessage(error);
   if (/^another debugger is already attached to the tab with id:\s*\d+\.?$/i.test(message)) return "another_debugger";
   if (/^no tab with (?:given )?id[:\s]+\d+\.?$/i.test(message)) return "tab_gone";
+  if (/^debugger is not attached to the tab with id:\s*\d+\.?$/i.test(message)) return "not_attached";
   if (/^cannot access a chrome:\/\/ URL\.?$/i.test(message)) return "browser_page";
   if (/^cannot access a chrome-extension:\/\/ URL of different extension\.?$/i.test(message)) return "extension_page";
   if (/^cannot access contents of url "chrome-error:\/\//i.test(message)) return "error_page";

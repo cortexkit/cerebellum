@@ -37,6 +37,8 @@ use super::card::{CardDetails, CardKind, CardRequest, GrantCardRequest};
 use super::live_call::{LiveCall, NotLive, SessionKey};
 use super::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use super::wire::{self, CardState, Execution, ExecutionReason, Record, RefusalCode};
+#[cfg(target_os = "linux")]
+use crate::computer_grants::linux_accessibility;
 use crate::fleet_permissions::Enclosed;
 use crate::health_sentences::Sentence;
 use crate::journal::call_records::ConsentEnding;
@@ -420,6 +422,10 @@ pub struct CardLifecycle {
     pub ended: bool,
     pub acked: bool,
     pub deferred_use: bool,
+    /// The person saw that a yes also turns on desktop accessibility support.
+    /// Older cards and cards raised outside Linux omit this member.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) enables_linux_accessibility: bool,
     /// The exact authority offered by a person's Chrome site card. Retaining it
     /// with the card lets a later call store a durable answer before acking it,
     /// even when that call requests a different action or the process restarted.
@@ -2007,6 +2013,20 @@ impl DeskSession<'_> {
                 // The original turn-on offer belongs to this registry entry.
                 return Ok(elicitation_id);
             }
+            #[cfg(target_os = "linux")]
+            if let Some(existing) = registry
+                .get(&elicitation_id)
+                .filter(|_| matches!(card.kind, CardKind::AppControl | CardKind::Takeover))
+            {
+                if !may_apply_from(existing, self.live)
+                    || existing.kind != card.kind
+                    || existing.subject != subject
+                {
+                    return Err(Ending::DeliveryFailed);
+                }
+                // A receipt for an existing card cannot change what it said.
+                return Ok(elicitation_id);
+            }
             registry.insert(
                 elicitation_id.clone(),
                 RaisedCard {
@@ -2023,6 +2043,11 @@ impl DeskSession<'_> {
                         deferred_use: card.kind.single_use()
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
+                        #[cfg(target_os = "linux")]
+                        enables_linux_accessibility: linux_accessibility::disclosed(
+                            card.kind,
+                            &card.params,
+                        ),
                         // Set with the card's first save, so a call that
                         // stops before it stored its hold still leaves the
                         // detach owed.
@@ -2579,6 +2604,8 @@ impl DeskSession<'_> {
         let mut website_walk = WebsiteWalk::new();
         let mut website_records = Vec::new();
         let mut final_cursor = None;
+        #[cfg(target_os = "linux")]
+        let mut accessibility_tried = false;
         let cursor = loop {
             let mut records = if final_cursor.is_some() {
                 std::mem::take(&mut website_records)
@@ -2870,13 +2897,27 @@ impl DeskSession<'_> {
                 if let Some(current) = lock(&self.desk.registry).get_mut(&card.elicitation_id) {
                     current.lifecycle.ack_owed = true;
                 }
-                if self
+                let marked = match self
                     .desk
                     .mark_applied_with_report(&card.elicitation_id, execution)
-                    .is_err()
                 {
-                    report.failed.push(card.elicitation_id.clone());
-                    continue;
+                    Ok(marked) => marked,
+                    Err(_) => {
+                        report.failed.push(card.elicitation_id.clone());
+                        continue;
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let _ = marked;
+                #[cfg(target_os = "linux")]
+                if marked
+                    && !accessibility_tried
+                    && linux_accessibility::approves_switch(&card, &ending)
+                {
+                    // Several yeses in one feed all allow the same setting.
+                    // A desktop that doesn't answer gets one deadline, not one per card.
+                    accessibility_tried = true;
+                    linux_accessibility::apply().await;
                 }
                 #[cfg(takeover_timed_approval_reviewed)]
                 let kept_for_later = applied == Apply::KeptForLaterCalls;

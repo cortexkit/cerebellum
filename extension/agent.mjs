@@ -27,6 +27,7 @@ const HISTORY_LOAD_MS = 250;
 // read waits for the page's counters. Both are normally done in milliseconds.
 const LEAVE_MS = 5000;
 const COUNTERS_MS = 1000;
+const DETACH_RETRY_MS = 50;
 const BLANK = "about:blank";
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
@@ -820,6 +821,23 @@ export class Agent {
     return loadBlocked || !!requestBlockedAt && webOrigin(frame.unreachableUrl)?.origin === requestBlockedAt;
   }
 
+  // Chrome refuses to end our session while the tab holds a document that we may not
+  // touch, for example another extension's frame. It ends the session itself then, and
+  // its notice can come after the refusal. A failure here would cost every agent the
+  // connection, so ask again until the session is over.
+  async letGoOfTab(state) {
+    for (let left = DETACH_MS / DETACH_RETRY_MS; ; left--) {
+      try { return await this.chrome.debugger.detach({ tabId: state.tabId }); }
+      catch (error) {
+        const kind = attachFailureKind(error);
+        if (!state.attached || kind === "not_attached" || kind === "tab_gone") return;
+        if (left <= 0 || kind !== "extension_page" && kind !== "browser_page") throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, DETACH_RETRY_MS));
+      if (!state.attached) return;
+    }
+  }
+
   async detach(state) {
     state.cancelWait?.();
     if (state.cancelled) state.navigationGuard?.cancel();
@@ -843,7 +861,7 @@ export class Agent {
       } finally {
         probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_start" });
         try {
-          const pending = this.chrome.debugger.detach({ tabId: state.tabId }).then(() => {
+          const pending = this.letGoOfTab(state).then(() => {
             probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "detach_done" });
             state.attached = false;
             state.frames?.close();
