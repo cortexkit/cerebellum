@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use cerebellum_ability::{package::builtin_manifest, TOKENS};
+use cerebellum_ability::{package::builtin_manifest, tokens::Token, TOKENS};
 use serde_json::{json, Value};
 use subc_protocol::ErrorBody;
 
@@ -60,10 +60,13 @@ impl SelectionError {
 
 pub(crate) fn builtin(name: &str) -> bool {
     // Reserve host-run names even when this build cannot list or serve them.
-    if crate::ability::host_builtin(name).is_some() {
-        return true;
-    }
-    static BUILTINS: OnceLock<Vec<String>> = OnceLock::new();
+    crate::ability::host_builtin(name).is_some() || builtin_reader(name).is_some()
+}
+
+/// The personal store that the built-in ability `name` reads, whether or not
+/// this build offers it.
+pub(crate) fn builtin_reader(name: &str) -> Option<Token> {
+    static BUILTINS: OnceLock<Vec<(Token, String)>> = OnceLock::new();
     BUILTINS
         .get_or_init(|| {
             TOKENS
@@ -71,15 +74,14 @@ pub(crate) fn builtin(name: &str) -> bool {
                 .map(|info| {
                     let manifest: Value = serde_json::from_slice(builtin_manifest(info.token))
                         .expect("compiled-in ability manifest");
-                    manifest["name"]
-                        .as_str()
-                        .expect("built-in ability name")
-                        .into()
+                    let name = manifest["name"].as_str().expect("built-in ability name");
+                    (info.token, name.to_owned())
                 })
                 .collect()
         })
         .iter()
-        .any(|builtin| builtin == name)
+        .find(|(_, builtin)| builtin == name)
+        .map(|(token, _)| *token)
 }
 
 pub(crate) fn catalog<'a>(

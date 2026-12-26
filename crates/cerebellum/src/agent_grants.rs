@@ -14,6 +14,7 @@ mod enforcement;
 mod legacy;
 mod publication;
 mod removals;
+mod row_identity;
 pub(crate) mod shared_rows;
 mod storage;
 mod store_version;
@@ -45,7 +46,7 @@ pub use storage::{AgentGrantStorage, FilesystemAgentGrantStorage, InMemoryAgentG
 pub use storage::{GrantWriteDirection, GrantWriteFailure, PendingGrantHealth};
 pub use store_version::AGENT_GRANT_STORE_FORMAT;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 // The suspend-inclusive clock temporary permissions run on. Outside
@@ -69,6 +70,7 @@ use app_approval_exceptions::AppApprovalExceptions;
 pub(crate) use app_approval_exceptions::APP_APPROVAL_EXCEPTIONS_FORMAT;
 use publication::{GrantCell, GrantState, GrantWriter};
 use removals::Removals;
+use row_identity::RowIdentity;
 use website_lease::WebsiteLeases;
 
 pub const AGENT_GRANT_STORE_FILE: &str = "agent-grants.json";
@@ -96,7 +98,7 @@ impl GrantHolder {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowserTarget {
     AgentProfile,
@@ -212,10 +214,7 @@ impl AgentGrant {
     }
 
     fn same_identity(&self, other: &Self) -> bool {
-        self.holder == other.holder
-            && self.subject == other.subject
-            && self.browser_target == other.browser_target
-            && self.machine_uuid == other.machine_uuid
+        RowIdentity::of(self) == RowIdentity::of(other)
     }
 
     fn check(&self) -> Result<(), AgentGrantStoreError> {
@@ -292,7 +291,8 @@ impl AgentGrantStoreState {
             });
         }
         let mut ids = BTreeSet::new();
-        for (index, row) in self.grants.iter().enumerate() {
+        let mut identities = HashSet::with_capacity(self.grants.len());
+        for row in &self.grants {
             row.check()?;
             // This program never writes one. It would count while the Permissions
             // page neither showed it nor could remove it.
@@ -303,10 +303,7 @@ impl AgentGrantStoreState {
             }
             // Copies from different machines can share a legacy card key. Their
             // rows are inert here, so only duplicate ids on one machine collide.
-            if !ids.insert((&row.id, &row.machine_uuid))
-                || self.grants[..index]
-                    .iter()
-                    .any(|other| row.same_identity(other))
+            if !ids.insert((&row.id, &row.machine_uuid)) || !identities.insert(RowIdentity::of(row))
             {
                 return Err(AgentGrantStoreError::Corrupt {
                     detail: "duplicate grant id or identity".into(),

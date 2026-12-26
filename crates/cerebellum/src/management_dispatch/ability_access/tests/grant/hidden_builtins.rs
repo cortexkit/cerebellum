@@ -3,7 +3,7 @@
 use super::app_commands::{fixture, invoke, stored_version};
 use super::*;
 use crate::ability::{MAIL_ADDRESS, MAIL_DRAFTS};
-use cerebellum_ability::package::builtin_mail_drafts_manifest;
+use cerebellum_ability::package::{builtin_mail_drafts_manifest, builtin_manifest};
 
 const OTHER: &str = "other-agent";
 
@@ -159,6 +159,47 @@ async fn withdrawing_a_hidden_mail_commands_permission_keeps_another_agents() {
     other.agent_id = OTHER.into();
     let kept = save(&f, other);
     assert_revoke_removes_only_the_named_row(&f, MAIL_DRAFTS, kept).await;
+}
+
+/// Windows has no reader for these yet. Asking for one must not count as if its
+/// package had been removed, which deletes every agent's saved permission.
+#[tokio::test]
+async fn readers_that_windows_does_not_offer_keep_every_saved_permission() {
+    let mut f = fixture(Platform::Windows);
+    Arc::get_mut(&mut f.planes.management).unwrap().abilities =
+        crate::ability::AbilityPlane::as_built_for(Platform::Windows);
+    for token in Platform::Windows.tokens() {
+        let row = stored_version(&f, builtin_manifest(*token));
+        let mut other = row.clone();
+        other.agent_id = OTHER.into();
+        let other = save(&f, other);
+        let ability = row.ability.clone();
+
+        let named = json!({"agent_id": AGENT, "ability": ability});
+        let mut grant = named.clone();
+        grant["reach_digest"] = json!(row.reach_digest);
+        grant["picks"] = json!({});
+        for (method, params) in [(GET, named.clone()), (CHOICES, named), (GRANT, grant)] {
+            assert_eq!(
+                call(&f.planes, method, params).await,
+                refusal("ability_unknown"),
+                "{method} {ability}"
+            );
+        }
+        let action = token.info().ops[0].name;
+        let used = invoke(&f, &ability, action, json!({}), None).await;
+        assert_eq!(used["outcome"], "ability_unknown", "{used}");
+        assert!(!used.to_string().contains(&ability), "{used}");
+
+        for kept in [&row, &other] {
+            let saved = f.store().snapshot(&kept.agent_id, &ability).unwrap().row;
+            assert_eq!(saved.as_ref(), Some(kept), "{ability}");
+        }
+        assert!(notices(&f).is_empty(), "{ability}");
+
+        // Withdrawing one still works, and only for the agent it names.
+        assert_revoke_removes_only_the_named_row(&f, &ability, other).await;
+    }
 }
 
 /// The packages of the readers name Windows, but no reader is connected there yet.

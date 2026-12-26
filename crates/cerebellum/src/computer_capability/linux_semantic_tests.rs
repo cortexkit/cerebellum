@@ -719,6 +719,50 @@ async fn text_floor_verdicts_share_ancestors_only_within_one_read() {
     check(read().await.unwrap().unwrap(), false);
 }
 
+/// The label has no text to read, so all its questions are independent. The
+/// other six must arrive while the one about its state is still unanswered.
+#[tokio::test]
+async fn a_tree_read_asks_one_elements_questions_together_and_once_each() {
+    use cerebellum_computer::app_state::source::ReadBounds;
+
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Question Editor").await;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let session = planes
+        .computer
+        .as_ref()
+        .unwrap()
+        .linux_session
+        .as_ref()
+        .unwrap();
+    let (grant, _) = session.select("Question Editor").await.unwrap();
+    let before = editor.effects.label_questions.load(Ordering::SeqCst);
+    let questions = || editor.effects.label_questions.load(Ordering::SeqCst) - before;
+
+    let (requested, release) = editor.effects.hold_next_label_state();
+    let source = Source(session.clone());
+    let read =
+        tokio::task::spawn_blocking(move || source.read_tree(&grant, None, ReadBounds::default()));
+    requested.await.unwrap();
+    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
+        while questions() < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the other questions waited for the state");
+    release.send(()).expect("the state is still awaited");
+
+    let state = read.await.unwrap().unwrap();
+    let label = state.roots[0]
+        .children
+        .iter()
+        .find(|node| node.title.as_deref() == Some("Awaiting"))
+        .expect("the held label is still read");
+    assert_eq!(label.role.as_deref(), Some("label"));
+    assert_eq!(questions(), 6, "each question is asked once");
+}
+
 async fn wire(planes: &crate::Planes, action: &str, args: Value) -> Value {
     wire_observing_consent(planes, action, args, || {
         panic!("unexpected consent for {action}")
@@ -1237,6 +1281,78 @@ async fn linux_semantic_action_that_was_sent_and_then_failed_may_have_happened()
         assert_eq!(reply["outcome"], "dispatch_outcome_unknown", "{reply}");
         assert_eq!(reply["detail"]["dispatched"], true, "{reply}");
     }
+}
+
+/// Write `text` over the selection of a field that holds "AB". The person
+/// types "C" while the write checks the field, if `typed` says so.
+async fn insert_into_ab(selection: Option<(i32, i32)>, typed: bool, text: &str) -> (Value, String) {
+    let bus = TestAtspiBus::start().await;
+    let editor = bus.app("Semantic Editor").await;
+    let effects = &editor.effects;
+    *effects.text.lock().unwrap() = "AB".into();
+    *effects.selection.lock().unwrap() = selection;
+    let (planes, _) = rig(SessionKind::Wayland, bus.selected.clone(), false);
+    let read = wire_observing_consent(
+        &planes,
+        "read_state",
+        json!({"target":"Semantic Editor"}),
+        || {},
+    )
+    .await;
+    if typed {
+        // The call reads the selection once to know what to expect, and once
+        // more to plan the write. The checks that follow see the field first.
+        *effects.typed_after_selection_reads.lock().unwrap() = Some((
+            effects.selection_reads.load(Ordering::SeqCst) + 2,
+            "C".into(),
+        ));
+    }
+    let written = wire(
+        &planes,
+        "write_text",
+        json!({"element_id":element(&read, "Message"),"text":text,"write_mode":"insert_at_caret"}),
+    )
+    .await;
+    assert!(effects
+        .typed_after_selection_reads
+        .lock()
+        .unwrap()
+        .is_none());
+    let refused = written["outcome"] == "stale_element";
+    assert_eq!(
+        effects.posts.load(Ordering::SeqCst),
+        usize::from(!refused),
+        "{written}"
+    );
+    let text = effects.text.lock().unwrap().clone();
+    (written, text)
+}
+
+#[tokio::test]
+async fn linux_semantic_insert_replaces_only_the_selection() {
+    for (selection, text, expected) in [
+        (None, "X", "ABX"),
+        (None, "\u{e9}", "AB\u{e9}"),
+        (Some((0, 1)), "X", "XB"),
+    ] {
+        let (written, text) = insert_into_ab(selection, false, text).await;
+        assert_eq!(written["outcome"], "completed", "{written}");
+        assert_eq!(text, expected, "{written}");
+    }
+}
+
+/// A key the person types while the write is being checked is never lost, and
+/// a field that somebody else changed is never reported as written as planned.
+#[tokio::test]
+async fn linux_semantic_insert_keeps_what_the_person_types_meanwhile() {
+    let (written, text) = insert_into_ab(None, true, "X").await;
+    assert_eq!(text, "ABCX", "{written}");
+    assert_eq!(written["outcome"], "delivery_unconfirmed", "{written}");
+    assert_eq!(written["reason"], "readback_mismatch", "{written}");
+
+    let (written, text) = insert_into_ab(Some((0, 1)), true, "X").await;
+    assert_eq!(text, "ABC", "{written}");
+    assert_eq!(written["outcome"], "stale_element", "{written}");
 }
 
 #[tokio::test]

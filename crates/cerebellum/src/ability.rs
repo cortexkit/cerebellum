@@ -56,10 +56,9 @@ pub(crate) fn host_builtin_reviewed(builtin: &HostBuiltin, platform: Platform) -
             .any(|key| key == builtin.review_key)
 }
 
-/// Whether this build knows `name` as a built-in ability but doesn't offer it
-/// on `platform`. A name that doesn't resolve is otherwise an uninstalled
-/// package, whose saved permissions are deleted for every agent. A hidden
-/// built-in keeps them, and a withdrawal removes only the one it names.
+/// Whether this build knows `name` as a host-run built-in ability but doesn't
+/// offer it on `platform`. To look up a name somebody asked for, use
+/// [`AbilityPlane::hides`], which also knows the readers of personal data.
 pub(crate) fn hidden_builtin(platform: Platform, name: &str) -> bool {
     host_builtin(name).is_some_and(|builtin| !host_builtin_reviewed(builtin, platform))
 }
@@ -343,6 +342,16 @@ impl AbilityPlane {
 
     pub(crate) const fn offered(&self) -> &'static [Token] {
         self.offered
+    }
+
+    /// Whether this build knows `name` as a built-in ability but doesn't offer
+    /// it. A name that doesn't resolve is otherwise an uninstalled package,
+    /// whose saved permissions are deleted for every agent. A hidden built-in
+    /// keeps them, and a withdrawal removes only the one it names.
+    pub(crate) fn hides(&self, name: &str) -> bool {
+        hidden_builtin(self.platform, name)
+            || crate::ability_catalog::reconcile::builtin_reader(name)
+                .is_some_and(|token| !self.offered.contains(&token))
     }
 
     fn os_unsupported(&self, token: Token) -> bool {

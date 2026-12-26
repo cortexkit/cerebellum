@@ -461,6 +461,8 @@ mod dock_samples;
 #[cfg(not(windows))]
 mod focus_in_front;
 mod menu_commands;
+#[cfg(target_os = "macos")]
+mod replayed_keys;
 mod screen_lock;
 mod second_front;
 #[cfg(not(windows))]

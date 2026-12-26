@@ -5,7 +5,8 @@ use crate::{Frame, ModuleError, Planes};
 use cortexkit_role_tool_provider::result::{self, ContentPart, ImageContent, ToolResult};
 use serde_json::{json, Map, Value};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 #[cfg(test)]
 use crate::computer_capability::PictureTextWorkerTest;
@@ -14,7 +15,7 @@ use cerebellum_computer::app_state::picture_text::{render_picture_text_suffix, P
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
 use sha2::{Digest, Sha256};
 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 mod plain;
 pub(crate) mod refusal_text;
@@ -53,11 +54,16 @@ tokio::task_local! {
     pub(crate) static IMAGE_HANDLE_NOTE: RefCell<Option<String>>;
     /// Set after a `keys` post returns, not when Select All changes the
     /// selection directly through accessibility without posting a key.
-    pub(crate) static KEYS_POSTED: Cell<bool>;
+    pub(crate) static KEYS_POSTED: KeysPosted;
 }
 
+/// Shared with the call's observation: the reply is recorded outside the task
+/// that posts the keys, and a repeat of the call is answered from that record
+/// in a task that posts nothing.
+pub(crate) type KeysPosted = Arc<AtomicBool>;
+
 pub(crate) fn record_keys_posted() {
-    let _ = KEYS_POSTED.try_with(|posted| posted.set(true));
+    let _ = KEYS_POSTED.try_with(|posted| posted.store(true, Ordering::Release));
 }
 
 pub(crate) fn app_use_note(note: String) {
@@ -397,8 +403,10 @@ fn project(reply: Value) -> ToolResult {
         return ToolResult::new(vec![ContentPart::text(text)]);
     };
     let code = object.get("outcome").and_then(Value::as_str);
-    let keys_sent_unconfirmed =
-        code == Some("delivery_unconfirmed") && KEYS_POSTED.try_with(Cell::get).unwrap_or(false);
+    let keys_sent_unconfirmed = code == Some("delivery_unconfirmed")
+        && KEYS_POSTED
+            .try_with(|posted| posted.load(Ordering::Acquire))
+            .unwrap_or(false);
     let error = code.filter(|code| !is_success(code) && !keys_sent_unconfirmed);
     // The text parts are the whole model view: a reader shows only them, and
     // keeps structuredContent for programs. They are written as sentences and
@@ -1038,7 +1046,8 @@ mod tests {
             "containment_rung": "pid_structural",
             "target_fronted": false,
         });
-        let result = KEYS_POSTED.sync_scope(Cell::new(true), || decoded(reply.clone()));
+        let result =
+            KEYS_POSTED.sync_scope(Arc::new(AtomicBool::new(true)), || decoded(reply.clone()));
         assert!(result.get("isError").is_none(), "{result}");
         assert!(result.get("errorCode").is_none(), "{result}");
         assert_eq!(result["structuredContent"], reply);
@@ -1055,7 +1064,7 @@ mod tests {
             "effect_status": "not_dispatched",
             "posts_returned": 0,
         });
-        let result = KEYS_POSTED.sync_scope(Cell::new(false), || decoded(reply.clone()));
+        let result = KEYS_POSTED.sync_scope(KeysPosted::default(), || decoded(reply.clone()));
         assert_eq!(result["isError"], true);
         assert_eq!(result["errorCode"], "dispatch_failed");
         assert_eq!(result["structuredContent"], reply);
@@ -1069,7 +1078,7 @@ mod tests {
     fn unconfirmed_reply_without_a_keys_post_keeps_its_error_and_words() {
         let reply =
             json!({"outcome": "delivery_unconfirmed", "effect_status": "effect_indeterminate"});
-        let result = KEYS_POSTED.sync_scope(Cell::new(false), || decoded(reply.clone()));
+        let result = KEYS_POSTED.sync_scope(KeysPosted::default(), || decoded(reply.clone()));
         assert_eq!(result["isError"], true);
         assert_eq!(result["errorCode"], "delivery_unconfirmed");
         assert_eq!(result["structuredContent"], reply);

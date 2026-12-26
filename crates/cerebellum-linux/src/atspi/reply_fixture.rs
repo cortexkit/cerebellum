@@ -65,11 +65,15 @@ impl ReplyFixture {
         (connection, Self { requests, replies })
     }
 
-    pub(crate) async fn request(&mut self, destination: &str, member: &str) -> Message {
-        let message = tokio::time::timeout(Duration::from_secs(2), self.requests.recv())
+    pub(crate) async fn next_request(&mut self) -> Message {
+        tokio::time::timeout(Duration::from_secs(2), self.requests.recv())
             .await
             .expect("expected a method call")
-            .unwrap();
+            .unwrap()
+    }
+
+    pub(crate) async fn request(&mut self, destination: &str, member: &str) -> Message {
+        let message = self.next_request().await;
         assert_eq!(
             message.header().destination().unwrap().as_str(),
             destination

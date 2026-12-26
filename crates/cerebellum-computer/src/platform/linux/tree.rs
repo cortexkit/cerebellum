@@ -725,7 +725,8 @@ impl Reader<'_> {
                 return Ok(None);
             };
             let bus = &self.open.live.bus;
-            let bits = match bus.state(&object).await {
+            let reading = bus.read_element(&object).await;
+            let bits = match reading.state {
                 Ok(bits) if state(&bits, DEFUNCT) == Some(false) => bits,
                 _ if depth == 0 => return Err(Error::Unreadable),
                 _ => {
@@ -733,11 +734,11 @@ impl Reader<'_> {
                     return Ok(None);
                 }
             };
-            let raw_role = bus.role(&object).await.ok();
-            let attributes = bus.attributes(&object).await.ok();
+            let raw_role = reading.role.ok();
+            let attributes = reading.attributes.ok();
             let translated = raw_role.as_ref().map(role);
-            let title = bus.name(&object).await.ok().filter(|name| !name.is_empty());
-            let interfaces = bus.interfaces(&object).await.unwrap_or_default();
+            let title = reading.name.ok().filter(|name| !name.is_empty());
+            let interfaces = reading.interfaces.unwrap_or_default();
             let focused = state(&bits, FOCUSED) == Some(true);
             let window = translated == Some("AXWindow");
             let active = state(&bits, ACTIVE) == Some(true);
@@ -766,7 +767,7 @@ impl Reader<'_> {
             }
             let mut children = Vec::new();
             let before = self.state.unreadable_subtrees;
-            match bus.children(&object).await {
+            match reading.children {
                 Ok(references) => {
                     for child in references {
                         if let Some(child) = self.node(root, child, depth + 1).await? {

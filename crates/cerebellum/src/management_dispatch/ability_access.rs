@@ -671,8 +671,7 @@ async fn dispatch(
                     // A hidden built-in doesn't resolve but isn't missing
                     // either: a missing ability loses every agent's row.
                     || {
-                        let platform = planes.management.abilities.platform;
-                        if crate::ability::hidden_builtin(platform, params.ability) {
+                        if planes.management.abilities.hides(params.ability) {
                             Ok(Some(()))
                         } else {
                             resolve_local(planes, params.ability).map(|found| found.map(drop))
@@ -821,7 +820,7 @@ fn resolve_named(
 ) -> Result<Result<(ResolvedPackage, Snapshot), Value>, StoreError> {
     // Answer before the store looks for the package: a build that hides the
     // ability doesn't resolve it, and a missing package deletes its grants.
-    if crate::ability::hidden_builtin(planes.management.abilities.platform, ability) {
+    if planes.management.abilities.hides(ability) {
         store.check_usable()?;
         return Ok(Err(refusal("ability_unknown")));
     }

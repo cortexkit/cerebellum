@@ -1,6 +1,7 @@
 use super::{
-    store_version, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, GrantState,
-    GrantSubject, GrantWriteDirection, GrantWriteFailure, GrantWriter, PendingGrantHealth,
+    row_identity::RowIndex, store_version, AgentGrant, AgentGrantStoreError, AgentGrantStoreState,
+    AgentGrants, GrantState, GrantSubject, GrantWriteDirection, GrantWriteFailure, GrantWriter,
+    PendingGrantHealth,
 };
 
 impl AgentGrants {
@@ -145,17 +146,18 @@ impl AgentGrants {
         );
     }
 
-    fn durable_changes(
+    pub(super) fn durable_changes(
         &self,
         current: &AgentGrantStoreState,
         next: &AgentGrantStoreState,
     ) -> (bool, bool) {
         let loses_authority = |from: &AgentGrantStoreState, to: &AgentGrantStoreState| {
+            let to = RowIndex::of(to);
             from.grants
                 .iter()
                 .filter(|row| self.is_durable(row))
                 .any(|old| {
-                    same_row(to, old)
+                    to.same_row(old)
                         .filter(|row| self.is_durable(row))
                         .is_none_or(|new| !covers_terms(new, old))
                 })
@@ -166,16 +168,17 @@ impl AgentGrants {
         )
     }
 
-    fn narrowed_projection(
+    pub(super) fn narrowed_projection(
         &self,
         current: &AgentGrantStoreState,
         next: &AgentGrantStoreState,
     ) -> AgentGrantStoreState {
+        let next_rows = RowIndex::of(next);
         let grants = current
             .grants
             .iter()
             .filter_map(|old| {
-                let new = same_row(next, old)?;
+                let new = next_rows.same_row(old)?;
                 if !self.is_durable(old) {
                     // Keep an existing elapsed lease, but never issue a new one
                     // when the approval was not confirmed.
@@ -208,13 +211,6 @@ impl AgentGrants {
                 .as_deref()
                 .is_some_and(|machine| machine != row.machine_uuid)
     }
-}
-
-fn same_row<'a>(state: &'a AgentGrantStoreState, row: &AgentGrant) -> Option<&'a AgentGrant> {
-    state
-        .grants
-        .iter()
-        .find(|other| other.id == row.id && other.same_identity(row))
 }
 
 /// Compare terms of one exact identity; never infer overlap across different
