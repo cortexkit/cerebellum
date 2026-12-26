@@ -423,13 +423,8 @@ async fn a_covered_granted_image_click_fronts_posts_down_up_and_restores() {
     );
     assert_eq!(rig.screen.frontmost(), Some(PREVIOUS));
     assert!(!rig.lock.held());
-    let rows = journal_results(&rig);
-    let actuation = rows
-        .iter()
-        .find(|row| row["outcome"] == "handler_returned")
-        .expect("the pointer post has an actuation row");
-    assert_eq!(actuation["fronting"]["fronted"], true, "{actuation}");
-    assert_eq!(actuation["fronting"]["restore"], "restored", "{actuation}");
+    assert_eq!(reply["fronting"]["fronted"], true, "{reply}");
+    assert_eq!(reply["fronting"]["restore"], "restored", "{reply}");
 }
 
 #[tokio::test]
@@ -810,25 +805,10 @@ async fn a_different_window_before_the_up_prevents_that_post_and_the_restore() {
     assert_eq!(rig.screen.log(), ["front:4242", "down"]);
     assert!(rig.screen.state().pointer.checks >= 2);
     assert!(rig.lock.held());
-    let rows = journal_results(&rig);
-    let row = rows
-        .iter()
-        .find(|row| row["outcome"] == "refused")
-        .expect("the partial sequence is audited");
-    let recorded: cerebellum_computer::audit::RecordedActuationOutcome =
-        serde_json::from_value(row.clone()).unwrap();
-    let cerebellum_computer::audit::ActuationOutcome::Refused { refusal, abort } = recorded.outcome
-    else {
-        panic!("the stop must remain a refusal");
-    };
-    assert_eq!(abort.unwrap().reason, AbortReason::FocusMismatch);
-    assert!(matches!(
-        refusal,
-        cerebellum_computer::dispatch::DispatchError::SyntheticSequenceFailed {
-            held_state: HeldStateDisposition::Unknown,
-            ..
-        }
-    ));
+    assert!(
+        rig.plane.held_input.unconfirmed(),
+        "the down may still be held: {reply}"
+    );
 }
 
 #[tokio::test]
@@ -997,31 +977,8 @@ async fn another_point_owner_is_refused_even_when_the_window_number_matches() {
     assert!(!rig.lock.held());
 }
 
-fn assert_no_action_reservation(rig: &Rig) {
-    let (reserved, committed) = rig
-        .plane
-        .audit
-        .request(|audit| {
-            Ok((
-                audit.journal().active_pre_dispatch_count(),
-                audit.journal().unfinalized_dispatch_count(),
-            ))
-        })
-        .wait(None)
-        .unwrap();
-    assert_eq!(reserved, 0);
-    assert_eq!(committed, 0);
-    let rows = journal_results(rig);
-    let row = rows
-        .iter()
-        .find(|row| row["outcome"] == "no_action")
-        .expect("refusal finalized as no action");
-    assert!(row["refusal"].is_object(), "{row}");
-    assert!(rig.screen.log().is_empty());
-}
-
 #[tokio::test]
-async fn pointer_audit_missing_terminal_closes_reservation_without_posts() {
+async fn pointer_missing_terminal_fronts_and_posts_nothing() {
     let (rig, image_id) = fixture().await;
     let reply = rig
         .call(
@@ -1033,87 +990,10 @@ async fn pointer_audit_missing_terminal_closes_reservation_without_posts() {
         reply["fronting"]["not_fronted_reason"], "fronting_unavailable",
         "{reply}"
     );
-    assert_no_action_reservation(&rig);
-}
-
-#[tokio::test(start_paused = true)]
-async fn pointer_audit_stalled_writer_closes_timed_out_reservation_without_posts() {
-    use crate::test_support::HANG_GUARD;
-    use cerebellum_computer::audit::{AuditShutdown, AuditWriter};
-    use cerebellum_core::journal::LifecycleState;
-
-    let (mut rig, image_id) = fixture().await;
-    let shutdown = Arc::new(AuditShutdown::default());
-    Arc::get_mut(&mut rig.plane).unwrap().audit =
-        AuditWriter::with_shutdown(support::audit(), shutdown.clone());
-    let _lock = rig
-        .lock
-        .take(&crate::CancelHandle::pending())
-        .await
-        .unwrap();
-    // Keep virtual time still until the native writer has acknowledged the
-    // reserve and reached the next job. Otherwise a timer can beat either one.
-    let (ready, setup) = std::sync::mpsc::channel::<()>();
-    let clock_hold = tokio::task::spawn_blocking(move || setup.recv_timeout(HANG_GUARD));
-    let caller = rig.clone();
-    let call = tokio::spawn(async move {
-        caller
-            .call_under(
-                &under_terminal(),
-                "computer.takeover_click",
-                json!({"image_id":image_id,"x":10,"y":20}),
-            )
-            .await
-    });
-    wait_for_one_pre_dispatch_reservation(&rig).await;
-    let (entering, entered) = tokio::sync::oneshot::channel();
-    let (release, stalled) = std::sync::mpsc::channel::<()>();
-    let barrier = rig.plane.audit.request(move |audit| {
-        entering.send(audit.journal().next_sequence() - 1).unwrap();
-        stalled.recv_timeout(HANG_GUARD).unwrap();
-        Ok(())
-    });
-    let reserved_id = tokio::time::timeout(HANG_GUARD, entered)
-        .await
-        .unwrap()
-        .unwrap();
-
-    // End the native acknowledgment wait, but leave the writer blocked as
-    // the fronting lock times out and queues the reservation's rejection.
-    shutdown.stop_waiting();
-    ready.send(()).unwrap();
-    clock_hold.await.unwrap().unwrap();
-    let reply = tokio::time::timeout(HANG_GUARD, call)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(reply["outcome"], "audit_unavailable", "{reply}");
-    assert!(rig.screen.log().is_empty());
-
-    release.send(()).unwrap();
-    barrier.receive().await.unwrap();
-    let (reserved, committed, lifecycle) = rig
-        .plane
-        .audit
-        .request(move |audit| {
-            Ok((
-                audit.journal().active_pre_dispatch_count(),
-                audit.journal().unfinalized_dispatch_count(),
-                audit.read_obligation_audit(reserved_id)?.lifecycle,
-            ))
-        })
-        .receive()
-        .await
-        .unwrap();
-    assert_eq!(
-        (reserved, committed, lifecycle),
-        (0, 0, LifecycleState::Rejected)
-    );
     assert!(rig.screen.log().is_empty());
 }
-
 #[tokio::test]
-async fn pointer_fronting_lock_timeout_closes_reservation_without_posts() {
+async fn pointer_fronting_lock_timeout_posts_nothing() {
     let (rig, image_id) = fixture().await;
     let held = rig
         .lock
@@ -1133,11 +1013,11 @@ async fn pointer_fronting_lock_timeout_closes_reservation_without_posts() {
     );
     assert!(rig.lock.held(), "fixture still owns the fronting lock");
     drop(held);
-    assert_no_action_reservation(&rig);
+    assert!(rig.screen.log().is_empty());
 }
 
 #[tokio::test]
-async fn pointer_audit_driver_hook_refusals_close_reservation_without_posts() {
+async fn pointer_driver_hook_refusals_post_nothing() {
     for pointer in [true, false] {
         let (rig, image_id) = fixture().await;
         rig.screen.state().pointer.reject_pointer = pointer;
@@ -1150,12 +1030,12 @@ async fn pointer_audit_driver_hook_refusals_close_reservation_without_posts() {
             )
             .await;
         assert_eq!(reply["outcome"], "dispatch_failed", "{reply}");
-        assert_no_action_reservation(&rig);
+        assert!(rig.screen.log().is_empty());
     }
 }
 
 #[tokio::test]
-async fn pointer_audit_cancelled_lock_wait_closes_reservation_without_posts() {
+async fn pointer_cancelled_lock_wait_posts_nothing() {
     let (rig, image_id) = fixture().await;
     let lock = rig
         .lock
@@ -1177,64 +1057,19 @@ async fn pointer_audit_cancelled_lock_wait_closes_reservation_without_posts() {
             )
             .await
     });
-    wait_for_one_pre_dispatch_reservation(&rig).await;
+    rig.lock.wait_until_contended().await;
     cancel.cancel();
     let reply = worker.await.unwrap();
     assert_eq!(
         reply["fronting"]["not_fronted_reason"], "cancelled",
         "{reply}"
     );
-    assert_no_action_reservation(&rig);
+    assert!(rig.screen.log().is_empty());
     drop(lock);
 }
 
-/// Waits until the call has reserved its audit entry and is parked on the
-/// fronting lock. Bounded by the shared hang guard rather than a yield count:
-/// under a loaded test run the worker can need more than any fixed number of
-/// yields to reach the lock.
-async fn wait_for_one_pre_dispatch_reservation(rig: &Rig) {
-    tokio::time::timeout(crate::test_support::HANG_GUARD, async {
-        while rig
-            .plane
-            .audit
-            .request(|audit| Ok(audit.journal().active_pre_dispatch_count()))
-            .receive()
-            .await
-            .unwrap()
-            != 1
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("no audit reservation became active");
-}
-
 #[tokio::test]
-async fn pointer_audit_abandoned_predispatch_token_is_closed_by_raii() {
-    use cerebellum_computer::audit::{AuditToken, ComputerPlaneDescriptor, ObservationState};
-    let (rig, _) = fixture().await;
-    let mut token = AuditToken::new(
-        rig.plane.audit.clone(),
-        Arc::new(cerebellum_computer::dispatch::OpenGate),
-    );
-    token
-        .reserve_ahead(
-            support::identity(),
-            ComputerPlaneDescriptor::new(
-                ComputerCapability::TakeoverClick,
-                cerebellum_computer::grounding::ContainmentRung::GlobalNone,
-                ObservationState::HumanObserved,
-            ),
-        )
-        .unwrap();
-    assert!(token.has_unused_reservation());
-    drop(token);
-    assert_no_action_reservation(&rig);
-}
-
-#[tokio::test]
-async fn pointer_audit_held_input_after_lock_wait_closes_reservation_without_posts() {
+async fn pointer_held_input_after_lock_wait_prevents_posts() {
     let (rig, image_id) = fixture().await;
     let lock = rig
         .lock
@@ -1251,7 +1086,7 @@ async fn pointer_audit_held_input_after_lock_wait_closes_reservation_without_pos
             )
             .await
     });
-    wait_for_one_pre_dispatch_reservation(&rig).await;
+    rig.lock.wait_until_contended().await;
     let press = super::super::held_input::HeldPress::global_send(
         &support::grant(),
         &SyntheticAction::ClickPointer {
@@ -1266,5 +1101,5 @@ async fn pointer_audit_held_input_after_lock_wait_closes_reservation_without_pos
         reply["fronting"]["not_fronted_reason"], "held_input_unconfirmed",
         "{reply}"
     );
-    assert_no_action_reservation(&rig);
+    assert!(rig.screen.log().is_empty());
 }

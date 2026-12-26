@@ -2190,6 +2190,7 @@ where
         #[cfg(target_os = "linux")]
         let driver_readback = native_readback.clone();
         let dispatch_gate = badge_gate.clone();
+        let dispatch_witness = identity.witness.clone();
         let dispatch = move || {
             let _ax = dispatch_work.bound_ax();
             let cancelled = || cancel.is_cancelled();
@@ -2202,7 +2203,7 @@ where
             let returned = |effect| dispatch_work.effect_returned(Some(effect));
             let dispatch_effects = cerebellum_computer::dispatch::DispatchEffects::new(
                 dispatch_gate.as_ref(),
-                &identity.witness,
+                &dispatch_witness,
                 &check_permission,
                 &begin,
                 &returned,

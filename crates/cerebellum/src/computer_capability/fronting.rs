@@ -56,12 +56,22 @@ pub(crate) const FRONT_SEIZE_LATENCY_MS: u32 =
 /// records another call's temporarily fronted application as the one to put
 /// back.
 #[derive(Clone)]
-pub(crate) struct FrontingLock(Arc<tokio::sync::Mutex<()>>);
+pub(crate) struct FrontingLock(
+    Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)] Arc<tokio::sync::Notify>,
+);
 
-static PROCESS_FRONTING_LOCK: LazyLock<FrontingLock> =
-    LazyLock::new(|| FrontingLock(Arc::default()));
+static PROCESS_FRONTING_LOCK: LazyLock<FrontingLock> = LazyLock::new(FrontingLock::new);
 
 impl FrontingLock {
+    fn new() -> Self {
+        Self(
+            Arc::default(),
+            #[cfg(test)]
+            Arc::default(),
+        )
+    }
+
     pub(crate) fn domain(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
@@ -72,7 +82,7 @@ impl FrontingLock {
     /// A lock no other plane shares.
     #[cfg(test)]
     pub(crate) fn isolated() -> Self {
-        Self(Arc::default())
+        Self::new()
     }
 
     /// Take the lock, waiting at most `FRONTING_LOCK_WAIT_MS`. A cancel while
@@ -81,6 +91,10 @@ impl FrontingLock {
         &self,
         cancel: &crate::CancelHandle,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, FrontingStop> {
+        #[cfg(test)]
+        if self.held() {
+            self.1.notify_one();
+        }
         let wait = tokio::time::timeout(
             Duration::from_millis(FRONTING_LOCK_WAIT_MS),
             Arc::clone(&self.0).lock_owned(),
@@ -90,6 +104,13 @@ impl FrontingLock {
             () = cancel.cancelled() => Err(FrontingStop::Cancelled),
             taken = wait => taken.map_err(|_| FrontingStop::FrontingLockTimedOut),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_until_contended(&self) {
+        tokio::time::timeout(crate::test_support::HANG_GUARD, self.1.notified())
+            .await
+            .expect("the call did not reach the held fronting lock");
     }
 
     /// Take the lock only if no call holds it now.
