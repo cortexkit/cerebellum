@@ -33,6 +33,12 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 // in the comment on MAX_RECORDS.
 const HEADER_BYTES: usize = 16;
 
+enum LoadError {
+    Unreadable,
+    Unrecognized,
+    Damaged,
+}
+
 struct Entry {
     written: u64,
     confirmed: u64,
@@ -52,27 +58,49 @@ impl Entry {
         HEADER_BYTES + self.bytes.len()
     }
 
-    fn load(path: &Path, id: &str, cap: usize) -> io::Result<Self> {
-        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid display record");
+    fn load(path: &Path, id: &str, cap: usize) -> Result<Self, LoadError> {
         let mut contents = Vec::new();
-        File::open(path)?
+        File::open(path)
+            .map_err(|_| LoadError::Unreadable)?
             .take(cap as u64 + 1)
-            .read_to_end(&mut contents)?;
-        if contents.len() <= HEADER_BYTES || contents.len() > cap {
-            return Err(invalid());
+            .read_to_end(&mut contents)
+            .map_err(|_| LoadError::Unreadable)?;
+        if contents.len() > cap {
+            return Err(LoadError::Unreadable);
+        }
+        if contents.len() <= HEADER_BYTES {
+            return Err(LoadError::Damaged);
         }
         let bytes = contents.split_off(HEADER_BYTES);
         let written = u64::from_le_bytes(contents[..8].try_into().unwrap());
         let confirmed = u64::from_le_bytes(contents[8..].try_into().unwrap());
         if confirmed != 0 && !(written..written.saturating_add(UNREAD_MS)).contains(&confirmed) {
-            return Err(invalid());
+            return Err(LoadError::Damaged);
         }
-        let write: DisplayWrite = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        let write: DisplayWrite = serde_json::from_slice(&bytes).map_err(|_| LoadError::Damaged)?;
+        // A later writer may add a kind or fields. Neither is safe to deliver,
+        // but a readable envelope with either is not proof of damage.
+        if matches!(
+            write.kind,
+            cortexkit_role_tool_display::DisplayKind::Unknown(_)
+        ) {
+            return Err(LoadError::Unrecognized);
+        }
+        let canonical = serde_json::to_vec(&write).map_err(|_| LoadError::Damaged)?;
+        if canonical != bytes {
+            let members: serde_json::Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|_| LoadError::Damaged)?;
+            let known: serde_json::Map<String, Value> =
+                serde_json::from_slice(&canonical).map_err(|_| LoadError::Damaged)?;
+            if known.keys().all(|key| members.contains_key(key)) && members.len() > known.len() {
+                return Err(LoadError::Unrecognized);
+            }
+            return Err(LoadError::Damaged);
+        }
         if display_identity(&write).as_deref() != Some(id)
             || !crate::tool_display::valid_for_delivery(&write)
-            || serde_json::to_vec(&write).map_err(|_| invalid())? != bytes
         {
-            return Err(invalid());
+            return Err(LoadError::Damaged);
         }
         Ok(Self {
             written,
@@ -84,6 +112,9 @@ impl Entry {
 
 pub(super) struct Records {
     entries: HashMap<String, Entry>,
+    /// Files to keep until expiry, but never read back or replace in this run.
+    unreadable: HashMap<String, u64>,
+    unreadable_bytes: u128,
     // Index each deadline once so repeated reads do not grow the index.
     deadlines: BTreeSet<(u64, u64, String)>,
     bytes: usize,
@@ -102,6 +133,8 @@ impl Default for Records {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            unreadable: HashMap::new(),
+            unreadable_bytes: 0,
             deadlines: BTreeSet::new(),
             bytes: 0,
             max_count: MAX_RECORDS,
@@ -176,22 +209,28 @@ impl Records {
             let Some(id) = name.strip_suffix(".json") else {
                 continue;
             };
-            let entry = match file.file_type().and_then(|kind| {
-                if !valid_id(id) || !kind.is_file() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                Entry::load(&path, id, records.max_bytes)
-            }) {
+            let entry = match file.file_type() {
+                _ if !valid_id(id) => Err(LoadError::Damaged),
+                Ok(kind) if kind.is_file() => Entry::load(&path, id, records.max_bytes),
+                Ok(_) => Err(LoadError::Damaged),
+                Err(_) => Err(LoadError::Unreadable),
+            };
+            let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
+                Err(LoadError::Damaged) => {
                     gauges.display_damaged.fetch_add(1, Relaxed);
                     records.discard(&path, gauges);
+                    continue;
+                }
+                Err(LoadError::Unrecognized | LoadError::Unreadable) => {
+                    gauges.display_disk_failures.fetch_add(1, Relaxed);
+                    records.keep_unreadable(id, &file, gauges);
                     continue;
                 }
             };
             if entry.deadline() <= now {
                 records.discard(&path, gauges);
-            } else if records.fits(id, entry.size()) {
+            } else if records.fits_readable(id, entry.size()) {
                 records.track(id.to_owned(), entry);
             } else {
                 // Only an externally enlarged store can start above these bounds.
@@ -204,6 +243,31 @@ impl Records {
             .store(records.entries.len() as u64, Relaxed);
         records.update_held(gauges);
         records
+    }
+
+    fn keep_unreadable(&mut self, id: &str, file: &fs::DirEntry, gauges: &Gauges) {
+        let metadata = file.metadata().ok();
+        let written = metadata
+            .as_ref()
+            .and_then(|metadata| {
+                let modified = metadata.modified().ok()?;
+                let ms = modified
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis();
+                u64::try_from(ms).ok()
+            })
+            .unwrap_or(self.now_at_start)
+            .min(self.now_at_start);
+        let deadline = written.saturating_add(UNREAD_MS);
+        if deadline <= self.now_at_start {
+            self.discard(&file.path(), gauges);
+            return;
+        }
+        let size = metadata.map_or(0, |metadata| metadata.len());
+        self.unreadable.insert(id.to_owned(), size);
+        self.unreadable_bytes += u128::from(size);
+        self.deadlines.insert((deadline, written, id.to_owned()));
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -236,10 +300,18 @@ impl Records {
         self.entries.insert(id, entry);
     }
 
-    fn fits(&self, id: &str, size: usize) -> bool {
+    fn fits_readable(&self, id: &str, size: usize) -> bool {
         let existing = self.entries.get(id);
         self.entries.len() + usize::from(existing.is_none()) <= self.max_count
             && self.bytes - existing.map_or(0, Entry::size) + size <= self.max_bytes
+    }
+
+    fn fits(&self, id: &str, size: usize) -> bool {
+        let previous = self.entries.get(id);
+        self.entries.len() + self.unreadable.len() + usize::from(previous.is_none())
+            <= self.max_count
+            && (self.bytes - previous.map_or(0, Entry::size) + size) as u128 + self.unreadable_bytes
+                <= self.max_bytes as u128
     }
 
     fn persist(&mut self, id: &str, entry: &Entry) -> io::Result<()> {
@@ -272,7 +344,7 @@ impl Records {
     fn update_held(&self, gauges: &Gauges) {
         gauges
             .display_held
-            .store(self.entries.len() as u64, Relaxed);
+            .store((self.entries.len() + self.unreadable.len()) as u64, Relaxed);
     }
 
     fn next_deadline(&self) -> Option<u64> {
@@ -288,7 +360,11 @@ impl Records {
                 remove_file(&path)?;
             }
             let (_, _, id) = self.deadlines.pop_first().unwrap();
-            self.bytes -= self.entries.remove(&id).unwrap().size();
+            if let Some(size) = self.unreadable.remove(&id) {
+                self.unreadable_bytes -= u128::from(size);
+            } else {
+                self.bytes -= self.entries.remove(&id).unwrap().size();
+            }
             self.update_held(gauges);
         }
         Ok(())
@@ -305,6 +381,11 @@ impl Records {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.expire(now, gauges)?;
+        if self.unreadable.contains_key(&id) {
+            // The reader already has this file's identifier. A retry of the same
+            // call must not replace the record that identifier refers to.
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         let (written, confirmed) = self
             .entries
             .get(&id)
