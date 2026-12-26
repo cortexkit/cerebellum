@@ -467,8 +467,11 @@ async fn eds_source_unsupported_shared_corpus_reaches_handler_row_13() {
             window = json!({"from_ms":1736467200000_i64,"to_ms":1736553600000_i64});
         }
         let reply = reserved(&planes, call(Token::Calendar, "events.list", window)).await;
-        if case["outside"] == true {
+        // `outside`: the rule proves it. `days_outside`: it can't be worked out,
+        // but every time written in it is days before the window.
+        if case["outside"] == true || case["days_outside"] == true {
             assert_eq!(body(&reply)["items"], json!([]), "{name}");
+            assert!(body(&reply).get("omitted").is_none(), "{name}");
         } else {
             assert_refusal(&reply, "ability_recurrence_unsupported");
         }

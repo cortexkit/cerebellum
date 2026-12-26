@@ -776,7 +776,8 @@ mod tests {
             }
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let steps: [(&str, fn(&mut JournalStore)); 3] = [
+        type Step = fn(&mut JournalStore);
+        let steps: [(&str, Step); 3] = [
             ("an action", |store| {
                 let token = dispatch(store);
                 finish(store, token).unwrap();

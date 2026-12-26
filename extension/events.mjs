@@ -238,7 +238,9 @@ export class BrowserEvents {
       return;
     }
     const previous = this.lastActivation?.tabId === tabId ? this.lastActivation : null;
-    const restoreWindow = previous?.previousWindow ?? (this.lastFocus?.windowId === windowId ? this.lastFocus.previousWindow : this.focusedWindow);
+    // The event about a navigation target names no window, and there may be no last focus yet.
+    const focused = windowId !== undefined && this.lastFocus?.windowId === windowId ? this.lastFocus : null;
+    const restoreWindow = previous?.previousWindow ?? (focused ? focused.previousWindow : this.focusedWindow);
     this.popupSources.set(tabId, {
       openerTabId, owner, windowId, activated: activated || !!previous,
       restoreWindow,
