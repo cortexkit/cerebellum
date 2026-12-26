@@ -552,6 +552,8 @@ fn after_a_start_a_late_removal_leaves_what_was_on_the_page() {
         let file = fs::File::options().write(true).open(file).unwrap();
         file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(saved))
             .unwrap();
+        // Windows can't replace a file that is still open.
+        drop(file);
         computer.pass(MINUTE);
         let left = remove_late(&computer.start(), &id, asked.wall_ms);
         if written_since {

@@ -764,6 +764,7 @@ async fn settings_declare_refusal_waits_for_a_complete_view() {
             approvals: crate::settings::ApprovalSettings {
                 #[cfg(takeover_timed_approval_reviewed)]
                 takeover_timed: true,
+                website_access: crate::website_access::WebsiteAccessMode::FullSite,
                 ..Default::default()
             },
             #[cfg(permission_notice_reviewed)]
@@ -817,6 +818,7 @@ async fn settings_live_hint_fetches_and_applies_a_new_view_without_restart() {
                 approvals: crate::settings::ApprovalSettings {
                     #[cfg(takeover_timed_approval_reviewed)]
                     takeover_timed: true,
+                    website_access: crate::website_access::WebsiteAccessMode::FullSite,
                     ..Default::default()
                 },
                 #[cfg(permission_notice_reviewed)]
