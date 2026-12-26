@@ -148,6 +148,38 @@ const EXCLUDED_NAMES: &[&str] = &[
     "Ongewenste post",
     "Prullenbak",
     "Verwijderde items",
+    // Portuguese and Polish.
+    "Lixo",
+    "Lixo Eletrônico",
+    "Lixo Eletrónico",
+    "Lixeira",
+    "Itens Excluídos",
+    "Itens Eliminados",
+    "Mensagens Excluídas",
+    "Kosz",
+    "Wiadomości-śmieci",
+    "Elementy usunięte",
+    // Russian.
+    "Спам",
+    "Нежелательная почта",
+    "Корзина",
+    "Удаленные",
+    // Chinese (simplified and traditional), Japanese and Korean.
+    "垃圾邮件",
+    "垃圾箱",
+    "废纸篓",
+    "已删除",
+    "已删除邮件",
+    "垃圾郵件",
+    "垃圾桶",
+    "刪除的郵件",
+    "迷惑メール",
+    "ゴミ箱",
+    "削除済みアイテム",
+    "스팸함",
+    "스팸",
+    "휴지통",
+    "지운 편지함",
 ];
 
 fn excluded_names() -> &'static BTreeSet<String> {
@@ -170,6 +202,12 @@ fn fold(name: &str) -> String {
     while let Some(base) = chars.next() {
         let composed = match (base, chars.peek()) {
             ('e', Some('\u{301}')) => Some('é'),
+            ('i', Some('\u{301}')) => Some('í'),
+            ('o', Some('\u{301}')) => Some('ó'),
+            ('s', Some('\u{301}')) => Some('ś'),
+            ('c', Some('\u{301}')) => Some('ć'),
+            ('o', Some('\u{302}')) => Some('ô'),
+            ('e', Some('\u{328}')) => Some('ę'),
             ('o', Some('\u{308}')) => Some('ö'),
             ('u', Some('\u{308}')) => Some('ü'),
             ('c', Some('\u{327}')) => Some('ç'),
@@ -231,6 +269,8 @@ mod tests {
             "C%CC%A7o%CC%88p%20Kutusu",
             "Gereksiz",
             "Papierkorb",
+            "Itens%20Exclui%CC%81dos",
+            "%E5%9E%83%E5%9C%BE%E9%82%AE%E4%BB%B6",
             "%FF",
         ] {
             let mailbox = format!("imap://a/{path}");
