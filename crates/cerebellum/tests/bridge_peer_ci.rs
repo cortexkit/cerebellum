@@ -3,6 +3,8 @@
 
 #[path = "bridge_peer_ci/discarded_tabs.rs"]
 mod discarded_tabs;
+#[path = "bridge_peer_ci/foreign_frame.rs"]
+mod foreign_frame;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
 #[path = "bridge_peer_ci/navigation_guard.rs"]
@@ -64,6 +66,10 @@ async fn signed_listener_round_trips_with_real_extension() {
     }
     if let Ok(url) = std::env::var("CK_BRIDGE_CI_DISCARD_URL") {
         discarded_tabs::keep_their_handles_and_claims(&bridge, &coord, &url, epoch).await;
+        return;
+    }
+    if let Ok(url) = std::env::var("CK_BRIDGE_CI_FOREIGN_FRAME_URL") {
+        foreign_frame::is_left_by_a_navigation_only(&bridge, &coord, &url, epoch).await;
         return;
     }
     // The guard fixture leaves rules armed after its delayed popup click. Run

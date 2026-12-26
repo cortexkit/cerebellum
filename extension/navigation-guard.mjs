@@ -38,6 +38,37 @@ export class NavigationBlock extends Refusal {
   }
 }
 
+const MAX_NAMED_SITES = 8;
+
+// The sites of embedded pages that the guard stopped while the call went on.
+// Naming one follows the same rule as NavigationBlock: only while the route
+// still holds the tab.
+class EmbeddedBlocks {
+  // The custody of each tab, taken when its first block was seen, and the
+  // sites. A later custody can't be valid if the first one no longer is.
+  #tabs = new Map();
+  #verified = new Set();
+
+  note(tabId, origin, custody) {
+    if (!custody) return;
+    if (!this.#tabs.has(tabId)) this.#tabs.set(tabId, { custody, origins: new Set() });
+    this.#tabs.get(tabId).origins.add(origin);
+  }
+
+  async verifyCustody() {
+    for (const [tabId, { custody }] of this.#tabs) if (await custody.verify()) this.#verified.add(tabId);
+  }
+
+  // The members of the reply. Call it without yielding before the reply is sent.
+  report() {
+    const held = [...this.#tabs].filter(([tabId, { custody }]) => this.#verified.has(tabId) && custody.current());
+    const origins = [...new Set(held.flatMap(([, { origins }]) => [...origins]))];
+    if (!origins.length) return {};
+    const more = origins.length - MAX_NAMED_SITES;
+    return { embedded_blocked: origins.slice(0, MAX_NAMED_SITES), ...(more > 0 ? { embedded_blocked_more: more } : {}) };
+  }
+}
+
 // Loading a page with GET or HEAD needs only the approval to open the site.
 // Any other method can carry out the action itself at the destination, so it
 // needs the action's approval there. A method Chrome did not name might be
@@ -102,8 +133,17 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
   };
 }
 
+const SUBFRAME_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["sub_frame"] };
+// Chrome reports a failed request and the navigation that failed with it right
+// after each other. A request reported longer before belongs to another one.
+const SAME_FAILURE_MS = 1000;
+export const withoutFragment = url => String(url).split("#", 1)[0];
+
 export class NavigationGuard {
-  constructor(chrome, tabId, policy, popups, captureCustody, onRequestBlocked = () => {}) {
+  // With `reportsEmbedded`, an embedded page that only loads doesn't end the
+  // call when it is stopped: the reply names its site instead. A service whose
+  // contract has no such reply gets a refusal for every block.
+  constructor(chrome, tabId, policy, popups, captureCustody, onRequestBlocked = () => {}, reportsEmbedded = false) {
     this.chrome = chrome;
     this.tabId = tabId;
     const load = policyLevel(policy, "load");
@@ -113,6 +153,12 @@ export class NavigationGuard {
     this.popups = popups;
     this.sessions = new Map();
     this.pending = new Set();
+    this.reportsEmbedded = reportsEmbedded;
+    this.embedded = new EmbeddedBlocks();
+    // Page loads this guard stopped and whose navigation error is still to come.
+    this.stoppedLoads = [];
+    // The last failed request of each embedded frame, by tab and frame.
+    this.failedRequests = new Map();
     this.listener = (source, method, params) => {
       if (source.tabId !== tabId || method !== "Fetch.requestPaused" || !this.sessions.has(source.sessionId)) return;
       const url = webOrigin(params.request?.url);
@@ -131,10 +177,14 @@ export class NavigationGuard {
           catch (error) { scopeFailed = true; this.fail(error); }
         }
         const allow = !this.cancelled && covered && !scopeFailed;
+        // Recorded first: Chrome's navigation error can arrive before its answer.
+        if (!allow && url && approval === "load") this.stoppedLoads.push(withoutFragment(params.request.url));
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
-        if (!allow && !scopeFailed && url) {
+        if (!allow && !scopeFailed && url && approval === "load" && await this.isEmbedded(source, params.frameId)) {
+          this.embedded.note(tabId, url.origin, custody);
+        } else if (!allow && !scopeFailed && url) {
           onRequestBlocked(url.origin);
           this.noteBlock(url, custody, { approval });
           // Chrome's navigation error, which has no method, can arrive first.
@@ -152,7 +202,12 @@ export class NavigationGuard {
       // navigation in the same popup, without a new target-created event.
       if (related(sourceTabId)) popups.popupTabs.add(newTabId);
     };
-    this.navigationError = ({ tabId: failedTabId, url, error }) => {
+    this.requestError = ({ tabId: failedTabId, frameId, url, method, timeStamp, error }) => {
+      if (related(failedTabId) && error === BLOCKED_BY_CLIENT) {
+        this.failedRequests.set(`${failedTabId}:${frameId}`, { url: withoutFragment(url), method, timeStamp });
+      }
+    };
+    this.navigationError = ({ tabId: failedTabId, frameId, url, error, timeStamp }) => {
       if (!related(failedTabId) || error !== BLOCKED_BY_CLIENT) return;
       // Session rules can block a redirect before Fetch sees that hop. Keep
       // the denied origin so an unobservable Chrome error page does not hide
@@ -162,6 +217,28 @@ export class NavigationGuard {
       // so the stopped request was one that needs the action's approval.
       const destination = webOrigin(url);
       if (!destination) return;
+      if (reportsEmbedded && Number.isSafeInteger(frameId) && frameId > 0) {
+        const key = `${failedTabId}:${frameId}`;
+        const request = this.failedRequests.get(key);
+        this.failedRequests.delete(key);
+        const age = timeStamp - request?.timeStamp;
+        if (request?.url === withoutFragment(url) && age >= 0 && age <= SAME_FAILURE_MS) {
+          if (isPageLoad(request.method)) {
+            // An approved site isn't named: another approval wouldn't load it.
+            if (!this.covers.load(destination)) this.embedded.note(failedTabId, destination.origin, captureCustody(failedTabId));
+            return;
+          }
+        } else {
+          // Requests that this guard stops don't get as far as webRequest. They
+          // are noted where they were stopped. One of them explains one error.
+          const stopped = this.stoppedLoads.indexOf(withoutFragment(url));
+          if (stopped >= 0) {
+            this.stoppedLoads.splice(stopped, 1);
+            return;
+          }
+        }
+        // The request may have carried the action itself, so it is a refusal.
+      }
       const approval = this.namedLoad(destination) ? "action" : "load";
       const granted = this.covers.action(destination) || approval === "load" && this.covers.load(destination);
       this.noteBlock(destination, captureCustody(failedTabId), granted ? { granted } : { approval });
@@ -169,6 +246,20 @@ export class NavigationGuard {
     chrome.debugger.onEvent.addListener(this.listener);
     chrome.webNavigation.onCreatedNavigationTarget.addListener(this.navigationTarget);
     chrome.webNavigation.onErrorOccurred.addListener(this.navigationError);
+    if (reportsEmbedded) chrome.webRequest.onErrorOccurred.addListener(this.requestError, SUBFRAME_REQUESTS);
+  }
+
+  // Whether a paused document request belongs to an embedded frame for certain.
+  // Child sessions are attached for iframes only. In the tab's own session the
+  // main frame is asked for now, so an id from an earlier page can't mislead.
+  async isEmbedded({ sessionId }, frameId) {
+    if (!this.reportsEmbedded) return false;
+    if (sessionId) return true;
+    if (typeof frameId !== "string") return false;
+    try {
+      const main = (await this.send({ tabId: this.tabId }, "Page.getFrameTree")).frameTree?.frame?.id;
+      return typeof main === "string" && main !== frameId;
+    } catch { return false; }
   }
 
   noteBlock(destination, custody, why) {
@@ -239,6 +330,7 @@ export class NavigationGuard {
     this.chrome.debugger.onEvent.removeListener(this.listener);
     this.chrome.webNavigation.onCreatedNavigationTarget.removeListener(this.navigationTarget);
     this.chrome.webNavigation.onErrorOccurred.removeListener(this.navigationError);
+    if (this.reportsEmbedded) this.chrome.webRequest.onErrorOccurred.removeListener(this.requestError);
     return this.closing = Promise.resolve(this.popups.release());
   }
 }

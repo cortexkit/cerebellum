@@ -615,7 +615,13 @@ export class AgentTabs {
       releaseCreation();
       this.creations.delete(creating);
     }
-    const record = await this.join(tab.id, "opened", group);
+    let record;
+    try { record = await this.join(tab.id, "opened", group); }
+    catch (error) {
+      // Chrome keeps the tab, although nobody can use it here.
+      error.openedTabId = tab.id;
+      throw error;
+    }
     return { tabId: tab.id, record, ...record };
   }
 

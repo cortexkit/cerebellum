@@ -2,6 +2,7 @@ use super::*;
 
 pub(crate) mod click_regressions;
 mod late_proof;
+mod opened_tab;
 mod press_key;
 mod prompts;
 mod recorded_contracts;
@@ -267,6 +268,11 @@ pub(crate) struct DoubleState {
     /// A field removed from every CDP plan reply, as an extension built
     /// against an older reply shape would omit it.
     drop_plan_reply_field: Option<&'static str>,
+    /// The extension's whole refusal of an action, or of a plan with this method.
+    refusals: BTreeMap<&'static str, Value>,
+    /// Members the extension adds to the replies of guarded plans, in order;
+    /// the last ones stay.
+    guarded_reply: Vec<Value>,
     /// What the reply to a plan with input carries instead of its results.
     input_results: Option<Value>,
     /// The `site` the double's status sends for a tab; none for any other tab.
@@ -525,6 +531,7 @@ impl Fixture {
                                  if cdp {
                                      if command.get("navigation_guard").is_some() {
                                          result["navigation_settled"] = json!(state.settled);
+                                         embedded_blocks::extend(&mut state, &mut result);
                                      }
                                     if let Some(results) = state.input_results.clone().filter(|_| input) {
                                         result["results"] = results;
@@ -812,6 +819,19 @@ fn execute(
     if name == "release_tab" {
         return release_tab::execute_release(state, route, epoch, command)
             .map(|result| (result, false));
+    }
+    if command["leave_extension_frame"] == true {
+        state.refusals.remove("Page.getFrameTree");
+    }
+    if let Some(refused) = state.refusals.keys().find(|refused| {
+        **refused == name
+            || command["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|step| step["method"] == **refused)
+    }) {
+        return Err((*refused).into());
     }
     if name == "open_tab" {
         let handle = format!("opened{}", state.tabs.len());
@@ -3913,6 +3933,8 @@ async fn the_drain_leaves_a_held_site_card_and_withdraws_an_abandoned_one() {
 mod agent_enforcement;
 mod codemode;
 mod dom_full;
+mod embedded_blocks;
+mod extension_frame;
 mod frame_privacy;
 mod native_select;
 mod observer_wait;

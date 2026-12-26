@@ -129,6 +129,8 @@ struct ExecutionState {
     release_permit: std::sync::Weak<tokio::sync::OwnedSemaphorePermit>,
     observer_continuity: Option<u64>,
     focus_hold: focus_hold::FocusHold,
+    embedded_blocks: embedded_blocks::EmbeddedBlocks,
+    extension_frame: extension_frame::ExtensionFrame,
 }
 
 // Permission waits pause work only for time actually spent waiting. An unused
@@ -148,6 +150,7 @@ pub(super) struct UserExecution {
     tab: Option<String>,
     action: String,
     release_handoff: Option<Arc<DispatchFence>>,
+    opened_tab: Option<Arc<opened_tab::OpenedTab>>,
     state: Mutex<ExecutionState>,
     done: tokio::sync::Notify,
     clock: Mutex<WorkClock>,
@@ -344,6 +347,10 @@ struct PlanReply {
     _download_observation: Option<String>,
     #[serde(default)]
     navigation_settled: bool,
+    #[serde(default)]
+    embedded_blocked: Vec<String>,
+    #[serde(default)]
+    embedded_blocked_more: u64,
 }
 
 #[derive(Deserialize)]
@@ -645,6 +652,7 @@ impl UserBrowser {
             tab,
             action: action.into(),
             release_handoff: (action == "release_tab").then(Arc::default),
+            opened_tab: (action == "open_tab").then(Arc::default),
             state: Mutex::new(ExecutionState::default()),
             done: tokio::sync::Notify::new(),
             clock: Mutex::new(WorkClock {
@@ -667,6 +675,9 @@ impl UserBrowser {
         if let Some(terminal) = crate::TerminalArbiter::current() {
             if let Some(handoff) = &execution.release_handoff {
                 terminal.track_browser_release(Arc::clone(handoff));
+            }
+            if let Some(opened) = &execution.opened_tab {
+                terminal.track_opened_tab(Arc::clone(opened));
             }
             let watch = Arc::clone(&execution);
             if !terminal.publish_or_close(Box::new(move || watch.stop())) {
@@ -1462,34 +1473,7 @@ async fn invoke(
 ) -> Result<(Value, Option<bool>), Value> {
     command["version"] = json!(2);
     command["action"] = json!(action);
-    let has_command = |method: &str| {
-        command["commands"]
-            .as_array()
-            .is_some_and(|commands| commands.iter().any(|command| command["method"] == method))
-    };
-    // An outdated refusal names the revision this operation needs.
-    let (minimum_revision, required_revision) = if focus_hold::needed(&command) {
-        (
-            revision::FOCUS_HOLD_MIN_REVISION,
-            revision::FOCUS_HOLD_MIN_REVISION,
-        )
-    } else if command.get("navigation_guard").is_some() {
-        (
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-            revision::NAVIGATION_GUARD_MIN_REVISION,
-        )
-    } else if has_command(screenshot::FRAME_RECTS) {
-        (
-            revision::FRAME_RECTS_MIN_REVISION,
-            revision::FRAME_RECTS_MIN_REVISION,
-        )
-    } else if has_command(settle::METHOD) {
-        (revision::SETTLE_MIN_REVISION, revision::SETTLE_MIN_REVISION)
-    } else if has_command(input::NATIVE_SELECT_METHOD) {
-        (NATIVE_SELECT_MIN_REVISION, NATIVE_SELECT_MIN_REVISION)
-    } else {
-        (MINIMUM_EXTENSION_REVISION, EXTENSION_REVISION)
-    };
+    let (minimum_revision, required_revision) = revision::needed(&command);
     let outcome = bridge
         .invoke_on_connection(route, command, cancel.clone(), connection)
         .await;
@@ -1598,6 +1582,10 @@ fn decode_invocation(
                         reply["detail"] = detail;
                     }
                 }
+                extension_frame::note(&detail);
+                if detail["tab_left_open"] == true {
+                    opened_tab::set(opened_tab::Stage::LeftOpen);
+                }
                 if navigation_guard::is_blocked(&reply) {
                     navigation_guard::blocked_reply(&mut reply, &detail)?;
                 }
@@ -1693,6 +1681,7 @@ async fn plan(
         command["interaction_epoch"] = json!(epoch);
     }
     focus_hold::mark(&mut command);
+    extension_frame::mark(&mut command);
     let (raw, input_acknowledged) = invoke(bridge, route, cancel, "cdp", command, Some(connection))
         .await
         .map_err(|reply| {
@@ -1711,6 +1700,8 @@ async fn plan(
     if reply.popup_activated_briefly {
         let _ = POPUP_SEEN.try_with(|seen| seen.set(true));
     }
+    embedded_blocks::note(reply.embedded_blocked, reply.embedded_blocked_more)
+        .map_err(|reply| prior_input(reply, maybe_sent))?;
     let mut results = Vec::new();
     if reply.results.len() > count {
         return Err(prior_input(
@@ -2029,13 +2020,15 @@ pub(crate) async fn serve(
             }
         })),
     ).await;
-    result.unwrap_or_else(|| {
+    let mut reply = result.unwrap_or_else(|| {
         if let Some(terminal) = crate::TerminalArbiter::current() {
             terminal.stop(crate::TerminalCause::Deadline);
         }
         let dispatched = execution.release_handoff.as_ref().is_some_and(|handoff| handoff.abandon());
         static_refusal(json!({"outcome":"action_deadline_exceeded","detail":{"dispatched":dispatched,"step":"dispatch"}}))
-    })
+    });
+    opened_tab::finish(planes.user_browser.target(), &execution, &mut reply);
+    reply
 }
 
 // Only mark a refusal at the point where it leaves the adapter. A refusal
@@ -2074,6 +2067,7 @@ async fn serve_scoped(
     if POPUP_SEEN.with(Cell::get) {
         reply["popup_activated_briefly"] = json!(true);
     }
+    embedded_blocks::report(&mut reply);
     reply = dispatched_outcome(reply);
     if let Some(store) = planes.management.unified_agent_grants() {
         crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
@@ -3111,6 +3105,7 @@ async fn serve_inner(
             )
             .await
             .map_err(|_| refusal("journal_unavailable"))?;
+        opened_tab::set(opened_tab::Stage::MayBeOpen);
         let (raw, _) = invoke(
             bridge,
             route,
@@ -3119,7 +3114,9 @@ async fn serve_inner(
             command.clone(),
             Some(context.connection),
         )
-        .await?;
+        .await
+        .map_err(opened_tab::not_opened)?;
+        opened_tab::set(opened_tab::Stage::LeftOpen);
         let claimed: Claimed = decode("tab_reply", raw)?;
         if claimed.connection_epoch != connection || bridge.connected_epoch() != Some(connection) {
             return Err(static_refusal(read_again(false)));
@@ -3157,6 +3154,8 @@ async fn serve_inner(
                 state.unobserved_blank.insert(claimed.tab.clone());
             }
         }
+        // From here on a refusal names the tab, for a retry with `navigate`.
+        opened_tab::set(opened_tab::Stage::Claimed(claimed.tab.clone()));
         let (Some(url), Some(once)) = (open_url, once) else {
             return Ok(provider_metadata(
                 json!({"browser":"user","outcome":"ok","tab":claimed.tab,"interaction_epoch":claimed.interaction_epoch,"connection_epoch":connection,"input_dispatched":false}),
@@ -3164,17 +3163,8 @@ async fn serve_inner(
         };
         let tab = claimed.tab;
         let navigation = json!({"tab":tab,"url":url});
-        let navigated = async {
-            let current = context.document(&tab).await?;
-            navigate(&context, &tab, &navigation, &current, &once).await
-        }
-        .await;
-        // The tab now exists and is claimed even when loading the page was
-        // refused, so the refusal names it for a retry with `navigate`.
-        return navigated.map_err(|mut reply| {
-            reply["tab"] = json!(tab);
-            reply
-        });
+        let current = context.document(&tab).await?;
+        return navigate(&context, &tab, &navigation, &current, &once).await;
     }
     if action == "open_grant" {
         let value = args["origins"][0].as_str().expect("validated origin");
@@ -3227,7 +3217,12 @@ async fn serve_inner(
     let current = if matches!(action, "snapshot" | "screenshot") {
         context.observed_document(tab).await?
     } else {
-        let current = context.document(tab).await?;
+        let current = match context.document(tab).await {
+            Err(refused) if action == "navigate" => {
+                return extension_frame::navigate(&context, tab, args, refused).await;
+            }
+            read => read?,
+        };
         prompts::guard_action(&context, tab, &current).await?;
         current
     };
@@ -3340,7 +3335,15 @@ async fn navigate_with_policy(
     once: &InvocationGrant,
     policy: navigation_guard::Policy,
 ) -> Result<Value, Value> {
-    let observed = context.document(tab).await?;
+    let observed = match context.document(tab).await {
+        Ok(observed) => observed,
+        Err(refused) => {
+            return extension_frame::navigate_from(
+                context, tab, args, current, refused, once, policy,
+            )
+            .await;
+        }
+    };
     let created_blank = current.committed.url == "about:blank"
         && observed.committed.url == "about:blank"
         && context.target().state().unobserved_blank.contains(tab)
@@ -3364,10 +3367,33 @@ async fn navigate_with_policy(
     if !unobserved {
         bind_observer_continuity(observed.observer_continuity);
     }
+    let sent = Sent {
+        interaction: (!unobserved).then_some(observed.interaction),
+        left_url: Some(&current.committed.url),
+    };
+    send_navigation(context, tab, args, sent, once, policy).await
+}
+
+/// What a navigation is sent from.
+struct Sent<'a> {
+    /// The person's use of the page the call decided on, if it was watched.
+    interaction: Option<u64>,
+    /// The page's address, unless the call leaves the page beforehand.
+    left_url: Option<&'a str>,
+}
+
+async fn send_navigation(
+    context: &Context<'_>,
+    tab: &str,
+    args: &Value,
+    sent: Sent<'_>,
+    once: &InvocationGrant,
+    policy: navigation_guard::Policy,
+) -> Result<Value, Value> {
     let navigation = context
         .cdp_with_navigation_policy(
             tab,
-            (!unobserved).then_some(observed.interaction),
+            sent.interaction,
             vec![command("Page.navigate", json!({"url":args["url"]}))],
             Some(&policy),
         )
@@ -3389,7 +3415,9 @@ async fn navigate_with_policy(
         if loader.is_some_and(|loader| landed.committed.loader_id == loader)
             || (loader.is_none()
                 && (landed.committed.url == args["url"].as_str().unwrap()
-                    || landed.committed.url != current.committed.url))
+                    || sent
+                        .left_url
+                        .is_some_and(|left| landed.committed.url != left)))
         {
             if landed.observer_available {
                 break landed;
@@ -4693,17 +4721,20 @@ mod chrome_errors;
 use chrome_errors::{cdp_error_detail, command_error, CdpError};
 mod document_peers;
 use document_peers::PeerScope;
+mod embedded_blocks;
 mod ended_claims;
 mod error_page;
+mod extension_frame;
 mod focus_hold;
+pub(crate) use extension_frame::needed as leaves_extension_frame;
 pub(crate) use focus_hold::needed as needs_focus_hold;
 pub(crate) mod functions;
-use revision::{
-    extension_revision_mismatch, MINIMUM_EXTENSION_REVISION, NATIVE_SELECT_MIN_REVISION,
-};
+use revision::extension_revision_mismatch;
+#[cfg(test)]
+use revision::MINIMUM_EXTENSION_REVISION;
 pub(crate) use revision::{
     EXTENSION_OUTDATED_REMEDY, EXTENSION_REVISION, FOCUS_HOLD_MIN_REVISION,
-    NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
+    LEAVE_FRAME_MIN_REVISION, NAVIGATION_GUARD_MIN_REVISION, RELEASE_TAB_MIN_REVISION,
 };
 mod release_tab;
 pub(crate) use release_tab::STATUS_REMEDY as RELEASE_TAB_STATUS_REMEDY;
@@ -4716,6 +4747,7 @@ mod input;
 mod landing;
 mod navigation_guard;
 mod observer;
+pub(crate) mod opened_tab;
 mod prompts;
 mod replacement;
 mod screenshot;

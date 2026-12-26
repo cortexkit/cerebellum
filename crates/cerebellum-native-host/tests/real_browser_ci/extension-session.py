@@ -1182,7 +1182,7 @@ fixture.bridge.refuse = (entry, error) => {
         log = stack.enter_context((root / "listener.log").open("wb"))
         navigation = peer_url = drive = None
         chrome_args = []
-        for name in ("CK_BRIDGE_CI_TAB_RETURN_URL", "CK_BRIDGE_CI_DISCARD_URL"):
+        for name in ("CK_BRIDGE_CI_TAB_RETURN_URL", "CK_BRIDGE_CI_DISCARD_URL", "CK_BRIDGE_CI_FOREIGN_FRAME_URL"):
             listener_env.pop(name, None)
         if session == "return":
             tab_return_url = stack.enter_context(tab_return_site())
@@ -1198,6 +1198,11 @@ fixture.bridge.refuse = (entry, error) => {
                 # Chrome is moving to discards that keep the tab and its id. A
                 # version without this feature ignores the name.
                 chrome_args.append("--enable-features=WebContentsDiscard")
+        elif session == "foreign-frame":
+            import foreign_frame
+
+            listener_env["CK_BRIDGE_CI_FOREIGN_FRAME_URL"] = stack.enter_context(foreign_frame.form_site())
+            drive = foreign_frame.drive
         else:
             navigation = stack.enter_context(navigation_site(root))
             peer_url = stack.enter_context(download_site(root))
@@ -1327,8 +1332,8 @@ def main(args):
         assert os.geteuid() != 0 and os.environ.get("DISPLAY"), "use an unprivileged user under Xvfb"
     base = os.environ["RUNNER_TEMP"] if WINDOWS else "/tmp"
     # Navigation guards and input observations must not share a profile,
-    # extension worker, or listener with the tab return and discard scenarios.
-    for session in ("real", "return", "discard", "discard-in-place"):
+    # extension worker, or listener with the other scenarios.
+    for session in ("real", "return", "discard", "discard-in-place", "foreign-frame"):
         root = Path(tempfile.mkdtemp(prefix=f"ck-{session}-", dir=base))
         try:
             fixture(browser, method, signer, host, listener, extension, root, session=session)

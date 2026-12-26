@@ -95,6 +95,7 @@ export class BrowserEvents {
       // Selection is not a person-input count, but an unobserved blank tab may
       // no longer use the narrow first-hop exception once someone selects it.
       this.agent.blankNavigations.delete(info.tabId);
+      this.agent.emptied.delete(info.tabId);
       const popup = this.popupSources.get(info.tabId);
       if (popup) {
         popup.activated = true;
@@ -145,6 +146,7 @@ export class BrowserEvents {
         return;
       }
       if (info.frameId === 0 && info.url && info.url !== "about:blank") this.agent.blankNavigations.delete(info.tabId);
+      if (info.frameId === 0) this.agent.emptied.delete(info.tabId);
       const source = this.agent.noteClickNavigation(info) ? "click" : this.epochs.bump(info.tabId, info.frameId) ? "counted" : undefined;
       this.epochs.navigationStarted(info, source);
     });

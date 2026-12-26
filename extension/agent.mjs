@@ -9,10 +9,10 @@ import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
 import { diagnosticReason, probeReadDiagnostic } from "./read-diagnostics.mjs";
 import { cssInputPoint, expectedInput, FOCUS_EMULATION, FRAME_INPUT_METHODS, frameConfirmsTabFocus, frameHasFocus, frameLineBreakTarget, frameRangeDownFocus, frameTypeClearState, isCharInput, isMarkedInput, isNeutralEditorKey, isRangeDownKey, requirePaintedFrame } from "./input-frame.mjs";
-import { attachFailureKind, attachRefusal } from "./attach-errors.mjs";
+import { attachFailureKind, attachRefusal, LEAVE_WITH_NAVIGATE } from "./attach-errors.mjs";
 import { isErrorPage } from "./error-page.mjs";
 import { settlePage, SettleTabReadFailure, watchNetwork } from "./settle.mjs";
-import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin } from "./navigation-guard.mjs";
+import { isNavigationBlock, NavigationGuard, validateNavigationPolicy, webOrigin, withoutFragment } from "./navigation-guard.mjs";
 import { navigationGuardBusy, PopupNavigationRules } from "./popup-navigation-rules.mjs";
 import { EXTENSION_REVISION } from "./revision.mjs";
 import { notInGroup } from "./tabs.mjs";
@@ -23,6 +23,11 @@ const DISCARDED_LOAD_MS = 2500;
 // How long Chrome may take to begin a load from the tab's history. It took
 // under 50 ms in Chrome 159.
 const HISTORY_LOAD_MS = 250;
+// How long a page may take to give way to about:blank, and how long a refused
+// read waits for the page's counters. Both are normally done in milliseconds.
+const LEAVE_MS = 5000;
+const COUNTERS_MS = 1000;
+const BLANK = "about:blank";
 const routeKey = route => `${route.channel}:${route.epoch}`;
 const closed = (value, fields) => value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).every(key => fields.includes(key));
 
@@ -76,13 +81,13 @@ function isFocusTraversalPair(down, up) {
 }
 
 export function validatePlan(plan) {
-  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"]) || plan.version !== 2) throw new Refusal("invalid_plan");
+  if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
     open_tab: ["version", "action", "url", "opener_tab"], claim_tab: ["version", "action", "tab"],
     release_tab: ["version", "action", "tab"], release_focus: ["version", "action", "tab"],
     present: ["version", "action", "tab"],
-    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold"],
+    cdp: ["version", "action", "tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"],
   }[plan.action];
   if (!fields || !closed(plan, fields)) throw new Refusal("invalid_plan");
   if (["claim_tab", "present", "release_focus", "cdp"].includes(plan.action) && typeof plan.tab !== "string") throw new Refusal("invalid_plan");
@@ -126,6 +131,11 @@ export function validatePlan(plan) {
         : matchingKeyRelease(command, plan.commands[index + 1]))) throw new Refusal("invalid_command");
     }
     if ("navigation_guard" in plan) validateNavigationPolicy(plan.navigation_guard);
+    // Leaving a page loses it, so only a guarded navigation that names the
+    // state it was decided on may do that.
+    if ("leave_extension_frame" in plan && (plan.leave_extension_frame !== true || !plan.navigation_guard || "focus_hold" in plan
+        || plan.commands.length !== 1 || plan.commands[0].method !== "Page.navigate" || "frame_id" in plan.commands[0]
+        || !Number.isSafeInteger(plan.interaction_epoch) || !Number.isSafeInteger(plan.observer_continuity))) throw new Refusal("invalid_plan");
   }
   return plan;
 }
@@ -139,6 +149,9 @@ export class Agent {
     this.claims = new Map();
     this.baselines = new Map();
     this.blankNavigations = new Map();
+    // Tabs this extension has just emptied to get rid of another extension's
+    // frame (see leavePage). Kept in memory only, so a restart ends it.
+    this.emptied = new Map();
     this.active = new Set();
     this.connectionEpoch = null;
     this.contract = null;
@@ -186,6 +199,7 @@ export class Agent {
 
   claim(tabId, owner) {
     if (this.claims.get(tabId) === owner) return;
+    this.emptied.delete(tabId);
     this.claims.set(tabId, owner);
     this.tabs.custodyChanged();
   }
@@ -196,11 +210,13 @@ export class Agent {
   }
 
   dropClaim(tabId) {
+    this.emptied.delete(tabId);
     if (this.claims.delete(tabId)) this.tabs.custodyChanged();
   }
 
   clearClaims() {
     if (this.claims.size) this.tabs.custodyChanged();
+    this.emptied.clear();
     this.claims.clear();
   }
 
@@ -568,29 +584,12 @@ export class Agent {
         }
         await this.endFocus(tabId);
         if (this.pendingAttaches.size) throw new Refusal("debugger_busy", "Chrome is still disconnecting from the previous call. Wait a few seconds, then take a snapshot.");
-        state.attachSettled = false;
-        // Attach is not dispatch: none of the plan's commands run here.
-        // A late attach completion still detaches even after timeout/cancellation.
-        probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
-        const pending = this.attach(state).then(async () => {
-          probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_done" });
-          state.attached = true;
-          if (this.tabs.tabs.get(state.tabId) === state.tabRecord) state.inputAction = this.epochs.beginAction(state.tabId);
-          if (state.cancelled || this.connectionEpoch !== state.epoch) {
-            await this.detach(state);
-            if (!state.attached) this.active.delete(state);
-          }
-        }).finally(() => {
-          state.attachSettled = true;
-          this.pendingAttaches.delete(pending);
-          if (state.cancelled && !state.attached) this.active.delete(state);
-        });
-        this.pendingAttaches.add(pending);
-        state.attaching = pending.then(() => !state.attached, () => !state.attached);
-        try { await bounded(pending, "attach"); } catch (error) {
-          state.cancelled = true;
-          if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
-          throw attachRefusal(error);
+        try { await this.connectDebugger(state); }
+        catch (error) {
+          if (!plan.leave_extension_frame || error.detail?.attach_reason !== "extension_frame") throw error;
+          // Leaving the page is the plan's own work, so it waits for dispatch.
+          state.extensionFrame = error;
+          return state;
         }
         await this.loadDiscarded(state, await this.guard(state));
       }
@@ -599,13 +598,116 @@ export class Agent {
       state.cancelled = true;
       if (plan.focus_hold && state.tabId !== undefined) await this.endFocus(state.tabId);
       try { await this.detach(state); } catch { /* Cleanup is unconfirmed; retain the state for disconnect cleanup. */ }
-      error.detached = state.attachSettled !== false && !state.attached;
-      // Chrome may still answer. The plan is cancelled, so an attachment that
-      // comes now is given back at once; this says whether that worked.
-      if (state.attachSettled === false) error.attaching = state.attaching;
+      this.noteAttachment(state, error);
       if (error.detached) this.active.delete(state);
       throw error;
     }
+  }
+
+  // Whether a failed plan has left the tab without our debugger.
+  noteAttachment(state, error) {
+    error.detached = state.attachSettled !== false && !state.attached;
+    // Chrome may still answer. The plan is cancelled, so an attachment that
+    // comes now is given back at once; this says whether that worked.
+    if (state.attachSettled === false) error.attaching = state.attaching;
+  }
+
+  async connectDebugger(state) {
+    state.attachSettled = false;
+    // Attach is not dispatch: none of the plan's commands run here.
+    // A late attach completion still detaches even after timeout/cancellation.
+    probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_start" });
+    const pending = this.attach(state).then(async () => {
+      probeReadDiagnostic("debugger_timing", { tabId: state.tabId, phase: "attach_done" });
+      state.attached = true;
+      if (this.tabs.tabs.get(state.tabId) === state.tabRecord) state.inputAction = this.epochs.beginAction(state.tabId);
+      if (state.cancelled || this.connectionEpoch !== state.epoch) {
+        await this.detach(state);
+        if (!state.attached) this.active.delete(state);
+      }
+    }).finally(() => {
+      state.attachSettled = true;
+      this.pendingAttaches.delete(pending);
+      if (state.cancelled && !state.attached) this.active.delete(state);
+    });
+    this.pendingAttaches.add(pending);
+    state.attaching = pending.then(() => !state.attached, () => !state.attached);
+    try { await bounded(pending, "attach"); } catch (error) {
+      if (error instanceof Refusal && error.reason !== "attach_deadline") throw error;
+      throw attachRefusal(error);
+    }
+  }
+
+  // Another extension's frame keeps the debugger out of the whole tab. Leaving
+  // the page removes that frame, and about:blank loads nothing. The page and
+  // what is typed into it are lost, so this is only for a plan that replaces the
+  // page anyway, after the checks that the replacement itself needs.
+  async leavePage(state) {
+    const { tabId, tabRecord, route, plan, extensionFrame } = state;
+    await this.checkNavigationBaseline(state);
+    const tab = await this.guard(state);
+    const { url } = plan.commands[0].params;
+    if (url.includes("#") && (!tab.url || withoutFragment(new URL(url).href) === withoutFragment(tab.url))) {
+      // Chrome would only scroll to a part of the open page and keep its text.
+      const { remedy } = extensionFrame.detail;
+      extensionFrame.detail.remedy = `${remedy} An address that only adds a # part doesn't load the page again, so leave that part out.`;
+      throw extensionFrame;
+    }
+    const record = this.epochs.record(tabId);
+    const untouched = () => {
+      this.alive(state);
+      if (this.tabs.tabs.get(tabId) !== tabRecord || this.claims.get(tabId) !== route) throw notInGroup();
+      if (record.epoch !== plan.interaction_epoch) throw new Refusal("interaction_epoch_changed");
+    };
+    untouched();
+    if (record.continuity !== plan.observer_continuity) throw observerUnavailable();
+    // Registered before the page goes, so that an event which ends this
+    // exception can't come too early to be seen.
+    const emptied = { route, record: tabRecord };
+    this.emptied.set(tabId, emptied);
+    const leaving = { state, frameId: 0, started: false, url: BLANK, deadline: Date.now() + LEAVE_MS };
+    this.navigation.set(tabId, leaving);
+    const until = performance.now() + LEAVE_MS;
+    try {
+      try { await bounded(this.chrome.tabs.update(tabId, { url: BLANK }), "attach", LEAVE_MS); }
+      catch (error) { throw error.reason ? error : extensionFrame; }
+      for (;;) {
+        await this.guard(state);
+        const frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId }), "attach").catch(() => null);
+        const top = frames?.find(frame => frame.frameId === 0);
+        // Even a person who comes in now finds the page left already.
+        if (top?.url === BLANK && top.documentId) { emptied.documentId = top.documentId; break; }
+        untouched();
+        if (performance.now() >= until) throw new Refusal("attach_deadline");
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    } catch (error) {
+      if (this.emptied.get(tabId) === emptied) this.emptied.delete(tabId);
+      if (this.navigation.get(tabId) === leaving) this.navigation.delete(tabId);
+      if (error.reason !== "attach_deadline") throw error;
+      throw new Refusal("debugger_busy", "Another extension has a frame open in this page, and the page didn't close in time. Chrome may be asking in the tab whether to leave it. Ask the person to look at the tab, then take a snapshot.", { attach_failure: "rejection", attach_reason: "extension_frame" });
+    }
+    state.pageLeft = true;
+    // Nothing of the page that the plan's counters describe is left. From here
+    // on the plan is one that leaves a blank tab without an observer.
+    const { interaction_epoch: _epoch, observer_continuity: _continuity, ...blankPlan } = plan;
+    state.plan = blankPlan;
+    try { await this.connectDebugger(state); }
+    catch (error) {
+      if (error.detail) error.detail.remedy = "The debugger couldn't connect to this tab, even without the other extension's frame.";
+      throw error;
+    }
+    await this.guard(state);
+  }
+
+  // Whether the tab still shows the blank page that leavePage put there for
+  // this claim. It may be left without an observer, but only by a guarded
+  // navigation.
+  async showsEmptied(state) {
+    const emptied = this.emptied.get(state.tabId);
+    if (!emptied?.documentId || !state.plan.navigation_guard || emptied.route !== state.route || emptied.record !== state.tabRecord) return false;
+    const frames = await bounded(this.chrome.webNavigation.getAllFrames({ tabId: state.tabId }), "reply");
+    return this.emptied.get(state.tabId) === emptied && frames?.find(frame => frame.frameId === 0)?.documentId === emptied.documentId;
   }
 
   // Chrome ends focus emulation with the attachment. A background page then
@@ -695,7 +797,20 @@ export class Agent {
     if (kind !== "browser_page" && kind !== "extension_page") return error;
     const { url } = await this.chrome.tabs.get(state.tabId).catch(() => ({}));
     if (!/^https?:/.test(url)) return attachRefusal(error, "restricted_page");
-    return attachRefusal(error, kind === "browser_page" ? "page_changing" : "extension_frame");
+    const refusal = attachRefusal(error, kind === "browser_page" ? "page_changing" : "extension_frame");
+    if (kind === "browser_page" || !this.contract?.has(43)) return refusal;
+    refusal.detail.remedy = refusal.detail.remedy.replace(/\.$/, `, ${LEAVE_WITH_NAVIGATE}`);
+    if (state.plan.interaction_epoch === undefined) refusal.detail.page_counters = await this.pageCounters(state.tabId);
+    return refusal;
+  }
+
+  // What a read would have said about the person's use of the page. It needs no
+  // debugger, and lets the service decide to leave a page it can't read.
+  async pageCounters(tabId) {
+    try {
+      const interaction_epoch = await bounded(this.epochs.sample(tabId, "extension_frame", true), "attach", COUNTERS_MS);
+      return { interaction_epoch, observer_continuity: this.epochs.record(tabId).continuity };
+    } catch { return undefined; }
   }
 
   // Chrome can report a block after the plan has removed its rules, when the
@@ -863,6 +978,9 @@ export class Agent {
 
   async cancel(state) {
     state.cancelled = true;
+    // A plan that left its page attaches while it runs. An attachment that
+    // still comes is given back at once, and only then is the tab free.
+    if (state.attachSettled === false) await bounded(state.attaching, "cancel", DETACH_MS);
     await this.detach(state);
   }
 
@@ -951,23 +1069,16 @@ export class Agent {
       return { connection_epoch: state.epoch };
     }
     if (p.action === "open_tab") {
-      if (p.opener_tab) {
-        const opener = await this.tabs.resolve(p.opener_tab);
-        if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
+      try { return await this.openTab(state); }
+      catch (error) {
+        // Nothing here closes a tab, so a refusal says that one stayed open.
+        const opened = state.tabId ?? error.openedTabId;
+        if (opened !== undefined && this.contract?.has(43)
+            && await bounded(this.chrome.tabs.get(opened), "cancel").then(() => true, () => false)) {
+          error.detail = { ...error.detail, tab_left_open: true };
+        }
+        throw error;
       }
-      const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
-      state.tabId = tab.tabId;
-      state.tabRecord = tab.record;
-      this.alive(state);
-      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
-      this.claim(tab.tabId, state.route);
-      this.noteUse(state.route, tab.tabId, tab.record);
-      if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
-      await this.guard(state);
-      await this.epochs.install(tab.tabId);
-      this.alive(state);
-      if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
-      return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
     if (p.action === "claim_tab") {
       const tab = await this.tabs.resolve(p.tab);
@@ -986,9 +1097,40 @@ export class Agent {
       if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
       return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
     }
-    const result = await this.executeCommands(state);
-    state.completed = true;
-    return result;
+    try {
+      if (state.extensionFrame) await this.leavePage(state);
+      const result = await this.executeCommands(state);
+      state.completed = true;
+      return result;
+    } catch (error) {
+      if (state.pageLeft && !state.navigationDispatched) error.detail = { ...error.detail, page_left: true };
+      if (state.attachSettled === false) {
+        state.cancelled = true;
+        this.noteAttachment(state, error);
+      }
+      throw error;
+    }
+  }
+
+  async openTab(state) {
+    const p = state.plan;
+    if (p.opener_tab) {
+      const opener = await this.tabs.resolve(p.opener_tab);
+      if (this.claims.get(opener.tabId) !== state.route) throw new Refusal("tab_not_claimed");
+    }
+    const tab = await this.tabs.open(p, this.lastUsed.get(state.route));
+    state.tabId = tab.tabId;
+    state.tabRecord = tab.record;
+    this.alive(state);
+    if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
+    this.claim(tab.tabId, state.route);
+    this.noteUse(state.route, tab.tabId, tab.record);
+    if (!p.opener_tab && (!p.url || p.url === "about:blank")) this.blankNavigations.set(tab.tabId, state.route);
+    await this.guard(state);
+    await this.epochs.install(tab.tabId);
+    this.alive(state);
+    if (this.tabs.tabs.get(tab.tabId) !== tab.record) throw notInGroup();
+    return { tab: tab.handle, interaction_epoch: this.epochs.record(tab.tabId).epoch, connection_epoch: state.epoch };
   }
 
   async executeCommands(state) {
@@ -1055,7 +1197,7 @@ export class Agent {
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
         tabId => this.captureNavigationCustody(state, tabId),
-        origin => { this.epochs.record(state.tabId).requestBlockedAt = origin; });
+        origin => { this.epochs.record(state.tabId).requestBlockedAt = origin; }, this.contract.has(43));
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);
@@ -1106,10 +1248,13 @@ export class Agent {
       // agent-created blank tab: HTTP host permissions alone do not guarantee
       // script access there. And Chrome's error page: no observer can run on
       // it and it holds nothing of the person's, so requiring one would keep
-      // the tab from ever leaving it.
+      // the tab from ever leaving it. A blank page that this extension put into
+      // the tab a moment ago holds nothing of theirs either.
       const tree = await bounded(this.chrome.debugger.sendCommand(target, "Page.getFrameTree", {}), "reply");
       await this.guard(state);
-      if (!isErrorPage(tree.frameTree?.frame) && (this.blankNavigations.get(state.tabId) !== state.route || this.tabs.tabs.get(state.tabId)?.kind !== "opened" || tree.frameTree?.frame?.url !== "about:blank")) throw observerUnavailable();
+      const openedBlank = this.blankNavigations.get(state.tabId) === state.route && this.tabs.tabs.get(state.tabId)?.kind === "opened";
+      if (!isErrorPage(tree.frameTree?.frame)
+          && (tree.frameTree?.frame?.url !== BLANK || !openedBlank && !await this.showsEmptied(state))) throw observerUnavailable();
     }
     await this.guard(state);
     if (Number.isSafeInteger(state.plan.interaction_epoch) && state.plan.observer_continuity !== this.epochs.record(state.tabId).continuity) throw observerUnavailable();
@@ -1357,6 +1502,7 @@ export class Agent {
         if (kind === "navigate") {
           state.navigationDispatched = true;
           this.blankNavigations.delete(state.tabId);
+          this.emptied.delete(state.tabId);
           this.navigation.set(state.tabId, { state, frameId, started: false, url: command.params.url, deadline: Date.now() + 30000 });
         }
         // A press or key-down owes its release from before it is sent until

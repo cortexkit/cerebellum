@@ -1517,6 +1517,7 @@ pub(crate) struct TerminalState {
     own_browser_startup: OwnBrowserStartup,
     open_app_launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
     browser_release: Option<Arc<crate::user_browser_bridge::DispatchFence>>,
+    opened_tab: Option<Arc<crate::user_browser::opened_tab::OpenedTab>>,
     #[cfg(any(windows, test))]
     windows_launch: windows_launch::WindowsLaunch,
     #[cfg(any(windows, test))]
@@ -1665,6 +1666,7 @@ impl TerminalArbiter {
                 own_browser_startup: OwnBrowserStartup::NotStarted,
                 open_app_launch: None,
                 browser_release: None,
+                opened_tab: None,
                 #[cfg(any(windows, test))]
                 windows_launch: windows_launch::WindowsLaunch::OtherCall,
                 #[cfg(any(windows, test))]
@@ -2090,7 +2092,7 @@ impl TerminalArbiter {
             .flatten();
             #[cfg(not(any(windows, test)))]
             let launch_refusal: Option<Value> = None;
-            let body = if let Some(refusal) = launch_refusal {
+            let mut body = if let Some(refusal) = launch_refusal {
                 refusal
             } else if possible {
                 // Consent can be the last checkpoint even after its approval
@@ -2134,6 +2136,14 @@ impl TerminalArbiter {
                     json!({"outcome":cause.name()})
                 }
             };
+            // A closed route has given its tabs back already.
+            if let Some(opened) = state
+                .opened_tab
+                .as_ref()
+                .filter(|_| matches!(cause, TerminalCause::Deadline | TerminalCause::Cancelled))
+            {
+                opened.name_in(&mut body);
+            }
             Frame::build_with_version(
                 self.request.header.ver,
                 FrameType::Response,
@@ -2189,6 +2199,10 @@ impl TerminalArbiter {
             handoff.abandon();
         }
         state.browser_release = Some(handoff);
+    }
+
+    pub(crate) fn track_opened_tab(&self, opened: Arc<crate::user_browser::opened_tab::OpenedTab>) {
+        self.state.lock().unwrap().opened_tab = Some(opened);
     }
 
     fn complete(&self, frame: Frame) -> bool {

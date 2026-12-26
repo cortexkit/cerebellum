@@ -44,6 +44,11 @@ pub(super) fn add_page_and_handoff(schema: &mut Value, action: &str) {
         schema["properties"]["expires_in_ms"] = integer_schema();
     }
     schema["properties"]["read_page"] = schema.clone();
+    if !matches!(action, "revoke_access" | crate::management::REVOKE_ACCESS) {
+        // Embedded pages the navigation guard left out, by site.
+        schema["properties"]["embedded_blocked"] = json!({"type":"array","items":string_schema()});
+        schema["properties"]["embedded_blocked_more"] = integer_schema();
+    }
     if matches!(action, "present" | "resume") {
         schema["properties"]["outcome"]["enum"]
             .as_array_mut()

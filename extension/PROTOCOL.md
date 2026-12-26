@@ -106,7 +106,8 @@ of an unknown rejection never quotes Chrome, whose text can hold an address;
 `chrome_message` keeps at most 200 characters of it inside the refusal JSON. The attach deadline remains `attach_deadline`,
 and its remedy names the 5-second deadline rather than suggesting DevTools is
 open. Refusal JSON also carries `attach_failure` (`rejection` or `deadline`) and
-`attach_reason`; cerebellum currently forwards only the reason and remedy.
+`attach_reason`; cerebellum forwards only the reason and remedy.
+The next section says what contract 43 adds to `extension_frame`.
 An existing pending attach refuses before contacting Chrome, with the separate
 remedy to wait for debugger cleanup.
 
@@ -116,6 +117,36 @@ which can detach only its own session. A successful probe permits one attach
 retry; a rejected probe identifies another holder and permits no retry. The
 probe and retry share the attach deadline, and cancellation prevents a late
 probe from starting a new attach.
+
+### Leaving a page with another extension's frame
+
+Such a frame keeps the debugger out of the whole tab for as long as it is open,
+so the page can neither be read nor left with `Page.navigate`. From contract 43 a
+navigation can leave it through `about:blank`, which needs no debugger, loads
+nothing and removes the frame. It also loses what is typed into the page.
+
+- An `extension_frame` refusal of a plan without `interaction_epoch` carries
+  `page_counters:{interaction_epoch, observer_continuity}`, which the observer
+  gives without a debugger. They are absent if it doesn't answer within a second.
+  The remedy names `navigate` as a way out.
+- Cerebellum asks for the site as for any navigation. Then it sends the usual
+  guarded `Page.navigate` with those counters and `leave_extension_frame:true`.
+  The field is valid only in a plan with exactly that one command, a
+  `navigation_guard`, both counters and no `focus_hold`.
+- If the attach of such a plan fails with `extension_frame`, the extension still
+  answers `attached`, without a debugger. Nothing happens to the page before
+  `dispatch`. After it, the extension checks membership, claim and counters as
+  for any navigation, sends the tab to `about:blank` once, waits at most 5
+  seconds until that page is there, attaches, and runs the plan. If the attach
+  succeeds at first, the field changes nothing.
+- An address that only adds a `#` part to the open page's address is refused as
+  `extension_frame`, because Chrome wouldn't load the page again for it.
+- A refusal after the page was left and before `Page.navigate` was sent carries
+  `page_left:true`.
+
+A page whose `beforeunload` handler asks whether to leave keeps the tab until
+the person answers, as with any navigation. The plan then refuses after the 5
+seconds, without `page_left`.
 
 ## Closed plans
 
@@ -199,7 +230,7 @@ For a new or changed plan, reply or refusal, or a behaviour cerebellum relies on
 | `release_tab` | required nonempty `tab` (handed handle claimed by this route) | `{tab, connection_epoch}` |
 | `release_focus` | required `tab` | `{tab, connection_epoch}` |
 | `close` | none | `{connection_epoch}` |
-| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded"}` |
+| `cdp` | required `tab`, required nonempty `commands` (maximum 256), optional `interaction_epoch` and `observer_continuity` (both required for input and observed navigation), optional `navigation_guard` (sent by the adapter on actuation plans), optional `focus_hold` (`begin`, `keep` or `end`), optional `leave_extension_frame` (`true`, see above) | `{tab, results:[...], interaction_epoch, interaction_cause?, observer_available, observer_continuity, connection_epoch, popup_activated_briefly?:true, navigation_settled?:boolean, error_page?:"blocked" or "not_loaded", embedded_blocked?:[origin,...], embedded_blocked_more?:integer}` |
 
 `tab` is a short handle, never a Chrome tab id: `t-`, two characters naming the
 extension load and six random characters, all lowercase base32 (`a`-`z`,
@@ -244,6 +275,11 @@ tabs and its agent-opened tabs. Goodbye ungroups only the agent-opened ones; han
 tabs stay grouped, unclaimed and with their handles. No close path closes Chrome or
 a tab.
 
+The extension never closes a tab, so a tab that `open_tab` created stays open if
+a later step fails, for example because Chrome doesn't group it. From contract
+43 such a refusal carries `tab_left_open:true` if Chrome still has the tab. It
+names no handle: the tab is not in custody, so no route can use it.
+
 `release_tab` leaves the named tab open and returns only that route's claim on
 that handed tab. The extension checks the exact handle and Fonso group membership
 before checking route ownership, then checks whether the tab was handed over.
@@ -287,7 +323,12 @@ observation: HTTP host permissions alone do not guarantee injection there. Since
 claimed tab showing Chrome's error page may also navigate without observation. Chrome never lets
 an extension run in an error page, so an observer could not appear, and the page holds nothing of
 the person's. Both sides verify each exception, and navigation success waits for confirmed observation on the landing
-document. A handed or already-loaded HTTP tab has no such exception.
+document. A handed or already-loaded HTTP tab has no such exception, but for the blank page
+that this extension has itself just put into the tab for the same claim (see "Leaving a page
+with another extension's frame"). That one allows a guarded `Page.navigate` and nothing else,
+and only while the tab still shows that same document. It ends when the person selects the tab,
+anyone navigates it, the claim ends or changes hands, the tab leaves its group, or the
+extension's worker restarts.
 
 The extension recognizes an error page by the frame's `unreachableUrl` in
 `Page.getFrameTree`. A reply that read the frame tree then carries
@@ -602,6 +643,29 @@ destination Chrome blocked. A named `navigation_blocked` refusal also carries
 `approval`, the level the destination lacked: `load` or `action`. Chrome's
 navigation error has no method, so a rule block at a destination approved only
 for `load` reports `action`, and one at an unapproved destination reports `load`.
+
+From contract 43, a block doesn't end the plan if it stopped an embedded frame's
+request that only loads a page (`GET` or `HEAD`). The request stays blocked. The
+plan goes on, and its `completed` result names the sites in `embedded_blocked`:
+HTTP(S) origins, each once, at most eight. `embedded_blocked_more` counts the
+rest, if there are more. The condition for naming them is the one above; without
+it, both members are absent. An approved site that Chrome or another extension
+blocked is not named, because another approval wouldn't load it. Everything else
+stays a refusal: a block in the main frame of the tab or of a popup, and an
+embedded request with any other method, because it may have carried the action.
+
+The extension must be certain of both the frame and the method:
+
+- For a request paused by `Fetch`, a child session means an embedded frame. In
+  the tab's own session, its frame id must differ from the main frame's.
+- Chrome's navigation error names the frame, but not the method. It counts as a
+  page load if `webRequest.onErrorOccurred` reported a `GET` or `HEAD` for the
+  same tab, frame and address at most a second before. A request that the guard
+  stopped at `Fetch` doesn't reach `webRequest`; its error is recognized by the
+  address, once for each request stopped.
+
+Without that certainty the block is a refusal, as it is for every contract
+before 43.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved

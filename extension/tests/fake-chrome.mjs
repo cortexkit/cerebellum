@@ -114,6 +114,14 @@ export function fakeChrome({ documentAgeMs } = {}) {
       }
       chrome.tabs.onUpdated.emit(newId, unloaded, { ...tabData.get(newId) });
     },
+    // The tab's main frame gets a new document.
+    commit(id, url) {
+      const tab = tabData.get(id);
+      chrome.webNavigation.onBeforeNavigate.emit({ tabId: id, frameId: 0, url, timeStamp: Date.now() });
+      forgetPage(id);
+      Object.assign(tab, { url, documentId: `committed-${++nextDocument}` });
+      chrome.webNavigation.onCommitted.emit({ tabId: id, frameId: 0, url, documentId: tab.documentId, transitionType: "link", timeStamp: Date.now() });
+    },
     // Every tab closed or left: Chrome removes an empty group.
     removeGroup(id) {
       const group = groups.get(id);
@@ -215,6 +223,7 @@ export function fakeChrome({ documentAgeMs } = {}) {
         return observation;
       },
       async update(id, options) {
+        if (options.url === "about:blank" && Object.keys(options).length === 1) { calls.push(["leavePage", id]); chrome.commit(id, "about:blank"); return {}; }
         if (!chrome.allowPopupRecovery) throw new Error("focus update forbidden");
         calls.push(["restoreTab", id, options]);
         return {};

@@ -72,6 +72,30 @@ fn text<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     object.get(key).and_then(Value::as_str)
 }
 
+/// Which embedded sites the navigation guard left out of a page in the person's
+/// Chrome, while the call itself finished.
+fn embedded_blocked_line(object: &Map<String, Value>) -> Option<String> {
+    let mut sites: Vec<String> = object
+        .get("embedded_blocked")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    match object.get("embedded_blocked_more").and_then(Value::as_u64) {
+        Some(1) => sites.push("1 more site".into()),
+        Some(more) if more > 1 => sites.push(format!("{more} more sites")),
+        _ => {}
+    }
+    let last = sites.pop()?;
+    let sites = if sites.is_empty() {
+        last
+    } else {
+        format!("{} and {last}", sites.join(", "))
+    };
+    Some(format!("Parts of this page from {sites} weren't loaded, because those sites aren't approved. That's fine unless you need them."))
+}
+
 /// What happened, for outcomes that say more than "it worked". `None` for a
 /// plain success, which needs no line at all, and for a refusal whose remedy
 /// already says what was observed.
@@ -803,6 +827,7 @@ pub(super) fn facts(
     {
         lines.push(format!("Omitted {frames} embedded page frames."));
     }
+    lines.extend(embedded_blocked_line(object));
     if let Some(steps) = object.get("steps").and_then(Value::as_array) {
         let steps = steps
             .iter()
