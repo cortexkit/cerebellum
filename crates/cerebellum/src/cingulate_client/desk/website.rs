@@ -788,12 +788,9 @@ impl ConsentDesk {
                 )
                 .is_some()
         });
-        // A temporary grant whose acceptance reading is verified for this
-        // request runs on the elapsed clock alone, so its wall stamp may look
-        // later than this computer's wall clock (set back since the answer).
-        // Every other answer still needs a stamp no later than now.
-        let elapsed_verified = !selection.always && accepted_after_request;
-        if answered_at.is_some_and(|at| at > now && !elapsed_verified)
+        // A verified elapsed reading places the answer after the request and
+        // before this reply arrived, even when the wall clock was set back.
+        if answered_at.is_some_and(|at| at > now && !accepted_after_request)
             || (answered_at.is_none()
                 && (selection.frozen || record.raw.get("answered_at_ms").is_some()))
             || (current.lifecycle.answered
@@ -846,7 +843,7 @@ impl ConsentDesk {
             Some(at) => at,
             None if selection.always => now,
             None => match observation.map(|observed| observed.before_request.wall_ms) {
-                Some(at) if at <= now || elapsed_verified => at,
+                Some(at) if at <= now || accepted_after_request => at,
                 _ => return Ok(false),
             },
         };

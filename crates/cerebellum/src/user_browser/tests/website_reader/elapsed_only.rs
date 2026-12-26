@@ -310,17 +310,29 @@ async fn a_chrome_lease_survives_large_wall_jumps_before_receipt_and_during_use(
     }
 }
 
-/// An Always answer has no elapsed lease, so a wall stamp later than this
-/// computer's wall clock still refuses it.
 #[tokio::test]
-async fn a_chrome_always_answer_stamped_in_the_future_still_grants_nothing() {
+async fn a_chrome_always_answer_in_the_future_needs_proof_of_a_clock_change() {
     let (store, _, uptime) = elapsed_store();
     let card = saved_card("el_always", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
     let fixture = detach_offers(&store, &[card], None).await;
     uptime.advance_ms(MINUTE);
-    let approved = accepted_at("el_always", ALWAYS, T + 60 * MINUTE, 2 * MINUTE);
+    let approved = answer("el_always", ALWAYS, Some(T + 60 * MINUTE));
     drain(&fixture, vec![approved]).await;
     assert!(rows(&store).is_empty());
+}
+
+#[tokio::test]
+async fn a_verified_chrome_always_answer_survives_the_wall_clock_going_back() {
+    let (store, wall, uptime) = elapsed_store();
+    let card = saved_card("el_always", ORIGIN, WebsiteAccessOffer::Edit, &[ALWAYS]);
+    let fixture = detach_offers(&store, &[card], None).await;
+    uptime.advance_ms(MINUTE);
+    wall.set_ms_for_test(T - MINUTE);
+    let approved = accepted_at("el_always", ALWAYS, T + MINUTE, 2 * MINUTE);
+    drain(&fixture, vec![approved]).await;
+    let saved = rows(&store);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].expires_at_ms, None);
 }
 
 /// An Always answer can't have been given before its card was requested. A
