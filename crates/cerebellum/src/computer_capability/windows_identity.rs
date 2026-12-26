@@ -184,7 +184,8 @@ pub(crate) fn resolve_in_inventory(
         }
     }
     // An app's full name means the app that was found. Part of a name may mean a
-    // window whose program couldn't be read, so then none may be left.
+    // window whose program couldn't be read, so with one of those open nothing is
+    // chosen by part of a name.
     let mut unread = inventory
         .unreadable
         .iter()

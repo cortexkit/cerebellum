@@ -105,8 +105,10 @@ fn token_integrity(token: Option<TokenFacts>) -> TokenIntegrity {
 }
 
 /// A handle to the process behind a window, with only the rights for its start
-/// time and its token. Alfonso's desktop app grants other programs no more than
-/// that, and while the person writes to a Fonso it is the window in front.
+/// time and its token. CortexKit's desktop app, Alfonso, grants other programs no
+/// more than that (`subc_os::windows_acl::restrict_current_process`). It is the
+/// window in front whenever a person writes to an agent there and the agent then
+/// types into another app.
 fn window_process(pid: u32) -> Option<RetainedProcessHandle> {
     retain_process_handle_for_image(pid).ok()
 }
