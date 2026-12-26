@@ -2,7 +2,6 @@
 
 use std::{future::Future, sync::Arc};
 
-use cerebellum_ability::ical;
 use cerebellum_linux::eds as dbus;
 use tokio::runtime::Handle;
 
@@ -100,7 +99,6 @@ impl Bus for NativeBus {
         Ok(Box::new(NativeClient {
             client,
             runtime: self.runtime.clone(),
-            calendar: source.kind != Kind::AddressBook,
         }))
     }
 }
@@ -108,25 +106,11 @@ impl Bus for NativeBus {
 struct NativeClient {
     client: dbus::Client,
     runtime: Handle,
-    calendar: bool,
 }
 
 impl NativeClient {
     fn wait<T>(&self, future: impl Future<Output = Result<T, dbus::Error>>) -> Result<T, Refusal> {
         self.runtime.block_on(future).map_err(refusal)
-    }
-    fn complete(&self, mut objects: Vec<String>) -> Result<Vec<String>, Refusal> {
-        if !self.calendar || objects.is_empty() {
-            return Ok(objects);
-        }
-        for zone in ical::eds_missing_time_zones(&objects).map_err(|_| Refusal::SourceFailed)? {
-            if let Some(text) = self.wait(self.client.time_zone(&zone))? {
-                objects.push(text);
-            }
-        }
-        Ok(vec![
-            ical::join_eds_objects(&objects).map_err(|_| Refusal::SourceFailed)?
-        ])
     }
 }
 
@@ -135,13 +119,13 @@ impl Client for NativeClient {
         self.client.source_uid()
     }
     fn objects(&mut self) -> Result<Vec<String>, Refusal> {
-        self.complete(self.wait(self.client.objects())?)
+        self.wait(self.client.objects())
     }
     fn object(&mut self, uid: &str) -> Result<Option<String>, Refusal> {
-        let Some(text) = self.wait(self.client.object(uid))? else {
-            return Ok(None);
-        };
-        Ok(self.complete(vec![text])?.pop())
+        self.wait(self.client.object(uid))
+    }
+    fn time_zone(&mut self, id: &str) -> Result<Option<String>, Refusal> {
+        self.wait(self.client.time_zone(id))
     }
 }
 

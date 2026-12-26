@@ -182,10 +182,10 @@ fn included_manifests_parse_with_pinned_package_digests() {
     for token in TOKENS.map(|info| info.token) {
         let expected = match token {
             Token::Calendar => {
-                "sha256:d3c79b8d32b4f09a0e9afe941340960204deed11188e2cad002afc7e2d6a3232"
+                "sha256:6e780f2d34d7cc9697da69f5a21bdca2a23e15f06accfc82ec581e31e4798768"
             }
             Token::Reminders => {
-                "sha256:5272329e27854747fe4386a312a8a46af5d6333b69be2e50bad42015441a03b1"
+                "sha256:0915e450c419566637f824381e75d425c81c0c936a9d38655c7e2ec2a6fdfb10"
             }
             Token::Contacts => {
                 "sha256:32e083b224439a372b29393ffe19e733c47b58adef9314daeb14de430aeb7379"
@@ -360,18 +360,28 @@ fn mail_address_texts_use_the_words_the_person_knows() {
 }
 
 #[test]
-fn contacts_list_output_allows_only_positive_integer_omission_counts() {
-    let package = parse_builtin(builtin_manifest(Token::Contacts)).unwrap();
-    let schema = package.operation_schemas("contacts.list").unwrap().output();
-    for (result, accepted) in [
-        (json!({"items": []}), true),
-        (json!({"items": [], "omitted": 1}), true),
-        (json!({"items": [], "omitted": 0}), false),
-        (json!({"items": [], "omitted": -1}), false),
-        (json!({"items": [], "omitted": 1.5}), false),
-        (json!({"items": [], "omitted": "1"}), false),
+fn list_output_allows_only_positive_integer_omission_counts() {
+    for (token, operation) in [
+        (Token::Contacts, "contacts.list"),
+        (Token::Calendar, "events.list"),
+        (Token::Reminders, "reminders.list"),
     ] {
-        assert_eq!(schema.validate(&result, None).is_ok(), accepted, "{result}");
+        let package = parse_builtin(builtin_manifest(token)).unwrap();
+        let schema = package.operation_schemas(operation).unwrap().output();
+        for (result, accepted) in [
+            (json!({"items": []}), true),
+            (json!({"items": [], "omitted": 1}), true),
+            (json!({"items": [], "omitted": 0}), false),
+            (json!({"items": [], "omitted": -1}), false),
+            (json!({"items": [], "omitted": 1.5}), false),
+            (json!({"items": [], "omitted": "1"}), false),
+        ] {
+            assert_eq!(
+                schema.validate(&result, None).is_ok(),
+                accepted,
+                "{operation}: {result}"
+            );
+        }
     }
 }
 

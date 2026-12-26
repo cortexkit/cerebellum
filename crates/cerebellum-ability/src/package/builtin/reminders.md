@@ -18,7 +18,9 @@ Each item: `id`, `title` (string or null), `truncated`.
 ### `tools.reminders.reminders_list` (action `reminders.list`)
 Input: `include_completed` (boolean, default false), `cursor`, `limit`
 (1-200, default 100). It reads every picked list.
-Output: `items`, and `next_cursor` when there are more.
+Output: `items`, `next_cursor` when there are more, and `omitted`.
+`omitted` counts reminders in the lists that couldn't be read. It's there only
+when at least one was left out. Then say so in your answer.
 Each item: `id`, `list` (list id), `title`, `notes`, `due_ms` (Unix time in
 milliseconds), `completed`, `completed_ms`, `truncated`. Every member except
 `id`, `list` and `truncated` can be null.

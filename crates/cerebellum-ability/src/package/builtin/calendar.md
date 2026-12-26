@@ -19,7 +19,10 @@ Each item: `id`, `title` (string or null), `truncated`.
 Input: `from_ms` and `to_ms` (required, Unix time in milliseconds; `to_ms`
 must be after `from_ms` and at most 92 days later), `cursor`, `limit`
 (1-200, default 100).
-Output: `items`, and `next_cursor` when there are more.
+Output: `items`, `next_cursor` when there are more, and `omitted`.
+`omitted` counts events in the calendar that couldn't be read. It's there only
+when at least one was left out. Then say so in your answer, and don't call a
+time free because of this list.
 Each item: `id`, `calendar` (calendar id), `title`, `start_ms`, `end_ms`,
 `all_day`, `start_date` and `end_date` (`YYYY-MM-DD` for all-day events),
 `location`, `notes`, `recurring`, `truncated`. Every member except `id`,

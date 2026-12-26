@@ -40,8 +40,9 @@ pub(super) struct SourceRead {
     /// Required for every events/reminders list and get, even an empty read.
     pub time_zone: Option<String>,
     pub records: Vec<SourceRecord>,
-    /// Unparseable contacts from bound address books, counted before filtering
-    /// or paging because their fields and sort keys are unknown.
+    /// Contacts, events and reminders from bound containers that couldn't be
+    /// read, counted before filtering or paging because their fields and sort
+    /// keys are unknown. Every page of a list therefore carries the same count.
     pub omitted: usize,
 }
 
