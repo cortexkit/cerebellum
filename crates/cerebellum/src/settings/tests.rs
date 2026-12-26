@@ -10,6 +10,15 @@ fn snapshot(layer: ConfigLayer, value: &str) -> ConfigLayerSnapshot {
     )
 }
 
+/// The approvals of a delivered view in which the person chose nothing.
+fn default_approvals() -> ApprovalSettings {
+    ApprovalSettings {
+        #[cfg(takeover_timed_approval_reviewed)]
+        takeover_timed: true,
+        ..Default::default()
+    }
+}
+
 fn review_text(text: &str, base: Option<ConfigView>) -> ConfigReviewReply {
     let generation = base.as_ref().map_or(0, |view| view.generation);
     config_review(
@@ -93,7 +102,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             "computer_use",
             "takeover_approval",
             json!(["timed", "each_action"]),
-            json!("each_action"),
+            json!("timed"),
             json!({
                 "open": {"value": "timed", "line": "One approval allows use of your mouse in an app for 30 minutes"},
                 "balanced": {"value": "timed", "line": "One approval allows use of your mouse in an app for 30 minutes"},
@@ -168,11 +177,59 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             user_browser_all_sites: true,
             signed_apps: true,
             #[cfg(takeover_timed_approval_reviewed)]
-            takeover_timed: false,
+            takeover_timed: true,
             device_check: true,
             website_access: WebsiteAccessMode::FullSite,
         }
     );
+}
+
+/// The safety level isn't stored anywhere. Where nobody chose one, every setting has
+/// its own default, and the apps show that computer as Balanced.
+#[test]
+fn the_default_of_every_setting_with_safety_levels_is_its_balanced_value() {
+    // Its default is stricter than Balanced.
+    const DIFFERS: &str = WEBSITE_ACCESS;
+    let mut checked = 0;
+    let groups = &SCHEMA.1.normalized()["properties"];
+    for (group, declared) in groups.as_object().unwrap() {
+        for (name, leaf) in declared["properties"].as_object().unwrap() {
+            let Some(levels) = leaf.get("x-ck-safety") else {
+                continue;
+            };
+            let path = format!("/{group}/{name}");
+            assert_eq!(
+                leaf["default"] == levels["balanced"]["value"],
+                path != DIFFERS,
+                "{path}"
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(
+        checked,
+        4 + usize::from(cfg!(takeover_timed_approval_reviewed))
+    );
+}
+
+/// Without a choice of the person one approval lasts 30 minutes. While the settings
+/// can't be read, nobody knows whether they chose to be asked for each action.
+#[cfg(takeover_timed_approval_reviewed)]
+#[test]
+fn the_mouse_asks_for_each_action_only_if_chosen_or_unknown() {
+    let mut view = defaults(ConfigStatus::Active);
+    assert_eq!(view.sources.get(TAKEOVER_APPROVAL), Some(&Layer::Default));
+    assert!(config_apply(&view).unwrap().approvals.takeover_timed);
+    view.effective["computer_use"]["takeover_approval"] = json!("each_action");
+    assert!(!config_apply(&view).unwrap().approvals.takeover_timed);
+    view.effective["computer_use"]["takeover_approval"] = json!("sometimes");
+    assert!(config_apply(&view).is_err());
+    view.effective["computer_use"]
+        .as_object_mut()
+        .unwrap()
+        .remove("takeover_approval");
+    assert!(config_apply(&view).unwrap().approvals.takeover_timed);
+    assert!(!LiveSettings::default().approvals.takeover_timed);
 }
 
 /// The switch lies with Approvals. Ours is kept, hidden, for files that set it
@@ -462,6 +519,7 @@ fn schema_and_defaults_are_accepted() {
     assert_eq!(
         startup.live,
         LiveSettings {
+            approvals: default_approvals(),
             #[cfg(permission_notice_reviewed)]
             permission_notices: true,
             ..Default::default()
@@ -976,7 +1034,7 @@ fn effective_app_use_tracks_delivery_status() {
         assert_eq!(
             config_apply(&view).unwrap(),
             LiveSettings {
-                approvals: ApprovalSettings::default(),
+                approvals: default_approvals(),
                 app_use: AppUse::Foreground,
                 approved: status != ConfigStatus::Unstamped,
                 #[cfg(permission_notice_reviewed)]

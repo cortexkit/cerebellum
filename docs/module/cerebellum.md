@@ -105,9 +105,9 @@ A terminal, such as Apple Terminal, Windows Terminal or GNOME Terminal, is diffe
 
 ### Approve a mouse takeover
 
-Moving, clicking, dragging and scrolling with your real pointer need the **Allow mouse and keyboard control** card. **Allow this takeover once** covers that one action only; the next one asks again.
+Moving, clicking, dragging and scrolling with your real pointer need your approval. The card asks, for example, "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
 
-If **Takeover approval** in Settings is set to 30 minutes, the card asks instead: "Allow use of your mouse in Notes for 30 minutes?" With **Allow in Notes for 30 minutes**, this Fonso can use your mouse in that app until the time is over, also in a program it runs for your chat. It ends earlier if the app closes or Browser and Computer Use restarts, and you can withdraw it on the Permissions page.
+If you set **Takeover approval** in Settings to ask for every action, you get the **Allow mouse and keyboard control** card instead. **Allow this takeover once** covers that one action only; the next one asks again.
 
 Each pointer action is checked on its own even under a longer approval, so an approval never lets an action repeat by itself.
 
@@ -245,7 +245,7 @@ Its settings live in `cortexkit/cerebellum.jsonc` inside your configuration fold
 - **Each app**, for reading and acting inside it. A terminal is approved for 30 minutes at most: **Always allow the whole computer** doesn't cover it, **Use the whole computer for 30 minutes** does.
 - **Each ability**, for one Fonso and what you chose for it, such as two calendars.
 - **Each email** that a Fonso sends from Apple Mail, with its recipients, subject and text, unless you always allow emails to that address. Every reply is asked about.
-- **Mouse takeover**: moving, clicking, dragging and scrolling your real pointer. You approve each action, or 30 minutes in one app (see `/computer_use/takeover_approval`).
+- **Mouse takeover**: moving, clicking, dragging and scrolling your real pointer. You approve 30 minutes in one app, or each action (see `/computer_use/takeover_approval`).
 - **Bringing apps to the front** for foreground app use.
 - **Signing in with a saved login** from the vault, which the vault asks you to approve.
 
@@ -330,7 +330,7 @@ Hidden former setting. `ck health cerebellum` reports an action as stuck after i
 
 ### `/computer_use/takeover_approval`
 
-**Takeover approval.** With `each_action` (the default), takeover asks for each action. With `timed`, a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. A program that the Fonso runs for your chat uses the same approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
+**Takeover approval.** With `each_action`, takeover asks for each action. With `timed` (the default), a takeover approval covers the Fonso's use of your mouse in the same running app for 30 minutes from approval. A program that the Fonso runs for your chat uses the same approval. Using it does not extend it. The approval ends if the app exits, Cerebellum restarts, you return to `each_action`, or you withdraw it on the Permissions page. Takeover still stops when you move the mouse or press a key. Applies to the next call.
 
 Withdrawing an approval stops every action that hasn't started yet. An action that has started can finish. It counts as started from the moment it prepares the app, shortly before its first key or click.
 
