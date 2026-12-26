@@ -179,7 +179,7 @@ impl Cidr {
                 IpAddr::V4(value)
             }
             IpAddr::V6(value) => {
-                if mapped_ipv4(value).is_some() {
+                if value.to_ipv4_mapped().is_some() {
                     return Err(AddressPolicyError::InvalidPrefix(source.to_string()));
                 }
                 if value.to_string() != address {
@@ -209,7 +209,7 @@ impl Cidr {
         }
     }
     fn contains(self, address: IpAddr) -> bool {
-        let address = canonical_address(address);
+        let address = address.to_canonical();
         match (self.address, address) {
             (IpAddr::V4(network), IpAddr::V4(candidate)) => {
                 prefix_matches(&network.octets(), &candidate.octets(), self.prefix_len)
@@ -280,25 +280,11 @@ fn prefix_matches<const N: usize>(network: &[u8; N], candidate: &[u8; N], prefix
         || (network[full] & (0xff << (8 - remainder)))
             == (candidate[full] & (0xff << (8 - remainder)))
 }
-fn canonical_address(address: IpAddr) -> IpAddr {
-    canonical_address_for_connector(address)
-}
 
 /// Convert IPv4-mapped IPv6 candidates to their embedded binary IPv4 address
 /// before policy classification and peer binding.
 pub fn canonical_address_for_connector(address: IpAddr) -> IpAddr {
-    match address {
-        IpAddr::V6(value) => mapped_ipv4(value)
-            .map(IpAddr::V4)
-            .unwrap_or(IpAddr::V6(value)),
-        other => other,
-    }
-}
-
-fn mapped_ipv4(value: Ipv6Addr) -> Option<Ipv4Addr> {
-    let octets = value.octets();
-    (octets[..10] == [0; 10] && octets[10..12] == [0xff, 0xff])
-        .then(|| Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15]))
+    address.to_canonical()
 }
 
 const MANDATORY: &[(&str, AddressClass)] = &[
@@ -493,7 +479,7 @@ impl AddressPolicy {
         self.artifact.digest()
     }
     pub fn classify(&self, address: IpAddr) -> Option<AddressClass> {
-        let address = canonical_address(address);
+        let address = address.to_canonical();
         self.artifact.precedence.iter().copied().find(|class| {
             self.prefixes[class]
                 .iter()
@@ -507,7 +493,7 @@ impl AddressPolicy {
         let parsed = source
             .parse::<IpAddr>()
             .map_err(|_| AddressPolicyError::InvalidPrefix(source.to_string()))?;
-        Ok(canonical_address(parsed))
+        Ok(parsed.to_canonical())
     }
 }
 
@@ -586,22 +572,29 @@ mod tests {
             ("fe80::1", "fe80::1"),
             ("8.8.8.8", "8.8.8.8"),
         ];
+        let policy = fixture().unwrap();
         for (source, expected) in cases {
-            let source: IpAddr = source.parse().unwrap();
             let expected: IpAddr = expected.parse().unwrap();
-            assert_eq!(canonical_address_for_connector(source), expected, "{source}");
-            assert_eq!(source.to_canonical(), expected, "{source}");
+            assert_eq!(policy.validate_candidate(source), Ok(expected), "{source}");
         }
 
+        // One changed bit in the twelve bytes before the IPv4 address is another address.
         let mapped: Ipv6Addr = "::ffff:8.8.8.8".parse().unwrap();
-        assert_eq!(mapped_ipv4(mapped), mapped.to_ipv4_mapped());
         for index in 0..12 {
             let mut octets = mapped.octets();
             octets[index] ^= 1;
             let other = Ipv6Addr::from(octets);
-            assert_eq!(mapped_ipv4(other), None, "{other}");
-            assert_eq!(other.to_ipv4_mapped(), None, "{other}");
+            assert_eq!(
+                policy.validate_candidate(&other.to_string()),
+                Ok(IpAddr::V6(other))
+            );
         }
+
+        // A policy names IPv4 ranges as IPv4, never in the mapped form.
+        assert!(matches!(
+            Cidr::parse("::ffff:8.8.8.8/128"),
+            Err(AddressPolicyError::InvalidPrefix(_))
+        ));
     }
 
     #[test]
