@@ -126,12 +126,14 @@ pub fn validate_result(
     };
     // The host can still check that a list of one container's records holds
     // only that container's records.
-    if let (ScopeCheck::Covering { .. }, Some(requested)) = (
-        token.info().scope_check,
-        args.as_json()
-            .get(token.info().scope_key)
-            .and_then(Value::as_str),
-    ) {
+    if let Some(requested) = args
+        .as_json()
+        .get(token.info().scope_key)
+        .and_then(Value::as_str)
+        .filter(|_| {
+            token == Token::Mail || matches!(token.info().scope_check, ScopeCheck::Covering { .. })
+        })
+    {
         if items.iter().any(|item| {
             !TaggedItem::from_item(item.clone())
                 .container_ids
@@ -190,7 +192,7 @@ pub fn build_page(
     };
     for &key in container_keys {
         if let Some(id) = args.as_json().get(key).and_then(serde_json::Value::as_str) {
-            if !scope.contains(id) {
+            if !scope.contains_container(id) {
                 return Err(ValidationError::new(
                     key,
                     "requested container is not bound",

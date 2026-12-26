@@ -15,6 +15,43 @@ fn reach() -> Reach {
     }
 }
 
+#[test]
+fn the_pick_digest_covers_every_layer_member() {
+    let original = CardPicks {
+        sections: vec![Section {
+            key: "mailbox",
+            kind: "ability.store.mailbox".into(),
+            label: "Mail it may read",
+            min: 0,
+            max: 1,
+            default: vec![],
+            exclusive: vec![],
+            searchable: false,
+            empty: None,
+            item_noun: "mailbox",
+            options: vec![PickOption {
+                id: "parent".into(),
+                label: "Account".into(),
+                detail: None,
+                layers: PickLayers::default(),
+            }],
+        }],
+    };
+    let digest = picks_digest(&original);
+    let changes: [fn(&mut PickOption); 5] = [
+        |option| option.detail = Some("ada@example.test".into()),
+        |option| option.layers.name = Some("Account".into()),
+        |option| option.layers.parent = Some("another".into()),
+        |option| option.layers.stays_out = true,
+        |option| option.layers.more = Some(3),
+    ];
+    for edit in changes {
+        let mut edited = original.clone();
+        edit(&mut edited.sections[0].options[0]);
+        assert_ne!(picks_digest(&edited), digest);
+    }
+}
+
 #[tokio::test]
 async fn ids_follow_reach_digest_order_and_preserve_full_array_positions() {
     let app = |title: &str, identity: Option<(&str, Option<&str>)>| AppReach {
@@ -240,7 +277,7 @@ async fn store_sections_have_scope_keys_and_map_options_to_unmodified_source_ids
     for ((section, token), (key, label)) in offer.card_picks.sections.iter().zip(tokens).zip([
         ("calendar", "Calendars it may read"),
         ("group", "Contact groups it may read"),
-        ("mailbox", "Mailboxes it may read"),
+        ("mailbox", "Mail it may read"),
         ("conversation", "Chats it may read"),
         ("list", "Reminder lists it may read"),
     ]) {
@@ -799,7 +836,7 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
     for (key, listed) in [("conversation", 81), ("calendar", MAX_BOUND_IDS + 1)] {
         assert_eq!(
             (section(key).options.len(), section(key).max),
-            (listed, MAX_BOUND_IDS),
+            (listed, listed.min(MAX_BOUND_IDS)),
             "{key}"
         );
     }
@@ -814,14 +851,16 @@ async fn a_store_section_lists_every_option_but_asks_for_at_most_the_bound_limit
             .map(|option| option.id.clone())
             .collect();
         let picks = |count: usize| [(key.to_owned(), people[..count].to_vec())].into();
-        let mapped =
-            crate::ability_grants::turn_on::map_picks(&offer, &picks(MAX_BOUND_IDS)).unwrap();
-        assert_eq!(mapped.stores.values().next().unwrap().len(), MAX_BOUND_IDS);
-        assert_eq!(
-            crate::ability_grants::turn_on::map_picks(&offer, &picks(MAX_BOUND_IDS + 1)),
-            Err(crate::ability_grants::turn_on::Settlement::TooManyPicks),
-            "{key}"
-        );
+        let max = people.len().min(MAX_BOUND_IDS);
+        let mapped = crate::ability_grants::turn_on::map_picks(&offer, &picks(max)).unwrap();
+        assert_eq!(mapped.stores.values().next().unwrap().len(), max);
+        if people.len() > max {
+            assert_eq!(
+                crate::ability_grants::turn_on::map_picks(&offer, &picks(max + 1)),
+                Err(crate::ability_grants::turn_on::Settlement::TooManyPicks),
+                "{key}"
+            );
+        }
     }
 }
 

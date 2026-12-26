@@ -202,6 +202,18 @@ pub fn app_option(identity: AppIdentity<'_>, installed_name: Option<&str>) -> St
 /// a choice without a detail or with an empty one.
 pub(super) fn presentable(token: Token, mut choice: ScopeChoice) -> Option<ScopeChoice> {
     if token == Token::Mail {
+        if cerebellum_ability::mailboxes::is_account_id(&choice.id) {
+            let key = choice.id.strip_prefix("account:").expect("account id");
+            let display = |text: &str| {
+                clean_mail_label(text).filter(|text| {
+                    !text.eq_ignore_ascii_case(key) && !text.eq_ignore_ascii_case(&choice.id)
+                })
+            };
+            choice.label = display(&choice.label).unwrap_or_else(|| ANOTHER_MAIL_ACCOUNT.into());
+            choice.detail = choice.detail.as_deref().and_then(display);
+            choice.account = None;
+            return Some(choice);
+        }
         // An older Mail helper can send the URL authority as the account. It
         // is not a name, and a missing title must not fall back to the URL.
         let url = choice.id.split_once("://");

@@ -29,6 +29,9 @@ use crate::cingulate_client::{
 use crate::consent_drain::ConsentDrain;
 use crate::{terminal_arbiter::TerminalArbiter, AcceptedBindFacts, Planes};
 
+#[cfg(test)]
+mod mail_layers_tests;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Settlement {
     Saved,
@@ -88,14 +91,13 @@ pub fn map_picks(
             .iter()
             .find(|section| section.key == key)
             .ok_or(Settlement::NotOffered)?;
-        // A store section's `max` is the binding limit, not the option count;
-        // more ids than that are refused below as too many picks.
+        // Check the binding limit below, after removing covered mailboxes.
         if !(section.min..=section.options.len()).contains(&ids.len()) {
             return Err(Settlement::NotOffered);
         }
         let mut seen = BTreeSet::new();
         for id in ids {
-            if !seen.insert(id) {
+            if !seen.insert(id.as_str()) {
                 return Err(Settlement::NotOffered);
             }
         }
@@ -106,8 +108,15 @@ pub fn map_picks(
             return Err(Settlement::ExclusiveConflict);
         }
         for id in ids {
+            let target = offer.target(key, id).ok_or(Settlement::NotOffered)?;
+            if offer
+                .covered_by(key, id)
+                .is_some_and(|parent| seen.contains(parent))
+            {
+                continue;
+            }
             any = true;
-            match offer.target(key, id).ok_or(Settlement::NotOffered)? {
+            match target {
                 Target::App(title) => picks.apps.push(title.clone()),
                 Target::Site(origin) => picks.sites.push(origin.clone()),
                 Target::AppCommand(_) => {}

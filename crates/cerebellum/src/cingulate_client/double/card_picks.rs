@@ -5,11 +5,16 @@
 //! scripted service checks every card it is sent against these rules.
 
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 const MAX_OPTIONS: usize = 500;
 const MAX_LABEL_BYTES: usize = 200;
 
 pub fn decode(card_picks: &Value) -> Result<(), String> {
+    decode_with_layers(card_picks, false)
+}
+
+pub fn decode_with_layers(card_picks: &Value, layers: bool) -> Result<(), String> {
     let picks = closed(card_picks, "card_picks", &["sections"], &[])?;
     let mut options = 0;
     for section in array(picks, "sections")? {
@@ -25,12 +30,51 @@ pub fn decode(card_picks: &Value) -> Result<(), String> {
                 return Err(format!("{count} is not a count"));
             }
         }
+        let members: &[_] = if layers {
+            &["name", "detail", "in", "stays_out", "more"]
+        } else {
+            &[]
+        };
+        let mut current_parent = None;
+        let mut seen = BTreeSet::new();
         for option in array(section, "options")? {
-            let option = closed(option, "option", &["id", "label"], &[])?;
-            if !option["id"].as_str().is_some_and(|id| !id.is_empty()) {
-                return Err("an option has no id".into());
-            }
+            let option = closed(option, "option", &["id", "label"], members)?;
+            let id = option["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("an option has no id")?;
             label(&option["label"])?;
+            if layers {
+                if !seen.insert(id) {
+                    return Err("non-unique option id".into());
+                }
+                for text in ["name", "detail"]
+                    .into_iter()
+                    .filter_map(|member| option.get(member))
+                {
+                    label(text)?;
+                }
+                if let Some(parent) = option.get("in") {
+                    if parent.as_str().is_none()
+                        || parent.as_str() != current_parent
+                        || option.contains_key("more")
+                    {
+                        return Err("invalid child".into());
+                    }
+                    if option.get("stays_out").is_some_and(|value| value != true) {
+                        return Err("invalid stays_out".into());
+                    }
+                } else {
+                    if option.contains_key("stays_out")
+                        || option
+                            .get("more")
+                            .is_some_and(|value| !value.as_u64().is_some_and(|n| n > 0))
+                    {
+                        return Err("invalid parent".into());
+                    }
+                    current_parent = Some(id);
+                }
+            }
             options += 1;
         }
     }

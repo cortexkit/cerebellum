@@ -1188,6 +1188,7 @@ mod every_card_kind {
                         no_expiry: false,
                         secret_use_approval: true,
                         card_picks: false,
+                        card_pick_layers: false,
                         card_presence: false,
                         transient_preview_once: false,
                         option_presence: false,

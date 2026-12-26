@@ -21,6 +21,7 @@ fn features(enabled: bool) -> CingulateFeatures {
         no_expiry: enabled,
         secret_use_approval: false,
         card_picks: false,
+        card_pick_layers: false,
         card_presence: false,
         transient_preview_once: false,
         option_presence: false,
