@@ -13,8 +13,8 @@ use subc_protocol::Principal;
 
 use super::card::{fixtures::FixtureCard, phone_visible, CardKind, CardRequest, GrantCardRequest};
 use super::desk::{
-    pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, FileRegistryStore, InCall,
-    LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
+    pending_reply, Apply, ConsentDesk, DeskSession, DrainReport, Ending, ExecutionReport,
+    FileRegistryStore, InCall, LetGo, NoCard, RaisedCard, RegistryStore, CINGULATE_RAISED_FORMAT,
 };
 use super::double::{
     vector, vector_reply, vector_result, Reply, ScriptedCingulate, DETACH_PENDING, DETACH_SETTLED,
@@ -1567,6 +1567,7 @@ async fn a_crash_between_apply_and_ack_reapplies_once_without_duplicating() {
 
     // Restarted again: the mark survived, so it is acknowledged, not re-applied.
     cingulate
+        .then(wire::CONSENT_REPORT_EXECUTION, Reply::Result(answered()))
         .then(wire::CONSENT_ANSWERS, feed())
         .then(wire::CONSENT_ACK, Reply::Result(json!({"ok": true})));
     let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
@@ -2471,6 +2472,42 @@ async fn a_raised_card_becomes_readable_again_without_restarting() {
     assert!(desk.raised("el_1").is_some());
     assert_eq!(desk.registry_health_message(), None);
     assert_eq!(std::fs::read(store.path()).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn an_execution_report_gets_a_new_delivery_window_after_a_restart() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let scratch = Scratch::new("report-after-restart");
+    let store = Arc::new(scratch.store());
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let writing = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    writing
+        .session(&live)
+        .await
+        .unwrap()
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    let mut card = writing.raised("el_1").unwrap();
+    card.lifecycle.answered = true;
+    card.lifecycle.settled_at_ms = Some(1_000);
+    card.lifecycle.final_report = Some(ExecutionReport {
+        execution: wire::Execution::Executed,
+        reason: None,
+    });
+    store.save(&[card]).unwrap();
+
+    cingulate.then(wire::CONSENT_REPORT_EXECUTION, Reply::Result(answered()));
+    let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store)
+        .with_clock(Arc::new(|| 2 * DAY));
+    desk.session(&live).await.unwrap();
+    assert!(cingulate
+        .calls()
+        .iter()
+        .any(|(method, _)| method == wire::CONSENT_REPORT_EXECUTION));
+    assert!(desk.raised("el_1").unwrap().lifecycle.reported);
 }
 
 /// `unapplied` lists only the given session's unapplied cards. A call uses

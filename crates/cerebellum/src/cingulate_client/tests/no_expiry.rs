@@ -188,9 +188,20 @@ async fn an_answer_two_days_after_settlement_survives_ack_and_restart_until_used
         .is_none());
     desk.finish_execution("el_1", Execution::Executed, None)
         .unwrap();
+    peer.then(
+        wire::CONSENT_REPORT_EXECUTION,
+        Reply::Refused("elicitation_not_found"),
+    );
     let _session = desk.session(&live).await.unwrap();
     assert!(desk.raised("el_1").unwrap().lifecycle.report_undeliverable);
-    assert_eq!(peer.methods(), [wire::CONSENT_ANSWERS, wire::CONSENT_ACK]);
+    assert_eq!(
+        peer.methods(),
+        [
+            wire::CONSENT_ANSWERS,
+            wire::CONSENT_ACK,
+            wire::CONSENT_REPORT_EXECUTION
+        ]
+    );
 }
 
 #[tokio::test]
