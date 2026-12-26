@@ -904,12 +904,8 @@ async fn dispatch_keyed_tool_request(
             )
             .await;
         }
-        Begin::Unavailable(error) => {
-            return send(
-                writer,
-                call_record_unavailable((ver, channel, epoch, corr), &error),
-            )
-            .await;
+        Begin::Unavailable(_) => {
+            return send(writer, call_record_unavailable((ver, channel, epoch, corr))).await;
         }
     };
 

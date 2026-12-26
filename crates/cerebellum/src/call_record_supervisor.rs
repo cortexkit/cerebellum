@@ -310,21 +310,15 @@ impl Drop for CallRecordAdmissionWait {
     }
 }
 
-pub(crate) fn call_record_unavailable(
-    address: (u8, u16, u32, u64),
-    error: &journal::call_records::CallRecordError,
-) -> Frame {
+pub(crate) fn call_record_unavailable(address: (u8, u16, u32, u64)) -> Frame {
     build_error_frame(
         address.0,
         address.1,
         address.2,
         address.3,
         "call_record_unavailable",
-        &format!(
-            "this call carries a call_key, and no record of it can be kept ({error}), so \
-                 it was not run: a resend could not be told apart from a new call. Send it \
-                 without a call_key to run it unprotected"
-        ),
+        "This call did not run because Browser and Computer Use could not save its record. \
+         Free up disk space, then run `ck module restart cerebellum`.",
     )
     .expect("the bounded call-record refusal serializes")
 }
@@ -350,7 +344,7 @@ pub(crate) async fn begin_call_record(
     };
     let permit = permit.expect("call-record pool stays open");
     let timeout_error = CallRecordError::WriteFailed("call-record admission timed out".into());
-    let refusal = Settlement::admission_timeout(&call_record_unavailable(address, &timeout_error));
+    let refusal = Settlement::admission_timeout(&call_record_unavailable(address));
     let task = CallRecordTask::new(&planes.call_record_workers);
     let delivery = Arc::new((
         std::sync::Mutex::new(CallRecordAdmissionState::default()),
