@@ -290,7 +290,9 @@ pub use program_names::open_session_folder;
 #[cfg(windows)]
 pub use program_names::{open_machine_folder, open_native_file, HeldName};
 #[cfg(windows)]
-pub use registry_values::{remove_current_user_default_string, set_current_user_default_string};
+pub use registry_values::{
+    machine_guid, remove_current_user_default_string, set_current_user_default_string,
+};
 #[cfg(all(windows, feature = "spawn-test-fixtures"))]
 pub use restart_manager_fixture::{restart_manager_file_holders, RestartManagerFileHolder};
 #[cfg(all(windows, feature = "desk-probe", debug_assertions))]

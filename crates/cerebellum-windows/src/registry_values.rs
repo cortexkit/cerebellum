@@ -4,10 +4,51 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
-    REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE,
+    REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_SZ,
+    RRF_SUBKEY_WOW6464KEY,
 };
+
+/// The GUID that the setup of Windows gave this installation. It isn't part of a
+/// user's profile, so a copy of one doesn't carry it along.
+pub fn machine_guid() -> io::Result<String> {
+    // The 36 characters and the terminator. A longer value isn't a GUID.
+    let mut text = [0u16; 37];
+    let mut bytes = std::mem::size_of_val(&text) as u32;
+    // SAFETY: both names are static, terminated strings; text and bytes are a
+    // writable buffer and its size in bytes.
+    status(unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            windows_sys::w!(r"SOFTWARE\Microsoft\Cryptography"),
+            windows_sys::w!("MachineGuid"),
+            RRF_SUBKEY_WOW6464KEY | RRF_RT_REG_SZ | RRF_NOEXPAND,
+            null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    })?;
+    guid(&text).ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+/// `text` as a lowercase GUID, unless it isn't one or is all zeros.
+fn guid(text: &[u16; 37]) -> Option<String> {
+    let text = String::from_utf16(text.strip_suffix(&[0])?)
+        .ok()?
+        .to_ascii_lowercase();
+    let valid = text.len() == 36
+        && text.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+        && text.bytes().any(|byte| !matches!(byte, b'0' | b'-'));
+    valid.then_some(text)
+}
 
 /// Set the unnamed REG_SZ value of a subkey of HKEY_CURRENT_USER, creating it if needed.
 pub fn set_current_user_default_string(subkey: &OsStr, value: &OsStr) -> io::Result<()> {

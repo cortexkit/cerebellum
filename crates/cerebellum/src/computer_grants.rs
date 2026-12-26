@@ -369,23 +369,45 @@ impl GrantStorage for FilesystemGrantStorage {
     }
 }
 
-/// This machine's hardware identity, or `None` where none can be read.
+/// This machine's identity, or `None` where none can be read.
+///
+/// Every saved permission names it, so without one no permission can be given
+/// at all, and a permission doesn't travel to another machine with a backup or a
+/// copied home folder.
 ///
 /// On macOS this is the IOPlatformUUID, read from the kernel with a bounded
-/// wait. It survives a reinstall of the operating system and differs between
-/// machines, so a record bound to it does not travel with a backup. Elsewhere
-/// there is no source yet. A host without one, or one whose read fails, is
-/// never offered "always", and the listing reports every stored record as
-/// belonging to another machine.
+/// wait; it survives a reinstall of the operating system. Linux and Windows
+/// give one to each installation, so permissions end with a reinstall there.
+/// CortexKit's own `machine-id` file wouldn't do: it lies in the home folder.
 pub fn this_machine_uuid() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         cerebellum_macos::hardware_uuid(Duration::from_secs(2))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        cerebellum_linux::machine_id().map(|id| installation_identity(&id))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        cerebellum_windows::machine_guid()
+            .ok()
+            .map(|guid| installation_identity(&guid))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         None
     }
+}
+
+/// What a saved permission names instead of the system's own ID. systemd asks
+/// programs not to store that one, and other programs may use it to recognise
+/// the computer. Changing this ends every saved permission.
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn installation_identity(system_id: &str) -> String {
+    crate::custody::sha256_hex(
+        format!("cortexkit cerebellum permissions/v1\0{system_id}").as_bytes(),
+    )
 }
 
 /// Whether the operator's durable store can currently serve grants.
@@ -397,6 +419,7 @@ const STORE_STATE_LOADED: u8 = 1;
 const STORE_STATE_UNREADABLE: u8 = 2;
 const STORE_STATE_RECOVERY_REQUIRED: u8 = 3;
 const STORE_STATE_CLEANUP_PENDING: u8 = 4;
+const STORE_STATE_NO_IDENTITY: u8 = 5;
 
 static DURABLE_STORE_STATE: AtomicU8 = AtomicU8::new(STORE_STATE_NOT_OPENED);
 
@@ -416,8 +439,22 @@ pub(crate) fn durable_grant_store_health_report() -> (&'static str, Option<&'sta
             Some(crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
         ),
         STORE_STATE_CLEANUP_PENDING => ("loaded", Some("grant cleanup pending")),
+        STORE_STATE_NO_IDENTITY => ("unreadable", Some(NO_IDENTITY_REMEDY)),
         _ => ("not_opened", None),
     }
+}
+
+/// Without an identity no permission can be saved, although the store itself is
+/// fine, so nothing else in the health reply would show it.
+const NO_IDENTITY_REMEDY: &str = if cfg!(target_os = "linux") {
+    "This computer has no valid ID in /etc/machine-id or /var/lib/dbus/machine-id, so permissions \
+     can't be saved. Run systemd-machine-id-setup or dbus-uuidgen --ensure as root, then restart."
+} else {
+    "This computer's ID can't be read, so permissions can't be saved. Restart to try again."
+};
+
+pub(crate) fn note_durable_grant_store_without_identity() {
+    DURABLE_STORE_STATE.store(STORE_STATE_NO_IDENTITY, Ordering::Release);
 }
 
 pub(crate) fn note_durable_grant_store_health(
@@ -3262,6 +3299,24 @@ enum Ending {
     /// This call ends unanswered. The question stays, since a program's call
     /// is still suspended on it.
     LeftToProgram(CardEnding),
+}
+
+#[cfg(test)]
+mod installation_identity_tests {
+    /// The value is in people's saved permissions, so it may never change.
+    #[test]
+    fn an_installation_keeps_its_identity_and_hides_the_systems_own_id() {
+        let system_id = "0123456789abcdef0123456789abcdef";
+        let identity = super::installation_identity(system_id);
+        assert_eq!(
+            identity,
+            "3e66b96848077c8370b00cd1cd41affd9b12458215116e0bcbd45fbd4c6a4aee"
+        );
+        assert_ne!(
+            identity,
+            super::installation_identity("0123456789abcdef0123456789abcdee")
+        );
+    }
 }
 
 #[cfg(test)]
