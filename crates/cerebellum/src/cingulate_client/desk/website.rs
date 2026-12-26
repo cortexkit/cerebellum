@@ -5,8 +5,8 @@ use super::{
 };
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{
-    AgentGrant, AgentGrants, BrowserTarget, ClassificationUpgrade, ClassificationUse, GrantDemand,
-    GrantHolder, GrantSubject,
+    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, ClassificationUpgrade,
+    ClassificationUse, GrantDemand, GrantHolder, GrantSubject,
 };
 use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
 use crate::management::BrowserGrantChoice;
@@ -871,6 +871,11 @@ impl ConsentDesk {
         let granted_at_ms = deadline
             .as_ref()
             .map_or(start, |deadline| deadline.granted_at_ms);
+        // The answer is consumed below, before its row is written. So look first whether
+        // it may be written at all. The store looks again when it writes.
+        if !store.revoke_drain.ready() {
+            return Err(AgentGrantStoreError::RemovalsUnread.to_string());
+        }
         store
             .resume_pending_write()
             .map_err(|error| error.to_string())?;
@@ -951,12 +956,14 @@ impl ConsentDesk {
         consumed.lifecycle.user_browser_detached = false;
         consumed.lifecycle.program_waits = false;
         drop(registry);
-        if let Err(error) = self.save_with_website(&website) {
+        let unconsume = || {
             let mut registry = lock(&self.registry);
-            registry.insert(current.elicitation_id.clone(), current);
-            for earlier in retired {
-                registry.insert(earlier.elicitation_id.clone(), earlier);
+            for card in std::iter::once(&current).chain(&retired) {
+                registry.insert(card.elicitation_id.clone(), card.clone());
             }
+        };
+        if let Err(error) = self.save_with_website(&website) {
+            unconsume();
             return Err(error);
         }
         let observed = website.registered.remove(&current.elicitation_id);
@@ -990,6 +997,17 @@ impl ConsentDesk {
                 )
             }
         });
+        if let Err(error @ AgentGrantStoreError::RemovalsUnread) = result {
+            // The queue became unread since the look above. The next call finds the answer
+            // as it was.
+            unconsume();
+            if let Some(observed) = observed {
+                let id = current.elicitation_id.clone();
+                website.registered.insert(id, observed);
+            }
+            let _ = self.save_with_website(&website);
+            return Err(error.to_string());
+        }
         // Record what the write did, still inside this ordering lock. A store
         // that already holds this card's rows says nothing new, so it leaves
         // the effect unknown. A failed save adds no authority, but a

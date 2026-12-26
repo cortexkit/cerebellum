@@ -565,6 +565,18 @@ pub(crate) async fn revoke(
     requested_at_ms: Option<u64>,
     check: email_rules::DenialCheck,
 ) -> Result<(RevokeOutcome, bool), StoreError> {
+    revoke_with_older(planes, id, requested_at_ms, check, &mut Vec::new()).await
+}
+
+/// [`revoke`], and `also_removed` gets the other rows that go because older answers wrote
+/// them after `requested_at_ms`.
+pub(crate) async fn revoke_with_older(
+    planes: &Planes,
+    id: &str,
+    requested_at_ms: Option<u64>,
+    check: email_rules::DenialCheck,
+    also_removed: &mut Vec<String>,
+) -> Result<(RevokeOutcome, bool), StoreError> {
     if email_rules::is_rule_id(id) {
         // A rule id is never regranted; even an older request removes that
         // exact row. A paired device's clock can lag this computer's clock.
@@ -585,6 +597,10 @@ pub(crate) async fn revoke(
             Problem::SendOutstanding => StoreError::HandoffOutstanding,
             problem => StoreError::Shared(problem),
         };
+        if let Some(at_ms) = requested_at_ms {
+            let older = store.remove_answers_older_than_shared(id, None, at_ms);
+            also_removed.extend(older.map_err(StoreError::Agent)?);
+        }
         let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
         if removed.count != 0 {
             return Ok((RevokeOutcome::Revoked, removed.stopping));
@@ -604,13 +620,18 @@ pub(crate) async fn revoke(
         }
     }
     loop {
+        if let Some(at_ms) = requested_at_ms {
+            // Finds something only for a row that goes with a signed permission.
+            let older = store.remove_answers_older_than_shared(id, None, at_ms);
+            also_removed.extend(older.map_err(StoreError::Agent)?);
+        }
         let with_signed = store.remove_stand_ins(|row| row.id == id).await;
         let with_signed = with_signed.map_err(StoreError::Shared)?;
         if with_signed.count != 0 {
             return Ok((RevokeOutcome::Revoked, with_signed.stopping));
         }
         let removed = store
-            .revoke_with_stopping(id, now, requested_at_ms, |_agent| {
+            .revoke_with_stopping(id, now, requested_at_ms, also_removed, |_agent| {
                 // Withdrawing whole-computer permission also withdraws all timed
                 // approvals for that agent, even when the durable revoke had to be
                 // recovered and is still reported as failed.

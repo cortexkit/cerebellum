@@ -267,10 +267,16 @@ async fn first_revoke_drain_timeout_reasks_for_app_but_keeps_denial_and_setting(
         ));
     };
     let (result, ()) = tokio::join!(grants.require(&granted, &consent, &cancel), answer);
-    assert!(
-        result.unwrap().row.is_some(),
-        "the fresh in-call answer can be used"
+    // A removal that still waits can be newer than the answer, so nothing is saved. The
+    // question stays open for the call that finds the queue read.
+    assert_eq!(
+        result.unwrap_err(),
+        ConsentRefusal::Unavailable {
+            reason: "grant_not_recorded",
+            remedy: ANSWER_NOT_SAVED,
+        }
     );
+    assert_eq!(lock(&grants.state).questions.len(), 1);
     assert!(
         !grants.holds(&consent.caller, &granted),
         "later calls still need consent"

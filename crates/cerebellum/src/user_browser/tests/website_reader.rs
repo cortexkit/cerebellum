@@ -223,6 +223,56 @@ pub(crate) fn require_connected_peers(fixture: &Fixture) {
         .store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The module was stopped, with an answer that nobody had read. Then the person removed a
+/// site. The first call after the start comes before the queue with the removal was read.
+#[tokio::test]
+async fn a_removal_that_still_waits_beats_an_older_answer_that_a_call_reads_first() {
+    let (store, clock) = store_at(T - 1);
+    let site = AgentGrant {
+        id: String::new(),
+        holder: GrantHolder::Head {
+            agent_id: "test-project".into(),
+        },
+        subject: GrantSubject::Domain("example.com".into()),
+        browser_target: Some(BrowserTarget::UserBrowser),
+        machine_uuid: "test-machine".into(),
+        granted_at_ms: T - 1,
+        expires_at_ms: None,
+        card_ref: Some("el_site".into()),
+        max_level: 2,
+        hazards: vec![],
+        team_id: None,
+        designated_requirement: None,
+    };
+    let id = store.upsert(site, store.now_ms()).unwrap();
+    let offer = saved_card("el_public", ORIGIN, Edit, &[ALWAYS, PUBLIC_ALWAYS]);
+    let saved = persisted_after_detach(&store, &[offer]).await;
+    clock.advance_ms(MINUTE);
+    let answered = answer_accepted(&store, "el_public", PUBLIC_ALWAYS, Some(T));
+    clock.advance_ms(MINUTE);
+    let asked_ms = store.now_ms();
+
+    let fixture = recovered(&store, &saved);
+    store.revoke_drain.begin();
+    clock.advance_ms(MINUTE);
+    drain(&fixture, vec![answered.clone()]).await;
+    let [only] = rows(&store).try_into().unwrap();
+    assert_eq!(only.id, id);
+    let card = fixture.planes.consent.raised("el_public").unwrap();
+    assert!(!card.applied, "the answer stays for the next call");
+
+    let removed = crate::permissions::revoke(
+        &fixture.planes,
+        &id,
+        Some(asked_ms),
+        crate::email_rules::DenialCheck::Absent,
+    );
+    removed.await.unwrap();
+    store.revoke_drain.queue_was_read();
+    drain(&fixture, vec![answered]).await;
+    assert!(rows(&store).is_empty());
+}
+
 fn effect(fixture: &Fixture, id: &str) -> Option<WebsiteEffect> {
     let path = fixture.registry.join("registry.json");
     let live = fixture

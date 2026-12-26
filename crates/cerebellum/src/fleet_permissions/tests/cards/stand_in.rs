@@ -154,21 +154,30 @@ async fn whatever_removes_the_signed_permission_ends_its_30_minutes() {
     }
 }
 
-/// Removals from before the start are still to be looked at. So the row for 30 minutes was
-/// written although the signed permission is in force.
+/// Removals from before the start are still to be looked at, so nothing is written on this
+/// computer, not even for 30 minutes. The signed permission counts once that is done.
 #[tokio::test]
-async fn the_30_minutes_beside_a_permission_in_force_end_with_it() {
+async fn while_removals_wait_a_signed_answer_leaves_no_row_for_30_minutes() {
     let desk = Desk::ready().await;
     let module = module(&desk).await;
     desk.grants.revoke_drain.begin();
-    let answer = async |card: &Value| desk.signed(card, ALWAYS);
+    let mut given = Value::Null;
+    let answer = async |card: &Value| {
+        given = desk.signed(card, ALWAYS);
+        given.clone()
+    };
     let reply = module.open_page(&desk, SITE, answer).await;
-    assert_eq!(reply["outcome"], "ok", "{reply}");
-    assert_eq!(desk.rows_of_this_computer().len(), 1);
-    let grant_id = desk.grants.shared_rows()[0].record().grant_id.clone();
-    let removal = removal_of(9, &grant_id, desk.clock_now());
-    desk.deliver(&removal).await.unwrap();
+    assert_eq!(reply["detail"]["decision"], "unavailable", "{reply}");
+    assert_eq!(module.navigations(), 0);
     assert!(desk.rows_of_this_computer().is_empty());
+    assert_eq!(desk.grants.shared_rows().len(), 1);
+    assert!(!module.planes.consent.raised(CARD).unwrap().applied);
+
+    desk.grants.revoke_drain.queue_was_read();
+    module.consent.feed(json!([given]));
+    module.opens_without_a_card(SITE).await;
+    assert!(desk.rows_of_this_computer().is_empty());
+    assert!(module.planes.consent.raised(CARD).unwrap().applied);
 }
 
 /// Between the look at the signed permission and the write, the call can wait for its turn.

@@ -14,7 +14,9 @@ use super::rules::Website;
 use super::store::{self, RequestedRemoval, WishedRemoval};
 use super::{random, rules, Problem, Records, Work};
 use crate::agent_grants::shared_rows::row_id;
-use crate::agent_grants::{AgentGrants, GrantHolder, GrantSubject};
+use crate::agent_grants::{
+    AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
+};
 use crate::email_rules::shared::{is_about_mail, record_of};
 use crate::mail_handoffs::Settlement;
 
@@ -414,6 +416,40 @@ pub(crate) struct Removed {
 }
 
 impl AgentGrants {
+    /// Take away what older answers wrote on this computer since the person asked, at
+    /// `asked_ms`, to remove the shared permission of the row `id` or with the key
+    /// `row_key`. Call it before that permission goes. Returns the ids of the rows that
+    /// went.
+    pub(crate) fn remove_answers_older_than_shared(
+        &self,
+        id: &str,
+        row_key: Option<&str>,
+        asked_ms: u64,
+    ) -> Result<Vec<String>, AgentGrantStoreError> {
+        let of_agent = |(agent_id, site)| {
+            let holder = GrantHolder::Head { agent_id };
+            (holder, Some(BrowserTarget::AgentProfile), site)
+        };
+        let named = match row_key {
+            Some(key) => rules::website_of_key(key).map(of_agent),
+            None => {
+                let stand_ins = self.stand_ins().into_iter().map(|(row, _)| row);
+                let shared = self.shared_rows().into_iter().chain(self.waiting_rows());
+                shared
+                    .map(|row| row.terms().clone())
+                    .chain(stand_ins)
+                    .find(|row| row.id == id)
+                    .map(|row| (row.holder, row.browser_target, row.subject))
+            }
+        };
+        match named {
+            Some(named) => {
+                crate::journal::off_worker(|| self.remove_older_answers(vec![named], asked_ms))
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Remove these websites on this computer, from whichever shared permission they
     /// come. The person's other computers keep them. `pick` gets the Fonso and the site.
     ///
