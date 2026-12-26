@@ -19,6 +19,8 @@
 
 #[path = "it/support/hang_guard.rs"]
 mod hang_guard;
+#[path = "support/machine_health.rs"]
+mod machine_health;
 #[path = "support/managed_settings.rs"]
 mod managed_settings;
 #[path = "registration_live/status_timing.rs"]
@@ -750,11 +752,14 @@ impl Fixture {
                 detail,
                 metrics,
                 ..
-            } => Ok(ProbeHealth {
-                status,
-                detail,
-                metrics,
-            }),
+            } => {
+                let (status, detail) = machine_health::without_identity_notice(status, detail);
+                Ok(ProbeHealth {
+                    status,
+                    detail,
+                    metrics,
+                })
+            }
             _ => Err(ProbeError::UnexpectedReply),
         })
     }

@@ -7,6 +7,8 @@ mod basal_flow_scope;
 mod flow_revoke_bus;
 #[path = "it/support/hang_guard.rs"]
 mod hang_guard;
+#[path = "support/machine_health.rs"]
+mod machine_health;
 #[path = "support/machine_identity.rs"]
 mod machine_identity;
 #[path = "support/managed_settings.rs"]
@@ -157,6 +159,7 @@ async fn wait_for_route_readiness(
             ));
         };
         let threshold = metrics.and_then(|m| m["queueAgeThresholdSecs"].as_u64());
+        let (status, detail) = machine_health::without_identity_notice(status, detail);
         match (module_id.as_str(), status, detail.as_deref(), threshold) {
             ("cerebellum", HealthStatus::Ok, None, Some(APPLIED_QUEUE_AGE_THRESHOLD_SECS)) => {
                 return Ok(tools);
