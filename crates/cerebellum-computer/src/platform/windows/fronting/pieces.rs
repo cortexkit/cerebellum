@@ -41,8 +41,8 @@ const RELEASE_WAIT: Duration = Duration::from_millis(50);
 /// How long the caret may take to show a part of a character. An app can keep
 /// the first half of an emoji to itself until it has the second, and then the
 /// caret never shows it. Such an app gets the further halves of the piece after
-/// [`HIDDEN_PART_WAIT`], so that the longest emoji still fits into the time in
-/// front.
+/// [`HIDDEN_PART_WAIT`], so that the longest emoji is still done before the app
+/// has to go back.
 const PART_WAIT: Duration = Duration::from_millis(200);
 const HIDDEN_PART_WAIT: Duration = Duration::from_millis(40);
 /// The virtual key that Windows reports for typed Unicode text.
@@ -1201,8 +1201,9 @@ impl Sequence {
             }
             let batch = send_batch(index, &step.events, desk);
             sent(&batch);
-            // The person comes first: their input also keeps our echoes from
-            // coming, and it is the reason that the reply has to name.
+            // The person comes first. Their input also keeps our hook from
+            // seeing all of our own events, and then the reply has to name the
+            // person as the reason, not the hook.
             if desk.person() {
                 return Err("person_active");
             } else if !batch.fenced {
