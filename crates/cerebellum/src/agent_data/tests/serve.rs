@@ -640,6 +640,14 @@ async fn unreadable_local_labels_refuse_even_a_stale_proof_before_integrity_chec
             crate::wall_clock_ms(),
         ));
         assert_eq!(planes.private_content.health(), "unreadable");
+        let report = crate::control::health_report(&planes.health, &planes.routes, Some(&planes));
+        let subc_protocol::session::ModuleControlResponse::HealthCheck { detail, .. } = report
+        else {
+            panic!("expected a health report");
+        };
+        assert!(detail
+            .unwrap()
+            .contains("The record of private content could not be read."));
         assert_eq!(
             call(&planes, "agent_data.diverged", params()).await,
             json!({"refs":[{"state":"unknown"}]}),

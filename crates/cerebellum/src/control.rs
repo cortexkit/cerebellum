@@ -556,6 +556,9 @@ pub(super) fn health_report(
         if let Some(message) = planes.agent_data.released_health_message() {
             degrade_health(&mut report, message);
         }
+        if let Some(message) = planes.private_content.unreadable_store_health_message() {
+            degrade_health(&mut report, message);
+        }
     }
     if let ModuleControlResponse::HealthCheck {
         metrics: Some(Value::Object(metrics)),
@@ -965,6 +968,9 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         degrade_health(&mut report, detail);
     }
     if let Some(message) = crate::permission_files::were_open_health() {
+        degrade_health(&mut report, message);
+    }
+    if let Some(message) = crate::computer_grants::unreadable_store_health_message() {
         degrade_health(&mut report, message);
     }
     event_publish::gauges().annotate_health(&mut report);

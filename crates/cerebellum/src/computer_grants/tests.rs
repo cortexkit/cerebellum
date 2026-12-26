@@ -1,6 +1,20 @@
 //! An answerable Cingulate route for handler tests, shared by consent flows.
 
 use super::*;
+
+#[cfg(unix)]
+#[test]
+fn unreadable_saved_app_permissions_have_a_health_sentence() {
+    let _restore = preserve_durable_grant_store_health_for_test();
+    note_durable_grant_store_health(false, None);
+    let report = crate::with_process_gauges(crate::HealthState::default().report());
+    let subc_protocol::session::ModuleControlResponse::HealthCheck { detail, .. } = report else {
+        panic!("expected a health report");
+    };
+    assert!(detail
+        .unwrap()
+        .contains("Saved app permissions could not be read."));
+}
 use crate::cingulate_client::desk::RegistryStore;
 use crate::cingulate_client::route::{BoxFuture, CallError, CingulateOpener, CingulateRoute};
 use crate::cingulate_client::wire;
