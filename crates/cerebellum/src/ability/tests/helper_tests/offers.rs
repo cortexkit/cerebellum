@@ -315,7 +315,7 @@ async fn an_unavailable_messages_store_refuses_the_card_without_listing() {
         (
             PermissionStatus::SourceMissing,
             "source_missing",
-            None,
+            Some("Open Messages on the computer, sign in and wait until your chats are there. Then try again."),
             &["status"][..],
         ),
         (
@@ -505,7 +505,8 @@ async fn unavailable_status_or_listing_failure_refuses_the_whole_offer() {
                 reason
             }
         );
-        assert_eq!(error.remedy(), None);
+        // Only missing data has a next step that the person can take.
+        assert_eq!(error.remedy().is_some(), reason == "source_missing");
         assert_eq!(methods(&fake), expected);
     }
 }
