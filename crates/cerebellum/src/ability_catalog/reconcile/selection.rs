@@ -125,8 +125,7 @@ impl Reconciler {
     /// No refresh has ever been applied on this computer, so having no packages
     /// doesn't say that none are installed.
     pub(crate) fn never_refreshed(&self) -> bool {
-        let applied = self.applied_snapshot();
-        applied.revision == 0 && applied.generation_id.is_none()
+        self.applied_snapshot().never_refreshed()
     }
 
     pub(crate) fn installed(&self, name: &str) -> bool {
@@ -189,6 +188,9 @@ impl Reconciler {
     pub(crate) fn select(&self, name: &str) -> Result<Option<SelectedCopy>, SelectionError> {
         let applied = self.applied_snapshot();
         let Some(entry) = applied.packages.get(name) else {
+            if applied.never_refreshed() && self.checking_empty.load(super::Acquire) {
+                return Err(SelectionError::Checking);
+            }
             return Ok(None);
         };
         let copy = self.eligible_copy(entry)?;
@@ -313,5 +315,11 @@ impl Reconciler {
                 .map_err(StoreError::Write)?;
         }
         Ok(())
+    }
+}
+
+impl AppliedSnapshot {
+    pub(super) fn never_refreshed(&self) -> bool {
+        self.revision == 0 && self.generation_id.is_none()
     }
 }
