@@ -8,8 +8,9 @@ use super::identity::{
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
-    foreground_window_number, last_input_tick, retain_image_process, set_foreground_window,
-    window_owner, window_routing_facts, ProcessStartTime, RetainedProcessHandle, TokenFacts,
+    foreground_window_number, last_input_tick, retain_process_handle_for_image,
+    set_foreground_window, window_owner, window_routing_facts, ProcessStartTime,
+    RetainedProcessHandle, TokenFacts,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -103,6 +104,13 @@ fn token_integrity(token: Option<TokenFacts>) -> TokenIntegrity {
     }
 }
 
+/// A handle to the process behind a window, with only the rights for its start
+/// time and its token. Alfonso's desktop app grants other programs no more than
+/// that, and while the person writes to a Fonso it is the window in front.
+fn window_process(pid: u32) -> Option<RetainedProcessHandle> {
+    retain_process_handle_for_image(pid).ok()
+}
+
 /// An exact HWND and the retained generation the frame represents. Keep the
 /// raw owner too: a hosted frame has a different owner from its content.
 #[derive(Clone)]
@@ -125,14 +133,14 @@ impl Binding {
         let root = window_routing_facts(number).ok()?;
         let target = match target {
             Some(target) => target,
-            None => Arc::new(
-                retain_image_process(frame_target_pid_for_route(&root, deadline).ok()?).ok()?,
-            ),
+            None => Arc::new(window_process(
+                frame_target_pid_for_route(&root, deadline).ok()?,
+            )?),
         };
         let owner = if root.pid == target.pid() {
             Arc::clone(&target)
         } else {
-            Arc::new(retain_image_process(root.pid).ok()?)
+            Arc::new(window_process(root.pid)?)
         };
         let owner_start = generation(&owner)?;
         let target_start = generation(&target)?;
@@ -202,7 +210,7 @@ fn desktop_safe() -> bool {
 fn foreground_safe() -> bool {
     foreground_window_number()
         .and_then(|number| window_owner(number).ok())
-        .and_then(|(pid, _)| retain_image_process(pid).ok())
+        .and_then(|(pid, _)| window_process(pid))
         .is_some_and(|owner| readable_integrity(&owner))
 }
 
@@ -288,3 +296,6 @@ pub(super) fn snapshot(target: &ProcessGrant) -> Result<FrontingSnapshot, Driver
         completeness,
     })
 }
+
+#[cfg(test)]
+mod closed_process_tests;

@@ -60,14 +60,15 @@ type ReadResult<T> = Result<T, ReadError>;
 /// The refusal word an action that met a locked screen at dispatch carries.
 pub const SCREEN_LOCKED: &str = "screen_locked";
 
+/// The running instances of an app that is about to be opened.
+///
+/// A window whose program couldn't be read doesn't count. If it is the app, for
+/// example as administrator, a second instance starts, which can be used.
 fn instances_for_principal(
     inventory: IdentityInventory,
     principal: &Principal,
     blocked: fn(&LiveIdentity) -> bool,
 ) -> Result<Vec<RunningAppInstance>, AppStateReadError> {
-    inventory
-        .require_complete()
-        .map_err(|_| AppStateReadError::Unreadable)?;
     let mut instances = Vec::new();
     for app in inventory
         .apps
@@ -685,7 +686,9 @@ fn read_foreground_pid() -> Option<u32> {
     let hwnd = foreground_window_number()?;
     let root = window_identity_facts(hwnd).ok()?;
     let pid = frame_target_pid(&root, end).ok()?;
-    let process = cerebellum_windows::retain_image_process(pid).ok()?;
+    // Alfonso's desktop app grants other programs no more than these rights, and
+    // it must be recognized when it is in front.
+    let process = cerebellum_windows::retain_process_handle_for_image(pid).ok()?;
     frame_proof(&process, pid, hwnd, end).ok().flatten()?;
     (foreground_window_number()? == hwnd).then_some(pid)
 }
