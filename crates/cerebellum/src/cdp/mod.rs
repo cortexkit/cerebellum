@@ -31,6 +31,7 @@ pub const COMMAND_TIMEOUT: Duration = Duration::from_millis(30_000);
 pub struct CdpFrameDecoder {
     frame: Vec<u8>,
     discarding_oversized_frame: bool,
+    overflowed: bool,
 }
 
 impl CdpFrameDecoder {
@@ -52,11 +53,17 @@ impl CdpFrameDecoder {
             if self.frame.len() == MAX_MESSAGE_BYTES {
                 self.frame.clear();
                 self.discarding_oversized_frame = true;
+                self.overflowed = true;
                 continue;
             }
             self.frame.push(byte);
         }
         frames
+    }
+
+    /// An observer collecting a complete history cannot ignore a lost frame.
+    pub(crate) fn take_overflow(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed) || self.discarding_oversized_frame
     }
 }
 

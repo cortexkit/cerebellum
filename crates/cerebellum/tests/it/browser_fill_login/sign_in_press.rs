@@ -708,9 +708,9 @@ async fn a_form_that_the_page_changed_after_the_fill_asks() {
         ("an address on the button", |page| {
             page.more[0].attributes = words(&["formaction", "/close-account"])
         }),
-        ("another field", |page| {
+        ("another visible field", |page| {
             page.more
-                .push(element(EXTRA, FORM, "input", &["type", "hidden"]))
+                .push(element(EXTRA, FORM, "input", &["type", "text"]))
         }),
         ("another button", |page| {
             page.more = vec![named(EXTRA, FORM, "button", "Sign in", &[])]
@@ -722,6 +722,34 @@ async fn a_form_that_the_page_changed_after_the_fill_asks() {
         change(&mut fixture.page.lock());
         fixture.press_asks(case).await;
     }
+}
+
+#[tokio::test]
+async fn a_hidden_input_may_be_added_but_an_original_hidden_input_cannot_disappear() {
+    let hidden = || element(EXTRA, FORM, "input", &["type", "hidden"]);
+    let added = fixture(sign_in_page(), vault()).await;
+    added
+        .fill_covers(true, "before adding a challenge token")
+        .await;
+    added.page.lock().more.push(hidden());
+    // Let an unexpected question end promptly rather than wait for a person.
+    added
+        .carrier()
+        .queue(ScriptedAnswer::Answered(json!({"decision": "deny"})));
+    added
+        .press_goes_through("a new hidden challenge token")
+        .await;
+
+    let removed = fixture(page_with(|page| page.more.push(hidden())), vault()).await;
+    removed.fill_covers(true, "before removing a field").await;
+    removed
+        .page
+        .lock()
+        .more
+        .retain(|element| element.id != EXTRA);
+    removed
+        .press_asks("an original hidden field is missing")
+        .await;
 }
 
 /// The page changes its form after the Fonso has read it. Nobody could be asked

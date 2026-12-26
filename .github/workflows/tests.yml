@@ -599,6 +599,7 @@ jobs:
         shell: bash
         env:
           AUTOMATIC_CASE: ${{ matrix.automatic_case }}
+          CK_HANDOFF_TEST_CHROME: /opt/google/chrome/chrome
         run: |
           set -euo pipefail
           scratch=$(mktemp -d /tmp/ck-automatic-browser.XXXXXXXX)
@@ -620,6 +621,7 @@ jobs:
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_page_cannot_send_input_to_an_embedded_page
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_input_that_missed_the_page_is_noticed
             browser::navigation::input_focus_tests::real_chrome::linux_browser_real_ordinary_fields_take_text_and_keys
+            browser::navigation::handoff::real_chrome_test::real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes
           )
           failed=0
           for test_case in "${cases[@]}"; do

@@ -345,9 +345,30 @@ pub(crate) struct FormPress {
     pub(crate) address: Vec<Option<String>>,
     /// The button and the fields, by backend node id.
     pub(crate) button: u64,
-    pub(crate) fields: Vec<u64>,
+    /// The value records whether this is an `<input type="hidden">`.
+    pub(crate) fields: std::collections::BTreeMap<u64, bool>,
     /// Input into an embedded page can matter to a form that holds one.
     pub(crate) holds_frame: bool,
+}
+
+impl FormPress {
+    /// A page can add a hidden challenge token after filling a login. It cannot
+    /// take text from the person, unlike a newly added ordinary field.
+    pub(crate) fn matches_after_fill(&self, live: &Self) -> bool {
+        self.method == live.method
+            && self.destination_origin == live.destination_origin
+            && self.address == live.address
+            && self.button == live.button
+            && self.holds_frame == live.holds_frame
+            && self
+                .fields
+                .iter()
+                .all(|(id, hidden)| live.fields.get(id) == Some(hidden))
+            && live
+                .fields
+                .iter()
+                .all(|(id, hidden)| *hidden || self.fields.contains_key(id))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

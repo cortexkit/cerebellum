@@ -1,13 +1,13 @@
 //! Login facts for the agent's browser profiles, not cookie or page inspection.
 //!
 //! A profile is keyed by its agent project and durable/disposable profile name.
-//! Records are monotonic: signing out does not erase a previously observed login,
-//! and a profile whose login history is incomplete never becomes complete again.
+//! Signing out does not erase a previously observed login. Only an orderly end
+//! can narrow the temporary mark made for an open handoff.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -25,6 +25,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 pub enum SignedInCoverage {
     Complete,
     Incomplete,
+    // Older readers reject this word and treat the store as unreadable. Writing
+    // Complete while the window is open would let an older build miss a login.
+    HandoffOpen,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +36,15 @@ struct ProfileFacts {
     domains: BTreeSet<String>,
     signed_in_coverage: SignedInCoverage,
     profile_uuid: Option<String>,
+    #[serde(skip)]
+    handoff_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HandoffMark {
+    agent: String,
+    profile: String,
+    id: u64,
 }
 
 #[derive(Debug, Default)]
@@ -82,13 +94,104 @@ impl LoginJournalEvidence {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct State {
     version: u64,
     profiles: BTreeMap<String, BTreeMap<String, ProfileFacts>>,
     #[serde(skip)]
     seeded_legacy: BTreeSet<(String, String, String)>,
+    /// Keep known facts after a failed save, but do not use them to prove that a
+    /// site is signed out until the file can be saved again.
+    #[serde(skip)]
+    dirty: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            version: SIGNED_IN_FORMAT.version,
+            profiles: BTreeMap::new(),
+            seeded_legacy: BTreeSet::new(),
+            dirty: false,
+        }
+    }
+}
+
+enum LoadError {
+    Unavailable(String),
+    Damaged(Vec<u8>, String),
+}
+
+fn load(path: &Path) -> Result<State, LoadError> {
+    let bytes = match fs::read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(error) => return Err(LoadError::Unavailable(error.to_string())),
+        Ok(bytes) => bytes,
+    };
+    let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => return Err(LoadError::Damaged(bytes, error.to_string())),
+    };
+    if let Some(version) = value["version"].as_u64() {
+        if version != SIGNED_IN_FORMAT.version {
+            return Err(LoadError::Unavailable(
+                "unsupported signed-in domains version".into(),
+            ));
+        }
+    }
+    let mut state: State = match serde_json::from_value(value) {
+        Ok(state) => state,
+        Err(error) => return Err(LoadError::Damaged(bytes, error.to_string())),
+    };
+    if state
+        .profiles
+        .values()
+        .flat_map(|profiles| profiles.values())
+        .flat_map(|facts| facts.domains.iter())
+        .any(|domain| crate::public_suffix::registrable_domain(domain).as_deref() != Some(domain))
+    {
+        return Err(LoadError::Damaged(bytes, "invalid signed-in domain".into()));
+    }
+    // A restart loses the first cookie reading and the sites seen in closed
+    // tabs. No later handoff can finish the one the old process left open.
+    for facts in state
+        .profiles
+        .values_mut()
+        .flat_map(|profiles| profiles.values_mut())
+    {
+        if facts.signed_in_coverage == SignedInCoverage::HandoffOpen {
+            facts.signed_in_coverage = SignedInCoverage::Incomplete;
+        }
+    }
+    Ok(state)
+}
+
+fn archive_damaged(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let directory = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
+    loop {
+        let archive = directory.join(format!(
+            "{FILE_NAME}.corrupt.{}.{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        match cerebellum_core::private_fs::create_new_file(&archive) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+            Ok(mut file) => {
+                // Preserve the damaged bytes before the live file is replaced.
+                let written = file.write_all(bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = written {
+                    let _ = fs::remove_file(archive);
+                    return Err(error);
+                }
+                #[cfg(not(windows))]
+                cerebellum_core::private_fs::sync_directory(directory)?;
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Shared by authorization, the login handoff and the install-time grant check.
@@ -109,11 +212,7 @@ impl Default for SignedInDomains {
         Self {
             path: None,
             floor: FormatFloor::isolated(),
-            state: Mutex::new(Ok(State {
-                version: SIGNED_IN_FORMAT.version,
-                profiles: BTreeMap::new(),
-                seeded_legacy: BTreeSet::new(),
-            })),
+            state: Mutex::new(Ok(State::default())),
             ended: EndedAgents::default(),
         }
     }
@@ -122,34 +221,9 @@ impl Default for SignedInDomains {
 impl SignedInDomains {
     /// Opening a missing store creates neither the file nor its format floor.
     pub fn open(path: PathBuf) -> Self {
-        let state = match fs::read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(State {
-                version: SIGNED_IN_FORMAT.version,
-                profiles: BTreeMap::new(),
-                seeded_legacy: BTreeSet::new(),
-            }),
-            Err(error) => Err(error.to_string()),
-            Ok(bytes) => (|| {
-                let value: serde_json::Value =
-                    serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                if value["version"].as_u64() != Some(SIGNED_IN_FORMAT.version) {
-                    return Err("unsupported signed-in domains version".into());
-                }
-                let state: State = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                if state
-                    .profiles
-                    .values()
-                    .flat_map(|profiles| profiles.values())
-                    .flat_map(|facts| facts.domains.iter())
-                    .any(|domain| {
-                        crate::public_suffix::registrable_domain(domain).as_deref() != Some(domain)
-                    })
-                {
-                    return Err("invalid signed-in domain".into());
-                }
-                Ok(state)
-            })(),
-        };
+        let state = load(&path).map_err(|error| match error {
+            LoadError::Unavailable(reason) | LoadError::Damaged(_, reason) => reason,
+        });
         Self {
             floor: FormatFloor::governing(&path),
             path: Some(path),
@@ -249,25 +323,22 @@ impl SignedInDomains {
                         domains: BTreeSet::new(),
                         signed_in_coverage: coverage,
                         profile_uuid: Some(uuid.to_string()),
+                        handoff_id: None,
                     },
                 );
             }
         }
-        if let Err(error) = self.save(state) {
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.persist(state)
     }
 
     pub fn contains_profile(&self, agent: &str, profile: &str) -> bool {
         match self.state.lock() {
             Ok(locked) => match locked.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .is_some_and(|profiles| profiles.contains_key(profile)),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -314,11 +385,7 @@ impl SignedInDomains {
         state
             .seeded_legacy
             .insert((agent.into(), profile.into(), uuid.into()));
-        if let Err(error) = self.save(state) {
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        self.persist(state)
     }
 
     pub fn is_signed_in(&self, agent: &str, profile: &str, origin: &str) -> bool {
@@ -327,15 +394,15 @@ impl SignedInDomains {
         };
         match self.state.lock() {
             Ok(state) => match state.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
                     .is_none_or(|facts| {
-                        facts.signed_in_coverage == SignedInCoverage::Incomplete
+                        facts.signed_in_coverage != SignedInCoverage::Complete
                             || facts.domains.contains(&domain)
                     }),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -349,15 +416,15 @@ impl SignedInDomains {
     pub(crate) fn has_login_evidence(&self, agent: &str, profile: &str) -> bool {
         match self.state.lock() {
             Ok(state) => match state.as_ref() {
-                Ok(state) => state
+                Ok(state) if !state.dirty => state
                     .profiles
                     .get(agent)
                     .and_then(|profiles| profiles.get(profile))
                     .is_none_or(|facts| {
-                        facts.signed_in_coverage == SignedInCoverage::Incomplete
+                        facts.signed_in_coverage != SignedInCoverage::Complete
                             || !facts.domains.is_empty()
                     }),
-                Err(_) => true,
+                _ => true,
             },
             Err(_) => true,
         }
@@ -366,18 +433,18 @@ impl SignedInDomains {
     /// Record a person signing in, a copied browser login, or vault credentials
     /// about to be inserted into a page, whether or not they are submitted.
     pub fn record(&self, agent: &str, profile: &str, origin: &str) -> Result<(), String> {
-        self.record_login(agent, profile, origin, false)
+        self.record_login(agent, profile, origin, false).map(|_| ())
     }
 
     /// Record that the person is about to get this browser's window. They may
-    /// sign in to the site it shows, or to any other site from there, so the
-    /// profile's login history is incomplete from then on.
+    /// sign in anywhere in the profile. A mark may be narrowed only by the
+    /// handoff that made it and only if the previous history was complete.
     pub(crate) fn record_handoff(
         &self,
         agent: &str,
         profile: &str,
         origin: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Option<HandoffMark>, String> {
         self.record_login(agent, profile, origin, true)
     }
 
@@ -386,14 +453,31 @@ impl SignedInDomains {
         agent: &str,
         profile: &str,
         origin: &str,
-        maybe_elsewhere: bool,
-    ) -> Result<(), String> {
+        handoff: bool,
+    ) -> Result<Option<HandoffMark>, String> {
         let domain = Self::domain(origin);
         let mut locked = self
             .state
             .lock()
             .map_err(|_| "signed-in domains lock poisoned".to_string())?;
         self.refuse_ended(agent)?;
+        if locked.is_err() {
+            if let Some(path) = &self.path {
+                *locked = match load(path) {
+                    Ok(state) => Ok(state),
+                    Err(LoadError::Unavailable(reason)) => Err(reason),
+                    Err(LoadError::Damaged(bytes, _)) => {
+                        archive_damaged(path, &bytes)
+                            .map(|()| State {
+                                // Without trusted login facts, no existing profile is known clean.
+                                dirty: true,
+                                ..State::default()
+                            })
+                            .map_err(|error| error.to_string())
+                    }
+                };
+            }
+        }
         let state = locked.as_mut().map_err(|error| error.clone())?;
         let facts = state
             .profiles
@@ -404,26 +488,94 @@ impl SignedInDomains {
                 domains: BTreeSet::new(),
                 signed_in_coverage: SignedInCoverage::Incomplete,
                 profile_uuid: None,
+                handoff_id: None,
             });
-        let mut changed = false;
+        let previous = facts.signed_in_coverage;
+        let mut mark = None;
         // IP addresses and origins without a registrable domain still cannot
         // prove the profile clean after credentials reach it.
-        if maybe_elsewhere || domain.is_none() {
-            changed = facts.signed_in_coverage == SignedInCoverage::Complete;
+        if domain.is_none() || (handoff && previous == SignedInCoverage::HandoffOpen) {
+            facts.signed_in_coverage = SignedInCoverage::Incomplete;
+            facts.handoff_id = None;
+        } else if handoff && previous == SignedInCoverage::Complete {
+            let id = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            facts.signed_in_coverage = SignedInCoverage::HandoffOpen;
+            facts.handoff_id = Some(id);
+            mark = Some(HandoffMark {
+                agent: agent.into(),
+                profile: profile.into(),
+                id,
+            });
+        }
+        let inserted = domain
+            .as_ref()
+            .is_some_and(|domain| facts.domains.insert(domain.clone()));
+        let changed = facts.signed_in_coverage != previous || inserted;
+        if changed || state.dirty {
+            if let Err(error) = self.persist(state) {
+                // The handoff cannot show its window. Do not let a failed
+                // save turn the next successful handoff into a second one.
+                if let Some(facts) = state
+                    .profiles
+                    .get_mut(agent)
+                    .and_then(|profiles| profiles.get_mut(profile))
+                    .filter(|facts| {
+                        mark.as_ref()
+                            .is_some_and(|mark| facts.handoff_id == Some(mark.id))
+                    })
+                {
+                    facts.signed_in_coverage = previous;
+                    facts.handoff_id = None;
+                    if let Some(domain) = domain.filter(|_| inserted) {
+                        facts.domains.remove(&domain);
+                    }
+                }
+                return Err(error);
+            }
+        }
+        Ok(mark)
+    }
+
+    pub(crate) fn finish_handoff(&self, mark: HandoffMark, domains: Option<BTreeSet<String>>) {
+        let Ok(mut locked) = self.state.lock() else {
+            return;
+        };
+        if self.ended.contains(&mark.agent) {
+            return;
+        }
+        let Ok(state) = locked.as_mut() else { return };
+        let Some(facts) = state
+            .profiles
+            .get_mut(&mark.agent)
+            .and_then(|profiles| profiles.get_mut(&mark.profile))
+        else {
+            return;
+        };
+        if facts.handoff_id != Some(mark.id) {
+            return;
+        }
+        facts.handoff_id = None;
+        if let Some(domains) = domains.filter(|domains| {
+            domains.iter().all(|domain| {
+                crate::public_suffix::registrable_domain(domain).as_deref() == Some(domain)
+            })
+        }) {
+            facts.signed_in_coverage = SignedInCoverage::Complete;
+            facts.domains.extend(domains);
+        } else {
             facts.signed_in_coverage = SignedInCoverage::Incomplete;
         }
-        if let Some(domain) = domain {
-            changed |= facts.domains.insert(domain);
+        if self.persist(state).is_err() {
+            // Until a later save succeeds, the store refuses to prove a site
+            // signed out. A restart also treats a surviving open mark as incomplete.
+            if let Some(facts) = state
+                .profiles
+                .get_mut(&mark.agent)
+                .and_then(|profiles| profiles.get_mut(&mark.profile))
+            {
+                facts.signed_in_coverage = SignedInCoverage::Incomplete;
+            }
         }
-        if !changed {
-            return Ok(());
-        }
-        if let Err(error) = self.save(state) {
-            // A failed write is not evidence that the profile is signed out.
-            *locked = Err(error.clone());
-            return Err(error);
-        }
-        Ok(())
     }
 
     /// Every agent that the file names.
@@ -448,13 +600,19 @@ impl SignedInDomains {
         let Some(removed) = state.profiles.remove(agent) else {
             return Ok(0);
         };
-        if let Err(error) = self.save(state) {
+        if let Err(error) = self.persist(state) {
             // The file may still have the row, so keep it for the next attempt.
             state.profiles.insert(agent.to_owned(), removed);
             return Err(error);
         }
         state.seeded_legacy.retain(|(owner, _, _)| owner != agent);
         Ok(removed.len())
+    }
+
+    fn persist(&self, state: &mut State) -> Result<(), String> {
+        let result = self.save(state);
+        state.dirty = result.is_err();
+        result
     }
 
     fn save(&self, state: &State) -> Result<(), String> {
@@ -554,15 +712,99 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_login_store_requires_consent_and_is_not_overwritten() {
+    fn a_damaged_login_store_is_kept_beside_its_careful_replacement() {
         let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-corrupt");
         let path = scratch.join(FILE_NAME);
         fs::write(&path, b"corrupt").unwrap();
         let store = SignedInDomains::open(path.clone());
         assert!(store.is_signed_in("agent", "default", "https://example.com"));
         assert!(store
+            .record_handoff("agent", "default", "https://example.com")
+            .is_ok());
+        let archive = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("signed-in-domains.json.corrupt.")
+            })
+            .unwrap();
+        assert_eq!(fs::read(archive.path()).unwrap(), b"corrupt");
+        let reopened = SignedInDomains::open(path);
+        assert!(reopened.is_signed_in("agent", "default", "https://example.org"));
+        assert!(reopened.is_signed_in("another-agent", "default", "https://example.org"));
+    }
+
+    #[test]
+    fn the_next_login_record_retries_a_failed_save_without_losing_facts() {
+        let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-save");
+        let path = scratch.join(FILE_NAME);
+        let store = SignedInDomains::open(path.clone());
+        // A directory at the destination makes the otherwise valid save fail.
+        fs::create_dir(&path).unwrap();
+        assert!(store
+            .initialize_profile("agent", "default", "fresh", true)
+            .is_err());
+        assert!(store
             .record("agent", "default", "https://example.com")
             .is_err());
-        assert_eq!(fs::read(path).unwrap(), b"corrupt");
+        assert!(store.is_signed_in("agent", "default", "https://example.net"));
+        fs::remove_dir(&path).unwrap();
+        store
+            .record("agent", "default", "https://example.org")
+            .unwrap();
+
+        let reopened = SignedInDomains::open(path);
+        assert!(reopened.is_signed_in("agent", "default", "https://example.com"));
+        assert!(reopened.is_signed_in("agent", "default", "https://example.org"));
+        assert!(!reopened.is_signed_in("agent", "default", "https://example.net"));
+    }
+
+    #[test]
+    fn an_unknown_store_version_is_not_replaced() {
+        let scratch = cortexkit_test_support::ScratchDir::new("signed-in-domains-newer");
+        let path = scratch.join(FILE_NAME);
+        let bytes = br#"{"version":42,"profiles":{}}"#;
+        fs::write(&path, bytes).unwrap();
+        let store = SignedInDomains::open(path.clone());
+        assert!(store
+            .record_handoff("agent", "default", "https://example.com")
+            .is_err());
+        assert!(store.is_signed_in("agent", "default", "https://example.org"));
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn an_open_handoff_cannot_be_read_as_complete_by_the_previous_reader() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "snake_case")]
+        enum PreviousCoverage {
+            Complete,
+            Incomplete,
+        }
+
+        let scratch = cortexkit_test_support::ScratchDir::new("handoff-old-reader");
+        let path = scratch.join(FILE_NAME);
+        let store = SignedInDomains::open(path.clone());
+        store
+            .initialize_profile("agent", "default", "fresh", true)
+            .unwrap();
+        let mark = store
+            .record_handoff("agent", "default", "https://example.com")
+            .unwrap()
+            .unwrap();
+        let previous = || {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            serde_json::from_value::<PreviousCoverage>(
+                value["profiles"]["agent"]["default"]["signed_in_coverage"].clone(),
+            )
+        };
+        assert!(previous().is_err());
+        store.finish_handoff(mark, Some(BTreeSet::new()));
+        assert_eq!(previous().unwrap(), PreviousCoverage::Complete);
+        assert!(!store.is_signed_in("agent", "default", "https://example.org"));
     }
 }
