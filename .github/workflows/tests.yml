@@ -524,7 +524,7 @@ jobs:
         if: ${{ matrix.container == 'fedora:45' }}
         run: |
           curl --fail --location --retry 3 -o /tmp/google-chrome-stable.rpm https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm
-          dnf install -y /tmp/google-chrome-stable.rpm gcc git pkgconf-pkg-config python3 shadow-utils util-linux xdotool xorg-x11-server-Xvfb xorg-x11-xauth
+          dnf install -y /tmp/google-chrome-stable.rpm chromium gcc git pkgconf-pkg-config python3 shadow-utils util-linux xdotool xorg-x11-server-Xvfb xorg-x11-xauth
           useradd --system --create-home ck-browser-ci
       - uses: actions/checkout@v5
         with:

@@ -59,7 +59,7 @@ The Alfonso extension works with Google Chrome Stable:
 
 - **On macOS,** without any condition.
 - **On Windows,** when Chrome is installed for everyone on the computer, in `Program Files`. It doesn't work with a Chrome that was installed for your account only.
-- **On Linux,** when Chrome was installed from Google's `.deb` package (as on Ubuntu and Debian) or `.rpm` package (as on Fedora, openSUSE and RHEL). Debian's own Chromium package works, too. With a `.deb` package it needs Linux 5.3 or newer, with the `.rpm` package Linux 5.6 or newer (`uname -r` prints yours); Ubuntu 22.04, Debian 12 and RHEL 9 are new enough. It doesn't work with Chrome from Snap or Flatpak, or with Fedora's own Chromium.
+- **On Linux,** when Chrome was installed from Google's `.deb` package (as on Ubuntu and Debian) or `.rpm` package (as on Fedora, openSUSE and RHEL). Debian's and Fedora's own Chromium packages work, too. With a `.deb` package it needs Linux 5.3 or newer, with an `.rpm` package Linux 5.6 or newer (`uname -r` prints yours); Ubuntu 22.04, Debian 12 and RHEL 9 are new enough. It doesn't work with Chrome or Chromium from Snap or Flatpak.
 
 It isn't in the Chrome Web Store yet, so you load it from a folder on your computer. Setup has already put it there: the folder `cerebellum-extension` in CortexKit's data folder:
 
