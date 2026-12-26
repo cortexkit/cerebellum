@@ -23,46 +23,35 @@ const TRIES: [Duration; 5] = [
 ];
 /// The process is started at most this often.
 const BETWEEN_STARTS: Duration = Duration::from_secs(60);
-/// After so many failed rounds in a row there is something that waiting won't
-/// change, such as a macOS without this process.
-const ROUNDS: usize = 5;
+/// A process that will not start, or a permission that is still missing, is
+/// worth checking again without a person opening Settings.
+const SLOW_RETRY: Duration = Duration::from_secs(10 * 60);
+const QUICK_ROUNDS: usize = 5;
 
 pub(super) async fn keep_watching(
     desktop: Arc<dyn Desktop>,
     reports: UnboundedSender<Report>,
     look: &Notify,
 ) {
-    let mut last_start = None;
-    loop {
-        watch_until_hopeless(&desktop, &reports, &mut last_start).await;
-        look.notified().await;
-    }
-}
-
-/// Watch, and watch again after the process has ended. Returns when this
-/// program has no Accessibility permission or the watch keeps failing.
-async fn watch_until_hopeless(
-    desktop: &Arc<dyn Desktop>,
-    reports: &UnboundedSender<Report>,
-    last_start: &mut Option<Instant>,
-) {
+    let mut last_start: Option<Instant> = None;
     let mut failed = 0;
-    while failed < ROUNDS {
+    loop {
         let round = Instant::now();
-        if !on_desktop(desktop, |desktop| desktop.permitted()).await {
-            return;
+        if !on_desktop(&desktop, |desktop| desktop.permitted()).await {
+            wait_to_retry(look, round + SLOW_RETRY).await;
+            continue;
         }
         let _ = reports.send(Report::Permitted);
-        if on_desktop(desktop, |desktop| desktop.process())
+        if on_desktop(&desktop, |desktop| desktop.process())
             .await
             .is_none()
             && last_start.is_none_or(|start| start.elapsed() >= BETWEEN_STARTS)
         {
-            *last_start = Some(Instant::now());
-            on_desktop(desktop, |desktop| desktop.start_process()).await;
+            last_start = Some(Instant::now());
+            on_desktop(&desktop, |desktop| desktop.start_process()).await;
         }
         let ended = Arc::new(Notify::new());
-        match try_to_watch(desktop, reports, &ended).await {
+        match try_to_watch(&desktop, &reports, &ended).await {
             Some(watch) => {
                 failed = 0;
                 let _ = reports.send(Report::Watching);
@@ -70,10 +59,22 @@ async fn watch_until_hopeless(
                 drop(watch);
             }
             None => {
-                failed += 1;
-                sleep_until(last_start.unwrap_or(round).max(round) + BETWEEN_STARTS).await;
+                failed = (failed + 1).min(QUICK_ROUNDS);
+                let delay = if failed < QUICK_ROUNDS {
+                    BETWEEN_STARTS
+                } else {
+                    SLOW_RETRY
+                };
+                wait_to_retry(look, last_start.unwrap_or(round).max(round) + delay).await;
             }
         }
+    }
+}
+
+async fn wait_to_retry(look: &Notify, at: Instant) {
+    tokio::select! {
+        () = sleep_until(at) => {},
+        () = look.notified() => {},
     }
 }
 
