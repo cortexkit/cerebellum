@@ -58,7 +58,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,7 @@ use crate::ability_use::KeptGrant;
 
 mod browser_resume;
 mod late;
+mod recovery;
 pub(crate) use browser_resume::{BrowserHold, BrowserResume};
 pub use late::{ConsentEnding, HandoffEnding, HeldHandoff};
 
@@ -344,6 +345,8 @@ pub enum CallRecordError {
     /// The minimum reader version could not be recorded before writing.
     FormatFloorFailed(String),
     WriteFailed(String),
+    /// The caller stopped waiting for its record to be saved.
+    AdmissionTimedOut(String),
 }
 
 impl CallRecordError {
@@ -352,7 +355,9 @@ impl CallRecordError {
             Self::Unreadable(_) => "call_records_unreadable",
             Self::Corrupt(_) => "call_records_corrupt",
             Self::UnknownVersion(_) => "call_records_version_unknown",
-            Self::FormatFloorFailed(_) | Self::WriteFailed(_) => "call_records_write_failed",
+            Self::FormatFloorFailed(_) | Self::WriteFailed(_) | Self::AdmissionTimedOut(_) => {
+                "call_records_write_failed"
+            }
         }
     }
 }
@@ -366,7 +371,9 @@ impl std::fmt::Display for CallRecordError {
                 formatter,
                 "call records are version {found}; this build reads version {CALL_RECORD_VERSION}"
             ),
-            Self::FormatFloorFailed(detail) | Self::WriteFailed(detail) => {
+            Self::FormatFloorFailed(detail)
+            | Self::WriteFailed(detail)
+            | Self::AdmissionTimedOut(detail) => {
                 write!(formatter, "call records could not be written: {detail}")
             }
         }
@@ -1082,6 +1089,8 @@ struct Inner {
     /// Why the durable file cannot be used, if it cannot. Keyed calls are then
     /// refused rather than run unprotected.
     broken: Option<CallRecordError>,
+    recovery: Option<recovery::Recovery>,
+    retry_after: Option<Instant>,
     /// The header actually written, not the highest version this build reads.
     /// It increases only when a record needs newer fields, and never decreases.
     file_version: u64,
@@ -1102,6 +1111,7 @@ pub struct CallRecords {
     storage: Box<dyn CallRecordStorage>,
     inner: Mutex<Inner>,
     latch: browser_resume::WithdrawLatch,
+    broken: AtomicBool,
 }
 
 impl std::fmt::Debug for CallRecords {
@@ -1242,6 +1252,8 @@ impl CallRecords {
             storage: Box::new(InMemoryCallRecordStorage::new()),
             inner: Mutex::new(Inner {
                 broken: Some(error),
+                recovery: None,
+                retry_after: None,
                 file_version: ORDINARY_CALL_RECORD_VERSION,
                 appended_since_compaction: 0,
                 entries: HashMap::new(),
@@ -1253,6 +1265,7 @@ impl CallRecords {
                 ended_scopes: Default::default(),
             }),
             latch: Default::default(),
+            broken: AtomicBool::new(true),
         }
     }
 
@@ -1284,25 +1297,7 @@ impl CallRecords {
         now_ms: u64,
         events: Arc<crate::event_publish::Publisher>,
     ) -> Self {
-        let loaded = storage.load().and_then(|bytes| match bytes {
-            None => Ok(None),
-            Some(bytes) => {
-                // A torn row can end mid-character. Decode and validate the
-                // complete prefix first so unsupported versions stay untouched.
-                let end = bytes
-                    .iter()
-                    .rposition(|&byte| byte == b'\n')
-                    .map_or(0, |i| i + 1);
-                let complete = &bytes[..end];
-                let (version, records) = parse_versioned(complete)?;
-                if end < bytes.len() {
-                    // The next append must not turn the torn row into a complete
-                    // but invalid one. Do not admit writes if truncation fails.
-                    storage.truncate_tail(complete, version)?;
-                }
-                Ok((end != 0).then_some((version, records)))
-            }
-        });
+        let loaded = recovery::read_complete(storage.as_ref());
         let opened = loaded.and_then(|loaded| match loaded {
             Some((version, records)) => Ok((records, true, version)),
             None => {
@@ -1321,6 +1316,8 @@ impl CallRecords {
         };
         let mut inner = Inner {
             broken: None,
+            recovery: None,
+            retry_after: None,
             file_version,
             appended_since_compaction: 0,
             entries: HashMap::new(),
@@ -1339,27 +1336,7 @@ impl CallRecords {
                 reconciled = true;
             }
             let key = (record.principal.clone(), record.call_key.clone());
-            inner.entries.insert(
-                key,
-                Entry {
-                    replay_tool: None,
-                    ability_grant: None,
-                    success_unheld: false,
-                    ability_withheld: false,
-                    browser_resume: None,
-                    browser_hold: None,
-                    resumed_result: false,
-                    consent_ended: false,
-                    held_dispatched: false,
-                    record,
-                    conversation_key: String::new(),
-                    ask_id: None,
-                    reply: None,
-                    reply_bytes: 0,
-                    cached_at: None,
-                    late_seq: None,
-                },
-            );
+            inner.entries.insert(key, Entry::from_disk(record));
         }
         let records = Self {
             display: std::sync::OnceLock::new(),
@@ -1367,6 +1344,7 @@ impl CallRecords {
             storage,
             inner: Mutex::new(inner),
             latch: Default::default(),
+            broken: AtomicBool::new(false),
         };
         {
             let mut inner = records.lock();
@@ -1402,6 +1380,9 @@ impl CallRecords {
                     }
                 }
             }
+            records
+                .broken
+                .store(inner.broken.is_some(), Ordering::Relaxed);
         }
         records
     }
@@ -1450,14 +1431,18 @@ impl CallRecords {
     }
 
     fn check_journal_write(
+        &self,
         inner: &mut Inner,
         result: Result<(), CallRecordError>,
+        incoming: Option<&CallRecord>,
     ) -> Result<(), CallRecordError> {
         result.inspect_err(|error| {
             // Raising the floor happens before touching the journal. A journal
             // write failure, by contrast, can leave a partial row on disk.
             if !matches!(error, CallRecordError::FormatFloorFailed(_)) {
                 inner.broken = Some(error.clone());
+                inner.recovery = Some(recovery::Recovery::new(inner, incoming));
+                self.broken.store(true, Ordering::Relaxed);
             }
         })
     }
@@ -1500,7 +1485,7 @@ impl CallRecords {
         for record in records {
             bytes.extend(line(record)?);
         }
-        Self::check_journal_write(inner, self.storage.replace(&bytes, version))?;
+        self.check_journal_write(inner, self.storage.replace(&bytes, version), incoming)?;
         inner.file_version = version;
         inner.appended_since_compaction = 0;
         Ok(())
@@ -1524,7 +1509,7 @@ impl CallRecords {
             self.compact(inner, version)?;
         }
         let bytes = line(record)?;
-        Self::check_journal_write(inner, self.storage.append(&bytes, version))?;
+        self.check_journal_write(inner, self.storage.append(&bytes, version), Some(record))?;
         inner.appended_since_compaction += 1;
         if inner.appended_since_compaction >= MAX_RECORDS {
             let key: Key = (record.principal.clone(), record.call_key.clone());
@@ -1625,7 +1610,7 @@ impl CallRecords {
             CallScope::RunnerHead(scope) => (Some(scope), true),
         };
         let mut inner = self.lock();
-        if let Some(error) = inner.broken.clone() {
+        if let Err(error) = self.try_recover(&mut inner, now_ms) {
             return Begin::Unavailable(error);
         }
         let key: Key = (principal.to_string(), call_key.to_string());
@@ -1730,8 +1715,8 @@ impl CallRecords {
     /// the frame only within its settlement budget; a late write preserves the
     /// same terminal reply while a retry may still find the call in flight.
     ///
-    /// A failed journal write stops keyed admissions until the store is reopened.
-    /// If only `started` reached disk, reopening reads the key as `unknown`.
+    /// A failed journal write stops keyed admissions until the file is checked.
+    /// If only `started` reached disk, a restart reads the key as `unknown`.
     pub fn settle(&self, ticket: CallTicket, mut settlement: Settlement, now_ms: u64) {
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -2025,16 +2010,26 @@ mod tests {
     struct PartialAppendStorage {
         storage: InMemoryCallRecordStorage,
         fail_next: Arc<std::sync::atomic::AtomicBool>,
+        write_full_row: Arc<AtomicBool>,
+        fail_load: Arc<AtomicBool>,
     }
 
     impl CallRecordStorage for PartialAppendStorage {
         fn load(&self) -> Result<Option<Vec<u8>>, CallRecordError> {
+            if self.fail_load.load(Ordering::SeqCst) {
+                return Err(CallRecordError::Unreadable("not readable yet".into()));
+            }
             self.storage.load()
         }
 
         fn append(&self, bytes: &[u8], version: u64) -> Result<(), CallRecordError> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
-                self.storage.append(&bytes[..bytes.len() / 2], version)?;
+                let len = if self.write_full_row.load(Ordering::SeqCst) {
+                    bytes.len()
+                } else {
+                    bytes.len() / 2
+                };
+                self.storage.append(&bytes[..len], version)?;
                 Err(CallRecordError::WriteFailed("partial append".into()))
             } else {
                 self.storage.append(bytes, version)
@@ -2047,7 +2042,7 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_admission_append_refuses_the_next_key_until_restart() {
+    fn a_partial_admission_append_is_trimmed_after_the_next_successful_read() {
         let storage = PartialAppendStorage::default();
         let live = CallRecords::open(Box::new(storage.clone()), 1_000);
         let _earlier = executed(live.begin("direct", "earlier", "c", 1_000));
@@ -2060,24 +2055,41 @@ mod tests {
         let torn = storage.storage.contents().unwrap();
         assert_ne!(torn.last(), Some(&b'\n'));
 
-        let next = live.begin("direct", "next", "c", 1_002);
-        assert!(
-            matches!(next, Begin::Unavailable(ref actual) if *actual == error),
-            "{next:?}"
-        );
+        assert!(live.file_unavailable());
+        storage.fail_load.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            live.begin("direct", "next", "c", 1_002),
+            Begin::Unavailable(CallRecordError::Unreadable(_))
+        ));
+        storage.fail_load.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            live.begin("direct", "next", "c", 1_003),
+            Begin::Unavailable(CallRecordError::Unreadable(_))
+        ));
         assert_eq!(storage.storage.contents().unwrap(), torn);
+        live.lock().retry_after = Some(Instant::now());
+        let _ticket = executed(live.begin("direct", "next", "c", 1_004));
+        assert!(matches!(
+            live.begin("direct", "earlier", "c", 1_005),
+            Begin::InFlight
+        ));
+        assert!(!live.file_unavailable());
         drop(live);
 
         let reopened = CallRecords::open(Box::new(storage), 2_000);
-        let _ticket = executed(reopened.begin("direct", "next", "c", 2_001));
+        assert!(matches!(
+            reopened.begin("direct", "next", "c", 2_001),
+            Begin::OutcomeUnknown
+        ));
+        let _ticket = executed(reopened.begin("direct", "failed", "c", 2_002));
     }
 
     #[test]
-    fn a_partial_settlement_append_refuses_the_next_key_until_restart() {
+    fn a_partial_settlement_is_trimmed_without_changing_live_calls() {
         let storage = PartialAppendStorage::default();
         let live = CallRecords::open(Box::new(storage.clone()), 1_000);
         let ticket = executed(live.begin("direct", "running", "c", 1_001));
-        let other = executed(live.begin("direct", "also-running", "c", 1_002));
+        let _other = executed(live.begin("direct", "also-running", "c", 1_002));
         storage.fail_next.store(true, Ordering::SeqCst);
         live.settle(
             ticket,
@@ -2087,13 +2099,15 @@ mod tests {
         let torn = storage.storage.contents().unwrap();
         assert_ne!(torn.last(), Some(&b'\n'));
 
-        let next = live.begin("direct", "next", "c", 1_004);
-        assert!(
-            matches!(next, Begin::Unavailable(CallRecordError::WriteFailed(ref error)) if error == "partial append"),
-            "{next:?}"
-        );
-        live.settle_unknown(other, 1_005);
-        assert_eq!(storage.storage.contents().unwrap(), torn);
+        let _ticket = executed(live.begin("direct", "next", "c", 1_004));
+        assert!(matches!(
+            live.begin("direct", "running", "c", 1_005),
+            Begin::Replay(_)
+        ));
+        assert!(matches!(
+            live.begin("direct", "also-running", "c", 1_006),
+            Begin::InFlight
+        ));
         drop(live);
 
         let reopened = CallRecords::open(Box::new(storage), 2_000);
@@ -2101,7 +2115,84 @@ mod tests {
             reopened.begin("direct", "running", "c", 2_001),
             Begin::OutcomeUnknown
         ));
-        let _ticket = executed(reopened.begin("direct", "next", "c", 2_002));
+        assert!(matches!(
+            reopened.begin("direct", "next", "c", 2_002),
+            Begin::OutcomeUnknown
+        ));
+    }
+
+    #[test]
+    fn a_complete_admission_row_with_a_failed_sync_is_not_admitted_again() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let _other = executed(live.begin("direct", "already-running", "c", 1_001));
+        storage.write_full_row.store(true, Ordering::SeqCst);
+        storage.fail_next.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            live.begin("direct", "uncertain", "c", 1_002),
+            Begin::Unavailable(_)
+        ));
+        let complete = storage.storage.contents().unwrap();
+        assert_eq!(complete.last(), Some(&b'\n'));
+        assert!(matches!(
+            live.begin("direct", "uncertain", "c", 1_003),
+            Begin::OutcomeUnknown
+        ));
+        assert_eq!(storage.storage.contents().unwrap(), complete);
+        assert!(matches!(
+            live.begin("direct", "already-running", "c", 1_004),
+            Begin::InFlight
+        ));
+    }
+
+    #[test]
+    fn recovery_interrupts_only_the_handoff_that_was_not_installed() {
+        let storage = PartialAppendStorage::default();
+        let live = CallRecords::open(Box::new(storage.clone()), 1_000);
+        let scope = ScopeIdentity {
+            owner: "reserved:prefrontal".into(),
+            reference: "fixture-scope".into(),
+            scope_epoch: 1,
+        };
+        let _first = executed(live.begin("direct", "held", "first", 1_001));
+        live.hold_handoff(
+            "direct",
+            "held",
+            "first",
+            scope.clone(),
+            "https://example.com",
+            1_002,
+        )
+        .unwrap();
+        let _second = executed(live.begin("direct", "uncertain", "second", 1_003));
+        storage.write_full_row.store(true, Ordering::SeqCst);
+        storage.fail_next.store(true, Ordering::SeqCst);
+        assert!(live
+            .hold_handoff(
+                "direct",
+                "uncertain",
+                "second",
+                scope,
+                "https://example.com",
+                1_004
+            )
+            .is_err());
+
+        let _next = executed(live.begin("direct", "next", "third", 1_005));
+        assert!(matches!(
+            live.begin("direct", "held", "first", 1_006),
+            Begin::InFlight
+        ));
+        assert!(
+            matches!(live.begin("direct", "uncertain", "second", 1_007), Begin::NotRetained { outcome: Some(outcome) } if outcome == "handoff_interrupted")
+        );
+        let (_, rows) = parse_versioned(&storage.storage.contents().unwrap()).unwrap();
+        let saved = rows
+            .iter()
+            .rev()
+            .find(|row| row.call_key == "uncertain")
+            .unwrap();
+        assert_eq!(saved.outcome.as_deref(), Some("handoff_interrupted"));
     }
 
     #[test]

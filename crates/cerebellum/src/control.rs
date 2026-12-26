@@ -534,6 +534,10 @@ pub(super) fn health_report(
     }
     if let Some(planes) = planes {
         report = planes.call_record_workers.health_report(report);
+        if planes.calls.file_unavailable() {
+            let message = "Browser and Computer Use cannot save its call records; if this lasts, free up disk space, then run `ck module restart cerebellum`.";
+            show_health_sentence(&mut report, message);
+        }
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes.management.email_rules.leftovers.health_message();
         if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
@@ -570,6 +574,15 @@ pub(super) fn health_report(
         metrics.insert("detachedWorkers".into(), json!(workers + records));
     }
     report
+}
+
+fn show_health_sentence(report: &mut ModuleControlResponse, message: &str) {
+    degrade_health(report, message);
+    if let ModuleControlResponse::HealthCheck { summary, .. } = report {
+        if summary.is_none() {
+            *summary = Some(message.to_owned());
+        }
+    }
 }
 
 pub(super) fn degrade_health(report: &mut ModuleControlResponse, reason: &str) {
