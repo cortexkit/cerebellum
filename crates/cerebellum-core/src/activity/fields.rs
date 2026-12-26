@@ -104,12 +104,14 @@ impl Who {
 }
 
 /// A bounded diagnostic fact: names must come from static key, role or mode labels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Detail {
     Key(&'static str),
     Element(&'static str),
     Fronting(&'static str),
     ItemsRead(usize),
+    Reason(Code),
+    Cause(Code),
 }
 impl Detail {
     pub(super) fn field(self) -> (&'static str, serde_json::Value) {
@@ -120,6 +122,8 @@ impl Detail {
             Self::Element(value) => ("element", label(value)),
             Self::Fronting(value) => ("fronting", label(value)),
             Self::ItemsRead(value) => ("items", json!(value)),
+            Self::Reason(value) => ("reason", json!(value)),
+            Self::Cause(value) => ("cause", json!(value)),
         }
     }
 }

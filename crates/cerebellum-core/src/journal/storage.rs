@@ -144,6 +144,17 @@ impl FilesystemJournalStorage {
         &self.floor
     }
 
+    /// Read finalized rows without probing, recovering or writing the journal.
+    pub fn load_finalized_export(&self) -> Result<String, StorageError> {
+        let state = self.load()?;
+        let bytes: Vec<u8> = state
+            .entries
+            .into_values()
+            .flat_map(|entry| entry.bytes)
+            .collect();
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     /// Create and verify the journal directory before capabilities are offered.
     ///
     /// The probe reduces the chance of discovering an unwritable directory at

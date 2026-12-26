@@ -1,30 +1,8 @@
 use super::*;
 
 impl BrowserPlane {
-    pub(super) async fn reserve(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-    ) -> Result<Option<crate::browser_session::OperationGuard>, BrowserError> {
-        self.reserve_inner(identity, capability, true).await
-    }
-
-    pub(super) async fn reserve_inner(
-        &self,
-        identity: &RouteIdentity,
-        capability: BrowserCapability,
-        persist_journal: bool,
-    ) -> Result<Option<crate::browser_session::OperationGuard>, BrowserError> {
-        let operation = self.admit_operation(identity, capability)?;
-        self.reserve_journal(identity, capability, persist_journal)
-            .await?;
-        Ok(operation)
-    }
-
-    /// Admit one operation on the route's browser session without opening a
-    /// journal entry. Page reads use this to ask the browser where its page is
-    /// before deciding whether the read is authorized, so a refused read still
-    /// leaves nothing in the actuation journal.
+    /// Admit one operation on the route's browser session. A handoff keeps the
+    /// browser with the person until the handoff ends.
     pub(super) fn admit_operation(
         &self,
         identity: &RouteIdentity,

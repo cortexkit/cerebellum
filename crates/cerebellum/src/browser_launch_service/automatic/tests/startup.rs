@@ -113,7 +113,7 @@ async fn a_sign_in_browser_that_ends_by_itself_says_so() {
             "remedy": "Capture once more. If that fails too, stop and tell the person.",
         })
     );
-    assert_eq!(capture.journal.deletion_succeeded, Some(true));
+
     ResolutionWorkers::shared().wait_until_idle().await;
 }
 

@@ -927,19 +927,10 @@ async fn assert_test_records(
     calls: &InMemoryCallRecordStorage,
     successful_key: &str,
 ) {
-    // The journal export joins the original serialized record lines.
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert_private(journal.as_bytes(), "browser journal");
-    let fills: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|entry| entry["capability"] == "browser.fill_login")
-        .collect();
-    assert_eq!(fills.len(), 4);
-    assert_eq!(
-        fills.last().unwrap()["payload"],
-        json!({"outcome": "ok", "origin": ORIGIN, "filled": ["username", "password"]}),
-    );
+    let log = fixture.planes.activity_lines_for_test();
+    assert_private(log.as_bytes(), "browser activity");
+    assert!(log.contains("browser.fill_login"), "{log}");
+    assert!(log.contains("\"how\":\"ok\""), "{log}");
 
     let records = calls.contents().expect("the calls wrote records");
     assert_private(&records, "call records");

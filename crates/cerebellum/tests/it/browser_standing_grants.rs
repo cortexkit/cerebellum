@@ -2097,14 +2097,6 @@ async fn observed_fixture_login(
         matches!(closed, HandoffPollResult::Closed(ref close) if close.outcome == HandoffOutcome::LoginObserved),
         "{closed:?}"
     );
-    if let HandoffPollResult::Closed(close) = &closed {
-        fixture
-            .planes
-            .browser
-            .journal_handoff_closed(&route.identity, close)
-            .await
-            .unwrap();
-    }
     let resumed = fixture
         .call(route, "browser_use", json!({"action":"resume"}))
         .await;
@@ -2138,35 +2130,6 @@ async fn baseline_public_reads_and_ordinary_clicks_need_no_card() {
             .count(),
         2
     );
-    let export = fixture.planes.browser.journal_export_for_test().await;
-    let rows: Vec<Value> = export
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|row| row.get("grant_decision").is_some())
-        .collect();
-    assert_eq!(
-        rows.iter()
-            .map(|row| row["capability"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "browser.navigate",
-            "browser.snapshot",
-            "browser.screenshot",
-            "browser.click",
-            "browser.snapshot",
-            "browser.click",
-            "browser.snapshot",
-        ],
-        "{export}"
-    );
-    for row in rows {
-        assert_eq!(
-            row["grant_decision"],
-            json!({"outcome":"allowed","reason":"public_web_baseline"}),
-            "{row}"
-        );
-        assert_eq!(row["format_version"], "ck-browser-journal/v8");
-    }
 }
 
 async fn native_field_pointer_requires_edit(kind: &'static str, action: &str) {
@@ -2799,19 +2762,31 @@ async fn baseline_seeded_legacy_profiles_require_typing_permission_everywhere() 
         "https://seen.example.com",
     )
     .await;
-    fixture
-        .planes
-        .browser
-        .journal_login_import(
-            &route.identity,
-            "https://imported.example.net",
-            "transferred",
-            Some("chrome"),
+    use cerebellum::journal::{store::JournalStore, HandoffJournalOutcome, JournalConfig};
+    let mut legacy = JournalStore::new_in_memory(JournalConfig {
+        journal_retention_bytes: 1_000_000,
+        journal_max_entry_bytes: 100_000,
+    })
+    .unwrap();
+    let identity = cerebellum::browser::journal_identity(&route.identity);
+    legacy
+        .commit_handoff(
+            identity.clone(),
+            "https://seen.example.com".into(),
+            HandoffJournalOutcome::LoginObserved,
+            Some(1),
+        )
+        .unwrap();
+    legacy
+        .commit_login_import(
+            identity,
+            "https://imported.example.net".into(),
+            "transferred".into(),
+            Some("chrome".into()),
             1,
         )
-        .await
         .unwrap();
-    let export = fixture.planes.browser.journal_export_for_test().await;
+    let export = legacy.export();
     let evidence = cerebellum::browser_signed_in::LoginJournalEvidence::from_export(
         &export,
         AGENT,

@@ -4,7 +4,7 @@ use crate::agent_grants::{
 };
 
 #[tokio::test]
-async fn browser_dispatch_commit_refuses_a_row_revoked_after_authorization() {
+async fn browser_effect_refuses_a_row_revoked_after_authorization() {
     let store = Arc::new(AgentGrants::in_memory(Some("machine".into())).with_test_website_clock());
     let holder = GrantHolder::Head {
         agent_id: "head".into(),
@@ -40,7 +40,6 @@ async fn browser_dispatch_commit_refuses_a_row_revoked_after_authorization() {
             },
         )
         .unwrap();
-    let plane = BrowserPlane::new();
     let identity = RouteIdentity::from_accepted_bind(
         &subc_protocol::BindIdentity::new("test", "conversation"),
         &Some(subc_protocol::Principal::Direct),
@@ -49,12 +48,15 @@ async fn browser_dispatch_commit_refuses_a_row_revoked_after_authorization() {
     crate::grant_enforcement::scope(crate::CancelHandle::pending(), async {
         crate::grant_enforcement::track(&used);
         store.revoke(&id, now).unwrap();
+        let sent = std::cell::Cell::new(false);
+        let result = activity::admit_current(&identity).map(|admission| {
+            activity::perform(admission, || sent.set(true));
+        });
         assert!(matches!(
-            plane.commit(&identity, BrowserCapability::Navigate).await,
-            Err(BrowserError::AuthorizationDenied {
-                reason: "grant_revoked"
-            })
+            result,
+            Err(cerebellum_computer::dispatch::MayNotAct::NotPermitted)
         ));
+        assert!(!sent.get());
     })
     .await;
 }

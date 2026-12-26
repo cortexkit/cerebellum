@@ -397,7 +397,6 @@ async fn handoff_watch_observes_login_before_first_tick_without_resume_or_journa
     );
     assert!(facts.credential_polled.load(Ordering::SeqCst));
     assert_eq!(facts.reads.load(Ordering::SeqCst), 1);
-    let journal = planes.browser.hold_journal_for_test().await;
     facts.logged_in.store(true, Ordering::SeqCst);
     let reply = next_ending(&planes).await;
     assert_eq!(reply.entries.len(), 1);
@@ -406,7 +405,6 @@ async fn handoff_watch_observes_login_before_first_tick_without_resume_or_journa
         Some(json!({"outcome":"login_observed","origin":ORIGIN}))
     );
     assert_eq!(facts.reads.load(Ordering::SeqCst), 2);
-    drop(journal);
     assert_eq!(
         call(&planes, 9, "browser_use", json!({"action":"resume"})).await,
         json!({"outcome":"resumed","handoff":"login_observed","origin":ORIGIN})

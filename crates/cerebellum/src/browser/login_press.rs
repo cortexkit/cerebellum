@@ -28,9 +28,6 @@ use crate::snapshot_store::{CommittedDocument, FrameDocument};
 use crate::AcceptedBindFacts;
 use cerebellum_core::identity::RouteIdentity;
 
-/// The journal's word for a press that was allowed this way.
-pub(crate) const SAVED_LOGIN: &str = "saved_login";
-
 /// What the reply of the fill says while the press is allowed.
 pub(crate) const COVERS_ONE_PRESS: &str =
     "The person's approval of this login also covers pressing this form's sign-in button once.";
@@ -372,13 +369,6 @@ impl BrowserPlane {
         if self.person_declined(identity, &taken).await {
             return None;
         }
-        self.journal.lock().await.authorization.insert(
-            identity.conversation_key.clone(),
-            crate::journal::GrantDecision {
-                outcome: crate::journal::GrantOutcome::Allowed,
-                reason: Some(SAVED_LOGIN.to_owned()),
-            },
-        );
         Some(taken)
     }
 

@@ -2,6 +2,24 @@ use super::*;
 
 #[cfg(test)]
 impl BrowserPlane {
+    pub(crate) async fn write_legacy_browser_event_for_test(
+        &self,
+        identity: &RouteIdentity,
+        action: &str,
+        origin: Option<&str>,
+    ) -> Result<(), JournalError> {
+        self.with_ability_journal(|store| {
+            store.expect("isolated policy store").commit_user_browser(
+                journal_identity(identity),
+                action,
+                origin,
+                "read_committed",
+                None,
+                None,
+            )
+        })
+        .await
+    }
     pub(crate) async fn fail_next_user_journal_commit_for_test(&self) {
         self.journal
             .lock()
@@ -19,7 +37,7 @@ impl BrowserPlane {
         &self,
         delay: std::time::Duration,
     ) -> journal::store::ObservedSaves {
-        let BrowserJournalMode::InMemory(config) = self.journal_mode else {
+        let PolicyJournalSource::InMemory(config) = self.journal_mode else {
             panic!("only an isolated journal can be replaced");
         };
         let saves = journal::store::ObservedSaves {

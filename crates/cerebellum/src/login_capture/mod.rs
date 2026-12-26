@@ -64,7 +64,6 @@ use serde_json::{json, Map, Value};
 
 use crate::cingulate_client::desk::{Ending, NoCard};
 use crate::computer_grants::{ComputerGrants, LoginAnswer, LoginConsent, LoginConsentRequest};
-use crate::journal::LoginCapturePayload;
 
 pub mod secret_use;
 pub mod vault;
@@ -1367,9 +1366,9 @@ pub struct CaptureModule {
     /// was written has no other); to any cleanup it is only a veto.
     created_profiles: Arc<Mutex<BTreeMap<PathBuf, ProfileIdentity>>>,
     #[cfg(test)]
-    journal_finalization: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    #[cfg(test)]
     detached: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    detached_settlement: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Told each time the capture slot is released.
     #[cfg(any(test, target_os = "macos"))]
     slot_released: Arc<tokio::sync::Notify>,
@@ -1391,13 +1390,29 @@ pub struct CaptureCall<'a, Cancelled> {
     pub cancelled: Cancelled,
 }
 
-/// A finished capture: the reply to send and the journal record to write
-/// first.
+struct DepositGate(bool);
+
+impl cerebellum_computer::dispatch::MutationGate for DepositGate {
+    fn begin_mutation(&self) -> bool {
+        !self.stopped()
+    }
+
+    fn stopped(&self) -> bool {
+        self.0
+    }
+}
+
+/// A finished capture and its reply.
 #[derive(Debug)]
 pub struct CaptureOutcome {
     pub reply: Value,
-    pub journal: LoginCapturePayload,
     pub(crate) deposit_unknown: bool,
+}
+
+impl crate::browser::activity::ReplyOutcome for CaptureOutcome {
+    fn outcome(&self) -> cerebellum_core::activity::Code {
+        self.reply.outcome()
+    }
 }
 
 /// The window is ready, but observation waits until the caller has durably
@@ -1425,15 +1440,6 @@ impl HandoffFailure {
             Self::Navigate { error, host } => error.refusal(host),
             Self::Present(trouble) => drive::present_refusal(*trouble),
             Self::Stage(stage) => json!({"stage": stage, "remedy": "retry the capture"}),
-        }
-    }
-
-    /// The kind of failure as the journal's outcome text names it.
-    fn kind(&self) -> Option<&str> {
-        match self {
-            Self::Navigate { error, .. } => Some(error.kind()),
-            Self::Present(trouble) => Some(trouble.kind()),
-            Self::Stage(_) => None,
         }
     }
 }
@@ -1495,9 +1501,9 @@ impl CaptureModule {
             scratch_evidence: Mutex::new(None),
             created_profiles: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(test)]
-            journal_finalization: Mutex::new(None),
-            #[cfg(test)]
             detached: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            detached_settlement: Mutex::new(None),
             #[cfg(any(test, target_os = "macos"))]
             slot_released: Arc::new(tokio::sync::Notify::new()),
         }
@@ -1506,24 +1512,6 @@ impl CaptureModule {
     pub(crate) fn with_browser_off(mut self, off: bool) -> Self {
         self.browser_off = off;
         self
-    }
-
-    /// Register before dispatch so even a fast detached audit cannot lose its signal.
-    #[cfg(test)]
-    pub(crate) fn expect_journal_finalization(&self) -> tokio::sync::oneshot::Receiver<()> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        assert!(self
-            .journal_finalization
-            .lock()
-            .unwrap()
-            .replace(tx)
-            .is_none());
-        rx
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_journal_finalization(&self) -> Option<tokio::sync::oneshot::Sender<()>> {
-        self.journal_finalization.lock().unwrap().take()
     }
 
     #[cfg(test)]
@@ -1559,6 +1547,25 @@ impl CaptureModule {
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn capture_ended(&self) -> tokio::sync::futures::Notified<'_> {
         self.slot_released.notified()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expect_detached_settlement(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        assert!(self
+            .detached_settlement
+            .lock()
+            .unwrap()
+            .replace(send)
+            .is_none());
+        receive
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_detached_settlement(&self) {
+        if let Some(send) = self.detached_settlement.lock().unwrap().take() {
+            let _ = send.send(());
+        }
     }
 
     #[cfg(test)]
@@ -1746,6 +1753,7 @@ impl CaptureModule {
         Cancelled: Fn() -> bool,
     {
         let record = Record::new(request);
+        crate::browser::activity::at(&request.login_url);
         for url in [&request.login_url, &request.fetch_url] {
             if host_within_domain(url, &request.credential_domain).is_none() {
                 return record.refused(
@@ -1963,7 +1971,7 @@ impl CaptureModule {
                 Err(_) => Some(ProfileDirectoryProblem::Unusable),
             };
             if let Some(problem) = problem {
-                return record.launch_failed(problem.refusal(), Some(problem.kind()));
+                return record.refused("capture_launch_failed", problem.refusal());
             }
         } else {
             let tool = self.env.exclusion.tool_name();
@@ -2030,7 +2038,7 @@ impl CaptureModule {
                 Ok(created) => created,
                 Err(error) => {
                     let problem = ProfileDirectoryProblem::from(&error);
-                    return record.launch_failed(problem.refusal(), Some(problem.kind()));
+                    return record.refused("capture_launch_failed", problem.refusal());
                 }
             };
             self.remember_created(&placement.profile_directory, created);
@@ -2038,13 +2046,10 @@ impl CaptureModule {
             // created, never from a later reading. Without them nothing could
             // vouch for the directory after a restart, so the capture stops.
             let Some((stable_root, stable_directory)) = created.stable else {
-                let disposal = self
-                    .dispose(&custody, None, &placement, CaptureScratch::Dispose)
+                self.dispose(&custody, None, &placement, CaptureScratch::Dispose)
                     .await;
                 let problem = ProfileDirectoryProblem::Unusable;
-                return record
-                    .with_deletion(disposal.deleted)
-                    .launch_failed(problem.refusal(), Some(problem.kind()));
+                return record.refused("capture_launch_failed", problem.refusal());
             };
             placement.creation_stamp = Some(capture_stamp(
                 &attempt,
@@ -2056,12 +2061,12 @@ impl CaptureModule {
         let accepted = call.accepted.clone();
         let launch_placement = placement.clone();
         if consent_desk.begin_execution(&consent_ref).is_err() {
-            let disposal = self
-                .dispose(&custody, None, &placement, CaptureScratch::Dispose)
+            self.dispose(&custody, None, &placement, CaptureScratch::Dispose)
                 .await;
-            return record.with_deletion(disposal.deleted).refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
+            return record.refused("consent_unavailable", json!({"reason":"grant_store_unavailable", "remedy":"The consent registry could not be saved; retry when storage is available."}));
         }
         let invocation = crate::grant_enforcement::current_invocation();
+        let effect = crate::browser::activity::EffectContext::capture(&call.accepted.identity);
         let slot = custody.clone();
         let launched = tokio::task::spawn_blocking(move || {
             // The Windows session can change while the person answers the card.
@@ -2072,11 +2077,24 @@ impl CaptureModule {
             #[cfg(not(all(windows, windows_agent_browser_reviewed)))]
             let preflight = Ok(());
             let launched = preflight.and_then(|()| {
-                launcher
-                    .launch_capture_cancellable(&accepted, &attempt, &launch_placement, &|| {
-                        invocation
-                            .as_ref()
-                            .is_some_and(|guard| guard.check().is_err())
+                let admission = effect.admit().map_err(|_| {
+                    (
+                        json!({"stage":"launch_task","remedy":"retry the capture"}),
+                        CaptureScratch::Dispose,
+                    )
+                })?;
+                effect
+                    .perform(admission, || {
+                        launcher.launch_capture_cancellable(
+                            &accepted,
+                            &attempt,
+                            &launch_placement,
+                            &|| {
+                                invocation
+                                    .as_ref()
+                                    .is_some_and(|guard| guard.check().is_err())
+                            },
+                        )
                     })
                     .map_err(|(refusal, scratch)| (refusal.reply(), scratch))
             });
@@ -2101,9 +2119,7 @@ impl CaptureModule {
                 if disposal.retained {
                     refusal["remedy"] = json!(RETAINED_SCRATCH_REMEDY);
                 }
-                return record
-                    .with_deletion(disposal.deleted)
-                    .refused("capture_launch_failed", refusal);
+                return record.refused("capture_launch_failed", refusal);
             }
         };
         // From here a browser was started. Its handle is lost only if a
@@ -2123,15 +2139,14 @@ impl CaptureModule {
                 &origin,
                 &call.cancelled,
                 handoff,
+                crate::browser::activity::EffectContext::capture(&call.accepted.identity),
             )
             .await;
         let end = match end {
             Ok(end) => end,
             Err(error) => {
-                let disposal = dispose(browser).await;
-                return record
-                    .with_deletion(disposal.deleted)
-                    .launch_failed(error.refusal(), error.kind());
+                dispose(browser).await;
+                return record.refused("capture_launch_failed", error.refusal());
             }
         };
         let outcome_word = match end {
@@ -2145,7 +2160,6 @@ impl CaptureModule {
             if word == "cancelled" {
                 return record.after_capture_cancellation(disposal);
             }
-            let record = record.with_deletion(disposal.deleted);
             return match unverified {
                 None => record.ended(word, None),
                 Some(failure) => record.ended_unverified(word, &request.fetch_url, failure),
@@ -2153,8 +2167,8 @@ impl CaptureModule {
         }
 
         let Some(browser) = browser else {
-            let disposal = dispose(None).await;
-            return record.with_deletion(disposal.deleted).refused(
+            dispose(None).await;
+            return record.refused(
                 "capture_launch_failed",
                 json!({"stage": "handoff_poll", "remedy": "retry the capture"}),
             );
@@ -2169,24 +2183,23 @@ impl CaptureModule {
         let header = match header.unwrap_or(Err(Trouble::ToolFailed)) {
             Ok(Ok(header)) => header,
             Ok(Err(CookieHeaderError::Empty)) => {
-                let disposal = dispose(browser).await;
-                return record.with_deletion(disposal.deleted).refused(
+                dispose(browser).await;
+                return record.refused(
                     "capture_no_cookies_for_url",
                     json!({"url": request.fetch_url, "remedy": "check fetch_url is the URL the holder requests after login, then capture again"}),
                 );
             }
             Ok(Err(CookieHeaderError::Unusable)) => {
-                let disposal = dispose(browser).await;
-                return record.with_deletion(disposal.deleted).refused(
+                dispose(browser).await;
+                return record.refused(
                     "capture_header_unusable",
                     json!({"url": request.fetch_url, "remedy": "this site's cookies cannot be carried as one request header"}),
                 );
             }
             Err(trouble) => {
-                let disposal = dispose(browser).await;
+                dispose(browser).await;
                 return record
-                    .with_deletion(disposal.deleted)
-                    .launch_failed(drive::cookie_read_refusal(trouble), Some(trouble.kind()));
+                    .refused("capture_launch_failed", drive::cookie_read_refusal(trouble));
             }
         };
         if (call.cancelled)() {
@@ -2197,7 +2210,6 @@ impl CaptureModule {
         // The header moves into the request bytes and is wiped there as soon
         // as they exist; from here the request is the only copy of the cookie.
         let credential_id = request.credential_id();
-        let bytes = header.len() as u64;
         let deposit_request = vault_wire::deposit_request(
             &credential_id,
             header,
@@ -2209,23 +2221,20 @@ impl CaptureModule {
         // from here changes nothing; exact scope end is checked at the deposit
         // boundary below, and the deposit has its own deadline.
         let disposal = dispose(browser).await;
-        let record = record.with_deletion(disposal.deleted);
         let deposit_request = match deposit_request {
             Ok(deposit_request) => deposit_request,
             // Checked against the vault's cookie rules before anything is
             // sent, so an oversize or odd header gets its own answer rather
             // than the vault's generic `invalid_payload`.
             Err(vault_wire::RequestBuildError::CookieNotStorable) => {
-                return record.not_stored(
-                    bytes,
-                    COOKIE_NOT_STORABLE,
+                return record.not_stored(COOKIE_NOT_STORABLE,
                     Some(format!(
                         "this site's cookie header cannot be stored in the vault, which takes 1 to {} bytes with no control characters other than tab; nothing was stored.",
                         vault_wire::MAX_COOKIE_BYTES
                     )),
                 )
             }
-            Err(_) => return record.not_stored(bytes, REQUEST_UNBUILDABLE, None),
+            Err(_) => return record.not_stored(REQUEST_UNBUILDABLE, None),
         };
         if !disposal.deleted {
             // A copy of the session survives in the profile, and a deposit
@@ -2240,13 +2249,16 @@ impl CaptureModule {
             );
         }
 
-        // Serialize scope end with the first possible send, after disposal.
-        // A refused boundary leaves no profile and sends no credential bytes.
-        if begin_deposit.as_ref().is_some_and(|begin| !begin()) {
-            drop(deposit_request);
-            return record.ended("cancelled", None);
-        }
+        // The original call was answered with capture_pending before the person signed in.
+        // The capture must still be live, and its held call must still allow the deposit.
         let end = vault::deposit(
+            || {
+                cerebellum_computer::dispatch::may_act(
+                    &DepositGate((call.cancelled)()),
+                    || begin_deposit.as_ref().is_none_or(|begin| begin()),
+                    &call.accepted.identity.witness,
+                )
+            },
             vault.as_ref(),
             deposit_request,
             &credential_id,
@@ -2254,7 +2266,10 @@ impl CaptureModule {
             &self.env.deposit_backoff,
         )
         .await;
-        record.deposited(bytes, end, self.env.deposit_deadline)
+        if matches!(end, vault::DepositEnd::Cancelled) {
+            return record.ended("cancelled", None);
+        }
+        record.deposited(end, self.env.deposit_deadline)
     }
 
     /// Hand the window to the person and observe it until their session works.
@@ -2269,6 +2284,7 @@ impl CaptureModule {
     /// then passes [`session_verified`]. A failed verification keeps the
     /// handoff open for the person to finish; see [`VerificationRecord::due`]
     /// for when it is tried again.
+    #[allow(clippy::too_many_arguments)]
     async fn hand_off<Cancelled: Fn() -> bool>(
         &self,
         slot: &InProgress,
@@ -2277,18 +2293,27 @@ impl CaptureModule {
         origin: &str,
         cancelled: &Cancelled,
         handoff: Option<tokio::sync::oneshot::Sender<CaptureHandoff>>,
+        effect: crate::browser::activity::EffectContext,
     ) -> (
         Option<Box<dyn CaptureBrowser>>,
         Result<HandoffEnd, HandoffFailure>,
     ) {
         let deadline_ms = self.env.drive_deadline_ms;
         let login_url = request.login_url.clone();
+        let navigation = effect.clone();
         let (browser, navigated) = on_browser(slot, browser, move |browser| {
-            navigate::open_sign_in_page(browser, &login_url, deadline_ms)
+            navigation.admit().ok().map(|admission| {
+                navigation.perform(admission, || {
+                    navigate::open_sign_in_page(browser, &login_url, deadline_ms)
+                })
+            })
         })
         .await;
         let (Some(browser), Some(navigated)) = (browser, navigated) else {
             return (None, Err(HandoffFailure::Stage(navigate::STAGE)));
+        };
+        let Some(navigated) = navigated else {
+            return (Some(browser), Ok(HandoffEnd::Cancelled));
         };
         if let Err(error) = navigated {
             let host = origin.trim_start_matches("https://").to_owned();
@@ -2301,8 +2326,11 @@ impl CaptureModule {
         }
         let opening_origin = origin.to_string();
         let (browser, opened) = on_browser(slot, browser, move |browser| {
-            let (window, names) = browser
-                .present(deadline_ms)
+            let Ok(admission) = effect.admit() else {
+                return Ok(None);
+            };
+            let (window, names) = effect
+                .perform(admission, || browser.present(deadline_ms))
                 .and_then(|window| {
                     let names = browser.cookie_names_for_origin(&opening_origin, deadline_ms)?;
                     Ok((window, names))
@@ -2311,11 +2339,12 @@ impl CaptureModule {
             // Preserve the credential step even if sign-in finishes before the
             // first poll after the window is handed to the person.
             let credential_field = browser.has_credential_field(deadline_ms).unwrap_or(false);
-            Ok::<_, Trouble>((window, names, credential_field))
+            Ok::<_, Trouble>(Some((window, names, credential_field)))
         })
         .await;
         let (window, opening_cookie_names, mut saw_credential_field) = match opened {
-            Some(Ok(baseline)) => baseline,
+            Some(Ok(Some(baseline))) => baseline,
+            Some(Ok(None)) => return (browser, Ok(HandoffEnd::Cancelled)),
             Some(Err(trouble)) => return (browser, Err(HandoffFailure::Present(trouble))),
             None => return (browser, Err(HandoffFailure::Stage("present"))),
         };
@@ -2788,33 +2817,13 @@ fn vault_refusal_remedy(refusal: &vault_wire::VaultRefusal, credential_id: &str)
 
 /// The journal record an attempt accumulates.
 struct Record {
-    origin: String,
     credential_id: String,
-    deletion_succeeded: Option<bool>,
 }
 
 impl Record {
     fn new(request: &CaptureRequest) -> Self {
         Self {
-            origin: request.login_origin().unwrap_or_else(|| "null".to_string()),
             credential_id: request.credential_id(),
-            deletion_succeeded: None,
-        }
-    }
-
-    fn with_deletion(mut self, deleted: bool) -> Self {
-        self.deletion_succeeded = Some(deleted);
-        self
-    }
-
-    fn payload(&self, outcome: &str, bytes: u64) -> LoginCapturePayload {
-        LoginCapturePayload {
-            origin: self.origin.clone(),
-            holder: HOLDER.to_string(),
-            credential_id: self.credential_id.clone(),
-            bytes,
-            outcome: outcome.to_string(),
-            deletion_succeeded: self.deletion_succeeded,
         }
     }
 
@@ -2824,27 +2833,11 @@ impl Record {
         }
         CaptureOutcome {
             reply: detail,
-            journal: self.payload(&format!("refused:{code}"), 0),
             deposit_unknown: false,
         }
     }
 
-    /// A browser that didn't start or didn't do its part. The journal's outcome
-    /// is free text, so it also names the stage and the kind of failure, as a
-    /// failed deposit names its reason there.
-    fn launch_failed(self, refusal: Value, kind: Option<&str>) -> CaptureOutcome {
-        let stage = refusal["stage"].as_str().unwrap_or_default().to_owned();
-        let mut outcome = self.refused("capture_launch_failed", refusal);
-        if let Some(kind) = kind {
-            outcome.journal.outcome += &format!(":{stage}:{kind}");
-        }
-        outcome
-    }
-
-    /// How a deposit ended, as the reply and the journal record. The journal
-    /// keeps the vault's outcome or the refusal's reason, and the header's
-    /// length; never anything else from the vault's reply.
-    fn deposited(self, bytes: u64, end: vault::DepositEnd, deadline: Duration) -> CaptureOutcome {
+    fn deposited(self, end: vault::DepositEnd, deadline: Duration) -> CaptureOutcome {
         let deposit_unknown = matches!(
             &end,
             vault::DepositEnd::CallFailed { .. }
@@ -2852,6 +2845,7 @@ impl Record {
         );
         let seconds = deadline.as_secs_f64();
         let (reason, remedy): (String, String) = match end {
+            vault::DepositEnd::Cancelled => return self.ended("cancelled", None),
             vault::DepositEnd::Stored(deposited) => {
                 let vault_outcome = deposited.outcome.as_str();
                 let reply = json!({
@@ -2862,7 +2856,6 @@ impl Record {
                 });
                 return CaptureOutcome {
                     reply,
-                    journal: self.payload(&format!("captured:{vault_outcome}"), bytes),
                     deposit_unknown: false,
                 };
             }
@@ -2903,14 +2896,14 @@ impl Record {
                 (VAULT_REPLY_MALFORMED.to_string(), INTERNAL_FAULT.to_string())
             }
         };
-        let mut outcome = self.not_stored(bytes, &reason, Some(remedy));
+        let mut outcome = self.not_stored(&reason, Some(remedy));
         outcome.deposit_unknown = deposit_unknown;
         outcome
     }
 
     /// The login was captured but is not in the vault, and nothing else holds
     /// it: the header and the request were wiped and the profile is gone.
-    fn not_stored(self, bytes: u64, reason: &str, remedy: Option<String>) -> CaptureOutcome {
+    fn not_stored(self, reason: &str, remedy: Option<String>) -> CaptureOutcome {
         let reply = json!({
             "outcome": "capture_not_stored",
             "credential_id": self.credential_id,
@@ -2919,14 +2912,12 @@ impl Record {
         });
         CaptureOutcome {
             reply,
-            journal: self.payload(&format!("refused:capture_not_stored:{reason}"), bytes),
             deposit_unknown: false,
         }
     }
 
     /// A handoff that ended after the login heuristic held but no verification
-    /// showed a working session. The journal records the plain outcome; the
-    /// reply adds the reason and what the last verification found.
+    /// showed a working session. The reply includes the last verification result.
     fn ended_unverified(
         self,
         outcome: &'static str,
@@ -2957,7 +2948,6 @@ impl Record {
         }
         CaptureOutcome {
             reply,
-            journal: self.payload(outcome, 0),
             deposit_unknown: false,
         }
     }

@@ -8,6 +8,7 @@ mod classification_index;
 #[path = "hit/own_click_tests.rs"]
 mod click_hit_tests;
 mod cookies;
+mod effect;
 mod fill;
 #[cfg_attr(
     all(windows, not(windows_agent_browser_reviewed)),
@@ -39,6 +40,10 @@ pub use service::ConnectionMetadata;
 mod typing;
 pub use capture::{BrowserSnapshotObservation, SnapshotTimings};
 use classification_index::{classify_refs, CountedNodes, DomClassificationBatch, DomIndexes};
+use effect::{
+    admit_command, command_effect, settle_command, write_effect, CommandEffect, KEY_EVENT,
+    MOUSE_EVENT,
+};
 
 use std::cmp;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -52,8 +57,8 @@ use crate::browser::Tracker;
 use crate::browser_launch_readiness::{CdpPipeIo, PipeRead};
 use crate::browser_session::{
     BrowserClickOutcome, BrowserClickPosition, BrowserInputEvent, BrowserJavaScriptDialog,
-    ClickDriveError, ClickNavigation, ClickPointDriveError, DriveContext, HeldPress,
-    JavaScriptDialogResponse, NavigationDriveError, NavigationWait, ViewportRefusal,
+    ClickDriveError, ClickNavigation, ClickPointDriveError, HeldPress, JavaScriptDialogResponse,
+    NavigationDriveError, NavigationWait, ViewportRefusal,
 };
 use crate::cdp::{Attachment, CdpEvent, CdpFrameDecoder, CdpResponse, CdpTransport, IdentityMap};
 use crate::classification::{
@@ -2673,18 +2678,28 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .checked_add(Duration::from_millis(deadline_ms))
             .ok_or(NavigationDriveError::CdpFailure)?;
         for press in context.watch.held() {
-            let response = self.command_response(
-                press.method,
-                Some(press.release.clone()),
-                press.session_id.clone(),
-                deadline,
-                None,
-                None,
-                clock,
-            )?;
-            if response.error.is_some() {
-                return Err(NavigationDriveError::CdpFailure.at_step(press.method));
-            }
+            self.release_press(press, deadline, clock)?;
+        }
+        Ok(())
+    }
+
+    fn release_press<C: NavigationClock>(
+        &mut self,
+        press: HeldPress,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<(), NavigationDriveError> {
+        let response = self.command_response(
+            press.method,
+            Some(press.release),
+            press.session_id,
+            deadline,
+            None,
+            None,
+            clock,
+        )?;
+        if response.error.is_some() {
+            return Err(NavigationDriveError::CdpFailure.at_step(press.method));
         }
         Ok(())
     }
@@ -2885,9 +2900,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         }
         let context = crate::browser_session::drive_context();
         let effect = command_effect(method, params.as_ref(), session_id.as_deref());
-        if let Some(context) = &context {
-            admit_command(context, method, &effect)?;
-        }
         let cap = deadline.saturating_duration_since(clock.now());
         let command = self
             .transport
@@ -2910,7 +2922,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let _in_flight = context
             .as_ref()
             .map(|context| context.watch.begin_command(method, cap));
-        let written = self.pipe.write_frame(&bytes);
+        let admission = admit_command(context.as_ref(), method, &effect).inspect_err(|_| {
+            self.transport.abandon_command(command_id);
+        })?;
+        let written = match admission {
+            Some(admission) => write_effect(&mut self.pipe, &bytes, admission, context.as_ref()),
+            None => self.pipe.write_frame(&bytes),
+        };
         // Do not retain credential-bearing frames while waiting for a response.
         drop(bytes);
         drop(command);
@@ -4070,171 +4088,6 @@ fn mouse_event_params(event_type: &str, position: BrowserClickPosition) -> Map<S
         ),
     );
     params
-}
-
-/// What one CDP command does to the page: read it, change it, press a key or
-/// button, or release one. Changes and presses must pass the call's dispatch
-/// gate; a release of a recorded press may pass a stopped gate.
-#[derive(Debug, PartialEq)]
-enum CommandEffect {
-    /// Reads and setup that change nothing a person would see.
-    Read,
-    /// An ordinary mutation: input, navigation, focus, or a change to the
-    /// page's selection.
-    Mutation,
-    /// A key or button press. It may stay held, so it is recorded before it
-    /// is sent, with the release that would end it.
-    Press(HeldPress),
-    /// The release that pairs with a press.
-    Release {
-        session_id: Option<String>,
-        method: &'static str,
-        control: String,
-    },
-}
-
-const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
-const KEY_EVENT: &str = "Input.dispatchKeyEvent";
-
-/// Runtime helpers that change selection or the viewport must pass the
-/// dispatch gate even though their command is not in CDP's Input domain.
-fn runtime_function_mutating(function: &str) -> bool {
-    if function == crate::user_browser::functions::CHOOSE_OPTION {
-        return true;
-    }
-    [
-        ".select()",
-        "setSelectionRange",
-        "removeAllRanges",
-        "collapse(",
-        ".scrollBy(",
-    ]
-    .iter()
-    .any(|mutation| function.contains(mutation))
-}
-
-fn command_effect(
-    method: &str,
-    params: Option<&Map<String, Value>>,
-    session_id: Option<&str>,
-) -> CommandEffect {
-    let param = |name: &str| {
-        params
-            .and_then(|params| params.get(name))
-            .and_then(Value::as_str)
-    };
-    let input = |method: &'static str, control: &str, release_type: Option<&str>| {
-        let session_id = session_id.map(str::to_owned);
-        let control = control.to_string();
-        match release_type {
-            Some(release_type) => {
-                let mut release = params.cloned().unwrap_or_default();
-                if method == KEY_EVENT {
-                    release.remove("text");
-                    release.remove("unmodifiedText");
-                }
-                release.insert("type".into(), Value::String(release_type.into()));
-                CommandEffect::Press(HeldPress {
-                    session_id,
-                    method,
-                    control,
-                    release,
-                })
-            }
-            None => CommandEffect::Release {
-                session_id,
-                method,
-                control,
-            },
-        }
-    };
-    match method {
-        MOUSE_EVENT => {
-            let button = param("button").unwrap_or("none");
-            match param("type") {
-                Some("mousePressed") => input(MOUSE_EVENT, button, Some("mouseReleased")),
-                Some("mouseReleased") => input(MOUSE_EVENT, button, None),
-                _ => CommandEffect::Mutation,
-            }
-        }
-        KEY_EVENT => {
-            let key = param("key").or(param("code")).unwrap_or("");
-            match param("type") {
-                Some("keyDown" | "rawKeyDown") => input(KEY_EVENT, key, Some("keyUp")),
-                Some("keyUp") => input(KEY_EVENT, key, None),
-                _ => CommandEffect::Mutation,
-            }
-        }
-        "Page.navigate" | "DOM.focus" | "DOM.scrollIntoViewIfNeeded" => CommandEffect::Mutation,
-        "Runtime.callFunctionOn"
-            if param("functionDeclaration").is_some_and(runtime_function_mutating) =>
-        {
-            CommandEffect::Mutation
-        }
-        _ if method.starts_with("Input.") => CommandEffect::Mutation,
-        _ => CommandEffect::Read,
-    }
-}
-
-/// Pass the call's dispatch gate before a command is sent. Every mutation
-/// takes the gate's begin-mutation step, which fails once the call's terminal
-/// has been decided; after that only the release of a recorded press, which
-/// is the bounded held-input release, may still be sent. A read after the
-/// terminal is refused too, since nothing the worker reads can reach the
-/// caller. Background work runs with no call terminal and is not gated.
-fn admit_command(
-    context: &DriveContext,
-    method: &str,
-    effect: &CommandEffect,
-) -> Result<(), NavigationDriveError> {
-    let refused = || NavigationDriveError::CommandDeadline {
-        method: method.to_string(),
-        command_sent: false,
-    };
-    if let CommandEffect::Release {
-        session_id,
-        method,
-        control,
-    } = effect
-    {
-        if context.watch.holds(session_id.as_deref(), method, control) {
-            return Ok(());
-        }
-    }
-    let Some(terminal) = &context.terminal else {
-        if let CommandEffect::Press(press) = effect {
-            context.watch.hold(press.clone());
-        }
-        return Ok(());
-    };
-    match effect {
-        CommandEffect::Read if terminal.gate.stopped() => return Err(refused()),
-        CommandEffect::Read => {}
-        _ if !terminal.gate.begin_mutation() => return Err(refused()),
-        CommandEffect::Press(press) => context.watch.hold(press.clone()),
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Update the possibly held presses once Chrome answers a command. A release
-/// it accepted ends its press; a press it refused never went down.
-fn settle_command(context: &DriveContext, effect: &CommandEffect, accepted: bool) {
-    match effect {
-        CommandEffect::Release {
-            session_id,
-            method,
-            control,
-        } if accepted => context
-            .watch
-            .released(session_id.as_deref(), method, control),
-        CommandEffect::Press(press) if !accepted => {
-            context
-                .watch
-                .released(press.session_id.as_deref(), press.method, &press.control)
-        }
-        _ => {}
-    }
 }
 
 fn required_content_quads(result: &Map<String, Value>) -> Result<Vec<Quad>, NavigationDriveError> {
@@ -9669,6 +9522,7 @@ mod tests {
             driver.pipe.writes
         );
         assert!(watch.held().is_empty());
+        assert!(!terminal.witness.committed());
         assert!(
             !terminal.state.lock().unwrap().possibly_dispatched,
             "nothing was dispatched, so the call may be retried"
@@ -9679,6 +9533,11 @@ mod tests {
     fn a_mutation_marks_its_call_possibly_dispatched_and_a_read_does_not() {
         for (method, params, dispatched) in [
             ("DOM.resolveNode", json!({"backendNodeId": 7}), false),
+            (
+                "Emulation.setFocusEmulationEnabled",
+                json!({"enabled": true}),
+                false,
+            ),
             ("DOM.focus", json!({"backendNodeId": 7}), true),
         ] {
             let terminal = call_terminal();
@@ -9700,6 +9559,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(possibly_dispatched(&terminal), dispatched, "{method}");
+            assert_eq!(terminal.witness.committed(), dispatched, "{method}");
         }
     }
 

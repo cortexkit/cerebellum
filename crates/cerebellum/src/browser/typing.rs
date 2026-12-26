@@ -210,21 +210,20 @@ impl BrowserPlane {
                         .is_public(&origin_from_url(&origin)),
                 )
                 .map_err(map_authorization_error)?;
-            self.remember_authorization(identity, &decision).await;
+            activity::at(&origin);
             grants.commit(&decision).map_err(|_| {
                 map_authorization_error(crate::authorization::AuthorizationError::NoGrant)
             })?;
         }
         let mut operation = self
-            .reserve(identity, BrowserCapability::Type)
-            .await?
+            .admit_operation(identity, BrowserCapability::Type)?
             .ok_or(BrowserError::NoSession)?;
         let deadline_ms = self
             .session_gate
             .as_ref()
             .map(|(_, _, deadline)| *deadline)
             .ok_or(BrowserError::NoSession)?;
-        // Check the live document before the durable dispatch commit as well as inside the driver.
+        // Check the live document before preparing input, and again inside the driver.
         let route_key = identity.conversation_key.clone();
         let document = dispatch.document.clone();
         let (returned, live) = tokio::task::spawn_blocking(move || {
@@ -240,7 +239,6 @@ impl BrowserPlane {
             operation.finish();
             return Err(error);
         }
-        self.commit(identity, BrowserCapability::Type).await?;
         self.note_page_input(
             identity,
             document.as_ref(),
@@ -288,25 +286,9 @@ impl BrowserPlane {
         operation.finish();
         let result =
             result?.map_err(|_| BrowserError::TypeNotReady("type_attachment_not_ready", None))?;
-        let response = result.to_value();
         if let BrowserTypeResult::Ok = result {
-            let response = json!({"outcome":"ok","characters_dispatched":characters});
-            self.finalize(
-                identity,
-                BrowserCapability::Type,
-                Outcome::Success,
-                response.clone(),
-            )
-            .await?;
-            return Ok(response);
+            return Ok(json!({"outcome":"ok","characters_dispatched":characters}));
         }
-        let outcome = if matches!(result, BrowserTypeResult::NotReady { .. }) {
-            Outcome::Denied
-        } else {
-            Outcome::StaleSnapshot
-        };
-        self.finalize(identity, BrowserCapability::Type, outcome, response)
-            .await?;
         Err(match result {
             BrowserTypeResult::InvalidRequest { field, reason_code } => {
                 BrowserError::InvalidRequest {

@@ -406,19 +406,12 @@ async fn press_key_preserves_field_and_fresh_read_guards() {
     assert_eq!(refused["reason"], "state_changed_by_person", "{refused}");
     assert_eq!(refused["input_dispatched"], false);
     assert!(fixture.state.lock().unwrap().inputs.is_empty());
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert!(journal.contains("\"action\":\"press_key\""));
-    assert!(journal.contains("\"key\":\"tab\""));
-    assert!(!journal.contains("secret-value"));
-    let outcome = journal
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(log.contains("\"what\":\"browser.press_key\""));
+    assert!(!log.contains("secret-value"));
+    let outcome = log
         .lines()
-        .map(crate::journal::assert_legacy_key_entry)
-        .filter_map(|entry| entry.detail)
-        .find(|detail| {
-            detail["action"] == "press_key" && detail["key"] == "tab" && detail["outcome"] == "ok"
-        });
-    assert!(
-        outcome.is_some(),
-        "the running journal reader preserves the user's key event"
-    );
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(|row| row["do"] == "end" && row["with"]["key"] == "tab" && row["how"] == "ok");
+    assert!(outcome, "the log identifies the successful key press");
 }

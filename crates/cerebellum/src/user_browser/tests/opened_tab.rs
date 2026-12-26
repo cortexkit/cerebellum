@@ -115,30 +115,6 @@ async fn a_call_stopped_while_the_tab_opens_says_that_there_may_be_one() {
 }
 
 #[tokio::test]
-async fn a_failed_journal_does_not_hide_the_open_tab() {
-    let fixture = Fixture::new();
-    fixture.state.lock().unwrap().plan_delay = Duration::from_millis(200);
-    let started = fixture.start(1, open_args(), "allow_30m");
-    until(|| fixture.state.lock().unwrap().plan_count > 0).await;
-    fixture
-        .planes
-        .browser
-        .fail_next_user_journal_commit_for_test()
-        .await;
-    let reply = fixture.finish(started).await;
-    let tab = opened(&fixture);
-    assert_eq!(reply["reason"], "journal_unavailable", "{reply}");
-    assert_eq!(reply["tab"], json!(tab), "{reply}");
-    assert!(
-        reply["remedy"]
-            .as_str()
-            .unwrap()
-            .contains(&still_open(&tab)),
-        "{reply}"
-    );
-}
-
-#[tokio::test]
 async fn a_tab_nobody_can_use_is_mentioned_without_a_handle_only_if_it_stayed_open() {
     for left_open in [true, false] {
         let fixture = Fixture::new();

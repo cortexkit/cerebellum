@@ -237,15 +237,13 @@ impl AbilityPlane {
 
 fn fixture(source: Arc<dyn StatusSource>, platform: Platform) -> Planes {
     let mut planes = crate::isolated_test_planes(&Arc::new(HealthState::new()));
-    planes.browser = Arc::new(
-        crate::browser::BrowserPlane::default().with_journal_persistence(
-            false,
-            crate::journal::JournalConfig {
-                journal_retention_bytes: 4 * 1024 * 1024,
-                journal_max_entry_bytes: 64 * 1024,
-            },
-        ),
-    );
+    planes.browser = Arc::new(crate::browser::BrowserPlane::default().with_policy_journal(
+        false,
+        crate::journal::JournalConfig {
+            journal_retention_bytes: 4 * 1024 * 1024,
+            journal_max_entry_bytes: 64 * 1024,
+        },
+    ));
     let mut management = crate::management::ManagementPlane::new(Arc::new(
         crate::management::PlatformResolver::new(),
     ));

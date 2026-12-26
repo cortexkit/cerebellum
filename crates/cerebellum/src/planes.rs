@@ -5,6 +5,11 @@ use crate::browser_choice::{
 use cerebellum_core::activity::ActivityLog;
 
 impl Planes {
+    #[doc(hidden)]
+    pub fn activity_lines_for_test(&self) -> String {
+        assert!(self.activity.flush(Duration::from_secs(2)));
+        self.activity.lines()
+    }
     /// Share the clock used by existing leases without replacing its epoch.
     pub fn lease_clock(&self) -> &Arc<cerebellum_core::clock::SystemClock> {
         &self.lease_clock
@@ -290,6 +295,13 @@ impl Planes {
             .with_signed_in_domains(Arc::clone(&signed_in))
             .with_health(Arc::clone(&health));
         let browser_grants = management.browser_grants();
+        let activity = match journal {
+            JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
+                .map_or_else(ActivityLog::off, |home| {
+                    ActivityLog::open(&cerebellum_core::format_floor::module_directory(&home))
+                }),
+            JournalPersistence::Isolated => ActivityLog::in_memory(),
+        };
         // An own-browser action still requires a session, even when no
         // executable is configured.
         let browser = if browser_config.is_some() || journal == JournalPersistence::Durable {
@@ -305,7 +317,8 @@ impl Planes {
                     computer_capability::ResultSchemaEnforcement::Withhold,
                 )
                 .with_shared_grants(browser_grants)
-                .with_journal_persistence(
+                .with_activity(activity.clone())
+                .with_policy_journal(
                     matches!(journal, JournalPersistence::Durable),
                     journal::JournalConfig {
                         journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
@@ -322,7 +335,8 @@ impl Planes {
                         computer_capability::ResultSchemaEnforcement::Withhold,
                     )
                     .with_shared_grants(browser_grants)
-                    .with_journal_persistence(
+                    .with_activity(activity.clone())
+                    .with_policy_journal(
                         matches!(journal, JournalPersistence::Durable),
                         journal::JournalConfig {
                             journal_retention_bytes: BROWSER_DRIVE_JOURNAL_BYTES,
@@ -374,13 +388,6 @@ impl Planes {
                 .into_iter()
                 .collect(),
         );
-        let activity = match journal {
-            JournalPersistence::Durable => cerebellum_core::platform_dirs::data_home()
-                .map_or_else(ActivityLog::off, |home| {
-                    ActivityLog::open(&cerebellum_core::format_floor::module_directory(&home))
-                }),
-            JournalPersistence::Isolated => ActivityLog::in_memory(),
-        };
         let planes = Self {
             health,
             activity: activity.clone(),

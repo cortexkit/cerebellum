@@ -44,13 +44,4 @@ impl ProfileDirectoryProblem {
         };
         json!({"stage": "profile_directory", "message": message, "remedy": remedy})
     }
-
-    /// The kind of failure as the journal's outcome text names it.
-    pub(super) fn kind(self) -> &'static str {
-        match self {
-            Self::DiskFull => "disk_full",
-            Self::Permissions => "permissions",
-            Self::Unusable => "unusable",
-        }
-    }
 }

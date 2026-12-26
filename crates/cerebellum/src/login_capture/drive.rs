@@ -92,18 +92,6 @@ impl Trouble {
     fn browser_still_answers(self) -> bool {
         matches!(self, Self::StepTimedOut | Self::StepRefused)
     }
-
-    /// The kind of failure as the journal's outcome text names it.
-    pub(super) fn kind(self) -> &'static str {
-        match self {
-            Self::BrowserEnded => "browser_ended",
-            Self::WindowClosed => "window_closed",
-            Self::BrowserHung => "browser_not_responding",
-            Self::StepTimedOut => "browser_step_timed_out",
-            Self::StepRefused => "browser_step_failed",
-            Self::ToolFailed => "tool_failed",
-        }
-    }
 }
 
 /// The refusal when the sign-in window couldn't be shown to the person.

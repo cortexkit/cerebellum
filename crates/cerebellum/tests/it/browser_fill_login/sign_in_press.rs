@@ -183,19 +183,12 @@ async fn a_filled_form_is_sent_once_without_a_question_and_a_second_press_asks()
     fixture.fill_covers(true, "a plain sign-in form").await;
     fixture.press_goes_through("the first press").await;
 
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    let press = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|entry| entry["capability"] == "browser.click")
-        .unwrap();
-    assert_eq!(
-        press["grant_decision"],
-        json!({"outcome": "allowed", "reason": "saved_login"}),
-        "{press}"
-    );
-    assert!(!press.to_string().contains(USERNAME), "{press}");
-    assert!(!press.to_string().contains(SECRET), "{press}");
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(log.contains("browser.click"), "{log}");
+    for private in [USERNAME, SECRET] {
+        assert!(json!({"page":private}).to_string().contains(private));
+        assert!(!log.contains(private), "{log}");
+    }
 
     fixture.press_asks("the second press").await;
     assert!(fixture.planes.browser.result_schema_findings().is_empty());
@@ -960,8 +953,6 @@ async fn an_approval_of_the_site_works_and_is_written_down_as_before() {
     for _ in 0..2 {
         fixture.press_goes_through("an approved site").await;
     }
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert!(!journal.contains("saved_login"), "{journal}");
 }
 
 #[tokio::test]

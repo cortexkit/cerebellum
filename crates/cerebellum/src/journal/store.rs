@@ -398,6 +398,7 @@ impl JournalStore {
     /// User-target metadata is confined to this origin-only policy event. The
     /// detail slot is readable by existing journal readers without changing own
     /// browser entries or retaining extension/CDP payloads.
+    #[cfg(test)]
     pub(crate) fn commit_user_browser<'a>(
         &mut self,
         identity: JournalIdentity,

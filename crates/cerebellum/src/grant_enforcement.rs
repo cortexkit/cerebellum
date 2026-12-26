@@ -222,8 +222,20 @@ pub(crate) fn commit_current() -> bool {
 
 /// Carry the selected grants to a worker that cannot see the caller's task locals.
 pub(crate) fn commit_checker() -> impl Fn() -> bool + Send + 'static {
-    let grants = CALL_GRANTS.try_with(Arc::clone).ok();
+    let grants = current_grants();
     move || grants.as_ref().is_none_or(|grants| grants.is_live())
+}
+
+pub(crate) fn current_grants() -> Option<Arc<CallGrants>> {
+    CALL_GRANTS.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn inherit_blocking<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let grants = current_grants();
+    move || match grants {
+        Some(grants) => CALL_GRANTS.sync_scope(grants, work),
+        None => work(),
+    }
 }
 
 /// A blocking launch worker has no task-local grant scope. Carry the selected

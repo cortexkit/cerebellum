@@ -176,17 +176,4 @@ impl CaptureNavigateError {
             }
         }
     }
-
-    /// The kind of failure as the journal's outcome text names it.
-    pub(super) fn kind(&self) -> &str {
-        match self {
-            Self::PageFailed(Some(error)) => error.name(),
-            Self::PageFailed(None) => "page_failed",
-            Self::NoAnswer => "no_answer",
-            Self::BrowserNotReady => "browser_not_ready",
-            Self::BrowserEnded => "browser_ended",
-            Self::BrowserHung => "browser_not_responding",
-            Self::StepFailed => "browser_step_failed",
-        }
-    }
 }

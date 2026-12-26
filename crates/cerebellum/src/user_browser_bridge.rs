@@ -501,27 +501,12 @@ impl DispatchFence {
         *self.0.lock().unwrap() = DispatchHandoff::ConfirmedNonEffect;
     }
 
-    async fn dispatch(
-        &self,
-        outgoing: &mpsc::Sender<Message>,
-        message: Message,
-        cancel: &CancelHandle,
-        closed: &mut watch::Receiver<bool>,
-    ) -> Result<(), Reason> {
-        let permit = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(Reason::CancelRequested),
-            _ = wait_closed(closed) => return Err(Reason::ConnectionLost),
-            result = tokio::time::timeout(WRITE_DEADLINE, outgoing.reserve()) => match result {
-                Ok(Ok(permit)) => permit,
-                _ => return Err(Reason::ConnectionLost),
-            },
-        };
+    fn dispatch(&self, send: impl FnOnce() -> Result<(), Reason>) -> Result<(), Reason> {
         let mut handoff = self.0.lock().unwrap();
         if *handoff != DispatchHandoff::Pending {
             return Err(Reason::CancelRequested);
         }
-        permit.send(message);
+        send()?;
         *handoff = DispatchHandoff::Enqueued;
         Ok(())
     }
@@ -533,12 +518,22 @@ struct CallControl {
     deadline: Option<tokio::time::Instant>,
     execution: Option<Arc<crate::user_browser::UserExecution>>,
     _permits: Option<Arc<crate::blocking_permits::CallPermits>>,
+    activity: std::sync::Weak<crate::browser::activity::Call>,
+    grants: Option<Arc<crate::grant_enforcement::CallGrants>>,
+    witness: cerebellum_core::dispatch_witness::DispatchWitness,
 }
 
 impl CallControl {
     fn current() -> Self {
+        let terminal = crate::TerminalArbiter::current();
+        let witness = crate::browser::activity::current_witness()
+            .or_else(|| terminal.as_ref().map(|terminal| terminal.witness.clone()))
+            .unwrap_or_else(cerebellum_core::dispatch_witness::DispatchWitness::outside_tool_calls);
         Self {
-            terminal: crate::TerminalArbiter::current(),
+            terminal,
+            activity: crate::browser::activity::current(),
+            grants: crate::grant_enforcement::current_grants(),
+            witness,
             deadline: crate::user_browser::EXECUTION
                 .try_with(|execution| execution.deadline())
                 .ok()
@@ -1079,13 +1074,37 @@ impl UserBrowserBridge {
                 epoch,
                 body: MessageBody::Dispatch,
             };
-            let allowed = control.live()
-                && (!mutating
-                    || control.terminal.as_ref().is_none_or(|terminal| {
+            let permit = reserve_message(&outgoing, &cancel, closed).await;
+            let send = |permit: mpsc::Permit<'_, Message>| {
+                if !control.live() {
+                    return Err(Reason::CancelRequested);
+                }
+                let admission = if mutating {
+                    if let Some(terminal) = &control.terminal {
                         terminal.set_step(crate::CallStep::Dispatch);
-                        terminal.gate.begin_mutation()
-                    }));
-            if allowed {
+                    }
+                    Some(
+                        crate::browser::activity::admit(
+                            control.terminal.as_deref(),
+                            control.grants.as_deref(),
+                            &control.witness,
+                            || !cancel.is_cancelled(),
+                        )
+                        .map_err(|_| Reason::CancelRequested)?,
+                    )
+                } else {
+                    // Focus alone only prepares the page. A stopped call sends no
+                    // preparation, but it can still report that no input was sent.
+                    if held
+                        && !control
+                            .grants
+                            .as_deref()
+                            .is_none_or(crate::grant_enforcement::CallGrants::is_live)
+                    {
+                        return Err(Reason::CancelRequested);
+                    }
+                    None
+                };
                 if let Some(execution) = &control.execution {
                     execution.begin(held);
                     if held {
@@ -1096,16 +1115,21 @@ impl UserBrowserBridge {
                         }
                     }
                 }
-            }
-            let sent = if allowed {
-                if let Some(handoff) = handoff {
-                    handoff.dispatch(&outgoing, dispatch, &cancel, closed).await
-                } else {
-                    send_message(&outgoing, dispatch, &cancel, closed).await
+                match admission {
+                    Some(admission) => {
+                        send_dispatch(permit, dispatch, admission, &control.activity)
+                    }
+                    None => permit.send(dispatch),
                 }
-            } else {
-                Err(Reason::CancelRequested)
+                Ok(())
             };
+            let sent = permit.and_then(|permit| {
+                if let Some(handoff) = handoff {
+                    handoff.dispatch(|| send(permit))
+                } else {
+                    send(permit)
+                }
+            });
             match sent {
                 Ok(()) => {
                     outcome.phases.push(ActionPhase::Dispatched);
@@ -1379,6 +1403,32 @@ async fn send_message(
             _ => Err(Reason::ConnectionLost),
         },
     }
+}
+
+async fn reserve_message<'a>(
+    outgoing: &'a mpsc::Sender<Message>,
+    cancel: &CancelHandle,
+    closed: &mut watch::Receiver<bool>,
+) -> Result<mpsc::Permit<'a, Message>, Reason> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Reason::CancelRequested),
+        _ = wait_closed(closed) => Err(Reason::ConnectionLost),
+        result = tokio::time::timeout(WRITE_DEADLINE, outgoing.reserve()) => match result {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(Reason::ConnectionLost),
+        },
+    }
+}
+
+fn send_dispatch(
+    permit: mpsc::Permit<'_, Message>,
+    message: Message,
+    _admission: cerebellum_computer::dispatch::MayAct,
+    activity: &std::sync::Weak<crate::browser::activity::Call>,
+) {
+    crate::browser::activity::begin(activity);
+    permit.send(message);
 }
 
 async fn next_reply(

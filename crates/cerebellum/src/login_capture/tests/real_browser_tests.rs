@@ -223,11 +223,6 @@ pub(crate) async fn a_page_that_never_answers_is_slow_and_not_a_hung_browser(
             .any(|line| line.starts_with("GET /login ")),
         "{request_lines:?}"
     );
-    assert_eq!(
-        outcome.journal.outcome,
-        "refused:capture_launch_failed:navigate:no_answer"
-    );
-    assert_eq!(outcome.journal.deletion_succeeded, Some(true));
 }
 
 #[cfg(target_os = "linux")]

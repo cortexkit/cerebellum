@@ -196,6 +196,13 @@ async fn deposit(vault: &ClaustrumVault) -> DepositEnd {
     let request =
         vault_wire::deposit_request(CREDENTIAL_ID, header, "capture-login-live", None).unwrap();
     vault::deposit(
+        || {
+            cerebellum_computer::dispatch::may_act(
+                &cerebellum_computer::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+            )
+        },
         vault,
         request,
         CREDENTIAL_ID,

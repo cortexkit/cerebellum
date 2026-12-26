@@ -554,6 +554,7 @@ pub enum PolicyEventDetail {
 /// How a step in the person's Chrome ended. The optional members go into the
 /// entry's free `detail`, which every reader of this format accepts.
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct UserBrowserEnding<'a> {
     pub outcome: &'a str,
     /// The refusal's code. Never a text.
@@ -562,6 +563,7 @@ pub(crate) struct UserBrowserEnding<'a> {
     pub cause: Option<&'a str>,
 }
 
+#[cfg(test)]
 impl<'a> From<&'a str> for UserBrowserEnding<'a> {
     fn from(outcome: &'a str) -> Self {
         Self {
@@ -620,31 +622,6 @@ impl JournalEntry {
         line.push('\n');
         line
     }
-}
-
-#[cfg(test)]
-pub(crate) fn assert_legacy_key_entry(line: &str) -> JournalEntry {
-    // The pre-key journal reader declared these two Click fields and ignored
-    // extra members within that variant. The outer JournalEntry is unchanged.
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum LegacyAction {
-        Click {
-            #[serde(rename = "ref")]
-            reference: String,
-            snapshot_id: String,
-        },
-    }
-    let mut old_bytes: serde_json::Value = serde_json::from_str(line).unwrap();
-    if old_bytes["action"]["kind"] == "click" {
-        let LegacyAction::Click {
-            reference,
-            snapshot_id,
-        } = serde_json::from_value(old_bytes["action"].clone()).unwrap();
-        old_bytes["action"] =
-            serde_json::json!({"kind":"click","ref":reference,"snapshot_id":snapshot_id});
-    }
-    serde_json::from_value(old_bytes).expect("the running journal reader accepts the row")
 }
 
 /// Manifest-bound journal deployment configuration.
