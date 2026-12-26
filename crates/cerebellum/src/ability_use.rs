@@ -449,10 +449,7 @@ impl Call<'_> {
         }
 
         let request = values::Arguments::parse(arguments)?;
-        if crate::ability::hidden_builtin(
-            self.planes.management.abilities.platform,
-            request.ability,
-        ) {
+        if self.planes.management.abilities.hides(request.ability) {
             // Not an uninstall: resolving the name would remove its rows.
             return Err(self.unknown_ability(store, agent, false)?);
         }
