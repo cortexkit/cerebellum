@@ -7,3 +7,13 @@ pub(crate) mod mail_vectors;
 
 #[cfg(app_commands_test_support)]
 pub mod mail_privacy;
+
+#[cfg(test)]
+pub(crate) fn contains_uuid(text: &str) -> bool {
+    text.as_bytes().windows(36).any(|window| {
+        window.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    })
+}

@@ -284,6 +284,70 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn mail_settings_and_permissions_name_the_accounts_without_exposing_uuid() {
+    use crate::test_support::contains_uuid;
+
+    const MAIL: &str = "@cortexkit/ability-mail";
+    let rows = [
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA8883F/Archive",
+            "Archive",
+            "iCloud",
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA8883F/Inbox",
+            "Inbox",
+            "iCloud",
+        ),
+        (
+            "imap://83454453-AB44-448A-8C21-F23CCAA88840/Inbox",
+            "Inbox",
+            "Work Exchange",
+        ),
+        ("local:///Saved", "Saved", "On My Mac"),
+    ];
+    let choices = rows.map(|(id, title, account)| ScopeChoice {
+        id: id.into(),
+        label: title.into(),
+        account: Some(account.into()),
+        kind: None,
+        detail: None,
+    });
+    let f = Fixture::on(Platform::MacOs, choices.to_vec());
+    f.set_earlier_macos_grant(Token::Mail, &[rows[0].0]);
+    let saved = f.saved_row(MAIL);
+    assert!(
+        contains_uuid(&saved.to_string()),
+        "UUID search positive control"
+    );
+    for caller in [desktop(), paired(PairedDevice::ProductionPhone)] {
+        f.planes.routes.insert(19, 1, caller);
+        let reply = call(&f.planes, CHOICES, json!({"agent_id":AGENT,"ability":MAIL})).await;
+        let options = reply["result"]["sections"][0]["options"]
+            .as_array()
+            .expect("mailbox options");
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option["label"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "iCloud · Archive",
+                "iCloud · Inbox",
+                "Work Exchange · Inbox",
+                "On My Mac · Saved",
+            ]
+        );
+        assert_eq!(
+            reply["result"]["picks"]["mailbox"],
+            json!([options[0]["id"]])
+        );
+        assert!(!contains_uuid(&reply.to_string()), "{reply}");
+    }
+    assert_eq!(f.saved_row(MAIL), saved);
+}
+
+#[tokio::test]
 async fn admission_matrix_is_applied_before_params_or_store_reads() {
     let fixture = Fixture::new();
     fixture.set_bytes(b"not JSON");

@@ -14,6 +14,7 @@ the result object directly.
 Input: `cursor` (string, optional), `limit` (integer 1-200, default 100).
 Output: `items`, and `next_cursor` when there are more.
 Each item: `id`, `title`, `account` (each string or null), `truncated`.
+When you name a mailbox to the person, use its account name and title, never its id.
 
 ### `tools.mail.messages_list` (action `messages.list`)
 Input: `mailbox` (required, a mailbox id from `mailboxes.list`), `since_ms`
