@@ -24,6 +24,13 @@ const RUN_LIMIT: Duration = Duration::from_secs(120);
 async fn signed_listener_round_trips_with_real_extension() {
     use cerebellum::user_browser_bridge::{BridgeListener, Route, Terminal, UserBrowserBridge};
 
+    // The program closes its process before it listens, and Chrome's native host
+    // still has to recognize it (`main`).
+    #[cfg(windows)]
+    {
+        subc_os::windows_acl::restrict_current_process().unwrap();
+        cerebellum_windows::let_own_programs_verify_this_process().unwrap();
+    }
     let coord = PathBuf::from(std::env::var_os("CK_BRIDGE_CI_COORD").unwrap());
     let bridge = UserBrowserBridge::new();
     let _listener = BridgeListener::bind(bridge.clone()).expect("bind the real bridge listener");
