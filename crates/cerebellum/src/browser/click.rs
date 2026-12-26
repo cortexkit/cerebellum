@@ -367,16 +367,16 @@ impl BrowserPlane {
         if let (Err(refusal), Ok(record), Some(read), None) =
             (&authorization, &classification, &source_document, key)
         {
-            login_press = self
-                .take_login_press(
-                    identity,
-                    refusal,
-                    record,
-                    requested_severity,
-                    read,
-                    frame_document.as_ref(),
-                )
-                .await;
+            // Boxed so that the rare path takes no stack in every click.
+            login_press = Box::pin(self.take_login_press(
+                identity,
+                refusal,
+                record,
+                requested_severity,
+                read,
+                frame_document.as_ref(),
+            ))
+            .await;
         }
         if let Some(error) = authorization
             .as_ref()
