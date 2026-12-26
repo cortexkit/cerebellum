@@ -415,7 +415,7 @@ On macOS, `ck doctor` tells you when the text of an email may be left in Mail's 
 
 ### `ck health cerebellum`
 
-`ck health cerebellum` shows whether the module is healthy. It reports itself degraded when an action has made no progress for more than 2 seconds, when an action has waited in line or run for more than 30 seconds, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
+`ck health cerebellum` shows whether the module is healthy, and if something is wrong, one sentence about what matters most for you and what you can do. It reports itself degraded when an action has made no progress for more than 2 seconds, when an action has waited in line or run for more than 30 seconds, when work it gave up waiting for is still running, when it can't reach CortexKit's message bus, or when its settings were refused or haven't arrived; for settings, it suggests checking `ck config status`. It doesn't start or probe the browser.
 
 When an ability from the Catalog can't be installed because its package breaks a rule, this report names the rule and, when known, the place in the package.
 

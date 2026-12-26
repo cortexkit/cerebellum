@@ -610,16 +610,162 @@ async fn the_same_row_from_two_groups_is_confirmed_with_the_removal_for_the_revi
     assert_eq!(confirms[0]["fleet_revoke"]["id"], record.unwrap()["id"]);
 }
 
-/// Neither the permission nor a wish is here, for example because the file was lost, so this
-/// program can never write the removal. Approvals then says that it's not known whether the
-/// others heard of it, and lets the person ask again.
+/// Neither the permission nor a wish nor a removal is here, for example because the file was
+/// lost, so this program can never write the removal. Approvals then says that no removal went
+/// to the other computers.
 #[tokio::test]
-async fn a_removal_that_can_never_be_written_is_confirmed_without_a_record() {
+async fn a_removal_that_can_never_be_written_is_confirmed_with_that_reason() {
     let desk = Desk::ready().await;
     moves_to(&desk, &Value::Null).await;
     let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
     assert_eq!(reply["outcome"], "not_found");
     assert_eq!(reply.get("fleet_revoke"), None);
-    assert_eq!(reply.get("fleet_error"), None);
+    assert_eq!(reply["fleet_error"], json!({"code": "no_removal_record"}));
     assert_eq!(saved(&desk).get("wished_removals"), None);
+}
+
+/// The person asks for a removal on all computers, and the permission is already gone here.
+/// Approvals gets the id and the digest of a removal that it can look up, and the same
+/// request once more changes nothing.
+#[tokio::test]
+async fn a_removal_of_what_is_gone_already_names_a_removal_that_exists() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Before {
+        /// The permission never came here.
+        Nothing,
+        /// Removed on all computers here, and Connected Devices hasn't brought the signed
+        /// form back.
+        Here,
+        /// The signed form is here as well.
+        HereAndSigned,
+        /// Removed on all computers with the phone.
+        ByThePhone,
+    }
+    use Before::*;
+    for (before, group) in [
+        (Nothing, json!(FLEET)),
+        (Here, Value::Null),
+        (Here, json!("fleet-two")),
+        (HereAndSigned, Value::Null),
+        (ByThePhone, Value::Null),
+        (ByThePhone, json!("fleet-two")),
+    ] {
+        let case = format!("{before:?}, now in {group}");
+        let mut desk = Desk::ready().await;
+        let key = row_key(CEDAR, EXAMPLE);
+        if before != Nothing {
+            desk.deliver(&permission(1, &[EXAMPLE]).sign())
+                .await
+                .unwrap();
+        }
+        let earlier = match before {
+            Nothing => None,
+            Here | HereAndSigned => {
+                let (removed, signed) = desk.remove_everywhere(1, &key).await;
+                assert!(removed, "{case}");
+                if before == HereAndSigned {
+                    desk.deliver(&signed).await.unwrap();
+                }
+                Some(signed)
+            }
+            ByThePhone => {
+                let signed = removal(20, 1);
+                desk.deliver(&signed).await.unwrap();
+                Some(signed)
+            }
+        };
+        moves_to(&desk, &group).await;
+
+        let first = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+        assert_eq!(first["outcome"], "not_found", "{case}");
+        assert_eq!(first.get("fleet_error"), None, "{case}");
+        desk.outbox(false).await;
+        let record = match earlier {
+            Some(signed) => serde_json::from_slice::<Value>(&signed).unwrap()["record"].clone(),
+            None => removals(&desk).pop().unwrap(),
+        };
+        assert_eq!(record["computers"], "fleet", "{case}");
+        let canonical = cingulate_grant::canonicalize(record.to_string().as_bytes()).unwrap();
+        let named = json!({"id": record["id"], "digest": fingerprint(&canonical)});
+        assert_eq!(first["fleet_revoke"], named, "{case}");
+
+        let (file, asked) = (std::fs::read(desk.file()).unwrap(), removals(&desk).len());
+        for restarts in [false, true] {
+            if restarts {
+                desk.restart();
+                desk.hear().await;
+            }
+            let again = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+            assert_eq!(again["outcome"], "not_found", "{case}");
+            assert_eq!(again["fleet_revoke"], named, "{case}");
+        }
+        desk.outbox(false).await;
+        assert_eq!(std::fs::read(desk.file()).unwrap(), file, "{case}");
+        assert_eq!(removals(&desk).len(), asked, "{case}");
+    }
+}
+
+/// Anybody can send a removal that nobody has checked, and one for a single computer leaves
+/// the permission on the others. Neither is named.
+#[tokio::test]
+async fn only_a_checked_removal_on_all_computers_is_named() {
+    let desk = Desk::ready().await;
+    let record = Record::Revoke(Revoke {
+        id: id(20),
+        fleet_id: FLEET.into(),
+        issuer: "cerebellum".into(),
+        computers: Computers::Fleet,
+        cancels: vec![Cancel::Grant {
+            grant_id: id(1),
+            row_key: None,
+            action_id: None,
+        }],
+        issued_at_ms: NOW,
+    });
+    let stranger = SigningKey::from_slice(&[8; 32]).unwrap();
+    desk.deliver(&by_device(&record, &stranger, None))
+        .await
+        .unwrap();
+    let Record::Revoke(mut here_only) = record else {
+        unreachable!("it was made above");
+    };
+    here_only.id = id(21);
+    here_only.computers = Computers::Listed(vec![HERE.into()]);
+    let here_only = Record::Revoke(here_only);
+    desk.deliver(&by_device(&here_only, &phone(), None))
+        .await
+        .unwrap();
+    moves_to(&desk, &Value::Null).await;
+    let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
+    assert_eq!(reply["outcome"], "not_found");
+    assert_eq!(reply.get("fleet_revoke"), None);
+    assert_eq!(reply["fleet_error"], json!({"code": "no_removal_record"}));
+}
+
+/// There is no room for another removal. If an earlier one has told the other computers, the
+/// request is answered with it. Otherwise it stays open.
+#[tokio::test]
+async fn without_room_an_earlier_removal_answers_or_the_request_comes_again() {
+    for earlier in [true, false] {
+        let mut desk = Desk::ready().await;
+        if earlier {
+            desk.deliver(&permission(1, &[EXAMPLE]).sign())
+                .await
+                .unwrap();
+            desk.deliver(&removal(20, 1)).await.unwrap();
+        }
+        // There has to be a file for the room to be filled in.
+        desk.deliver(&permission(2, &[OTHER]).sign()).await.unwrap();
+        super::removal::fill_the_room_for_removals(&desk);
+        desk.restart();
+        desk.caught_up().await;
+        let planes = page(&desk, true);
+        if earlier {
+            let reply = confirmed(&planes, &row_id(1, 0), everywhere()).await;
+            assert_eq!(reply["outcome"], "not_found");
+            assert_eq!(reply["fleet_revoke"]["id"], id(20));
+        } else {
+            comes_again(&planes, &row_id(1, 0), everywhere()).await;
+        }
+    }
 }

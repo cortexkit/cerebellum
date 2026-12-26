@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(all(test, unix))]
 mod tests;
 
+/// For operators. The person reads a sentence that says what it means for them.
 pub(crate) const HEALTH_MESSAGE: &str =
     "Saved permissions are unavailable because their files or folders are not safe to use.";
 

@@ -18,6 +18,10 @@
 #[cfg(any(target_os = "windows", test))]
 mod accessibility;
 #[cfg(windows)]
+mod awake_time;
+#[cfg(windows)]
+pub use awake_time::unbiased_interrupt_time;
+#[cfg(windows)]
 mod browser_image;
 #[cfg(windows)]
 mod browser_session_facts;

@@ -1,10 +1,11 @@
-//! What `ck health` says about the shared permissions: plain sentences without a
-//! name, an address or a site.
+//! What health says about the shared permissions: plain sentences without a name, an
+//! address or a site. Each has a shorter form, because a person sees only one sentence.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::{Fleet, Problem, Records, Unusable};
+use crate::health_sentences::Sentence;
 
 /// What the person removed or refused, and what couldn't be saved.
 pub(crate) const NOT_SAVED: &str = "A change to the permissions shared between your computers couldn't be saved, so this computer still goes by the older ones. Check that the disk isn't full.";
@@ -32,8 +33,8 @@ pub(super) enum Trouble {
 }
 
 impl Trouble {
-    /// The most serious first: no email can leave, then something that the person
-    /// refused or removed doesn't count, then the rest.
+    /// The most serious first for operators, who read all of them: no email can leave, then
+    /// something that the person refused or removed doesn't count, then the rest.
     const ALL: [Self; 13] = [
         Self::Damaged,
         Self::Newer,
@@ -84,6 +85,24 @@ impl Trouble {
         holding.fold(0, |all, trouble| all | trouble.bit())
     }
 
+    pub(super) fn sentence(self) -> Sentence {
+        match self {
+            Self::Damaged => Sentence::SharedUnreadable,
+            Self::Newer => Sentence::SharedNewer,
+            Self::NotOpened => Sentence::SharedNotOpened,
+            Self::FileMissing => Sentence::SharedFileMissing,
+            Self::NotSaved => Sentence::ChangeNotSaved,
+            Self::DenyUnread => Sentence::DenyUnread,
+            Self::KeyBookGone => Sentence::KeyBookGone,
+            Self::SignerUnread => Sentence::SignerUnread,
+            Self::DenyOfAnotherGroup => Sentence::DenyOfAnotherGroup,
+            Self::DatedAhead => Sentence::DatedAhead,
+            Self::DenyWithoutEffect => Sentence::DenyWithoutEffect,
+            Self::Paused => Sentence::SharedPaused,
+            Self::NearlyFull => Sentence::SharedNearlyFull,
+        }
+    }
+
     pub(super) fn message(self) -> &'static str {
         match self {
             Self::Damaged => Problem::Unusable(Unusable::Damaged).message(),
@@ -102,6 +121,23 @@ impl Trouble {
             Self::Paused => "Permissions shared between your computers don't count here at the moment, so your Fonsos ask again. They count again by themselves once Connected Devices has delivered every removal. If this lasts longer than a few minutes, check that this computer is online.",
             Self::NearlyFull => "The room for changes to the permissions shared between your computers is nearly full. Removing permissions frees no room, so ask for help before it's full.",
         }
+    }
+}
+
+/// The short form of what a step couldn't do, for a removal that isn't finished because of it.
+pub(crate) fn sentence_of(problem: &Problem) -> Sentence {
+    match problem {
+        Problem::Unusable(Unusable::Damaged) => Sentence::SharedUnreadable,
+        Problem::Unusable(Unusable::Newer) => Sentence::SharedNewer,
+        Problem::NotOpened => Sentence::SharedNotOpened,
+        Problem::NotSaved => Sentence::ChangeNotSaved,
+        Problem::NotRemoved(_) => Sentence::RemovalRefused,
+        Problem::SendOutstanding => Sentence::EmailStillHandedOver,
+        Problem::ConnectedDevicesSilent
+        | Problem::Refused(_)
+        | Problem::CatchingUp
+        | Problem::LiftRequired
+        | Problem::StillCounts => Sentence::RemovalUnfinished,
     }
 }
 
@@ -134,10 +170,10 @@ impl Fleet {
     }
 
     /// Everything that is wrong now, the most serious first. Never waits.
-    pub(crate) fn health_messages(&self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn health_messages(&self) -> impl Iterator<Item = (&'static str, Sentence)> {
         let holding = self.health.load(Ordering::Acquire);
         let all = Trouble::ALL.into_iter();
         all.filter(move |trouble| holding & trouble.bit() != 0)
-            .map(Trouble::message)
+            .map(|trouble| (trouble.message(), trouble.sentence()))
     }
 }

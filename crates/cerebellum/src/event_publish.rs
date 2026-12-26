@@ -180,7 +180,8 @@ pub(crate) fn annotate_bus_unreachable(report: &mut subc_protocol::session::Modu
     {
         return;
     }
-    crate::control::degrade_health(report, REASON);
+    let sentence = crate::health_sentences::Sentence::BusUnreachable;
+    crate::control::degrade_health(report, REASON, Some(sentence));
 }
 
 impl Gauges {

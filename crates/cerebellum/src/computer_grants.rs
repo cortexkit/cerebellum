@@ -55,6 +55,7 @@ use crate::cingulate_client::desk::{
 use crate::cingulate_client::live_call::{LiveCall, NotLive};
 use crate::cingulate_client::wire::{Execution, Record};
 use crate::consent_drain::{AppliedSettlement, ConsentEffects};
+use crate::health_sentences::Sentence;
 use crate::CancelHandle;
 
 /// The file name of the "always" grant store, under the journal data home.
@@ -430,16 +431,26 @@ pub fn durable_grant_store_health() -> &'static str {
     durable_grant_store_health_report().0
 }
 
-pub(crate) fn durable_grant_store_health_report() -> (&'static str, Option<&'static str>) {
+/// The state, and what is wrong: for operators, and for the person if they can do something.
+pub(crate) fn durable_grant_store_health_report(
+) -> (&'static str, Option<(&'static str, Option<Sentence>)>) {
     match DURABLE_STORE_STATE.load(Ordering::Acquire) {
         STORE_STATE_LOADED => ("loaded", None),
         STORE_STATE_UNREADABLE => ("unreadable", None),
         STORE_STATE_RECOVERY_REQUIRED => (
             "unreadable",
-            Some(crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY),
+            Some((
+                crate::agent_grants::PENDING_GRANT_RECOVERY_REMEDY,
+                Some(Sentence::PermissionChangeInterrupted),
+            )),
         ),
-        STORE_STATE_CLEANUP_PENDING => ("loaded", Some("grant cleanup pending")),
-        STORE_STATE_NO_IDENTITY => ("unreadable", Some(NO_IDENTITY_REMEDY)),
+        // Every permission counts as the person said. Only a file of the last change is still
+        // to be removed, which happens by itself.
+        STORE_STATE_CLEANUP_PENDING => ("loaded", Some(("grant cleanup pending", None))),
+        STORE_STATE_NO_IDENTITY => (
+            "unreadable",
+            Some((NO_IDENTITY_REMEDY, Some(Sentence::PermissionsCantBeSaved))),
+        ),
         _ => ("not_opened", None),
     }
 }

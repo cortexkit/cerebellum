@@ -1,4 +1,5 @@
 use super::*;
+use crate::health_sentences::Sentence;
 use subc_protocol::{call_mode::CallMode, RouteTarget};
 
 /// Accepted bind facts retained for the lifetime of a route.
@@ -536,22 +537,27 @@ pub(super) fn health_report(
         report = planes.call_record_workers.health_report(report);
         // A build without the Mail commands can't remove it. `ck doctor` says so.
         let left = planes.management.email_rules.leftovers.health_message();
-        if let Some(message) = left.filter(|_| cfg!(mail_reviewed)) {
-            degrade_health(&mut report, message);
+        if let Some((message, sentence)) = left.filter(|_| cfg!(mail_reviewed)) {
+            degrade_health(&mut report, message, Some(sentence));
         }
         let grants = planes.management.agent_grants();
         let held = grants.revoke_drain.health_message();
-        if let Some(message) = &held {
-            degrade_health(&mut report, message);
+        if let Some((message, sentence)) = &held {
+            degrade_health(&mut report, message, Some(*sentence));
         }
         // The message about cards often ends with one of these.
-        let said = |message: &str| held.as_ref().is_some_and(|held| held.contains(message));
-        let shared = grants.fleet.health_messages();
-        for message in shared.filter(|message| !said(message)) {
-            degrade_health(&mut report, message);
+        let said = |message: &str| {
+            held.as_ref()
+                .is_some_and(|(held, _)| held.contains(message))
+        };
+        for (message, sentence) in grants.fleet.health_messages() {
+            if !said(message) {
+                degrade_health(&mut report, message, Some(sentence));
+            }
         }
         if planes.deleted_fonsos.has_browser_left() {
-            degrade_health(&mut report, crate::deleted_fonso::BROWSER_LEFT_MESSAGE);
+            let message = crate::deleted_fonso::BROWSER_LEFT_MESSAGE;
+            degrade_health(&mut report, message, Some(Sentence::BrowserLeft));
         }
     }
     if let ModuleControlResponse::HealthCheck {
@@ -572,7 +578,13 @@ pub(super) fn health_report(
     report
 }
 
-pub(super) fn degrade_health(report: &mut ModuleControlResponse, reason: &str) {
+/// `reason` is for operators. `sentence` is what the person reads if no other reason matters
+/// more. `None` only for something that they don't notice and can do nothing about.
+pub(super) fn degrade_health(
+    report: &mut ModuleControlResponse,
+    reason: &str,
+    sentence: Option<Sentence>,
+) {
     if let ModuleControlResponse::HealthCheck { status, detail, .. } = report {
         use subc_protocol::session::HealthStatus;
         if *status == HealthStatus::Ok {
@@ -582,6 +594,9 @@ pub(super) fn degrade_health(report: &mut ModuleControlResponse, reason: &str) {
             Some(existing) => format!("{existing}; {reason}"),
             None => reason.to_owned(),
         });
+    }
+    if let Some(sentence) = sentence {
+        crate::health_sentences::show(report, sentence);
     }
 }
 
@@ -957,12 +972,13 @@ pub(super) fn with_process_gauges(mut report: ModuleControlResponse) -> ModuleCo
         );
     }
     if crate::permission_files::degraded() {
-        degrade_health(&mut report, crate::permission_files::HEALTH_MESSAGE);
-    } else if let Some(detail) = grant_store_detail {
-        degrade_health(&mut report, detail);
+        let message = crate::permission_files::HEALTH_MESSAGE;
+        degrade_health(&mut report, message, Some(Sentence::PermissionsUnsafe));
+    } else if let Some((detail, sentence)) = grant_store_detail {
+        degrade_health(&mut report, detail, sentence);
     }
     if let Some(message) = crate::permission_files::were_open_health() {
-        degrade_health(&mut report, message);
+        degrade_health(&mut report, message, Some(Sentence::PermissionsWereOpen));
     }
     event_publish::gauges().annotate_health(&mut report);
     report

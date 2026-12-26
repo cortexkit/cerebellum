@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use subc_protocol::{session::ModuleControlResponse, Frame};
 
+use crate::health_sentences::Sentence;
 use crate::{budgets, build_error_frame, journal, wall_clock_ms, Planes};
 
 #[cfg(test)]
@@ -110,6 +111,11 @@ impl CallRecordWorkers {
             if let Some(Value::Object(metrics)) = metrics {
                 metrics.insert("detachedCallRecordWorkers".to_string(), json!(detached));
             }
+        }
+        if detached > 0 {
+            // A record takes longer to write or to read than any call waits for it. A call
+            // whose first record can't be written in time is turned down.
+            crate::health_sentences::show(&mut report, Sentence::SavesSlowly);
         }
         report
     }
@@ -1088,12 +1094,16 @@ mod call_record_deadline_tests {
             .call_record_workers
             .health_report(planes.health.report());
         let ModuleControlResponse::HealthCheck {
-            status, metrics, ..
+            status,
+            metrics,
+            summary,
+            ..
         } = report
         else {
             panic!()
         };
         assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        assert_eq!(summary.as_deref(), Some(Sentence::SavesSlowly.text()));
         assert_eq!(metrics.unwrap()["detachedCallRecordWorkers"], 2);
         release.0.release();
         idle(&planes).await;
