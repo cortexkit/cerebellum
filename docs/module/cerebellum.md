@@ -67,7 +67,7 @@ It isn't in the Chrome Web Store yet, so you load it from a folder on your compu
 - Windows: `%LOCALAPPDATA%\cortexkit\cerebellum-extension`
 
 1. Open `chrome://extensions` in Chrome.
-2. Turn on **Developer mode**, click **Load unpacked**, and choose that folder. It's hidden on macOS and Linux: in the file dialog, press Command-Shift-G on macOS or Ctrl+L on Linux to type its path. On Windows, paste the path into the dialog's address line. Chrome lists the extension as **Alfonso**.
+2. Turn on **Developer mode**, click **Load unpacked**, and choose that folder. It's hidden on macOS and Linux: in the file dialog, press Command-Shift-G on macOS or Ctrl+L on Linux to type its path. If the dialog on Linux opens at **Recent**, click **Home** first, otherwise **Select** stays grey. On Windows, paste the path into the dialog's address line. Chrome lists the extension as **Alfonso**.
 3. If you installed Chrome after CortexKit, register the connection between the two once: run this in a terminal.
    - macOS and Linux: `~/.local/share/cortexkit/bin/ck-cerebellum-native-host --register`
    - Windows, in the Command Prompt: `%LOCALAPPDATA%\cortexkit\bin\ck-cerebellum-native-host.exe --register`
