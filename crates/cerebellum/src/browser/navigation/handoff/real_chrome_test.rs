@@ -24,16 +24,10 @@ impl Site {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
-                let mut connection = connection.unwrap();
-                connection
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                if connection
-                    .read(&mut [0_u8; 2048])
-                    .is_ok_and(|count| count > 0)
-                {
-                    let _ = connection.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: 15\r\n\r\n<!doctype html>");
-                }
+                let connection = connection.unwrap();
+                // Chrome opens connections ahead of need. One that stays silent
+                // must not hold up the others.
+                std::thread::spawn(move || answer(connection));
             }
         });
         Self {
@@ -44,8 +38,49 @@ impl Site {
     }
 
     fn url(&self, domain: &str) -> String {
-        format!("http://{domain}:{}", self.address.port())
+        format!("http://{domain}:{}/", self.address.port())
     }
+
+    /// A page of `domain` that embeds one of `embedded`, which saves a token in
+    /// its storage and sets no cookie. The title of the page around it becomes
+    /// `saved`, or `gone` if that page then removes the other one.
+    fn around(&self, domain: &str, embedded: &str, title: &str) -> String {
+        format!("{}{title}?{}token", self.url(domain), self.url(embedded))
+    }
+}
+
+fn answer(mut connection: TcpStream) {
+    connection
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut request = [0_u8; 2048];
+    let Ok(count @ 1..) = connection.read(&mut request) else {
+        return;
+    };
+    let request = String::from_utf8_lossy(&request[..count]);
+    let path = request.split(' ').nth(1).unwrap_or_default();
+    let body = match path.split_once('?') {
+        None if path == "/token" => "<script>localStorage.setItem('token', 'synthetic');\
+            parent.postMessage(localStorage.getItem('token'), '*')</script>"
+            .to_owned(),
+        Some((title, embedded)) => format!(
+            "<script>addEventListener('message', event => {{\
+             if (event.data !== 'synthetic') return;\
+             if ('{title}' === '/gone') document.getElementById('embedded').remove();\
+             document.title = '{title}'.slice(1)}})</script>\
+             <iframe></iframe><iframe srcdoc=''></iframe>\
+             <iframe id=embedded src='{embedded}'></iframe>"
+        ),
+        None => String::new(),
+    };
+    let body = format!("<!doctype html>{body}");
+    let _ = connection.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .as_bytes(),
+    );
 }
 
 impl Drop for Site {
@@ -71,7 +106,6 @@ fn navigate_tab(driver: &mut CdpNavigationDriver<UnixCdpPipe>, session: &str, ur
         .unwrap();
     // A reply to Page.navigate can precede the commit. Wait for the history
     // itself to report the new entry before asking the fixture to close it.
-    let url = format!("{url}/");
     loop {
         let history = driver
             .handoff_read(
@@ -92,28 +126,71 @@ fn navigate_tab(driver: &mut CdpNavigationDriver<UnixCdpPipe>, session: &str, ur
     }
 }
 
+fn targets(driver: &mut CdpNavigationDriver<UnixCdpPipe>) -> Vec<Value> {
+    let mut cap = (
+        Instant::now() + Duration::from_secs(8),
+        SystemNavigationClock,
+    );
+    let mut reply = driver
+        .handoff_read("Target.getTargets", None, None, &mut cap)
+        .unwrap();
+    serde_json::from_value(reply.remove("targetInfos").unwrap()).unwrap()
+}
+
+/// Show a page that embeds another, and wait until that one has saved its token.
+fn embed(driver: &mut CdpNavigationDriver<UnixCdpPipe>, tab: &str, session: &str, url: &str) {
+    navigate_tab(driver, session, url);
+    let title = if url.contains("/gone?") {
+        "gone"
+    } else {
+        "saved"
+    };
+    let limit = Instant::now() + Duration::from_secs(8);
+    while !targets(driver)
+        .iter()
+        .any(|info| info["targetId"] == tab && info["title"] == title)
+    {
+        assert!(Instant::now() < limit, "{url} did not embed its page");
+    }
+}
+
+/// An embedded page of another site has a process of its own, unless Chrome was
+/// started without site isolation. Then it shares the tab's.
 #[test]
 #[ignore = "ci: the hosted browser job supplies headless Chrome in CK_HANDOFF_TEST_CHROME"]
 fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
+    for isolated in [true, false] {
+        hand_over_and_back(isolated);
+    }
+}
+
+fn hand_over_and_back(isolated: bool) {
     let executable = std::env::var_os("CK_HANDOFF_TEST_CHROME").expect("headless Chrome binary");
     let scratch = cortexkit_test_support::ScratchDir::new("handoff-chrome-profile");
     let profile = scratch.join("profile");
     let site = Site::start();
     let (commands, writer) = UnixStream::pair().unwrap();
     let (reader, responses) = UnixStream::pair().unwrap();
+    let mut arguments = vec![
+        "--headless=new".into(),
+        "--remote-debugging-pipe".into(),
+        "--no-startup-window".into(),
+        "--no-first-run".into(),
+        "--disable-background-networking".into(),
+        "--no-proxy-server".into(),
+        "--no-sandbox".into(),
+        "--host-resolver-rules=MAP *.test 127.0.0.1, MAP * ~NOTFOUND".into(),
+        format!("--user-data-dir={}", profile.display()).into(),
+    ];
+    if isolated {
+        arguments.push("--site-per-process".into());
+    } else {
+        arguments.push("--disable-site-isolation-trials".into());
+        arguments.push("--disable-features=IsolateOrigins,site-per-process".into());
+    }
     let _chrome = crate::test_browser::spawn_barred(
         std::path::Path::new(&executable),
-        &[
-            "--headless=new".into(),
-            "--remote-debugging-pipe".into(),
-            "--no-startup-window".into(),
-            "--no-first-run".into(),
-            "--disable-background-networking".into(),
-            "--no-proxy-server".into(),
-            "--no-sandbox".into(),
-            "--host-resolver-rules=MAP *.test 127.0.0.1, MAP * ~NOTFOUND".into(),
-            format!("--user-data-dir={}", profile.display()).into(),
-        ],
+        &arguments,
         &[],
         commands.as_raw_fd(),
         responses.as_raw_fd(),
@@ -127,14 +204,20 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
     let mut driver =
         CdpNavigationDriver::new(pipe, CdpTransport::new(), CdpFrameDecoder::default());
     let mut cap = (
-        Instant::now() + Duration::from_secs(8),
+        Instant::now() + Duration::from_secs(30),
         SystemNavigationClock,
     );
     driver.ensure_attached("route", cap.0, &mut cap.1).unwrap();
-    let main = driver.attachment.as_ref().unwrap().session_id.clone();
+    let attachment = driver.attachment.clone().unwrap();
+    let (main, main_tab) = (attachment.session_id, attachment.target_id);
     navigate_tab(&mut driver, &main, &site.url("not-reopened.test"));
     navigate_tab(&mut driver, &main, &site.url("back.test"));
-    navigate_tab(&mut driver, &main, &site.url("shown.test"));
+    embed(
+        &mut driver,
+        &main_tab,
+        &main,
+        &site.around("shown.test", "embedded-before.test", "saved"),
+    );
 
     let cookie = |domain: &str, value: &str| json!({"name":"fixture","value":value,"domain":domain,"path":"/"});
     let before = json!({"cookies":[cookie("changed.test","before"), cookie("removed.test","before"), cookie("unchanged.test","same")]});
@@ -157,7 +240,7 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|entry| entry["url"] == format!("{}/", site.url("back.test")))
+        .find(|entry| entry["url"] == site.url("back.test"))
         .unwrap();
     driver
         .handoff_read(
@@ -167,21 +250,30 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
             &mut cap,
         )
         .unwrap();
+    // The history names the page as soon as it's asked for. Wait until it's there.
     loop {
-        let history = driver
-            .handoff_read(
-                "Page.getNavigationHistory",
-                None,
-                Some(main.clone()),
-                &mut cap,
-            )
+        let tree = driver
+            .handoff_read("Page.getFrameTree", None, Some(main.clone()), &mut cap)
             .unwrap();
-        let current = history["currentIndex"].as_u64().unwrap() as usize;
-        if history["entries"][current]["id"] == back["id"] {
+        if tree["frameTree"]["frame"]["url"] == back["url"] {
             break;
         }
     }
     navigate_tab(&mut driver, &main, &site.url("new-history.test"));
+    for (around, embedded, title) in [
+        ("briefly.test", "embedded-briefly.test", "gone"),
+        ("around.test", "embedded.test", "saved"),
+    ] {
+        let url = site.around(around, embedded, title);
+        embed(&mut driver, &main_tab, &main, &url);
+    }
+    assert_eq!(
+        targets(&mut driver)
+            .iter()
+            .any(|info| info["type"] == "iframe"
+                && info["url"] == format!("{}token", site.url("embedded.test"))),
+        isolated
+    );
 
     let target = driver
         .handoff_read(
@@ -200,11 +292,19 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
             &mut cap,
         )
         .unwrap();
-    navigate_tab(
+    let session = attach["sessionId"].as_str().unwrap();
+    navigate_tab(&mut driver, session, &site.url("closed.test"));
+    // This tab isn't the Fonso's own, so only a look can name what is embedded
+    // here if it shares the tab's process.
+    embed(
         &mut driver,
-        attach["sessionId"].as_str().unwrap(),
-        &site.url("closed.test"),
+        tab,
+        session,
+        &site.around("beside.test", "embedded-beside.test", "saved"),
     );
+    driver
+        .sample_handoff_evidence(Instant::now() + Duration::from_secs(8))
+        .unwrap();
     driver
         .handoff_read(
             "Target.closeTarget",
@@ -213,19 +313,10 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
             &mut cap,
         )
         .unwrap();
-    loop {
-        let targets = driver
-            .handoff_read("Target.getTargets", None, None, &mut cap)
-            .unwrap();
-        if !targets["targetInfos"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|info| info["targetId"] == tab)
-        {
-            break;
-        }
-    }
+    while targets(&mut driver)
+        .iter()
+        .any(|info| info["targetId"] == tab)
+    {}
     driver
         .handoff_read("Storage.clearCookies", None, None, &mut cap)
         .unwrap();
@@ -243,13 +334,21 @@ fn real_chrome_handoff_reads_back_history_closed_tabs_and_cookie_changes() {
             [
                 "back.test",
                 "shown.test",
+                "embedded-before.test",
                 "new-history.test",
+                "briefly.test",
+                "embedded-briefly.test",
+                "around.test",
+                "embedded.test",
                 "closed.test",
+                "beside.test",
+                "embedded-beside.test",
                 "changed.test",
                 "added.test",
                 "removed.test"
             ]
             .map(str::to_owned)
-        )
+        ),
+        "isolated: {isolated}"
     );
 }

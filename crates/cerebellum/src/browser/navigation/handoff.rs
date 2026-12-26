@@ -7,13 +7,29 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+mod embedded_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod real_chrome_test;
 
 const MAX_DOMAINS: usize = 4096;
 const MAX_TABS: usize = 64;
 const MAX_COOKIES: usize = 4096;
-const MAX_URL_BYTES: usize = 64 * 1024;
+/// Embedded pages in one look: those with a process of their own, and those in
+/// one tab's process. A page full of advertising has less than a hundred.
+const MAX_EMBEDDED: usize = 4096;
+/// Only the address of the site is read. The rest of an address can be as long
+/// as an advertisement makes it.
+const MAX_AUTHORITY_BYTES: usize = 64 * 1024;
+/// How long a look during the handoff waits for a tab to name its embedded
+/// pages. A tab that shows a message box doesn't answer until it's closed.
+const SAMPLE_FRAMES_MS: u64 = 1_000;
+/// Every unanswered question stays with the connection, which keeps a limited
+/// number of them. After this many, only the look at the end asks again.
+const MAX_UNANSWERED: usize = 32;
+/// Chrome refuses to read a tab with these words while the tab moves on to a
+/// page in another process, as it does on the way back from a sign-in.
+const TAB_IS_CHANGING_PAGES: &str = "Not attached to an active page";
 // Chrome normally keeps at most 50 entries. If an entry survives from the
 // previous history reading, we have not lost the whole list between readings.
 const CHROME_HISTORY_LIMIT: usize = 50;
@@ -23,6 +39,15 @@ enum HistoryRead {
     Opening,
     Sample,
     Ending,
+}
+
+#[derive(PartialEq, Eq)]
+enum Shown {
+    Tab,
+    /// A page inside another page, with a process of its own.
+    Embedded,
+    /// Not a page, or one of another profile.
+    Other,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -41,6 +66,7 @@ pub(super) struct Evidence {
     before: CookieDigests,
     histories: BTreeMap<String, BTreeSet<i64>>,
     context: Option<String>,
+    unanswered: usize,
     incomplete: bool,
 }
 
@@ -60,9 +86,6 @@ impl Evidence {
     fn note_url(&mut self, value: &Value) -> Result<(), NavigationDriveError> {
         let url = value.as_str().ok_or(NavigationDriveError::CdpFailure)?;
         if !url.is_empty() {
-            if url.len() > MAX_URL_BYTES {
-                return Err(NavigationDriveError::CdpFailure);
-            }
             if let Some(origin) = handoff_origin(url)? {
                 if let Some(domain) = SignedInDomains::domain(&origin) {
                     self.note_domain(domain);
@@ -72,41 +95,89 @@ impl Evidence {
         Ok(())
     }
 
+    /// Embedded pages can come and go between two looks. Chrome announces those
+    /// with a process of their own, and in the Fonso's own tab the others too.
     pub(super) fn observe(&mut self, event: &CdpEvent) {
-        if !matches!(
-            event.method.as_str(),
-            "Target.targetCreated" | "Target.targetInfoChanged" | "Target.targetCrashed"
-        ) {
-            return;
-        }
-        if event.method == "Target.targetCrashed" {
-            self.incomplete = true;
-            return;
-        }
-        let Some(info) = event
-            .params
-            .as_ref()
-            .and_then(|params| params.get("targetInfo"))
-        else {
-            self.incomplete = true;
-            return;
+        let part = |name| event.params.as_ref().and_then(|params| params.get(name));
+        let noted = match event.method.as_str() {
+            "Target.targetCreated" | "Target.targetInfoChanged" | "Target.attachedToTarget" => {
+                part("targetInfo")
+                    .ok_or(NavigationDriveError::CdpFailure)
+                    .and_then(|info| self.note_target(info))
+                    .map(|_| ())
+            }
+            "Page.frameNavigated" => part("frame")
+                .ok_or(NavigationDriveError::CdpFailure)
+                .and_then(|frame| self.note_url(&frame["url"])),
+            "Target.targetCrashed" => Err(NavigationDriveError::CdpFailure),
+            _ => Ok(()),
         };
-        let Some(is_profile_page) = self.is_profile_page(info) else {
-            self.incomplete = true;
-            return;
-        };
-        if is_profile_page && self.note_url(&info["url"]).is_err() {
-            self.incomplete = true;
-        }
+        self.incomplete |= noted.is_err();
     }
 
-    fn is_profile_page(&self, info: &Value) -> Option<bool> {
+    fn note_target(&mut self, info: &Value) -> Result<Shown, NavigationDriveError> {
+        let shown = self.shown(info).ok_or(NavigationDriveError::CdpFailure)?;
+        if shown != Shown::Other {
+            self.note_url(&info["url"])?;
+        }
+        Ok(shown)
+    }
+
+    fn shown(&self, info: &Value) -> Option<Shown> {
         let kind = info.get("type")?.as_str()?;
         let context = match info.get("browserContextId") {
             Some(id) => Some(id.as_str()?),
             None => None,
         };
-        Some(kind == "page" && context == self.context.as_deref())
+        Some(match kind {
+            _ if context != self.context.as_deref() => Shown::Other,
+            "page" => Shown::Tab,
+            "iframe" => Shown::Embedded,
+            _ => Shown::Other,
+        })
+    }
+
+    fn asks_for_frames(&self, read: HistoryRead) -> bool {
+        read != HistoryRead::Sample || self.unanswered < MAX_UNANSWERED
+    }
+
+    /// Note the pages embedded in a tab that share its process, which Chrome
+    /// doesn't list as targets. An empty, `srcdoc` or `data:` frame names no
+    /// site of its own: it belongs to the page around it, which is noted, or to
+    /// no site at all.
+    fn note_frames(
+        &mut self,
+        reply: Result<Map<String, Value>, NavigationDriveError>,
+        read: HistoryRead,
+    ) -> Result<(), NavigationDriveError> {
+        let tree = match reply {
+            // The next look can still see what this one missed. Giving up here
+            // would count every site as signed in from now on.
+            Err(NavigationDriveError::CommandDeadline { .. }) if read == HistoryRead::Sample => {
+                self.unanswered += 1;
+                return Ok(());
+            }
+            reply => reply?,
+        };
+        let mut open = vec![tree
+            .get("frameTree")
+            .ok_or(NavigationDriveError::CdpFailure)?];
+        let mut seen = 0;
+        while let Some(node) = open.pop() {
+            seen += 1;
+            if seen > MAX_EMBEDDED {
+                return Err(NavigationDriveError::CdpFailure);
+            }
+            self.note_url(&node["frame"]["url"])?;
+            if let Some(children) = node.get("childFrames") {
+                open.extend(
+                    children
+                        .as_array()
+                        .ok_or(NavigationDriveError::CdpFailure)?,
+                );
+            }
+        }
+        Ok(())
     }
 
     fn note_history(
@@ -189,6 +260,7 @@ fn handoff_origin(url: &str) -> Result<Option<String>, NavigationDriveError> {
         .strip_prefix("//")
         .and_then(|tail| tail.split(['/', '?', '#']).next())
         .and_then(|authority| authority.rsplit('@').next())
+        .filter(|authority| authority.len() <= MAX_AUTHORITY_BYTES)
         .ok_or(NavigationDriveError::CdpFailure)?;
     crate::classification::canonical_origin(&format!("{scheme}://{authority}"))
         .map(Some)
@@ -205,19 +277,28 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         session: Option<String>,
         cap: &mut CdpDeadline,
     ) -> Result<Map<String, Value>, NavigationDriveError> {
-        let response = self.command_response(
-            method,
-            params.and_then(|mut value| value.as_object_mut().map(std::mem::take)),
-            session,
-            cap.0,
-            None,
-            None,
-            &mut cap.1,
-        )?;
-        if response.error.is_some() {
-            return Err(NavigationDriveError::CdpFailure);
+        let params = params.and_then(|mut value| value.as_object_mut().map(std::mem::take));
+        loop {
+            let response = self.command_response(
+                method,
+                params.clone(),
+                session.clone(),
+                cap.0,
+                None,
+                None,
+                &mut cap.1,
+            )?;
+            let Some(error) = response.error else {
+                return response.result.ok_or(NavigationDriveError::CdpFailure);
+            };
+            let refusal = error.get("message").and_then(Value::as_str);
+            if refusal != Some(TAB_IS_CHANGING_PAGES) {
+                return Err(NavigationDriveError::CdpFailure);
+            }
+            // The tab can be read again in a moment. Giving up would count every
+            // site as signed in from now on.
+            self.wait_for_chrome(cap.0, &mut cap.1)?;
         }
-        response.result.ok_or(NavigationDriveError::CdpFailure)
     }
 
     fn handoff_history(
@@ -228,22 +309,28 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         let list = self.handoff_read("Target.getTargets", None, None, cap)?;
         let evidence = self.handoff_evidence.as_mut().expect("observing handoff");
         let mut tabs = BTreeSet::new();
+        let mut embedded = 0;
         for info in list
             .get("targetInfos")
             .and_then(Value::as_array)
             .ok_or(NavigationDriveError::CdpFailure)?
         {
-            if evidence
-                .is_profile_page(info)
-                .ok_or(NavigationDriveError::CdpFailure)?
-            {
-                evidence.note_url(&info["url"])?;
-                let id = info["targetId"]
-                    .as_str()
-                    .ok_or(NavigationDriveError::CdpFailure)?;
-                if id.len() > 128 || !tabs.insert(id.to_owned()) || tabs.len() > MAX_TABS {
-                    return Err(NavigationDriveError::CdpFailure);
+            match evidence.note_target(info)? {
+                Shown::Tab => {
+                    let id = info["targetId"]
+                        .as_str()
+                        .ok_or(NavigationDriveError::CdpFailure)?;
+                    if id.len() > 128 || !tabs.insert(id.to_owned()) || tabs.len() > MAX_TABS {
+                        return Err(NavigationDriveError::CdpFailure);
+                    }
                 }
+                Shown::Embedded => {
+                    embedded += 1;
+                    if embedded > MAX_EMBEDDED {
+                        return Err(NavigationDriveError::CdpFailure);
+                    }
+                }
+                Shown::Other => {}
             }
         }
         evidence.histories.retain(|id, _| tabs.contains(id));
@@ -284,6 +371,20 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             Some(session.clone()),
             cap,
         );
+        let evidence = self.handoff_evidence.as_ref().expect("observing handoff");
+        let frames = (history.is_ok() && evidence.asks_for_frames(read)).then(|| {
+            // Chrome itself knows the history, but only the page can name its
+            // frames, and it may be busy. Leave time for the other reads.
+            let wait = match read {
+                HistoryRead::Sample => SAMPLE_FRAMES_MS,
+                HistoryRead::Opening | HistoryRead::Ending => crate::budgets::CDP_STEP_MS,
+            };
+            let mut step = (
+                cap.0.min(Instant::now() + Duration::from_millis(wait)),
+                SystemNavigationClock,
+            );
+            self.handoff_read("Page.getFrameTree", None, Some(session.clone()), &mut step)
+        });
         if temporary {
             self.handoff_read(
                 "Target.detachFromTarget",
@@ -292,10 +393,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 cap,
             )?;
         }
-        self.handoff_evidence
-            .as_mut()
-            .expect("observing handoff")
-            .note_history(tab, &history?, read)
+        let evidence = self.handoff_evidence.as_mut().expect("observing handoff");
+        evidence.note_history(tab, &history?, read)?;
+        match frames {
+            Some(frames) => evidence.note_frames(frames, read),
+            None => Ok(()),
+        }
     }
 
     fn handoff_cookies(
@@ -347,6 +450,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 None,
                 &mut cap,
             )?;
+            // Lets the Fonso's own tab announce the pages embedded in it.
+            let session = self
+                .attachment
+                .as_ref()
+                .map(|attachment| attachment.session_id.clone());
+            self.handoff_read("Page.enable", None, session, &mut cap)?;
             self.handoff_history(HistoryRead::Opening, &mut cap)?;
             let before = self.handoff_cookies(&mut cap)?;
             self.handoff_evidence
@@ -423,9 +532,15 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         // Chrome may not report a short-lived URL before a tab closes, or old
         // entries in a tab restored and closed between reads. Cookie snapshots
         // miss changes undone in between or made by a request that finishes
-        // after the last read. Storage other than cookies isn't read. Outside
-        // the handoff the person can still find and use the Fonso's Chrome window,
-        // just as when it wasn't handed over.
+        // after the last read.
+        // Storage other than cookies isn't read. Every site that was shown
+        // counts instead, on its own or embedded in another page. An embedded
+        // page that shares a process and was there only between two looks is
+        // missed outside the Fonso's own tab, and one that shares the process of
+        // an embedded page around it always. Both belong to the site around them,
+        // which is noted, unless Chrome's site isolation is turned off.
+        // Outside the handoff the person can still find and use the Fonso's
+        // Chrome window, just as when it wasn't handed over.
         if evidence.incomplete {
             Err(NavigationDriveError::CdpFailure)
         } else {
