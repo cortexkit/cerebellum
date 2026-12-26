@@ -629,10 +629,18 @@ export class AgentTabs {
     catch (error) {
       // Chrome keeps the tab, although nobody can use it here.
       error.openedTabId = tab.id;
+      // If it closed before Chrome confirmed its creation, the event about that
+      // came before there was anything to forget.
+      void this.chrome.tabs.get(tab.id).catch(() => this.forgetCreated(tab.id));
       throw error;
     }
     return { tabId: tab.id, record, ...record };
   }
+
+  // Chrome never uses a closed or replaced tab's id again, so no pop-up event
+  // about it can need the mark. Until then the mark stays: Chrome can report one
+  // new tab in two events, in either order.
+  forgetCreated(tabId) { this.extensionCreated.delete(tabId); }
 
   async adoptPopup(tabId, openerTabId) {
     await this.ready;
