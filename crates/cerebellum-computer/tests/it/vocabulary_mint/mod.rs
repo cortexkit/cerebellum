@@ -3170,3 +3170,26 @@ pub fn v44_from_v43(previous: &Value, revision: &str) -> Value {
     });
     next
 }
+
+/// A Flatpak app is refused for a reason of its own, wherever a call names an app
+/// whose identity has to be proven.
+pub fn v45_from_v44(previous: &Value, revision: &str) -> Value {
+    let mut next = previous.clone();
+    next["revision"] = json!(revision);
+    for row in next["rows"].as_array_mut().unwrap() {
+        if matches!(
+            row["capability_id"].as_str(),
+            Some("computer.list_apps" | "computer.press_point")
+        ) {
+            continue;
+        }
+        describe_reasons(
+            &mut row["result_schema"]["properties"]["reason"],
+            &[(
+                "flatpak_app_unsupported",
+                "the application is a Flatpak app, which is not supported yet",
+            )],
+        );
+    }
+    next
+}

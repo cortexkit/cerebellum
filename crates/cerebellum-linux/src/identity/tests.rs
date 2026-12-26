@@ -109,13 +109,16 @@ fn flatpak_markers_refuse_before_the_executable_is_opened() {
         b"not trusted, only a refusal marker",
     )
     .unwrap();
-    assert_eq!(check_flatpak(&proc, &root_fd), Err(AppIdentityUnproven));
+    assert_eq!(check_flatpak(&proc, &root_fd), Err(FlatpakApp));
     fs::remove_file(root.join(".flatpak-info")).unwrap();
     fs::write(
         scratch.0.join("cgroup"),
         b"0::/user.slice/app-flatpak-org.example.Fixture.scope\n",
     )
     .unwrap();
+    assert_eq!(check_flatpak(&proc, &root_fd), Err(FlatpakApp));
+    // Without its control group nothing says what kind of app it is.
+    fs::remove_file(scratch.0.join("cgroup")).unwrap();
     assert_eq!(check_flatpak(&proc, &root_fd), Err(AppIdentityUnproven));
 }
 
@@ -143,7 +146,7 @@ fn flatpak_markers_use_the_same_process_directory_as_generation() {
         .open_entry(c"root", libc::O_PATH | libc::O_DIRECTORY)
         .unwrap();
     assert_eq!(proc.generation(), Ok(generation));
-    assert_eq!(check_flatpak(&proc, &root), Err(AppIdentityUnproven));
+    assert_eq!(check_flatpak(&proc, &root), Err(FlatpakApp));
 }
 
 #[test]

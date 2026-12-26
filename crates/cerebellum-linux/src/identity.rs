@@ -32,6 +32,9 @@ use id_maps::{check_id_maps, with_initial_id_maps};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     AppIdentityUnproven,
+    /// The sandbox of a Flatpak app hides its program and its accessibility
+    /// connection, so nothing here can prove which app it is.
+    FlatpakApp,
     PackageChecksumUnavailable,
     InterpreterHostedImage,
     ImageReplacedSinceLaunch,
@@ -44,6 +47,7 @@ impl Refusal {
     pub fn reason(self) -> &'static str {
         match self {
             Self::AppIdentityUnproven => "app_identity_unproven",
+            Self::FlatpakApp => "flatpak_app_unsupported",
             Self::PackageChecksumUnavailable => "package_checksum_unavailable",
             Self::InterpreterHostedImage => "interpreter_hosted_image",
             Self::ImageReplacedSinceLaunch => "image_replaced_since_launch",
@@ -561,11 +565,12 @@ fn check_flatpak(proc: &ProcessDirectory, root: &File) -> Result<(), Refusal> {
         .split(|b| matches!(b, b'/' | b':'))
         .any(|part| part.starts_with(b"app-flatpak-"))
     {
-        return Err(AppIdentityUnproven);
+        return Err(FlatpakApp);
     }
     match open_at(root, c".flatpak-info", libc::O_PATH | libc::O_NOFOLLOW) {
+        Ok(_) => Err(FlatpakApp),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(AppIdentityUnproven),
+        Err(_) => Err(AppIdentityUnproven),
     }
 }
 

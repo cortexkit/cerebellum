@@ -88,6 +88,7 @@ fn open_app_launch_replies_match_the_published_schema() {
         "image_replaced_since_launch",
         "launch_entry_unsupported",
         "app_identity_unproven",
+        "flatpak_app_unsupported",
         "package_checksum_unavailable",
         "launch_scope_unavailable",
         "cancelled",
@@ -98,6 +99,26 @@ fn open_app_launch_replies_match_the_published_schema() {
         validate_capability_result(ACTION, &reply)
             .unwrap_or_else(|error| panic!("{reply}: {error:?}"));
     }
+}
+
+/// The app can't be used however often the call is repeated, so the reply says
+/// what the person can do instead.
+#[tokio::test]
+async fn opening_a_flatpak_app_names_it_and_says_what_to_install() {
+    let mut rig = Rig::with_session(|session| {
+        session.launch_discovery_for_test = Some(Arc::new(|| {
+            Err(cerebellum_linux::identity::Refusal::FlatpakApp.into())
+        }));
+    });
+    let remedy = "This is a Flatpak app. Fonsos can't use Flatpak apps yet. If the app also comes as a package of your Linux distribution, install that one.";
+    assert_eq!(
+        rig.no_question(TARGET).await,
+        json!({"outcome":"launch_failed", "reason":"flatpak_app_unsupported", "remedy":remedy})
+    );
+    let read = super::semantic_read_refusal("flatpak_app_unsupported");
+    assert_eq!(read["reason"], "flatpak_app_unsupported");
+    assert_eq!(read["remedy"], remedy);
+    validate_capability_result("computer.read_state", &read).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
