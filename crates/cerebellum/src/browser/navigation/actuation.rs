@@ -102,7 +102,11 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
                 )?;
             }
         }
-        let mut command = |method, params: Value| {
+        // Everything that takes time comes before the focus check.
+        let tracker = self
+            .prepare_actuation(&attachment.session_id, deadline, &mut clock)
+            .map_err(ClickDriveError::Navigation)?;
+        let mut command = |method: &str, params: Value| {
             self.command(
                 method,
                 params.as_object().cloned(),
@@ -114,41 +118,51 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .map_err(ClickDriveError::Navigation)
         };
         command("Runtime.enable", Value::Null)?;
-        let node = command(
-            "DOM.resolveNode",
-            serde_json::json!({"backendNodeId":target.node.backend_node_id}),
-        )?;
-        let Some(object_id) = node
-            .get("object")
-            .and_then(|node| node["objectId"].as_str())
-        else {
+        let Some(object_id) = input_focus::resolve(&target.node, &mut command)? else {
             return Err(ClickDriveError::ClassificationChanged);
         };
-        let focused = command(
-            "Runtime.callFunctionOn",
-            serde_json::json!({
-                "objectId":object_id,"functionDeclaration":crate::user_browser::functions::HAS_FOCUS,"returnByValue":true,
-            }),
-        )?;
-        if focused
-            .get("result")
-            .and_then(|value| value["value"].as_bool())
-            != Some(true)
-        {
-            return Err(ClickDriveError::Intercepted(
-                serde_json::json!({"reason_code":"type_focus_not_ready"}),
-            ));
+        let focus_lost = || {
+            ClickDriveError::Intercepted(serde_json::json!({"reason_code":"type_focus_not_ready"}))
+        };
+        if !input_focus::watch(&object_id, &mut command)? {
+            return Err(focus_lost());
         }
-        self.actuate_input(
-            context,
-            &attachment.session_id,
-            Input::Key(target.key),
-            deadline,
-            deadline_ms,
-            input_dispatched,
-            &mut clock,
-        )
-        .map_err(ClickDriveError::Navigation)
+        let outcome = self
+            .send_input(
+                context,
+                &attachment.session_id,
+                Input::Key(target.key),
+                tracker,
+                deadline,
+                deadline_ms,
+                input_dispatched,
+                &mut clock,
+            )
+            .map_err(ClickDriveError::Navigation)?;
+        // The old document is gone when the key made the page load another one.
+        let same_document = matches!(
+            &outcome,
+            BrowserClickOutcome::KeyPressed {
+                navigation: ClickNavigation::NoneObserved { .. }
+                    | ClickNavigation::SameDocument { .. },
+                ..
+            }
+        );
+        if same_document
+            && !input_focus::arrived(&object_id, |method, params| {
+                self.command(
+                    method,
+                    params.as_object().cloned(),
+                    Some(attachment.session_id.clone()),
+                    deadline,
+                    None,
+                    &mut clock,
+                )
+            })
+        {
+            return Err(focus_lost());
+        }
+        Ok(outcome)
     }
 
     /// Dispatch a press and release, then report what happened to the main
@@ -166,6 +180,26 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         input_dispatched: &mut dyn FnMut(BrowserInputEvent),
         clock: &mut C,
     ) -> Result<BrowserClickOutcome, NavigationDriveError> {
+        let tracker = self.prepare_actuation(session_id, deadline, clock)?;
+        self.send_input(
+            context_key,
+            session_id,
+            input,
+            tracker,
+            deadline,
+            settle_deadline_ms,
+            input_dispatched,
+            clock,
+        )
+    }
+
+    /// Everything that has to be on before input goes out.
+    fn prepare_actuation<C: NavigationClock>(
+        &mut self,
+        session_id: &str,
+        deadline: Instant,
+        clock: &mut C,
+    ) -> Result<Tracker, NavigationDriveError> {
         // Page events must be enabled before either input dispatch. Arming after a
         // blocked release would leave the first dialog waiting for an answer,
         // and the events that show the click starting a navigation arrive
@@ -196,6 +230,21 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             self.enable_lifecycle_events(deadline, clock)?;
             tracker.begin_loader_fence(self.frame_generation);
         }
+        Ok(tracker)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_input<C: NavigationClock>(
+        &mut self,
+        context_key: &str,
+        session_id: &str,
+        input: Input,
+        mut tracker: Tracker,
+        deadline: Instant,
+        settle_deadline_ms: u64,
+        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
+        clock: &mut C,
+    ) -> Result<BrowserClickOutcome, NavigationDriveError> {
         let mut dialogs = Vec::new();
         for down in [true, false] {
             let (method, params, event) = input.event(down);

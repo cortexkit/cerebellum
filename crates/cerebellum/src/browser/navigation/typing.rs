@@ -38,6 +38,7 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             clock,
             selected: None,
             clear_key_attempted: false,
+            text_missed: false,
             runtime_enabled: false,
         };
         let snapshot = match adapter.observe_type_target() {
@@ -64,6 +65,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             } if reason_code == "type_clear_not_ready" || adapter.clear_key_attempted => {
                 *command_sent = Some(adapter.clear_key_attempted);
             }
+            BrowserTypeResult::NotReady { command_sent, .. } if adapter.text_missed => {
+                *command_sent = Some(true);
+            }
             _ => {}
         }
         Ok(result)
@@ -79,6 +83,8 @@ struct TypeAdapter<'a, IO: CdpPipeIo> {
     clock: SystemNavigationClock,
     selected: Option<(String, String)>,
     clear_key_attempted: bool,
+    /// The text was sent, but the field's document never saw it.
+    text_missed: bool,
     runtime_enabled: bool,
 }
 
@@ -94,17 +100,22 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
             .ok_or_else(|| TypeDriverError::new("type_clear_not_ready"))
     }
 
+    /// The field in an isolated world, where a page's own JavaScript can't wrap
+    /// the DOM functions that answer about it.
+    fn resolve_field(&mut self) -> Result<String, TypeDriverError> {
+        let target = self.target;
+        input_focus::resolve(&target.identity, |method, params| {
+            self.command(method, params)
+        })?
+        .ok_or_else(|| TypeDriverError::new("type_context_not_ready"))
+    }
+
     fn verify_focus(&mut self, object_id: &str) -> Result<(), TypeDriverError> {
-        let focused = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":"function() { return this.ownerDocument.hasFocus() && this.getRootNode().activeElement === this; }","returnByValue":true}))?;
-        if focused
-            .get("result")
-            .and_then(|result| result.get("value"))
-            .and_then(Value::as_bool)
-            != Some(true)
-        {
-            return Err(TypeDriverError::new("type_focus_not_ready"));
+        if input_focus::watch(object_id, |method, params| self.command(method, params))? {
+            Ok(())
+        } else {
+            Err(TypeDriverError::new("type_focus_not_ready"))
         }
-        Ok(())
     }
 
     fn command(
@@ -114,7 +125,7 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
     ) -> Result<Map<String, Value>, TypeDriverError> {
         // Initialize Runtime before asking a cold renderer for a remote DOM object.
         // Its acknowledgement establishes the execution-context domain on this session.
-        if method == "DOM.resolveNode" && !self.runtime_enabled {
+        if method == "Page.createIsolatedWorld" && !self.runtime_enabled {
             self.command("Runtime.enable", serde_json::json!({}))?;
             self.runtime_enabled = true;
         }
@@ -133,7 +144,7 @@ impl<IO: CdpPipeIo> TypeAdapter<'_, IO> {
         }
         let not_ready = match method {
             "DOM.focus" => "type_focus_not_ready",
-            "DOM.resolveNode" => "type_context_not_ready",
+            "Page.createIsolatedWorld" | "DOM.resolveNode" => "type_context_not_ready",
             "Runtime.enable" => "type_runtime_not_ready",
             "Input.dispatchKeyEvent" if params["key"] == "End" => "type_caret_not_ready",
             "Input.dispatchKeyEvent" => "type_clear_not_ready",
@@ -298,24 +309,8 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
     }
 
     fn select_type_target_contents(&mut self, _: &str) -> Result<(), TypeDriverError> {
-        // Ask the isolated renderer world for native DOM state. A page's own
-        // JavaScript can wrap value and selection accessors in its main world.
-        let world = self.command("Page.createIsolatedWorld", serde_json::json!({"frameId":self.target.identity.frame_id,"worldName":"cerebellum-type-clear"}))?;
-        let execution_context = world
-            .get("executionContextId")
-            .and_then(Value::as_u64)
-            .filter(|id| *id != 0)
-            .ok_or_else(|| TypeDriverError::new("type_clear_not_ready"))?;
-        let resolved = self.command(
-            "DOM.resolveNode",
-            serde_json::json!({"backendNodeId":self.target.identity.backend_node_id,"executionContextId":execution_context}),
-        )?;
-        let object_id = resolved
-            .get("object")
-            .and_then(|object| object.get("objectId"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| TypeDriverError::new("cdp_failure"))?;
-        let state = self.type_clear_state(object_id, "prepare")?;
+        let object_id = self.resolve_field()?;
+        let state = self.type_clear_state(&object_id, "prepare")?;
         let kind = state["kind"]
             .as_str()
             .expect("type_clear_state validates kind");
@@ -331,31 +326,29 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
                 self.command("Input.dispatchKeyEvent", serde_json::json!({"type":event,"key":"a","code":"KeyA","windowsVirtualKeyCode":65,"modifiers":modifiers}))?;
             }
         }
-        self.selected = Some((object_id.into(), kind.into()));
+        self.selected = Some((object_id, kind.into()));
         Ok(())
     }
 
     fn insert_type_text(&mut self, _: &str, text: &str) -> Result<(), TypeDriverError> {
         // The executor has rechecked the page document and target classification
         // after selecting. Only now may deleting the selection change the value.
-        let resolved = self.command(
-            "DOM.resolveNode",
-            serde_json::json!({"backendNodeId":self.target.identity.backend_node_id}),
-        )?;
-        let object_id = resolved
-            .get("object")
-            .and_then(|object| object.get("objectId"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| TypeDriverError::new("cdp_failure"))?;
-        self.verify_focus(object_id)?;
-        if let Some((clear_object_id, kind)) = self.selected.take() {
+        //
+        // In each case the focus is checked last, right before the text.
+        let object_id;
+        if let Some((selected, kind)) = self.selected.take() {
+            object_id = selected;
+            self.verify_focus(&object_id)?;
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyDown","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
             self.command("Input.dispatchKeyEvent", serde_json::json!({"type":"keyUp","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}))?;
             if !crate::browser_type::browser_type_dispatch_eligible(&self.observe_type_target()?) {
                 return Err(TypeDriverError::new("classification_changed"));
             }
             let mode = if kind == "field" { "replace" } else { "read" };
-            let readback = self.type_clear_state(&clear_object_id, mode)?;
+            self.verify_focus(&object_id)
+                .map_err(|_| TypeDriverError::new("type_clear_not_ready"))?;
+            // This check asks about the focus once more itself.
+            let readback = self.type_clear_state(&object_id, mode)?;
             if readback["kind"] != kind
                 || !(readback["empty"] == true || kind == "field" && readback["selected"] == true)
             {
@@ -365,6 +358,8 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             self.target.classification.effective_input_type.as_deref(),
             Some("number" | "email")
         ) {
+            object_id = self.resolve_field()?;
+            self.verify_focus(&object_id)?;
             // Number and email inputs reject setSelectionRange; a native End
             // key moves their caret without changing the value.
             for event in ["keyDown", "keyUp"] {
@@ -376,8 +371,9 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             if !crate::browser_type::browser_type_dispatch_eligible(&live) {
                 return Err(TypeDriverError::new("classification_changed"));
             }
-            self.verify_focus(object_id)?;
+            self.verify_focus(&object_id)?;
         } else {
+            object_id = self.resolve_field()?;
             // Focus does not establish an append caret. Move it only after the
             // executor's live-document and classification rechecks, just before insertion.
             let moved = self.command("Runtime.callFunctionOn", serde_json::json!({"objectId":object_id,"functionDeclaration":"function() { if (typeof this.setSelectionRange === 'function') { const end = this.value.length; this.setSelectionRange(end, end); } else { const range = this.ownerDocument.createRange(); range.selectNodeContents(this); range.collapse(false); const selection = this.ownerDocument.getSelection(); selection.removeAllRanges(); selection.addRange(range); } return true; }","returnByValue":true}))?;
@@ -390,8 +386,16 @@ impl<IO: CdpPipeIo> BrowserTypeDriver for TypeAdapter<'_, IO> {
             {
                 return Err(TypeDriverError::new("type_caret_not_ready"));
             }
+            self.verify_focus(&object_id)?;
         }
         self.command("Input.insertText", serde_json::json!({"text":text}))?;
+        // An empty text causes no event.
+        if !text.is_empty()
+            && !input_focus::arrived(&object_id, |method, params| self.command(method, params))
+        {
+            self.text_missed = true;
+            return Err(TypeDriverError::new("type_focus_not_ready"));
+        }
         Ok(())
     }
 }

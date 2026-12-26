@@ -617,6 +617,9 @@ jobs:
           cases=(
             "browser_choice::native_tests::${AUTOMATIC_CASE:?missing Automatic test name}"
             login_capture::tests::real_browser_tests::linux_browser_real_capture_tells_a_silent_page_from_a_hung_browser
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_page_cannot_send_input_to_an_embedded_page
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_input_that_missed_the_page_is_noticed
+            browser::navigation::input_focus_tests::real_chrome::linux_browser_real_ordinary_fields_take_text_and_keys
           )
           failed=0
           for test_case in "${cases[@]}"; do
