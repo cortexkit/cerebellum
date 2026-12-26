@@ -120,12 +120,14 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         loop {
             let scale = initial_scale.unwrap_or(1.0) * attempts.scale();
             let mut params = attempts.params();
-            if region.is_some() || initial_scale.is_some() || attempts.scale() < 1.0 {
-                // Keep the document-relative CSS rectangle unchanged. Chrome
-                // multiplies scale by deviceScaleFactor; only the bitmap's
-                // sampling density shrinks when a capture is still too big.
-                let page_origin = page_origin.ok_or(NavigationDriveError::CdpFailure)?;
+            // Without a clip the bitmap also holds the page's scrollbars, which
+            // the CSS viewport leaves out, and every point in it maps too far to
+            // the left. Chrome multiplies scale by deviceScaleFactor; only the
+            // bitmap's sampling density shrinks when a capture is still too big.
+            if let Some(page_origin) = page_origin {
                 params["clip"] = clip_params(page_origin, before.transform, frame, scale);
+            } else if region.is_some() || initial_scale.is_some() || attempts.scale() < 1.0 {
+                return Err(NavigationDriveError::CdpFailure);
             }
             let captured = self.command(
                 "Page.captureScreenshot",

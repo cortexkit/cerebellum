@@ -3111,10 +3111,14 @@ async fn oversize_user_screenshot_scales_to_fit_and_keeps_pixel_coordinates() {
         .filter(|step| step["method"] == "Page.captureScreenshot")
         .collect();
     assert_eq!(captures.len(), 3);
-    assert_eq!(
-        captures[2]["params"]["clip"],
-        json!({"x":0.0,"y":0.0,"width":100.0,"height":100.0,"scale":0.5})
-    );
+    for (capture, scale) in captures.iter().zip([1.0, 1.0, 0.5]) {
+        // Also at the native size: without a clip the bitmap would hold a
+        // classic scrollbar, and its points would map too far to the left.
+        assert_eq!(
+            capture["params"]["clip"],
+            json!({"x":0.0,"y":0.0,"width":100.0,"height":100.0,"scale":scale})
+        );
+    }
     let press = commands
         .iter()
         .find(|step| step["params"]["type"] == "mousePressed")

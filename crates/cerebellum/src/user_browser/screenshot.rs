@@ -99,20 +99,19 @@ pub(super) async fn capture(
     let (image, mime, captured_scale, width, height, required_cover) = loop {
         let scale = initial_scale * attempts.scale();
         let mut params = attempts.params();
-        // An unclipped surface can include scrollbars outside the CSS viewport.
-        // Pin the bitmap to the same CSS bounds whenever we have to paint it.
-        if region.is_some() || scale < 1.0 || !roots.is_empty() {
-            let page_origin = (
-                viewport["pageX"].as_f64().ok_or_else(|| {
-                    protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageX")
-                })?,
-                viewport["pageY"].as_f64().ok_or_else(|| {
-                    protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageY")
-                })?,
-            );
-            params["clip"] = clip_params(page_origin, transform, frame, scale);
-        }
-        let requested_clip = params.get("clip").cloned();
+        // An unclipped bitmap also holds the page's scrollbars, which the CSS
+        // viewport leaves out, and every point in it maps too far to the left.
+        // So the clip always names exactly that viewport or the requested part.
+        let page_origin = (
+            viewport["pageX"].as_f64().ok_or_else(|| {
+                protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageX")
+            })?,
+            viewport["pageY"].as_f64().ok_or_else(|| {
+                protocol_field_error("Page.getLayoutMetrics", "cssVisualViewport.pageY")
+            })?,
+        );
+        params["clip"] = clip_params(page_origin, transform, frame, scale);
+        let requested_clip = params["clip"].clone();
         let capture = context
             .cdp(
                 tab,
@@ -133,10 +132,10 @@ pub(super) async fn capture(
         // Chrome normally returns image data without a CSS rectangle; the bitmap
         // alone cannot prove its offset. If a rectangle is supplied it must
         // describe the requested clip, independent of the image's resolution.
-        if let (Some(requested), Some(actual)) = (&requested_clip, capture.results[2].get("clip")) {
+        if let Some(actual) = capture.results[2].get("clip") {
             if ["x", "y", "width", "height"]
                 .into_iter()
-                .any(|key| requested[key].as_f64() != actual[key].as_f64())
+                .any(|key| requested_clip[key].as_f64() != actual[key].as_f64())
             {
                 return Err(refusal("screenshot_not_ready"));
             }
