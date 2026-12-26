@@ -196,11 +196,9 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
     }
 }
 
-/// The remedy for a text that holds too many characters that no key of the
-/// field's keyboard layout makes.
 #[cfg(windows)]
-const OTHER_KEYBOARD_REMEDY: &str =
-    "This text has many characters that this keyboard layout doesn't have. Use write_text.";
+const BATCHED_TEXT_REMEDY: &str =
+    "Part of this text was sent in a way that can go wrong on a very slow computer. Check it with read_state.";
 
 /// What a reply says of a text that was sent to the end, but of which not all
 /// was seen in the app. `parts` are the pieces it was sent in.
@@ -298,9 +296,6 @@ fn apply_windows_input_result(
             "secure_field_focused" => Some(FocusRefusal::Secure.reply()),
             "focus_unreadable" => Some(FocusRefusal::Unreadable.reply()),
             SHORTCUT_LEAVES_APP => Some(system_chord_refusal()),
-            // A control character is refused before the driver is asked, so here
-            // it is always the keyboard layout.
-            "character_not_typable" => Some(json!({ "remedy": OTHER_KEYBOARD_REMEDY })),
             _ => None,
         };
         let nothing_sent =
@@ -336,7 +331,11 @@ fn apply_windows_input_result(
         }
         return false;
     };
-    if reply["outcome"] == "delivery_unconfirmed"
+    if progress.batched && reply["outcome"] == "completed" {
+        reply["outcome"] = json!("delivery_unconfirmed");
+        reply["effect_status"] = json!("effect_indeterminate");
+    } else if reply["outcome"] == "delivery_unconfirmed"
+        && !progress.batched
         && progress.confirmed != 0
         && progress.unverified == 0
         && progress.uncertain.is_none()
@@ -352,6 +351,9 @@ fn apply_windows_input_result(
             progress.confirmed, progress.unverified
         )
     };
+    if progress.batched {
+        summary = format!("{BATCHED_TEXT_REMEDY} {summary}");
+    }
     if let Some(piece) = progress.uncertain {
         summary.push_str(&format!(
             " Piece {piece} may have been partly delivered; do not replay it."
@@ -626,20 +628,30 @@ mod windows_result_tests {
     }
 
     #[test]
-    fn windows_text_for_another_keyboard_names_write_text_as_the_way_out() {
-        for chunks in [0, 1] {
-            let reply = driver_refusal("character_not_typable", chunks, 0);
-            assert_eq!(reply["reason"], "character_not_typable", "{reply}");
-            assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
-            assert!(reply.get("unreadable").is_none(), "{reply}");
-            let remedy = reply["remedy"].as_str().unwrap();
-            assert!(remedy.ends_with(OTHER_KEYBOARD_REMEDY), "{remedy}");
+    fn windows_batched_packets_tell_the_reader_to_check_the_text() {
+        let progress = WindowsInputProgress {
+            batched: true,
+            confirmed: 1,
+            unverified: 2,
+            ..Default::default()
+        };
+        for observed in ["effect_observed", "effect_indeterminate"] {
+            let mut reply =
+                super::super::synthetic_success_reply("global_none", true, observed, None);
+            assert!(apply_windows_input_result(
+                &mut reply,
+                false,
+                Some(progress),
+                None
+            ));
+            assert_eq!(reply["outcome"], "delivery_unconfirmed");
+            assert_eq!(reply["effect_status"], "effect_indeterminate");
+            assert!(reply["remedy"]
+                .as_str()
+                .unwrap()
+                .contains(BATCHED_TEXT_REMEDY));
             validate_capability_result("computer.type", &reply).unwrap();
         }
-        // The keyboard changed after a part of the text was sent.
-        let sent = driver_refusal("character_not_typable", 1, 2);
-        let remedy = sent["remedy"].as_str().unwrap();
-        assert!(remedy.contains(INPUT_MAY_HAVE_REACHED), "{remedy}");
     }
 
     #[test]
