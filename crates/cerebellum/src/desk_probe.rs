@@ -176,6 +176,7 @@ impl DeskProbeCalls {
             let terminal = TerminalArbiter::current().expect("desk route has a terminal");
             if let Some(late_restore) = late_restore {
                 terminal.observe_late_watch(Box::new(move |result| {
+                    let Some(result) = result else { return };
                     let _ = late_restore.try_send(json!({
                         "restore": format!("{:?}", result.restore),
                         "activation_latency_ms": result.first_landing_ms,

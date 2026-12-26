@@ -1245,6 +1245,12 @@ fn native_read_and_dispatch_require_the_observer_and_consume_hooks_once() {
     assert!(driver.accept_fronted_dispatch_hooks(Box::new(Hooks::default())));
     let report = driver
         .dispatch_fronted(
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+            )
+            .unwrap(),
             FrontedDispatchRequest {
                 synthetic: SyntheticDispatchRequest {
                     target,

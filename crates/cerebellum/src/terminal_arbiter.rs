@@ -1608,7 +1608,7 @@ pub(crate) use late_fronting::{
 };
 
 #[cfg(any(test, all(windows, feature = "desk-probe")))]
-type LateWatchObserver = Box<dyn FnOnce(crate::computer::dispatch::LateWatchEnd) + Send>;
+type LateWatchObserver = Box<dyn FnOnce(Option<crate::computer::dispatch::LateWatchEnd>) + Send>;
 
 /// One decision shared by the route task and its workers. A worker retains this
 /// handle when detached, but cannot change a terminal that has already won.
@@ -1808,7 +1808,7 @@ impl TerminalArbiter {
     ) -> tokio::sync::oneshot::Receiver<crate::computer::dispatch::LateWatchEnd> {
         let (completed, result) = tokio::sync::oneshot::channel();
         self.observe_late_watch(Box::new(move |observed| {
-            let _ = completed.send(observed);
+            let _ = completed.send(observed.expect("this test observes a bracket watch"));
         }));
         result
     }

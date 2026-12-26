@@ -1,7 +1,10 @@
 //! Journal-only work that must not keep the runtime alive during shutdown.
 
-use super::*;
-use cerebellum_computer::audit::{AuditReply, AuditToken, ComputerAuditError, SharedAudit};
+#[cfg(test)]
+use super::{Arc, JournalStorage, Redactor, SeverityTaxonomy};
+use cerebellum_computer::audit::{AuditReply, ComputerAuditError};
+#[cfg(test)]
+use cerebellum_computer::audit::{AuditToken, SharedAudit};
 
 pub(super) async fn wait<X>(
     deadline: std::time::Instant,
@@ -16,6 +19,7 @@ pub(super) async fn wait<X>(
     Ok(value)
 }
 
+#[cfg(test)]
 pub(super) fn token<R, T, S>(
     audit: SharedAudit<R, T, S>,
     gate: Arc<dyn cerebellum_computer::dispatch::MutationGate>,
@@ -27,28 +31,4 @@ where
     S: JournalStorage + Send + 'static,
 {
     AuditToken::with_deadline(audit, gate, deadline)
-}
-
-pub(super) async fn reserve_actuation<R, T, S>(
-    mut token: AuditToken<R, T, S>,
-    identity: JournalIdentity,
-    request: DispatchRequest,
-    work: quarantine::CallWork,
-) -> Option<(AuditToken<R, T, S>, DispatchRequest)>
-where
-    R: Redactor + Send + 'static,
-    T: SeverityTaxonomy + Send + 'static,
-    S: JournalStorage + Send + 'static,
-{
-    if request.row.action_kind != cerebellum_computer::platform::ActionKind::Observe {
-        let descriptor = cerebellum_computer::dispatch::actuation_descriptor(&request).ok()?;
-        let claim = wait(
-            work.dispatch_deadline(),
-            token.request_reserve_ahead(identity, descriptor.clone()),
-        )
-        .await
-        .ok()?;
-        token.accept_reserved_ahead(claim, descriptor);
-    }
-    Some((token, request))
 }

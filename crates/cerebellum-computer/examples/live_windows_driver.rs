@@ -93,10 +93,18 @@ fn main() {
     };
     println!("resolved: {resolved:?}");
 
-    match driver.dispatch_semantic(SemanticDispatchRequest {
-        element: resolved,
-        action: SEMANTIC_PRESS_ACTION.to_owned(),
-    }) {
+    match driver.dispatch_semantic(
+        cerebellum_computer::dispatch::may_act(
+            &cerebellum_computer::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+        )
+        .unwrap(),
+        SemanticDispatchRequest {
+            element: resolved,
+            action: SEMANTIC_PRESS_ACTION.to_owned(),
+        },
+    ) {
         Ok(result) => println!("dispatch_semantic: {result:?}"),
         Err(error) => {
             println!("dispatch_semantic refused: {error}");

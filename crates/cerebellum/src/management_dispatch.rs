@@ -1215,9 +1215,32 @@ async fn import_browser_login(
     corr: u64,
     origin: &str,
 ) -> Value {
+    browser::activity::record(
+        &planes.activity,
+        &facts.identity,
+        facts.flow_id.as_deref(),
+        "browser.import_login",
+        None,
+        async {
+            browser::activity::at(origin);
+            import_browser_login_inner(planes, facts, writer, channel, epoch, corr, origin).await
+        },
+    )
+    .await
+}
+
+async fn import_browser_login_inner(
+    planes: &Planes,
+    facts: &AcceptedBindFacts,
+    writer: &mpsc::Sender<Frame>,
+    channel: u16,
+    epoch: u32,
+    corr: u64,
+    origin: &str,
+) -> Value {
     let durable = facts.identity.profile_disposition == ProfileDisposition::Durable;
     if let Err(result) = login_import::profile_precondition(origin, durable) {
-        return journal_login_import_result(planes, &facts.identity, *result).await;
+        return login_import_reply(planes, &facts.identity, *result).await;
     }
     if !computer_grants::admits_consent(facts) {
         if facts.flow_id.is_some() {
@@ -1229,7 +1252,7 @@ async fn import_browser_login(
             "consent_unavailable",
             why.remedy().unwrap(),
         );
-        let mut reply = journal_login_import_result(planes, &facts.identity, result).await;
+        let mut reply = login_import_reply(planes, &facts.identity, result).await;
         reply["detail"] = json!({"reason":why.reason(),"remedy":why.remedy()});
         return reply;
     }
@@ -1244,7 +1267,7 @@ async fn import_browser_login(
                 "profile_not_durable",
                 "launch the durable profile once so the profile registry can mint it",
             );
-            return journal_login_import_result(planes, &facts.identity, result).await;
+            return login_import_reply(planes, &facts.identity, result).await;
         }
         Err(_) => {
             let result = login_import::ImportResult::refusal(
@@ -1252,7 +1275,7 @@ async fn import_browser_login(
                 "profile_not_durable",
                 "restore access to the durable browser profile registry, then retry",
             );
-            return journal_login_import_result(planes, &facts.identity, result).await;
+            return login_import_reply(planes, &facts.identity, result).await;
         }
     };
     planes
@@ -1269,7 +1292,7 @@ async fn import_browser_login(
             "launch_binary_unsupported",
             "configure a supported Chromium-family browser executable",
         );
-        return journal_login_import_result(planes, &facts.identity, result).await;
+        return login_import_reply(planes, &facts.identity, result).await;
     };
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         let result = login_import::ImportResult::refusal(
@@ -1277,7 +1300,7 @@ async fn import_browser_login(
             "launch_binary_unsupported",
             "run the module with a readable user home directory",
         );
-        return journal_login_import_result(planes, &facts.identity, result).await;
+        return login_import_reply(planes, &facts.identity, result).await;
     };
     let plan = match login_import::prepare_import(
         origin,
@@ -1288,7 +1311,7 @@ async fn import_browser_login(
     ) {
         login_import::PreparedImport::Ready(plan) => plan,
         login_import::PreparedImport::Refused(result) => {
-            return journal_login_import_result(planes, &facts.identity, result).await
+            return login_import_reply(planes, &facts.identity, result).await
         }
     };
 
@@ -1354,8 +1377,7 @@ pub(super) async fn complete_login_import(
             Some(answer.ending)
         }
         computer_grants::LoginConsent::Pending { ask_id } => {
-            return journal_login_import_result(planes, &facts.identity, plan.pending(ask_id))
-                .await;
+            return login_import_reply(planes, &facts.identity, plan.pending(ask_id)).await;
         }
     };
 
@@ -1390,7 +1412,7 @@ pub(super) async fn complete_login_import(
         );
         if status.get("outcome").and_then(Value::as_str) == Some("ready") {
             let Some(config) = planes.browser_config.as_ref() else {
-                return journal_login_import_result(
+                return login_import_reply(
                     planes,
                     &facts.identity,
                     plan.refusal("session_open", "close"),
@@ -1408,7 +1430,7 @@ pub(super) async fn complete_login_import(
                     }
                 }
                 _ => {
-                    return journal_login_import_result(
+                    return login_import_reply(
                         planes,
                         &facts.identity,
                         plan.refusal("session_open", "close"),
@@ -1432,13 +1454,15 @@ pub(super) async fn complete_login_import(
         }
     }
     let result = match &answer {
-        Some(answer) if !fonso_ended => plan.conclude(answer),
+        Some(answer) if !fonso_ended => plan
+            .with_effect(browser::activity::EffectContext::capture(&facts.identity))
+            .conclude(answer),
         // A caller stop authorizes no transfer and is not a person's denial, and
         // neither is the end of the Fonso.
         _ => plan.cancelled(),
     };
     execution_result = result.to_value();
-    let mut reply = journal_login_import_result(planes, &facts.identity, result).await;
+    let mut reply = login_import_reply(planes, &facts.identity, result).await;
     if let Some(url) = reopen {
         // Even a failed copy must not leave a session we closed unnecessarily down.
         let launched =
@@ -1491,7 +1515,7 @@ pub(super) async fn complete_login_import(
     reply
 }
 
-pub(super) async fn journal_login_import_result(
+pub(super) async fn login_import_reply(
     planes: &Planes,
     identity: &RouteIdentity,
     result: login_import::ImportResult,
@@ -1505,24 +1529,31 @@ pub(super) async fn journal_login_import_result(
     {
         return json!({"outcome":"internal_failure","reason":"signed_in_domains_unavailable"});
     }
-    if planes
-        .browser
-        .journal_login_import(
-            identity,
-            &result.origin,
-            &result.outcome,
-            result.browser.as_deref(),
-            result.rows,
-        )
-        .await
-        .is_err()
-    {
-        return json!({"outcome":"internal_failure","reason":"journal_unavailable"});
-    }
+    browser::activity::at(&result.origin);
     result.to_value()
 }
 
 pub(super) async fn present_browser_handoff(
+    planes: &Planes,
+    identity: &RouteIdentity,
+    origin: &str,
+    held: Option<(String, String, journal::call_records::ScopeIdentity)>,
+) -> Value {
+    browser::activity::record(
+        &planes.activity,
+        identity,
+        None,
+        "browser.present",
+        None,
+        async {
+            browser::activity::at(origin);
+            present_browser_handoff_inner(planes, identity, origin, held).await
+        },
+    )
+    .await
+}
+
+async fn present_browser_handoff_inner(
     planes: &Planes,
     identity: &RouteIdentity,
     origin: &str,
@@ -1594,16 +1625,6 @@ pub(super) async fn present_browser_handoff(
             })
         }
     };
-
-    if planes
-        .browser
-        .journal_handoff_opened(identity, origin)
-        .await
-        .is_err()
-    {
-        undo_present_browser_handoff(planes, identity, deadline).await;
-        return json!({"outcome":"internal_failure"});
-    }
 
     if let Some((principal, key, scope)) = held.clone() {
         let calls = Arc::clone(&planes.calls);
@@ -1684,14 +1705,35 @@ pub(super) fn handoff_ending(
 }
 
 pub(super) async fn resume_browser_handoff(planes: &Planes, identity: &RouteIdentity) -> Value {
+    browser::activity::record(
+        &planes.activity,
+        identity,
+        None,
+        "browser.resume",
+        None,
+        resume_browser_handoff_inner(planes, identity),
+    )
+    .await
+}
+
+async fn resume_browser_handoff_inner(planes: &Planes, identity: &RouteIdentity) -> Value {
     let calls = Arc::clone(&planes.calls);
     let sessions = planes.sessions.clone();
     let clock = Arc::clone(&planes.lease_clock);
     let conversation = identity.conversation_key.clone();
     let deadline = browser_session::handoff_close_deadline();
+    let effect = browser::activity::EffectContext::capture(identity);
     let resumed = on_call_blocking_pool(move || {
-        let prepared = sessions.prepare_resume(&conversation, clock.as_ref(), deadline)?;
-        calls.resume_handoff(&conversation, wall_clock_ms(), || prepared.consume())
+        if let Some(handoff) = sessions.human_in_control(&conversation, clock.as_ref()) {
+            browser::activity::at(&handoff.origin);
+        }
+        let admission = effect
+            .admit()
+            .map_err(|_| browser_session::ResumeRefusal::NoHandoff)?;
+        effect.perform(admission, || {
+            let prepared = sessions.prepare_resume(&conversation, clock.as_ref(), deadline)?;
+            calls.resume_handoff(&conversation, wall_clock_ms(), || prepared.consume())
+        })
     })
     .await;
     let close = match resumed {
@@ -1701,12 +1743,7 @@ pub(super) async fn resume_browser_handoff(planes: &Planes, identity: &RouteIden
         }
         Err(_) => return json!({"outcome":"internal_failure"}),
     };
-    if close.should_journal {
-        let _ = planes
-            .browser
-            .journal_handoff_closed(identity, &close)
-            .await;
-    }
+    browser::activity::at(&close.origin);
     json!({
         "outcome":"resumed",
         "handoff":close.outcome.as_str(),

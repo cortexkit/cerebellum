@@ -1634,9 +1634,6 @@ impl BrowserPlane {
             }
             checkpoint
         };
-        // Commit before the value-bearing dispatch. The earlier precheck only
-        // reads the page and cannot insert a credential.
-        identity.witness.mark_committed();
         let route = identity.conversation_key.clone();
         let expected = document.clone();
         let cleared = filled.clone();

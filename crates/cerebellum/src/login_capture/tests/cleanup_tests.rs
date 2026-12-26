@@ -1164,23 +1164,18 @@ async fn a_creating_capture_disposes_only_on_close_or_absence_proof() {
         match case {
             "closed" => {
                 assert_eq!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
-                assert_eq!(outcome.journal.deletion_succeeded, Some(true));
+
                 assert_eq!(tree.entries(), Vec::<PathBuf>::new(), "{case}");
             }
             "never_started" => {
                 assert_eq!(outcome.reply["outcome"], "capture_launch_failed");
                 assert_eq!(outcome.reply["stage"], "executable");
-                assert_eq!(outcome.journal.deletion_succeeded, Some(true));
+
                 assert_eq!(tree.entries(), Vec::<PathBuf>::new(), "{case}");
             }
             _ => {
                 assert_ne!(outcome.reply["outcome"], "captured", "{}", outcome.reply);
-                assert_eq!(
-                    outcome.journal.deletion_succeeded,
-                    Some(false),
-                    "{case}: {}",
-                    outcome.reply
-                );
+
                 assert_eq!(fixture.vault.calls(), 0, "{case}");
                 let entries = tree.entries();
                 assert_eq!(entries.len(), 1, "{case}");

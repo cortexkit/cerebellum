@@ -48,21 +48,13 @@ async fn a_press_answered_with_an_error_is_never_repeated() {
     assert_eq!(reply["detail"]["method"], "Input.dispatchMouseEvent");
 
     // The log of actions says the same.
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    let logged = journal
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .map(|row| row["detail"].clone())
-        .rfind(|detail| {
-            detail["action"] == "click"
-                && !matches!(
-                    detail["outcome"].as_str(),
-                    Some("dispatch_committed" | "read_committed")
-                )
-        })
-        .unwrap();
-    assert_eq!(logged["outcome"], "outcome_unknown", "{logged}");
-    assert_eq!(logged["input_dispatched"], true, "{logged}");
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(
+        log.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .any(|row| row["do"] == "end" && row["how"] == "outcome_unknown"),
+        "{log}"
+    );
 
     // The same call again, after its reply was lost, presses nothing.
     let presses = sent(&fixture, "Input.dispatchMouseEvent");

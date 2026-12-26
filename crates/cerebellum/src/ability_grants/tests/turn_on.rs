@@ -83,6 +83,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
     let service = ScriptedCingulate::new().accept_execution_reports();
     service.report_features(Some(CingulateFeatures {
         card_picks: true,
+        card_pick_layers: false,
         card_presence: true,
         no_expiry: true,
         answer_uptime: false,
@@ -404,21 +405,22 @@ async fn failed_allow_uses_a_grant_written_while_the_card_was_open() {
 async fn invalid_allow_reasons_and_decline_leave_no_row() {
     let package = package();
     let original = AbilityVersion::from_package(&package);
-    let ids: Vec<_> = (0..65).map(|id| id.to_string()).collect();
+    let ids: Vec<_> = (0..500).map(|id| id.to_string()).collect();
     let offered = offer(
         &package,
         &ids.iter().map(String::as_str).collect::<Vec<_>>(),
     )
     .await;
-    let all = offered.card_picks.sections[0]
+    let mut all = offered.card_picks.sections[0]
         .options
         .iter()
-        .map(|option| &option.id)
+        .map(|option| option.id.as_str())
         .collect::<Vec<_>>();
+    all.push("not-in-the-offer");
     for (case, expected) in [
         ("empty", Some("no_picks")),
         ("unknown", Some("not_offered")),
-        ("too_many", Some("too_many_picks")),
+        ("over_card_cap", Some("not_offered")),
         ("presence", Some("not_offered")),
         ("digest", Some("not_offered")),
         ("disappeared", Some("not_offered")),
@@ -441,7 +443,7 @@ async fn invalid_allow_reasons_and_decline_leave_no_row() {
         match case {
             "empty" => record["selections"] = json!({"calendar": []}),
             "unknown" => record["selections"] = json!({"calendar": ["not-in-the-offer"]}),
-            "too_many" => record["selections"] = json!({"calendar": all}),
+            "over_card_cap" => record["selections"] = json!({"calendar": all}),
             "presence" => {
                 record.as_object_mut().unwrap().remove("presence");
             }

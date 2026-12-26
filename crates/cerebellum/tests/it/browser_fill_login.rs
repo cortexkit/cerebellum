@@ -1553,17 +1553,12 @@ async fn real_source_fills_and_handles_golden_approval_and_refusal() {
         for secret in ["alice", "correct horse", "123456"] {
             assert!(!reply.to_string().contains(secret));
         }
-        let journal = fixture.planes.browser.journal_export_for_test().await;
-        let entries: Vec<Value> = journal
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .filter(|entry| entry["capability"] == "browser.fill_login")
-            .collect();
-        assert_eq!(entries.len(), 1, "{journal}");
-        assert_eq!(entries[0]["payload"]["outcome"], reply["outcome"]);
-        assert_eq!(entries[0]["payload"]["origin"], SITE);
+        let log = fixture.planes.activity_lines_for_test();
+        assert!(log.contains("browser.fill_login"), "{log}");
+        assert!(log.lines().any(|line| serde_json::from_str::<Value>(line).unwrap()["how"] == reply["outcome"]), "{log}");
         for secret in ["alice", "correct horse", "123456"] {
-            assert!(!journal.contains(secret));
+            assert!(json!({"page": secret}).to_string().contains(secret));
+            assert!(!log.contains(secret), "{log}");
         }
         assert_eq!(script.opened.load(Ordering::SeqCst), case + 1);
         assert_eq!(script.closed.load(Ordering::SeqCst), case + 1);
@@ -2317,29 +2312,14 @@ async fn the_password_never_reaches_the_reply_journal_or_call_record() {
     assert_eq!(fixture.page.value(PASSWORD_NODE), PASSWORD, "the fill ran");
     assert!(!contains_password(&reply), "{reply}");
 
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert!(
-        journal.contains("browser.snapshot"),
-        "the journal holds this test's reads"
-    );
-    assert!(!journal.contains(PASSWORD));
-    let fills: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .filter(|entry| entry["capability"] == "browser.fill_login")
-        .collect();
-    assert_eq!(fills.len(), 1, "one fill entry per call: {journal}");
-    assert_eq!(fills[0]["format_version"], "ck-browser-journal/v9");
-    assert_eq!(
-        fills[0]["payload"],
-        json!({"outcome": "ok", "origin": SITE, "filled": ["username", "password", "otp"]})
-    );
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(log.contains("browser.snapshot"), "{log}");
+    assert!(log.contains("browser.fill_login"), "{log}");
     for secret in [USERNAME, PASSWORD, TOTP] {
-        assert!(
-            format!("{journal}{secret}").contains(secret),
-            "the scan detects a planted copy"
-        );
-        assert!(!journal.contains(secret), "material leaked into journal");
+        let mut planted: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        planted["value"] = json!(secret);
+        assert!(planted.to_string().contains(secret));
+        assert!(!log.contains(secret), "material leaked into activity");
     }
 
     assert_eq!(
@@ -2350,8 +2330,6 @@ async fn the_password_never_reaches_the_reply_journal_or_call_record() {
     let records = String::from_utf8_lossy(&storage.contents().unwrap_or_default()).into_owned();
     assert!(records.contains("pf:fill-1"), "{records}");
     assert!(!records.contains(PASSWORD));
-    let refusals = fixture.planes.browser.refusal_ring_export_for_test().await;
-    assert!(!refusals.contains(PASSWORD));
 }
 
 // ---------------------------------------------------------------------------

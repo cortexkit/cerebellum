@@ -128,6 +128,7 @@ impl ScriptedCingulate {
             no_expiry: false,
             secret_use_approval: true,
             card_picks: false,
+            card_pick_layers: false,
             card_presence: false,
             transient_preview_once: false,
             option_presence: false,
@@ -242,7 +243,15 @@ impl CingulateRoute for ScriptedRoute {
     ) -> BoxFuture<'a, Result<Value, CallError>> {
         Box::pin(async move {
             if let Some(picks) = params.get("card_picks") {
-                if let Err(reason) = card_picks::decode(picks) {
+                let result = if self
+                    .features()
+                    .is_some_and(|features| features.card_pick_layers)
+                {
+                    card_picks::decode_with_layers(picks, true)
+                } else {
+                    card_picks::decode(picks)
+                };
+                if let Err(reason) = result {
                     panic!("Approvals would refuse this card: {reason}");
                 }
             }

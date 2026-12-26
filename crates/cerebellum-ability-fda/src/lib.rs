@@ -6,6 +6,7 @@
 #[cfg(feature = "desk-probe")]
 mod desk;
 mod mail_accounts;
+mod mail_scope;
 pub mod manifest;
 mod people;
 
@@ -394,20 +395,8 @@ impl Store for FdaStore {
         if token != Token::Mail {
             return Err(FAILED);
         }
-        let ids = self.read(token, deadline, |_, reader| mailboxes(reader, None))?;
-        Ok(mail_accounts::labels(self.mail_home(), ids, deadline)?
-            .into_iter()
-            .map(|row| {
-                let detail = row.account.disambiguating_address().map(str::to_owned);
-                ScopeChoice {
-                    id: row.id,
-                    label: row.title,
-                    account: Some(row.account.name),
-                    kind: None,
-                    detail,
-                }
-            })
-            .collect())
+        let ids = self.read(token, deadline, |_, reader| mailboxes(reader))?;
+        mail_accounts::choices(self.mail_home(), ids, deadline)
     }
 
     fn call(
@@ -434,13 +423,16 @@ impl Store for FdaStore {
         }
         if (token, op) == (Token::Mail, "mailboxes.list") {
             let ids = self.read(token, deadline, |_, reader| {
-                scope
-                    .ids()
-                    .iter()
-                    .map(|id| only_bound(mailboxes(reader, Some(id))?))
-                    .collect::<Result<_>>()
+                mail_scope::readable_mailboxes(reader, &scope)
             })?;
-            return container_page(self.mail_home(), ids, deadline, op, &args, &scope);
+            return container_page(
+                self.mail_home(),
+                ids.into_iter().collect(),
+                deadline,
+                op,
+                &args,
+                &scope,
+            );
         }
         self.read(token, deadline, |root, reader| match (token, op) {
             (Token::Mail, "messages.list") => message_page(reader, &args, &scope, None),
@@ -610,17 +602,17 @@ fn participants(reader: &SqliteReader) -> Result<Vec<Participant>> {
     Ok(participants)
 }
 
-fn mailboxes(reader: &SqliteReader, id: Option<&str>) -> Result<Vec<String>> {
+fn mailboxes(reader: &SqliteReader) -> Result<Vec<String>> {
     let mut ids = Vec::new();
-    let mut visit = |row: &cerebellum_macos::ability_store::SqliteRow<'_>| {
-        ids.push(bounded_id(row, 0)?);
-        Ok(())
-    };
-    match id {
-        Some(id) => reader.query(manifest::MAILBOX_BY_URL, [id], &mut visit),
-        None => reader.query(manifest::MAILBOX_CHOICES, [], &mut visit),
+    reader
+        .query(manifest::MAILBOX_CHOICES, [row_limit()], |row| {
+            ids.push(bounded_id(row, 0)?);
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    if ids.len() > MAX_LISTED_ROWS {
+        return Err(FAILED);
     }
-    .map_err(sql_error)?;
     Ok(ids)
 }
 
@@ -783,36 +775,6 @@ fn container_page(
     serde_json::to_value(page).map_err(|_| FAILED)
 }
 
-fn only_bound<T>(mut rows: Vec<T>) -> Result<T> {
-    match rows.len() {
-        0 => Err(ErrorCode::AbilityScopeStale),
-        1 => rows.pop().ok_or(FAILED),
-        _ => Err(FAILED),
-    }
-}
-
-fn check_bound(reader: &SqliteReader, scope: &BoundScope) -> Result<()> {
-    let sql = match scope.token() {
-        Token::Mail => manifest::MAILBOX_BY_URL,
-        _ => return Err(FAILED),
-    };
-    for id in scope.ids() {
-        let mut count = 0;
-        reader
-            .query(sql, [id], |_| {
-                count += 1;
-                Ok(())
-            })
-            .map_err(sql_error)?;
-        match count {
-            0 => return Err(ErrorCode::AbilityScopeStale),
-            1 => (),
-            _ => return Err(FAILED),
-        }
-    }
-    Ok(())
-}
-
 /// One page of a chat's or mailbox's messages. A Messages chat has already
 /// been checked against the picks.
 fn message_page(
@@ -828,8 +790,8 @@ fn message_page(
         .as_str()
         .ok_or(FAILED)?;
     if covering.is_none() {
-        check_bound(reader, scope)?;
-        if !scope.contains(id) {
+        let readable = mail_scope::readable_mailboxes(reader, scope)?;
+        if !readable.contains(id) {
             return Err(FAILED);
         }
     }
@@ -1077,27 +1039,35 @@ fn mail_get(
     args: &ValidatedArgs,
     scope: &BoundScope,
 ) -> Result<Value> {
-    check_bound(reader, scope)?;
+    let readable = mail_scope::readable_mailboxes(reader, scope)?;
     let id = args.as_json()["id"].as_str().ok_or(FAILED)?;
     let rowid: i64 = id.parse().map_err(|_| NOT_FOUND)?;
     if rowid.to_string() != id {
         return Err(NOT_FOUND);
     }
+    let mut mailbox = None;
+    reader
+        .query(manifest::MAILBOX_OF_MESSAGE, [rowid], |row| {
+            mailbox = Some(bounded_id(row, 0)?);
+            Ok(())
+        })
+        .map_err(sql_error)?;
+    let mailbox = mailbox
+        .filter(|id| readable.contains(id))
+        .ok_or(NOT_FOUND)?;
     let mut rows = Vec::new();
-    for mailbox in scope.ids() {
-        reader
-            .query(manifest::MAIL_BY_ID_IN_MAILBOX, (mailbox, rowid), |row| {
-                rows.push(mail_summary(reader, row)?);
-                Ok(())
-            })
-            .map_err(sql_error)?;
-    }
+    reader
+        .query(manifest::MAIL_BY_ID_IN_MAILBOX, (&mailbox, rowid), |row| {
+            rows.push(mail_summary(reader, row)?);
+            Ok(())
+        })
+        .map_err(sql_error)?;
     let (rowid, summary) = match rows.len() {
         0 => return Err(NOT_FOUND),
         1 => rows.pop().ok_or(FAILED)?,
         _ => return Err(FAILED),
     };
-    if !scope.contains(&summary.mailbox) {
+    if !readable.contains(&summary.mailbox) {
         return Err(NOT_FOUND);
     }
     let (body, body_state, mut truncated) = mail_body(root, &summary.mailbox, rowid);
@@ -1266,6 +1236,7 @@ fn load_mail_body(
 #[cfg(test)]
 mod tests {
     mod mail_account_tests;
+    mod mail_scope_tests;
 
     use super::*;
     use cerebellum_ability::helper_server::{Server, SystemClock, UnixTransport};
@@ -1756,7 +1727,7 @@ mod tests {
         let first = helper.request(request.clone());
         assert_eq!(
             first["value"]["choices"],
-            json!([{"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"}])
+            json!([{"id":"account:a","label":"Another account 1"}])
         );
         let cursor = first["value"]["next_cursor"].as_str().unwrap();
         db.execute_batch("ALTER TABLE recipients DROP COLUMN position")
@@ -1944,6 +1915,9 @@ mod tests {
         assert_eq!(
             helper.request(json!({"method":"choices","token":Token::Mail,"key":"mailbox"})),
             json!({"type":"result","value":{"choices":[
+                {"id":"account:a","label":"Another account 1"},
+                {"id":"account:b","label":"Another account 2"},
+                {"id":"account:local","label":"On My Mac"},
                 {"id":"imap://a/INBOX","label":"INBOX","account":"Another account 1"},
                 {"id":"imap://b/INBOX","label":"INBOX","account":"Another account 2"},
                 {"id":"local:///Saved%20Mail/%E2%9C%93","label":"Saved Mail/✓","account":"On My Mac"}

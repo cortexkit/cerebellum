@@ -33,6 +33,12 @@ fn wrong_action_token_stops_before_any_windows_placement_or_posts() {
     let mut driver = WindowsPlatformDriver::default();
     assert_eq!(
         driver.dispatch_global(
+            crate::dispatch::may_act(
+                &crate::dispatch::OpenGate,
+                || true,
+                &cerebellum_core::dispatch_witness::DispatchWitness::armed()
+            )
+            .unwrap(),
             request(
                 SyntheticAction::move_pointer(point(START)),
                 TakeoverAction::Scroll
@@ -60,9 +66,16 @@ fn click_and_drag_are_withheld_before_desktop_or_observer_work() {
         ),
     ] {
         assert_eq!(
-            WindowsPlatformDriver::default().dispatch_global(request(action, scope), &|| panic!(
-                "a withheld gesture must not reach the post path"
-            )),
+            WindowsPlatformDriver::default().dispatch_global(
+                crate::dispatch::may_act(
+                    &crate::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed()
+                )
+                .unwrap(),
+                request(action, scope),
+                &|| panic!("a withheld gesture must not reach the post path")
+            ),
             Err(DriverError::StartupRefused(
                 "Windows button recovery measurement is not recorded"
             ))

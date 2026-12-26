@@ -184,6 +184,7 @@ impl PlatformDriver for PointerDriver {
 
     fn dispatch_semantic(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SemanticDispatchRequest,
     ) -> Result<DispatchResult, DriverError> {
         Err(DriverError::Unsupported(
@@ -193,6 +194,7 @@ impl PlatformDriver for PointerDriver {
 
     fn dispatch_per_pid(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         _request: SyntheticDispatchRequest,
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {
@@ -207,6 +209,7 @@ impl PlatformDriver for PointerDriver {
     /// sequence stops.
     fn dispatch_global(
         &mut self,
+        _leave: cerebellum_computer::dispatch::MayAct,
         request: GlobalDispatchRequest,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<DispatchResult, DriverError> {

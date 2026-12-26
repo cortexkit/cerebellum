@@ -86,7 +86,7 @@ fn encode(t: u64, line: Line) -> Value {
             (row, details)
         }
     };
-    let fields = details.into_iter().flatten().map(|d| d.field());
+    let fields = (*details).into_iter().flatten().map(|d| d.field());
     let with: serde_json::Map<_, _> = fields.map(|(key, value)| (key.into(), value)).collect();
     if !with.is_empty() {
         record["with"] = Value::Object(with);

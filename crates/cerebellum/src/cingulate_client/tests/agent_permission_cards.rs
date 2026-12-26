@@ -93,6 +93,7 @@ fn exported() -> Vec<(String, FixtureCard)> {
                         no_expiry: false,
                         secret_use_approval: false,
                         card_picks: false,
+                        card_pick_layers: false,
                         card_presence: false,
                         transient_preview_once: false,
                         option_presence: false,

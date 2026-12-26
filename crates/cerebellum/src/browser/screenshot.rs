@@ -33,8 +33,6 @@ impl BrowserPlane {
             &origin,
             RefusedAddress::EmbeddedPage,
         );
-        self.record_snapshot_refusal(identity, &document.url, SnapshotRefusalReason::NoGrant)
-            .await?;
         Ok(BrowserError::EmbeddedLocalPage {
             attempted_origin: origin,
             required: Severity::new(crate::authorization::OBSERVE, false, false),
@@ -174,9 +172,7 @@ impl BrowserPlane {
         } else {
             None
         };
-        self.reserve_journal(identity, BrowserCapability::Screenshot, true)
-            .await?;
-        self.commit(identity, BrowserCapability::Screenshot).await?;
+        check_read_permission()?;
         {
             let mut state = self.state.lock().await;
             Self::op(
@@ -256,13 +252,7 @@ impl BrowserPlane {
             }
             other => map_navigation_drive_error(other),
         })?;
-        self.confirm_read_document(
-            identity,
-            BrowserCapability::Screenshot,
-            &source_document,
-            live_after,
-        )
-        .await?;
+        Self::confirm_read_document(&source_document, live_after)?;
         // The page can have embedded one since the first look, and removed it again.
         let frames_after = frames_after
             .transpose()
@@ -274,13 +264,6 @@ impl BrowserPlane {
             })
         {
             let error = self.refuse_local_page(identity, &source_document).await?;
-            self.finalize(
-                identity,
-                BrowserCapability::Screenshot,
-                Outcome::Denied,
-                error.detail().unwrap_or(Value::Null),
-            )
-            .await?;
             return Err(error);
         }
         let unheard = frames_after.is_some_and(|(_, _, unheard)| unheard);
@@ -346,19 +329,6 @@ impl BrowserPlane {
         if let Some(settled) = settled {
             state_text::action_report::mark_settlement(&mut result, settled);
         }
-        self.finalize(
-            identity,
-            BrowserCapability::Screenshot,
-            Outcome::Success,
-            json!({
-                "outcome": "ok",
-                "snapshot_id": result["snapshot_id"],
-                "bytes": bytes,
-                "image_width_px": result["image_width_px"],
-                "image_height_px": result["image_height_px"],
-            }),
-        )
-        .await?;
         Ok(result)
     }
 

@@ -1,0 +1,223 @@
+use super::{grant, *};
+use std::path::Path;
+
+const MAIL: &str = "@cortexkit/ability-mail";
+const WRITE: &str = "CEREBELLUM_WRITE_ABILITY_ACCESS_LAYERS_VECTORS";
+const ICLOUD: &str = "account:abc00001";
+const INBOX: &str = "imap://ABC00001/Inbox";
+const JUNK: &str = "imap://abc00001/Junk";
+const GOOGLE_INBOX: &str = "imap://abc00002/Inbox";
+
+fn choice(id: &str, name: &str, account: Option<&str>, detail: Option<&str>) -> ScopeChoice {
+    ScopeChoice {
+        id: id.into(),
+        label: name.into(),
+        account: account.map(str::to_owned),
+        kind: None,
+        detail: detail.map(str::to_owned),
+    }
+}
+
+fn listing() -> Vec<ScopeChoice> {
+    vec![
+        choice(ICLOUD, "iCloud", None, Some("ada@icloud.test")),
+        choice(INBOX, "Inbox", Some("iCloud"), None),
+        choice(JUNK, "Junk", Some("iCloud"), None),
+        choice("account:abc00002", "Google", None, Some("ada@gmail.test")),
+        choice(GOOGLE_INBOX, "Inbox", Some("Google"), None),
+        choice("account:local", "On My Mac", None, None),
+        choice("local:///Junk", "Junk", Some("On My Mac"), None),
+    ]
+}
+
+fn record(case: &str, phase: &str, bytes: &[u8]) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/ability-access-layers-v1");
+    let path = dir.join(format!("{case}.{phase}.json"));
+    let mut body = bytes.to_vec();
+    body.push(b'\n');
+    if std::env::var(WRITE).is_ok_and(|value| value == "1") {
+        fs::write(path, body).unwrap();
+    } else {
+        let expected =
+            fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            String::from_utf8(expected).unwrap(),
+            "{case}.{phase}"
+        );
+    }
+}
+
+async fn capture(f: &Fixture, case: &str, body: Value, summary: Option<&str>) -> Value {
+    let frame = request(body);
+    record(case, "request", &frame.body);
+    let (writer, mut outgoing) = mpsc::channel(8);
+    crate::handle_frame(frame, &writer, &f.planes)
+        .await
+        .unwrap();
+    if let Some(summary) = summary {
+        let corr = grant::confirmation(&mut outgoing, summary).await;
+        grant::allow(f, corr);
+    }
+    let reply = grant::recv(&mut outgoing).await;
+    assert_eq!(
+        (reply.header.ty, reply.header.corr),
+        (FrameType::Response, 7)
+    );
+    assert!(reply.body.len() < subc_protocol::MAX_FRAME_BODY_LEN as usize);
+    assert!(outgoing.try_recv().is_err());
+    record(case, "reply", &reply.body);
+    serde_json::from_slice(&reply.body).unwrap()
+}
+
+async fn choices(f: &Fixture, case: &str) -> Value {
+    capture(
+        f,
+        case,
+        json!({"method": CHOICES, "params":{"agent_id":AGENT, "ability":MAIL}}),
+        None,
+    )
+    .await["result"]
+        .clone()
+}
+
+fn option<'a>(offer: &'a Value, label: &str) -> &'a str {
+    offer["sections"][0]["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["label"] == label)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mail_layers_settings_grants_match_the_wire_samples() {
+    let f = Fixture::on(Platform::MacOs, listing());
+    let offer = choices(&f, "choices").await;
+    assert!(!offer.to_string().contains("abc0000"));
+    let icloud = option(&offer, "iCloud · all mailboxes except Junk, Spam and Trash");
+    let inbox = option(&offer, "iCloud · Inbox");
+    let junk = option(&offer, "iCloud · Junk");
+    let google = option(&offer, "Google · Inbox");
+    for (case, picked, summary, stored) in [
+        (
+            "grant-account",
+            vec![icloud],
+            Some("Turn on Mail for this Fonso: “iCloud (all mailboxes)”"),
+            vec![ICLOUD],
+        ),
+        (
+            "grant-account-and-junk",
+            vec![icloud, junk],
+            Some("Turn on Mail for this Fonso: “iCloud (all mailboxes)” and “Junk”"),
+            vec![ICLOUD, JUNK],
+        ),
+        (
+            "grant-one-box",
+            vec![google],
+            Some("Turn on Mail for this Fonso: “Google · Inbox”"),
+            vec![GOOGLE_INBOX],
+        ),
+        (
+            "grant-covered-box",
+            vec![inbox, icloud],
+            Some("Turn on Mail for this Fonso: “iCloud (all mailboxes)”"),
+            vec![ICLOUD],
+        ),
+        ("grant-unknown", vec![icloud, "s-unknown"], None, vec![]),
+    ] {
+        let f = Fixture::on(Platform::MacOs, listing());
+        let reply = capture(&f, case, json!({"method":GRANT,"params":{
+            "agent_id":AGENT, "ability":MAIL, "reach_digest":offer["reach_digest"], "picks":{"mailbox":picked}
+        }}), summary).await;
+        let row = f.store().snapshot(AGENT, MAIL).unwrap().row;
+        if stored.is_empty() {
+            assert!(row.is_none());
+            assert!(reply.to_string().contains("not_offered"));
+        } else {
+            assert_eq!(reply, json!({"result":{"state":"granted"}}));
+            assert_eq!(row.unwrap().picks.stores[Token::Mail.as_str()], stored);
+        }
+    }
+    f.set_earlier_macos_grant(Token::Mail, &[INBOX, GOOGLE_INBOX]);
+    let before = fs::read(f.journal().join(STORE_FILE)).unwrap();
+    let old = choices(&f, "choices-earlier-grant").await;
+    assert_eq!(old["picks"]["mailbox"], json!([google, inbox]));
+    assert_eq!(fs::read(f.journal().join(STORE_FILE)).unwrap(), before);
+}
+
+fn large_listing() -> Vec<ScopeChoice> {
+    std::iter::once(choice(ICLOUD, "iCloud", None, Some("ada@icloud.test")))
+        .chain((0..521).map(|i| {
+            choice(
+                &format!("imap://abc00001/Box {i:03}"),
+                &format!("Box {i:03}"),
+                Some("iCloud"),
+                None,
+            )
+        }))
+        .collect()
+}
+
+#[tokio::test]
+async fn mail_layers_settings_cuts_match_the_wire_samples() {
+    let f = Fixture::on(Platform::MacOs, large_listing());
+    f.set_earlier_macos_grant(Token::Mail, &["imap://abc00001/Box 520"]);
+    let cut = choices(&f, "choices-cut").await;
+    let section = &cut["sections"][0];
+    let options = section["options"].as_array().unwrap();
+    assert_eq!(
+        (options.len(), section["max"].as_u64().unwrap()),
+        (500, 500)
+    );
+    assert_eq!(options[0]["more"], 22);
+    assert_eq!(
+        cut["picks"]["mailbox"],
+        json!([option(&cut, "iCloud · Box 520")])
+    );
+
+    let many_accounts = (0..500)
+        .flat_map(|i| {
+            let name = format!("Account {i:03}");
+            [
+                choice(&format!("account:acc{i}"), &name, None, None),
+                choice(&format!("imap://acc{i}/Junk"), "Junk", Some(&name), None),
+            ]
+        })
+        .collect();
+    let f = Fixture::on(Platform::MacOs, many_accounts);
+    let cut = choices(&f, "choices-no-visible-children").await;
+    let options = cut["sections"][0]["options"].as_array().unwrap();
+    assert_eq!(options.len(), 500);
+    assert!(options
+        .iter()
+        .all(|row| row["more"] == 1 && row.get("in").is_none()));
+}
+
+#[tokio::test]
+async fn mail_layers_settings_frame_keeps_all_five_hundred_existing_leaf_picks() {
+    let f = Fixture::on(Platform::MacOs, large_listing());
+    let ids: Vec<_> = (0..500)
+        .map(|i| format!("imap://abc00001/Box {i:03}"))
+        .collect();
+    f.set_earlier_macos_grant(
+        Token::Mail,
+        &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let reply = call(
+        &f.planes,
+        CHOICES,
+        json!({"agent_id":AGENT, "ability":MAIL}),
+    )
+    .await;
+    let result = &reply["result"];
+    assert_eq!(
+        result["sections"][0]["options"].as_array().unwrap().len(),
+        501
+    );
+    assert_eq!(result["picks"]["mailbox"].as_array().unwrap().len(), 500);
+    assert_eq!(result["sections"][0]["options"][0]["more"], 21);
+    assert!(serde_json::to_vec(&reply).unwrap().len() < subc_protocol::MAX_FRAME_BODY_LEN as usize);
+}

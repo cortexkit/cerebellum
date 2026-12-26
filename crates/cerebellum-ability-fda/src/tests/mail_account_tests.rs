@@ -108,10 +108,27 @@ fn mailboxes_list_and_choices_use_mail_account_labels_without_exposing_uuid() {
     );
     let picks_rows = picks["value"]["choices"].as_array_mut().unwrap();
     let page_rows = page["value"]["items"].as_array_mut().unwrap();
-    assert_eq!(picks_rows.len(), urls.len());
+    let (accounts, boxes) = picks_rows.split_at_mut(9);
+    assert_eq!(
+        accounts[0]["id"],
+        "account:a0000000-0000-0000-0000-000000000001"
+    );
+    assert_eq!(accounts[0]["detail"], "one@icloud.test");
+    assert_eq!(accounts[1]["label"], "Google");
+    assert_eq!(accounts[1]["detail"], "ada@example.com");
+    assert_eq!(accounts[2]["label"], "Google");
+    assert_eq!(accounts[2]["detail"], "zoe@example.com");
+    assert_eq!(
+        accounts[8],
+        json!({"id":"account:local","label":"On My Mac"})
+    );
+    for row in accounts {
+        row.as_object_mut().unwrap().remove("id");
+    }
+    assert_eq!(boxes.len(), urls.len());
     assert_eq!(page_rows.len(), urls.len());
     for (((pick, item), url), (title, account, address)) in
-        picks_rows.iter_mut().zip(page_rows).zip(urls).zip(expected)
+        boxes.iter_mut().zip(page_rows).zip(urls).zip(expected)
     {
         assert_eq!(pick["id"], url);
         assert_eq!(item["id"], url);
@@ -144,6 +161,7 @@ fn mail_accounts_missing_locked_or_unrecognized_do_not_stop_the_list() {
         assert_eq!(
             choices(helper),
             json!({"type":"result","value":{"choices":[
+                {"id":"account:83454453-ab44-448a-8c21-f23ccaa8883f","label":"Another account"},
                 {"id":id,"label":"Inbox","account":"Another account"}
             ]}})
         );
@@ -175,14 +193,14 @@ fn mail_accounts_missing_locked_or_unrecognized_do_not_stop_the_list() {
         "INSERT INTO ZACCOUNT VALUES (1, '83454453-ab44-448a-8c21-f23ccaa8883f', 'Exchange', NULL, NULL);",
     ).unwrap();
     assert_eq!(
-        choices(&mut helper)["value"]["choices"][0]["account"],
+        choices(&mut helper)["value"]["choices"][1]["account"],
         "Exchange"
     );
     accounts.execute_batch("BEGIN EXCLUSIVE").unwrap();
     expect_fallback(&mut helper);
     accounts.execute_batch("ROLLBACK").unwrap();
     assert_eq!(
-        choices(&mut helper)["value"]["choices"][0]["account"],
+        choices(&mut helper)["value"]["choices"][1]["account"],
         "Exchange"
     );
     helper.close();

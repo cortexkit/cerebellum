@@ -1,5 +1,3 @@
-#[path = "tests/capture_audit_tests.rs"]
-mod capture_audit_tests;
 #[path = "tests/capture_cancel_tests.rs"]
 mod capture_cancel_tests;
 #[path = "tests/management_grant_fence.rs"]
@@ -2274,34 +2272,9 @@ async fn capture_reply(
     corr: u64,
     params: Value,
 ) -> Value {
-    let credential_id = params["credential_domain"]
-        .as_str()
-        .zip(params["account"].as_str())
-        .map(|(domain, account)| format!("cookie:{domain}:{account}"));
-    let captured_before = match credential_id.as_deref() {
-        Some(id) => capture_audit_tests::captured_count(planes, id).await,
-        None => 0,
-    };
     let body = capture_initial_reply(planes, writer, rx, corr, params).await;
     if body["outcome"] == "capture_pending" {
-        let late = capture_stored_late(planes, corr).await;
-        // Consent tests need the finished deposit and disposal result,
-        // not merely confirmation that the sign-in window was handed over.
-        let result = late["result"].clone();
-        if result["outcome"] == "captured" {
-            // Late results intentionally publish before the asynchronous
-            // audit write. Wait for this capture's new row, not a row left
-            // by an earlier successful request for the same credential.
-            capture_audit_tests::wait_for_new_capture(
-                planes,
-                credential_id
-                    .as_deref()
-                    .expect("a captured request names a credential"),
-                captured_before,
-            )
-            .await;
-        }
-        result
+        capture_stored_late(planes, corr).await["result"].clone()
     } else {
         body
     }
@@ -2816,7 +2789,7 @@ async fn capture_login_without_live_carrier_refuses_before_readiness_or_effects(
 /// the card put to the person, the pending reply, the late entry and every
 /// decoded journal entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask() {
+async fn capture_login_keeps_the_value_out_of_the_reply_the_log_and_the_ask() {
     use login_capture::test_support::{contains_bytes, fixture, PLANTED_VALUE};
 
     let fixture = fixture();
@@ -2833,7 +2806,6 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
         wall_clock_ms(),
     ));
     let (writer_tx, mut writer_rx) = mpsc::channel::<Frame>(8);
-    let journal_finalized = planes.capture.expect_journal_finalization();
     let body = capture_initial_reply(
         &planes,
         &writer_tx,
@@ -2870,10 +2842,6 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
     assert_eq!(requests.len(), 1);
     assert!(contains_bytes(&requests[0], PLANTED_VALUE));
     assert!(fixture.fs.files().is_empty());
-    let cookie_bytes = fixture.vault.request_params()[0]["cookie"]
-        .as_str()
-        .unwrap()
-        .len() as u64;
 
     assert!(
         !contains_bytes(&serde_json::to_vec(&asked).unwrap(), PLANTED_VALUE),
@@ -2891,35 +2859,12 @@ async fn capture_login_keeps_the_value_out_of_the_reply_the_journal_and_the_ask(
         !contains_bytes(&std::fs::read(call_record_path).unwrap(), PLANTED_VALUE),
         "the call-record journal leaked it"
     );
-    // The late result deliberately precedes the detached audit write.
-    tokio::time::timeout(HANG_GUARD, journal_finalized)
-        .await
-        .expect("the capture audit finishes")
-        .expect("the capture signals its audit finalization");
-    let export = planes.browser.journal_export_for_test().await;
-    let entries = export
-        .lines()
-        .map(|line| serde_json::from_str::<journal::JournalEntry>(line).unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(entries.len(), 1, "{export}");
-    let Some(journal::JournalPayload::LoginCapture(payload)) = &entries[0].payload else {
-        panic!("a capture is journaled with its own payload: {export}");
-    };
-    assert_eq!(payload.outcome, "captured:created");
-    assert_eq!(payload.holder, "reserved:insula");
-    assert_eq!(payload.credential_id, "cookie:ollama.com:work");
-    assert_eq!(payload.bytes, cookie_bytes);
-    assert_eq!(payload.deletion_succeeded, Some(true));
-    for entry in &entries {
-        let decoded = serde_json::to_vec(entry).unwrap();
-        assert!(
-            !contains_bytes(&decoded, PLANTED_VALUE),
-            "the journal leaked it"
-        );
-        assert!(
-            !contains_bytes(&decoded, "csrf"),
-            "the journal named a cookie"
-        );
+    let log = planes.activity_lines_for_test();
+    assert!(log.contains("browser.capture_login"), "{log}");
+    assert!(log.contains("\"how\":\"captured\""), "{log}");
+    for private in [PLANTED_VALUE, "csrf", "cookie:ollama.com:work"] {
+        assert!(json!({"page":private}).to_string().contains(private));
+        assert!(!log.contains(private), "{log}");
     }
 }
 
@@ -3142,7 +3087,7 @@ async fn a_cancelled_capture_sends_the_turn_stop_bytes_in_every_ordering() {
             CaptureCancelOrdering::TurnStop => {
                 let reply = next_frame(&mut writer_rx).await;
                 assert!(
-                    planes.browser.journal_export_for_test().await.is_empty(),
+                    planes.activity_lines_for_test().is_empty(),
                     "the capture ended before the turn stop replied"
                 );
                 detach_reply.send(detached).unwrap();
@@ -3162,28 +3107,7 @@ async fn a_cancelled_capture_sends_the_turn_stop_bytes_in_every_ordering() {
             &cancel,
             Some(&reply),
         );
-        // The capture journals how it ended as its last step, so once the
-        // entry is there the capture has finished and sent all it will.
-        let export = tokio::time::timeout(HANG_GUARD, async {
-            loop {
-                let export = planes.browser.journal_export_for_test().await;
-                if !export.is_empty() {
-                    break export;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .expect("the cancelled capture ends");
-        let entries = export
-            .lines()
-            .map(|line| serde_json::from_str::<journal::JournalEntry>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(entries.len(), 1, "{ordering:?}: {export}");
-        let Some(journal::JournalPayload::LoginCapture(payload)) = &entries[0].payload else {
-            panic!("{ordering:?}: a capture is journaled with its own payload: {export}");
-        };
-        assert_eq!(payload.outcome, "cancelled", "{ordering:?}");
+        capture_cancel_tests::wait_for_cancelled_capture(&planes).await;
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }

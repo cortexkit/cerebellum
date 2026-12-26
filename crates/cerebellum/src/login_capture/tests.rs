@@ -312,18 +312,11 @@ async fn a_planted_cookie_value_reaches_only_the_vault_request() {
         !contains_bytes(&reply, "csrf"),
         "the reply leaked a cookie name"
     );
-    let journal = serde_json::to_vec(&outcome.journal).unwrap();
-    assert!(
-        !contains_bytes(&journal, PLANTED_VALUE),
-        "the journal leaked it"
-    );
-    assert!(!contains_bytes(&journal, "csrf"));
     let question = serde_json::to_vec(&question.expect("a question was put")).unwrap();
     assert!(
         !contains_bytes(&question, PLANTED_VALUE),
         "the ask leaked it"
     );
-    assert_eq!(outcome.journal.bytes, planted_header().len() as u64);
 }
 
 /// Every way a deposit can end, the planted value stays out of the reply, the
@@ -370,7 +363,6 @@ async fn a_planted_cookie_value_never_reaches_the_reply_the_journal_or_an_error(
         );
         for (what, bytes) in [
             ("reply", serde_json::to_vec(&outcome.reply).unwrap()),
-            ("journal", serde_json::to_vec(&outcome.journal).unwrap()),
             ("debug", format!("{outcome:?}").into_bytes()),
         ] {
             assert!(
@@ -427,11 +419,6 @@ async fn an_included_capture_directory_refuses_before_any_file_or_profile_exists
         fixture.fs.contents()
     );
     assert_eq!(fixture.launcher.launches.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        outcome.journal.outcome,
-        "refused:capture_location_not_excluded"
-    );
-    assert_eq!(outcome.journal.deletion_succeeded, None);
 }
 
 /// `tmutil` can take seconds, and the check must not hold the async worker
@@ -627,7 +614,6 @@ async fn the_profile_is_deleted_before_the_deposit_and_the_return() {
     assert!(position("cookie_header:https://ollama.com/settings") < position("browser_closed"));
     assert!(position("browser_closed") < position("profile_deleted"));
     assert!(position("profile_deleted") < position("vault_open"));
-    assert_eq!(outcome.journal.deletion_succeeded, Some(true));
 }
 
 /// A profile that cannot be deleted would leave a second copy of the session
@@ -649,7 +635,6 @@ async fn an_undeletable_profile_stores_nothing() {
     );
     nothing_captured(&fixture);
     assert_eq!(fixture.vault.opens.load(Ordering::SeqCst), 0);
-    assert_eq!(outcome.journal.deletion_succeeded, Some(false));
 
     // The profile left behind is residue. While it still cannot be deleted,
     // the next capture's cleanup fails again and refuses by path.
@@ -1025,10 +1010,7 @@ async fn an_approval_without_a_usable_elicitation_id_refuses_before_launch() {
             "{case}: {reply}"
         );
         validate(reply);
-        assert_eq!(
-            outcome.journal.outcome, "refused:capture_not_stored",
-            "{case}"
-        );
+
         assert_eq!(
             fixture.launcher.launches.load(Ordering::SeqCst),
             0,
@@ -1150,7 +1132,7 @@ async fn login_and_fetch_on_different_subdomains_are_admitted() {
     assert!(events.contains(&"navigate:https://app.factory.ai".to_string()));
     assert!(events.contains(&"cookie_names:https://app.factory.ai".to_string()));
     assert!(events.contains(&"cookie_header:https://api.factory.ai/api/billing/limits".to_string()));
-    assert_eq!(outcome.journal.origin, "https://app.factory.ai");
+
     assert_eq!(outcome.reply["credential_id"], "cookie:factory.ai:work");
 }
 
@@ -1225,9 +1207,7 @@ async fn created_and_replaced_each_reply_captured_with_the_vault_fields() {
             })
         );
         validate(&outcome.reply);
-        assert_eq!(outcome.journal.outcome, format!("captured:{vault_outcome}"));
-        assert_eq!(outcome.journal.credential_id, "cookie:ollama.com:work");
-        assert_eq!(outcome.journal.bytes, planted_header().len() as u64);
+
         assert_eq!(fixture.vault.opens.load(Ordering::SeqCst), 1);
     }
 }
@@ -1280,11 +1260,7 @@ async fn each_vault_refusal_is_capture_not_stored_with_its_reason_and_remedy() {
             ["credential_id", "outcome", "reason", "remedy"]
         );
         validate(reply);
-        assert_eq!(
-            outcome.journal.outcome,
-            format!("refused:capture_not_stored:{code}")
-        );
-        assert_eq!(outcome.journal.bytes, planted_header().len() as u64);
+
         assert!(fixture.fs.files().is_empty());
         assert!(fixture.events.contains_prefix("profile_deleted"));
     }
@@ -1318,7 +1294,6 @@ async fn every_fixture_reply_gives_the_capture_reply_it_should() {
             })
         );
         validate(&outcome.reply);
-        assert_eq!(outcome.journal.outcome, format!("captured:{case}"));
     }
     // Each refusal is scripted for every attempt, so this holds whether or not
     // its code is retried; which codes are retried is the retry tests' check,
@@ -1379,10 +1354,7 @@ async fn an_invalid_params_error_frame_is_an_internal_fault() {
         .unwrap()
         .contains("internal fault"));
     validate(&outcome.reply);
-    assert_eq!(
-        outcome.journal.outcome,
-        "refused:capture_not_stored:invalid_params"
-    );
+
     assert_eq!(fixture.vault.calls(), 1);
 }
 
@@ -1437,10 +1409,6 @@ async fn a_cookie_header_the_vault_would_refuse_is_never_sent() {
         );
         assert_eq!(fixture.vault.opens.load(Ordering::SeqCst), 0);
         assert_eq!(fixture.vault.calls(), 0);
-        assert_eq!(
-            outcome.journal.bytes,
-            vault_wire::MAX_COOKIE_BYTES as u64 + 1
-        );
     }
 }
 
@@ -1583,10 +1551,6 @@ async fn an_unreachable_vault_and_a_refused_route_each_have_their_own_reason() {
         assert_eq!(outcome.reply["reason"], reason, "{}", outcome.reply);
         assert_eq!(fixture.vault.calls(), calls, "{reason}");
         validate(&outcome.reply);
-        assert_eq!(
-            outcome.journal.outcome,
-            format!("refused:capture_not_stored:{reason}")
-        );
     }
     let fixture = fixture();
     *fixture.vault.open_fails.lock().unwrap() = Some(VaultReachError::RouteRefused {
@@ -1707,8 +1671,6 @@ async fn a_closed_window_ends_with_no_login_observed_and_nothing_written() {
     assert_eq!(outcome.reply["outcome"], "no_login_observed");
     nothing_captured(&fixture);
     assert!(fixture.events.contains_prefix("profile_deleted"));
-    assert_eq!(outcome.journal.outcome, "no_login_observed");
-    assert_eq!(outcome.journal.deletion_succeeded, Some(true));
 }
 
 /// A liveness reading that fails says nothing about the window, so the handoff
@@ -1912,7 +1874,7 @@ async fn a_session_that_never_verifies_expires_as_not_verified_with_nothing_writ
     assert!(!fixture.events.contains_prefix("cookie_header:"));
     assert!(fixture.events.contains_prefix("profile_deleted"));
     // The journal record carries the plain outcome; the reason is reply-only.
-    assert_eq!(outcome.journal.outcome, "expired");
+
     crate::browser::validate_browser_result(crate::management::CAPTURE_LOGIN, &outcome.reply)
         .expect("the not-verified reply matches its schema");
 }

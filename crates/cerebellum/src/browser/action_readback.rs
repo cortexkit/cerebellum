@@ -51,7 +51,6 @@ impl BrowserPlane {
             self.settle_read(identity, BrowserCapability::Snapshot)
                 .await
         };
-        let start = self.state.lock().await.operation_sequence;
         let filters = state_text::Filters::default();
         let page = READBACK
             .scope(
@@ -65,16 +64,11 @@ impl BrowserPlane {
                     identity,
                     SnapshotKind::Actionable,
                     cerebellum_computer::app_state::render::MAX_DIFF_BYTES,
-                    true,
                     None,
                     &filters,
                 ),
             )
             .await;
-        if let Err(error) = &page {
-            self.terminal_on_error(identity, BrowserCapability::Snapshot, start, error)
-                .await;
-        }
         action_report::add_to_reply(reply, page.as_ref().ok(), settled, true);
     }
 
@@ -96,7 +90,7 @@ impl BrowserPlane {
             return;
         }
         // The page chooses its own address, which can repeat what was filled in.
-        let mut kept = click::navigation_journal_detail(reply);
+        let mut kept = click::action_metadata(reply);
         let fields = kept.as_object_mut().expect("action metadata is an object");
         fields.remove("url_final");
         for field in [

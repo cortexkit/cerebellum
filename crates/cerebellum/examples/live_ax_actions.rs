@@ -513,6 +513,12 @@ mod macos_probe {
         let started = Instant::now();
         for character in text.chars() {
             let _ = driver.dispatch_per_pid(
+                cerebellum_computer::dispatch::may_act(
+                    &cerebellum_computer::dispatch::OpenGate,
+                    || true,
+                    &cerebellum_core::dispatch_witness::DispatchWitness::armed(),
+                )
+                .unwrap(),
                 SyntheticDispatchRequest {
                     target: target.clone(),
                     action: SyntheticAction::type_text(character.to_string()),

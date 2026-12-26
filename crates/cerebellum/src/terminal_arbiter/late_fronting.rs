@@ -579,7 +579,13 @@ pub(super) fn handoff(
         );
         // X11 uses one bounded routine for both modes. Its saved state decides
         // whether to issue a restore or only confirm an earlier request.
-        launch(delivery, watch_end, move |_| restore());
+        launch(delivery, watch_end, move |_| {
+            restore();
+            #[cfg(test)]
+            if let Some(completed) = completed {
+                completed(None);
+            }
+        });
         return;
     }
     let Some(registered) = RegisteredWatch::try_new(
@@ -664,7 +670,7 @@ pub(super) fn handoff(
         drop(registered);
         #[cfg(any(test, all(windows, feature = "desk-probe")))]
         if let Some(completed) = completed {
-            completed(observed);
+            completed(Some(observed));
         }
     });
 }

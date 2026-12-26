@@ -52,10 +52,10 @@ impl ActivityLog {
         Self::start(memory.clone(), Some(memory), CAPACITY, RETRY)
     }
 
-    /// Exercise serving paths against a slow or failing sink without using a disk.
+    /// Run the normal queue and writer thread against a test sink instead of the filesystem.
     #[doc(hidden)]
     pub fn with_test_writer(writer: impl io::Write + Send + 'static) -> Self {
-        Self::start(disk::TestDisk(writer), None, CAPACITY, RETRY)
+        Self::start(disk::TestWriter(writer), None, CAPACITY, Duration::ZERO)
     }
     pub fn off() -> Self {
         Self(None)
@@ -97,7 +97,7 @@ impl ActivityLog {
         });
         Begun {
             live,
-            details: [None; 4],
+            details: Details::default(),
             how: None,
         }
     }
@@ -106,9 +106,9 @@ impl ActivityLog {
     }
     pub fn note_with(&self, who: Who, what: Code, place: Place, how: Code, details: &[Detail]) {
         if let Some(writer) = &self.0 {
-            let mut fields = Details::default();
+            let mut fields = Box::<Details>::default();
             for detail in details {
-                set_detail(&mut fields, *detail);
+                set_detail(&mut fields, detail.clone());
             }
             writer.line(Line::Note(who, what, place, how, fields));
         }
@@ -191,26 +191,29 @@ impl Drop for Begun {
                 *id,
                 self.how.take(),
                 start.elapsed().as_millis() as u64,
-                self.details,
+                Box::new(std::mem::take(&mut self.details)),
             ));
         }
     }
 }
 
-type Details = [Option<Detail>; 4];
+type Details = [Option<Detail>; 6];
 fn set_detail(details: &mut Details, detail: Detail) {
-    details[match detail {
+    let index = match detail {
         Detail::Key(_) => 0,
         Detail::Element(_) => 1,
         Detail::Fronting(_) => 2,
         Detail::ItemsRead(_) => 3,
-    }] = Some(detail);
+        Detail::Reason(_) => 4,
+        Detail::Cause(_) => 5,
+    };
+    details[index] = Some(detail);
 }
 
 enum Line {
     Begin(Id, Who, Code, Place),
-    Note(Who, Code, Place, Code, Details),
-    End(Id, Option<Code>, u64, Details),
+    Note(Who, Code, Place, Code, Box<Details>),
+    End(Id, Option<Code>, u64, Box<Details>),
 }
 enum Message {
     Line(u64, Line),

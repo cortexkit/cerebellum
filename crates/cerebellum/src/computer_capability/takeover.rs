@@ -50,7 +50,6 @@ use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::journal::{JournalIdentity, JournalStorage, Redactor, SeverityTaxonomy};
 use serde_json::{json, Value};
 
-use super::audit_thread;
 #[cfg(target_os = "linux")]
 use super::{APP_UPDATED, APP_UPDATED_REMEDY};
 use crate::computer_grants::{ConsentRefusal, GrantCaller, TakeoverDispatch};
@@ -433,9 +432,9 @@ fn app_grant_required(grant: &ProcessGrant) -> Value {
 /// the caller to change a request that was right.
 fn refusal_reply(refusal: &DispatchError) -> Value {
     match refusal {
-        DispatchError::Cancelled { .. } | DispatchError::DispatchStopped => {
-            super::synthetic_dispatch_refusal(refusal)
-        }
+        DispatchError::Cancelled { .. }
+        | DispatchError::DispatchOutcomeUnknown { .. }
+        | DispatchError::DispatchStopped => super::synthetic_dispatch_refusal(refusal),
         DispatchError::IdleGateRefused(IdleGateRefusal::BelowThreshold {
             threshold_ms,
             user_idle_ms,
@@ -478,11 +477,6 @@ fn refusal_reply(refusal: &DispatchError) -> Value {
             "outcome": "target_not_frontmost",
             "reason": "target_focus_mismatch",
             "remedy": NOT_FRONTMOST_REMEDY,
-        }),
-        DispatchError::AuditUnavailable { .. } => json!({
-            "outcome": "audit_unavailable",
-            "remedy": "the action's journal record could not be written; read the state to \
-                       see whether anything happened before acting again",
         }),
         other => json!({
             "outcome": "dispatch_failed",
@@ -1449,15 +1443,9 @@ where
         .with_synthetic(action)
         .with_once_dispatch_token(token);
 
-        // Reserved here under a short lock; the worker commits and finalizes
-        // through the token, so no audit lock is held across the posts.
         let work = super::quarantine::CallWork::current();
-        let audit = audit_thread::token(self.audit.clone(), work.gate(), work.dispatch_deadline());
-        let Some((mut audit, request)) =
-            audit_thread::reserve_actuation(audit, identity.clone(), request, work.clone()).await
-        else {
-            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-        };
+        work.note_app(&target.bundle_identity);
+        let dispatch_admission = admission.clone();
         let mode =
             super::app_use::call_mode().unwrap_or(cerebellum_core::config::AppUse::Background);
         let pointer_failure = Arc::new(std::sync::Mutex::new(None));
@@ -1472,9 +1460,6 @@ where
                     } else {
                         DispatchError::SyntheticUnavailable
                     };
-                    if audit.release_unused(&refusal).is_err() {
-                        return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-                    }
                     return refusal_reply(&refusal);
                 }
             }
@@ -1482,22 +1467,7 @@ where
             None
         };
         let (hooks, exclusion, pointer_guard) = if self.pointer_fronting_for_takeover() {
-            let mut stopped = |stop| {
-                let reason = match stop {
-                    cerebellum_computer::dispatch::FrontingStop::Cancelled => {
-                        DispatchError::DispatchStopped
-                    }
-                    cerebellum_computer::dispatch::FrontingStop::FrontingLockTimedOut => {
-                        DispatchError::FrontingBoundExceeded
-                    }
-                    cerebellum_computer::dispatch::FrontingStop::HeldInputUnconfirmed => {
-                        DispatchError::DispatchStopped
-                    }
-                    _ => DispatchError::SyntheticUnavailable,
-                };
-                if audit.release_unused(&reason).is_err() {
-                    return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-                }
+            let stopped = |stop| {
                 super::fronting::not_fronted_reply(super::fronting::Fronting::stopped(
                     mode,
                     super::fronting::Purpose::NeedsFront,
@@ -1610,12 +1580,6 @@ where
                 {
                     Ok(ticket) => ticket,
                     Err(_) => {
-                        if audit
-                            .release_unused(&DispatchError::DispatchStopped)
-                            .is_err()
-                        {
-                            return refusal_reply(&DispatchError::AUDIT_UNAVAILABLE_NONE_HELD);
-                        }
                         return super::held_input::held_input_unconfirmed_reply("takeover");
                     }
                 }
@@ -1669,7 +1633,6 @@ where
         let own_input = self.own_input.clone();
         let input_source = self.app_state_source.clone();
         let worker_hooks = hooks.clone();
-        let record_hooks = hooks.clone();
         #[cfg(target_os = "linux")]
         let linux_exact_window = linux_pointer
             && self.pointer_fronting_for_takeover()
@@ -1678,12 +1641,22 @@ where
             #[cfg(windows)]
             let _windows_lock = windows_lock;
             let _ax = work.bound_ax();
-            let _fronting_record = record_hooks.map(|hooks| {
-                cerebellum_computer::audit::FrontingRecordScope::new(move || {
-                    super::fronting::keystroke_row_fronting(mode, &hooks.peek()).row_record()
-                })
-            });
             let cancelled = || cancel.is_cancelled();
+            let gate = work.gate_for(&target);
+            let the_gate_asks = work.terminal.is_some();
+            let check_permission = || {
+                std::time::Instant::now() < work.dispatch_deadline()
+                    && (the_gate_asks || dispatch_admission.commit())
+            };
+            let begin = || work.begin_effect();
+            let returned = |effect| work.effect_returned(Some(effect));
+            let effects = cerebellum_computer::dispatch::DispatchEffects::new(
+                gate.as_ref(),
+                &identity.witness,
+                &check_permission,
+                &begin,
+                &returned,
+            );
             let mut driver = make_driver();
             #[cfg(not(any(windows, target_os = "linux")))]
             let exact_window_admitted = true;
@@ -1696,14 +1669,7 @@ where
             if !exact_window_admitted
                 || scroll_guard.is_some_and(|guard| !driver.accept_global_scroll_guard(guard))
             {
-                return if audit
-                    .release_unused(&DispatchError::SyntheticUnavailable)
-                    .is_err()
-                {
-                    Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
-                } else {
-                    Err(DispatchError::SyntheticUnavailable)
-                };
+                return Err(DispatchError::SyntheticUnavailable);
             }
             if let (Some(guard), Some(hooks)) = (pointer_guard, &worker_hooks) {
                 if !driver.accept_pointer_fronting(guard)
@@ -1715,14 +1681,7 @@ where
                         make_driver.as_ref(),
                         None,
                     );
-                    return if audit
-                        .release_unused(&DispatchError::SyntheticUnavailable)
-                        .is_err()
-                    {
-                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
-                    } else {
-                        Err(DispatchError::SyntheticUnavailable)
-                    };
+                    return Err(DispatchError::SyntheticUnavailable);
                 }
             }
             let mut dispatcher = Dispatcher::new(driver, &cancelled);
@@ -1749,18 +1708,14 @@ where
                         make_driver.as_ref(),
                         None,
                     );
-                    return if audit.release_unused(&refusal).is_err() {
-                        Err(DispatchError::AUDIT_UNAVAILABLE_NONE_HELD)
-                    } else {
-                        Err(refusal)
-                    };
+                    return Err(refusal);
                 };
                 posting
             } else {
                 begin_posting()
             };
             let _front_unwind = super::fronting::ForgoFrontOnUnwind(worker_hooks.as_ref());
-            let dispatched = dispatcher.dispatch(&mut audit, identity, request);
+            let dispatched = dispatcher.dispatch(&effects, request);
             own_input.end_posting(posting);
             let held = super::settle_held_input(ticket, &dispatched, make_driver.as_ref(), None);
             let settled_at = std::time::Instant::now();
@@ -2004,7 +1959,7 @@ mod tests {
             DispatchError::IdentityVerificationUnavailable,
             DispatchError::EffectObservationUnavailable,
             DispatchError::Platform,
-            DispatchError::AUDIT_UNAVAILABLE_NONE_HELD,
+            DispatchError::DispatchOutcomeUnknown { posts_returned: 1 },
         ];
         for error in &errors {
             let reply = refusal_reply(error);

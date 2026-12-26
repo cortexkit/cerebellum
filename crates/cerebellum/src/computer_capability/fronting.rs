@@ -26,10 +26,7 @@ use std::time::{Duration, Instant};
 use cerebellum_computer::app_state::person::{ActsOn, SeenMarks};
 use cerebellum_computer::app_state::session::AppStateSessions;
 use cerebellum_computer::app_state::source::AppStateSource;
-use cerebellum_computer::audit::{
-    ComputerCapability, FrontingRecord, FrontingRecordMode, FrontingRecordPurpose,
-    FrontingRecordRestore,
-};
+use cerebellum_computer::audit::ComputerCapability;
 use cerebellum_computer::dispatch::{
     begin_marker_sequence, finish_marker_sequence, heartbeat_liveness, not_fronted_reason,
     AbortReason, BracketOutcome, BracketReport, DeferredRestore, DispatchError,
@@ -285,47 +282,6 @@ impl Fronting {
             object.insert("fronting".into(), self.to_value());
         }
         normalize_fronting_reply(reply);
-    }
-
-    /// Whether this says nothing beyond "background mode, nothing to do":
-    /// no front was made, attempted or refused. Such a call's reply and row
-    /// stay exactly as they were before fronting existed, since they are
-    /// most calls' replies and rows.
-    pub(crate) fn is_untouched_background(self) -> bool {
-        self == Self::untouched(AppUse::Background)
-    }
-
-    /// The record the action's row carries: `None` for an untouched
-    /// background call, whose row stays as it was.
-    pub(crate) fn row_record(self) -> Option<FrontingRecord> {
-        (!self.is_untouched_background()).then(|| self.record())
-    }
-
-    /// The journal's text-free form of this, as the action's row records it.
-    /// No preview is drawn for an action yet, so the frame count is zero.
-    pub(crate) fn record(self) -> FrontingRecord {
-        FrontingRecord {
-            mode: match self.mode {
-                AppUse::Foreground => FrontingRecordMode::Foreground,
-                AppUse::Background => FrontingRecordMode::Background,
-            },
-            fronted: self.fronted,
-            purpose: match self.purpose {
-                Purpose::ForegroundMode => FrontingRecordPurpose::ForegroundMode,
-                Purpose::NeedsFront => FrontingRecordPurpose::NeedsFront,
-                Purpose::None => FrontingRecordPurpose::None,
-            },
-            restore: match self.restore {
-                Restore::NotNeeded => FrontingRecordRestore::NotNeeded,
-                Restore::LeftInFront => FrontingRecordRestore::LeftInFront,
-                Restore::Restored => FrontingRecordRestore::Restored,
-                Restore::SkippedPerson => FrontingRecordRestore::SkippedPerson,
-                Restore::Failed => FrontingRecordRestore::Failed,
-            },
-            not_fronted_reason: self.not_fronted_reason,
-            person_input_during_fronting: self.person_input_during_fronting,
-            preview_frames: 0,
-        }
     }
 }
 
@@ -1199,8 +1155,8 @@ impl CellHooks {
         ))
     }
 
-    /// What the hooks hold now, without releasing an unregistered lock as
-    /// [`CellHooks::end`] does: for a row finalized while the call still runs.
+    /// Read the bracket's current result without releasing an unregistered lock.
+    #[cfg(any(test, windows, target_os = "macos"))]
     pub(crate) fn peek(&self) -> HookedEnd {
         let state = self.state();
         HookedEnd {
@@ -2203,24 +2159,6 @@ pub(crate) fn chord_fronting(mode: AppUse, end: &HookedEnd) -> Fronting {
         );
     }
     hooked_fronting(mode, Purpose::NeedsFront, end)
-}
-
-/// The `fronting` a chord's journal row records when the dispatcher
-/// finalizes it, which is before any deferred restore runs. A bracket whose
-/// post may have left a key held defers its restore until the release is
-/// confirmed; at the moment the row is written the target is still in front
-/// and nothing has been decided, so the row records it left in front rather
-/// than guessing whether the restore will fail. Every other end is recorded
-/// as the reply reports it.
-pub(crate) fn keystroke_row_fronting(mode: AppUse, end: &HookedEnd) -> Fronting {
-    let deferred = end.finished.is_some_and(|(deferred, _)| deferred.is_some());
-    if end.cell.is_some() && end.decided.is_none() && deferred {
-        return Fronting {
-            restore: Restore::LeftInFront,
-            ..chord_fronting(mode, end)
-        };
-    }
-    chord_fronting(mode, end)
 }
 
 #[cfg(test)]

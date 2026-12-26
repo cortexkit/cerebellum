@@ -154,7 +154,12 @@ async fn native_option_preparation_error_is_refused_without_dispatch() {
         assert_eq!(reply["outcome"], "refused", "{method}: {reply}");
         assert_eq!(reply["reason"], "cdp_error", "{method}: {reply}");
         assert_eq!(reply["input_dispatched"], false, "{method}: {reply}");
-        assert_selection_journal(&fixture, "refused", false).await;
+        let log = fixture.planes.activity_lines_for_test();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("browser.click") && line.contains("\"how\":\"refused\"")),
+            "{log}"
+        );
     }
 }
 
@@ -168,26 +173,8 @@ async fn native_option_error_after_dispatch_keeps_the_result_unknown() {
         "Sent, but not confirmed (see the page below).\nNo change seen since the last read.\n",
         "{reply}"
     );
-    assert_selection_journal(&fixture, "outcome_unknown", true).await;
-}
-
-#[tokio::test]
-async fn a_lost_confirmation_is_never_a_refusal_even_if_the_journal_fails_too() {
-    let fixture = fixture();
-    let (_, _, args) = prepare(&fixture).await;
-    fixture.state.lock().unwrap().hang_method = Some(input::NATIVE_SELECT_METHOD);
-    let started = fixture.start(1, args, "allow_30m");
-    until(|| !fixture.state.lock().unwrap().inputs.is_empty()).await;
-    let browser = &fixture.planes.browser;
-    browser.fail_next_user_journal_commit_for_test().await;
-    let bridge = &fixture.planes.user_browser;
-    bridge.disconnect_for_policy_test(fixture.epoch);
-    let reply = fixture.finish(started).await;
-    assert_eq!(reply["reason"], "journal_unavailable", "{reply}");
-    assert_eq!(reply.get("input_dispatched"), Some(&Value::Null), "{reply}");
-    assert_eq!(reply["outcome"], "outcome_unknown", "{reply}");
-    assert_eq!(reply["remedy"], UNKNOWN_DISPATCH_REMEDY, "{reply}");
-    crate::browser::validate_user_browser_result("click", &reply).unwrap();
+    let log = fixture.planes.activity_lines_for_test();
+    assert!(log.contains("\"how\":\"outcome_unknown\""), "{log}");
 }
 
 async fn selection_with_cdp_error(method: &'static str) -> (Fixture, Value) {
@@ -197,19 +184,6 @@ async fn selection_with_cdp_error(method: &'static str) -> (Fixture, Value) {
         Some((method, -32000, "Chrome debugger command failed".into()));
     let (reply, _) = fixture.call(1, args, "allow_30m").await;
     (fixture, reply)
-}
-
-async fn assert_selection_journal(fixture: &Fixture, outcome: &str, dispatched: bool) {
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    let settlement = journal
-        .lines()
-        .rev()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .map(|row| row["detail"].clone())
-        .find(|detail| detail["browser"] == "user" && detail["action"] == "click")
-        .expect("click settlement was journaled");
-    assert_eq!(settlement["outcome"], outcome, "{settlement}");
-    assert_eq!(settlement["input_dispatched"], dispatched, "{settlement}");
 }
 
 #[tokio::test]

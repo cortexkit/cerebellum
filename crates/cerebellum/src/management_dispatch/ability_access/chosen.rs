@@ -1,7 +1,7 @@
 //! What was picked for an ability, in the line that the person confirms on their
 //! device. "Turn on Calendar for Lin" alone doesn't say which calendars.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ability_grants::card_picks::{OfferedPicks, Target};
 
@@ -18,6 +18,56 @@ pub(super) struct Chosen {
 pub(super) fn of(offer: &OfferedPicks, selections: &BTreeMap<String, Vec<String>>) -> Vec<Chosen> {
     let mut chosen = Vec::new();
     for section in offer.choice_sections() {
+        if section.key == "mailbox"
+            && section
+                .options
+                .iter()
+                .any(|option| option.layers.name.is_some())
+        {
+            let picked: BTreeSet<_> = selections
+                .get(section.key)
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .collect();
+            let mut accounts = Vec::new();
+            let mut boxes = Vec::new();
+            for option in &section.options {
+                if !picked.contains(option.id.as_str())
+                    || offer
+                        .covered_by(section.key, &option.id)
+                        .is_some_and(|parent| picked.contains(parent))
+                {
+                    continue;
+                }
+                if let Some(summary) = offer.account_summary(section.key, option) {
+                    accounts.push(summary);
+                } else if option.layers.stays_out
+                    && option
+                        .layers
+                        .parent
+                        .as_ref()
+                        .is_some_and(|parent| picked.contains(parent.as_str()))
+                {
+                    boxes.push(option.layers.name.as_ref().unwrap_or(&option.label).clone());
+                } else {
+                    boxes.push(option.label.clone());
+                }
+            }
+            if !accounts.is_empty() {
+                chosen.push(Chosen {
+                    noun: "mail account",
+                    labels: accounts,
+                });
+            }
+            if !boxes.is_empty() {
+                chosen.push(Chosen {
+                    noun: section.item_noun(),
+                    labels: boxes,
+                });
+            }
+            continue;
+        }
         let picked = selections.get(section.key).into_iter().flatten();
         let labels: Vec<_> = picked
             .filter(|id| {

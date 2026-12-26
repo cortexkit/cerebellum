@@ -1422,6 +1422,7 @@ async fn route_goodbye_waits_for_confirmed_session_end_without_revoking_the_save
         no_expiry: true,
         secret_use_approval: true,
         card_picks: false,
+        card_pick_layers: false,
         card_presence: false,
         transient_preview_once: false,
         option_presence: false,

@@ -5,7 +5,9 @@ use std::{
 
 use super::{Clock, Reply, Request};
 
-pub const REQUEST_MAX: usize = 256 * 1024;
+// Every bound id may occupy six bytes of JSON per input byte (control
+// characters). Leave room for the rest of the call and its cursor as well.
+pub const REQUEST_MAX: usize = 8 * 1024 * 1024;
 pub const REPLY_MAX: usize = 4 * 1024 * 1024;
 pub const IDLE_LIMIT: Duration = Duration::from_secs(30);
 pub(super) const IDLE_BACKSTOP: Duration = IDLE_LIMIT.saturating_mul(2);

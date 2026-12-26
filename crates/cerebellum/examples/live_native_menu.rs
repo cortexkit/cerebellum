@@ -136,12 +136,10 @@ mod macos_probe {
     };
     use cerebellum_core::clock::MonotonicClock;
     use cerebellum_core::health::HealthState;
-    use cerebellum_core::identity::SessionKind;
-    use cerebellum_core::journal::JournalIdentity;
     use serde_json::{json, Value};
     use subc_protocol::session::ModuleControlRequest;
     use subc_protocol::{
-        BindIdentity, Flags, Frame, FrameType, Principal, Priority, RouteTarget, PROTOCOL_VERSION,
+        BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget, PROTOCOL_VERSION,
     };
     use tokio::sync::mpsc;
 
@@ -1097,24 +1095,12 @@ mod macos_probe {
             dispatch_at_ms,
         )
         .with_semantic(element, action_name);
-        let identity = JournalIdentity {
-            witness: cerebellum_core::dispatch_witness::DispatchWitness::detached(),
-            principal: format!("{:?}", Principal::Direct),
-            conversation_key: CONVERSATION.to_string(),
-            agent_project_id: GRANTEE.to_string(),
-            session_kind: SessionKind::Primary,
-            origin: Default::default(),
-            computer_order: None,
-        };
-        let mut audit = cerebellum::computer_capability::computer_audit(
-            cerebellum::JournalPersistence::Isolated,
-        )
-        .map_err(|error| format!("isolated audit unavailable: {error}"))?;
-        let action_obligation_id = audit.journal().next_sequence();
+        let witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
+        let effects = cerebellum_computer::dispatch::DispatchEffects::direct(&witness);
         let probe_single_action_has_no_interrupt =
             cerebellum_computer::platform::process_event::never_cancelled;
         let report = Dispatcher::new(driver, &probe_single_action_has_no_interrupt)
-            .dispatch(&mut audit, identity, request)
+            .dispatch(&effects, request)
             .map_err(|error| {
                 let typed = serde_json::to_string(&error).unwrap_or_else(|_| format!("{error:?}"));
                 format!("REFUSED semantic_dispatch: {typed}")
@@ -1123,26 +1109,12 @@ mod macos_probe {
             .containment
             .rung()
             .ok_or_else(|| "semantic dispatch returned no containment rung".to_string())?;
-        let journal_rung = audit
-            .read_computer_audit_record(action_obligation_id)
-            .map_err(|error| format!("semantic audit record unavailable: {error:?}"))?
-            .descriptor
-            .containment_rung;
         let reported_rung =
             serde_json::to_value(containment_rung).map_err(|error| error.to_string())?;
-        let recorded_rung =
-            serde_json::to_value(journal_rung).map_err(|error| error.to_string())?;
-        if reported_rung != recorded_rung {
-            return Err(format!(
-                "semantic containment diverged between reply and journal: reply={reported_rung} \
-                 journal={recorded_rung}"
-            ));
-        }
         Ok(json!({
             "outcome": "dispatcher_accepted_no_effect_claim",
             "delivery_primitive": report.delivery_primitive,
             "containment_rung": reported_rung,
-            "journal_containment_rung": recorded_rung,
             "accepted_by_platform": report.platform_result.accepted_by_platform,
             "effect_status": report.effect.status,
         }))

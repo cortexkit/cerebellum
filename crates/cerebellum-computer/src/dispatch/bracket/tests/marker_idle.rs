@@ -455,20 +455,8 @@ impl FrontingPressHost for Desk {
     ) -> Result<(), FrontingStop> {
         Ok(())
     }
-    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
-        crate::dispatch::may_act(
-            &crate::dispatch::OpenGate,
-            || true,
-            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
-        )
-        .ok()
-    }
-    fn begin_front_attempt(
-        &mut self,
-        _front_instant_ms: u64,
-        leave: crate::dispatch::MayAct,
-    ) -> Option<crate::dispatch::MayAct> {
-        (true).then_some(leave)
+    fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
+        true
     }
     fn front_attempt_returned(&mut self) {}
     fn admit_fronted_step(&mut self, _step: usize) -> bool {
@@ -985,8 +973,20 @@ impl FrontedDispatchHooks for Hooks {
     ) -> bool {
         true
     }
-    fn begin_front_attempt(&mut self, _front_instant_ms: u64) -> bool {
-        true
+    fn front_permission(&self) -> Option<crate::dispatch::MayAct> {
+        crate::dispatch::may_act(
+            &crate::dispatch::OpenGate,
+            || true,
+            &cerebellum_core::dispatch_witness::DispatchWitness::detached(),
+        )
+        .ok()
+    }
+    fn begin_front_attempt(
+        &mut self,
+        _at: u64,
+        leave: crate::dispatch::MayAct,
+    ) -> Option<crate::dispatch::MayAct> {
+        Some(leave)
     }
     fn front_attempt_returned(&mut self) {}
     fn decide_restore(&mut self) -> HookedRestore {

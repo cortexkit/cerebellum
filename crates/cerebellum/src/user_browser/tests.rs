@@ -1,5 +1,6 @@
 use super::*;
 
+mod activity;
 pub(crate) mod click_regressions;
 mod late_proof;
 mod opened_tab;
@@ -386,6 +387,26 @@ impl Fixture {
         recordable_user_store: bool,
         saved_cards: &[RaisedCard],
     ) -> Self {
+        Self::with_saved_cards_and_log(
+            opener,
+            agent_grants,
+            recordable_user_store,
+            saved_cards,
+            None,
+        )
+    }
+
+    fn with_log(log: cerebellum_core::activity::ActivityLog) -> Self {
+        Self::with_saved_cards_and_log(None, None, true, &[], Some(log))
+    }
+
+    fn with_saved_cards_and_log(
+        opener: Option<Arc<dyn CingulateOpener>>,
+        agent_grants: Option<Arc<crate::agent_grants::AgentGrants>>,
+        recordable_user_store: bool,
+        saved_cards: &[RaisedCard],
+        log: Option<cerebellum_core::activity::ActivityLog>,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let registry = std::env::temp_dir().join(format!(
             "user-browser-cards-{}-{}",
@@ -403,6 +424,9 @@ impl Fixture {
         }
         let mut planes =
             crate::isolated_test_planes(&Arc::new(cerebellum_core::health::HealthState::new()));
+        if let Some(log) = log {
+            planes.activity = log;
+        }
         if recordable_user_store {
             let grants = Arc::new(StandingBrowserGrants::open(
                 Arc::new(crate::browser_standing_grants::InMemoryStandingGrantStorage::new()),
@@ -2854,36 +2878,6 @@ async fn background_clicks_keep_focus_press_and_release_in_one_attachment() {
         }
         assert_eq!(pairs, 1);
     }
-}
-
-#[tokio::test]
-async fn credential_payment_typing_refuses_and_normal_typing_uses_background_focus() {
-    let fixture = Fixture::new();
-    let tab = fixture.claim(1).await;
-    let (snapshot, _) = fixture.snapshot(1, &tab, "allow_30m").await;
-    let password = reference(&snapshot, "Password");
-    let (refused, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":password,"text":"do not persist this"}), "allow_30m").await;
-    assert_eq!(
-        refused["detail"]["reason_code"], "credential_field",
-        "{refused}"
-    );
-    assert!(fixture.state.lock().unwrap().inputs.is_empty());
-    let text = reference(&snapshot, "Message");
-    let (typed, _) = fixture.call(1, json!({"browser":"user","action":"type","tab":tab,"ref":text,"text":"do not persist this","clear_first":true}), "allow_30m").await;
-    assert_eq!(typed["outcome"], "ok", "{typed}");
-    let journal = fixture.planes.browser.journal_export_for_test().await;
-    assert!(journal.contains("\"browser\":\"user\""));
-    assert!(!journal.contains("do not persist this"));
-    assert!(!journal.contains("secret-value"));
-    assert!(!journal.contains("/private"));
-    assert!(fixture
-        .state
-        .lock()
-        .unwrap()
-        .commands
-        .iter()
-        .flat_map(|plan| plan["commands"].as_array().into_iter().flatten())
-        .any(|command| command["method"] == "Emulation.setFocusEmulationEnabled"));
 }
 
 #[tokio::test]

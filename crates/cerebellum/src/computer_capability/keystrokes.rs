@@ -761,7 +761,9 @@ pub(crate) fn post_call_made(
             refusal,
             held_state,
         } => Some(*posts_returned > 0 || failed_call(refusal) || released(held_state)),
-        // Stopped at the gate before the intent was committed: no post call.
+        // The driver returned from delivery, but its evidence did not establish containment.
+        DispatchError::DispatchOutcomeUnknown { .. } => Some(true),
+        // Refused at the gate, before asking the platform to post.
         DispatchError::DispatchStopped => Some(false),
         _ => None,
     };
