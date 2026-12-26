@@ -359,25 +359,16 @@ impl Record {
     }
 
     /// This record as delivered in a reply that arrived when the consent
-    /// desk's elapsed clock read `received_uptime_ns`. Only a declaration on
-    /// the receiving route vouches for the meaning of the wire field.
-    pub(crate) fn received_at(
-        mut self,
-        received_uptime_ns: Option<u64>,
-        features: Option<super::features::CingulateFeatures>,
-    ) -> Self {
+    /// desk's elapsed clock read `received_uptime_ns`.
+    pub(crate) fn received_at(mut self, received_uptime_ns: Option<u64>) -> Self {
         self.received_uptime_ns = received_uptime_ns;
-        self.answered_uptime_ms = super::features::negotiated(features)
-            .answer_uptime
-            .then(|| self.raw.get("answered_uptime_ms").and_then(Value::as_u64))
-            .flatten();
+        self.answered_uptime_ms = self.raw.get("answered_uptime_ms").and_then(Value::as_u64);
         self
     }
 
     /// The suspend-inclusive uptime, in whole milliseconds since boot rounded
     /// down, at which the local computer first accepted the answer. `None`
-    /// unless the receiving route advertised the capability and the record
-    /// carried an unsigned integer.
+    /// unless the received record carried an unsigned integer.
     pub fn answered_uptime_ms(&self) -> Option<u64> {
         self.answered_uptime_ms
     }

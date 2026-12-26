@@ -13,9 +13,9 @@ fn accepted_at(id: &str, choice: &str, stamp: u64, accepted: u64) -> Value {
 }
 
 #[tokio::test]
-async fn chrome_direct_answer_uptime_capability_controls_timed_grants_only() {
+async fn chrome_direct_answers_use_the_elapsed_time_the_record_carries() {
     for (choice, capability, granted) in [
-        (SITE, false, false),
+        (SITE, false, true),
         (SITE, true, true),
         (ALWAYS, false, true),
     ] {
@@ -36,10 +36,10 @@ async fn chrome_direct_answer_uptime_capability_controls_timed_grants_only() {
 }
 
 #[tokio::test]
-async fn chrome_delayed_answer_uptime_capability_is_read_on_the_receiving_route() {
+async fn chrome_delayed_answers_use_the_elapsed_time_the_record_carries() {
     for (choice, receiving, granted) in [
-        (SITE, Some(false), false),
-        (SITE, None, false),
+        (SITE, Some(false), true),
+        (SITE, None, true),
         (SITE, Some(true), true),
         (ALWAYS, None, true),
     ] {

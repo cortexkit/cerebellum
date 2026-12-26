@@ -102,6 +102,47 @@ async fn timed_takeover_card_discloses_the_app_and_duration_without_the_agent_id
 }
 
 #[tokio::test]
+async fn takeover_without_advertised_elapsed_time_allows_only_one_action() {
+    let service = CardService::new();
+    lock(&service.state).no_answer_uptime = true;
+    let context = context(TestCarrier::new(&service));
+    let grants = grants();
+    grants.set_takeover_timed(true);
+    let target = editor();
+    let clock = booted();
+    let cancel = CancelHandle::pending();
+    for _ in 0..2 {
+        let admission = grants.require_takeover_dispatch_for_process(
+            TakeoverAction::Move,
+            &target,
+            "Example Editor".into(),
+            &context,
+            &cancel,
+            &clock,
+        );
+        tokio::pin!(admission);
+        let card = tokio::select! {
+            result = &mut admission => panic!("expected a once card, got {:?}", result.err()),
+            card = service.card(1, 1) => card,
+        };
+        let body = serde_json::from_slice::<Value>(&card.body).unwrap();
+        let options = body["params"]["options"].as_array().unwrap();
+        assert_eq!(options[0]["label"], "Allow this takeover once");
+        assert!(options.iter().all(|option| option["id"] != COMPUTER_30M));
+        assert!(service.answer(
+            card.header.corr,
+            ScriptedAnswer::Answered(json!({"decision":"allow_once", "answered_uptime_ms":1})),
+        ));
+        let dispatch = tokio::time::timeout(HANG_GUARD, admission)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!dispatch.timed());
+        assert!(dispatch.into_token().admits(TakeoverAction::Move));
+    }
+}
+
+#[tokio::test]
 async fn a_different_app_requires_its_own_takeover_approval() {
     let service = CardService::new();
     let context = context(TestCarrier::new(&service));

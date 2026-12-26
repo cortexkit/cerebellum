@@ -14,6 +14,7 @@ use subc_protocol::{Flags, Principal, Priority, PROTOCOL_VERSION};
 struct ServiceState {
     card_picks: bool,
     card_check_setting: bool,
+    no_answer_uptime: bool,
     defer_awaits: bool,
     requests: Vec<Value>,
     consumed: usize,
@@ -222,9 +223,13 @@ impl CingulateOpener for Arc<CardService> {
 struct ServiceRoute(Arc<CardService>);
 impl CingulateRoute for ServiceRoute {
     fn features(&self) -> Option<crate::cingulate_client::features::CingulateFeatures> {
-        let (card_picks, card_check_setting) = {
+        let (card_picks, card_check_setting, no_answer_uptime) = {
             let state = lock(&self.0.state);
-            (state.card_picks, state.card_check_setting)
+            (
+                state.card_picks,
+                state.card_check_setting,
+                state.no_answer_uptime,
+            )
         };
         Some(crate::cingulate_client::features::CingulateFeatures {
             option_group: true,
@@ -236,7 +241,7 @@ impl CingulateRoute for ServiceRoute {
             transient_preview_once: false,
             option_presence: false,
             deny_revoke_check: false,
-            answer_uptime: true,
+            answer_uptime: !no_answer_uptime,
             card_check_setting,
             permissions_sign: false,
             option_grant: false,

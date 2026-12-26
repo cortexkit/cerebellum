@@ -608,10 +608,7 @@ async fn profile_site_answers_keep_the_row_id_and_bind_worker_choices_before_fil
                 "answered_choice_id":choice,"answered_at_ms":store.now_ms(),
                 "answered_uptime_ms":uptime.now_ms()}))
             .unwrap()
-            .received_at(
-                store.arrival_uptime_ns(),
-                super::super::features::test_answer_uptime(),
-            );
+            .received_at(store.arrival_uptime_ns());
             let result = plane
                 .settle_browser_grant_sync(
                     &id,

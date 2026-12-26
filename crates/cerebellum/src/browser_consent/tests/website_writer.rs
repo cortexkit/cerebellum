@@ -1037,16 +1037,14 @@ mod effect {
         assert_eq!(fixture.effect("held"), expected);
     }
 
-    /// An in-call 30-minute answer is granted only when the Approvals route
-    /// that delivered it advertises `answer-uptime/v1`, because only then is
-    /// its acceptance time on this computer's elapsed clock trusted. An
-    /// Always answer has no elapsed lease, so it is granted either way.
+    /// The delivered record's elapsed time counts even if the Approvals route
+    /// didn't advertise that it could send one.
     #[tokio::test]
-    async fn profile_direct_answer_uptime_capability_controls_timed_grants_only() {
+    async fn profile_writer_uses_the_elapsed_time_the_record_carries() {
         use crate::cingulate_client::features::CingulateFeatures;
         use crate::management::BrowserGrantChoice::{OriginAlways, SiteThirtyMinutes};
         for (option, choice, capability, granted) in [
-            (SITE, SiteThirtyMinutes, false, false),
+            (SITE, SiteThirtyMinutes, false, true),
             (SITE, SiteThirtyMinutes, true, true),
             (ALWAYS, OriginAlways, false, true),
         ] {
