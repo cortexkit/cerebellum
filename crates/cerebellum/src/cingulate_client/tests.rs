@@ -794,6 +794,38 @@ async fn an_app_card_join_replaces_the_registry_entry_across_sessions() {
     assert!(!replaced.lifecycle.answered);
 }
 
+/// The person sees the card of the first call, whatever a later call would have said
+/// about the desktop's accessibility support.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_joined_app_card_offers_what_the_first_one_said() {
+    for offered in [false, true] {
+        let cingulate = ScriptedCingulate::new();
+        cingulate
+            .then(wire::CONSENT_REQUEST, created())
+            .then(wire::CONSENT_REQUEST, created());
+        let desk = ConsentDesk::new(Arc::new(cingulate));
+        for (session, says) in [("sc_head_first", offered), ("sc_head_second", !offered)] {
+            let mut card = vector_card(CardKind::AppControl);
+            if says {
+                card.params["facts"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"label": "Accessibility", "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."}));
+            }
+            let (live, _) = live_call(session);
+            let mut session = desk.session(&live).await.unwrap();
+            let id = session
+                .raise_fixture(card, "com.apple.TextEdit")
+                .await
+                .unwrap();
+            let raised = desk.raised(&id).unwrap();
+            assert_eq!(raised.session, *live.session());
+            assert_eq!(raised.lifecycle.enables_linux_accessibility, offered);
+        }
+    }
+}
+
 /// Every card kind goes out as its golden request.
 #[tokio::test]
 async fn every_card_kind_is_raised_with_cingulate() {

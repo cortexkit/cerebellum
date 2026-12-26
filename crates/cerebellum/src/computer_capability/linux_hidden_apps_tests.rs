@@ -5,8 +5,8 @@ use cerebellum_linux::atspi::fixture::SwitchReading;
 
 use super::*;
 
-const LISTED: &str = "Some open apps can't be seen because the desktop's accessibility support is off. To change that, the person runs `gsettings set org.gnome.desktop.interface toolkit-accessibility true` once in a terminal, then closes the app and opens it again.";
-const REFUSED: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. To change that, the person runs `gsettings set org.gnome.desktop.interface toolkit-accessibility true` once in a terminal, then closes the app and opens it again.";
+const LISTED: &str = "Some open apps can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
+const REFUSED: &str = "The app isn't open, or it can't be seen because the desktop's accessibility support is off. Call `open_app` for the installed app so the person can allow it and switch the support on.";
 
 /// The words an agent reads for this reply.
 fn shown(reply: &Value) -> String {
