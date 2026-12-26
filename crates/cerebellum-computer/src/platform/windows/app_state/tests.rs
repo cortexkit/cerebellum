@@ -59,6 +59,20 @@ fn windows_running_instances_refuse_a_blocked_sibling_of_the_same_principal() {
         1
     );
 
+    for (apps, found) in [(vec![reading(1, live.clone())], 1), (Vec::new(), 0)] {
+        let beside_an_unread_window = IdentityInventory {
+            apps,
+            unattributed_windows: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            instances_for_principal(beside_an_unread_window, &principal, blocked)
+                .unwrap()
+                .len(),
+            found
+        );
+    }
+
     let mut sibling = live.clone();
     sibling.image_name = "Alfonso.exe".into();
     let colliding = IdentityInventory {

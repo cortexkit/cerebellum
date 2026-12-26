@@ -158,7 +158,8 @@ pub(crate) fn resolve_in_inventory(
         .iter()
         .filter(|app| matching_names(app, target))
         .collect();
-    if matches.is_empty() {
+    let full_name = !matches.is_empty();
+    if !full_name {
         matches = inventory
             .apps
             .iter()
@@ -187,7 +188,11 @@ pub(crate) fn resolve_in_inventory(
             Err(unreadable("an app with this name could not be identified"))
         };
     }
-    inventory.require_complete().map_err(unreadable)?;
+    // Part of a name may mean the window whose program couldn't be read. An app's
+    // full name means the app that was found.
+    if !full_name {
+        inventory.require_complete().map_err(unreadable)?;
+    }
     let principals: BTreeSet<_> = matches
         .iter()
         .map(|app| app.identity.principal.to_string())
@@ -651,16 +656,26 @@ mod tests {
     }
 
     #[test]
-    fn windows_target_refuses_one_visible_match_in_a_partial_inventory() {
-        let visible = fixture(2, 1, "viewer.exe", "Ordinary");
+    fn windows_an_app_found_by_its_full_name_is_used_beside_an_unread_window() {
+        let visible = fixture(2, 1, "viewer.exe", "Ordinary Viewer");
         let canonical = visible.identity.principal.to_string();
         let mut inventory = IdentityInventory {
             apps: vec![visible],
-            unreadable: vec!["Unrelated looking title".into()],
+            unreadable: vec!["Task Manager".into(), "Taskmgr.exe".into()],
             unattributed_windows: 1,
             ..Default::default()
         };
-        for target in [&canonical, "Ordinary"] {
+        for target in [canonical.as_str(), "Ordinary Viewer", "viewer.exe"] {
+            assert!(
+                matches!(
+                    resolve_in_inventory(target, &inventory),
+                    Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+                ),
+                "{target}"
+            );
+        }
+        // Part of a name, an app that wasn't found, and the unread program itself.
+        for target in ["Ordinary", "Other App", "Task Manager", "Taskmgr.exe"] {
             assert_eq!(
                 resolve_in_inventory(target, &inventory).unwrap_err()["detail"]["reason"],
                 "app_identity_unreadable",
@@ -669,7 +684,7 @@ mod tests {
         }
         inventory.unattributed_windows = 0;
         assert!(matches!(
-            resolve_in_inventory(&canonical, &inventory),
+            resolve_in_inventory("Ordinary", &inventory),
             Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
         ));
     }
