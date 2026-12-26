@@ -62,7 +62,7 @@ impl RecipientScope {
         match self {
             Self::Exact { value } => effect.names(value, recipient),
             Self::Domain { value } => address_parts(recipient)
-                .is_some_and(|(_, domain)| value.eq_ignore_ascii_case(domain)),
+                .is_some_and(|(_, domain)| effect.names_domain(value, domain)),
             Self::Anyone {} => address_parts(recipient).is_some(),
         }
     }
@@ -78,6 +78,22 @@ impl Effect {
             Self::Allow => address_eq(in_rule, address),
             Self::Block => may_be_one_mailbox(in_rule, address),
         }
+    }
+
+    /// The same for a whole domain. Someone who refuses "example.com" doesn't want
+    /// emails to "mail.example.com" either, and a refusal that counts on several
+    /// computers says so too. An Allow stays with exactly the domain that was shown.
+    fn names_domain(self, in_rule: &str, domain: &str) -> bool {
+        let below = || {
+            domain
+                .len()
+                .checked_sub(in_rule.len() + 1)
+                .is_some_and(|dot| {
+                    domain.as_bytes()[dot] == b'.'
+                        && domain[dot + 1..].eq_ignore_ascii_case(in_rule)
+                })
+        };
+        in_rule.eq_ignore_ascii_case(domain) || self == Self::Block && below()
     }
 }
 
@@ -152,6 +168,25 @@ mod tests {
             }
         }
         assert!(Effect::Allow.names("boss+x@example.org", "boss+x@Example.org"));
+    }
+
+    #[test]
+    fn only_a_block_for_a_domain_covers_what_is_below_it() {
+        let scope = RecipientScope::Domain {
+            value: "example.org".into(),
+        };
+        for (recipient, block, allow) in [
+            ("a@example.org", true, true),
+            ("a@Example.org", true, true),
+            ("a@mail.example.org", true, false),
+            ("a@deep.Mail.example.ORG", true, false),
+            ("a@notexample.org", false, false),
+            ("a@example.org.evil.test", false, false),
+            ("a@org", false, false),
+        ] {
+            assert_eq!(scope.covers(Effect::Block, recipient), block, "{recipient}");
+            assert_eq!(scope.covers(Effect::Allow, recipient), allow, "{recipient}");
+        }
     }
 
     #[test]

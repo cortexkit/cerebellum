@@ -130,7 +130,7 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(lines.len(), 4, "{log}");
-        for pair in lines.chunks_exact(2) {
+        for pair in lines.as_chunks::<2>().0 {
             assert_eq!(pair[0]["do"], "begin", "{log}");
             assert_eq!(pair[1]["do"], "end", "{log}");
             assert_eq!(pair[0]["id"], pair[1]["id"], "{log}");
