@@ -6102,7 +6102,7 @@ mod tests {
         );
         assert!(
             driver.pipe.writes[2]["params"].get("clip").is_none(),
-            "a viewport under the vision cap must not send a clip"
+            "a Chrome that doesn't say where the page stands gets no made-up clip"
         );
     }
 
@@ -6304,7 +6304,7 @@ mod tests {
     }
 
     #[test]
-    fn screenshot_full_omits_the_clip_even_when_the_viewport_exceeds_the_vision_cap() {
+    fn screenshot_full_keeps_the_native_size_of_the_pages_own_rectangle() {
         let (css_viewport, device_viewport) = oversized_css_viewport();
         let mut driver = screenshot_driver_with_viewport(css_viewport, device_viewport, 1.0);
         let mut clock = FakeClock::new();
@@ -6313,10 +6313,26 @@ mod tests {
             .screenshot_for_test("route-own", 7, 100, true, &mut clock)
             .expect("the CDP responses describe a coherent screenshot");
 
-        assert!(
-            driver.pipe.writes[2]["params"].get("clip").is_none(),
-            "full must skip resize rather than send a clip: {}",
-            driver.pipe.writes[2]["params"]
+        assert_eq!(
+            driver.pipe.writes[2]["params"]["clip"],
+            json!({"x":40.0,"y":80.0,"width":3136.0,"height":1200.0,"scale":1.0})
+        );
+    }
+
+    /// Windows and Linux draw a classic scrollbar beside the page. A bitmap
+    /// that holds it is wider than the CSS viewport its points are mapped to.
+    #[test]
+    fn a_picture_that_needs_no_scaling_leaves_the_scrollbar_out() {
+        let viewport = json!({"offsetX":0.0,"offsetY":0.0,"pageX":0.0,"pageY":600.0,"clientWidth":1185.0,"clientHeight":657.0,"scale":1.0});
+        let mut driver = screenshot_driver_with_viewport(viewport.clone(), viewport, 1.0);
+
+        driver
+            .screenshot_for_test("route-own", 7, 100, false, &mut FakeClock::new())
+            .expect("the CDP responses describe a coherent screenshot");
+
+        assert_eq!(
+            driver.pipe.writes[2]["params"]["clip"],
+            json!({"x":0.0,"y":600.0,"width":1185.0,"height":657.0,"scale":1.0})
         );
     }
 
