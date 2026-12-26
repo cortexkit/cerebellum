@@ -1,4 +1,4 @@
-//! What tells the module's reader to look, apart from the calls: Approvals says
+//! What tells the module's reader to look while no agent calls: Approvals says
 //! that a card was settled ([`card_settled`]), or the daemon's catalog changed, as
 //! it does when Approvals comes back or was updated.
 //!

@@ -353,6 +353,7 @@ fn card_answer_write_failure_uses_pending_recovery_remedy_only_while_fenced() {
             },
             offered: vec![ALLOW_ALWAYS],
             identity: Some(SignedByFixtureTeam.identity().unwrap()),
+            restored: false,
         };
         if fenced {
             fail_grant_write_at(&[FaultPoint::Grant, FaultPoint::RecoveryBefore]);
@@ -1489,6 +1490,7 @@ async fn writable_app_refuses_standing_whole_computer_and_forged_computer_always
         },
         offered: vec![COMPUTER_ALWAYS],
         identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        restored: false,
     };
     let answer = CardEnding::Granted {
         choice_id: COMPUTER_ALWAYS.into(),
@@ -1677,6 +1679,7 @@ fn app_and_takeover_card_answers_replace_in_place_and_worker_always_is_refused()
         },
         offered: vec![ALLOW_30M, ALLOW_ALWAYS, COMPUTER_30M, COMPUTER_ALWAYS],
         identity: Some(SignedByFixtureTeam.identity().unwrap()),
+        restored: false,
     };
     for (temporary, permanent, subject) in [
         (
@@ -1850,6 +1853,7 @@ fn a_stripped_computer_danger_answer_never_mints_a_row() {
         },
         offered: vec![ALLOW_ONCE, COMPUTER_30M, COMPUTER_ALWAYS, DENY],
         identity: None,
+        restored: false,
     };
     assert!(matches!(
         grants.apply_answer(

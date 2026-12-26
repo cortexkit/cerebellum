@@ -16,6 +16,8 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+mod restart;
+
 const MINUTE: u64 = 60_000;
 /// Later than today, so that a start never takes a removal for an old one by the
 /// real clock.

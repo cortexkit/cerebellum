@@ -38,6 +38,10 @@ impl Offered {
     fn holds(&self) -> bool {
         self.0.load(Ordering::Acquire) == OFFERED
     }
+
+    fn is_missing(&self) -> bool {
+        self.0.load(Ordering::Acquire) == NOT_OFFERED
+    }
 }
 
 /// Whether the answer to a card may be applied now.
@@ -114,6 +118,11 @@ impl ConsentDesk {
     /// Whether the module's own route is the only reader now.
     pub(crate) fn reads_own_cards(&self) -> bool {
         self.offered.holds()
+    }
+
+    /// Whether Approvals said that it doesn't have the module's own route.
+    pub(super) fn only_chats_read(&self) -> bool {
+        self.offered.is_missing()
     }
 
     pub(super) fn note_offer(&self, features: Option<CingulateFeatures>) {
@@ -240,10 +249,21 @@ impl DeskSession<'_> {
                 .is_some_and(|live| super::may_apply_from(card, live))
     }
 
-    /// Whether the answer in `record` can't count for `card`, whoever reads it.
+    /// Whether the answer in `record` can't count for `card`, whoever reads it. Of the
+    /// answers after the end of a chat only a permission that belongs to the Fonso
+    /// counts (see [`super::saved_write`]).
     pub(super) fn is_void(&self, card: &RaisedCard, record: &Record) -> bool {
+        let grants_the_fonso = || {
+            record
+                .answered_choice_id
+                .as_ref()
+                .is_some_and(|choice| choice != "allow_once" && card.grant_ids.contains(choice))
+        };
         self.own.is_some()
-            && (card.lifecycle.ended || card.lifecycle.taken_back || !same_agent(record, card))
+            && (card.lifecycle.ended
+                || card.lifecycle.taken_back
+                || !same_agent(record, card)
+                || (card.lifecycle.chat_over && !grants_the_fonso()))
     }
 }
 

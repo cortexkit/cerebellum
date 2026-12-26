@@ -228,6 +228,12 @@ impl Participant {
         self.released.extend(released::call_agents(facts))
     }
 
+    /// A participant that keeps its files under `home`.
+    #[cfg(test)]
+    pub(crate) fn at(home: &Path) -> Self {
+        Self::with_data_home(Some(home))
+    }
+
     /// Resolves when a release of `agent` would stop waiting for its calls.
     #[cfg(all(test, app_commands_reviewed))]
     pub(crate) async fn calls_ended_for_test(&self, agent: &str) {

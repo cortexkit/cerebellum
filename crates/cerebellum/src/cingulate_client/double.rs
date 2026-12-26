@@ -155,6 +155,12 @@ impl ScriptedCingulate {
         Arc::clone(self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn offer_own_cards(&self, offered: bool) {
+        let mut features = self.features.lock().unwrap();
+        features.get_or_insert_with(Default::default).own_cards = offered;
+    }
+
     pub fn then(self: &Arc<Self>, method: &'static str, reply: Reply) -> &Arc<Self> {
         self.script.lock().unwrap().push_back((method, reply));
         self
@@ -211,6 +217,12 @@ impl CingulateOpener for Arc<ScriptedCingulate> {
             }
             Ok(Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>)
         })
+    }
+
+    fn open_own(&self) -> BoxFuture<'_, Result<Box<dyn CingulateRoute>, CallError>> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        let route = Box::new(ScriptedRoute(Arc::clone(self))) as Box<dyn CingulateRoute>;
+        Box::pin(async { Ok(route) })
     }
 
     fn features(&self) -> BoxFuture<'_, Option<super::features::CingulateFeatures>> {

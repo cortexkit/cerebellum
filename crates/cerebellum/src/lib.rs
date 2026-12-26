@@ -1835,6 +1835,7 @@ fn forget_conversation_cards(planes: &Planes, conversation_key: &str) {
     for session in sessions {
         let _ = planes.consent.forget_session(&session);
     }
+    planes.consent_drain.look();
     let _ = planes
         .calls
         .end_consent_conversation(conversation_key, wall_clock_ms());

@@ -1,9 +1,9 @@
 //! Approvals says on the message bus that one of our cards was settled.
 //!
 //! The notice carries no answer, and it isn't kept for a reader who is away. It
-//! only means that a look at the answers is worthwhile. It is subscribed to as the
-//! turn hints are: raw, on the module's one connection, and again after that
-//! connection was replaced.
+//! only means that a look at the answers is worthwhile. So it is an ordinary
+//! subscription without a saved position, like the one in `turn_hints`, and it is
+//! made again after the bus connection was replaced.
 
 use cortexkit_bus_naming::{participant_permissions, AccountNames, Operation};
 

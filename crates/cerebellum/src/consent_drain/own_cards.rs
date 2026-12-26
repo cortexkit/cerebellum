@@ -212,8 +212,11 @@ async fn read_all(planes: &Planes) -> Vec<String> {
         .await;
     if !desk.reads_own_cards() {
         // An older Approvals gets no route that it couldn't use.
-        desk.peer_features().await;
+        let known = desk.peer_features().await.is_some();
         if !desk.reads_own_cards() {
+            if known {
+                desk.forget_cards_without_a_chat();
+            }
             return Vec::new();
         }
     }

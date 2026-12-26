@@ -11,7 +11,9 @@
 
 use super::publication::HeldPublications;
 use super::{AgentGrant, AgentGrantStoreError, AgentGrants};
-use crate::cingulate_client::answer_time::{thirty_minutes_left, THIRTY_MINUTES_MS};
+use crate::cingulate_client::answer_time::{
+    in_the_same_run, thirty_minutes_left, Moment, THIRTY_MINUTES_MS,
+};
 use crate::fleet_permissions::{SignedPermission, SignedRow};
 #[cfg(not(test))]
 use cerebellum_core::clock::MonotonicClock;
@@ -33,6 +35,17 @@ pub(crate) struct WebsiteTime {
 impl WebsiteTime {
     pub(super) fn continuous(&self) -> bool {
         self.epoch.is_some()
+    }
+
+    /// This reading, to be saved with a card.
+    pub(crate) fn moment(&self) -> Moment {
+        Moment {
+            uptime_ms: self
+                .epoch
+                .is_some()
+                .then_some(self.uptime_ns / NANOS_PER_MS),
+            wall_ms: self.wall_ms,
+        }
     }
 
     /// The elapsed-clock end, in nanoseconds, of a 30-minute website
@@ -339,6 +352,21 @@ impl AgentGrants {
         WebsiteTime {
             removals_known,
             ..state.websites.sample(self)
+        }
+    }
+
+    /// The time at which an earlier run of the module raised a card. An answer for 30
+    /// minutes can only be measured against it if the computer wasn't started again
+    /// since. Otherwise the reading of the elapsed clock is left out.
+    pub(crate) fn website_time_at(&self, raised: Moment) -> WebsiteTime {
+        let now = self.moment();
+        let mut state = self.state.lock();
+        let epoch = state.websites.sample(self).epoch;
+        WebsiteTime {
+            wall_ms: raised.wall_ms,
+            uptime_ns: raised.uptime_ms.unwrap_or(0).saturating_mul(NANOS_PER_MS),
+            epoch: epoch.filter(|_| in_the_same_run(raised, now)),
+            removals_known: 0,
         }
     }
 

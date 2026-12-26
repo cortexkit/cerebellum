@@ -43,6 +43,13 @@ pub struct AppliedSettlement {
 /// `ApplyFailed` in that case, so the drain cannot ack before the holder's write.
 pub trait ConsentEffects: Send + Sync {
     fn has_pending(&self, card: &RaisedCard) -> bool;
+
+    /// Put the record of a card together again from what was saved with it, after a
+    /// restart for example. Returns whether there is one now. Without one no answer to
+    /// the card can count, and the card is taken back.
+    fn restore(&self, _card: &RaisedCard) -> bool {
+        false
+    }
     #[cfg(windows)]
     fn check_remote_pending(&self, _card: &RaisedCard) -> bool {
         false
@@ -305,7 +312,11 @@ async fn sweep_card(
         settle_forgotten(&card.elicitation_id);
         return Ok(true);
     }
-    if card.kind.single_use() || card.lifecycle.deferred_use || adapter.has_pending(card) {
+    if card.kind.single_use()
+        || card.lifecycle.deferred_use
+        || adapter.has_pending(card)
+        || (desk.reads_own_cards() && adapter.restore(card))
+    {
         return Ok(true);
     }
     let record = match session.get(&card.elicitation_id).await {
@@ -355,7 +366,10 @@ impl Pass<'_> {
                     let adapter = effects.get(&card.kind).ok_or_else(|| {
                         ApplyFailed("the card's flow has not registered a consent adapter".into())
                     })?;
-                    if !card.kind.single_use() && !adapter.has_pending(card) {
+                    if !card.kind.single_use()
+                        && !adapter.has_pending(card)
+                        && !(desk.reads_own_cards() && adapter.restore(card))
+                    {
                         // A signed permission needs nothing from before a restart.
                         crate::browser_consent::note_enclosed(desk, record);
                         return Ok(match record.enclosed {
@@ -431,6 +445,8 @@ pub(crate) async fn detach_ended_programs(planes: &Planes, live: &LiveCall) {
 
 pub(crate) fn forget_session(planes: &Planes, session: &SessionKey) {
     let _ = planes.consent.forget_session(session);
+    // Some of its cards have to be taken back.
+    planes.consent_drain.look();
     #[cfg(windows)]
     planes
         .management
@@ -442,6 +458,7 @@ pub(crate) fn forget_sessions_before(planes: &Planes, stamp: &subc_protocol::sco
     let _ = planes
         .consent
         .forget_sessions_before(&owner, &stamp.scope_ref, stamp.scope_epoch);
+    planes.consent_drain.look();
     #[cfg(windows)]
     planes.management.end_windows_rebind_sessions(|session| {
         session.precedes(&owner, &stamp.scope_ref, stamp.scope_epoch)

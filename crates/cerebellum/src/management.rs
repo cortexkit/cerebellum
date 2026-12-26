@@ -2217,10 +2217,18 @@ impl ManagementPlane {
     /// does not come here: browser grants outlive a route, and a session that
     /// reconnects keeps them.
     pub async fn end_browser_conversation(&self, conversation_key: &str) {
+        let mut over = Vec::new();
         self.pending_browser_grants
             .lock()
             .unwrap()
-            .retain(|_, pending| pending.conversation_key != conversation_key);
+            .retain(|id, pending| {
+                let ends = pending.conversation_key == conversation_key;
+                if ends {
+                    over.push(id.clone());
+                }
+                !ends
+            });
+        self.browser_consent.forget(&over);
         self.agent_website_order
             .lock()
             .unwrap()
@@ -4533,6 +4541,7 @@ mod tests {
 }
 
 mod agent_enforcement;
+pub(crate) use agent_enforcement::website_writes;
 pub(crate) use agent_enforcement::{lasting_choice_on, WebsiteAnswer};
 mod existing_profiles;
 pub(crate) mod retained_browser_ops;

@@ -46,7 +46,9 @@ mod own_cards;
 pub(crate) use own_cards::same_agent;
 pub(crate) use own_cards::{writes_permission, Admitted, Gate, OwnPass};
 mod program;
+mod saved_write;
 use program::Waiting;
+pub(crate) use saved_write::{OptionWrite, SavedWrite};
 mod website;
 pub(crate) use website::agent_answer_precedes;
 pub(crate) use website::WebsiteEffect;
@@ -330,9 +332,12 @@ pub enum LetGo {
     /// answer: the card is detached and stays answerable, and its answer
     /// reaches the agent as a late answer.
     Detach,
-    /// Nobody is left to want the answer (the conversation is gone, the
-    /// session said goodbye, or the module is draining): the card is
-    /// withdrawn. A card a program's call is still suspended on is left open
+    /// The module stops. A card whose answer counts after the restart all the
+    /// same stays open, and the next call about the same thing joins it. Any
+    /// other is withdrawn.
+    Stopping,
+    /// Nobody is left to want the answer (the conversation is gone, or the
+    /// session said goodbye): the card is withdrawn. A card a program's call is still suspended on is left open
     /// instead.
     Withdraw,
 }
@@ -446,6 +451,19 @@ pub struct CardLifecycle {
     /// Older builds ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) taken_back: bool,
+    /// The chat that asked is over, but the answer still counts for the Fonso. No
+    /// call joins the card any more. Older builds ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) chat_over: bool,
+    /// What the answer writes, for a card about websites in the Fonso's own browser or
+    /// about an app. Older builds ignore it: after a restart they take the card back
+    /// and ask again.
+    #[serde(
+        default,
+        deserialize_with = "saved_write::tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) saved_write: Option<SavedWrite>,
     /// When the card was raised, by the desk's clock. An answer to it came no
     /// earlier, which bounds a 30-minute choice whose record carries no answer
     /// time. Absent from cards raised by older builds, which ignore it.
@@ -1146,6 +1164,7 @@ impl ConsentDesk {
             .filter(|card| {
                 card.lifecycle.answered
                     && !card.lifecycle.ended
+                    && !card.lifecycle.chat_over
                     && card.lifecycle.final_report.is_none()
             })
             .map(|card| card.session.clone())
@@ -1167,6 +1186,7 @@ impl ConsentDesk {
                 && !card.lifecycle.answered
                 && !card.lifecycle.ended
                 && !card.site_answer_is_void()
+                && !self.outlives_a_restart(card)
         })
     }
 
@@ -1209,6 +1229,7 @@ impl ConsentDesk {
                     && card.session == *session
                     && card.subject == subject
                     && !card.site_answer_is_void()
+                    && !card.lifecycle.chat_over
                     && !self.is_lost_to_a_call(card)
             })
             .cloned()
@@ -1522,7 +1543,11 @@ impl ConsentDesk {
     /// No route to the consent service is opened: the session has ended, so
     /// it can no longer authorize such a route.
     pub fn forget_session(&self, session: &SessionKey) -> Result<(), String> {
-        self.end_sessions(|owner| owner == session);
+        self.forget_chat(session, false)
+    }
+
+    fn forget_chat(&self, session: &SessionKey, agent_gone: bool) -> Result<(), String> {
+        self.end_sessions(|owner| owner == session, agent_gone);
         lock(&self.single_use)
             .approvals
             .retain(|(owner, _), _| owner != session);
@@ -1541,7 +1566,7 @@ impl ConsentDesk {
         epoch: u64,
     ) -> Result<(), String> {
         let ended = |session: &SessionKey| session.precedes(owner, scope_ref, epoch);
-        self.end_sessions(ended);
+        self.end_sessions(ended, false);
         lock(&self.single_use)
             .approvals
             .retain(|(session, _), _| !ended(session));
@@ -1582,7 +1607,7 @@ impl ConsentDesk {
             (sessions, open)
         };
         for session in &sessions {
-            self.forget_session(session)?;
+            self.forget_chat(session, true)?;
         }
         // An earlier attempt can have ended them here and failed to save that.
         let unsaved = *lock(&self.saving);
@@ -1597,11 +1622,16 @@ impl ConsentDesk {
         !lock(&self.single_use).approvals.is_empty()
     }
 
-    fn end_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
+    fn end_sessions(&self, ended: impl Fn(&SessionKey) -> bool, agent_gone: bool) {
         let mut website = lock(&self.website);
         website.end_sessions(&ended);
         let mut registry = lock(&self.registry);
+        let mut kept = BTreeSet::new();
         for card in registry.values_mut().filter(|card| ended(&card.session)) {
+            if self.keep_after_chat(card, agent_gone) {
+                kept.insert(card.elicitation_id.clone());
+                continue;
+            }
             card.lifecycle.ended = true;
             card.lifecycle.approval = None;
             if card.lifecycle.answered && card.lifecycle.final_report.is_none() {
@@ -1622,6 +1652,7 @@ impl ConsentDesk {
         let protected = website.protected(&registry);
         registry.retain(|id, card| {
             !ended(&card.session)
+                || kept.contains(id)
                 || protected.contains(id)
                 || (card.lifecycle.answered && !card.lifecycle.reported)
         });
@@ -2147,7 +2178,13 @@ impl DeskSession<'_> {
                 let _ = self.detach_or_withdraw(elicitation_id).await;
                 return (InCall::Cancelled, None);
             }
-            Woke::Cancelled(LetGo::Withdraw) => {
+            Woke::Cancelled(LetGo::Stopping)
+                if self.desk.reads_own_cards() && card.write().is_some() =>
+            {
+                let _ = self.detach_or_withdraw(elicitation_id).await;
+                return (InCall::Cancelled, None);
+            }
+            Woke::Cancelled(LetGo::Withdraw | LetGo::Stopping) => {
                 self.withdraw_unless_held(&card).await;
                 return (InCall::Cancelled, None);
             }
@@ -2757,7 +2794,7 @@ impl DeskSession<'_> {
                     }
                     (Apply::RemovedSince, ending) => (Apply::NoRecord, ending),
                     (_, Ending::Granted { choice_id }) if void => {
-                        if card.lifecycle.ended {
+                        if card.lifecycle.ended || card.lifecycle.chat_over {
                             nobody_left = Some(ExecutionReport {
                                 execution: Execution::ApprovedNotExecuted,
                                 reason: Some(ExecutionReason::SessionEnded),
