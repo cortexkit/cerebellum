@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -20,7 +20,7 @@ use crate::browser::fill::{
     PendingLimitReason, SecretUseAnswer, SecretUseRefusalReason, SecretUseRequest, SourceFuture,
     SourceUnavailable, VaultCard,
 };
-use crate::cingulate_client::features::{module_provides, CATALOG_DEADLINE};
+use crate::cingulate_client::features::{module_provides, read_module_provides, CATALOG_DEADLINE};
 
 /// Includes connection, authentication, route opening, and the single reply.
 pub const SECRET_USE_DEADLINE: Duration = Duration::from_secs(15);
@@ -29,6 +29,7 @@ pub struct VaultLoginSource {
     vault: Arc<dyn CookieVault>,
     deadline: Duration,
     connection_file: Option<PathBuf>,
+    last_features: Mutex<LoginVaultFeatures>,
 }
 
 impl VaultLoginSource {
@@ -37,7 +38,28 @@ impl VaultLoginSource {
             vault,
             deadline,
             connection_file: None,
+            last_features: Mutex::default(),
         }
+    }
+
+    async fn read_features(
+        &self,
+        provides: impl Future<Output = Option<[bool; 2]>>,
+    ) -> LoginVaultFeatures {
+        let reported = tokio::time::timeout(CATALOG_DEADLINE, provides).await;
+        let mut last = self
+            .last_features
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A missed catalog reply must not change who a question covers, or the
+        // vault can open a second card for the same login.
+        if let Ok(Some([workers_choice, edit])) = reported {
+            *last = LoginVaultFeatures {
+                workers_choice,
+                edit,
+            };
+        }
+        *last
     }
 }
 
@@ -46,6 +68,7 @@ pub fn production_source(path: PathBuf, module_id: String) -> Arc<dyn LoginMater
         vault: Arc::new(ClaustrumVault::supervised(path.clone(), module_id)),
         deadline: SECRET_USE_DEADLINE,
         connection_file: Some(path),
+        last_features: Mutex::default(),
     })
 }
 
@@ -59,18 +82,12 @@ impl LoginMaterialSource for VaultLoginSource {
             let Some(path) = &self.connection_file else {
                 return LoginVaultFeatures::default();
             };
-            let provides = module_provides(
+            let provides = read_module_provides(
                 path,
                 VAULT_MODULE_ID,
                 ["secret-workers-choice/v1", "secret-edit/v1"],
             );
-            let [workers_choice, edit] = tokio::time::timeout(CATALOG_DEADLINE, provides)
-                .await
-                .unwrap_or_default();
-            LoginVaultFeatures {
-                workers_choice,
-                edit,
-            }
+            self.read_features(provides).await
         })
     }
 
@@ -925,6 +942,29 @@ mod tests {
     struct ScriptVault {
         reply: Option<Result<Vec<u8>, VaultReachError>>,
         closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_vault_catalog_read_does_not_change_the_question() {
+        use std::future::{pending, ready};
+
+        let source = VaultLoginSource::new(
+            Arc::new(ScriptVault {
+                reply: None,
+                closed: Arc::default(),
+            }),
+            SECRET_USE_DEADLINE,
+        );
+        let first = source.read_features(ready(None)).await;
+        assert!(!first.workers_choice && !first.edit);
+        let read = source.read_features(ready(Some([true, true]))).await;
+        assert!(read.workers_choice && read.edit);
+        let missing = source.read_features(ready(None)).await;
+        assert!(missing.workers_choice && missing.edit);
+        let timed_out = source.read_features(pending()).await;
+        assert!(timed_out.workers_choice && timed_out.edit);
+        let downgraded = source.read_features(ready(Some([false, false]))).await;
+        assert!(!downgraded.workers_choice && !downgraded.edit);
     }
 
     struct Route {

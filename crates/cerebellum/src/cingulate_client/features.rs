@@ -107,20 +107,28 @@ pub(crate) async fn module_provides<const N: usize>(
     module_id: &str,
     capabilities: [&str; N],
 ) -> [bool; N] {
-    let entry = async {
-        let mut stream = super::route::connect_for_catalog(connection_file).await?;
-        let body = read_entry(&mut stream, module_id).await?;
-        match serde_json::from_slice(&body).ok()? {
-            subc_control::ClientControlResponse::CatalogList { modules, .. } => Some(modules),
-            _ => None,
-        }
+    read_module_provides(connection_file, module_id, capabilities)
+        .await
+        .unwrap_or([false; N])
+}
+
+/// Distinguish an unavailable declaration from one that lacks a capability.
+pub(crate) async fn read_module_provides<const N: usize>(
+    connection_file: &std::path::Path,
+    module_id: &str,
+    capabilities: [&str; N],
+) -> Option<[bool; N]> {
+    let mut stream = super::route::connect_for_catalog(connection_file).await?;
+    let body = read_entry(&mut stream, module_id).await?;
+    let subc_control::ClientControlResponse::CatalogList { modules, .. } =
+        serde_json::from_slice(&body).ok()?
+    else {
+        return None;
     };
-    let entry = entry.await;
-    capabilities.map(|capability| {
-        entry
-            .as_ref()
-            .is_some_and(|modules| provides(modules, module_id, capability))
-    })
+    modules
+        .iter()
+        .any(|entry| entry.module_id == module_id)
+        .then(|| capabilities.map(|capability| provides(&modules, module_id, capability)))
 }
 
 /// The body of the daemon's answer to `catalog.list` for one module.
