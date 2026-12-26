@@ -321,7 +321,7 @@ pub(super) async fn handle_admitted_keyed_tool_request(
         route: (frame.header.channel, frame.header.epoch),
     };
     let request = tool_result::KEYS_POSTED.scope(
-        std::cell::Cell::new(false),
+        tool_result::KeysPosted::default(),
         Box::pin(dispatch_keyed_tool_request(
             frame,
             writer,
@@ -1073,7 +1073,12 @@ async fn send_regenerated_replay(
 ) -> Result<(), ModuleError> {
     let (ver, channel, epoch, corr) = address;
     let plane = private_content::replay_plane(&reply);
-    let response = tool_response_frame(ver, channel, epoch, corr, reply)?;
+    // This task posted nothing. Whether the first call did decides if an
+    // unconfirmed reply is an error, so take that from the recorded reply.
+    let response = tool_result::KEYS_POSTED.sync_scope(
+        Arc::new(std::sync::atomic::AtomicBool::new(cached.keys_posted())),
+        || tool_response_frame(ver, channel, epoch, corr, reply),
+    )?;
     let delivered = serde_json::from_slice(&response.body).map_err(ModuleError::Json)?;
     private_content::mark_delivered(planes, facts, plane, &delivered).await;
     if !cached.permits_disclosure() {
@@ -1141,6 +1146,7 @@ pub(super) struct CallObservation {
     pub(super) origin: cerebellum_core::journal::CallOriginRecord,
     pub(super) call_key: Option<String>,
     reply_release: Option<Arc<grant_enforcement::reply_release::Collector>>,
+    keys_posted: Option<tool_result::KeysPosted>,
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     picture_text_receipt: Option<tool_result::PictureTextReceiptCell>,
 }
@@ -1161,6 +1167,7 @@ impl CallObservation {
             origin: cerebellum_core::journal::CallOriginRecord::Absent,
             call_key: None,
             reply_release: None,
+            keys_posted: None,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_receipt: None,
             terminal: terminal.as_ref().map(Arc::downgrade),
@@ -1179,6 +1186,7 @@ impl CallObservation {
 
     fn with_key(mut self, key: String) -> Self {
         self.call_key = Some(key);
+        self.keys_posted = tool_result::KEYS_POSTED.try_with(Arc::clone).ok();
         #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
         {
             self.picture_text_receipt = tool_result::PICTURE_TEXT
@@ -1352,6 +1360,13 @@ pub(super) async fn record_reply(out: &Frame, pending: &mut PendingSettlement, p
             #[cfg(not(any(test, feature = "desk-probe", macos_picture_text_reviewed)))]
             let settlement =
                 journal::call_records::Settlement::from_reply_with_release(out, evidence, release);
+            let settlement = settlement.with_keys_posted(
+                pending
+                    .observation
+                    .keys_posted
+                    .as_ref()
+                    .is_some_and(|posted| posted.load(std::sync::atomic::Ordering::Acquire)),
+            );
             // Register before queueing: a caller can withdraw as soon as this
             // frame is sent, even if the settlement exhausts its wait budget.
             let transition = planes.call_record_workers.track_settlement(&ticket);

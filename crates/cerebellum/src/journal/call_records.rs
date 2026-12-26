@@ -555,6 +555,9 @@ struct RetainedReply {
     action: Option<ReplayAction>,
     release: crate::grant_enforcement::reply_release::Release,
     outcome: Option<String>,
+    /// The call posted keys. The reply body cannot say so, and another reader's
+    /// format words an unconfirmed `keys` reply by it. Never written to disk.
+    keys_posted: bool,
     /// Length of the state text before recognised picture text was appended.
     #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
     picture_text_original_len: Option<usize>,
@@ -567,6 +570,10 @@ impl CachedReply {
 
     pub(crate) fn outcome(&self) -> Option<&str> {
         self.0.outcome.as_deref()
+    }
+
+    pub(crate) fn keys_posted(&self) -> bool {
+        self.0.keys_posted
     }
 
     pub(crate) fn permits_disclosure(&self) -> bool {
@@ -595,6 +602,7 @@ impl CachedReply {
             action: self.0.action.clone(),
             release: crate::grant_enforcement::reply_release::Release::ProviderMetadata,
             outcome,
+            keys_posted: false,
             #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
             picture_text_original_len: None,
         });
@@ -730,6 +738,7 @@ impl Settlement {
                 action: None,
                 release,
                 outcome: None,
+                keys_posted: false,
                 #[cfg(any(test, feature = "desk-probe", macos_picture_text_reviewed))]
                 picture_text_original_len: retention.flatten(),
             }))
@@ -797,7 +806,7 @@ impl Settlement {
             refusal_reason,
             outcome,
             effect_status,
-            posts_returned: body.get("posts_returned").and_then(Value::as_u64),
+            posts_returned: structured.get("posts_returned").and_then(Value::as_u64),
             ask_id,
             reply,
         };
@@ -812,6 +821,15 @@ impl Settlement {
             settlement.refusal_reason = None;
         }
         settlement
+    }
+
+    /// Keep with the held reply whether the call posted keys, so a repeat of
+    /// the call in another task can word it as the first answer was.
+    pub(crate) fn with_keys_posted(mut self, posted: bool) -> Self {
+        if let Some(reply) = &mut self.reply {
+            Arc::make_mut(&mut reply.0).keys_posted = posted;
+        }
+        self
     }
 
     /// An admission that finished after its caller stopped waiting must never
@@ -2189,6 +2207,54 @@ mod tests {
             withdraw_answer(&snapshot),
             json!({"answer": "completed", "outcome": "delivery_unconfirmed", "result_retained": false})
         );
+    }
+
+    /// A partly sent chord says how many posts returned. Which format its first
+    /// reader asked for must not decide whether the record keeps that number.
+    #[test]
+    fn the_recorded_post_count_does_not_depend_on_the_reply_format() {
+        let refusal = json!({
+            "outcome": "dispatch_failed",
+            "effect_status": "effect_indeterminate",
+            "posts_returned": 2,
+        });
+        let records = CallRecords::in_memory();
+        for (key, body) in [
+            ("plain", refusal.clone()),
+            (
+                "content",
+                json!({
+                    "content": [{"type": "text", "text": "The keys were only partly sent."}],
+                    "structuredContent": refusal,
+                    "isError": true,
+                    "errorCode": "dispatch_failed",
+                }),
+            ),
+        ] {
+            let ticket = executed(records.begin("direct", key, "c", 1));
+            records.settle(ticket, Settlement::from_reply(&reply(body), ran()), 2);
+            let inner = records.lock();
+            let record = &inner.entries[&("direct".to_string(), key.to_string())].record;
+            assert_eq!(record.posts_returned, Some(2), "{key}");
+            assert_eq!(record.outcome.as_deref(), Some("dispatch_failed"), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_held_reply_keeps_that_keys_were_posted_until_its_body_is_replaced() {
+        let frame = reply(json!({"outcome": "delivery_unconfirmed"}));
+        for posted in [false, true] {
+            let records = CallRecords::in_memory();
+            let ticket = executed(records.begin("direct", "k", "c", 1));
+            let settlement = Settlement::from_reply(&frame, ran()).with_keys_posted(posted);
+            records.settle(ticket, settlement, 2);
+            let Begin::Replay(mut held) = records.begin("direct", "k", "c", 3) else {
+                panic!("the reply is held for a repeat");
+            };
+            assert_eq!(held.keys_posted(), posted);
+            held.withhold_ability();
+            assert!(!held.keys_posted(), "another body was not about those keys");
+        }
     }
 
     #[test]
