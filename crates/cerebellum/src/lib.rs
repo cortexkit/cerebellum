@@ -3604,10 +3604,8 @@ async fn handle_frame(
                 frame.header.epoch,
                 frame.header.corr,
             ));
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             let computer_arrival = computer_capability::computer_arrival(&frame, planes);
-            #[cfg(target_os = "linux")]
-            let computer_arrival = computer_capability::computer_arrival(&frame, planes).await;
             let browser_arrival = browser_queue::arrive(&frame, planes);
             let guard = Arc::new(planes.health.enter_request());
             let writer = writer.clone();
