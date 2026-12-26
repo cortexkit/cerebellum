@@ -507,3 +507,15 @@ async fn bus_refusal_does_not_change_tool_views_or_display_records() {
     );
     super::super::tests::settle().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_bus_that_never_takes_the_templates_is_asked_ever_more_rarely() {
+    let mut retry = Retry::default();
+    let minutes: Vec<_> = (0..8)
+        .map(|_| {
+            retry.later();
+            (retry.at.unwrap() - Instant::now()).as_secs() / 60
+        })
+        .collect();
+    assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60]);
+}

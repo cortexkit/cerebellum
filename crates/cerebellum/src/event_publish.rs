@@ -654,7 +654,7 @@ async fn run(
     let mut connection: Option<Box<dyn Connection>> = None;
     let mut idle_close = None;
     let mut reconciling = None;
-    let mut view_retry_at = None;
+    let mut view_retry = views::Retry::default();
     if reconcile_views {
         match open(transport.as_ref(), &gauges, Instant::now() + OPEN_WINDOW).await {
             Ok(opened) => {
@@ -663,7 +663,7 @@ async fn run(
             }
             Err(reason) => {
                 gauges.failed(reason);
-                view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+                view_retry.later();
             }
         }
     }
@@ -680,7 +680,7 @@ async fn run(
                 repaired = async { reconciling.as_mut().expect("guarded").await }, if reconciling.is_some() => {
                     reconciling = None;
                     if !matches!(repaired, Ok(true)) {
-                        view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+                        view_retry.later();
                     }
                     // With no notice published meanwhile, close now so the bus
                     // client's credential renewal task and the publisher's idle
@@ -690,14 +690,14 @@ async fn run(
                     }
                     continue;
                 }
-                _ = async { tokio::time::sleep_until(view_retry_at.expect("guarded")).await }, if view_retry_at.is_some() => {
-                    view_retry_at = None;
+                _ = async { tokio::time::sleep_until(view_retry.at.expect("guarded")).await }, if view_retry.at.is_some() => {
+                    view_retry.at = None;
                     if connection.is_none() {
                         match open(transport.as_ref(), &gauges, Instant::now() + OPEN_WINDOW).await {
                             Ok(opened) => connection = Some(opened),
                             Err(reason) => {
                                 gauges.failed(reason);
-                                view_retry_at = Some(Instant::now() + views::RETRY_DELAY);
+                                view_retry.later();
                                 continue;
                             }
                         }

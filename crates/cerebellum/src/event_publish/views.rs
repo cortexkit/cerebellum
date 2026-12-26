@@ -5,8 +5,33 @@ use std::collections::BTreeSet;
 use super::*;
 
 pub(super) const RECONCILE_WINDOW: Duration = Duration::from_secs(30);
-pub(super) const RETRY_DELAY: Duration = Duration::from_secs(60);
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+const LONGEST_RETRY_DELAY: Duration = Duration::from_secs(60 * 60);
 const SNAPSHOT_WINDOW: Duration = Duration::from_secs(10);
+
+/// When to repair the templates again after a try that failed. Each wait is twice the
+/// one before, up to an hour, so that a bus that never lets us write them isn't asked
+/// every minute.
+pub(super) struct Retry {
+    pub(super) at: Option<Instant>,
+    delay: Duration,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            at: None,
+            delay: RETRY_DELAY,
+        }
+    }
+}
+
+impl Retry {
+    pub(super) fn later(&mut self) {
+        self.at = Some(Instant::now() + self.delay);
+        self.delay = (self.delay * 2).min(LONGEST_RETRY_DELAY);
+    }
+}
 
 pub(crate) enum SnapshotItem {
     Key(String),
