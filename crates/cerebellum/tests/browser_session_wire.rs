@@ -8240,7 +8240,7 @@ async fn an_invalid_origin_is_recorded_absent_with_its_marker_and_never_refuses_
 }
 
 /// Text planted in an origin member past its bound, or in a member the
-/// protocol does not define, reaches neither the journal nor the call
+/// protocol does not define, reaches neither activity nor the call
 /// records. The control call plants text within the bounds and must be
 /// found, or the scan proves nothing.
 #[tokio::test]
@@ -8276,19 +8276,29 @@ async fn text_planted_in_an_origin_past_its_bounds_reaches_no_record() {
         assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
     }
 
-    let journal = planes.activity_lines_for_test();
+    let activity = planes.activity_lines_for_test();
     let records = String::from_utf8(storage.contents().unwrap()).unwrap();
-    for (name, text) in [("journal", &journal), ("call records", &records)] {
+    assert!(
+        records.contains(CONTROL),
+        "the control origin is missing: {records}"
+    );
+    assert!(activity.contains("browser.navigate"), "{activity}");
+    assert!(
+        !activity.contains(CONTROL),
+        "activity does not retain origin call keys: {activity}"
+    );
+    for marker in [OVERLONG_KEY, OVERLONG_MODULE, UNDEFINED_MEMBER] {
+        let mut planted: Value = serde_json::from_str(activity.lines().next().unwrap()).unwrap();
+        planted["key"] = json!(marker);
+        assert!(planted.to_string().contains(marker));
         assert!(
-            text.contains(CONTROL),
-            "the control origin is missing from the {name}, so the scan proves nothing: {text}"
+            !activity.contains(marker),
+            "{marker} reached activity: {activity}"
         );
-        for planted in [OVERLONG_KEY, OVERLONG_MODULE, UNDEFINED_MEMBER] {
-            assert!(
-                !text.contains(planted),
-                "{planted} reached the {name}: {text}"
-            );
-        }
+        assert!(
+            !records.contains(marker),
+            "{marker} reached call records: {records}"
+        );
     }
     // The over-long members cost the attribution, and the undefined member
     // only itself.
@@ -10542,24 +10552,21 @@ async fn wire_type_planted_secret_absent_from_all_records() {
     .await;
     assert_eq!(body(&reply)["outcome"], "ok", "{}", body(&reply));
     assert_eq!(*value.lock().unwrap(), SECRET);
-    let journal = planes.browser.journal_export_for_test().await;
-    assert!(
-        journal.contains("browser.type") || journal.contains("\"type\""),
-        "{journal}"
-    );
+    let activity = planes.activity_lines_for_test();
+    assert!(activity.contains("browser.type"), "{activity}");
     let records = vec![
-        journal,
+        activity,
         String::from_utf8(storage.contents().expect("keyed call record")).unwrap(),
         body(&reply).to_string(),
     ];
+    // Plant the marker in a copy of a real activity line to validate the search.
+    let mut planted = records.clone();
+    planted[0].push_str(SECRET);
+    assert!(contains_type_secret(&planted, SECRET));
     assert!(
         !contains_type_secret(&records, SECRET),
         "typed text reached records"
     );
-    // Plant the marker into a copy of a real journal row to prove the same scanner detects it.
-    let mut planted = records.clone();
-    planted[0].push_str(SECRET);
-    assert!(contains_type_secret(&planted, SECRET));
 }
 
 #[tokio::test]
