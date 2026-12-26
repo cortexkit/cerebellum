@@ -444,6 +444,12 @@ pub(crate) fn durable_grant_store_health_report() -> (&'static str, Option<&'sta
     }
 }
 
+pub(crate) fn unreadable_store_health_message() -> Option<&'static str> {
+    (DURABLE_STORE_STATE.load(Ordering::Acquire) == STORE_STATE_UNREADABLE).then_some(
+        "Saved app permissions could not be read. They won't be used until the file can be read.",
+    )
+}
+
 /// Without an identity no permission can be saved, although the store itself is
 /// fine, so nothing else in the health reply would show it.
 const NO_IDENTITY_REMEDY: &str = if cfg!(target_os = "linux") {

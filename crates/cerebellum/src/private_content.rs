@@ -748,6 +748,12 @@ impl PrivateContent {
         }
     }
 
+    pub(crate) fn unreadable_store_health_message(&self) -> Option<&'static str> {
+        (self.health() == "unreadable").then_some(
+            "The record of private content could not be read. Content will be treated as private.",
+        )
+    }
+
     /// Try once more to save marks that did not reach the file. Without this, a
     /// mark whose write failed, with no later read to write it again, is lost
     /// once the window that the next start opens has passed. The in-use marker
