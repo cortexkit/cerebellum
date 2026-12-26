@@ -145,13 +145,6 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     let plane = rig.planes.computer.as_ref().unwrap().clone();
     let permits = &plane.serializer.permits;
     let available_before = permits.available();
-    let audit_bytes = || {
-        plane
-            .audit
-            .request(|audit| Ok(audit.journal().export_bytes()))
-            .receive()
-    };
-    let audit_before = audit_bytes().await.unwrap();
     let mut launch = Box::pin(rig.no_question(TARGET));
     tokio::select! {
         result = entered => result.unwrap(),
@@ -182,11 +175,6 @@ async fn open_app_discovery_overrun_refuses_without_spawning_or_retrying() {
     );
     assert_eq!(attempts.load(Ordering::Relaxed), 1);
     assert_eq!(spawns.load(Ordering::Relaxed), 0);
-    assert_eq!(
-        audit_bytes().await.unwrap(),
-        audit_before,
-        "no launch dispatch was journaled"
-    );
     assert_eq!(permits.available(), available_before - 1);
 
     release.send(()).unwrap();
@@ -766,7 +754,7 @@ fn edit_between_pre_spawn_check_and_exec_stop(working: &str) {
             },
             || Ok(()),
             |_| panic!("changed launch reached the scope placer"),
-            semantic::launch::ReleaseAdmission::new(|| {
+            semantic::launch::ReleaseAdmission::new(|_| {
                 panic!("changed launch reached the native release")
             }),
         );

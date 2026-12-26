@@ -398,10 +398,6 @@ impl CallWork {
         self
     }
 
-    pub(crate) fn begin_mutation(&self) -> bool {
-        self.gate().begin_mutation()
-    }
-
     // Fronting calls begin_mutation before starting the blocking worker.
     // The worker checks the process before it brings the window forward.
     pub(super) fn begin_fronting_work(&self) -> bool {

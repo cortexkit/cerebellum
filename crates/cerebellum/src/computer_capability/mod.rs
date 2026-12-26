@@ -143,8 +143,6 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod keystrokes;
 mod open_app;
 #[cfg(test)]
-pub(crate) use open_app::finalize_open_app_audit;
-#[cfg(test)]
 mod open_app_tests;
 mod operator_apps;
 mod web_replace;
@@ -3156,13 +3154,6 @@ fn unreadable_application_reply(error: AppStateReadError) -> Value {
         "unreadable_subtrees": 1,
         "reason": error.as_str(),
         "remedy": remedy,
-    })
-}
-
-fn read_audit_unavailable_reply() -> Value {
-    json!({
-        "outcome": "audit_unavailable",
-        "remedy": "the module could not record the read, so it withheld the result; retry shortly",
     })
 }
 

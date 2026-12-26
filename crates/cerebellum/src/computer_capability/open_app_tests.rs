@@ -5,7 +5,7 @@
 use super::*;
 use cerebellum_computer::app_state::source::{InstalledApp, OpenAppError};
 use cerebellum_computer::platform::ProcessGrant;
-use cerebellum_core::journal::{InMemoryJournalStorage, JournalConfig};
+use cerebellum_core::activity::{ActivityLog, Code, Place, Who};
 use std::time::Duration;
 use subc_protocol::{Flags, Frame, FrameType, Priority, PROTOCOL_VERSION};
 
@@ -30,19 +30,28 @@ fn installed(name: &str, bundle: &str) -> InstalledApp {
     }
 }
 
-fn rig() -> (crate::Planes, support::Desk, InMemoryJournalStorage) {
+fn rig() -> (crate::Planes, support::Desk, ActivityLog) {
     rig_with_lock(false)
 }
 
-fn rig_with_lock(locked: bool) -> (crate::Planes, support::Desk, InMemoryJournalStorage) {
+fn rig_with_lock(locked: bool) -> (crate::Planes, support::Desk, ActivityLog) {
     rig_with_history(locked, crate::open_app_history::LaunchHistory::in_memory())
 }
 
 fn rig_with_history(
     locked: bool,
     history: crate::open_app_history::LaunchHistory,
-) -> (crate::Planes, support::Desk, InMemoryJournalStorage) {
-    use cerebellum_computer::capture_custody::*;
+) -> (crate::Planes, support::Desk, ActivityLog) {
+    let activity = ActivityLog::in_memory();
+    let (planes, desk) = rig_configured(locked, history, activity.clone());
+    (planes, desk, activity)
+}
+
+fn rig_configured(
+    locked: bool,
+    history: crate::open_app_history::LaunchHistory,
+    activity: ActivityLog,
+) -> (crate::Planes, support::Desk) {
     let mut planes = crate::Planes::with_browser_config_journaling(
         Arc::new(cerebellum_core::health::HealthState::default()),
         None,
@@ -53,36 +62,14 @@ fn rig_with_history(
     planes.management = Arc::new(crate::management::ManagementPlane::new(Arc::new(
         support::Fixed(cerebellum_computer::platform::TargetResolution::NotRunning),
     )));
-    let storage = InMemoryJournalStorage::new();
-    let custody = CaptureCustody::new(
-        CustodyBounds {
-            maximum_verification_duration_ms: 5000,
-            maximum_pin_lifetime_ms: 30000,
-            maximum_concurrently_pinned_artifacts: 8,
-            maximum_total_pinned_artifact_bytes: 64 * 1024 * 1024,
-            maximum_custody_attachment_bytes: 16 * 1024 * 1024,
-        },
-        InMemoryGrantAuthority::default(),
-        InMemoryCustodyStorage::new(),
-    )
-    .unwrap();
-    let audit = ComputerAudit::new(
-        cerebellum_computer::audit::redaction::ExcludeApplicationText,
-        cerebellum_computer::platform::severity::load_severity_taxonomy().unwrap(),
-        JournalConfig {
-            journal_retention_bytes: 8 * 1024 * 1024,
-            journal_max_entry_bytes: 64 * 1024,
-        },
-        crate::PlaneJournalStorage::InMemory(storage.clone()),
-        custody,
-    )
-    .unwrap();
+    let audit = super::computer_audit(crate::JournalPersistence::Isolated).unwrap();
     let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
         audit,
         ResultSchemaEnforcement::Withhold,
         NativeComputerPlatformDriver::default,
     )
     .with_launch_history(history)
+    .with_activity(activity)
     .with_session_lock_for_test(Some(locked))
     .with_app_state_source(desk.source());
     #[cfg(target_os = "windows")]
@@ -99,7 +86,7 @@ fn rig_with_history(
     );
     planes.routes.insert(9,3,crate::AcceptedBindFacts::from_bind(&subc_protocol::BindIdentity::new("test", "test-session"),crate::session_caller_principal_for_test(),Some(&json!({"agentProjectId":"test-project","sessionKind":"primary","effectiveCapabilityScope":["*"]})),Some(&["elicitation".into()]),&subc_protocol::RouteTarget::ToolProvider { module_id:"cerebellum".into() }));
     let planes = crate::computer_grants::tests::CardService::install(planes, 9, 3);
-    (planes, desk, storage)
+    (planes, desk)
 }
 
 async fn wire(planes: &crate::Planes, action: &str, arguments: Value) -> (Value, usize) {
@@ -745,69 +732,99 @@ async fn list_apps_orders_caps_and_discloses_partial_inventory() {
 }
 
 #[tokio::test]
-async fn open_app_journal_keeps_planted_name_only_in_app() {
-    const PLANTED: &str = "SecretAppName9d2c";
-    let (planes, desk, storage) = rig();
-    desk.state().installed.apps[0].name = PLANTED.into();
-    let (reply, _) = wire(&planes, "open_app", json!({"target":PLANTED})).await;
-    assert_eq!(reply["outcome"], "launched", "{reply}");
-    let mut journal = serde_json::to_value(storage.load().unwrap()).unwrap();
-    expand_journal_values(&mut journal);
-    // The positive control proves the scanner reaches the stored outcome.
-    assert!(journal.to_string().contains(PLANTED), "{journal}");
-    fn strip_app(value: &mut Value) {
-        match value {
-            Value::Object(object) => {
-                object.remove("app");
-                for child in object.values_mut() {
-                    strip_app(child);
-                }
-            }
-            Value::Array(values) => {
-                for child in values {
-                    strip_app(child);
-                }
-            }
-            _ => {}
-        }
+async fn open_app_activity_contains_the_app_identifier_but_no_private_text() {
+    const TITLE: &str = "fixture-private-title-9d2c";
+    const PATH: &str = "fixture-private-directory-9d2c";
+    const FILE: &str = "fixture-private-file-9d2c";
+    const TEXT: &str = "fixture-private-url-text-9d2c";
+    let (planes, desk, activity) = rig();
+    let url = format!("fixture://example/{FILE}?text={TEXT}");
+    {
+        let mut state = desk.state();
+        state.installed.apps[0].name = TITLE.into();
+        state.installed.apps[0].path = format!("/{PATH}/{FILE}.app").into();
+        state.url_schemes = vec!["fixture".into()];
     }
-    strip_app(&mut journal);
-    assert!(!journal.to_string().contains(PLANTED), "{journal}");
+    let (reply, _) = wire(&planes, "open_app", json!({"target":TITLE, "url":url})).await;
+    assert_eq!(reply["outcome"], "launched", "{reply}");
+    assert_eq!(desk.state().opened_urls, [url]);
+
+    assert!(activity.flush(Duration::from_secs(1)));
+    let actual = activity.lines();
+    let lines: Vec<Value> = actual
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2, "{actual}");
+    assert_eq!(lines[0]["do"], "begin", "{actual}");
+    assert_eq!(lines[0]["what"], "computer.open_app", "{actual}");
+    assert_eq!(lines[0]["where"], "com.apple.Safari", "{actual}");
+    assert_eq!(lines[1]["do"], "end", "{actual}");
+    assert_eq!(lines[0]["id"], lines[1]["id"], "{actual}");
+    assert_eq!(lines[1]["how"], "launched", "{actual}");
+
+    let control = ActivityLog::in_memory();
+    for marker in [TITLE, PATH, FILE, TEXT] {
+        control.note(
+            Who::new(&support::identity(), None),
+            Code::new("computer.open_app"),
+            Place::app(marker),
+            Code::new("launched"),
+        );
+        assert!(control.flush(Duration::from_secs(1)));
+        assert!(control.lines().contains(marker));
+        assert!(!actual.contains(marker), "{marker} leaked: {actual}");
+    }
 }
 
-fn expand_journal_values(value: &mut Value) {
-    match value {
-        Value::String(text) => {
-            if let Ok(bytes) = cerebellum_core::serde_base64::decode(text) {
-                if let Ok(decoded) = serde_json::from_slice::<Value>(&bytes) {
-                    *value = decoded;
-                    expand_journal_values(value);
-                }
+#[tokio::test]
+async fn open_app_replies_while_its_activity_writer_is_stalled() {
+    struct Sink(
+        Option<tokio::sync::oneshot::Sender<()>>,
+        std::sync::mpsc::Receiver<()>,
+    );
+    impl std::io::Write for Sink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if let Some(entered) = self.0.take() {
+                let _ = entered.send(());
             }
+            let _ = self.1.recv();
+            Ok(data.len())
         }
-        Value::Object(object) => {
-            for child in object.values_mut() {
-                expand_journal_values(child);
-            }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
         }
-        Value::Array(values) => {
-            let bytes: Option<Vec<u8>> = values
-                .iter()
-                .map(|value| value.as_u64().and_then(|n| u8::try_from(n).ok()))
-                .collect();
-            if let Some(decoded) =
-                bytes.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            {
-                *value = decoded;
-                expand_journal_values(value);
-            } else {
-                for child in values {
-                    expand_journal_values(child);
-                }
-            }
-        }
-        _ => {}
     }
+
+    let (enter, writing) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let activity = ActivityLog::with_test_writer(Sink(Some(enter), blocked));
+    activity.note(
+        Who::new(&support::identity(), None),
+        Code::new("computer.open_app"),
+        Place::unknown(),
+        Code::new("launched"),
+    );
+    tokio::time::timeout(crate::test_support::HANG_GUARD, writing)
+        .await
+        .unwrap()
+        .unwrap();
+    let (planes, desk) = rig_configured(
+        false,
+        crate::open_app_history::LaunchHistory::in_memory(),
+        activity,
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        wire(&planes, "open_app", json!({"target":"Safari"})),
+    )
+    .await;
+    drop(release);
+    let (reply, questions) = response.expect("opening an app waited for the activity writer");
+    assert_eq!(questions, 1);
+    assert_eq!(reply["outcome"], "launched", "{reply}");
+    assert_eq!(desk.state().opened_paths.len(), 1);
 }
 
 #[tokio::test]
@@ -993,7 +1010,7 @@ mod daemon_calls {
                 Execution::Executed,
             ),
         ] {
-            let (planes, desk, storage) = rig();
+            let (planes, desk, activity) = rig();
             let app = installed_launch_fixture();
             desk.state().installed.apps = vec![app.clone()];
             let plane = planes.computer.as_ref().unwrap();
@@ -1096,25 +1113,31 @@ mod daemon_calls {
                 execution,
                 "{case:?}: {reply}"
             );
-            // A join failure leaves the worker's audit finalization in the
-            // writer queue. A round trip waits for that finalization.
-            plane.audit.request(|_| Ok(())).receive().await.unwrap();
-            let mut journal = serde_json::to_value(storage.load().unwrap()).unwrap();
-            expand_journal_values(&mut journal);
-            let summary = find_summary(&journal, outcome).expect("launch outcome was journaled");
-            assert_eq!(
-                summary["detail"]["dispatched"], dispatched,
-                "{case:?}: {summary}"
-            );
-            assert_eq!(
-                summary["detail"]["exit_confirmed"].as_bool(),
-                unconfirmed.then_some(false),
-                "{case:?}: {summary}"
-            );
+            assert!(activity.flush(Duration::from_secs(1)));
+            let log = activity.lines();
+            let lines: Vec<Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
             assert!(
-                !journal.to_string().contains("fixtures"),
-                "an app path reached the journal"
+                !log.contains("fixtures"),
+                "an app path reached the log: {log}"
             );
+            if matches!(case, NotResumed | AlreadyRunnable | Unwound | NoWindow) {
+                assert_eq!(lines[0]["do"], "begin", "{log}");
+                assert_eq!(lines[1]["do"], "end", "{log}");
+                assert_eq!(lines[0]["id"], lines[1]["id"], "{log}");
+                let end = if matches!(case, Unwound) {
+                    "not_finished"
+                } else {
+                    outcome
+                };
+                assert_eq!(lines[1]["how"], end, "{log}");
+            } else {
+                assert_eq!(lines.len(), 1, "{log}");
+                assert_eq!(lines[0]["do"], "note", "{log}");
+                assert_eq!(lines[0]["how"], outcome, "{log}");
+            }
         }
     }
 
@@ -1147,19 +1170,6 @@ mod daemon_calls {
             "{reply}"
         );
         assert_eq!(reply["detail"]["dispatched"], false, "{reply}");
-    }
-
-    fn find_summary<'a>(value: &'a Value, outcome: &str) -> Option<&'a Value> {
-        if value["outcome"] == outcome && value["detail"]["dispatched"].is_boolean() {
-            return Some(value);
-        }
-        match value {
-            Value::Array(values) => values.iter().find_map(|child| find_summary(child, outcome)),
-            Value::Object(values) => values
-                .values()
-                .find_map(|child| find_summary(child, outcome)),
-            _ => None,
-        }
     }
 
     #[tokio::test]

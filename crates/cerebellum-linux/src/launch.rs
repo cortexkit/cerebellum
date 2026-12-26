@@ -181,17 +181,20 @@ impl BarredChild {
 
     /// Detach from the exact stopped generation and let it execute.
     pub fn release(mut self) -> Result<ReleasedChild, ProcessControlError> {
-        self.detach(|| true)?;
+        self.detach(|detach| detach().map(|()| true))?;
         Ok(ReleasedChild {
             generation: self.generation,
             reaped: false,
         })
     }
 
-    fn detach(&mut self, enter: impl FnOnce() -> bool) -> Result<bool, ProcessControlError> {
+    fn detach(
+        &mut self,
+        release: impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+    ) -> Result<bool, ProcessControlError> {
         let detached = detach_after_recheck(
             || ensure_generation(self.generation),
-            enter,
+            release,
             || ptrace_detach(self.generation.pid as c_int),
         )?;
         if detached {
@@ -216,17 +219,15 @@ impl BarredChild {
     }
 }
 
+type DetachEffect<'a> = dyn FnMut() -> Result<(), ProcessControlError> + 'a;
+
 fn detach_after_recheck(
     check_generation: impl FnOnce() -> Result<(), ProcessControlError>,
-    enter: impl FnOnce() -> bool,
-    detach: impl FnOnce() -> Result<(), ProcessControlError>,
+    release: impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
+    mut detach: impl FnMut() -> Result<(), ProcessControlError>,
 ) -> Result<bool, ProcessControlError> {
     check_generation()?;
-    if !enter() {
-        return Ok(false);
-    }
-    detach()?;
-    Ok(true)
+    release(&mut detach)
 }
 
 #[cfg(test)]
@@ -242,12 +243,15 @@ fn desktop_detach_asks_to_enter_after_the_final_generation_check() {
                 checked.set(true);
                 Ok(())
             },
-            || {
+            |detach| {
                 assert!(
                     checked.get(),
                     "admission preceded the final generation read"
                 );
-                !stop_after_check
+                if stop_after_check {
+                    return Ok(false);
+                }
+                detach().map(|()| true)
             },
             || {
                 assert!(!stop_after_check, "detach reached after stop won admission");
@@ -352,7 +356,7 @@ impl DesktopBarredChild {
 
     #[cfg(test)]
     fn release(self, reaper: DesktopReaper) -> Result<DesktopChild, ProcessControlError> {
-        self.release_at_detach(reaper, || true)
+        self.release_at_detach(reaper, |detach| detach().map(|()| true))
             .map(|child| child.expect("unconditional detach"))
     }
 
@@ -361,12 +365,12 @@ impl DesktopBarredChild {
     pub fn release_at_detach(
         mut self,
         reaper: DesktopReaper,
-        enter: impl FnOnce() -> bool,
+        release: impl FnOnce(&mut DetachEffect<'_>) -> Result<bool, ProcessControlError>,
     ) -> Result<Option<DesktopChild>, ProcessControlError> {
         if reaper.generation != self.generation() {
             return Err(ProcessControlError::GenerationChanged);
         }
-        if !self.0.detach(enter)? {
+        if !self.0.detach(release)? {
             return Ok(None);
         }
         let _ = reaper.released.send(());

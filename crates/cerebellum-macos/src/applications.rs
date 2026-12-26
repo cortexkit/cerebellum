@@ -451,7 +451,10 @@ pub fn open_application_with_url(
         window_timeout,
         ready_timeout,
         None,
-        &|| true,
+        &mut |open| {
+            open();
+            true
+        },
     )
 }
 
@@ -476,7 +479,10 @@ pub fn open_running_application_with_url(
         window_timeout,
         ready_timeout,
         Some((pid, start_time_micros)),
-        &|| true,
+        &mut |open| {
+            open();
+            true
+        },
     )
 }
 
@@ -491,6 +497,8 @@ fn verify_running_snapshot(
     }
 }
 
+type OpenRequestEffect<'a> = dyn FnMut(&mut dyn FnMut()) -> bool + 'a;
+
 #[allow(clippy::too_many_arguments)]
 pub fn open_application_with_admission(
     path: &Path,
@@ -501,7 +509,7 @@ pub fn open_application_with_admission(
     window_timeout: Duration,
     ready_timeout: Duration,
     expected: Option<(u32, u64)>,
-    admit: &dyn Fn() -> bool,
+    run: &mut OpenRequestEffect<'_>,
 ) -> Result<ApplicationOpenResult, String> {
     let started = Instant::now();
     let ready_deadline = started + ready_timeout;
@@ -552,11 +560,11 @@ pub fn open_application_with_admission(
                     let page: Option<Retained<NSURL>> = msg_send![AnyClass::get(c"NSURL").ok_or("URL_class_unavailable")?, URLWithString: &*NSString::from_str(page)];
                     let page = page.ok_or("invalid_page_url")?;
                     let pages = NSArray::from_retained_slice(&[page]);
-                    issue_launch(admit, || {
+                    issue_launch(run, || {
                         let _: () = msg_send![&*workspace, openURLs: &*pages, withApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
                     })?;
                 } else {
-                    issue_launch(admit, || {
+                    issue_launch(run, || {
                         let _: () = msg_send![&*workspace, openApplicationAtURL: &*url, configuration: &*config, completionHandler: &*completion];
                     })?;
                 }
@@ -609,11 +617,10 @@ pub fn open_application_with_admission(
     })
 }
 
-fn issue_launch(admit: &dyn Fn() -> bool, request: impl FnOnce()) -> Result<(), String> {
-    if !admit() {
+fn issue_launch(run: &mut OpenRequestEffect<'_>, mut request: impl FnMut()) -> Result<(), String> {
+    if !run(&mut request) {
         return Err("launch_stopped".into());
     }
-    request();
     Ok(())
 }
 
@@ -683,7 +690,7 @@ mod tests {
             std::thread::scope(|scope| {
                 let request = scope.spawn(|| {
                     issue_launch(
-                        &|| {
+                        &mut |request| {
                             if stop_first {
                                 at_boundary.wait();
                                 resume.wait();
@@ -694,6 +701,9 @@ mod tests {
                             if !stop_first {
                                 at_boundary.wait();
                                 resume.wait();
+                            }
+                            if admitted {
+                                request();
                             }
                             admitted
                         },

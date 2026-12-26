@@ -221,7 +221,7 @@ pub(crate) fn commit_current() -> bool {
 }
 
 /// Carry the selected grants to a worker that cannot see the caller's task locals.
-pub(crate) fn commit_checker() -> impl Fn() -> bool + Send + 'static {
+pub(crate) fn commit_checker() -> impl Fn() -> bool + Send + Sync + 'static {
     let grants = CALL_GRANTS.try_with(Arc::clone).ok();
     move || grants.as_ref().is_none_or(|grants| grants.is_live())
 }

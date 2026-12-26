@@ -1728,21 +1728,19 @@ where
                 return json!({"outcome":"ambiguous_app", "target":request.target, "remedy":"use a unique desktop file ID"})
             }
             Ok(Err(LaunchRefusal::Identity(IdentityRefusal::OperatorAppBlocked))) => {
-                return self
-                    .operator_app_refused(context.grantee, &request.target)
-                    .await
+                return super::operator_apps::refusal();
             }
             Ok(Err(reason)) => return launch_failure(reason.reason()),
             Err(_) => return launch_failure("backend_unavailable"),
         };
         let name = snapshot.name().to_owned();
         let subject = snapshot.subject().to_owned();
+        let work = super::quarantine::CallWork::current();
+        work.note_app(&subject);
         if super::operator_apps::title_names_operator_app(&name)
             || super::operator_apps::identity_blocked(&subject)
         {
-            return self
-                .operator_app_refused(context.grantee, &request.target)
-                .await;
+            return super::operator_apps::refusal();
         }
         if request.url.is_some() {
             return launch_failure("launch_entry_unsupported");
@@ -1775,27 +1773,21 @@ where
             } else {
                 None
             };
-        let work = super::quarantine::CallWork::current();
         let latch = super::open_app::arm_launch(&work, &context.cancel);
-        let reservation = match super::open_app::reserve_open_app_audit(
-            &self.audit,
-            work.clone(),
-            context.identity,
-            br#"{"outcome":"dispatch_stopped"}"#,
-        )
-        .await
-        {
-            Ok(token) => token,
-            Err(reply) => return reply,
-        };
+        let check = super::open_app::LaunchCheck::capture(work.clone(), &context);
+        if !super::open_app::launch_live(&work, &context.cancel, work.dispatch_deadline()) {
+            return super::open_app::stopped_launch_reply(&context.cancel);
+        }
         let session = session.clone();
         let cancel = context.cancel.clone();
         let launch_work = work.clone();
         let launch_deadline = work.dispatch_deadline();
         let launch_latch = latch.clone();
-        let launch_name = name.clone();
-        let launch_subject = subject.clone();
-        let launch = move |reservation: &mut super::open_app::OpenAppReservation<R, T, S>| {
+        let opening = tokio::task::spawn_blocking(move || {
+            let admit = || {
+                let leave = check.admit(None)?;
+                launch_latch.start().then_some(leave)
+            };
             let run = || {
                 if !super::open_app::launch_live(&launch_work, &cancel, launch_deadline) {
                     launch_latch.stop();
@@ -1803,7 +1795,8 @@ where
                 }
                 #[cfg(test)]
                 if let Some(spawns) = &session.launch_spawns_for_test {
-                    spawns.fetch_add(1, AtomicOrdering::Relaxed);
+                    let leave = admit().ok_or("cancelled")?;
+                    check.effect(leave, || spawns.fetch_add(1, AtomicOrdering::Relaxed));
                     return Err("backend_unavailable");
                 }
                 let runtime = tokio::runtime::Handle::current();
@@ -1828,54 +1821,27 @@ where
                             }
                         })
                     },
-                    launch::ReleaseAdmission::new(|| {
-                        super::open_app::start_launch(
-                            &launch_latch,
-                            &launch_work,
-                            &cancel,
-                            launch_deadline,
-                        )
+                    launch::ReleaseAdmission::new(|detach| {
+                        let Some(leave) = admit() else {
+                            return Ok(false);
+                        };
+                        check.effect(leave, detach).map(|()| true)
                     }),
                 )
             };
             let opened = run();
             launch_latch.complete();
-            let mut summary = match &opened {
-                // This worker has released the child, but only the settle task
-                // can tell whether it remained running. Keep that distinction
-                // if the runtime drops the result before settlement.
-                Ok(_) => json!({"outcome":"dispatch_outcome_unknown","detail":{"dispatched":true}}),
-                Err(reason) => json!({"outcome":launch_failure(reason)["outcome"]}),
-            };
-            summary["app"] = json!({"name":launch_name,"bundle_identity":launch_subject});
-            reservation.known_outcome(&summary);
             opened
-        };
-        let opening = match reservation.submit(latch, &work, &context.cancel, launch) {
-            Ok(opening) => opening,
-            Err(reservation) => return reservation.stop(work, &context.cancel).await,
-        };
-        // The native worker hands its reservation to the settle task, which
-        // continues to observe the child if the route stops waiting for it.
+        });
+        // Continue observing the released child if the route stops waiting.
         let mut reply = tokio::spawn(async move {
             let _work = work;
-            let (reservation, mut reply) = match opening.await {
-                Ok((reservation, Ok(child))) => {
-                    (Some(reservation), launch_settle_reply(child.settle().await))
-                }
-                Ok((reservation, Err(reason))) => (Some(reservation), launch_failure(reason)),
-                Err(_) => (None, launch_failure("backend_unavailable")),
-            };
-            let summary =
-                json!({"app":{"name":name,"bundle_identity":subject},"outcome":reply["outcome"]});
-            if let Some(reservation) = reservation {
-                reservation
-                    .finish(launch_deadline, summary, &mut reply, false)
-                    .await;
-            } else {
-                super::open_app::apply_open_app_audit(&summary, &mut reply, false, false);
+            match opening.await {
+                Ok(Ok(child)) => launch_settle_reply(child.settle().await),
+                Ok(Err(reason)) => launch_failure(reason),
+                Err(_) if latch.started() => launch_settle_reply(launch::Settle::Unknown),
+                Err(_) => launch_failure("backend_unavailable"),
             }
-            reply
         })
         .await
         .unwrap_or_else(|_| launch_failure("backend_unavailable"));

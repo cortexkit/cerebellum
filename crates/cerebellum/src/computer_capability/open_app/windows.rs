@@ -1,4 +1,4 @@
-use super::{AppStateSource, InstalledApp, OpenAppError, ResolvedInstalled, Value};
+use super::{AppStateSource, InstalledApp, LaunchCheck, OpenAppError, ResolvedInstalled, Value};
 use crate::computer_capability::{
     fronting::Fronting,
     target_resolution::names_in_part,
@@ -56,6 +56,7 @@ impl Attempt {
         work: &super::super::quarantine::CallWork,
         cancel: &crate::CancelHandle,
         deadline: Instant,
+        check: Arc<LaunchCheck>,
         #[cfg(test)] script: Option<LaunchScript>,
     ) -> Result<Self, CreateError> {
         let terminal = work.terminal.clone();
@@ -64,7 +65,11 @@ impl Attempt {
             let (attempt, waiter) =
                 DaemonCreation::capture(terminal, cancel.clone(), deadline, deadline)?;
             let creation = waiter.evidence();
-            let evidence = Arc::new(ResumeEvidence::new(creation.latch.clone(), Some(creation)));
+            let evidence = Arc::new(ResumeEvidence::new(
+                creation.latch.clone(),
+                Some(creation),
+                check,
+            ));
             return Ok(Self {
                 worker: WorkerLaunch::Script(attempt, evidence.clone(), script),
                 evidence,
@@ -75,14 +80,22 @@ impl Attempt {
             let (attempt, waiter) =
                 DaemonCreation::capture(terminal, cancel.clone(), deadline, deadline)?;
             let creation = waiter.evidence();
-            let evidence = Arc::new(ResumeEvidence::new(creation.latch.clone(), Some(creation)));
+            let evidence = Arc::new(ResumeEvidence::new(
+                creation.latch.clone(),
+                Some(creation),
+                check,
+            ));
             return Ok(Self {
                 worker: WorkerLaunch::Daemon(attempt, connection, evidence.clone()),
                 evidence,
                 waiter: Some(waiter),
             });
         }
-        let evidence = Arc::new(ResumeEvidence::new(super::arm_launch(work, cancel), None));
+        let evidence = Arc::new(ResumeEvidence::new(
+            super::arm_launch(work, cancel),
+            None,
+            check,
+        ));
         let worker = match route {
             LaunchRoute::InJob => {
                 let launch = InJobLaunch::capture(
@@ -226,16 +239,22 @@ enum Authority {
 pub(in crate::computer_capability) struct ResumeEvidence {
     pub(super) latch: Arc<LaunchLatch>,
     creation: Option<CreationEvidence>,
+    check: Arc<LaunchCheck>,
     exit_unconfirmed: AtomicBool,
     possible_resume: AtomicBool,
     not_resumed: AtomicBool,
 }
 
 impl ResumeEvidence {
-    fn new(latch: Arc<LaunchLatch>, creation: Option<CreationEvidence>) -> Self {
+    fn new(
+        latch: Arc<LaunchLatch>,
+        creation: Option<CreationEvidence>,
+        check: Arc<LaunchCheck>,
+    ) -> Self {
         Self {
             latch,
             creation,
+            check,
             exit_unconfirmed: AtomicBool::new(false),
             possible_resume: AtomicBool::new(false),
             not_resumed: AtomicBool::new(false),
@@ -311,15 +330,17 @@ impl WindowsLaunchGate for ResumeGate {
         &self,
         native: &mut dyn FnMut() -> Result<(), WindowsResumeFailure>,
     ) -> Option<Result<(), WindowsResumeFailure>> {
-        let run = || {
-            let result = native();
+        let check = &self.evidence.check;
+        let authorize = || check.admit(None);
+        let run = |leave| {
+            let result = check.effect(leave, native);
             if result == Err(WindowsResumeFailure::NotResumed) {
                 self.evidence.not_resumed.store(true, Ordering::Release);
             }
             result
         };
         match &self.authority {
-            Authority::Daemon(authority) => match authority.resume(run) {
+            Authority::Daemon(authority) => match authority.resume_with(authorize, run) {
                 Ok(result) => Some(result),
                 Err(error) => {
                     let _ = self.refusal.set(error);
@@ -327,7 +348,7 @@ impl WindowsLaunchGate for ResumeGate {
                 }
             },
             Authority::InJob(launch) => {
-                let resumed = launch.resume(run);
+                let resumed = launch.resume_with(authorize, run);
                 if resumed.is_none() {
                     let _ = self.refusal.set(launch.refusal());
                 }

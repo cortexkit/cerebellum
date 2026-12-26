@@ -1122,18 +1122,19 @@ pub trait AppStateSource: Send + Sync {
         app: &InstalledApp,
         request: OpenAppRequest<'_>,
         bounds: OpenAppBounds,
-        admit: &dyn Fn() -> bool,
+        run: &mut OpenAppEffect<'_>,
     ) -> Result<OpenedApp, OpenAppError> {
-        if !admit() {
-            return Err(OpenAppError::Failed);
-        }
-        match request {
-            OpenAppRequest::Launch => self.open_app(app, bounds),
-            OpenAppRequest::Url(url) => self.open_app_url(app, url, bounds),
-            OpenAppRequest::RunningUrl(process, url) => {
-                self.open_running_app_url(app, process, url, bounds)
+        let mut result = Err(OpenAppError::Failed);
+        run(&mut || {
+            result = match request {
+                OpenAppRequest::Launch => self.open_app(app, bounds),
+                OpenAppRequest::Url(url) => self.open_app_url(app, url, bounds),
+                OpenAppRequest::RunningUrl(process, url) => {
+                    self.open_running_app_url(app, process, url, bounds)
+                }
             }
-        }
+        });
+        result
     }
 
     /// Launch a new app in the same Windows job object as the cerebellum
@@ -1160,6 +1161,8 @@ pub trait AppStateSource: Send + Sync {
         Err(OpenAppError::Failed)
     }
 }
+
+pub type OpenAppEffect<'a> = dyn FnMut(&mut dyn FnMut()) -> bool + 'a;
 
 #[cfg(windows)]
 pub type DaemonCreate<'a> =

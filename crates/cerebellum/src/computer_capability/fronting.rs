@@ -610,6 +610,18 @@ pub(crate) fn front_one_way(
     grant: &ProcessGrant,
     admit: &mut dyn FnMut() -> Option<FrontingStop>,
 ) -> Result<OneWayFront, FrontingStop> {
+    front_one_way_using(host, estimator, grant, |host| match admit() {
+        Some(stop) => Err(stop),
+        None => Ok(host.request_granted_front(grant)),
+    })
+}
+
+fn front_one_way_using(
+    host: &mut Box<dyn FrontingSession>,
+    estimator: &mut UserIdleEstimator,
+    grant: &ProcessGrant,
+    request: impl FnOnce(&mut dyn FrontingSession) -> Result<bool, FrontingStop>,
+) -> Result<OneWayFront, FrontingStop> {
     let target = grant.pid;
     let Some(previous) = host.frontmost_pid() else {
         return Err(FrontingStop::PreviousUnknown);
@@ -621,7 +633,7 @@ pub(crate) fn front_one_way(
         });
     }
     let (tap, marker) = observe_before_front(host, estimator)?;
-    let fronted = request_one_way(host, previous, grant, admit);
+    let fronted = request_one_way(host, previous, grant, request);
     // The target stays in front, so nothing waits here: a front that ended
     // before the marker's tail did leaves no carry.
     let ended = match &fronted {
@@ -639,17 +651,14 @@ fn request_one_way(
     host: &mut Box<dyn FrontingSession>,
     previous: u32,
     grant: &ProcessGrant,
-    admit: &mut dyn FnMut() -> Option<FrontingStop>,
+    request: impl FnOnce(&mut dyn FrontingSession) -> Result<bool, FrontingStop>,
 ) -> Result<OneWayFront, FrontingStop> {
     let target = grant.pid;
     let requested_at = host.now_ms();
     #[cfg(target_os = "linux")]
     let _front =
         cerebellum_linux::x11::bracket_scope(Instant::now() + Duration::from_millis(FRONT_WAIT_MS));
-    if let Some(stop) = admit() {
-        return Err(stop);
-    }
-    if !host.request_granted_front(grant) {
+    if !request(host.as_mut())? {
         return Err(FrontingStop::FrontFailed);
     }
     loop {
@@ -1698,20 +1707,24 @@ where
             .await
     }
 
-    pub(super) async fn front_for_foreground_with_latch(
+    pub(super) async fn front_for_open_app(
         &self,
         call: FrontCall<'_>,
-        launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
+        latch: Arc<cerebellum_computer::app_state::LaunchLatch>,
+        check: Arc<super::open_app::LaunchCheck>,
     ) -> Option<ForegroundFront> {
-        self.front_for_foreground_worker(call, launch, None)
+        self.front_for_foreground_worker(call, Some((latch, check)), None)
             .await
-            .expect("no separate focus journal requested")
+            .expect("no focus journal was requested")
     }
 
     async fn front_for_foreground_worker(
         &self,
         call: FrontCall<'_>,
-        launch: Option<Arc<cerebellum_computer::app_state::LaunchLatch>>,
+        launch: Option<(
+            Arc<cerebellum_computer::app_state::LaunchLatch>,
+            Arc<super::open_app::LaunchCheck>,
+        )>,
         prelude: Option<(super::ComputerCapability, super::JournalIdentity)>,
     ) -> Result<Option<ForegroundFront>, bool> {
         use super::audit_thread::{self, FRONT_STOPPED, FRONT_UNKNOWN};
@@ -1757,6 +1770,7 @@ where
         let audit =
             prelude.map(|(capability, identity)| (self.audit.clone(), capability, identity));
         let journaled_separately = audit.is_some();
+        let logged_by_open_app = launch.is_some();
         let held_input = self.held_input.clone();
         let ((fronted, requested), finalized) = tokio::task::spawn_blocking(move || {
             let run = || {
@@ -1794,21 +1808,36 @@ where
                     let mut estimator = estimator
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let front = front_one_way(&mut session, &mut estimator, &grant, &mut || {
+                    let mut before_front = || {
                         if cancel.is_cancelled() {
                             Some(FrontingStop::Cancelled)
                         } else if work.must_end() || !work.process_live(&grant) {
                             Some(FrontingStop::DispatchGateClosed)
-                        } else if launch
-                            .as_ref()
-                            .is_some_and(|latch| !latch.admit_foreground())
-                        {
-                            Some(FrontingStop::Cancelled)
                         } else {
                             requested = true;
                             None
                         }
-                    })?;
+                    };
+                    let front = if let Some((latch, check)) = &launch {
+                        front_one_way_using(&mut session, &mut estimator, &grant, |host| {
+                            if let Some(stop) = before_front() {
+                                return Err(stop);
+                            }
+                            let leave = check.admit(Some(&grant)).ok_or_else(|| {
+                                if cancel.is_cancelled() {
+                                    FrontingStop::Cancelled
+                                } else {
+                                    FrontingStop::DispatchGateClosed
+                                }
+                            })?;
+                            if !latch.admit_foreground() {
+                                return Err(FrontingStop::Cancelled);
+                            }
+                            Ok(check.effect(leave, || host.request_granted_front(&grant)))
+                        })
+                    } else {
+                        front_one_way(&mut session, &mut estimator, &grant, &mut before_front)
+                    }?;
                     if front.fronted {
                         absorb_own_front(source.as_ref(), &sessions, &conversation_key, &grant);
                     }
@@ -1847,7 +1876,11 @@ where
         let front = match fronted {
             Ok(front) if front.fronted => {
                 let fronting = Fronting::one_way(AppUse::Foreground);
-                note_one_way_front(call.grant, fronting, journaled_separately);
+                note_one_way_front(
+                    call.grant,
+                    fronting,
+                    journaled_separately || logged_by_open_app,
+                );
                 ForegroundFront {
                     fronting,
                     stop: None,

@@ -2933,7 +2933,7 @@ async fn cancelled_focus_reports_possible_dispatch(terminal: Arc<crate::Terminal
 
 #[tokio::test]
 async fn cancelled_open_app_before_admission_sends_neither_request() {
-    use super::open_app::OPEN_APP_AUDIT_ACK;
+    use super::open_app::BEFORE_OPEN_APP_EFFECT;
 
     for desk in [running_second_copy(), installed_desk(false)] {
         let management = apps_management();
@@ -2944,7 +2944,7 @@ async fn cancelled_open_app_before_admission_sends_neither_request() {
         let terminal =
             terminal_for(json!({"name":"computer_use", "arguments":{"action":"open_app"}}));
         let stopping = terminal.clone();
-        let work_reply = OPEN_APP_AUDIT_ACK
+        let work_reply = BEFORE_OPEN_APP_EFFECT
             .scope(
                 Arc::new(move || assert!(stopping.stop(crate::TerminalCause::Cancelled))),
                 rig.call_under(&terminal, "computer.open_app", json!({"target":"Safari"})),
