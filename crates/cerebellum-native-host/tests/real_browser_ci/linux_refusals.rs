@@ -183,7 +183,7 @@ fn debian_uninstalled_package_is_refused() {
     status.replace_field("Status:", "deinstall ok config-files");
     assert_eq!(
         fixture.step1().unwrap_err(),
-        "no installed dpkg record lists the browser"
+        "no installed package of the expected kind lists the browser"
     );
 }
 

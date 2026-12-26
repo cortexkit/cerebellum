@@ -15,6 +15,7 @@ mod records;
 mod removal;
 pub(crate) mod signed_mail;
 mod taps;
+mod uncounted;
 mod unlisted;
 
 use std::path::PathBuf;
@@ -230,6 +231,8 @@ pub(super) struct Devices {
     pub(super) resync: Mutex<Value>,
     /// Whether it says that it gives the name of that question back with the answer.
     pub(super) names_resync: AtomicBool,
+    /// Whether nobody answers when it's asked whether it gives names back.
+    pub(super) names_unknown: AtomicBool,
     /// Whether it takes a second to answer.
     pub(super) slow: AtomicBool,
     pub(super) calls: Mutex<Vec<(&'static str, Value)>>,
@@ -245,6 +248,7 @@ impl Devices {
             takes: AtomicBool::new(true),
             resync: Mutex::new(json!({})),
             names_resync: AtomicBool::new(false),
+            names_unknown: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             calls: Mutex::default(),
             computers: Mutex::new(Some(json!({
@@ -317,8 +321,11 @@ impl Carrier for Line {
         })
     }
 
-    fn names_resync(&self) -> Later<'_, bool> {
-        Box::pin(async { self.0.names_resync.load(Ordering::SeqCst) })
+    fn names_resync(&self) -> Later<'_, Option<bool>> {
+        Box::pin(async {
+            let answers = !self.0.names_unknown.load(Ordering::SeqCst);
+            answers.then(|| self.0.names_resync.load(Ordering::SeqCst))
+        })
     }
 
     fn watch_key_book(&self) -> Later<'_, Result<Box<dyn KeyBookWatch>, NoAnswer>> {
@@ -408,6 +415,8 @@ impl BackupExclusion for Tool {
 pub(super) struct Desk {
     _scratch: cortexkit_test_support::ScratchDir,
     module: PathBuf,
+    /// The id of its hardware.
+    machine: &'static str,
     pub(super) clock: Arc<ManualWallClock>,
     pub(super) uptime: Arc<TestWebsiteClock>,
     pub(super) devices: Arc<Devices>,
@@ -441,7 +450,7 @@ impl Desk {
         let ended = EndedAgents::default();
         let time_machine = Arc::new(time_machine);
         let (grants, rules) = start(
-            &module,
+            (&module, "machine"),
             (&clock, &uptime),
             &devices,
             &ended,
@@ -455,6 +464,7 @@ impl Desk {
             setting,
             _scratch: scratch,
             module,
+            machine: "machine",
             clock,
             uptime,
             devices,
@@ -510,7 +520,7 @@ impl Desk {
     pub(super) fn reopen(&mut self, between: impl FnOnce(&Path) -> Box<dyn FnOnce()>) {
         let mut after: Box<dyn FnOnce()> = Box::new(|| {});
         (self.grants, self.rules) = start(
-            &self.module,
+            (&self.module, self.machine),
             (&self.clock, &self.uptime),
             &self.devices,
             &self.ended,
@@ -598,7 +608,7 @@ impl Desk {
 }
 
 fn start(
-    module: &Path,
+    (module, machine): (&Path, &str),
     (clock, uptime): (&Arc<ManualWallClock>, &Arc<TestWebsiteClock>),
     devices: &Arc<Devices>,
     ended: &EndedAgents,
@@ -610,9 +620,10 @@ fn start(
     let storage =
         FilesystemAgentGrantStorage::new(module.join("journal").join("agent-grants.json"))
             .with_format_floor(cerebellum_core::format_floor::FormatFloor::isolated());
-    let fleet = Fleet::open(module, Some(Box::new(Tool(time_machine.clone()))));
+    let exclusion = Box::new(Tool(time_machine.clone()));
+    let fleet = Fleet::open(module, Some(exclusion), Some(machine.to_owned()));
     between();
-    let grants = AgentGrants::open_filesystem(storage, Some("machine".into()))
+    let grants = AgentGrants::open_filesystem(storage, Some(machine.to_owned()))
         .with_clock(clock.clone())
         .with_lease_clock(uptime.clone())
         .with_ended_agents(ended.clone())

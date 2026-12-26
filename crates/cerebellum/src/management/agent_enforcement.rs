@@ -10,10 +10,12 @@ use super::{
     PreparedConsent, Question,
 };
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
-use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
+use crate::agent_grants::{
+    AgentGrant, AgentGrantStoreError, AgentGrants, BrowserTarget, GrantHolder, GrantSubject,
+};
 use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
 use crate::cingulate_client::desk::{
-    ConsentDesk, Ending, OptionWrite, RaisedCard, SavedWrite, WebsiteEffect,
+    ApplyFailed, ConsentDesk, Ending, OptionWrite, RaisedCard, SavedWrite, WebsiteEffect,
 };
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
@@ -499,15 +501,6 @@ impl ManagementPlane {
         ))
     }
 
-    /// The answer to this card wasn't used after all, so it must not count as the latest
-    /// one for its websites.
-    pub(crate) fn unsettle_agent_website(&self, id: &str) {
-        let order = self.agent_website_order.lock().unwrap();
-        for slot in order.receipts.values().filter_map(Weak::upgrade) {
-            slot.lock().unwrap().take_if(|receipt| receipt.card == id);
-        }
-    }
-
     /// Take up again a card whose question isn't in memory, from what was saved with
     /// it. From here on it is answered and joined like any other.
     pub(crate) fn restore_agent_website(&self, card: &RaisedCard) -> bool {
@@ -605,17 +598,19 @@ impl ManagementPlane {
             })
     }
 
+    /// `Err` while the removals in the queue aren't known. The answer is then as it was
+    /// before, and has to be applied again.
     pub(super) fn record_agent_browser_answer(
         &self,
         pending: &PendingBrowserGrant,
         card_ref: &str,
         choice: BrowserGrantChoice,
         answer: WebsiteAnswer<'_>,
-    ) -> BrowserGrantSettlement {
+    ) -> Result<BrowserGrantSettlement, ApplyFailed> {
         let Some(holder) = pending.holder.clone() else {
-            return BrowserGrantSettlement::NotRecorded {
+            return Ok(BrowserGrantSettlement::NotRecorded {
                 reason: "agent_not_attested",
-            };
+            });
         };
         // A signed permission that can't count yet: the person has allowed the action all
         // the same, so this computer allows what the card offers for 30 minutes.
@@ -629,7 +624,7 @@ impl ManagementPlane {
         };
         let always = granted.lasting();
         if choice.lasting() && matches!(holder, GrantHolder::Worker { .. }) {
-            return BrowserGrantSettlement::UnrecognizedAnswer;
+            return Ok(BrowserGrantSettlement::UnrecognizedAnswer);
         }
         let store = self.agent_grants();
         let storage_failure = BrowserGrantSettlement::NotRecorded {
@@ -639,10 +634,10 @@ impl ManagementPlane {
         // person or hold the desk registry lock while saving grants.
         let mut order = self.agent_website_order.lock().unwrap();
         let Some((registered, observed)) = order.registered.remove(card_ref) else {
-            return BrowserGrantSettlement::UnknownAsk;
+            return Ok(BrowserGrantSettlement::UnknownAsk);
         };
         let Some(current) = answer.desk.raised(card_ref) else {
-            return BrowserGrantSettlement::UnknownAsk;
+            return Ok(BrowserGrantSettlement::UnknownAsk);
         };
         let record = answer.record;
         let settled = store.observe_website_time();
@@ -691,17 +686,19 @@ impl ManagementPlane {
                         .settled_at_ms
                         .is_some_and(|at| Some(at) != answered_at)))
         {
-            return BrowserGrantSettlement::NotGranted;
+            return Ok(BrowserGrantSettlement::NotGranted);
         }
         match &record.enclosed {
-            Some(Enclosed::InForce(_)) => return BrowserGrantSettlement::Granted(choice),
+            Some(Enclosed::InForce(_)) => return Ok(BrowserGrantSettlement::Granted(choice)),
             Some(Enclosed::ThirtyMinutes(_)) => {}
-            Some(Enclosed::RemovedSince) => return BrowserGrantSettlement::RemovedSince,
-            Some(Enclosed::Later) => return BrowserGrantSettlement::NotGranted,
+            Some(Enclosed::RemovedSince) => return Ok(BrowserGrantSettlement::RemovedSince),
+            Some(Enclosed::Later) => return Ok(BrowserGrantSettlement::NotGranted),
             None if record.grant_containers().is_none() => {}
             // What was signed is never replaced by a permission of this computer, or
             // that one would stay when the person removes the other.
-            None | Some(Enclosed::Refused) => return BrowserGrantSettlement::UnrecognizedAnswer,
+            None | Some(Enclosed::Refused) => {
+                return Ok(BrowserGrantSettlement::UnrecognizedAnswer)
+            }
         }
         // Without a row for 30 minutes the signed permission can still count, or already
         // does. So nothing is written down then: it isn't true that nothing came of the
@@ -718,10 +715,10 @@ impl ManagementPlane {
             // The checks above ruled out a replay, so nothing was ever written
             // for this answer and Approvals can say so.
             nothing_applied();
-            return BrowserGrantSettlement::NotGranted;
+            return Ok(BrowserGrantSettlement::NotGranted);
         }
         let Some(terms) = pending.terms(&current.subject, &current.grant_ids, choice) else {
-            return BrowserGrantSettlement::UnrecognizedAnswer;
+            return Ok(BrowserGrantSettlement::UnrecognizedAnswer);
         };
         // A legacy agent-browser Always offer is safe without a frozen site
         // list: only the process that raised the offer has its registration.
@@ -735,10 +732,10 @@ impl ManagementPlane {
             {
                 (terms, observed.before_request.wall_ms)
             }
-            _ => return BrowserGrantSettlement::NotGranted,
+            _ => return Ok(BrowserGrantSettlement::NotGranted),
         };
         if !always && start.checked_add(THIRTY_MINUTES_MS).is_none() {
-            return BrowserGrantSettlement::NotGranted;
+            return Ok(BrowserGrantSettlement::NotGranted);
         }
         let deadline = if always {
             None
@@ -760,15 +757,15 @@ impl ManagementPlane {
             .as_ref()
             .map_or(start, |deadline| deadline.granted_at_ms);
         if store.resume_pending_write().is_err() {
-            return storage_failure;
+            return Ok(storage_failure);
         }
         let mut selected = Vec::new();
         for site in sites(&pending.authorized_origins, granted) {
             let Some(prior) = observed.sites.get(&site) else {
-                return BrowserGrantSettlement::NotGranted;
+                return Ok(BrowserGrantSettlement::NotGranted);
             };
             let Ok(row) = exact_row(store, &holder, &site) else {
-                return storage_failure;
+                return Ok(storage_failure);
             };
             let latest = prior.latest.lock().unwrap().clone();
             selected.push((site, prior, row, latest));
@@ -797,7 +794,7 @@ impl ManagementPlane {
                 if !replay {
                     nothing_applied();
                 }
-                return BrowserGrantSettlement::NotGranted;
+                return Ok(BrowserGrantSettlement::NotGranted);
             }
             let row = AgentGrant {
                 id: String::new(),
@@ -851,10 +848,19 @@ impl ManagementPlane {
             // The person can have removed the permission since it was taken in.
             Some(signed) => match store.while_it_can_count(signed, write) {
                 Some(result) => result,
-                None => return BrowserGrantSettlement::RemovedSince,
+                None => return Ok(BrowserGrantSettlement::RemovedSince),
             },
             None => write(),
         };
+        if matches!(result, Err(AgentGrantStoreError::RemovalsUnread)) {
+            drop(selected);
+            order
+                .registered
+                .insert(card_ref.to_owned(), (registered, observed));
+            return Err(ApplyFailed(
+                AgentGrantStoreError::RemovalsUnread.to_string(),
+            ));
+        }
         if (expired && answered_at.is_some())
             || !matches!(
                 result,
@@ -891,11 +897,11 @@ impl ManagementPlane {
             // mark's registry save stores the effect with the card.
             answer.desk.note_website_effect(&current, effect);
         }
-        match result {
+        Ok(match result {
             Ok(BrowserAnswerWrite::Applied(_)) => BrowserGrantSettlement::Granted(granted),
             Ok(_) => BrowserGrantSettlement::NotGranted,
             Err(_) => storage_failure,
-        }
+        })
     }
 }
 

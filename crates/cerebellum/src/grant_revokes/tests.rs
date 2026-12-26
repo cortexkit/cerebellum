@@ -1254,3 +1254,30 @@ fn event_for(grant_id: &str, fleet: Option<Value>) -> Vec<u8> {
     }
     event.to_string().into_bytes()
 }
+
+/// The request is dated ahead of this computer's clock, so nothing can be compared with
+/// it, and the app that the same Fonso may use goes as well.
+#[tokio::test]
+async fn a_removal_from_the_queue_takes_an_overlapping_row_that_cant_be_ordered() {
+    let (planes, holder, whole) = planes_with_takeover();
+    let store = planes.management.agent_grants();
+    let app = AgentGrant {
+        id: String::new(),
+        holder,
+        subject: GrantSubject::App("app.one".into()),
+        browser_target: None,
+        machine_uuid: store.machine_uuid().unwrap().into(),
+        granted_at_ms: 1_100_000,
+        expires_at_ms: None,
+        card_ref: Some("app-card".into()),
+        max_level: 4,
+        hazards: vec![],
+        team_id: None,
+        designated_requirement: Some("signed requirement".into()),
+    };
+    store.upsert(app, store.now_ms()).unwrap();
+    let confirmed = confirmed(&planes, &whole, None).await;
+    assert_eq!(confirmed["outcome"], "revoked");
+    assert_eq!(confirmed["grant_id"], whole);
+    assert_eq!(store.live_rows(None, store.now_ms()).unwrap(), []);
+}

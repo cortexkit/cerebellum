@@ -1360,7 +1360,7 @@ async fn four_preset_choices_and_the_unset_default_reach_both_approval_paths() {
         ("balanced", 4),
         ("careful", 2),
         ("locked", 2),
-        ("unset", 2),
+        ("unset", 4),
     ] {
         let view = settings_view(
             &schema,

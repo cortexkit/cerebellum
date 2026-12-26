@@ -398,8 +398,10 @@ impl AgentGrants {
     ) -> Result<Value, Problem> {
         let unnamed = matches!(self.fleet.records().asked, Some(Asked::Unnamed(_)));
         // Connected Devices can have been updated since that question. The new version
-        // doesn't know of it and says by its own books that everything was delivered.
-        let from_before = unnamed && request.is_none() && self.fleet.names_resync().await;
+        // doesn't know of it and says by its own books that everything was delivered. If
+        // nobody can say whether it's the new one, this counts as if it were.
+        let from_before =
+            unnamed && request.is_none() && self.fleet.names_resync().await != Some(false);
         // The email rules first, then the records, as for every step. The computer can
         // leave its group while this waits for them, so what was asked is looked at
         // only afterwards.

@@ -20,7 +20,7 @@ use super::publication::HeldPublications;
 use super::{
     lock, AgentGrant, AgentGrantStoreError, AgentGrantStoreState, AgentGrants, BrowserTarget,
     GrantCell, GrantHolder, GrantState, GrantSubject, InMemoryAgentGrantStorage, LegacyGrantSource,
-    Why,
+    Requested, Why,
 };
 
 pub(super) mod classification;
@@ -495,11 +495,13 @@ impl AgentGrants {
             .any(|call| call.uses_row(id))
     }
 
+    /// Remove this row. `requested_at_ms` is when the person asked for it, if that was
+    /// earlier. What older answers wrote about the same since then goes with it.
     pub(crate) fn revoke_with_stopping(
         &self,
         id: &str,
         now_ms: u64,
-        _requested_at_ms: Option<u64>,
+        requested_at_ms: Option<u64>,
         on_whole_computer_withdrawal: impl FnOnce(&str),
     ) -> Result<(crate::permissions::RevokeOutcome, bool), AgentGrantStoreError> {
         use crate::permissions::RevokeOutcome;
@@ -510,28 +512,33 @@ impl AgentGrants {
         let mut whole_computer_agent = None;
         let mut applied = false;
         // A wall stamp can come from another clock or straddle a clock
-        // setback. It cannot prove a grant was accepted after the revoke.
+        // setback. It cannot prove a grant was accepted after the revoke, so
+        // the row that the removal names always goes.
         let result = self.revoke_matching_inner(
             now_ms,
             Why::Removed { exact: true },
-            |row| {
-                if row.id != id {
-                    return false;
-                }
-                if row.subject == GrantSubject::WholeComputer {
-                    whole_computer_agent = Some(row.holder.agent_id().to_owned());
-                }
-                true
+            requested_at_ms.map(|at_ms| Requested {
+                at_ms,
+                ..Requested::default()
+            }),
+            |row| row.id == id,
+            |removed| {
+                applied = true;
+                whole_computer_agent = removed
+                    .iter()
+                    .find(|(_, _, subject)| *subject == GrantSubject::WholeComputer)
+                    .map(|(holder, ..)| holder.agent_id().to_owned());
             },
-            || applied = true,
         );
         let stopping = applied
-            && active
-                .iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .any(|call| call.uses_row(id));
+            && result.as_ref().is_ok_and(|removed| {
+                active
+                    .iter()
+                    .filter_map(std::sync::Weak::upgrade)
+                    .any(|call| removed.iter().any(|id| call.uses_row(id)))
+            });
         drop(active);
-        if let (true, Some(agent)) = (applied, whole_computer_agent) {
+        if let Some(agent) = whole_computer_agent {
             on_whole_computer_withdrawal(&agent);
         }
         let removed = result?;

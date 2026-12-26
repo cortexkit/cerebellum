@@ -32,6 +32,7 @@ expected = {
     },
     "restore": {
         "how": "copy",
+        "replaces": "entries",
         "entries": {
             "cerebellum/agent-data-cuts": "this_computer",
             "cerebellum/audit-journal": "this_computer",

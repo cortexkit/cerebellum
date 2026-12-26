@@ -1,6 +1,9 @@
 use super::*;
 use crate::browser::keys::KeyTarget;
 
+#[cfg(test)]
+mod order_tests;
+
 pub(super) enum Input {
     Mouse(BrowserClickPosition),
     Key(crate::browser::keys::Key),
@@ -165,36 +168,9 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(outcome)
     }
 
-    /// Dispatch a press and release, then report what happened to the main
-    /// frame. `settle_deadline_ms` bounds the wait for a navigation the input
-    /// started, measured from when it was seen to start,
-    /// as `browser.navigate` bounds its own.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn actuate_input<C: NavigationClock>(
-        &mut self,
-        context_key: &str,
-        session_id: &str,
-        input: Input,
-        deadline: Instant,
-        settle_deadline_ms: u64,
-        input_dispatched: &mut dyn FnMut(BrowserInputEvent),
-        clock: &mut C,
-    ) -> Result<BrowserClickOutcome, NavigationDriveError> {
-        let tracker = self.prepare_actuation(session_id, deadline, clock)?;
-        self.send_input(
-            context_key,
-            session_id,
-            input,
-            tracker,
-            deadline,
-            settle_deadline_ms,
-            input_dispatched,
-            clock,
-        )
-    }
-
-    /// Everything that has to be on before input goes out.
-    fn prepare_actuation<C: NavigationClock>(
+    /// Everything that has to be on before input goes out. The page can change
+    /// meanwhile, so a caller does this before its last look at the target.
+    pub(super) fn prepare_actuation<C: NavigationClock>(
         &mut self,
         session_id: &str,
         deadline: Instant,
@@ -233,8 +209,12 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
         Ok(tracker)
     }
 
+    /// Dispatch a press and release, then report what happened to the main
+    /// frame. `settle_deadline_ms` bounds the wait for a navigation the input
+    /// started, measured from when it was seen to start,
+    /// as `browser.navigate` bounds its own.
     #[allow(clippy::too_many_arguments)]
-    fn send_input<C: NavigationClock>(
+    pub(super) fn send_input<C: NavigationClock>(
         &mut self,
         context_key: &str,
         session_id: &str,

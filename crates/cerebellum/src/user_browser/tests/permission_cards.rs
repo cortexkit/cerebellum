@@ -1749,7 +1749,7 @@ async fn late_read_site_answer_covers_click_without_another_card() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn user_browser_snapshot_waits_for_drain_or_raises_a_new_site_card() {
+async fn user_browser_snapshot_waits_for_drain_and_saves_no_answer_before_it() {
     for recover in [false, true] {
         let fixture = Fixture::new();
         fixture.state.lock().unwrap().top_level_only = true;
@@ -1764,12 +1764,32 @@ async fn user_browser_snapshot_waits_for_drain_or_raises_a_new_site_card() {
         };
         let start = tokio::time::Instant::now();
         let (second, cards) = fixture.snapshot(1, &tab, "allow_30m").await;
-        assert_eq!(second["outcome"], "ok", "{second}");
         assert_eq!(cards.len(), usize::from(!recover));
         if recover {
+            assert_eq!(second["outcome"], "ok", "{second}");
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
         } else {
+            // The person allowed it, but a removal may still wait in the queue.
+            assert_eq!(second["reason"], "grant_not_recorded", "{second}");
             assert!(start.elapsed() >= std::time::Duration::from_secs(2));
+            let consent = &fixture.planes.consent;
+            let open = consent.unapplied(&this_session());
+            assert!(open[0].lifecycle.program_waits, "it survives a restart");
+            // The next call after the queue was read takes that answer.
+            let store = fixture.planes.management.agent_grants();
+            store.revoke_drain.queue_was_read();
+            let id = open[0].elicitation_id.clone();
+            let given = super::website_reader::answer_accepted(
+                store,
+                &id,
+                "allow_30m",
+                Some(store.now_ms()),
+            );
+            super::website_reader::drain(&fixture, vec![given]).await;
+            assert!(consent.raised(&id).unwrap().applied);
+            let (third, cards) = fixture.snapshot(1, &tab, "deny").await;
+            assert_eq!(third["outcome"], "ok", "{third}");
+            assert!(cards.is_empty());
         }
         reader.abort();
     }

@@ -244,7 +244,8 @@ impl Planes {
             // Last, because the records are looked at right here, and only for the
             // person's own files. A test keeps none. What they say about Apple Mail
             // goes to the store that `management` gets below.
-            let fleet = crate::fleet_permissions::Fleet::production();
+            let machine = agent_grants.machine_uuid().map(str::to_owned);
+            let fleet = crate::fleet_permissions::Fleet::production(machine);
             agent_grants = agent_grants.with_fleet(fleet, rules);
             agent_grants.revoke_drain = crate::grant_revokes::FirstDrain::production();
             agent_grants.note_durable_store_health();

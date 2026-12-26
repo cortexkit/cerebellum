@@ -20,36 +20,55 @@ pub(super) async fn is_left_by_a_navigation_only(
     epoch: u64,
 ) {
     wait_for_marker(coord, "foreign-frame-installed").await;
-    let opened = invoke(
-        bridge,
-        ROUTE,
-        epoch,
-        json!({"version":2,"action":"open_tab","url":format!("{base}/form")}),
-    )
-    .await;
-    let tab = opened["tab"].as_str().expect("handle of the form's tab");
-    let refusal = || async {
+    // The refusal of a read, or what came instead of one.
+    let refusal = |tab: String| async move {
         let reply = bridge
-            .invoke(ROUTE, read_tab(tab), CancelHandle::pending())
+            .invoke(ROUTE, read_tab(&tab), CancelHandle::pending())
             .await;
-        serde_json::from_str::<Value>(reply.extension_reason.as_deref()?).ok()
+        let reason = reply.extension_reason.as_deref().unwrap_or_default();
+        serde_json::from_str::<Value>(reason).map_err(|_| format!("{:?} {reason}", reply.terminal))
     };
-    // The page can be read until the other extension has put its frame into it.
-    let counters = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(refused) = refusal().await {
-                if refused["attach_reason"] == "extension_frame"
-                    && refused["page_counters"].is_object()
-                {
-                    break refused["page_counters"].clone();
+    // Chrome can load a page right after the installation still without the other
+    // extension's script. Then no frame ever comes into it, so another page is opened.
+    let mut found = None;
+    let mut last_answers = Vec::new();
+    while found.is_none() && last_answers.len() < 5 {
+        let opened = invoke(
+            bridge,
+            ROUTE,
+            epoch,
+            json!({"version":2,"action":"open_tab","url":format!("{base}/form")}),
+        )
+        .await;
+        let tab = opened["tab"].as_str().expect("handle of the form's tab");
+        // The page can be read until the other extension has put its frame into it.
+        let mut last = String::new();
+        let counters = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                match refusal(tab.to_owned()).await {
+                    Ok(refused)
+                        if refused["attach_reason"] == "extension_frame"
+                            && refused["page_counters"].is_object() =>
+                    {
+                        break refused["page_counters"].clone()
+                    }
+                    Ok(refused) => last = refused.to_string(),
+                    Err(other) => last = other,
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await;
+        match counters {
+            Ok(counters) => found = Some((tab.to_owned(), counters)),
+            Err(_) => last_answers.push(last),
         }
-    })
-    .await
-    .expect("Chrome never refused the debugger because of the foreign frame");
-    let again = refusal()
+    }
+    println!("pages without the foreign frame: {last_answers:?}");
+    let (tab, counters) =
+        found.expect("Chrome never refused the debugger because of the foreign frame");
+    let tab = tab.as_str();
+    let again = refusal(tab.to_owned())
         .await
         .expect("the page and its frame are still there");
     assert_eq!(again["page_counters"], counters, "{again}");

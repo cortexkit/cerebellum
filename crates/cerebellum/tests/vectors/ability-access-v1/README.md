@@ -148,7 +148,10 @@ stem. `missing_ability` gives `ability_unknown` when there was no grant and
 `ability_not_installed` when removal clears a saved grant. `retired_method`
 gives an `unknown_method` error frame. The other refusal replies reuse the
 normal request: `get` with an unauthorized caller, `list` with an unusable
-grants store, or `choices` with source or setup problems. All confirmation
+grants store, or `choices` with source or setup problems. For `setup_needed` and
+`source_missing` the reply has a `remedy`, a sentence for the person that names
+the app to open or install; for `source_missing` there is one per store. All
+confirmation
 refusals use the normal `grant` request. In particular, `cancelled.reply.json`
 records a confirmation withdrawn while `grant` is still live;
 `request_cancelled.reply.json` records cancellation of `grant` itself.

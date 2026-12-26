@@ -25,6 +25,20 @@ pub const DECLINE: &str = "Decline";
 pub const BUSY_REMEDY: &str = "A turn-on card for this ability is already waiting. Answer it, or turn the ability on in this Fonso's settings.";
 pub const SETUP_REMEDY: &str = "Finish setting this up on the computer, then try again.";
 
+/// What to do when a computer has nothing that this store could read. A new
+/// computer has no mail database, for example, until Apple Mail was opened once.
+/// Each store is read on one system only when its data can be missing: Apple's
+/// apps on a Mac, and the desktop's own data service on Linux.
+pub(super) fn missing_source_remedy(token: Token) -> &'static str {
+    match token {
+        Token::Mail => "Open Apple Mail on the computer, add an account and wait until your mail is there. Then try again.",
+        Token::Messages => "Open Messages on the computer, sign in and wait until your chats are there. Then try again.",
+        Token::Calendar => "Install GNOME Calendar or Evolution on the computer and add a calendar. Then try again.",
+        Token::Reminders => "Install Evolution on the computer and add a task list. Then try again.",
+        Token::Contacts => "Install GNOME Contacts or Evolution on the computer and add an address book. Then try again.",
+    }
+}
+
 /// Shown on the settings page when Messages lists nobody to pick beyond the
 /// option covering every chat.
 pub(super) const NO_CHATS: &str = "No chats yet.";

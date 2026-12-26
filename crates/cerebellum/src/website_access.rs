@@ -6,6 +6,9 @@ use crate::authorization::{
 use crate::management::BrowserGrantChoice;
 use std::collections::BTreeSet;
 
+/// The default here is for settings that can't be read: nobody knows then whether the
+/// person chose to be asked for each level. Without a choice, one approval offers full
+/// site access, see `StartupSettings::from_view`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WebsiteAccessMode {
     #[default]

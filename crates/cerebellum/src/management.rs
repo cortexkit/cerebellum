@@ -1995,9 +1995,18 @@ impl ManagementPlane {
         };
 
         if self.unified_grants.is_some() {
-            return Ok(answer.map_or(BrowserGrantSettlement::NotGranted, |answer| {
-                self.record_agent_browser_answer(&pending, ask_id, choice, answer)
-            }));
+            let Some(answer) = answer else {
+                return Ok(BrowserGrantSettlement::NotGranted);
+            };
+            let settled = self.record_agent_browser_answer(&pending, ask_id, choice, answer);
+            if settled.is_err() {
+                // The answer is applied again later and needs the question then.
+                self.pending_browser_grants
+                    .lock()
+                    .unwrap()
+                    .insert(ask_id.to_owned(), pending);
+            }
+            return settled;
         }
 
         if choice == BrowserGrantChoice::SiteThirtyMinutes {

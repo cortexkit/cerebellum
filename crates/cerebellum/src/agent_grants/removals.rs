@@ -121,6 +121,23 @@ impl Removals {
         self.last_number
     }
 
+    /// When the grants were opened.
+    pub(super) fn opened(&self) -> Option<Moment> {
+        self.opened
+    }
+
+    /// The person removed something before `at_ms`, and nobody here can say what it was.
+    /// So no answer that is older and that waited for this start counts any more.
+    pub(super) fn record_unknown(&mut self, at_ms: u64) {
+        if self.unknown_until.is_none_or(|until| until.wall_ms < at_ms) {
+            self.unknown_until = Some(Moment {
+                uptime_ms: None,
+                wall_ms: at_ms,
+            });
+            self.unsaved = true;
+        }
+    }
+
     /// Note these removals and save them. Call it before the rows go: if the
     /// computer stops in between, an answer is asked for once more, and nothing
     /// that was removed comes back. An error of the file is left to
@@ -253,10 +270,10 @@ impl Removals {
 }
 
 /// Whose permission it was, in which browser, and for what.
-pub(super) type Removed = (GrantHolder, Option<BrowserTarget>, GrantSubject);
+pub(crate) type Removed = (GrantHolder, Option<BrowserTarget>, GrantSubject);
 
 /// Whether an answer for one of these would give back a part of the other.
-pub(super) fn overlap(one: &GrantSubject, other: &GrantSubject) -> bool {
+pub(crate) fn overlap(one: &GrantSubject, other: &GrantSubject) -> bool {
     use GrantSubject::{AllSites, App, Domain, Origin, WholeComputer};
     match (one, other) {
         // An app's card also offers the whole computer, which includes the app.

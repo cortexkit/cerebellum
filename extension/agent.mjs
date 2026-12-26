@@ -1200,7 +1200,8 @@ export class Agent {
       try { this.alive(state); } catch (error) { await popups.release(); throw error; }
       state.navigationGuard = new NavigationGuard(this.chrome, state.tabId, policy, popups,
         tabId => this.captureNavigationCustody(state, tabId),
-        origin => { this.epochs.record(state.tabId).requestBlockedAt = origin; }, this.contract.has(43));
+        origin => { this.epochs.record(state.tabId).requestBlockedAt = origin; }, this.contract.has(43),
+        (frameId, documentId) => this.epochs.embeddedLoadStopped(state.tabId, frameId, documentId));
       state.frames ??= new Frames(this.chrome, state, () => this.guard(state), this.peers);
       await popups.arm();
       await state.frames.guardNavigations(state.navigationGuard);

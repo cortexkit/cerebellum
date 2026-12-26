@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::classification::FormPress;
+use crate::classification::{FormEncoding, FormField, FormPress};
 
 /// Longer names and ids aren't worth reading. A form with one gets no answer.
 const MAX_NAME_BYTES: usize = 1024;
@@ -44,6 +44,8 @@ impl DomClassificationContext<'_> {
                 .map(|(index, name)| self.nodes[index].attributes.get(name).cloned())
                 .chain(self.indexes.base_hrefs.iter().cloned().map(Some))
                 .collect(),
+            target: self.submit_target(button, form),
+            encoding: self.submit_encoding(button, form),
             button: self.nodes[button].backend_node_id,
             fields: self.fields(controls),
             holds_frame: self.indexes.forms_with_frame.contains(&form),
@@ -52,7 +54,7 @@ impl DomClassificationContext<'_> {
 
     /// The controls that hold something the form sends. Other buttons are left
     /// out, because a page may add one that shows the password.
-    fn fields(&self, controls: &[usize]) -> BTreeMap<u64, bool> {
+    fn fields(&self, controls: &[usize]) -> BTreeMap<u64, FormField> {
         controls
             .iter()
             .map(|&index| &self.nodes[index])
@@ -71,9 +73,47 @@ impl DomClassificationContext<'_> {
                         .attributes
                         .get("type")
                         .is_some_and(|kind| kind.eq_ignore_ascii_case("hidden"));
-                (node.backend_node_id, hidden)
+                let name = node.attributes.get("name").cloned().unwrap_or_default();
+                (node.backend_node_id, FormField { hidden, name })
             })
             .collect()
+    }
+
+    /// An attribute of the button goes before the form's own.
+    fn submit_attribute(&self, button: (usize, &str), form: (usize, &str)) -> Option<&str> {
+        [button, form]
+            .into_iter()
+            .find_map(|(index, name)| self.nodes[index].attributes.get(name))
+            .map(String::as_str)
+    }
+
+    fn submit_target(&self, button: usize, form: usize) -> Vec<String> {
+        let own = self.submit_attribute((button, "formtarget"), (form, "target"));
+        if let Some(own) = own.filter(|own| !own.is_empty()) {
+            return vec![plain_target(own)];
+        }
+        // Chrome turns to `<base>` for a form that names nothing.
+        let mut shared: Vec<_> = self
+            .indexes
+            .base_targets
+            .iter()
+            .filter(|target| !target.is_empty())
+            .map(|target| plain_target(target))
+            .collect();
+        if shared.is_empty() {
+            shared.push("_self".to_owned());
+        }
+        shared
+    }
+
+    fn submit_encoding(&self, button: usize, form: usize) -> FormEncoding {
+        let declared = self.submit_attribute((button, "formenctype"), (form, "enctype"));
+        match declared.map(str::to_ascii_lowercase).as_deref() {
+            Some("multipart/form-data") => FormEncoding::Multipart,
+            Some("text/plain") => FormEncoding::PlainText,
+            // Chrome takes everything else for the default.
+            _ => FormEncoding::UrlEncoded,
+        }
     }
 
     /// The forms that input into an element can reach. `path` is the element
@@ -169,6 +209,16 @@ impl DomClassificationContext<'_> {
                 })
                 .then_some(own),
         }
+    }
+}
+
+/// Chrome reads words such as `_blank` in any case, and the name of a window or
+/// frame exactly.
+fn plain_target(target: &str) -> String {
+    if target.starts_with('_') {
+        target.to_ascii_lowercase()
+    } else {
+        target.to_owned()
     }
 }
 
@@ -440,6 +490,84 @@ mod tests {
         assert!(!filled.matches_after_fill(&after(vec![original(), input(7, &[])])));
         assert!(!filled.matches_after_fill(&after(vec![original(), input(7, &["hidden", ""])])));
         assert!(!filled.matches_after_fill(&after(vec![input(6, &["type", "text"])])));
+    }
+
+    #[test]
+    fn a_form_with_another_window_encoding_or_field_name_is_not_the_filled_one() {
+        const FORM: &[&str] = &["method", "post"];
+        let with = |more: &[&'static str]| [FORM, more].concat();
+        let base = |target| json!({"nodeId":6,"backendNodeId":6,"parentId":1,"nodeType":1,"localName":"base","attributes":["target",target]});
+        let same = |one: &Value, other: &Value| {
+            press_of(one, 4)
+                .unwrap()
+                .matches_after_fill(&press(other).unwrap())
+        };
+        let plain = page(FORM, &[], vec![]);
+        for unchanged in [
+            page(&with(&["target", "_self"]), &[], vec![]),
+            page(&with(&["target", "_SELF"]), &[], vec![]),
+            page(&with(&["target", ""]), &[], vec![]),
+            page(
+                &with(&["target", "other"]),
+                &["formtarget", "_self"],
+                vec![],
+            ),
+            page(FORM, &[], vec![base("_self")]),
+            page(FORM, &["formtarget", "_self"], vec![base("other")]),
+            page(
+                &with(&["enctype", "application/x-www-form-urlencoded"]),
+                &[],
+                vec![],
+            ),
+            page(&with(&["enctype", "unknown"]), &[], vec![]),
+            page(
+                &with(&["enctype", "text/plain"]),
+                &["formenctype", ""],
+                vec![],
+            ),
+        ] {
+            assert!(same(&plain, &unchanged), "{unchanged}");
+            assert!(same(&unchanged, &plain), "{unchanged}");
+        }
+        for changed in [
+            page(&with(&["target", "_blank"]), &[], vec![]),
+            page(&with(&["target", "other"]), &[], vec![]),
+            page(FORM, &["formtarget", "other"], vec![]),
+            page(FORM, &[], vec![base("other")]),
+            page(&with(&["enctype", "multipart/form-data"]), &[], vec![]),
+            page(&with(&["enctype", "TEXT/plain"]), &[], vec![]),
+            page(FORM, &["formenctype", "text/plain"], vec![]),
+        ] {
+            assert!(!same(&plain, &changed), "{changed}");
+            assert!(!same(&changed, &plain), "{changed}");
+        }
+
+        let named = |id: u64, name: Option<&str>| {
+            let mut dom = page(FORM, &[], vec![]);
+            let mut attributes = vec!["type", if id == 4 { "password" } else { "email" }];
+            attributes.extend(name.into_iter().flat_map(|name| ["name", name]));
+            dom["nodes"][id as usize - 1]["attributes"] = json!(attributes);
+            dom
+        };
+        for id in [3, 4] {
+            assert!(same(&named(id, None), &named(id, Some(""))));
+            assert!(same(&named(id, Some("one")), &named(id, Some("one"))));
+            assert!(!same(&named(id, None), &named(id, Some("one"))));
+            assert!(!same(&named(id, Some("one")), &named(id, Some("two"))));
+        }
+    }
+
+    #[test]
+    fn a_hidden_field_may_change_its_value_but_not_its_name() {
+        let hidden = |name, value| {
+            json!({"nodeId":6,"backendNodeId":6,"parentId":2,"nodeType":1,"localName":"input",
+                "attributes":["type","hidden","name",name,"value",value]})
+        };
+        let form = |field| page(&["method", "post"], &[], vec![field]);
+        let filled = press_of(&form(hidden("token", "one")), 4).unwrap();
+        let after = |field| press(&form(field)).unwrap();
+        assert!(filled.matches_after_fill(&after(hidden("token", "two"))));
+        assert!(!filled.matches_after_fill(&after(hidden("other", "one"))));
     }
 
     #[test]

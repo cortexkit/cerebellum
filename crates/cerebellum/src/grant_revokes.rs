@@ -42,7 +42,8 @@ const STARTUP_READ_WINDOW: Duration = Duration::from_millis(250);
 const HEALTH_WAIT: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
-    /// The answer just received by an in-call consent handler. That call may
+    /// The answer just received by an in-call consent handler. It was saved while
+    /// the queue was read. If the queue is unread again since, that call may still
     /// proceed under its answer, but a later call cannot reuse the saved row.
     pub(crate) static IN_CALL_ANSWER: String;
     /// Set around the first browser dispatch. It must release its exclusive
@@ -186,6 +187,12 @@ impl FirstDrain {
     fn finish(&self) {
         self.state.send_replace(DrainState::Ready);
         *self.held_by() = None;
+    }
+
+    /// As if the reader had found the queue empty.
+    #[cfg(test)]
+    pub(crate) fn queue_was_read(&self) {
+        self.finish();
     }
 
     fn marks(&self) -> std::sync::MutexGuard<'_, mark::Marks> {
@@ -589,6 +596,15 @@ async fn read_one(
     };
     let (outcome, fleet_revoke) = match &event.fleet {
         Some(Everywhere::AllComputers { grant_id, row_key }) => {
+            let asked_ms = event.requested_at_ms;
+            let older =
+                store.remove_answers_older_than_shared(&event.grant_id, Some(row_key), asked_ms);
+            if older.is_err() {
+                store
+                    .revoke_drain
+                    .unfinished(&event.revoke_id, Why::NotSaved);
+                return Err(ReadError::Application);
+            }
             // A repeated event gets the record of the first one.
             let request = EverywhereRequest {
                 revoke_id: &event.revoke_id,

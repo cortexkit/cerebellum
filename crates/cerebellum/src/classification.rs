@@ -343,12 +343,31 @@ pub(crate) struct FormPress {
     pub(crate) destination_origin: String,
     /// Every attribute that has a say in the form's address, as written.
     pub(crate) address: Vec<Option<String>>,
+    /// The window or frame that shows the answer: the one that the form names,
+    /// or else every one that the page names for all its links and forms.
+    pub(crate) target: Vec<String>,
+    pub(crate) encoding: FormEncoding,
     /// The button and the fields, by backend node id.
     pub(crate) button: u64,
-    /// The value records whether this is an `<input type="hidden">`.
-    pub(crate) fields: std::collections::BTreeMap<u64, bool>,
+    pub(crate) fields: std::collections::BTreeMap<u64, FormField>,
     /// Input into an embedded page can matter to a form that holds one.
     pub(crate) holds_frame: bool,
+}
+
+/// Values are left out: honest pages change those of hidden fields all the time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormField {
+    /// Whether this is an `<input type="hidden">`.
+    pub(crate) hidden: bool,
+    /// What the site knows the value by. Empty without a `name` attribute.
+    pub(crate) name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormEncoding {
+    UrlEncoded,
+    Multipart,
+    PlainText,
 }
 
 impl FormPress {
@@ -358,16 +377,18 @@ impl FormPress {
         self.method == live.method
             && self.destination_origin == live.destination_origin
             && self.address == live.address
+            && self.target == live.target
+            && self.encoding == live.encoding
             && self.button == live.button
             && self.holds_frame == live.holds_frame
             && self
                 .fields
                 .iter()
-                .all(|(id, hidden)| live.fields.get(id) == Some(hidden))
+                .all(|(id, field)| live.fields.get(id) == Some(field))
             && live
                 .fields
                 .iter()
-                .all(|(id, hidden)| *hidden || self.fields.contains_key(id))
+                .all(|(id, field)| field.hidden || self.fields.contains_key(id))
     }
 }
 

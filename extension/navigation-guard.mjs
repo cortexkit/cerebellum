@@ -134,16 +134,23 @@ export function navigationMatcher({ origins, domains, public_sites: sites }) {
 }
 
 const SUBFRAME_REQUESTS = { urls: ["http://*/*", "https://*/*"], types: ["sub_frame"] };
-// Chrome reports a failed request and the navigation that failed with it right
-// after each other. A request reported longer before belongs to another one.
+// Chrome reports a failed request and, some 10 to 80 ms later, the navigation
+// that failed with it, whether a session rule or Fetch stopped the request. A
+// request reported longer before belongs to another navigation.
 const SAME_FAILURE_MS = 1000;
+// How long a plan that is done waits for the navigation error of such a request.
+const NAVIGATION_ERROR_WAIT_MS = 500;
 export const withoutFragment = url => String(url).split("#", 1)[0];
+// Chrome 156 names only the origin of an embedded frame's address in the
+// navigation error if a redirect led there; Chrome 159 names all of it.
+const originOnly = url => `${webOrigin(url)?.origin}/`;
 
 export class NavigationGuard {
   // With `reportsEmbedded`, an embedded page that only loads doesn't end the
   // call when it is stopped: the reply names its site instead. A service whose
   // contract has no such reply gets a refusal for every block.
-  constructor(chrome, tabId, policy, popups, captureCustody, onRequestBlocked = () => {}, reportsEmbedded = false) {
+  // `onEmbeddedStopped` gets the frame and the error page that Chrome shows in it.
+  constructor(chrome, tabId, policy, popups, captureCustody, onRequestBlocked = () => {}, reportsEmbedded = false, onEmbeddedStopped = () => {}) {
     this.chrome = chrome;
     this.tabId = tabId;
     const load = policyLevel(policy, "load");
@@ -155,8 +162,6 @@ export class NavigationGuard {
     this.pending = new Set();
     this.reportsEmbedded = reportsEmbedded;
     this.embedded = new EmbeddedBlocks();
-    // Page loads this guard stopped and whose navigation error is still to come.
-    this.stoppedLoads = [];
     // The last failed request of each embedded frame, by tab and frame.
     this.failedRequests = new Map();
     this.listener = (source, method, params) => {
@@ -177,8 +182,6 @@ export class NavigationGuard {
           catch (error) { scopeFailed = true; this.fail(error); }
         }
         const allow = !this.cancelled && covered && !scopeFailed;
-        // Recorded first: Chrome's navigation error can arrive before its answer.
-        if (!allow && url && approval === "load") this.stoppedLoads.push(withoutFragment(params.request.url));
         await this.send(source, allow ? "Fetch.continueRequest" : "Fetch.failRequest", {
           requestId: params.requestId, ...(allow ? {} : { errorReason: "BlockedByClient" }),
         });
@@ -207,7 +210,7 @@ export class NavigationGuard {
         this.failedRequests.set(`${failedTabId}:${frameId}`, { url: withoutFragment(url), method, timeStamp });
       }
     };
-    this.navigationError = ({ tabId: failedTabId, frameId, url, error, timeStamp }) => {
+    this.navigationError = ({ tabId: failedTabId, frameId, documentId, url, error, timeStamp }) => {
       if (!related(failedTabId) || error !== BLOCKED_BY_CLIENT) return;
       // Session rules can block a redirect before Fetch sees that hop. Keep
       // the denied origin so an unobservable Chrome error page does not hide
@@ -222,20 +225,12 @@ export class NavigationGuard {
         const request = this.failedRequests.get(key);
         this.failedRequests.delete(key);
         const age = timeStamp - request?.timeStamp;
-        if (request?.url === withoutFragment(url) && age >= 0 && age <= SAME_FAILURE_MS) {
-          if (isPageLoad(request.method)) {
-            // An approved site isn't named: another approval wouldn't load it.
-            if (!this.covers.load(destination)) this.embedded.note(failedTabId, destination.origin, captureCustody(failedTabId));
-            return;
-          }
-        } else {
-          // Requests that this guard stops don't get as far as webRequest. They
-          // are noted where they were stopped. One of them explains one error.
-          const stopped = this.stoppedLoads.indexOf(withoutFragment(url));
-          if (stopped >= 0) {
-            this.stoppedLoads.splice(stopped, 1);
-            return;
-          }
+        if (request && [request.url, originOnly(request.url)].includes(withoutFragment(url))
+            && age >= 0 && age <= SAME_FAILURE_MS && isPageLoad(request.method)) {
+          // An approved site isn't named: another approval wouldn't load it.
+          if (!this.covers.load(destination)) this.embedded.note(failedTabId, destination.origin, captureCustody(failedTabId));
+          if (failedTabId === tabId) onEmbeddedStopped(frameId, documentId);
+          return;
         }
         // The request may have carried the action itself, so it is a refusal.
       }
@@ -307,6 +302,16 @@ export class NavigationGuard {
 
   cancel() { this.cancelled = true; }
 
+  // Chrome's navigation error for a request that failed just before the plan
+  // ended is still to come. Without it, the block would be neither named nor
+  // refused, and the frame's error page would pass for a page nobody observes.
+  async awaitNavigationErrors() {
+    const end = performance.now() + NAVIGATION_ERROR_WAIT_MS;
+    while (this.failedRequests.size && !this.cancelled && performance.now() < end) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+
   async finish() {
     if (this.finishing) return this.finishing;
     this.stopping = true;
@@ -320,6 +325,7 @@ export class NavigationGuard {
         catch (error) { if (this.sessions.has(sessionId)) this.fail(error); }
       }));
       await this.drain();
+      await this.awaitNavigationErrors();
     })();
     return this.finishing;
   }

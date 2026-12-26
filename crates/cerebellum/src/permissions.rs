@@ -558,7 +558,8 @@ fn describe_email_rule(row: &email_rules::Rule) -> Value {
 }
 
 /// Revoke one listed row. `check` says whether the person passed the device
-/// check; only a "Don't allow" rule for emails depends on it.
+/// check; only a "Don't allow" rule for emails depends on it. What older answers wrote
+/// about the same after `requested_at_ms` goes as well.
 pub(crate) async fn revoke(
     planes: &Planes,
     id: &str,
@@ -585,6 +586,10 @@ pub(crate) async fn revoke(
             Problem::SendOutstanding => StoreError::HandoffOutstanding,
             problem => StoreError::Shared(problem),
         };
+        if let Some(at_ms) = requested_at_ms {
+            let older = store.remove_answers_older_than_shared(id, None, at_ms);
+            older.map_err(StoreError::Agent)?;
+        }
         let removed = store.remove_shared_row(id).await.map_err(unconfirmed)?;
         if removed.count != 0 {
             return Ok((RevokeOutcome::Revoked, removed.stopping));
@@ -604,6 +609,11 @@ pub(crate) async fn revoke(
         }
     }
     loop {
+        if let Some(at_ms) = requested_at_ms {
+            // Finds something only for a row that goes with a signed permission.
+            let older = store.remove_answers_older_than_shared(id, None, at_ms);
+            older.map_err(StoreError::Agent)?;
+        }
         let with_signed = store.remove_stand_ins(|row| row.id == id).await;
         let with_signed = with_signed.map_err(StoreError::Shared)?;
         if with_signed.count != 0 {

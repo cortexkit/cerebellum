@@ -1008,25 +1008,31 @@ async fn call_record_shows_the_resumed_browser_result_after_reopening() {
     assert!(snapshot.reply.is_none());
 }
 
+/// A removal that waits in the queue can be newer than the answer. So the answer waits,
+/// too, and the call goes on once the queue was read.
 #[tokio::test]
-async fn held_navigation_can_use_its_own_answer_before_the_revoke_drain() {
+async fn held_navigation_uses_its_answer_only_after_the_revoke_drain() {
     let (planes, consent, page, _) = fixture().await;
-    let bus = crate::grant_revokes::tests::offline(&planes);
+    let drain = &planes.management.agent_grants().revoke_drain;
+    drain.begin();
     start_navigation(&planes).await;
+    let record = answered_accepted(&planes, "browser-card", "allow_30m");
+    consent.script.then(
+        cingulate_client::wire::CONSENT_ANSWERS,
+        cingulate_client::Reply::Result(json!({"records":[record],"cursor":1})),
+    );
+    let early = late(&planes, 9).await;
+    assert_eq!(early["entries"], json!([]), "{early}");
     assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
-    consent.feed(json!([answered_accepted(
-        &planes,
-        "browser-card",
-        "allow_30m"
-    )]));
+    assert!(!planes.consent.raised("browser-card").unwrap().applied);
+    drain.queue_was_read();
+    consent.feed(json!([record]));
     let reply = late_key(&planes, 9, "held-navigation").await;
     assert_eq!(
         reply["entries"][0]["result"]["structuredContent"]["outcome"], "ok",
         "{reply}"
     );
     assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
-    assert!(!planes.management.agent_grants().revoke_drain.ready());
-    bus.abort();
 }
 
 #[tokio::test]
@@ -1605,6 +1611,7 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
         let start = tokio::time::Instant::now();
         let mut request = navigate_request();
         request.as_object_mut().unwrap().remove("call_key");
+        let mut given = None;
         let answer = async {
             if let Some((entered, send)) = answer_later {
                 tokio::time::timeout(crate::test_support::HANG_GUARD, entered)
@@ -1631,11 +1638,25 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
                 .unwrap();
                 let mut record = answered_accepted(&planes, "browser-card", "allow_30m");
                 record["answered_at_ms"] = json!(at);
+                given = Some(record.clone());
                 send.send(record).unwrap();
             }
         };
-        let (reply, ()) = tokio::join!(exchange(&planes, 8, 3, request), answer);
-        let reply = decode(reply);
+        let (reply, ()) = tokio::join!(exchange(&planes, 8, 3, request.clone()), answer);
+        let mut reply = decode(reply);
+        if let Some(record) = given {
+            // The person answered, but a removal may still wait. The answer isn't lost: it
+            // counts from the first call on that finds the queue read.
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(!store.revoke_drain.ready());
+            assert_eq!(reply["detail"]["decision"], "unavailable", "{reply}");
+            assert_eq!(page.navigations.load(Ordering::SeqCst), 0);
+            assert!(!planes.consent.raised("browser-card").unwrap().applied);
+            store.revoke_drain.queue_was_read();
+            consent.feed(json!([record]));
+            reply = decode(exchange(&planes, 8, 3, request).await);
+            assert!(planes.consent.raised("browser-card").unwrap().applied);
+        }
         assert_eq!(reply["outcome"], "ok", "{reply}");
         assert_eq!(page.navigations.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1650,9 +1671,6 @@ async fn agent_browser_dispatch_reasks_or_retries_after_the_first_revoke_drain()
         if recover {
             assert!(start.elapsed() < Duration::from_secs(2));
             assert!(store.revoke_drain.ready());
-        } else {
-            assert!(start.elapsed() >= Duration::from_secs(2));
-            assert!(!store.revoke_drain.ready());
         }
         reader.abort();
     }

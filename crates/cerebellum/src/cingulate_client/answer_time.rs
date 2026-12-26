@@ -167,9 +167,9 @@ pub(crate) fn raised() -> Raised {
         .map_or(Raised::Unsaid, |answer| answer.raised)
 }
 
-/// The time of the answer that is being applied now, for a writer that only
-/// runs after its application is over and calls [`applying_again`].
-#[cfg(takeover_timed_approval_reviewed)]
+/// The time of the answer that is being applied now, for a row that keeps it and
+/// for a writer that only runs after its application is over and calls
+/// `applying_again`.
 pub(crate) fn current() -> Option<Applying> {
     APPLYING.with(Cell::get)
 }
@@ -190,6 +190,26 @@ impl Applying {
         self.uptime_ms
             .filter(|answered| (1..=uptime_ms).contains(answered))
     }
+
+    /// Whether it's certain that the answer, which was applied at `applied`, was given
+    /// after `wall_ms`. The wall clock can have been set between the answer and its
+    /// use, so an elapsed reading has to fit to the wall time.
+    pub(crate) fn was_given_after(&self, wall_ms: u64, applied: Moment) -> bool {
+        let (at, fits) = match self.time {
+            AnswerTime::Answered(at) => {
+                let answered = Moment {
+                    uptime_ms: self.uptime_ms,
+                    wall_ms: at,
+                };
+                let fits =
+                    self.uptime_ms.is_none() || applied.clock_moved_since(answered).is_some();
+                (at, fits)
+            }
+            AnswerTime::RaisedNoEarlierThan(at) => (at, true),
+            AnswerTime::Unknown => return false,
+        };
+        fits && (wall_ms + 1..=applied.wall_ms).contains(&at)
+    }
 }
 
 /// One moment on both clocks.
@@ -199,6 +219,17 @@ pub(crate) struct Moment {
     /// The elapsed clock in milliseconds. `None` when it can't be read.
     pub(crate) uptime_ms: Option<u64>,
     pub(crate) wall_ms: u64,
+}
+
+impl Moment {
+    /// By how many milliseconds the wall clock was moved between the two. `None` if it was
+    /// more than [`SAME_RUN_MS`], if the computer started again in between, or if an
+    /// elapsed reading is missing: then no two wall times can be compared.
+    pub(crate) fn clock_moved_since(self, other: Self) -> Option<u64> {
+        let (one, two) = self.uptime_ms.zip(other.uptime_ms)?;
+        let moved = run_began(self.wall_ms, one) - run_began(other.wall_ms, two);
+        (moved.abs() <= SAME_RUN_MS).then_some(moved.unsigned_abs() as u64)
+    }
 }
 
 /// How far apart two readings may put the start of the same run of the computer.

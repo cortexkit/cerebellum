@@ -112,6 +112,13 @@ impl Context<'_> {
         if !desk
             .settle_website(expected, record, store, false)
             .map_err(|_| {
+                if !store.revoke_drain.ready() {
+                    // The answer stays for the next call.
+                    return self.grant_answer_refusal(
+                        "grant_not_recorded",
+                        crate::computer_grants::ANSWER_NOT_SAVED,
+                    );
+                }
                 let mut reply = refusal("grant_storage_unavailable");
                 crate::browser::apply_pending_grant_recovery_remedy(&mut reply, store);
                 reply

@@ -204,67 +204,69 @@ impl AgentGrants {
         }
 
         let mut state = self.state.write();
-        self.recover_for_write(&mut state)?;
-        let current = state.stored().as_ref().map_err(Clone::clone)?;
-        let mut already_applied = 0;
-        for (row, admission) in &candidates {
-            let existing = current.grants.iter().find(|old| old.same_identity(row));
-            if existing.is_some_and(|old| old.card_ref == row.card_ref) {
-                already_applied += 1;
-                continue;
+        self.while_removals_are_known(|| {
+            self.recover_for_write(&mut state)?;
+            let current = state.stored().as_ref().map_err(Clone::clone)?;
+            let mut already_applied = 0;
+            for (row, admission) in &candidates {
+                let existing = current.grants.iter().find(|old| old.same_identity(row));
+                if existing.is_some_and(|old| old.card_ref == row.card_ref) {
+                    already_applied += 1;
+                    continue;
+                }
+                match (existing, admission) {
+                    (None, BrowserAnswerAdmission::Insert) => {}
+                    (
+                        Some(old),
+                        BrowserAnswerAdmission::Replace {
+                            previous,
+                            previous_answer_not_after_ms,
+                        },
+                    ) if old == *previous && *previous_answer_not_after_ms < answered_at_ms => {}
+                    _ => return Ok(BrowserAnswerWrite::NotApplied),
+                }
             }
-            match (existing, admission) {
-                (None, BrowserAnswerAdmission::Insert) => {}
-                (
-                    Some(old),
-                    BrowserAnswerAdmission::Replace {
-                        previous,
-                        previous_answer_not_after_ms,
-                    },
-                ) if old == *previous && *previous_answer_not_after_ms < answered_at_ms => {}
-                _ => return Ok(BrowserAnswerWrite::NotApplied),
+            if already_applied != 0 {
+                // A partial replay must not recreate rows lost to revocation or
+                // replace rows from a different answer.
+                return Ok(if already_applied == candidates.len() {
+                    BrowserAnswerWrite::AlreadyApplied
+                } else {
+                    BrowserAnswerWrite::NotApplied
+                });
             }
-        }
-        if already_applied != 0 {
-            // A partial replay must not recreate rows lost to revocation or
-            // replace rows from a different answer.
-            return Ok(if already_applied == candidates.len() {
-                BrowserAnswerWrite::AlreadyApplied
-            } else {
-                BrowserAnswerWrite::NotApplied
-            });
-        }
 
-        // One answer counts as a whole: if a part of it was removed since, the
-        // person is asked again about all of it.
-        let now = self.moment();
-        if candidates
-            .iter()
-            .any(|(row, _)| !state.removals.permit(row, now))
-        {
-            return Ok(BrowserAnswerWrite::NotApplied);
-        }
+            // One answer counts as a whole: if a part of it was removed since, the
+            // person is asked again about all of it.
+            let now = self.moment();
+            if candidates
+                .iter()
+                .any(|(row, _)| !state.removals.permit(row, now))
+            {
+                return Ok(BrowserAnswerWrite::NotApplied);
+            }
 
-        let mut next = current.clone();
-        let ids: Vec<_> = candidates
-            .into_iter()
-            .map(|(mut row, _)| {
-                row.granted_at_ms = granted_at_ms;
-                upsert_row(&mut next, row)
-            })
-            .collect::<Result<_, _>>()?;
-        if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
-            return Ok(BrowserAnswerWrite::NotApplied);
-        }
-        self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
-        // The deadline was checked before the durable write, which can take
-        // long enough for it to pass. Sample the elapsed clock again before any
-        // other caller can take the state lock and see these rows. The sample
-        // also drops their now-dead leases, so they never authorize anything.
-        if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
-            return Ok(BrowserAnswerWrite::ExpiredDuringSave);
-        }
-        Ok(BrowserAnswerWrite::Applied(ids))
+            let mut next = current.clone();
+            let ids: Vec<_> = candidates
+                .into_iter()
+                .map(|(mut row, _)| {
+                    row.granted_at_ms = granted_at_ms;
+                    upsert_row(&mut next, row)
+                })
+                .collect::<Result<_, _>>()?;
+            if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
+                return Ok(BrowserAnswerWrite::NotApplied);
+            }
+            self.publish_with_classification(&mut state, next, now_ms, &ids, deadline, waiting)?;
+            // The deadline was checked before the durable write, which can take
+            // long enough for it to pass. Sample the elapsed clock again before any
+            // other caller can take the state lock and see these rows. The sample
+            // also drops their now-dead leases, so they never authorize anything.
+            if deadline.is_some_and(|deadline| !state.websites.permits_write(self, deadline)) {
+                return Ok(BrowserAnswerWrite::ExpiredDuringSave);
+            }
+            Ok(BrowserAnswerWrite::Applied(ids))
+        })
     }
 }
 

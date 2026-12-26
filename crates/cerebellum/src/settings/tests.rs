@@ -15,6 +15,7 @@ fn default_approvals() -> ApprovalSettings {
     ApprovalSettings {
         #[cfg(takeover_timed_approval_reviewed)]
         takeover_timed: true,
+        website_access: WebsiteAccessMode::FullSite,
         ..Default::default()
     }
 }
@@ -114,7 +115,7 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
             "approvals",
             "website_access",
             json!(["full_site", "by_level"]),
-            json!("by_level"),
+            json!("full_site"),
             json!({
                 "open": {"value": "full_site", "line": "One approval gives Full site access on named sites"},
                 "balanced": {"value": "full_site", "line": "One approval gives Full site access on named sites"},
@@ -188,8 +189,6 @@ fn safety_level_settings_are_live_simple_and_ordered_toward_tighter_values() {
 /// its own default, and the apps show that computer as Balanced.
 #[test]
 fn the_default_of_every_setting_with_safety_levels_is_its_balanced_value() {
-    // Its default is stricter than Balanced.
-    const DIFFERS: &str = WEBSITE_ACCESS;
     let mut checked = 0;
     let groups = &SCHEMA.1.normalized()["properties"];
     for (group, declared) in groups.as_object().unwrap() {
@@ -198,11 +197,7 @@ fn the_default_of_every_setting_with_safety_levels_is_its_balanced_value() {
                 continue;
             };
             let path = format!("/{group}/{name}");
-            assert_eq!(
-                leaf["default"] == levels["balanced"]["value"],
-                path != DIFFERS,
-                "{path}"
-            );
+            assert_eq!(leaf["default"], levels["balanced"]["value"], "{path}");
             checked += 1;
         }
     }
@@ -280,7 +275,7 @@ fn website_access_picker_explains_both_levels_without_changing_their_order() {
     let schema = Schema::new(declaration.schema).unwrap();
     let leaf = &schema.normalized()["properties"]["approvals"]["properties"]["website_access"];
     assert_eq!(leaf["title"], "Website access per approval");
-    assert_eq!(leaf["default"], "by_level");
+    assert_eq!(leaf["default"], "full_site");
     assert_eq!(leaf["x-ck-ordering"], json!(["full_site", "by_level"]));
     assert_eq!(
         leaf["oneOf"],
@@ -291,86 +286,34 @@ fn website_access_picker_explains_both_levels_without_changing_their_order() {
     );
 }
 
+/// Without a choice of the person one approval offers full access to the site, as at
+/// Balanced. While the settings can't be read, nobody knows what they chose.
 #[test]
-fn upgraded_balanced_defaults_to_by_level_until_balanced_is_reapplied() {
-    let mut recorded = json!({
-        "browser": {"website_approval":"each_site"},
-        "user_browser": {"website_approval":"each_site"},
-        "computer_use": {"app_approval":"each_app"},
-        "approvals": {"device_check":false},
-    });
-    #[cfg(takeover_timed_approval_reviewed)]
-    {
-        recorded["computer_use"]["takeover_approval"] = json!("timed");
-    }
-    let resolve = |recorded: &Value| {
-        let tuple = SCHEMA
-            .1
-            .review_tuple(
-                &[LayerValue::new(Layer::User, recorded.clone())],
-                &ValidationContext::default(),
-            )
-            .unwrap();
-        ConfigView::new(
-            1,
-            tuple.effective,
-            tuple.sources,
-            vec![],
-            ConfigStatus::Active,
-        )
-    };
-
-    let upgraded = resolve(&recorded);
-    assert_eq!(
-        upgraded.effective.pointer(WEBSITE_ACCESS),
-        Some(&json!("by_level"))
-    );
-    assert_eq!(upgraded.sources.get(WEBSITE_ACCESS), Some(&Layer::Default));
-    let live = config_apply(&upgraded).unwrap();
-    assert_eq!(live.approvals.website_access, WebsiteAccessMode::ByLevel);
-    println!(
-        "upgraded Balanced: effective={}, source={:?}, live={:?}",
-        upgraded.effective.pointer(WEBSITE_ACCESS).unwrap(),
-        upgraded.sources[WEBSITE_ACCESS],
-        live.approvals.website_access
-    );
-
-    let leaf = &SCHEMA.1.normalized()["properties"]["approvals"]["properties"]["website_access"];
-    recorded["approvals"]["website_access"] = leaf["x-ck-safety"]["balanced"]["value"].clone();
-    let review = review_text(&recorded.to_string(), Some(upgraded));
-    assert!(review.refusals.is_empty(), "{:?}", review.refusals);
-    assert_eq!(review.fields.len(), 1);
-    assert_eq!(review.fields[0].path, WEBSITE_ACCESS);
-    assert_eq!(review.fields[0].apply, ApplyKind::Live);
-    assert_eq!(review.fields[0].old_source, Layer::Default);
-    assert_eq!(review.fields[0].new_source, Layer::User);
-
-    let reapplied = resolve(&recorded);
-    assert_eq!(
-        reapplied.effective.pointer(WEBSITE_ACCESS),
-        Some(&json!("full_site"))
-    );
-    assert_eq!(reapplied.sources.get(WEBSITE_ACCESS), Some(&Layer::User));
-    let live = config_apply(&reapplied).unwrap();
-    assert_eq!(live.approvals.website_access, WebsiteAccessMode::FullSite);
-    println!(
-        "reapplied Balanced: effective={}, source={:?}, live={:?}",
-        reapplied.effective.pointer(WEBSITE_ACCESS).unwrap(),
-        reapplied.sources[WEBSITE_ACCESS],
-        live.approvals.website_access
-    );
-}
-
-#[test]
-fn missing_website_access_in_a_delivered_view_defaults_to_by_level() {
+fn a_website_asks_for_each_level_only_if_chosen_or_unknown() {
     let mut view = defaults(ConfigStatus::Active);
+    assert_eq!(view.sources.get(WEBSITE_ACCESS), Some(&Layer::Default));
+    let mode = |view: &ConfigView| config_apply(view).unwrap().approvals.website_access;
+    assert_eq!(mode(&view), WebsiteAccessMode::FullSite);
+    let levels = &SCHEMA.1.normalized()["properties"]["approvals"]["properties"]["website_access"]
+        ["x-ck-safety"];
+    for (level, expected) in [
+        ("open", WebsiteAccessMode::FullSite),
+        ("balanced", WebsiteAccessMode::FullSite),
+        ("careful", WebsiteAccessMode::ByLevel),
+        ("locked", WebsiteAccessMode::ByLevel),
+    ] {
+        view.effective["approvals"]["website_access"] = levels[level]["value"].clone();
+        view.sources.insert(WEBSITE_ACCESS.into(), Layer::User);
+        assert_eq!(mode(&view), expected, "{level}");
+    }
     view.effective["approvals"]
         .as_object_mut()
         .unwrap()
         .remove("website_access");
     view.sources.remove(WEBSITE_ACCESS);
+    assert_eq!(mode(&view), WebsiteAccessMode::FullSite);
     assert_eq!(
-        config_apply(&view).unwrap().approvals.website_access,
+        LiveSettings::default().approvals.website_access,
         WebsiteAccessMode::ByLevel
     );
 }

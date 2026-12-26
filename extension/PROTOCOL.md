@@ -662,12 +662,20 @@ The extension must be certain of both the frame and the method:
   the tab's own session, its frame id must differ from the main frame's.
 - Chrome's navigation error names the frame, but not the method. It counts as a
   page load if `webRequest.onErrorOccurred` reported a `GET` or `HEAD` for the
-  same tab, frame and address at most a second before. A request that the guard
-  stopped at `Fetch` doesn't reach `webRequest`; its error is recognized by the
-  address, once for each request stopped.
+  same tab, frame and address at most a second before. Chrome reports that first,
+  also for a request that the guard stopped at `Fetch`. After a redirect, Chrome
+  156 gives only the origin of the address in the navigation error, so the origin
+  alone matches too. A plan that is done waits up to half a second for the
+  navigation error of an embedded request that has just failed.
 
 Without that certainty the block is a refusal, as it is for every contract
 before 43.
+
+Chrome shows its error page in the stopped frame. No observer can run there, so
+the frame no longer takes part in the observation of the tab, and the plan's
+`observer_continuity` stays valid. That holds only for the document named in the
+navigation error of a block recognized as above. Any other frame without an
+observer, and any new page in this one, still makes the tab's state uncertain.
 
 `Extension.frameRects` takes `params:{frames,hidden}`. `frames` lists the
 expected `[frameId, loaderId]` pairs and `hidden` names the first unapproved
