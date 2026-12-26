@@ -2018,7 +2018,7 @@ impl DeskSession<'_> {
                 .get(&elicitation_id)
                 .filter(|_| matches!(card.kind, CardKind::AppControl | CardKind::Takeover))
             {
-                if !may_apply_from(existing, self.live)
+                if !may_apply_from(existing, live)
                     || existing.kind != card.kind
                     || existing.subject != subject
                 {

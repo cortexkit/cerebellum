@@ -570,6 +570,7 @@ impl Clone for Planes {
             #[cfg(all(test, target_os = "macos"))]
             computer_for_test: self.computer_for_test.clone(),
             health: Arc::clone(&self.health),
+            activity: self.activity.clone(),
             private_content: Arc::clone(&self.private_content),
             agent_data: Arc::clone(&self.agent_data),
             catalog: self.catalog.clone(),
