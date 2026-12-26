@@ -31,13 +31,16 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
+use tokio::time::Instant;
 
 /// The file beside the move checkpoint (`cuts.json`) that lists released agents.
 pub(crate) const FILE_NAME: &str = "released.json";
 const VERSION: u64 = 1;
 /// One entry per released agent is tiny; anything this large is not ours.
 const SIZE_LIMIT: u64 = 4 * 1024 * 1024;
+const READ_RETRY_DELAY: Duration = Duration::from_secs(3);
 
 /// The refusal code a released agent's tool calls get.
 pub(crate) const REFUSAL_CODE: &str = "agent_moved";
@@ -79,7 +82,9 @@ enum Known {
     Read(Tombstones),
     /// The file exists but could not be read or decoded. Every agent's calls
     /// are refused until a read succeeds, since any of them may be released.
-    Unreadable,
+    Unreadable {
+        retry_at: Instant,
+    },
 }
 
 struct Inner {
@@ -299,7 +304,13 @@ fn confirm_survivor(path: &Path) -> io::Result<Tombstones> {
 fn known_from(read: io::Result<Tombstones>) -> Known {
     match read {
         Ok(agents) => Known::Read(agents),
-        Err(_) => Known::Unreadable,
+        Err(_) => unreadable(),
+    }
+}
+
+fn unreadable() -> Known {
+    Known::Unreadable {
+        retry_at: Instant::now() + READ_RETRY_DELAY,
     }
 }
 
@@ -314,8 +325,7 @@ impl Released {
     }
 
     /// Admit a tool call for `agents`, or refuse it if any of them is released.
-    /// `path` is read here only when startup did not read it (participants
-    /// built for tests); production reads it in `read_at_start`.
+    /// Retry a failed startup read on demand. A healthy map needs no disk read.
     pub(crate) fn admit(
         self: &Arc<Self>,
         path: Option<&Path>,
@@ -331,9 +341,14 @@ impl Released {
                 None => Known::Read(BTreeMap::new()),
             };
         }
+        if let Some(path) = path.filter(
+            |_| matches!(inner.known, Known::Unreadable { retry_at } if Instant::now() >= retry_at),
+        ) {
+            inner.known = known_from(read_file(path));
+        }
         match &inner.known {
             Known::Unread => unreachable!("read above"),
-            Known::Unreadable => return Err(Refusal::Unknown),
+            Known::Unreadable { .. } => return Err(Refusal::Unknown),
             Known::Read(tombstones) => {
                 if let Some(to) = agents.iter().find_map(|agent| {
                     inner
@@ -347,6 +362,11 @@ impl Released {
             }
         }
         Ok(self.count(&mut inner, agents))
+    }
+
+    pub(super) fn health_message(&self) -> Option<&'static str> {
+        matches!(self.inner.lock().unwrap().known, Known::Unreadable { .. })
+            .then_some(Refusal::Unknown.message())
     }
 
     /// Another hold for work started by a call that is still counted.
@@ -406,7 +426,7 @@ impl Released {
                 Ok(())
             }
             Err(error) => {
-                inner.known = Known::Unreadable;
+                inner.known = unreadable();
                 Err(unavailable(format!(
                     "released-agent record unreadable: {error}"
                 )))
