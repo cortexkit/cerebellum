@@ -1,1 +1,1 @@
-{"detail":{"reason":"source_missing","token":"cap/calendar.read@1"},"outcome":"ability_store_unavailable"}
+{"detail":{"reason":"source_missing","token":"cap/calendar.read@1"},"outcome":"ability_store_unavailable","remedy":"Install GNOME Calendar or Evolution on the computer and add a calendar. Then try again."}

@@ -60,6 +60,10 @@ impl PickError {
                 reason: "setup_needed",
                 ..
             } => Some(card_text::SETUP_REMEDY),
+            Self::StoreUnavailable {
+                reason: "source_missing",
+                token,
+            } => Token::parse(token).map(card_text::missing_source_remedy),
             _ => None,
         }
     }

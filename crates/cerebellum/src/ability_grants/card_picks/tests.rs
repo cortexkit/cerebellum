@@ -1038,3 +1038,28 @@ async fn long_repeated_names_stay_distinct_within_the_label_limit() {
     assert_eq!(labels.len(), 12);
     assert!(labels.iter().all(|label| is_label(label)), "{labels:?}");
 }
+
+/// A person who switches on an ability on a new computer needs the next step,
+/// whether or not the store's own data service is there.
+#[test]
+fn a_store_without_data_says_what_to_open_or_install() {
+    for (token, app) in [
+        (Token::Mail, "Apple Mail"),
+        (Token::Messages, "Messages"),
+        (Token::Calendar, "GNOME Calendar"),
+        (Token::Reminders, "Evolution"),
+        (Token::Contacts, "GNOME Contacts"),
+    ] {
+        for reason in ["source_missing", "data_service_missing"] {
+            let remedy = PickError::unavailable(token.as_str(), reason)
+                .remedy()
+                .unwrap();
+            assert!(remedy.contains(app), "{remedy}");
+            assert!(remedy.ends_with("Then try again."), "{remedy}");
+        }
+    }
+    assert_eq!(
+        PickError::unavailable(Token::Mail.as_str(), "helper_timeout").remedy(),
+        None
+    );
+}
