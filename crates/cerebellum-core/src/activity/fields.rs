@@ -1,0 +1,125 @@
+use crate::journal::{
+    refusal_ring::reduce_url_to_origin, CallOriginRecord, JournalIdentity, OriginCarrier,
+};
+use serde::Serialize;
+
+// Diagnostic labels should fit in one short, bounded field.
+const LABEL: usize = 64;
+// Conversation keys can combine a scope, an epoch and multiple stamped IDs.
+const SESSION: usize = 128;
+// A DNS name may use 253 bytes before the scheme and port are added.
+const ORIGIN: usize = 270;
+
+fn safe<'a>(value: &'a str, max: usize, punctuation: &[u8], upper: bool) -> &'a str {
+    let allowed = |b: u8| {
+        (b.is_ascii_alphanumeric() && (upper || !b.is_ascii_uppercase()))
+            || punctuation.contains(&b)
+    };
+    if (1..=max).contains(&value.len()) && value.bytes().all(allowed) {
+        value
+    } else {
+        "other"
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Code(String);
+impl Code {
+    /// Codes are short machine labels, not messages or tool arguments.
+    pub fn new(value: &str) -> Self {
+        Self(safe(value, LABEL, b"_.", false).into())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Place(PlaceKind);
+#[derive(Clone, Debug, Serialize)]
+#[serde(untagged)]
+enum PlaceKind {
+    Site(String),
+    App(String),
+    Ability(&'static str),
+    Unknown(&'static str),
+}
+impl Place {
+    /// Credentials and anything after the authority are not diagnostic data.
+    pub fn site(url: &str) -> Self {
+        // HTTP parsers can treat a backslash as a path separator, not user info.
+        let origin = reduce_url_to_origin(url.split('\\').next().unwrap_or_default());
+        let host = origin.split_once("://").map_or("null", |(_, host)| host);
+        let valid = if host.starts_with('[') {
+            host.parse::<std::net::SocketAddr>().is_ok()
+                || format!("{host}:80").parse::<std::net::SocketAddr>().is_ok()
+        } else {
+            host.split_once(':')
+                .is_none_or(|(_, p)| p.parse::<u16>().is_ok())
+        };
+        if !valid {
+            return Self::unknown();
+        }
+        Self(PlaceKind::Site(
+            safe(&origin, ORIGIN, b".:-/[]", false).into(),
+        ))
+    }
+    pub fn app(identifier: &str) -> Self {
+        let leaf = identifier.rsplit(['/', '\\']).next().unwrap_or_default();
+        Self(PlaceKind::App(safe(leaf, LABEL, b"._-", true).into()))
+    }
+    pub fn ability(token: &'static str) -> Self {
+        Self(PlaceKind::Ability(safe(token, LABEL, b"/_.@", false)))
+    }
+    pub fn unknown() -> Self {
+        Self(PlaceKind::Unknown("other"))
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Who(Box<Attribution>);
+#[derive(Clone, Debug, Serialize)]
+struct Attribution {
+    agent: String,
+    session: String,
+    by: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    flow: Option<String>,
+}
+impl Who {
+    /// Attribute calls using the admitted identity and optional automation flow ID.
+    pub fn new(identity: &JournalIdentity, flow: Option<&str>) -> Self {
+        let principal = &identity.principal;
+        let caller = match &identity.origin {
+            CallOriginRecord::Relayed {
+                carrier: OriginCarrier::Reserved { module_id },
+                ..
+            } => module_id,
+            _ => principal.strip_prefix("reserved:").unwrap_or(principal),
+        };
+        let id = |value, limit| safe(value, limit, b"_.:-", true).to_owned();
+        Self(Box::new(Attribution {
+            agent: id(&identity.agent_project_id, LABEL),
+            session: id(&identity.conversation_key, SESSION),
+            by: id(caller, LABEL),
+            flow: flow.map(|value| id(value, LABEL)),
+        }))
+    }
+}
+
+/// A bounded diagnostic fact: names must come from static key, role or mode labels.
+#[derive(Clone, Copy, Debug)]
+pub enum Detail {
+    Key(&'static str),
+    Element(&'static str),
+    Fronting(&'static str),
+    ItemsRead(usize),
+}
+impl Detail {
+    pub(super) fn field(self) -> (&'static str, serde_json::Value) {
+        use serde_json::json;
+        let label = |value| json!(safe(value, LABEL, b"_.-+", true));
+        match self {
+            Self::Key(value) => ("key", label(value)),
+            Self::Element(value) => ("element", label(value)),
+            Self::Fronting(value) => ("fronting", label(value)),
+            Self::ItemsRead(value) => ("items", json!(value)),
+        }
+    }
+}
