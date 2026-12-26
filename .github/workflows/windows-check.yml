@@ -1,0 +1,39 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-heals"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-heals
+  cancel-in-progress: true
+jobs:
+  check:
+    name: heals
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "702e466dba1123db680637efa2d84082c45dce72"
+          cargo test --locked -p cerebellum --lib -- outlook_source_tests:: user_browser_bridge::listener::tests:: event_publish::records::tests::
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
