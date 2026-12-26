@@ -100,6 +100,8 @@ mod input_facts;
 ))]
 mod junction_fixture;
 #[cfg(windows)]
+mod keyboard_layout;
+#[cfg(windows)]
 mod launch_facts;
 #[cfg(any(windows, test))]
 mod launch_reply_slots;
@@ -258,6 +260,11 @@ pub use input_facts::{
     )
 ))]
 pub use junction_fixture::create_test_junction;
+#[cfg(windows)]
+pub use keyboard_layout::{
+    caps_lock_on, key_character, language_input_methods, layout_key, thread_keyboard_layout,
+    LayoutKey,
+};
 #[cfg(windows)]
 pub use launch_facts::{
     activate_application, current_process_in_job, last_input_tick, machine_package_root,

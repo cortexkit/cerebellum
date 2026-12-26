@@ -56,6 +56,8 @@ zune-jpeg = { version = "=0.4.21", optional = true }
 
 [dev-dependencies]
 jpeg-encoder = "=0.6.1"
+# How Windows text is cut into pieces is tested on every host.
+unicode-segmentation = "=1.12.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 cerebellum-linux = { path = "../cerebellum-linux", features = ["x11-test-support"] }

@@ -18,29 +18,55 @@ use crate::platform::windows::held_keys::{
 use crate::platform::windows::person_input::{
     note_unseen_input, post_own, process_input_tag, PUMP_LAG,
 };
+pub use crate::platform::windows::typed_text::text_typable;
+use crate::platform::windows::typed_text::{
+    check_text, split_text, text_releases, without_waiting, Keyboard, LayoutKeys, Stroke,
+};
 use crate::platform::{BookedRelease, DriverError, IdleReading};
 use cerebellum_windows::{
-    async_key_down, post_input, raw_input_key_down, raw_input_unlock_without_press, HotKey,
-    RawInputPost,
+    async_key_down, caps_lock_on, gui_thread_windows, key_character, language_input_methods,
+    layout_key, post_input, raw_input_key_down, raw_input_unlock_without_press,
+    thread_keyboard_layout, window_owner, HotKey, RawInputPost,
 };
 use std::time::{Duration, Instant};
-use unicode_segmentation::UnicodeSegmentation;
 
 // Provisional until posting and caret reads are measured inside the bracket.
 // An unreviewed build must not advertise these rows.
-pub(super) const WINDOWS_PIECE_MAX_UTF16: usize = 32;
 pub(super) const WINDOWS_CARET_READ_MAX_UTF16: u32 = 4096;
 /// Why a shortcut isn't sent that a program has registered since it was allowed
 /// as one that stays inside the app.
 pub const SHORTCUT_LEAVES_APP: &str = "modifier_chord_needs_foreground";
 /// How long Windows may take to count our own keys as up.
 const RELEASE_WAIT: Duration = Duration::from_millis(50);
+/// How long the caret may take to show a part of a character. An app can keep
+/// the first half of an emoji to itself until it has the second, and then the
+/// caret never shows it. Such an app gets the further halves of the piece after
+/// [`HIDDEN_PART_WAIT`], so that the longest emoji is still done before the app
+/// has to go back.
+const PART_WAIT: Duration = Duration::from_millis(200);
+const HIDDEN_PART_WAIT: Duration = Duration::from_millis(40);
 /// The virtual key that Windows reports for typed Unicode text.
 const VK_PACKET: u8 = 0xE7;
 
-pub(super) struct Piece {
+/// What one call to Windows sends.
+#[derive(Clone)]
+struct Step {
     events: Vec<RawInputPost>,
-    text: Option<TextLength>,
+    /// How far it moves the caret, not counting a line break.
+    units: usize,
+    /// The next step continues the same character.
+    unfinished: bool,
+    /// Where in the text it begins, in bytes.
+    from: usize,
+}
+
+/// What is sent after one look at the field, while the app is in front once.
+/// The next step goes out when the app has shown the one before.
+#[derive(Clone)]
+struct Piece {
+    steps: Vec<Step>,
+    /// It ends with Return.
+    newline: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -49,10 +75,11 @@ struct TextLength {
     newline: bool,
 }
 
-/// What one action sends, before anyone knows where it goes.
+/// What one action sends, before anyone knows where it goes. How a text is sent
+/// depends on the keyboard of the field, so it has no pieces yet.
 pub(super) struct Plan {
     pieces: Vec<Piece>,
-    text: bool,
+    text: Option<String>,
 }
 
 /// The pieces of an action together with the focused element they go to. It
@@ -60,6 +87,9 @@ pub(super) struct Plan {
 /// refuses password fields, and nothing but a sequence can post a key.
 pub(super) struct Sequence {
     pieces: Vec<Piece>,
+    text: Option<String>,
+    /// The keyboard that the pieces still to be sent were cut for.
+    keyboard: Option<Keyboard>,
     focus: InputFocus,
     confirmed_caret: Option<usize>,
     newline_width: Option<usize>,
@@ -82,86 +112,42 @@ fn vk(key: u16, up: bool, extended: bool) -> RawInputPost {
     RawInputPost::VirtualKey { key, up, extended }
 }
 
-/// `\r\n` is one line break, and so is either character alone. Windows sends
-/// each of them as the Return key.
-const LINE_BREAK: [char; 2] = ['\n', '\r'];
-
-/// Whether `text` holds nothing but characters that can be typed as text.
-///
-/// An app can act on a control character instead of entering it: a plain
-/// Windows field takes 0x16 as a paste. A Tab and a line break are the two that
-/// a person types into a field as well.
-pub fn text_typable(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|c| c.is_control() && c != '\t' && !LINE_BREAK.contains(&c))
+fn post_for(stroke: Stroke) -> RawInputPost {
+    match stroke {
+        Stroke::Key { key, up } => vk(key.into(), up, false),
+        Stroke::Unit { unit, up } => RawInputPost::Unicode { unit, up },
+    }
 }
 
-fn text_piece(text: &str) -> Piece {
-    let newline = text.ends_with(LINE_BREAK);
-    let body = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix(LINE_BREAK))
-        .unwrap_or(text);
-    let mut events: Vec<_> = body
-        .encode_utf16()
-        .flat_map(|unit| {
-            [
-                RawInputPost::Unicode { unit, up: false },
-                RawInputPost::Unicode { unit, up: true },
-            ]
+/// `paced` says that the field shows its caret, so that each step can wait for
+/// the one before.
+fn text_pieces(
+    text: &str,
+    from: usize,
+    keyboard: Keyboard,
+    paced: bool,
+    keys: &impl LayoutKeys,
+) -> Result<Vec<Piece>, &'static str> {
+    Ok(split_text(text, from, keyboard, keys)?
+        .into_iter()
+        .map(|piece| {
+            let steps = if paced {
+                piece.steps
+            } else {
+                without_waiting(piece.steps)
+            };
+            let steps = steps.into_iter().map(|step| Step {
+                events: step.strokes.into_iter().map(post_for).collect(),
+                units: step.units,
+                unfinished: step.unfinished,
+                from: step.from,
+            });
+            Piece {
+                steps: steps.collect(),
+                newline: piece.newline,
+            }
         })
-        .collect();
-    if newline {
-        // Both EDIT and RichEdit insert their native line ending on Return.
-        events.extend([vk(0x0D, false, false), vk(0x0D, true, false)]);
-    }
-    Piece {
-        events,
-        text: Some(TextLength {
-            body: body.encode_utf16().count(),
-            newline,
-        }),
-    }
-}
-
-fn split_text(text: &str) -> Result<Vec<Piece>, &'static str> {
-    if !text_typable(text) {
-        return Err("character_not_typable");
-    }
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    let mut units = 0;
-    for (index, grapheme) in text.grapheme_indices(true) {
-        let length = grapheme.encode_utf16().count();
-        if length > WINDOWS_PIECE_MAX_UTF16 {
-            return Err("grapheme_too_long");
-        }
-        if units + length > WINDOWS_PIECE_MAX_UTF16 {
-            pieces.push(text_piece(&text[start..index]));
-            start = index;
-            units = 0;
-        }
-        units += length;
-        // An app can take a Tab as a move to its next field, which may be a
-        // password field, and Return can do the same or open a dialog. The
-        // focus is read before each piece, so nothing that follows them is sent
-        // before the field was looked at again.
-        if grapheme.ends_with(['\n', '\r', '\t']) {
-            let end = index + grapheme.len();
-            pieces.push(text_piece(&text[start..end]));
-            start = end;
-            units = 0;
-        }
-    }
-    if start < text.len() {
-        pieces.push(text_piece(&text[start..]));
-    }
-    if pieces.is_empty() {
-        Err("input_empty")
-    } else {
-        Ok(pieces)
-    }
+        .collect())
 }
 
 fn key_code(key: SyntheticKey) -> Option<(u16, bool)> {
@@ -315,7 +301,20 @@ fn chord_piece(
         return Err("key_unsupported");
     }
     let events = chord_events(key, mods).ok_or("key_unsupported")?;
-    Ok(Piece { events, text: None })
+    Ok(one_step(events))
+}
+
+/// A piece that is sent in one call and doesn't move a caret.
+fn one_step(events: Vec<RawInputPost>) -> Piece {
+    Piece {
+        steps: vec![Step {
+            events,
+            units: 0,
+            unfinished: false,
+            from: 0,
+        }],
+        newline: false,
+    }
 }
 
 fn chord_events(key: SyntheticKey, mods: SyntheticKeyModifiers) -> Option<Vec<RawInputPost>> {
@@ -384,12 +383,14 @@ impl SessionKeys for SessionKeyboard {
     }
 }
 
-/// The keys `action` presses, with the release of each.
+/// The keys `action` may have pressed, with the release of each. Text names
+/// every key that text is typed with, because the keyboard layout that decided
+/// can be another one by now.
 fn paired_releases(action: &SyntheticAction) -> Result<Vec<(u8, RawInputPost)>, DriverError> {
     let events: Vec<RawInputPost> = match action {
-        SyntheticAction::TypeText { text } => split_text(text)
-            .ok()
-            .map(|pieces| pieces.into_iter().flat_map(|piece| piece.events).collect()),
+        SyntheticAction::TypeText { .. } => {
+            Some(text_releases().into_iter().map(post_for).collect())
+        }
         SyntheticAction::KeyCombination { key, modifiers } => chord_events(*key, *modifiers),
         _ => None,
     }
@@ -406,13 +407,20 @@ fn post_release(releases: &[(u8, RawInputPost)], key: u8) -> bool {
 
 /// Release the keys `action` may have left down, and check that Windows counts
 /// them as up. The call that pressed them runs this as it ends. If the person
-/// holds the same key right now, it is released too.
+/// holds a key of a shortcut right now, it is released too. For text that would
+/// be any letter they are typing, and their Shift, so those are left to them.
 pub(in crate::platform::windows) fn release_held(
     action: &SyntheticAction,
 ) -> Result<u64, DriverError> {
     let releases = paired_releases(action)?;
-    let keys: Vec<u8> = releases.iter().map(|(key, _)| *key).collect();
+    // This also gives the Raw Input thread time to record the person's keys.
     note_unseen_input(PUMP_LAG);
+    let text = matches!(action, SyntheticAction::TypeText { .. });
+    let keys: Vec<u8> = releases
+        .iter()
+        .map(|(key, _)| *key)
+        .filter(|key| !(text && raw_input_key_down(*key)))
+        .collect();
     let session = SessionKeyboard {
         end: Instant::now() + RELEASE_WAIT,
     };
@@ -470,13 +478,10 @@ const ANY_FOCUS: FocusNeed = FocusNeed {
     enters_text: false,
 };
 
-/// Whether a piece can put characters into a field.
+/// Whether a shortcut can put characters into a field.
 fn enters_text(piece: &Piece) -> bool {
     const V: u16 = 0x56;
-    if piece.text.is_some() {
-        return true;
-    }
-    let Some(chord) = hot_key(&piece.events) else {
+    let Some(chord) = piece.steps.first().and_then(|step| hot_key(&step.events)) else {
         return true;
     };
     match (chord.control, chord.alt) {
@@ -529,46 +534,51 @@ impl FocusCheckedInFront {
 
 impl Plan {
     pub(super) fn new(action: &SyntheticAction, desk: bool) -> Result<Self, &'static str> {
-        let (pieces, text) = match action {
-            SyntheticAction::TypeText { text } => (split_text(text)?, true),
-            SyntheticAction::KeyCombination { key, modifiers } => {
-                (vec![chord_piece(*key, *modifiers, desk)?], false)
+        match action {
+            SyntheticAction::TypeText { text } => {
+                check_text(text)?;
+                Ok(Self {
+                    pieces: Vec::new(),
+                    text: Some(text.clone()),
+                })
             }
-            _ => return Err("input_unsupported"),
-        };
-        Ok(Self { pieces, text })
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.pieces.len()
+            SyntheticAction::KeyCombination { key, modifiers } => Ok(Self {
+                pieces: vec![chord_piece(*key, *modifiers, desk)?],
+                text: None,
+            }),
+            _ => Err("input_unsupported"),
+        }
     }
 
     fn need(&self) -> FocusNeed {
-        FocusNeed {
-            caret: self.text,
-            enters_text: self.pieces.iter().any(enters_text),
-        }
+        focus_need(self.text.is_some(), &self.pieces)
     }
 
     /// Aim at the element that has the focus now.
     fn aim(self, target: &Binding, end: Instant) -> Result<Sequence, &'static str> {
         let focus = read_focus(target, self.need(), end)?;
-        self.aimed_at(focus)
+        Ok(self.aimed_at(focus))
     }
 
-    fn aimed_at(self, focus: InputFocus) -> Result<Sequence, &'static str> {
-        if self.pieces.len() > 1 && focus.caret.is_none() {
-            return Err("caret_unavailable");
-        }
-        Ok(Sequence {
+    fn aimed_at(self, focus: InputFocus) -> Sequence {
+        Sequence {
             pieces: self.pieces,
+            text: self.text,
+            keyboard: None,
             focus,
             confirmed_caret: None,
             newline_width: None,
             confirmed: 0,
             unverified: 0,
             uncertain: None,
-        })
+        }
+    }
+}
+
+fn focus_need(text: bool, pieces: &[Piece]) -> FocusNeed {
+    FocusNeed {
+        caret: text,
+        enters_text: text || pieces.iter().any(enters_text),
     }
 }
 
@@ -615,6 +625,14 @@ impl Input {
         self.sequence.as_ref()
     }
 
+    /// How many pieces there are, as far as that is known. A text has at least
+    /// one, and the first look at its field's keyboard shows the others.
+    pub(super) fn pieces(&self) -> usize {
+        self.sequence
+            .as_ref()
+            .map_or(1, |sequence| sequence.pieces.len().max(1))
+    }
+
     /// Why this piece isn't sent. A field that the conversation doesn't know is
     /// kept for the reply.
     fn refused(&mut self, refusal: front_focus::Refusal) -> SequencePostFailure {
@@ -643,7 +661,7 @@ impl Input {
             let (element, focus) = known_field(app, self.known.as_deref(), end)
                 .map_err(|refusal| self.refused(refusal))?;
             self.found = Some(element);
-            self.sequence = Some(plan.aimed_at(focus).map_err(failure)?);
+            self.sequence = Some(plan.aimed_at(focus));
         } else if self.comes_forward {
             wait_for_focus(app, end).map_err(|refusal| self.refused(refusal))?;
         }
@@ -799,7 +817,7 @@ impl Sequence {
     ) -> Result<InputFocus, &'static str> {
         let focus = desk.read_focus(FocusNeed {
             caret,
-            enters_text: self.pieces.iter().any(enters_text),
+            ..focus_need(self.text.is_some(), &self.pieces)
         })?;
         if !self.focus.element.same_element(focus.element.as_ref()) {
             return Err("focus_changed");
@@ -857,12 +875,14 @@ fn recipient(target: &Binding, deadline: Instant) -> Result<(), &'static str> {
 }
 
 /// What sending a piece asks of the desk, and what it sends there.
-trait PieceDesk {
+trait PieceDesk: LayoutKeys {
     /// The app is in front, on a desktop that takes input, and has no more
     /// rights than we have.
     fn recipient(&self) -> Result<(), &'static str>;
     /// The focused element, with its caret when `text` is to follow.
     fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str>;
+    /// The keyboard of the thread that has the focus now.
+    fn keyboard(&self) -> Keyboard;
     fn person(&self) -> bool;
     fn touched(&self) -> bool;
     fn held(&self) -> bool;
@@ -870,6 +890,8 @@ trait PieceDesk {
     fn cancelled(&self) -> bool;
     /// The time for posting is over.
     fn late(&self) -> bool;
+    /// Whether something that takes `step` would still be done in time.
+    fn has_time_for(&self, step: Duration) -> bool;
     /// Commit the front to a press. False once the front has to end.
     fn begin_post(&self) -> bool;
     /// Notice every change of the window in front or of the app's focus from
@@ -894,12 +916,44 @@ struct NativeDesk<'a> {
     bound: PostBound<'a>,
 }
 
+/// Whether a layout is an input method of the kind that came before text
+/// services. `ImmIsIME` says yes for every layout, also for US English.
+fn is_old_input_method(layout: usize) -> bool {
+    (layout >> 28) & 0xF == 0xE
+}
+
+impl LayoutKeys for NativeDesk<'_> {
+    fn key_for(&self, layout: usize, unit: u16) -> Option<(u8, u8)> {
+        layout_key(layout, unit).map(|found| (found.key, found.modifiers))
+    }
+    fn character(&self, layout: usize, key: u8) -> Option<u16> {
+        key_character(layout, key)
+    }
+}
+
 impl PieceDesk for NativeDesk<'_> {
     fn recipient(&self) -> Result<(), &'static str> {
         recipient(self.target, self.bound.deadline)
     }
     fn read_focus(&self, need: FocusNeed) -> Result<InputFocus, &'static str> {
         read_focus(self.target, need, self.bound.end)
+    }
+    fn keyboard(&self) -> Keyboard {
+        let (_, thread) = self.target.proof.content_window_and_thread();
+        // The focused window can belong to another thread than the one around it.
+        let layout = gui_thread_windows(thread)
+            .ok()
+            .and_then(|windows| window_owner(windows.focus?).ok())
+            .and_then(|(_, thread)| thread_keyboard_layout(thread));
+        Keyboard {
+            layout,
+            // Which of the newer methods is in use, Windows tells only to the
+            // app.
+            input_method: layout.is_some_and(|layout| {
+                is_old_input_method(layout) || language_input_methods(layout) != Some(0)
+            }),
+            caps_lock: caps_lock_on(),
+        }
     }
     fn person(&self) -> bool {
         self.observer.person()
@@ -918,6 +972,9 @@ impl PieceDesk for NativeDesk<'_> {
     }
     fn late(&self) -> bool {
         Instant::now() >= self.bound.end
+    }
+    fn has_time_for(&self, step: Duration) -> bool {
+        Instant::now() + step < self.bound.end
     }
     fn begin_post(&self) -> bool {
         self.bound.cutoff.is_none_or(|gate| gate.begin_post(true))
@@ -977,11 +1034,11 @@ impl Sequence {
     /// when the app takes them. The hook drops the presses that come after the
     /// event, and nothing more is sent, so it is at most this one piece.
     fn last_look(
-        &self,
+        &mut self,
         index: usize,
         desk: &impl PieceDesk,
     ) -> Result<Option<usize>, SequencePostFailure> {
-        let text = self.pieces[index].text.is_some();
+        let text = self.text.is_some();
         desk.recipient().map_err(failure)?;
         self.read_same_focus(desk, false).map_err(failure)?;
         if desk.person() {
@@ -1000,6 +1057,11 @@ impl Sequence {
                 return Err(failure("caret_changed"));
             }
             if self.focus.caret.is_some() != focus.caret.is_some() {
+                return Err(failure("caret_unavailable"));
+            }
+            self.cut_for(desk.keyboard(), index, focus.caret.is_some(), desk)
+                .map_err(failure)?;
+            if self.pieces.len() > 1 && focus.caret.is_none() {
                 return Err(failure("caret_unavailable"));
             }
             focus.caret.map(|(start, _)| start)
@@ -1022,98 +1084,69 @@ impl Sequence {
         Ok(start)
     }
 
+    /// Cut what is left of the text, from piece `index` on, into pieces for this
+    /// keyboard. Nothing changes if it is the one that they were cut for.
+    fn cut_for(
+        &mut self,
+        keyboard: Keyboard,
+        index: usize,
+        paced: bool,
+        keys: &impl LayoutKeys,
+    ) -> Result<(), &'static str> {
+        if self.keyboard == Some(keyboard) {
+            return Ok(());
+        }
+        let from = self
+            .pieces
+            .get(index)
+            .and_then(|piece| piece.steps.first())
+            .map_or(0, |step| step.from);
+        self.cut_rest(keyboard, index, from, paced, keys)
+    }
+
+    /// Put the text from byte `from` on into pieces that follow the first
+    /// `kept` ones.
+    fn cut_rest(
+        &mut self,
+        keyboard: Keyboard,
+        kept: usize,
+        from: usize,
+        paced: bool,
+        keys: &impl LayoutKeys,
+    ) -> Result<(), &'static str> {
+        let Some(text) = self.text.as_deref() else {
+            return Ok(());
+        };
+        let rest = text_pieces(text, from, keyboard, paced, keys)?;
+        cerebellum_windows::desk_note!(
+            "input_pieces.cut",
+            "kept={kept} further={} {keyboard:x?}",
+            rest.len()
+        );
+        self.pieces.truncate(kept);
+        self.pieces.extend(rest);
+        self.keyboard = Some(keyboard);
+        Ok(())
+    }
+
     fn send(
         &mut self,
         index: usize,
         start: Option<usize>,
         desk: &impl PieceDesk,
     ) -> Result<UnitPosted, SequencePostFailure> {
-        use super::observer::MARKER;
-        let piece = &self.pieces[index];
-        let mut events = piece.events.clone();
-        // Inserting the sentinel at the tail of the same SendInput call also
-        // fences a focus/foreground change during routing of that batch.
-        events.push(MARKER);
-        let counts = desk.counts();
         let _sending = Instant::now();
-        let sent = desk.post(&events);
-        cerebellum_windows::desk_note!(
-            "input_piece.sent",
-            "piece={index} events={} accepted={sent} took={:?} echoes_at_return={:?} person={} late={}",
-            events.len(),
-            _sending.elapsed(),
-            {
-                let now = desk.counts();
-                (now.0 - counts.0, now.1 - counts.1)
-            },
-            desk.person(),
-            desk.late()
-        );
-        let payload = sent.min(piece.events.len());
-        let mut fenced_posts = payload;
-        let mut marker_posted = sent == events.len();
-        let mut releases_sent = 0;
-        // Releases go out whichever window is in front by now. The hook lets
-        // through only those of keys that it let down.
-        let mut post_releases = |mut ups: Vec<RawInputPost>| {
-            let count = ups.len();
-            ups.push(MARKER);
-            let posted = desk.post(&ups);
-            releases_sent += posted.min(count);
-            (posted.min(count), posted == ups.len())
-        };
-        if !marker_posted {
-            let (posted, complete) = post_releases(releases(&events[..payload]));
-            fenced_posts += posted;
-            marker_posted = complete;
-        }
-        let mut fenced = desk.fence(counts, fenced_posts) && marker_posted;
-        let keys = key_releases(&piece.events);
-        let still_held: Vec<_> = keys
-            .iter()
-            .filter(|(key, _)| desk.holds(*key))
-            .map(|(_, up)| *up)
-            .collect();
-        if !still_held.is_empty() {
-            let counts = desk.counts();
-            let (posted, complete) = post_releases(still_held);
-            fenced &= desk.fence(counts, posted) && complete;
-        }
-        let held_state = held_after_batch(payload, fenced, desk.holds_any(), releases_sent, || {
-            // Our hook passed every release, but another program's hook
-            // comes after it and could still have kept one back.
-            let keys: Vec<u8> = keys.iter().map(|(key, _)| *key).collect();
-            desk.counted_up(&keys)
+        let mut posts_returned = 0;
+        let mut held_state = HeldStateDisposition::NoneHeld;
+        let result = self.send_steps(index, start, desk, |batch| {
+            posts_returned += batch.payload as u64;
+            held_state = batch.held_state;
         });
-        let uncertain = |reason| SequencePostFailure {
-            posts_returned: payload as u64,
+        let result = result.map_err(|reason| SequencePostFailure {
+            posts_returned,
             held_state,
             ..failure(reason)
-        };
-        cerebellum_windows::desk_note!(
-            "input_piece.fenced",
-            "piece={index} fenced={fenced} all_since_sending={:?} held={held_state:?} route_changed={} person={} lost={}",
-            _sending.elapsed(),
-            desk.route_changed(),
-            desk.person(),
-            desk.lost()
-        );
-        // The person comes first: their input also keeps our echoes from
-        // coming, and it is the reason that the reply has to name.
-        let result = if desk.person() {
-            Err(uncertain("person_active"))
-        } else if !fenced {
-            Err(uncertain("observer_lost"))
-        } else if sent != events.len()
-            || held_state == HeldStateDisposition::Unknown
-            || desk.route_changed()
-            || desk.recipient().is_err()
-        {
-            Err(uncertain("piece_uncertain"))
-        } else {
-            let text = piece.text;
-            self.confirm_piece(desk, start, text).map_err(uncertain)
-        };
+        });
         cerebellum_windows::desk_note!(
             "input_piece.end",
             "piece={index} all_since_sending={:?} late={} route_changed={} confirmed={} refused={:?}",
@@ -1124,21 +1157,114 @@ impl Sequence {
             result.as_ref().err().map(|failure| &failure.refusal)
         );
         desk.stop_tracking_route();
-        if result.is_err() && payload != 0 {
+        if result.is_err() && posts_returned != 0 {
             self.uncertain = Some(index + 1);
         }
         result.map(|()| UnitPosted {
-            posts_returned: payload as u64,
-            generation_verifications: payload as u64,
+            posts_returned,
+            generation_verifications: posts_returned,
         })
     }
 
-    fn confirm_piece(
+    /// Send the steps of a piece, each after the app has shown the one before.
+    /// If the time in front ends between two characters, the piece ends there
+    /// and the rest of the text follows in new pieces.
+    fn send_steps(
         &mut self,
-        desk: &impl PieceDesk,
+        index: usize,
         start: Option<usize>,
-        text: Option<TextLength>,
+        desk: &impl PieceDesk,
+        mut sent: impl FnMut(&SentBatch),
     ) -> Result<(), &'static str> {
+        let Piece { steps, newline } = self.pieces[index].clone();
+        let mut caret = start;
+        let mut length = TextLength {
+            body: 0,
+            newline: false,
+        };
+        let mut part_wait = PART_WAIT;
+        let mut longest = Duration::ZERO;
+        for (number, step) in steps.iter().enumerate() {
+            let began = Instant::now();
+            if number != 0 {
+                let goes_on = !desk.cancelled() && desk.has_time_for(longest) && desk.begin_post();
+                if !goes_on {
+                    let shown = start.is_some() && !steps[number - 1].unfinished;
+                    let Some(keyboard) = self.keyboard.filter(|_| shown) else {
+                        return Err("piece_uncertain");
+                    };
+                    self.cut_rest(keyboard, index + 1, step.from, true, desk)?;
+                    self.pieces[index].steps.truncate(number);
+                    self.pieces[index].newline = false;
+                    break;
+                }
+            }
+            let batch = send_batch(index, &step.events, desk);
+            sent(&batch);
+            // The person comes first. Their input also keeps our hook from
+            // seeing all of our own events, and then the reply has to name the
+            // person as the reason, not the hook.
+            if desk.person() {
+                return Err("person_active");
+            } else if !batch.fenced {
+                return Err("observer_lost");
+            } else if !batch.complete
+                || batch.held_state == HeldStateDisposition::Unknown
+                || desk.route_changed()
+                || desk.recipient().is_err()
+            {
+                return Err("piece_uncertain");
+            }
+            let Some(start) = start else {
+                continue;
+            };
+            length.body += step.units;
+            length.newline = newline && number + 1 == steps.len();
+            if step.unfinished {
+                if !self.part_shown(desk, start + length.body, part_wait)? {
+                    part_wait = HIDDEN_PART_WAIT;
+                }
+            } else {
+                caret = Some(self.wait_for_caret(desk, start, length)?);
+            }
+            longest = longest.max(began.elapsed());
+        }
+        if start.is_none() {
+            self.watch_field(desk, false, |_| Some(()))?;
+            self.unverified += 1;
+        } else {
+            self.confirmed_caret = caret;
+            self.confirmed += 1;
+        }
+        Ok(())
+    }
+
+    /// Whether the caret came to `caret` within `patience`, so that the app has
+    /// shown the part of a character that was sent last.
+    fn part_shown(
+        &self,
+        desk: &impl PieceDesk,
+        caret: usize,
+        patience: Duration,
+    ) -> Result<bool, &'static str> {
+        let end = Instant::now() + patience;
+        self.watch_field(desk, true, |found| {
+            if found == Some((caret, 0)) {
+                Some(true)
+            } else {
+                (Instant::now() >= end).then_some(false)
+            }
+        })
+    }
+
+    /// Look at the field until `arrived` is satisfied with its caret, and stop
+    /// as soon as nothing may be sent or believed any more.
+    fn watch_field<T>(
+        &self,
+        desk: &impl PieceDesk,
+        caret: bool,
+        mut arrived: impl FnMut(Option<(usize, usize)>) -> Option<T>,
+    ) -> Result<T, &'static str> {
         loop {
             if desk.person() {
                 return Err("person_active");
@@ -1146,8 +1272,7 @@ impl Sequence {
             if desk.route_changed() || desk.cancelled() || desk.late() {
                 return Err("piece_uncertain");
             }
-            let track = start.zip(text);
-            let focused = match self.read_same_focus(desk, track.is_some()) {
+            let focused = match self.read_same_focus(desk, caret) {
                 Ok(focused) => focused,
                 // A web page changes while it takes the text, and a reading can
                 // fail for that. Nothing more is sent before one succeeds.
@@ -1163,22 +1288,118 @@ impl Sequence {
             if desk.person() {
                 return Err("person_active");
             }
-            let Some((start, text)) = track else {
-                self.unverified += 1;
-                return Ok(());
-            };
-            if let Some((cursor, 0)) = focused.caret {
-                if let Some(width) = matches_advance(cursor, start, text, self.newline_width) {
-                    if text.newline {
-                        self.newline_width = Some(width);
-                    }
-                    self.confirmed_caret = Some(cursor);
-                    self.confirmed += 1;
-                    return Ok(());
-                }
+            if let Some(arrived) = arrived(focused.caret) {
+                return Ok(arrived);
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Wait until the caret has moved from `start` by `length`, and say where it
+    /// is.
+    fn wait_for_caret(
+        &mut self,
+        desk: &impl PieceDesk,
+        start: usize,
+        length: TextLength,
+    ) -> Result<usize, &'static str> {
+        let known = self.newline_width;
+        let (cursor, width) = self.watch_field(desk, true, |caret| {
+            let (cursor, 0) = caret? else {
+                return None;
+            };
+            matches_advance(cursor, start, length, known).map(|width| (cursor, width))
+        })?;
+        if length.newline {
+            self.newline_width = Some(width);
+        }
+        Ok(cursor)
+    }
+}
+
+/// What became of one batch.
+struct SentBatch {
+    /// How many of its events Windows took.
+    payload: usize,
+    /// Windows took all of them, and the marker behind them.
+    complete: bool,
+    /// Our hooks saw everything that was sent.
+    fenced: bool,
+    held_state: HeldStateDisposition,
+}
+
+/// Send `payload` in one call, and release what is still down of it if the call
+/// was cut short.
+fn send_batch(_index: usize, batch: &[RawInputPost], desk: &impl PieceDesk) -> SentBatch {
+    use super::observer::MARKER;
+    let mut events = batch.to_vec();
+    // Inserting the sentinel at the tail of the same SendInput call also
+    // fences a focus/foreground change during routing of that batch.
+    events.push(MARKER);
+    let counts = desk.counts();
+    let _sending = Instant::now();
+    let sent = desk.post(&events);
+    cerebellum_windows::desk_note!(
+        "input_piece.sent",
+        "piece={_index} events={} accepted={sent} took={:?} echoes_at_return={:?} person={} late={}",
+        events.len(),
+        _sending.elapsed(),
+        {
+            let now = desk.counts();
+            (now.0 - counts.0, now.1 - counts.1)
+        },
+        desk.person(),
+        desk.late()
+    );
+    let payload = sent.min(batch.len());
+    let mut fenced_posts = payload;
+    let mut marker_posted = sent == events.len();
+    let mut releases_sent = 0;
+    // Releases go out whichever window is in front by now. The hook lets
+    // through only those of keys that it let down.
+    let mut post_releases = |mut ups: Vec<RawInputPost>| {
+        let count = ups.len();
+        ups.push(MARKER);
+        let posted = desk.post(&ups);
+        releases_sent += posted.min(count);
+        (posted.min(count), posted == ups.len())
+    };
+    if !marker_posted {
+        let (posted, complete) = post_releases(releases(&events[..payload]));
+        fenced_posts += posted;
+        marker_posted = complete;
+    }
+    let mut fenced = desk.fence(counts, fenced_posts) && marker_posted;
+    let keys = key_releases(batch);
+    let still_held: Vec<_> = keys
+        .iter()
+        .filter(|(key, _)| desk.holds(*key))
+        .map(|(_, up)| *up)
+        .collect();
+    if !still_held.is_empty() {
+        let counts = desk.counts();
+        let (posted, complete) = post_releases(still_held);
+        fenced &= desk.fence(counts, posted) && complete;
+    }
+    let held_state = held_after_batch(payload, fenced, desk.holds_any(), releases_sent, || {
+        // Our hook passed every release, but another program's hook
+        // comes after it and could still have kept one back.
+        let keys: Vec<u8> = keys.iter().map(|(key, _)| *key).collect();
+        desk.counted_up(&keys)
+    });
+    cerebellum_windows::desk_note!(
+        "input_piece.fenced",
+        "piece={_index} fenced={fenced} all_since_sending={:?} held={held_state:?} route_changed={} person={} lost={}",
+        _sending.elapsed(),
+        desk.route_changed(),
+        desk.person(),
+        desk.lost()
+    );
+    SentBatch {
+        payload,
+        complete: sent == events.len(),
+        fenced,
+        held_state,
     }
 }
 

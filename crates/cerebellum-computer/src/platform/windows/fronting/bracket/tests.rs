@@ -219,7 +219,7 @@ fn scripted_pieces(deny_restore: bool, cancel_after_one: bool) -> (BracketReport
         let observer = Arc::new(Echo::default());
         let sent = std::cell::Cell::new(0);
         let report = run_pieces(
-            3,
+            || 3,
             &mut Hooks::default(),
             || (cancel_after_one && sent.get() == 1).then_some(BracketStop::Cancelled),
             |index, hooks| {
@@ -332,7 +332,7 @@ fn windows_refused_focus_in_front_sends_nothing_and_puts_the_window_back() {
             let observer = Arc::new(Echo::default());
             let units = std::cell::Cell::new(0);
             let report = run_pieces(
-                3,
+                || 3,
                 &mut Hooks::default(),
                 || None,
                 |_, hooks| {
@@ -393,7 +393,7 @@ fn timed_pieces(costs: Costs, bound: u64) -> (BracketReport, usize, Vec<u64>) {
         let sent = std::cell::Cell::new(0);
         let mut stays = Vec::new();
         let report = run_pieces(
-            3,
+            || 3,
             &mut Hooks::default(),
             || None,
             |_, hooks| {
@@ -705,32 +705,38 @@ fn type_two_pieces(
         screen: Mutex::new(screen),
         start: crate::fronting_clock::now() - Duration::from_millis(super::super::now_ms()),
     });
-    run_watched_pieces(observer, 2, &mut Hooks::default(), &|| false, |_, hooks| {
-        run(
-            Arc::clone(&desk),
-            || Ok(TARGET),
-            Some(observer.clone()),
-            BracketPlan {
-                target_pid: desk.pid(&TARGET),
-                units: 1,
-                maximum_interval_ms: 300,
-                maximum_seize_detection_latency_ms: 50,
-            },
-            hooks,
-            &|| false,
-            Work::Dispatch(&mut |_, _| {
-                assert!(
-                    !observer.only_watches_for_test(),
-                    "a further piece still needs the person's keys kept back"
-                );
-                piece.map_err(super::super::pieces::failure)?;
-                Ok(UnitPosted {
-                    posts_returned: 2,
-                    generation_verifications: 2,
-                })
-            }),
-        )
-    })
+    run_watched_pieces(
+        observer,
+        || 2,
+        &mut Hooks::default(),
+        &|| false,
+        |_, hooks| {
+            run(
+                Arc::clone(&desk),
+                || Ok(TARGET),
+                Some(observer.clone()),
+                BracketPlan {
+                    target_pid: desk.pid(&TARGET),
+                    units: 1,
+                    maximum_interval_ms: 300,
+                    maximum_seize_detection_latency_ms: 50,
+                },
+                hooks,
+                &|| false,
+                Work::Dispatch(&mut |_, _| {
+                    assert!(
+                        !observer.only_watches_for_test(),
+                        "a further piece still needs the person's keys kept back"
+                    );
+                    piece.map_err(super::super::pieces::failure)?;
+                    Ok(UnitPosted {
+                        posts_returned: 2,
+                        generation_verifications: 2,
+                    })
+                }),
+            )
+        },
+    )
     .unwrap()
 }
 
@@ -768,9 +774,13 @@ fn windows_persons_keys_pass_after_typing_that_ended_well_or_badly() {
 fn windows_persons_keys_pass_after_a_piece_that_could_not_be_run() {
     crate::fronting_clock::FakeClock::frozen().run(|| {
         let observer = observer_on_idle_desk();
-        let ended = run_watched_pieces(&observer, 1, &mut Hooks::default(), &|| false, |_, _| {
-            Err(DriverError::Unsupported("the window is gone"))
-        });
+        let ended = run_watched_pieces(
+            &observer,
+            || 1,
+            &mut Hooks::default(),
+            &|| false,
+            |_, _| Err(DriverError::Unsupported("the window is gone")),
+        );
         assert!(ended.is_err());
         assert!(!observer.person_types_for_test());
     });

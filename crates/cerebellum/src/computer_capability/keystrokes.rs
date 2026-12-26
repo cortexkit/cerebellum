@@ -196,6 +196,12 @@ pub(super) fn windows_input_reply<D: PlatformDriver>(
     }
 }
 
+/// The remedy for a text that holds too many characters that no key of the
+/// field's keyboard layout makes.
+#[cfg(windows)]
+const OTHER_KEYBOARD_REMEDY: &str =
+    "This text has many characters that this keyboard layout doesn't have. Use write_text.";
+
 /// What the person used when their own input stopped ours.
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy)]
@@ -265,6 +271,9 @@ fn apply_windows_input_result(
             "secure_field_focused" => Some(FocusRefusal::Secure.reply()),
             "focus_unreadable" => Some(FocusRefusal::Unreadable.reply()),
             SHORTCUT_LEAVES_APP => Some(system_chord_refusal()),
+            // A control character is refused before the driver is asked, so here
+            // it is always the keyboard layout.
+            "character_not_typable" => Some(json!({ "remedy": OTHER_KEYBOARD_REMEDY })),
             _ => None,
         };
         let nothing_sent =
@@ -574,6 +583,23 @@ mod windows_result_tests {
                 "{sent}"
             );
         }
+    }
+
+    #[test]
+    fn windows_text_for_another_keyboard_names_write_text_as_the_way_out() {
+        for chunks in [0, 1] {
+            let reply = driver_refusal("character_not_typable", chunks, 0);
+            assert_eq!(reply["reason"], "character_not_typable", "{reply}");
+            assert_eq!(reply["effect_status"], "not_dispatched", "{reply}");
+            assert!(reply.get("unreadable").is_none(), "{reply}");
+            let remedy = reply["remedy"].as_str().unwrap();
+            assert!(remedy.ends_with(OTHER_KEYBOARD_REMEDY), "{remedy}");
+            validate_capability_result("computer.type", &reply).unwrap();
+        }
+        // The keyboard changed after a part of the text was sent.
+        let sent = driver_refusal("character_not_typable", 1, 2);
+        let remedy = sent["remedy"].as_str().unwrap();
+        assert!(remedy.contains(INPUT_MAY_HAVE_REACHED), "{remedy}");
     }
 
     #[test]
