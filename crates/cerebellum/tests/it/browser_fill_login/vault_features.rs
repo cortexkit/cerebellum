@@ -2,7 +2,7 @@ use super::*;
 use crate::image_resolve_v2::{answer_scope_describe, live_scope, scope_of};
 use cerebellum::browser::fill::{
     production_login_material_source, Approval, LoginMaterial, LoginVaultFeatures,
-    LoginVaultFeaturesFuture, SecretUseAnswer, SecretUseRefusalReason,
+    LoginVaultFeaturesFuture, SecretUseAnswer, SecretUseRefusalReason, VaultCard,
 };
 use cerebellum::login_capture::secret_use::encode_params;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 
 const WORKERS: &str = "secret-workers-choice/v1";
 const EDIT: &str = "secret-edit/v1";
+const ANNOUNCES: &str = "consent-detach-vault/v1";
 const OLD_REMEDY: &str = "This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name.";
 const EDIT_REMEDY: &str = "This saved login is for another site. Check that you're on the right one. If you are, ask the person to add this site to the saved login.";
 
@@ -91,6 +92,15 @@ fn catalog_entry(module: &str, provides: &[&str]) -> CatalogEntry {
 /// Answer one real catalog request. With no declaration to send, leave the
 /// connection open until the caller stops waiting.
 async fn answer_catalog(listener: TcpListener, info: ConnectionInfo, provides: Option<&[&str]>) {
+    answer_catalog_of("claustrum", listener, info, provides).await;
+}
+
+async fn answer_catalog_of(
+    module: &str,
+    listener: TcpListener,
+    info: ConnectionInfo,
+    provides: Option<&[&str]>,
+) {
     let (mut stream, _) = listener.accept().await.unwrap();
     authenticate_server(
         &mut stream,
@@ -105,16 +115,16 @@ async fn answer_catalog(listener: TcpListener, info: ConnectionInfo, provides: O
     assert_eq!(
         serde_json::from_slice::<ClientControlRequest>(&request.body).unwrap(),
         ClientControlRequest::CatalogList {
-            module_id: Some("claustrum".into())
+            module_id: Some(module.into())
         }
     );
     if let Some(provides) = provides {
-        // Declarations from another module must not count for the vault.
+        // Declarations from another module must not count.
         let reply = ClientControlResponse::CatalogList {
             generation: 1,
             modules: vec![
-                catalog_entry("claustrum", provides),
-                catalog_entry("another-module", &[WORKERS, EDIT]),
+                catalog_entry(module, provides),
+                catalog_entry("another-module", &[WORKERS, EDIT, ANNOUNCES]),
             ],
             subc_ops: vec![],
         };
@@ -299,4 +309,93 @@ async fn fill_login_reuses_one_catalog_read_after_approval() {
     let reply = fixture.fill(false).await;
     assert_eq!(reply["remedy"], EDIT_REMEDY, "{reply}");
     assert_coverage(&vault, &["agent_and_workers", "agent_and_workers"]);
+}
+
+/// A vault that asks the person itself, with the production reading of whether
+/// Approvals announces the answer.
+struct AskingSource {
+    approvals: Arc<dyn LoginMaterialSource>,
+    reads: AtomicUsize,
+    answered: bool,
+}
+
+impl LoginMaterialSource for AskingSource {
+    fn secret_use(&self, _: &SecretUseRequest) -> SourceFuture<'_> {
+        Box::pin(async {
+            Ok(if self.answered {
+                released()
+            } else {
+                SecretUseAnswer::VaultAsksPerson(Some(VaultCard {
+                    request_id: "req_vault_1".into(),
+                    expires_at_ms: 4_102_444_800_000,
+                }))
+            })
+        })
+    }
+
+    fn announces_answers(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.approvals.announces_answers()
+    }
+}
+
+async fn asking(path: std::path::PathBuf, answered: bool) -> (Fixture, Arc<AskingSource>) {
+    let source = Arc::new(AskingSource {
+        approvals: production_login_material_source(path, "cerebellum".into()),
+        reads: AtomicUsize::new(0),
+        answered,
+    });
+    let fixture = fixture_with_source(
+        Page::default(),
+        VaultState::default(),
+        Duration::from_secs(600),
+        Some(source.clone()),
+    )
+    .await;
+    (fixture, source)
+}
+
+#[tokio::test]
+async fn a_call_that_stops_waiting_promises_a_message_only_if_approvals_sends_one() {
+    const UNANNOUNCED: &str = "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.";
+    const ANNOUNCED: &str = "The person has been asked to allow this saved login and hasn't answered yet. You'll get a message when they have. If they allow it, open the sign-in page again if it has closed, and call fill_login again.";
+    for (provides, remedy) in [
+        (Some(&["other/v1", ANNOUNCES][..]), ANNOUNCED),
+        (Some(&["consent-detach-vault/v10"][..]), UNANNOUNCED),
+        (None, UNANNOUNCED),
+    ] {
+        let scratch = cortexkit_test_support::ScratchDir::new("login-approvals-features");
+        let path = scratch.path().join("connection.json");
+        let (listener, info) = catalog_at(&path).await;
+        let (fixture, source) = asking(path, false).await;
+        let arguments = fixture.fill_arguments(false).await;
+        let (frame, ()) = tokio::time::timeout(HANG_GUARD, async {
+            tokio::join!(
+                fixture.send(
+                    json!({"name": "browser.fill_login", "arguments": arguments}),
+                    Some(Duration::from_millis(200)),
+                ),
+                answer_catalog_of("cingulate", listener, info, provides)
+            )
+        })
+        .await
+        .expect("the call ends even if Approvals is silent");
+        let reply = reply_body(&frame);
+        assert_eq!(reply["outcome"], "authorization_denied", "{reply}");
+        assert_eq!(reply["detail"]["reason_code"], "login_approval_not_given");
+        assert_eq!(reply["detail"]["decision"], "waiting", "{reply}");
+        assert_eq!(reply["remedy"], remedy, "{provides:?}");
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+        assert!(fixture.planes.browser.result_schema_findings().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_fill_that_doesnt_wait_never_asks_whether_answers_are_announced() {
+    let scratch = cortexkit_test_support::ScratchDir::new("login-approvals-unread");
+    let (fixture, source) = asking(scratch.path().join("connection.json"), true).await;
+    assert_eq!(fixture.fill(false).await["outcome"], "ok");
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
 }

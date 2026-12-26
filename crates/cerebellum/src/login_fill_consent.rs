@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::browser::fill::{
     Approval, FillPlan, FillRefusal, LoginMaterial, LoginMaterialSource, PendingLimitReason,
     SecretUseAnswer, SecretUseCoverage, SecretUseRefusalReason, SecretUseRequest,
-    SourceUnavailable, VaultCard,
+    SourceUnavailable, VaultCard, WAITING,
 };
 use crate::browser::BrowserError;
 use crate::cingulate_client::card::{CardKind, CardRequest};
@@ -457,7 +457,7 @@ async fn wait_for_vault(
             () = tokio::time::sleep_until(next) => {}
         }
         if tokio::time::Instant::now() >= give_up {
-            return VaultWait::ended("waiting");
+            return VaultWait::ended(WAITING);
         }
         if let Err(error) = planes
             .browser
@@ -469,7 +469,7 @@ async fn wait_for_vault(
         // The page check waits for other work in this conversation, so the time
         // may be up now although it wasn't before.
         if tokio::time::Instant::now() >= give_up {
-            return VaultWait::ended("waiting");
+            return VaultWait::ended(WAITING);
         }
         if known.as_ref().is_some_and(KnownCard::running_out)
             || heard.longer_ago_than(VAULT_REMEMBERS_A_NO)
@@ -486,7 +486,7 @@ async fn wait_for_vault(
             heard = Heard::now();
         }
         match answer {
-            Err(_) => return VaultWait::ended("waiting"),
+            Err(_) => return VaultWait::ended(WAITING),
             Ok(Ok(SecretUseAnswer::Released(material))) => return VaultWait::Released(material),
             Ok(Ok(SecretUseAnswer::VaultAsksPerson(Some(card)))) => {
                 // Another card before the end of the known one is a new question
@@ -600,6 +600,25 @@ async fn wait_for_vault_then_fill(
     };
     let result = match end {
         VaultWait::Released(material) => fill_released(planes, facts, plan, material).await,
+        VaultWait::Refused(BrowserError::FillRefused(FillRefusal::ApprovalNotGiven {
+            decision: WAITING,
+            ..
+        })) => {
+            // Read only now, so that no other fill waits for it.
+            let announced = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                announced = question.source.announces_answers() => announced,
+            };
+            Err(BrowserError::FillRefused(if announced {
+                FillRefusal::ApprovalWillBeAnnounced
+            } else {
+                FillRefusal::ApprovalNotGiven {
+                    decision: WAITING,
+                    asked: true,
+                }
+            }))
+        }
         VaultWait::Refused(error) => Err(error),
         // Stopping the call didn't answer the question.
         VaultWait::Cancelled => Ok(json!({"outcome": "cancelled"})),

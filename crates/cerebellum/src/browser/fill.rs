@@ -158,6 +158,12 @@ pub trait LoginMaterialSource: Send + Sync {
         Box::pin(std::future::ready(LoginVaultFeatures::default()))
     }
 
+    /// Whether Approvals tells the Fonso when the person has answered the vault's
+    /// own card. `false` too if that can't be read soon.
+    fn announces_answers(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(std::future::ready(false))
+    }
+
     /// Isolated test sources are admitted; the production source uses the
     /// rollout switch even when it has already been installed on a plane.
     fn enabled(&self) -> bool {
@@ -419,8 +425,14 @@ pub enum FillRefusal {
         decision: &'static str,
         asked: bool,
     },
+    /// The person hasn't answered the vault's own card yet, and a message will
+    /// tell the Fonso when they have.
+    ApprovalWillBeAnnounced,
     ApprovalServiceRefused(crate::cingulate_client::desk::SecretUseRefusal),
 }
+
+/// The decision of a call that stopped waiting for the person's answer.
+pub(crate) const WAITING: &str = "waiting";
 
 impl FillRefusal {
     pub(super) fn outcome(self) -> &'static str {
@@ -435,6 +447,7 @@ impl FillRefusal {
             | Self::FilledPasswordOnPage
             | Self::WindowExpired
             | Self::PageCameBack
+            | Self::ApprovalWillBeAnnounced
             | Self::ApprovalNotGiven { asked: true, .. } => "authorization_denied",
         }
     }
@@ -456,7 +469,8 @@ impl FillRefusal {
             Self::FilledPasswordOnPage => "take a snapshot to read this page instead; screenshots are refused until you reload or navigate the page itself",
             Self::WindowExpired => "reload or navigate the page itself before reading it again",
             Self::PageCameBack => "Open the page anew with `navigate`.",
-            Self::ApprovalNotGiven { decision: "waiting", .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
+            Self::ApprovalWillBeAnnounced => "The person has been asked to allow this saved login and hasn't answered yet. You'll get a message when they have. If they allow it, open the sign-in page again if it has closed, and call fill_login again.",
+            Self::ApprovalNotGiven { decision: WAITING, .. } => "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.",
             Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
             Self::ApprovalNotGiven { decision: "not_asked", .. } => "The person couldn't be asked about this saved login, so nothing was filled. Tell them. If they have just set up Alfonso, a later call may work.",
@@ -503,6 +517,11 @@ impl FillRefusal {
                 "reason_code": "login_approval_not_given",
                 "decision": decision,
             }),
+            Self::ApprovalWillBeAnnounced => Self::ApprovalNotGiven {
+                decision: WAITING,
+                asked: true,
+            }
+            .detail(),
             Self::ApprovalServiceRefused(reason) => match reason {
                 crate::cingulate_client::desk::SecretUseRefusal::MissingCapability => {
                     json!({"reason_code": "secret_use_approval_unsupported", "reason": "this version of Approvals can't ask about saved logins"})
