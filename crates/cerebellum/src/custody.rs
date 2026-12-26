@@ -153,10 +153,9 @@ pub enum RegistrationError {
 /// PAGE's own scripts reach unconstrained by this module, which is the layer a
 /// proxy would add.
 ///
-/// `src/network/` holds the policy half of that intended proxy -- address
-/// classification and admission accounting -- with no listener and no caller
-/// outside its own directory. It is a model of an egress gate rather than one
-/// that runs.
+/// `src/network/` holds the address classification that such a proxy would
+/// need. It has no listener, and today it only tells which documents came from
+/// a public address. It doesn't gate egress.
 ///
 /// The refusals stay rather than being deleted, and the reason is the failure
 /// mode of deleting them: whoever builds the proxy would have to REMEMBER to
@@ -711,7 +710,7 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_pairing_tests {
-    /// A tripwire for the day someone configures a proxy or wires the connector.
+    /// A tripwire for the day someone configures or builds a proxy.
     ///
     /// The refusals in `forbidden_argument` reject arguments that would DISABLE a
     /// proxy, and this module configures none, so today they forbid turning off
@@ -746,24 +745,31 @@ mod proxy_pairing_tests {
              forbidden_argument have become load-bearing. Verify the pairing -- \
              every argument that could disable or bypass the proxy must be \
              refused, and the address policy in src/network/ must be the thing \
-             deciding admission rather than a model beside it. See the comment \
-             on forbidden_argument."
+             deciding admission. See the comment on forbidden_argument."
         );
 
-        // The companion half. A proxy could equally arrive by wiring the
-        // connector to a listener rather than by adding a launch argument, and
-        // that path would leave the assertion above green.
-        let module = include_str!("network/mod.rs");
-        let connector = include_str!("network/connector.rs");
-        let has_listener = [module, connector]
+        // The companion half. A proxy could equally arrive as a listener in
+        // src/network/ rather than as a launch argument, and that path would
+        // leave the assertion above green. The directory is read rather than a
+        // list of files, because the listener would come in a file of its own.
+        let network = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/network");
+        let sources: Vec<String> = std::fs::read_dir(network)
+            .expect("list src/network")
+            .map(|entry| {
+                std::fs::read_to_string(entry.expect("an entry of src/network").path())
+                    .expect("read a source of src/network")
+            })
+            .collect();
+        assert!(!sources.is_empty(), "src/network has no sources to check");
+        let has_listener = sources
             .iter()
             .any(|source| source.contains("TcpListener") || source.contains("UnixListener"));
         assert!(
             !has_listener,
-            "src/network/ now binds a listener: the connector is becoming a real \
-             egress gate rather than a policy model. The launch vector must point \
-             the browser at it, or a browser that reaches the network directly \
-             will run beside a gate that believes it is enforcing."
+            "src/network/ now binds a listener: a real egress gate is being built. \
+             The launch vector must point the browser at it, or a browser that \
+             reaches the network directly will run beside a gate that believes it \
+             is enforcing."
         );
     }
 }

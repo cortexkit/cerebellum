@@ -1,4 +1,4 @@
-//! Immutable address-policy artifacts and connector-side address selection.
+//! Immutable address-policy artifacts and the classification of addresses.
 //!
 //! The policy is data, not a collection of built-in exceptions. Registration
 //! validates the canonical artifact and its mandatory safety floor; runtime
@@ -281,12 +281,6 @@ fn prefix_matches<const N: usize>(network: &[u8; N], candidate: &[u8; N], prefix
             == (candidate[full] & (0xff << (8 - remainder)))
 }
 
-/// Convert IPv4-mapped IPv6 candidates to their embedded binary IPv4 address
-/// before policy classification and peer binding.
-pub fn canonical_address_for_connector(address: IpAddr) -> IpAddr {
-    address.to_canonical()
-}
-
 const MANDATORY: &[(&str, AddressClass)] = &[
     ("127.0.0.0/8", AddressClass::Loopback),
     ("::1/128", AddressClass::Loopback),
@@ -440,7 +434,7 @@ fn covers_range(prefixes: &[Cidr], target: Cidr) -> bool {
     cursor > target_end
 }
 
-/// A validated policy ready for connector-owned runtime classification.
+/// A validated policy ready for classification at runtime.
 #[derive(Debug, Clone)]
 pub struct AddressPolicy {
     artifact: AddressPolicyArtifact,
