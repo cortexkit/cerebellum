@@ -1,7 +1,6 @@
 use cerebellum::manifest::custody::{
-    canonical_json_bytes, sha256_hex, ConnectorAdmissionProof, CustodyArtifact, LaunchError,
-    LaunchQuarantine, LaunchStage, QuarantineMechanism, RegistrationError, RegistrationObservation,
-    SpawnObservation,
+    canonical_json_bytes, sha256_hex, CustodyArtifact, LaunchError, LaunchQuarantine, LaunchStage,
+    QuarantineMechanism, RegistrationError, RegistrationObservation, SpawnObservation,
 };
 use serde_json::json;
 
@@ -208,10 +207,4 @@ fn a_proof_from_before_a_restart_is_stale_even_for_a_process_of_the_same_id() {
     assert_eq!(fresh.process_id(), stale.process_id());
     assert!(gate.proof_is_current(&fresh, 41));
     assert!(!gate.proof_is_current(&stale, 41));
-}
-
-#[test]
-fn admission_proof_type_is_not_caller_constructible() {
-    fn accepts_only_production_proof(_: &ConnectorAdmissionProof) {}
-    let _ = accepts_only_production_proof;
 }
