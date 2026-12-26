@@ -2572,7 +2572,7 @@ mod tests {
             (
                 refusal(
                     "authorization_denied",
-                    "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+                    "This Fonso can't use a saved login with this name on this site. Check the name with the person, or ask them to save a login for this site.",
                     json!({"reason_code": "login_unavailable"}),
                 ),
                 vec!["Reason: login unavailable."],
@@ -2588,10 +2588,10 @@ mod tests {
             (
                 refusal(
                     "authorization_denied",
-                    "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                    "This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name.",
                     json!({"reason_code": "login_unavailable", "reason": "other_destination"}),
                 ),
-                vec!["This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too."],
+                vec!["This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name."],
             ),
             (
                 refusal(
@@ -2620,7 +2620,7 @@ mod tests {
             (
                 refusal(
                     "authorization_denied",
-                    "the person did not approve using this saved login; call fill_login again only if they change their mind",
+                    "The person didn't allow this saved login. Call fill_login again only if they change their mind. They can be asked again a minute after their answer.",
                     json!({"reason_code": "login_approval_not_given", "decision": "declined"}),
                 ),
                 vec!["Reason: login approval not given."],

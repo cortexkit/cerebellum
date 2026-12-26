@@ -4283,6 +4283,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
             .position(|capability| capability == "secret-use-fleet/v1")
             .unwrap();
         provides.remove(index);
+        assert_eq!(provides.remove(index), "saved-login-sign-in/v1");
         // The catalog consumer and its replacement-check opt-in were introduced
         // after the historical HELLO pins.
         let index = provides

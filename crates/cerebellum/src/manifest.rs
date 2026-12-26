@@ -58,6 +58,11 @@ pub const SESSION_TURN_ENDED_CAPABILITY: &str = "session-turn-ended/v1";
 /// module that uses saved secrets declares this.
 pub const SECRET_USE_FLEET_CAPABILITY: &str = "secret-use-fleet/v1";
 
+/// The vault says `sign_in: true` in its answer, and shows a card that covers the
+/// press of the sign-in button, only to a module that declares this. An older
+/// module refuses an answer with a member that it doesn't know.
+pub const SAVED_LOGIN_SIGN_IN_CAPABILITY: &str = "saved-login-sign-in/v1";
+
 pub(super) fn declare_permission_setup(manifest: &mut ModuleManifest, computer_admitted: bool) {
     if !crate::permission_setup::SETUP_BACKEND_AVAILABLE {
         return;
@@ -620,6 +625,7 @@ fn build_with_browser_config_and_provenance(
                 LATE_RESULTS_CAPABILITY.to_string(),
                 SESSION_TURN_ENDED_CAPABILITY.to_string(),
                 SECRET_USE_FLEET_CAPABILITY.to_string(),
+                SAVED_LOGIN_SIGN_IN_CAPABILITY.to_string(),
                 cortexkit_role_tool_provider::PROVIDES.to_string(),
                 cortexkit_role_tool_provider::TOOL_VIEWS_CAPABILITY.to_string(),
                 #[cfg(any(unix, all(windows, windows_agent_browser_reviewed)))]

@@ -415,10 +415,10 @@ impl FillRefusal {
             Self::Origin { .. } => "a saved login goes only into fields whose frames are https and share one origin; choose the fields of such a form from a fresh snapshot",
             Self::LoginUnavailable { reason } => match reason {
                 Some(SecretUseRefusalReason::UnknownName) => "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.",
-                Some(SecretUseRefusalReason::OtherDestination) => "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                Some(SecretUseRefusalReason::OtherDestination) => "This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name.",
                 Some(SecretUseRefusalReason::NoFonso) => "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.",
                 Some(SecretUseRefusalReason::ComputerRemoved) => "This computer isn't in the person's CortexKit account any more, so what they allowed for all their computers doesn't count here. Tell them. It counts again once they sign in to the same account on this computer.",
-                None => "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+                None => "This Fonso can't use a saved login with this name on this site. Check the name with the person, or ask them to save a login for this site.",
             },
             Self::VaultUnavailable => "the vault could not be reached; retry later, and report it if it persists",
             Self::Aborted { insertion_attempted: false, .. } => "The login wasn't filled, and nothing was typed into the page. Take a new snapshot before you call fill_login again.",
@@ -430,7 +430,7 @@ impl FillRefusal {
             Self::ApprovalNotGiven { decision: "asked_without_waiting", .. } => "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.",
             Self::ApprovalNotGiven { decision: "too_many_open", .. } => "The person can't be asked about this login right now: too many questions are open, or they said no a moment ago. Tell them, and don't repeat the call by yourself.",
             Self::ApprovalNotGiven { decision: "not_asked", .. } => "The person couldn't be asked about this saved login, so nothing was filled. Tell them. If they have just set up Alfonso, a later call may work.",
-            Self::ApprovalNotGiven { decision: "declined", .. } => "the person did not approve using this saved login; call fill_login again only if they change their mind",
+            Self::ApprovalNotGiven { decision: "declined", .. } => "The person didn't allow this saved login. Call fill_login again only if they change their mind. They can be asked again a minute after their answer.",
             Self::ApprovalNotGiven { .. } => "the approval to use this saved login did not complete; call fill_login again when the person is available",
             Self::ApprovalServiceRefused(_) => "The person couldn't be asked to approve this login, so nothing was filled. Repeating the call won't help. Tell the person that Approvals may need an update.",
         }
@@ -1973,7 +1973,7 @@ mod tests {
         let cases = [
             (
                 None,
-                "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site",
+                "This Fonso can't use a saved login with this name on this site. Check the name with the person, or ask them to save a login for this site.",
                 json!({"reason_code": "login_unavailable"}),
             ),
             (
@@ -1983,7 +1983,7 @@ mod tests {
             ),
             (
                 Some(SecretUseRefusalReason::OtherDestination),
-                "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.",
+                "This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name.",
                 json!({"reason_code": "login_unavailable", "reason": "other_destination"}),
             ),
             (
@@ -2013,7 +2013,7 @@ mod tests {
 
     #[test]
     fn approval_endings_tell_the_agent_what_to_do() {
-        const DECLINED: &str = "the person did not approve using this saved login; call fill_login again only if they change their mind";
+        const DECLINED: &str = "The person didn't allow this saved login. Call fill_login again only if they change their mind. They can be asked again a minute after their answer.";
         const INCOMPLETE: &str = "the approval to use this saved login did not complete; call fill_login again when the person is available";
         const WAITING: &str = "The person has been asked to allow this saved login and hasn't answered yet. Call fill_login again after they've answered; no message tells you when.";
         const NOT_WAITING: &str = "The person has been asked to allow this saved login, but this run doesn't wait for the answer. It can use the login once they've allowed it.";

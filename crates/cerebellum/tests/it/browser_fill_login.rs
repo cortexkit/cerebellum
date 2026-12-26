@@ -2070,10 +2070,10 @@ async fn vault_refusal_reasons_reach_remedy_and_detail_through_the_real_source()
     const UNKNOWN_NAME: &str =
         "This Fonso can't use a saved login with this name. Check the name with the person, or ask them to save the login for this Fonso.";
     const OTHER_DESTINATION: &str =
-        "This saved login is for another site. Check that you're on the right one. If you are, ask the person to allow the login for this site too.";
+        "This saved login is for another site. Check that you're on the right one. If you are, ask the person to save this login for this site too, under another name.";
     const NO_FONSO: &str =
         "This call belongs to no Fonso, so no saved login can be used here. Use the login from the Fonso's own chat.";
-    const NO_REASON: &str = "this Fonso cannot use a saved login of that name on this site; check the name with the person, or ask them to share the login with this Fonso for this site";
+    const NO_REASON: &str = "This Fonso can't use a saved login with this name on this site. Check the name with the person, or ask them to save a login for this site.";
 
     // Pre-tag samples: sample vault replies captured before the vault tagged
     // this refusal format. Fonso callers get a reason; another caller gets none.
