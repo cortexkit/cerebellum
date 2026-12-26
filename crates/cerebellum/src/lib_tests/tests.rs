@@ -4223,6 +4223,7 @@ fn fixed_input_hello_manifest_bytes_match_pre_inspection_builder() {
         let mut declarations = fields.remove("provider_declarations").unwrap();
         let declarations = declarations.as_object_mut().unwrap();
         assert!(declarations.remove("callosum").is_some());
+        assert!(declarations.remove("claustrum").is_some());
         assert!(declarations.is_empty());
         // The pins predate the permissions that count on several computers: the
         // role that Connected Devices looks for, two capabilities and

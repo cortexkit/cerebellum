@@ -437,7 +437,7 @@ pub(crate) fn build_with_provenance(
     build_with_browser_config_and_provenance(module_id, false, provenance)
 }
 
-fn callosum_declarations() -> ProviderDeclarations {
+fn provider_declarations() -> ProviderDeclarations {
     use crate::management_dispatch::ability_access::{CHOICES, GRANT, LIST, REVOKE};
 
     // This limits what Connected Devices can offer; the dispatcher still checks who may call.
@@ -483,7 +483,24 @@ fn callosum_declarations() -> ProviderDeclarations {
         ("version".into(), json!(1)),
         ("phone_operations".into(), json!(phone_operations)),
     ]);
-    [("callosum".into(), declaration)].into()
+    [
+        ("callosum".into(), declaration),
+        ("claustrum".into(), vault_declaration()),
+    ]
+    .into()
+}
+
+/// The one right that this module needs in the vault: to save the login that a
+/// person captured. CortexKit Setup gives the same right as a row of its own; this
+/// one stands also when somebody removes that row.
+fn vault_declaration() -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([
+        ("v".into(), json!(1)),
+        (
+            "grants".into(),
+            json!([{"category": "browser-session", "operation": "deposit"}]),
+        ),
+    ])
 }
 
 fn build_with_browser_config_and_provenance(
@@ -516,7 +533,7 @@ fn build_with_browser_config_and_provenance(
         .expect("the hardcoded module icon is a valid icon name")
         // Sandboxed catalog abilities count as Cerebellum's own code.
         .hosts_third_party_code(false)
-        .provider_declarations(Some(callosum_declarations()))
+        .provider_declarations(Some(provider_declarations()))
         // Connected Devices delivers signed permission records to the modules
         // that declare this role, and only the kinds that they name.
         .role_declarations(
@@ -1214,6 +1231,10 @@ mod tests {
                     {"surface": "management", "name": "ability_access.grant", "audience": ["phone", "app"]},
                     {"surface": "management", "name": "ability_access.revoke", "audience": ["phone", "app"]}
                 ]
+            },
+            "claustrum": {
+                "v": 1,
+                "grants": [{"category": "browser-session", "operation": "deposit"}]
             }
         });
         assert_eq!(

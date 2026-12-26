@@ -2730,7 +2730,7 @@ fn vault_refusal_remedy(refusal: &vault_wire::VaultRefusal, credential_id: &str)
         return "the vault was busy and kept refusing through every retry; nothing was stored. Capture again shortly.".to_string();
     }
     match refusal.code.as_str() {
-        "not_found" => "the vault refused the deposit because this module holds no deposit grant, or reached the vault without its module identity; nothing was stored. An operator must grant reserved:cerebellum the deposit operation on the browser-session category, then capture again.".to_string(),
+        "not_found" => "the vault doesn't know yet that Browser and Computer Use may save logins; nothing was stored. That can last half a minute after CortexKit starts. Capture again then. If it's refused again, tell the person.".to_string(),
         "not_permitted" => format!("an operator-managed vault record already holds {credential_id}; nothing was stored. Capture under another account label, or have the operator retire that record."),
         code if code.starts_with("invalid_") => INTERNAL_FAULT.to_string(),
         _ => "the vault refused the deposit; nothing was stored.".to_string(),
