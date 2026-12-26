@@ -1623,6 +1623,7 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
     for (error, expected) in [
         (CallError::NotLive, NoCard::CallEnded),
         (CallError::RegistryUnreadable, NoCard::RegistryUnreadable),
+        (CallError::RegistryNewer, NoCard::RegistryNewer),
         (transport("scope_not_carrier"), NoCard::NotACarrier),
         (transport("scope_ended"), NoCard::ScopeEnded),
     ] {
@@ -1648,6 +1649,7 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
         NoCard::NotACarrier,
         NoCard::ScopeEnded,
         NoCard::RegistryUnreadable,
+        NoCard::RegistryNewer,
         NoCard::CallEnded,
     ]
     .into_iter()
@@ -1674,7 +1676,11 @@ fn calls_that_cannot_raise_a_card_take_their_refusal_rows() {
             ),
             (
                 Some("consent_registry_unreadable"),
-                Some("the consent registry file is newer or damaged; update cerebellum")
+                Some("Browser and Computer Use cannot read cingulate_raised.json, so it cannot ask for approval or read answers.")
+            ),
+            (
+                Some("consent_registry_unreadable"),
+                Some("Update Browser and Computer Use so it can read cingulate_raised.json and ask for approval again.")
             ),
             (None, None),
         ]
@@ -2356,8 +2362,7 @@ async fn finished_cards_are_pruned_and_live_ones_survive() {
 
 /// A registry file this build cannot read (a newer version, damaged, or
 /// unversioned) is never overwritten, and while it stands no route is
-/// opened and no card is raised: every call ends
-/// `NoCard::RegistryUnreadable`, reason `consent_registry_unreadable`.
+/// opened and no card is raised. Only a newer file calls for updating the module.
 #[tokio::test]
 async fn an_unreadable_registry_is_refused_and_never_overwritten() {
     for (name, bytes) in [
@@ -2373,16 +2378,57 @@ async fn an_unreadable_registry_is_refused_and_never_overwritten() {
         let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), Arc::new(scratch.store()));
         let (live, _) = live_call("sc_head_alf");
         let error = desk.session(&live).await.err();
-        assert_eq!(error, Some(CallError::RegistryUnreadable), "{name}");
+        let expected = if name == "newer" {
+            CallError::RegistryNewer
+        } else {
+            CallError::RegistryUnreadable
+        };
+        assert_eq!(error, Some(expected), "{name}");
         assert_eq!(
-            Ending::of_refusal(&error.unwrap()),
-            Ending::NoCard(NoCard::RegistryUnreadable)
+            desk.registry_health_message()
+                .unwrap()
+                .starts_with("Update"),
+            name == "newer"
         );
         assert_eq!(cingulate.opens(), 0, "{name}: a route was opened");
         assert!(desk.mark_applied("el_1").is_err(), "{name}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: overwritten");
         assert!(!scratch.floor().exists(), "{name}: the floor was raised");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_raised_card_becomes_readable_again_without_restarting() {
+    let cingulate = ScriptedCingulate::new();
+    let (live, _) = live_call("sc_head_alf");
+    let scratch = Scratch::new("read-again");
+    let store = Arc::new(scratch.store());
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let writing = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    writing
+        .session(&live)
+        .await
+        .unwrap()
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    let saved = std::fs::read(store.path()).unwrap();
+    std::fs::write(store.path(), b"{not json").unwrap();
+    let desk = ConsentDesk::with_store(Arc::new(cingulate.clone()), store.clone());
+    assert!(matches!(
+        desk.session(&live).await,
+        Err(CallError::RegistryUnreadable)
+    ));
+    std::fs::write(store.path(), &saved).unwrap();
+    assert!(matches!(
+        desk.session(&live).await,
+        Err(CallError::RegistryUnreadable)
+    ));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(desk.session(&live).await.is_ok());
+    assert!(desk.raised("el_1").is_some());
+    assert_eq!(desk.registry_health_message(), None);
+    assert_eq!(std::fs::read(store.path()).unwrap(), saved);
 }
 
 /// `unapplied` lists only the given session's unapplied cards. A call uses
