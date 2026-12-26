@@ -29,6 +29,76 @@ fn assert_changed(install: &Reconciler, identity: &CatalogIdentity) {
 }
 
 #[tokio::test]
+async fn an_empty_catalog_stops_use_but_waits_a_minute_on_the_same_route_to_remove() {
+    let home = Home::new();
+    let install = home.load();
+    install.set_host_reviewed(true);
+    let (bytes, pin) = selectable(ROOT, "1.0.0", "root");
+    run(
+        &install,
+        &active(1, "old", std::slice::from_ref(&pin), vec![bytes]),
+        "install",
+    )
+    .await
+    .unwrap();
+    let identity = selected(&install, ROOT);
+    let (grant, version) = row(&install, "agent");
+    seed(&install, grant);
+    let snapshot = install.grants.snapshot("agent", ROOT).unwrap();
+    let guard = InvocationGuard::bind(
+        &install.grants,
+        snapshot.row.as_ref().unwrap(),
+        snapshot.stamp,
+        version,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let empty = Route::new(view(2, Value::Null, vec![], &[]), vec![]);
+    let other_route = Route::new(view(2, Value::Null, vec![], &[]), vec![]);
+    run(&install, &empty, "empty").await.unwrap();
+    assert!(install.installed(ROOT));
+    assert!(home.copy(&pin).is_dir());
+    assert!(install
+        .grants
+        .snapshot("agent", ROOT)
+        .unwrap()
+        .row
+        .is_some());
+    assert!(matches!(
+        install.select(ROOT),
+        Err(SelectionError::Checking)
+    ));
+    assert!(matches!(
+        install.verify_offer(&identity),
+        Err(SelectionError::Checking)
+    ));
+    assert_eq!(guard.check(), Err(GuardRefusal::GrantChanged));
+
+    tokio::time::pause();
+    tokio::time::advance(EMPTY_CONFIRMATION_DELAY - Duration::from_secs(1)).await;
+    tokio::time::resume();
+    run(&install, &other_route, "early").await.unwrap();
+    assert!(install.installed(ROOT));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    run(&install, &other_route, "confirmed").await.unwrap();
+    assert_eq!(empty.methods(), [INSTALL; 3]);
+    assert!(other_route.methods().is_empty());
+    assert!(!install.installed(ROOT));
+    assert!(!home.copy(&pin).exists());
+    assert!(install
+        .grants
+        .snapshot("agent", ROOT)
+        .unwrap()
+        .row
+        .is_none());
+    assert_no_pending(&home);
+}
+
+#[tokio::test]
 async fn lost_ack_and_restart_refuse_staged_removals_and_updates_only() {
     let home = Home::new();
     let install = home.load();

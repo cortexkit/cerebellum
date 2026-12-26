@@ -523,6 +523,7 @@ impl TurnOnSettlement<'_> {
                 (
                     match error {
                         SelectionError::Changed => Settlement::AbilityChanged,
+                        SelectionError::Checking => Settlement::Ineligible("unavailable"),
                         SelectionError::Ineligible(code) => Settlement::Ineligible(code),
                     },
                     None,

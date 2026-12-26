@@ -118,6 +118,10 @@ impl GenerationRead {
         self.ready.first()
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.active.is_none() && self.ready.is_empty() && self.locked.is_empty()
+    }
+
     pub(super) fn contains_generation(&self, id: &str) -> bool {
         self.active
             .iter()
