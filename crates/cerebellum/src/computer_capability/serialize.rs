@@ -3,9 +3,14 @@
 //! A reservation is polled once when it is issued, not first polled by the
 //! spawned request. Tokio's mutex queues on that first poll. The frame loop
 //! registers a message index and reserves a conversation position if ready.
+//! It asks the platform nothing, so a desktop that does not answer cannot hold
+//! up the next frame, which may be the stop of a running call.
+//! On Linux the spawned task first checks the desktop session. A call that
+//! cannot run gives up its position there, so it is answered without waiting
+//! for its turn and later calls do not wait for it.
 //! The spawned task waits for its predecessor, resolves the app, reserves its
 //! app position, then releases the conversation lane before waiting for the
-//! app. Linux's bounded session check is the only platform query on arrival.
+//! app.
 
 use std::cell::RefCell;
 use std::future::Future;
@@ -72,6 +77,20 @@ impl Serializer {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+impl Serializer {
+    /// Whether exactly `count` calls of one conversation hold a position,
+    /// counting a call that already runs in the conversation lane.
+    pub(super) fn has_positions(&self, count: usize) -> bool {
+        self.conversations.has_users(count)
+    }
+
+    /// The calls that entered their conversation lane, in that order.
+    pub(super) fn entries(&self) -> Vec<cerebellum_core::journal::ComputerOrderRecord> {
+        self.entered.lock().unwrap().clone()
+    }
+}
+
 tokio::task_local! {
     static ARRIVAL: RefCell<Option<ConversationPosition>>;
 }
@@ -122,11 +141,23 @@ pub(crate) async fn scope<T>(
     ARRIVAL.scope(RefCell::new(arrival), future).await
 }
 
+/// When the wait for the position this call holds ends, or `None` if it holds
+/// no position.
 #[cfg(target_os = "linux")]
-pub(super) fn has_arrival() -> bool {
+pub(super) fn position_deadline() -> Option<tokio::time::Instant> {
     ARRIVAL
-        .try_with(|arrival| arrival.borrow().is_some())
-        .unwrap_or(false)
+        .try_with(|arrival| {
+            let arrival = arrival.borrow();
+            Some(arrival.as_ref()?.wait_deadline(QUEUE_WAIT_LIMIT))
+        })
+        .ok()
+        .flatten()
+}
+
+/// Take the position the frame loop reserved for this call. Dropping it lets
+/// the calls behind it go on.
+pub(super) fn take_position() -> Option<ConversationPosition> {
+    ARRIVAL.try_with(RefCell::take).ok().flatten()
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -193,8 +224,9 @@ fn arrival_candidate(
 }
 
 /// Register an arrival without resolving a target or waiting for a predecessor.
+/// This runs on the frame loop, so it must never wait for the platform.
 /// Refused calls still use the normal reply handler.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub(crate) fn arrive(
     frame: &subc_protocol::Frame,
     planes: &crate::Planes,
@@ -207,9 +239,13 @@ pub(crate) fn arrive(
     {
         return None;
     }
-    // On macOS a negative startup reading can recover. Reserve the position
-    // now so the call keeps its message order if its check passes in the worker.
-    #[cfg(target_os = "macos")]
+    // Only a plane with a desktop session checks it in the call's own task.
+    #[cfg(target_os = "linux")]
+    plane.linux_session.as_ref()?;
+    // On macOS a negative startup reading can recover, and on Linux the session
+    // is only read in the call's own task. Reserve the position now so the call
+    // keeps its message order if its check passes there.
+    #[cfg(not(windows))]
     let _ = capability;
     let serializer = &plane.serializer;
     #[cfg(all(test, target_os = "macos"))]
@@ -218,24 +254,6 @@ pub(crate) fn arrive(
         .as_ref()
         .map_or(serializer, |plane| &plane.serializer);
     Some(serializer.arrive(conversation, position))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn arrive(
-    frame: &subc_protocol::Frame,
-    planes: &crate::Planes,
-) -> Option<ConversationPosition> {
-    let plane = planes.computer.as_ref().ok()?;
-    let (capability, conversation, position) = arrival_candidate(frame, planes)?;
-    let session = plane.linux_session.as_ref()?;
-    if session
-        .arrival_refusal(capability.capability())
-        .await
-        .is_some()
-    {
-        return None;
-    }
-    Some(plane.serializer.arrive(conversation, position))
 }
 
 impl<B, R, T, S, D> ComputerPlane<B, R, T, S, D>
@@ -255,10 +273,7 @@ where
         if valid_request(capability, arguments).is_err() {
             return Ok(Admitted::unserialized());
         }
-        let ticket = ARRIVAL
-            .try_with(|arrival| arrival.borrow_mut().take())
-            .ok()
-            .flatten();
+        let ticket = take_position();
         #[cfg(target_os = "linux")]
         let precheck_in_turn = ticket.is_some();
         // An indexed inventory call still enters its message window, otherwise
@@ -279,9 +294,9 @@ where
             context.identity.computer_order = order.positioned();
             #[cfg(test)]
             self.serializer.entered.lock().unwrap().push(order);
-            // A Linux endpoint can require an off-reader proof even if it
-            // was ready at arrival. Resolve the session in the same order as
-            // target resolution, and before either target queries or consent.
+            // A Linux endpoint can need its proof again even if it was ready
+            // at this call's first check. Resolve the session in the same order
+            // as target resolution, and before either target queries or consent.
             #[cfg(target_os = "linux")]
             if precheck_in_turn {
                 if let Some(reply) = self.platform_precheck(capability, arguments).await {
@@ -481,7 +496,9 @@ where
     }
 }
 
-async fn wait_for_lane<T>(
+/// Wait for `enter`, unless the call is stopped, the module drains or
+/// `deadline` passes first. A call that is already stopped never starts it.
+pub(super) async fn wait_for_lane<T>(
     deadline: tokio::time::Instant,
     enter: impl Future<Output = T>,
     cancel: crate::CancelHandle,

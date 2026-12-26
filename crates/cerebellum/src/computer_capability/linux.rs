@@ -147,8 +147,9 @@ pub(crate) fn plane(
     }))
 }
 
-// Arrival runs on the frame reader. Bound both contention for the latch and
-// all endpoint discovery, so a stalled local service cannot strand that loop.
+// Bound both contention for the latch and all endpoint discovery. A call can
+// hold its conversation's lane during a check, so a stalled local service must
+// not strand the calls behind it.
 const SESSION_READ_LIMIT: Duration = Duration::from_millis(250);
 const DAEMON_PROOF_LIMIT: Duration = Duration::from_secs(5);
 const RESTART_SESSION_REASON: &str = "session_restart_required";
@@ -409,6 +410,12 @@ fn facility_live(present: bool) -> PermissionLiveness {
 pub(super) struct LinuxSession {
     read: Box<SessionReader>,
     epoch: Mutex<PublishedEpoch>,
+    // Held by a call during its first check, so those checks run one at a time.
+    // The limit of a session read also counts the wait for the epoch lock. If
+    // calls that arrive together all queued for that lock, the later ones and
+    // the check a call makes in its turn would run out of time on a healthy but
+    // slow desktop. Only the first check may wait for this lock.
+    first_check: Mutex<()>,
     // Key presses and window restoration must not wait for the discovery lock.
     keyboard_epoch: AtomicU64,
     daemon_proof: Arc<Mutex<Option<u64>>>,
@@ -788,6 +795,7 @@ impl LinuxSession {
                 })
             }),
             epoch: Mutex::new(None),
+            first_check: Mutex::new(()),
             keyboard_epoch: AtomicU64::new(0),
             daemon_proof: Arc::default(),
             x11_proof: session::X11ProofCache::default(),
@@ -848,8 +856,9 @@ impl LinuxSession {
 
         let refusal = LinuxRefusal::NoSupportedSession;
         let deadline = Instant::now() + DAEMON_PROOF_LIMIT;
-        // The frame reader also runs discovery. It must not wait on a lock
-        // held while another call verifies the daemon's executable.
+        // This is not the epoch lock: a call's first check needs only that
+        // one, so it does not wait while another call verifies the daemon's
+        // executable.
         let (mut cache, waited) = match self.daemon_proof.clone().try_lock_owned() {
             Ok(cache) => (cache, false),
             Err(_) => (
@@ -1111,8 +1120,8 @@ impl LinuxSession {
                             locked: reading.desktop.locked,
                         });
                     }
-                    // The frame reader must be able to register arrivals while
-                    // a request is waiting for the package proof worker.
+                    // Other calls must be able to make their first check while
+                    // this one waits for the package proof worker.
                     drop(latch);
                     let proof = self.prove_x11(&reading);
                     let proved = if let Some(end) = wire_parent {
@@ -1126,7 +1135,7 @@ impl LinuxSession {
                         .as_ref()
                         .map(session::LogindSession::identity);
                     let desktop_id = reading.desktop.id;
-                    // Logind may change while the worker is off the reader.
+                    // Logind may change while the worker runs.
                     // Never substitute a different selection for this call.
                     deadline = clipped(Instant::now() + SESSION_READ_LIMIT);
                     (latch, reading) = self.read_epoch(deadline).await?;
@@ -1344,8 +1353,11 @@ impl LinuxSession {
             .map_err(|_| "launch_scope_unavailable")
     }
 
+    /// The first check of a call that holds a position, made before its turn.
+    /// It never starts the X11 proof: proofs run in the calls' order.
     pub(super) async fn arrival_refusal(&self, capability: ComputerCapability) -> Option<Value> {
-        // Registering queue position is not authorization to use the candidate bus.
+        let _one_at_a_time = self.first_check.lock().await;
+        // Keeping a queue position is not authorization to use the candidate bus.
         let candidate = self.discover_x11(false).await;
         let candidate = match candidate {
             Ok(Discovery::PendingXorgProof { locked: true }) => {
@@ -3191,6 +3203,7 @@ mod launch_tests;
 mod tests {
     use super::*;
     use cerebellum_computer::platform::vocabulary::validate_capability_result;
+    use cerebellum_core::journal::{ComputerOrderRecord, ComputerOrdering};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use subc_protocol::{Frame, FrameType};
 
@@ -3486,7 +3499,7 @@ mod tests {
         planes
     }
 
-    async fn assert_xorg_proof_order(ready_at_arrival: bool, proof_succeeds: bool) {
+    async fn assert_xorg_proof_order(ready_at_first_check: bool, proof_succeeds: bool) {
         use std::os::unix::fs::DirBuilderExt;
         use std::task::Poll;
 
@@ -3510,7 +3523,7 @@ mod tests {
             .unwrap();
         let _listener = std::os::unix::net::UnixListener::bind(directory.0.join("X1")).unwrap();
         let server = x11::ProvenX11Server::for_fixture_at(&directory.0, ":1", None).unwrap();
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(ready_at_arrival));
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempts = Arc::new(AtomicUsize::new(0));
         let (release, gate) = tokio::sync::watch::channel(false);
         let mut session = LinuxSession::new(
@@ -3530,7 +3543,14 @@ mod tests {
         session.x11_proof_for_test = Some(X11ProofForTest {
             cached: Box::new({
                 let (ready, server) = (ready.clone(), server.clone());
-                move || ready.load(Ordering::Acquire).then(|| server.clone())
+                let readings = AtomicUsize::new(0);
+                move || {
+                    // Each of the two calls reads the proof once at its first
+                    // check, before either of them checks in its turn.
+                    let first_check = readings.fetch_add(1, Ordering::Relaxed) < 2;
+                    (first_check && ready_at_first_check || ready.load(Ordering::Acquire))
+                        .then(|| server.clone())
+                }
             }),
             finish: Box::new({
                 let (ready, attempts) = (ready.clone(), attempts.clone());
@@ -3563,8 +3583,8 @@ mod tests {
         let second = request(43, "computer.open_app", json!({"target":"fixture"}));
         let _first_cancel = planes.cancellations.register((7, 1, 42));
         let _second_cancel = planes.cancellations.register((7, 1, 43));
-        let a = super::super::computer_arrival(&first, &planes).await;
-        let b = super::super::computer_arrival(&second, &planes).await;
+        let a = super::super::computer_arrival(&first, &planes);
+        let b = super::super::computer_arrival(&second, &planes);
         assert!(
             a.is_some() && b.is_some(),
             "both eligible arrivals take a ticket"
@@ -3574,7 +3594,6 @@ mod tests {
             0,
             "arrival never starts the proof"
         );
-        ready.store(false, Ordering::Release);
         let mut first = Box::pin(REQUEST.scope(
             42,
             super::super::serialized_call(a, crate::handle_route_request(first, &tx, &planes)),
@@ -3594,7 +3613,7 @@ mod tests {
         assert_eq!(
             attempts.load(Ordering::Relaxed),
             0,
-            "the second call cannot start the proof before the first"
+            "the second call's first check cannot start the proof before the first call"
         );
         let earlier = std::future::poll_fn(|cx| Poll::Ready(first.as_mut().poll(cx))).await;
         assert!(earlier.is_pending());
@@ -3653,7 +3672,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xorg_proof_that_goes_cold_after_arrival_refuses_in_order() {
+    async fn xorg_proof_that_goes_cold_after_the_first_check_refuses_in_order() {
         assert_xorg_proof_order(true, false).await;
     }
 
@@ -3748,13 +3767,13 @@ mod tests {
             assert_eq!(
                 queries.load(Ordering::Relaxed),
                 2,
-                "arrival and serve each check, without constructing a dispatch driver"
+                "the first check and the unqueued one, without constructing a dispatch driver"
             );
         }
     }
 
     #[tokio::test]
-    async fn a_stalled_arrival_cannot_wedge_the_frame_reader() {
+    async fn a_session_read_that_never_answers_is_tried_twice_and_holds_up_no_other_tool() {
         let mut session =
             LinuxSession::new(true, Arc::new(BTreeSet::from(["computer.type".into()])));
         let queries = Arc::new(AtomicUsize::new(0));
@@ -3799,6 +3818,370 @@ mod tests {
         // that the desktop session is unsupported.
         assert_eq!(reply["reason"], "backend_unavailable");
         assert_eq!(queries.load(Ordering::Relaxed), 2);
+    }
+
+    /// How long a slow but healthy desktop takes to answer one session read.
+    /// Two such reads fit in the limit of a check, three do not.
+    const SLOW_READ: Duration = Duration::from_millis(100);
+
+    fn admitting(capabilities: &[&str]) -> Arc<BTreeSet<String>> {
+        Arc::new(capabilities.iter().map(|id| id.to_string()).collect())
+    }
+
+    /// A readable Wayland session: `computer.open_app` passes its check and
+    /// `computer.type` is refused.
+    fn wayland_session() -> SessionReading {
+        let mut reading = read_with(
+            SessionKind::Wayland,
+            "fixture",
+            "",
+            PermissionLivenessReport::default(),
+        );
+        reading.desktop.accessibility = None;
+        reading
+    }
+
+    fn type_text(corr: u64) -> Frame {
+        request(
+            corr,
+            "computer.type",
+            json!({"target":"fixture","text":"x"}),
+        )
+    }
+
+    fn open_app(corr: u64) -> Frame {
+        request(corr, "computer.open_app", json!({"target":"fixture"}))
+    }
+
+    /// The same call as `frame`, as call number `index` of one message.
+    fn positioned(frame: Frame, index: u32) -> Frame {
+        let mut body: Value = serde_json::from_slice(&frame.body).unwrap();
+        body["origin"] = json!({
+            "carrier": {"kind": "direct"},
+            "call_key": format!("call-{index}"),
+            "message_position": {"message_id": "message", "index": index},
+        });
+        Frame::build(
+            FrameType::Request,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, true),
+            7,
+            1,
+            frame.header.corr,
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn cancel(corr: u64) -> Frame {
+        Frame::build(
+            FrameType::Cancel,
+            subc_protocol::Flags::new(false, subc_protocol::Priority::Interactive, true),
+            7,
+            1,
+            corr,
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    /// Hand one frame to the reader. The clock of these tests is paused, so any
+    /// wait inside the reader shows as passed time.
+    async fn deliver(frame: Frame, tx: &tokio::sync::mpsc::Sender<Frame>, planes: &crate::Planes) {
+        let before = Instant::now();
+        crate::handle_frame(frame, tx, planes).await.unwrap();
+        assert_eq!(before.elapsed(), Duration::ZERO, "the frame reader waited");
+    }
+
+    async fn next_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> (u64, Value) {
+        let frame = tokio::time::timeout(crate::test_support::HANG_GUARD, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&frame.body).unwrap();
+        assert_eq!(frame.header.ty, FrameType::Response, "{reply}");
+        (frame.header.corr, reply)
+    }
+
+    fn serializer(planes: &crate::Planes) -> &super::super::serialize::Serializer {
+        &planes.computer.as_ref().unwrap().serializer
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_desktop_that_never_answers_delays_no_frame_and_no_stop() {
+        let mut session = LinuxSession::new(true, admitting(&["computer.type"]));
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let read_started = Arc::clone(&reading);
+        session.read = Box::new(move || {
+            read_started.notify_one();
+            Box::pin(std::future::pending())
+        });
+        let mut planes = planes_with(session);
+        let running = Arc::new(tokio::sync::Notify::new());
+        let park = Arc::clone(&running);
+        let first = std::sync::atomic::AtomicBool::new(true);
+        planes.route_test_handler = Some(Arc::new(move || {
+            let park = first
+                .swap(false, Ordering::SeqCst)
+                .then(|| Arc::clone(&park));
+            Box::pin(async move {
+                if let Some(park) = park {
+                    park.notify_one();
+                    std::future::pending::<()>().await;
+                }
+            })
+        }));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+
+        deliver(type_text(41), &tx, &planes).await;
+        running.notified().await;
+        deliver(type_text(42), &tx, &planes).await;
+        reading.notified().await;
+        let checking = Instant::now();
+        // The desktop is stuck in the check of call 42 from here on.
+        deliver(type_text(43), &tx, &planes).await;
+        deliver(type_text(44), &tx, &planes).await;
+        assert!(
+            serializer(&planes).has_positions(4),
+            "each call takes its position when it arrives"
+        );
+        let stopped = planes.cancellations.get((7, 1, 41)).unwrap();
+        assert!(!stopped.is_cancelled());
+        deliver(cancel(41), &tx, &planes).await;
+        assert!(stopped.is_cancelled(), "the stop waited for the desktop");
+
+        let mut refused = Vec::new();
+        while refused.len() < 3 {
+            let (corr, reply) = next_reply(&mut rx).await;
+            if corr == 41 {
+                assert_eq!(reply["outcome"], "cancelled", "{reply}");
+                continue;
+            }
+            assert_eq!(reply["reason"], "backend_unavailable", "{reply}");
+            // First checks run one after the other, and each refused call then
+            // checks once more. Answers therefore come one limit apart.
+            let due = SESSION_READ_LIMIT * (refused.len() as u32 + 2);
+            let after = checking.elapsed();
+            assert!(
+                after >= due && after < due + SESSION_READ_LIMIT / 2,
+                "call {corr} was answered after {after:?}, not {due:?}"
+            );
+            refused.push(corr);
+        }
+        refused.sort_unstable();
+        assert_eq!(refused, [42, 43, 44]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_stopped_before_its_first_check_never_makes_it() {
+        let mut session = LinuxSession::new(true, admitting(&["computer.type"]));
+        let reading = Arc::new(tokio::sync::Notify::new());
+        let read_started = Arc::clone(&reading);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let read_count = Arc::clone(&reads);
+        session.read = Box::new(move || {
+            read_count.fetch_add(1, Ordering::SeqCst);
+            read_started.notify_one();
+            Box::pin(std::future::pending())
+        });
+        let planes = planes_with(session);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        deliver(type_text(42), &tx, &planes).await;
+        reading.notified().await;
+        deliver(type_text(43), &tx, &planes).await;
+        // The paused clock only moves once every task waits, so call 43 waits
+        // for its first check when this returns.
+        tokio::time::sleep(SESSION_READ_LIMIT / 5).await;
+
+        let stopped = Instant::now();
+        deliver(cancel(43), &tx, &planes).await;
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 43, "{reply}");
+        assert_eq!(reply["outcome"], "cancelled", "{reply}");
+        assert!(stopped.elapsed() < SESSION_READ_LIMIT / 5);
+        assert!(
+            serializer(&planes).has_positions(1),
+            "the stopped call kept its position"
+        );
+
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 42, "{reply}");
+        assert_eq!(reply["reason"], "backend_unavailable", "{reply}");
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            2,
+            "only call 42 read the session"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_cannot_run_is_answered_while_an_earlier_one_holds_the_lane() {
+        let mut session = LinuxSession::new(false, admitting(&["computer.type"]));
+        session.read = Box::new(|| Box::pin(std::future::ready(Ok(wayland_session()))));
+        let planes = planes_with(session);
+        let earlier = super::super::computer_arrival(&type_text(41), &planes).unwrap();
+        let (lane, _) = earlier.acquire().await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        deliver(type_text(42), &tx, &planes).await;
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 42, "{reply}");
+        assert_eq!(
+            reply["reason"], "wayland_seat_input_unverifiable",
+            "{reply}"
+        );
+        assert!(serializer(&planes).has_positions(1));
+        assert!(serializer(&planes).entries().is_empty());
+        drop(lane);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_refused_at_its_first_check_gives_up_its_position_before_the_second() {
+        let mut session = LinuxSession::new(false, admitting(&["computer.open_app"]));
+        let second_check = Arc::new(tokio::sync::Notify::new());
+        let answer = Arc::new(tokio::sync::Notify::new());
+        session.read = Box::new({
+            let (second_check, answer) = (second_check.clone(), answer.clone());
+            let reads = AtomicUsize::new(0);
+            move || {
+                let earlier = reads.fetch_add(1, Ordering::SeqCst);
+                let (second_check, answer) = (second_check.clone(), answer.clone());
+                Box::pin(async move {
+                    if earlier == 0 {
+                        return Err(session::NoSupportedSession);
+                    }
+                    if earlier == 1 {
+                        second_check.notify_one();
+                        answer.notified().await;
+                    }
+                    Ok(wayland_session())
+                })
+            }
+        });
+        let planes = planes_with_driver(session, |session| session.driver());
+        let earlier = super::super::computer_arrival(&open_app(41), &planes).unwrap();
+        let (lane, _) = earlier.acquire().await;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        deliver(positioned(open_app(42), 0), &tx, &planes).await;
+        assert!(serializer(&planes).has_positions(2));
+        second_check.notified().await;
+        assert!(
+            serializer(&planes).has_positions(1),
+            "the refused call kept its position during its second check"
+        );
+
+        // The session answers after all, so the call goes on in arrival order.
+        answer.notify_one();
+        // The paused clock only moves once the call waits for the lane.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(serializer(&planes).has_positions(2));
+        assert!(rx.try_recv().is_err());
+        drop(lane);
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 42, "{reply}");
+        assert_eq!(reply["reason"], "route_not_reviewed", "{reply}");
+        assert_eq!(
+            serializer(&planes).entries(),
+            [ComputerOrderRecord {
+                message_index: None,
+                ordering: ComputerOrdering::Arrival,
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_index_behind_a_refused_one_waits_only_its_own_gap() {
+        use crate::call_queue::GAP_LIMIT;
+
+        let mut session =
+            LinuxSession::new(false, admitting(&["computer.open_app", "computer.type"]));
+        session.read = Box::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(SLOW_READ).await;
+                Ok(wayland_session())
+            })
+        });
+        let planes = planes_with_driver(session, |session| session.driver());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        deliver(positioned(type_text(42), 0), &tx, &planes).await;
+        tokio::time::sleep(SLOW_READ / 2).await;
+        let arrived = Instant::now();
+        deliver(positioned(open_app(43), 1), &tx, &planes).await;
+
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 42, "{reply}");
+        assert_eq!(
+            reply["reason"], "wayland_seat_input_unverifiable",
+            "{reply}"
+        );
+        let (corr, reply) = next_reply(&mut rx).await;
+        assert_eq!(corr, 43, "{reply}");
+        assert_eq!(reply["reason"], "route_not_reviewed", "{reply}");
+        // After its gap the call reads the session twice: at the check in its
+        // turn and for the launch. A gap counted from the end of its first
+        // check, 250 ms after its arrival, would end later than this allows.
+        let waited = arrived.elapsed();
+        assert!(
+            waited >= GAP_LIMIT && waited < GAP_LIMIT + SLOW_READ * 3,
+            "{waited:?}"
+        );
+        assert_eq!(
+            serializer(&planes).entries(),
+            [ComputerOrderRecord {
+                message_index: Some(1),
+                ordering: ComputerOrdering::SkippedGap,
+            }]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_that_arrive_together_on_a_slow_desktop_keep_their_order() {
+        let mut session = LinuxSession::new(false, admitting(&["computer.open_app"]));
+        let reads = std::sync::Mutex::new(std::collections::HashMap::<usize, usize>::new());
+        session.read = Box::new(move || {
+            // Both checks of a call are slow. The launch reads the session a
+            // third time. That read answers at once, so only the checks compete
+            // for the session.
+            let earlier = crate::TerminalArbiter::current().map_or(usize::MAX, |call| {
+                let mut reads = reads.lock().unwrap();
+                let count = reads.entry(Arc::as_ptr(&call) as usize).or_default();
+                *count += 1;
+                *count - 1
+            });
+            Box::pin(async move {
+                if earlier < 2 {
+                    tokio::time::sleep(SLOW_READ).await;
+                }
+                Ok(wayland_session())
+            })
+        });
+        let planes = planes_with_driver(session, |session| session.driver());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        for index in 0..5_u32 {
+            deliver(
+                positioned(open_app(42 + u64::from(index)), index),
+                &tx,
+                &planes,
+            )
+            .await;
+        }
+        let mut answered = Vec::new();
+        for _ in 0..5 {
+            let (corr, reply) = next_reply(&mut rx).await;
+            // Past its checks, a launch ends here because this build cannot
+            // identify the app. A failed check says `backend_unavailable`.
+            assert_eq!(reply["reason"], "route_not_reviewed", "{corr}: {reply}");
+            answered.push(corr);
+        }
+        answered.sort_unstable();
+        assert_eq!(answered, [42, 43, 44, 45, 46]);
+        assert_eq!(
+            serializer(&planes).entries(),
+            [0, 1, 2, 3, 4].map(|index| ComputerOrderRecord {
+                message_index: Some(index),
+                ordering: ComputerOrdering::Position,
+            })
+        );
     }
 
     #[tokio::test]

@@ -1130,7 +1130,15 @@ where
             self.finish_reply(capability, reply)
         };
         #[cfg(any(target_os = "linux", windows))]
-        if let Some(reply) = self.unqueued_platform_precheck(capability, arguments).await {
+        if let Some(reply) = self
+            .unqueued_platform_precheck(
+                capability,
+                arguments,
+                &context.cancel,
+                &context.consent.drain,
+            )
+            .await
+        {
             return finish(capability.capability(), reply);
         }
         let settings = self.app_use.settings_for_call();

@@ -21,14 +21,39 @@ where
     S: JournalStorage + Send + 'static,
     D: PlatformDriver + 'static,
 {
+    /// Refuse a call that cannot run before it waits for its turn.
+    ///
+    /// On Linux a call that holds a position is checked here once and again in
+    /// its turn. One this first check refuses gives up its position before it
+    /// is checked a second time: the calls behind it must not wait for that,
+    /// and a session that only failed to answer once may still pass. The call
+    /// then goes on without its position.
     pub(super) async fn unqueued_platform_precheck(
         &self,
         capability: Servable,
         arguments: &Value,
+        cancel: &crate::CancelHandle,
+        drain: &tokio::sync::watch::Receiver<bool>,
     ) -> Option<Value> {
+        #[cfg(windows)]
+        let _ = (cancel, drain);
         #[cfg(target_os = "linux")]
-        if serialize::has_arrival() {
-            return None;
+        if let Some(deadline) = serialize::position_deadline() {
+            let session = self.linux_session.as_ref()?;
+            let checked = serialize::wait_for_lane(
+                deadline,
+                Box::pin(session.arrival_refusal(capability.capability())),
+                cancel.clone(),
+                drain.clone(),
+            )
+            .await;
+            if matches!(checked, Ok(None)) {
+                return None;
+            }
+            drop(serialize::take_position());
+            if let Err(stopped) = checked {
+                return Some(serialize::queued_refusal(capability, arguments, stopped));
+            }
         }
         self.platform_precheck(capability, arguments).await
     }
