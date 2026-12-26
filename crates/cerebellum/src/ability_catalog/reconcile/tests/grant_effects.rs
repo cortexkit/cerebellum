@@ -136,6 +136,13 @@ async fn an_update_asks_again_only_for_a_new_or_changed_acting_operation() {
         let mut operation = calendar_fixture().ability["operations"][0].clone();
         operation["name"] = json!(name);
         operation["acts"] = json!(acts);
+        operation["input"] = json!({
+            "type": "object", "additionalProperties": false, "required": [],
+            "properties": {"description": {"type": "array", "items": {"anyOf": [
+                {"type": "string", "enum": ["first", "second"], "maxLength": 10},
+                {"type": "integer"}
+            ]}}}
+        });
         operation
     }
     fn version(operations: &[Value], number: &str) -> (Published, Value) {
@@ -147,8 +154,23 @@ async fn an_update_asks_again_only_for_a_new_or_changed_acting_operation() {
         publish_fixture(fixture, ROOT, number, "inc", true)
     }
     let (add, list) = (operation("event.add", true), operation("event.list", false));
-    let mut wider = add.clone();
-    wider["summary"] = json!("Adds an event and invites people.");
+    let mut prose = add.clone();
+    prose["title"] = json!("Add an event");
+    prose["summary"] = json!("Adds an event.");
+    prose["input"]["title"] = json!("Event input");
+    prose["input"]["properties"]["description"]["items"]["anyOf"][0]["description"] =
+        json!("Choose a label for this event.");
+    let mut changed_enum = add.clone();
+    changed_enum["input"]["properties"]["description"]["items"]["anyOf"][0]["enum"] =
+        json!(["first", "third"]);
+    let mut changed_limit = add.clone();
+    changed_limit["input"]["properties"]["description"]["items"]["anyOf"][0]["maxLength"] =
+        json!(20);
+    let mut changed_type = add.clone();
+    changed_type["input"]["properties"]["description"]["items"]["anyOf"][1]["type"] =
+        json!("boolean");
+    let mut changed_member = add.clone();
+    changed_member["input"]["properties"]["title"] = json!({"type": "string"});
     let mut now_acts = list.clone();
     now_acts["acts"] = json!(true);
     for (case, updated, kept) in [
@@ -158,9 +180,13 @@ async fn an_update_asks_again_only_for_a_new_or_changed_acting_operation() {
             vec![add.clone(), list.clone(), operation("event.delete", true)],
             false,
         ),
+        ("only wording changed", vec![prose, list.clone()], true),
+        ("a changed enum", vec![changed_enum, list.clone()], false),
+        ("a changed limit", vec![changed_limit, list.clone()], false),
+        ("a changed type", vec![changed_type, list.clone()], false),
         (
-            "a changed acting operation",
-            vec![wider, list.clone()],
+            "a new member named like an annotation",
+            vec![changed_member, list.clone()],
             false,
         ),
         (

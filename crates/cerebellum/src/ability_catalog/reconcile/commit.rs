@@ -66,14 +66,47 @@ pub(super) enum ReplayStop {
 /// only whether the ability may act, so an update is compared with the version
 /// that it replaces: one that adds or changes such an operation needs a new yes.
 /// What an operation answers doesn't widen what it does.
-fn acting_operations(package: &Package) -> Vec<[&serde_json::Value; 4]> {
+fn acting_operations(package: &Package) -> Vec<(&str, serde_json::Value)> {
     package.manifest()["operations"]
         .as_array()
         .expect("validated operations")
         .iter()
         .filter(|operation| operation["acts"] == true)
-        .map(|operation| ["name", "title", "summary", "input"].map(|member| &operation[member]))
+        .map(|operation| {
+            let mut input = operation["input"].clone();
+            strip_schema_prose(&mut input);
+            (operation["name"].as_str().expect("validated name"), input)
+        })
         .collect()
+}
+
+fn strip_schema_prose(schema: &mut serde_json::Value) {
+    let Some(node) = schema.as_object_mut() else {
+        return;
+    };
+    for key in ["title", "description", "examples", "$comment"] {
+        node.remove(key);
+    }
+    // Property names and literal values aren't schema keywords.
+    if let Some(properties) = node
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for property in properties.values_mut() {
+            strip_schema_prose(property);
+        }
+    }
+    if let Some(items) = node.get_mut("items") {
+        strip_schema_prose(items);
+    }
+    if let Some(branches) = node
+        .get_mut("anyOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for branch in branches {
+            strip_schema_prose(branch);
+        }
+    }
 }
 
 impl Reconciler {
