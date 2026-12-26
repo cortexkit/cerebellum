@@ -291,7 +291,15 @@ impl ConversationPosition {
             let mut state = message.state.lock().unwrap_or_else(|e| e.into_inner());
             let index = self.index.expect("positioned ticket");
             state.pending.remove(&index);
-            state.entered = Some(index);
+            // An index that skipped its gap can reach the lane before a lower
+            // one that arrived while it waited there. The lower call then runs
+            // in arrival order. Recording it as the last entry would make the
+            // next index wait for a predecessor that has already run.
+            if state.entered.is_some_and(|entered| entered > index) {
+                ordering = ComputerOrdering::Arrival;
+            } else {
+                state.entered = Some(index);
+            }
             state.last_used = Instant::now();
             message.changed.notify_waiters();
         }
@@ -402,5 +410,42 @@ mod tests {
         })
         .await
         .expect("idle message ids are forgotten after retention");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lower_index_that_enters_late_does_not_make_the_next_one_wait() {
+        let queue = ConversationQueue::default();
+        let arrive = |index| {
+            queue.arrive(
+                "one".into(),
+                Some(subc_protocol::tool_call::MessagePosition::new(
+                    "message".to_string(),
+                    index,
+                )),
+            )
+        };
+        let (holder, _) = queue.arrive("one".into(), None).acquire().await;
+
+        // Index 1 gives up on its missing predecessor and takes a place behind
+        // the holder. Only then does index 0 arrive, behind both of them.
+        let one = tokio::spawn(arrive(1).acquire());
+        tokio::time::sleep(GAP_LIMIT + Duration::from_millis(1)).await;
+        assert!(queue.has_users(2), "index 1 has its place in the lane");
+        let zero = tokio::spawn(arrive(0).acquire());
+        assert!(queue.has_users(3), "index 0 has its place in the lane");
+
+        drop(holder);
+        let (lane, order) = one.await.unwrap();
+        assert_eq!(order.ordering, ComputerOrdering::SkippedGap);
+        drop(lane);
+        let (lane, order) = zero.await.unwrap();
+        assert_eq!(order.message_index, Some(0));
+        assert_eq!(order.ordering, ComputerOrdering::Arrival);
+        drop(lane);
+
+        let before = Instant::now();
+        let (_lane, order) = arrive(2).acquire().await;
+        assert_eq!(order.ordering, ComputerOrdering::Position);
+        assert_eq!(before.elapsed(), Duration::ZERO, "index 2 waited for a gap");
     }
 }
