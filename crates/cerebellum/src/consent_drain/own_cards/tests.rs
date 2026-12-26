@@ -517,3 +517,45 @@ fn the_recorded_answer_reads_the_same_on_our_own_route() {
     card.lifecycle.agent_id = Some("agent-bea".into());
     assert!(!crate::cingulate_client::desk::same_agent(&record, &card));
 }
+
+/// A program is suspended on the card. Whoever started it hears at once that the
+/// call has its answer, without asking for it.
+#[tokio::test(start_paused = true)]
+async fn a_program_hears_at_once_that_its_call_has_an_answer() {
+    use crate::event_publish::tests::Fake;
+    let computer = Computer::new(true);
+    let (planes, saves) = started_with(&computer, &["el_1"]);
+    let bus = Arc::new(Fake::default());
+    planes.calls.events.connect(Arc::new(bus.clone()));
+    let (owner, call) = ("reserved:broca", "call:program");
+    let scope = crate::journal::call_records::ScopeIdentity {
+        owner: owner.into(),
+        reference: "scope".into(),
+        scope_epoch: 1,
+    };
+    planes
+        .calls
+        .begin_scoped(owner, call, "conversation", Some(scope), WALL);
+    planes
+        .calls
+        .hold_consent(owner, call, "el_1", WALL)
+        .unwrap();
+    let _reader = reader(&planes);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(bus.writes.lock().unwrap().is_empty());
+
+    computer.answer("el_1", "allow_always");
+    planes.consent_drain.look();
+    tokio::time::timeout(Duration::from_secs(5), bus.wrote.notified())
+        .await
+        .expect("a notice for the program");
+    assert_eq!(saves.saved(), ["el_1"]);
+    let writes = bus.writes.lock().unwrap().clone();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].kind.subject("box_example").unwrap(),
+        "ck.box_example.event.cerebellum.late_result_ready.v1.broca"
+    );
+    // The program goes on with its call, so its use isn't written off.
+    assert!(computer.approvals.record("el_1")["execution"].is_null());
+}
