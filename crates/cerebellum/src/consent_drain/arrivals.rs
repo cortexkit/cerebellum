@@ -1,11 +1,14 @@
-//! What tells the module's reader to look, apart from the calls: the daemon's
-//! catalog changed, as it does when Approvals comes back or was updated.
+//! What tells the module's reader to look, apart from the calls: Approvals says
+//! that a card was settled ([`card_settled`]), or the daemon's catalog changed, as
+//! it does when Approvals comes back or was updated.
 //!
-//! The daemon says so by itself, so nobody asks at intervals. Only a lost
-//! connection is opened again after a pause.
+//! Both come by themselves, so nobody asks at intervals. Only a lost connection is
+//! opened again after a pause.
 
 use std::future::Future;
 use std::time::Duration;
+
+pub(crate) mod card_settled;
 
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LAST_PAUSE: Duration = Duration::from_secs(30);

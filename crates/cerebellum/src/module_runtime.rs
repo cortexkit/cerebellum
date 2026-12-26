@@ -221,6 +221,15 @@ pub(super) async fn run(
             ]
         });
         #[cfg(not(test))]
+        let _settled_cards = bus.as_ref().map(|bus| {
+            use crate::consent_drain::arrivals::{card_settled::settled_cards, Task};
+            Task::spawn(settled_cards(
+                bus.clone(),
+                config.module_id.clone(),
+                planes.clone(),
+            ))
+        });
+        #[cfg(not(test))]
         let connection_control = ConnectionControl {
             shared_bus: bus.as_deref(),
             ..connection_control

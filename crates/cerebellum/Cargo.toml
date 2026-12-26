@@ -89,6 +89,9 @@ zeroize = "=1.9.1"
 cortexkit-role-tool-provider = "=0.15.39"
 cortexkit-role-tool-display = "=0.1.18"
 getrandom = "=0.2.17"
+# Reads a raw bus subscription, which is a stream. Already in the graph through
+# async-nats.
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 tokio = { workspace = true }
 
 # SIGTERM runs the same bounded teardown EOF does and then re-raises itself.
@@ -100,7 +103,6 @@ signal-hook = { workspace = true }
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 cerebellum-macos = { path = "../cerebellum-macos" }
 avatar = { package = "cortexkit-avatar", version = "=0.4.0" }
 resvg = "0.46"
