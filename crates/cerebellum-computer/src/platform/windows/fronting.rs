@@ -5,6 +5,7 @@ use super::identity::packaged::PackageCheckError;
 use super::identity::{
     frame_proof, frame_target_pid_for_route, reprove_package, FrameProof, IDENTITY_BOUND,
 };
+use super::person_input::{post_own, process_input_tag};
 use super::picture::common_keys;
 use super::*;
 use cerebellum_windows::{
@@ -50,6 +51,26 @@ pub fn background_restore_admitted(
     elevation: WindowsElevation,
 ) -> bool {
     common_keys(inputs, elevation) && inputs.windows_fronting_review_revision.is_some()
+}
+
+/// Ask Windows to bring a window of this module's own browser forward for the
+/// person, who has just agreed to it. The caller reads whether it came.
+///
+/// Windows allows that only to the program with the last input, and the person's
+/// click went to Alfonso. So the release of a key that no keyboard has goes
+/// first, as it does before an action in another app. While such an action is
+/// running, only the plain request is made, so that the action stays undisturbed.
+pub fn request_foreground_for_person(window: u32) {
+    let lane = take_foreground_lane();
+    if lane.is_some() {
+        post_own(|| {
+            cerebellum_windows::post_tagged_input([(
+                process_input_tag() as usize,
+                observer::MARKER,
+            )])
+        });
+    }
+    set_foreground_window(window);
 }
 
 // Background cleanup cannot race another Windows foreground write in this process.

@@ -52,9 +52,9 @@ impl LiveProcess {
             return Err(NavigationDriveError::StateUnavailable.into());
         }
 
-        // This is the same one-shot request used by desktop control. A success
-        // return is not proof: Windows may process activation asynchronously.
-        let _ = cerebellum_windows::set_foreground_window(window.number);
+        cerebellum_computer::platform::windows::fronting::request_foreground_for_person(
+            window.number,
+        );
         let settle = deadline.min(Instant::now() + FOREGROUND_SETTLE);
         loop {
             if window.is_foreground_of(&self.process) {
