@@ -32,6 +32,7 @@ fn app() -> GrantNeed {
 }
 
 fn plain_planes(consent: &tests::ScriptedConsent) -> Planes {
+    consent.script.advertise_answer_uptime();
     attach_consent(isolated_test_planes(&Arc::new(HealthState::new())), consent)
 }
 
@@ -151,9 +152,7 @@ fn lasting_allow(planes: &Planes) -> Value {
         .iter()
         .find(|id| *id != "allow_once")
         .unwrap_or_else(|| panic!("a lasting choice among {:?}", card.grant_ids));
-    let mut record = answered(CARD, choice);
-    record["answered_at_ms"] = json!(wall_clock_ms());
-    record
+    answered_accepted(planes, CARD, choice)
 }
 
 fn only_entry(entries: &Value) -> &Value {

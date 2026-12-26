@@ -533,7 +533,10 @@ impl Session {
             let card = self.service.card(1, 1).await;
             assert!(self.service.answer(
                 card.header.corr,
-                ScriptedAnswer::Answered(json!({"decision":"allow_running_app"}))
+                ScriptedAnswer::Answered(json!({
+                    "decision": "allow_running_app",
+                    "answered_uptime_ms": self.uptime.now_ms(),
+                }))
             ));
             let body: Value = serde_json::from_slice(&card.body).unwrap();
             body["params"].clone()
@@ -892,6 +895,36 @@ fn the_stores_of_the_module_run_on_the_modules_own_clock() {
     ] {
         let clock = store.website_clock().unwrap();
         assert_eq!(Arc::as_ptr(&clock).cast::<()>(), own);
+    }
+}
+
+/// The wall clock can be set, so it doesn't say when the 30 minutes began. A yes
+/// for good has no such end and needs no time.
+#[tokio::test]
+async fn an_answer_without_its_elapsed_time_gives_no_thirty_minutes() {
+    for (app, choice, kept) in [
+        (EDITOR, ALLOW_30M, false),
+        (EDITOR, COMPUTER_30M, false),
+        (EDITOR, ALLOW_ALWAYS, true),
+    ] {
+        let clocks = Clocks::new();
+        let need = need(app);
+        let cancel = CancelHandle::pending();
+        let answer = async {
+            let card = clocks.service.card(1, 1).await;
+            let answer = ScriptedAnswer::Answered(json!({
+                "decision": choice,
+                "answered_at_ms": clocks.wall.now_ms(),
+                "answered_uptime_ms": null,
+            }));
+            assert!(clocks.service.answer(card.header.corr, answer));
+        };
+        let (used, ()) = tokio::join!(
+            clocks.grants.require(&need, &clocks.consent, &cancel),
+            answer
+        );
+        assert_eq!(used.is_ok(), kept, "{choice}");
+        assert_eq!(clocks.rows().len(), usize::from(kept), "{choice}");
     }
 }
 

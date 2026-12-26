@@ -203,7 +203,7 @@ impl Window {
                     granted_at_ms,
                     expires_at_ms,
                 },
-                left_ms: answer_time::thirty_minutes_left(uptime_ms, at.now_ms)?,
+                left_ms: answer_time::thirty_minutes_left(uptime_ms)?,
             })
         })
     }

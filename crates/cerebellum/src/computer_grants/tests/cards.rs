@@ -91,7 +91,10 @@ pub(super) async fn approve_settings_fixture_card(
         let card = service.card(1, 1).await;
         assert!(service.answer(
             card.header.corr,
-            ScriptedAnswer::Answered(json!({"decision":choice}))
+            ScriptedAnswer::Answered(json!({
+                "decision": choice,
+                "answered_uptime_ms": grants.agent_grants().accepted_uptime_ms(),
+            }))
         ));
         let body: Value = serde_json::from_slice(&card.body).unwrap();
         body["params"].clone()

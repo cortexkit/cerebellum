@@ -253,7 +253,9 @@ async fn a_timed_approval_that_ended_after_measuring_sends_nothing() {
             1,
             ScopeKind::Head,
         )));
-        let clock = cerebellum_core::clock::FakeClock::new();
+        // The answer is given at 1 ms, where the grants' own clock stands.
+        let mut clock = cerebellum_core::clock::FakeClock::new();
+        clock.advance(std::time::Duration::from_millis(1));
         let arguments = click(&image_id);
         let reply = crate::CALL_TERMINAL
             .scope(

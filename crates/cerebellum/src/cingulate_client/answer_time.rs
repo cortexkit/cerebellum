@@ -8,6 +8,11 @@
 //! answer's time here while they apply the answer, and the grant writers take
 //! their window from it.
 //!
+//! The wall clock can be set, also between the answer and its use, so it can't say
+//! how long ago an answer was given. Only the elapsed reading that Approvals took
+//! with the answer can. An answer without one grants nothing for 30 minutes, and
+//! the person is asked again, as for a website.
+//!
 //! The same time says whether a permission that was removed may come back: an
 //! answer from before the removal must not write it again.
 
@@ -160,13 +165,18 @@ pub(crate) fn answered_before(started: Moment, now: Moment) -> bool {
 ///
 /// Without an answer's time in effect the answer is being applied as it is
 /// given, so the window starts now. Otherwise it starts at the answer, never
-/// later than now (a clock that runs ahead must not lengthen the window).
+/// later than now (a clock that runs ahead must not lengthen the window). An
+/// answer without an elapsed reading gets no window.
 pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
-    let start = match APPLYING.with(Cell::get).map(|applying| applying.time) {
+    let start = match APPLYING.with(Cell::get) {
         None => now_ms,
-        Some(AnswerTime::Answered(at)) => at.min(now_ms),
-        Some(AnswerTime::RaisedNoEarlierThan(at)) => at.min(now_ms),
-        Some(AnswerTime::Unknown) => return None,
+        Some(Applying {
+            uptime_ms: None, ..
+        }) => return None,
+        Some(applying) => match applying.time {
+            AnswerTime::Answered(at) | AnswerTime::RaisedNoEarlierThan(at) => at.min(now_ms),
+            AnswerTime::Unknown => return None,
+        },
     };
     let end = start.saturating_add(THIRTY_MINUTES_MS);
     (end > now_ms).then_some((start, end))
@@ -174,21 +184,17 @@ pub(crate) fn thirty_minute_window(now_ms: u64) -> Option<(u64, u64)> {
 
 /// How many milliseconds are left of a 30-minute approval that is kept in memory
 /// and measured on the elapsed clock, which reads `uptime_ms` now. `None` when
-/// they have passed.
+/// they have passed, or when the answer has no elapsed reading that can place it.
 ///
-/// The elapsed reading of the answer decides if there is one, so that setting the
-/// wall clock can't lengthen the approval. An answer without one is placed by
-/// its wall time, as for a grant with a wall expiry.
-pub(crate) fn thirty_minutes_left(uptime_ms: u64, now_ms: u64) -> Option<u64> {
-    let answered = APPLYING
-        .with(Cell::get)
-        .and_then(|applying| applying.placed_at(uptime_ms));
-    match answered {
-        Some(answered) => THIRTY_MINUTES_MS
-            .checked_sub(uptime_ms - answered)
-            .filter(|left| *left > 0),
-        None => thirty_minute_window(now_ms).map(|(_, end)| end - now_ms),
-    }
+/// Without an answer's time in effect the answer is being applied as it is given,
+/// so all of them are left.
+pub(crate) fn thirty_minutes_left(uptime_ms: u64) -> Option<u64> {
+    let Some(answer) = APPLYING.with(Cell::get) else {
+        return Some(THIRTY_MINUTES_MS);
+    };
+    THIRTY_MINUTES_MS
+        .checked_sub(uptime_ms - answer.placed_at(uptime_ms)?)
+        .filter(|left| *left > 0)
 }
 
 #[cfg(test)]
@@ -203,29 +209,37 @@ mod tests {
             Some((now, now + THIRTY_MINUTES_MS))
         );
         let twenty_minutes_ago = now - 20 * 60 * 1000;
-        applying(AnswerTime::Answered(twenty_minutes_ago), None, || {
+        applying(AnswerTime::Answered(twenty_minutes_ago), Some(1), || {
             assert_eq!(
                 thirty_minute_window(now),
                 Some((twenty_minutes_ago, now + 10 * 60 * 1000))
             );
         });
-        applying(AnswerTime::Answered(now - THIRTY_MINUTES_MS), None, || {
+        // The wall time alone doesn't say how long ago the person answered.
+        applying(AnswerTime::Answered(twenty_minutes_ago), None, || {
             assert_eq!(thirty_minute_window(now), None);
         });
         applying(
-            AnswerTime::RaisedNoEarlierThan(now - 31 * 60 * 1000),
-            None,
+            AnswerTime::Answered(now - THIRTY_MINUTES_MS),
+            Some(1),
             || {
                 assert_eq!(thirty_minute_window(now), None);
             },
         );
-        applying(AnswerTime::Answered(now + 60_000), None, || {
+        applying(
+            AnswerTime::RaisedNoEarlierThan(now - 31 * 60 * 1000),
+            Some(1),
+            || {
+                assert_eq!(thirty_minute_window(now), None);
+            },
+        );
+        applying(AnswerTime::Answered(now + 60_000), Some(1), || {
             assert_eq!(
                 thirty_minute_window(now),
                 Some((now, now + THIRTY_MINUTES_MS))
             );
         });
-        applying(AnswerTime::Unknown, None, || {
+        applying(AnswerTime::Unknown, Some(1), || {
             assert_eq!(thirty_minute_window(now), None);
         });
         assert_eq!(
@@ -235,12 +249,12 @@ mod tests {
     }
 
     #[test]
-    fn the_elapsed_reading_of_an_answer_decides_over_its_wall_time() {
+    fn only_the_elapsed_reading_of_an_answer_says_how_much_is_left() {
         const MINUTE: u64 = 60 * 1000;
         let (uptime, wall) = (100 * MINUTE, 1000 * MINUTE);
         let left = |answer: Option<(AnswerTime, Option<u64>)>| match answer {
-            None => thirty_minutes_left(uptime, wall),
-            Some((time, at)) => applying(time, at, || thirty_minutes_left(uptime, wall)),
+            None => thirty_minutes_left(uptime),
+            Some((time, at)) => applying(time, at, || thirty_minutes_left(uptime)),
         };
         let on_time = AnswerTime::Answered(wall);
         assert_eq!(left(None), Some(30 * MINUTE));
@@ -253,10 +267,11 @@ mod tests {
             left(Some((AnswerTime::Unknown, Some(uptime)))),
             Some(30 * MINUTE)
         );
-        // A reading from after now, or none, can't place the answer.
+        // A reading from after now, or none, can't place the answer, whatever its
+        // wall time says.
         for reading in [None, Some(0), Some(uptime + 1)] {
             let answered = AnswerTime::Answered(wall - 20 * MINUTE);
-            assert_eq!(left(Some((answered, reading))), Some(10 * MINUTE));
+            assert_eq!(left(Some((answered, reading))), None);
         }
     }
 }

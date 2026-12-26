@@ -149,10 +149,8 @@ impl Lease {
     /// minutes have passed, or without a clock to measure them.
     fn for_answer(grants: &crate::agent_grants::AgentGrants) -> Option<Self> {
         let from = grants.elapsed_now()?;
-        let left = crate::cingulate_client::answer_time::thirty_minutes_left(
-            from.as_nanos() / 1_000_000,
-            grants.now_ms(),
-        )?;
+        let left =
+            crate::cingulate_client::answer_time::thirty_minutes_left(from.as_nanos() / 1_000_000)?;
         Some(Self {
             from,
             until: from.saturating_add(Duration::from_millis(left)),

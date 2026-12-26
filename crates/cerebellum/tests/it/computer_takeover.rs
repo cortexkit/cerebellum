@@ -1226,6 +1226,26 @@ mod timed {
         consent
     }
 
+    /// The 30 minutes run from the answer, whose time the fixture reads from the
+    /// computer's clock, so these calls run on that clock, too.
+    async fn serve_with(
+        rig: &Rig,
+        capability: &str,
+        arguments: Value,
+        consent: ConsentContext,
+        cancel: cerebellum::CancelHandle,
+    ) -> Value {
+        serve_with_clock(
+            rig,
+            capability,
+            arguments,
+            consent,
+            cancel,
+            &SystemClock::new(),
+        )
+        .await
+    }
+
     async fn fixture() -> (Rig, ScriptedCarrier) {
         let rig = rig();
         grant_app(&rig.management).await;

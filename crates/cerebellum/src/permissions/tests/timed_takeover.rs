@@ -18,6 +18,15 @@ use crate::computer_grants::tests::{
     context, CardService, TestCarrier,
 };
 
+/// A yes that this computer accepts now, on the clock that measures the 30 minutes.
+fn allow_once_now(planes: &Planes) -> ScriptedAnswer {
+    ScriptedAnswer::Answered(json!({
+        "decision": "allow_once",
+        "answered_uptime_ms":
+            planes.lease_clock.suspend_inclusive_now().as_nanos() / 1_000_000,
+    }))
+}
+
 #[tokio::test]
 async fn permissions_page_lists_and_withdraws_timed_takeover_without_a_stored_row() {
     let (planes, store, _, _) = fixture(vec![]);
@@ -228,10 +237,7 @@ async fn withdrawing_timed_takeover_does_not_withdraw_another_apps_card() {
         let card = service.card(1, 1).await;
         let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;
         assert_eq!(reply, json!({"outcome":"revoked"}));
-        assert!(service.answer(
-            card.header.corr,
-            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
-        ));
+        assert!(service.answer(card.header.corr, allow_once_now(&planes)));
     };
     let (result, ()) = tokio::join!(
         grants.require_takeover_dispatch_for_process(
@@ -274,10 +280,7 @@ async fn exact_timed_takeover_revoke_cancels_the_first_pending_card() {
         let id = subject[1].as_str().unwrap();
         assert!(timed_takeover_rows(&planes, None).is_empty());
         let reply = operator_revoke_response(&planes, id).await;
-        assert!(service.answer(
-            card.header.corr,
-            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
-        ));
+        assert!(service.answer(card.header.corr, allow_once_now(&planes)));
         reply
     };
     let (result, reply) = tokio::join!(
@@ -320,10 +323,7 @@ async fn withdrawing_timed_takeover_prevents_a_pending_answer_from_restoring_it(
         let card = service.card(1, 1).await;
         let (_, reply) = call(&planes, aggregator(), REVOKE, json!({"id":id})).await;
         assert_eq!(reply, json!({"outcome":"revoked"}));
-        assert!(service.answer(
-            card.header.corr,
-            ScriptedAnswer::Answered(json!({"decision":"allow_once"}))
-        ));
+        assert!(service.answer(card.header.corr, allow_once_now(&planes)));
     };
     let (result, ()) = tokio::join!(
         grants.require_takeover_dispatch_for_process(
