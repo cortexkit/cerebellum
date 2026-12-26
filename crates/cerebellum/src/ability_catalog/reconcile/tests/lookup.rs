@@ -82,7 +82,7 @@ async fn list_and_unknown_show_only_committed_root_metadata_without_copy_reads()
     let home = Home::new();
     let install = home.load();
     install.set_host_reviewed(false);
-    let planes = planes(&home, &install);
+    let planes = linux_list_planes(&home, &install);
     let before = list(&planes).await;
     let before_unknown = unknown(&planes, "@acme/ability-unknown").await;
     assert!(names(&before).contains(&"@cortexkit/ability-calendar"));

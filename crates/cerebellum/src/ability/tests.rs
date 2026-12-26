@@ -417,12 +417,8 @@ fn declared_manifest_capabilities_pass_pinned_hello_and_placement_grammar() {
             "cap-mail-read/v1",
         ]
     } else if cfg!(target_os = "windows") {
-        &[
-            "cap-calendar-read/v1",
-            "cap-reminders-read/v1",
-            "cap-contacts-read/v1",
-            "cap-mail-read/v1",
-        ]
+        // The Outlook reader isn't connected.
+        &[]
     } else {
         &[
             "cap-calendar-read/v1",

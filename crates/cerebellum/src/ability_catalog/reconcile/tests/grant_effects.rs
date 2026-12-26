@@ -504,7 +504,10 @@ async fn live_applied_write_failure_blocks_catalog_use_and_list_until_detached_r
     seed(&install, row(&install, "agent").0);
     let mut planes = crate::isolated_test_planes(&Arc::new(crate::HealthState::new()));
     planes.catalog = Some(home.consumer(&install));
-    Arc::get_mut(&mut planes.management).unwrap().ability_grants = Some(install.grants.clone());
+    let management = Arc::get_mut(&mut planes.management).unwrap();
+    management.ability_grants = Some(install.grants.clone());
+    // Windows offers no built-in ability to ask for.
+    management.abilities.pretend(Platform::Linux);
 
     let cingulate = ScriptedCingulate::new().accept_execution_reports();
     cingulate.report_features(Some(CingulateFeatures {
