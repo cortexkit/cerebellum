@@ -394,6 +394,9 @@ pub struct AnswersPage {
     /// id, expired state and settlement time. This tombstone clears the local
     /// pending card as an answer lost; it contains no evidence of a choice.
     pub records: Vec<Record>,
+    /// Rows that cannot be interpreted by this reader. The cursor is still
+    /// usable for paging, but must not be acknowledged past any of these rows.
+    pub unread: usize,
     pub cursor: i64,
     /// Present on a partial page: pass it as the next `since`.
     pub continuation: Option<i64>,
@@ -401,13 +404,16 @@ pub struct AnswersPage {
 
 impl AnswersPage {
     pub fn parse(value: &Value) -> Option<Self> {
-        let records = value
-            .get("records")?
-            .as_array()?
+        let rows = value.get("records")?.as_array()?;
+        let records: Vec<_> = rows
             .iter()
             .filter_map(|row| Record::parse(row.clone()))
+            .filter(|record| {
+                !record.elicitation_id.is_empty() && !matches!(record.state, CardState::Other(_))
+            })
             .collect();
         Some(Self {
+            unread: rows.len() - records.len(),
             records,
             cursor: value.get("cursor")?.as_i64()?,
             continuation: value.get("continuation").and_then(Value::as_i64),

@@ -851,6 +851,8 @@ pub struct DrainReport {
     pub ignored: Vec<String>,
     /// Cards that could not be withdrawn, applied or saved in this pass.
     pub failed: Vec<String>,
+    /// Rows this reader could not interpret.
+    pub unread: usize,
     /// The cursor acknowledged, when the pass got that far.
     pub acked: Option<i64>,
 }
@@ -889,6 +891,7 @@ pub struct ConsentDesk {
     /// the consent service arrives. A timed website answer is bounded by that
     /// arrival; without it the answer cannot grant a temporary permission.
     receipt_clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
+    unread_answers: std::sync::atomic::AtomicU64,
 }
 
 struct RegistryUnavailable {
@@ -959,6 +962,7 @@ impl ConsentDesk {
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
+            unread_answers: Default::default(),
         }
     }
 
@@ -989,6 +993,7 @@ impl ConsentDesk {
             changed: tokio::sync::Notify::new(),
             clock: Arc::new(crate::wall_clock_ms),
             receipt_clock: None,
+            unread_answers: Default::default(),
         }
     }
 
@@ -1025,6 +1030,11 @@ impl ConsentDesk {
             RegistryReadError::Newer(_) => REGISTRY_NEWER,
             RegistryReadError::Unreadable(_) => REGISTRY_UNREADABLE,
         })
+    }
+
+    pub(crate) fn unread_answer_count(&self) -> u64 {
+        self.unread_answers
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Serialize card creation and custody preparation with inbound answer
@@ -2484,10 +2494,12 @@ impl DeskSession<'_> {
                     .into_iter()
                     .map(|record| record.received_at(received, features))
                     .collect();
-                if raw["records"]
-                    .as_array()
-                    .is_none_or(|rows| rows.len() != page.records.len())
-                {
+                if page.unread > 0 {
+                    report.unread += page.unread;
+                    self.desk
+                        .unread_answers
+                        .fetch_add(page.unread as u64, std::sync::atomic::Ordering::Relaxed);
+                    can_ack = false;
                     website_walk.discontinuity();
                 }
                 match page.continuation {

@@ -1350,6 +1350,48 @@ async fn a_failed_answer_in_the_middle_leaves_the_cursor_but_not_the_later_answe
     assert_eq!(report.acked, Some(3));
 }
 
+#[tokio::test]
+async fn unread_answers_are_counted_without_acknowledging_past_them() {
+    let cingulate = ScriptedCingulate::new();
+    cingulate.then(wire::CONSENT_REQUEST, created());
+    let desk = ConsentDesk::new(Arc::new(cingulate.clone()));
+    let (live, _) = live_call("sc_head_alf");
+    let mut session = desk.session(&live).await.unwrap();
+    session
+        .raise_fixture(vector_card(CardKind::AppControl), "app")
+        .await
+        .unwrap();
+    cingulate.then(wire::CONSENT_ANSWERS, Reply::Result(json!({
+        "records": [{"elicitation_id":"el_future", "state":"a_future_state"}, {"state":"answered"}, answered()],
+        "cursor": 3
+    })));
+    let report = session
+        .drain_answers(&mut |_, _, _| Ok(Apply::Applied))
+        .await
+        .unwrap();
+    assert_eq!(report.applied, ["el_1"]);
+    assert_eq!(report.acked, None);
+    assert_eq!(desk.unread_answer_count(), 2);
+    assert_eq!(report.unread, 2);
+    assert!(!cingulate
+        .calls()
+        .iter()
+        .any(|(method, _)| method == wire::CONSENT_ACK));
+
+    cingulate
+        .then(wire::CONSENT_ANSWERS, Reply::Result(json!({
+            "records": [{"elicitation_id":"el_future", "state":"expired", "settled_at": 10}, answered()],
+            "cursor": 3
+        })))
+        .then(wire::CONSENT_ACK, Reply::Result(json!({})));
+    let report = session
+        .drain_answers(&mut |_, _, _| panic!("effect already applied"))
+        .await
+        .unwrap();
+    assert_eq!(report.acked, Some(3));
+    assert_eq!(report.unread, 0);
+}
+
 /// An answer in the feed to a card this desk did not raise on this session
 /// is never applied, whatever it chose: only cards cerebellum raised mint
 /// grants.
