@@ -611,16 +611,17 @@ async fn the_same_row_from_two_groups_is_confirmed_with_the_removal_for_the_revi
 }
 
 /// Neither the permission nor a wish nor a removal is here, for example because the file was
-/// lost, so this program can never write the removal. Approvals then says that no removal went
-/// to the other computers.
+/// lost, so this program can't write the removal. The confirmation then names none, and no
+/// error either: an error would keep Approvals from ever asking again, also after the computer
+/// has joined the group.
 #[tokio::test]
-async fn a_removal_that_can_never_be_written_is_confirmed_with_that_reason() {
+async fn a_removal_that_cant_be_written_is_confirmed_without_one() {
     let desk = Desk::ready().await;
     moves_to(&desk, &Value::Null).await;
     let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
     assert_eq!(reply["outcome"], "not_found");
     assert_eq!(reply.get("fleet_revoke"), None);
-    assert_eq!(reply["fleet_error"], json!({"code": "no_removal_record"}));
+    assert_eq!(reply.get("fleet_error"), None);
     assert_eq!(saved(&desk).get("wished_removals"), None);
 }
 
@@ -739,7 +740,7 @@ async fn only_a_checked_removal_on_all_computers_is_named() {
     let reply = confirmed(&page(&desk, true), &row_id(1, 0), everywhere()).await;
     assert_eq!(reply["outcome"], "not_found");
     assert_eq!(reply.get("fleet_revoke"), None);
-    assert_eq!(reply["fleet_error"], json!({"code": "no_removal_record"}));
+    assert_eq!(reply.get("fleet_error"), None);
 }
 
 /// There is no room for another removal. If an earlier one has told the other computers, the

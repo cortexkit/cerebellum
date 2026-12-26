@@ -179,7 +179,7 @@ fn decodes_contract_revoke_bytes_with_or_without_informational_time() {
             grant_id: revoke.grant_id,
             outcome: permissions::RevokeOutcome::Revoked,
             applied_at_ms: 1_500_200,
-            for_the_others: None,
+            fleet_revoke: None,
     };
         if id == "grt_02" {
             assert_eq!(revoke.requested_at_ms, 1_500_000);
@@ -214,10 +214,10 @@ fn a_removal_on_all_computers_confirms_the_record_that_was_made_for_it() {
         grant_id: "fleet:1:0".into(),
         outcome: permissions::RevokeOutcome::Revoked,
         applied_at_ms: 1_500_200,
-        for_the_others: Some(ForTheOthers::FleetRevoke(RemovalRecord {
+        fleet_revoke: Some(RemovalRecord {
             id: "1".repeat(32),
             digest: "2".repeat(64),
-        })),
+        }),
     };
     let mut expected = json!({
         "revoke_id": "rvk_7", "grant_id": "fleet:1:0", "outcome": "revoked",
@@ -227,11 +227,10 @@ fn a_removal_on_all_computers_confirms_the_record_that_was_made_for_it() {
     assert_eq!(serde_json::to_value(&confirmation).unwrap(), expected);
 
     let without = Confirmation {
-        for_the_others: Some(NO_REMOVAL_RECORD),
+        fleet_revoke: None,
         ..confirmation
     };
     expected.as_object_mut().unwrap().remove("fleet_revoke");
-    expected["fleet_error"] = json!({"code": "no_removal_record"});
     assert_eq!(serde_json::to_value(without).unwrap(), expected);
 }
 
@@ -478,7 +477,7 @@ fn check_required_confirmation_has_the_contract_sample_shape() {
         grant_id: "plxr_deny".into(),
         outcome: permissions::RevokeOutcome::CheckRequired,
         applied_at_ms: 1_060_000,
-        for_the_others: None,
+        fleet_revoke: None,
     };
     assert_eq!(
         serde_json::to_value(confirmation).unwrap(),

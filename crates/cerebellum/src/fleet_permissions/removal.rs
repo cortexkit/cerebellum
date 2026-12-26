@@ -515,8 +515,8 @@ impl AgentGrants {
     /// are named by their ids as well: these reach a record whatever the clocks say.
     ///
     /// Returns whether the row was still here, from whichever record, and the removal that
-    /// tells the other computers. `(false, None)` says that there is none and that none can ever
-    /// be written. `(true, None)` says that this computer isn't in the group of the
+    /// tells the other computers. `(false, None)` says that there is none and that this
+    /// computer can't write one. `(true, None)` says that this computer isn't in the group of the
     /// permission: it's removed here, and the wish is kept until the computer is back there
     /// and can write the removal for the others. **Don't confirm the request then.** Once
     /// that is done, [`Self::unconfirmed_removal`] returns it.
