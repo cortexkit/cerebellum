@@ -1,0 +1,217 @@
+//! A page can change at any moment, so nothing slow may come between the last
+//! look at a target and the press.
+
+use super::*;
+use serde_json::json;
+
+const ORIGIN: &str = "https://page.example";
+const PRESS: &str = "Input.dispatchMouseEvent mousePressed";
+const RELEASE: &str = "Input.dispatchMouseEvent mouseReleased";
+
+/// A sign-in form with one button, which is under every point, and a menu.
+struct SignInPage {
+    /// Where the form goes, and where the page sends it while Chrome prepares
+    /// the click.
+    action: &'static str,
+    changes_to: &'static str,
+    sent: Vec<String>,
+    replies: VecDeque<Vec<u8>>,
+}
+
+fn dom(action: &str) -> Value {
+    json!({"nodes":[
+        {"nodeId":1,"backendNodeId":1,"nodeType":9,"localName":"#document"},
+        {"nodeId":2,"backendNodeId":2,"parentId":1,"nodeType":1,"localName":"form","attributes":["method","post","action",action]},
+        {"nodeId":3,"backendNodeId":3,"parentId":2,"nodeType":1,"localName":"input","attributes":["type","password"]},
+        {"nodeId":4,"backendNodeId":4,"parentId":2,"nodeType":1,"localName":"button","attributes":[]},
+        {"nodeId":5,"backendNodeId":5,"parentId":1,"nodeType":1,"localName":"select","attributes":[]},
+        {"nodeId":6,"backendNodeId":6,"parentId":5,"nodeType":1,"localName":"option","attributes":["value","one"]}
+    ]})
+}
+
+impl CdpPipeIo for SignInPage {
+    fn write_frame(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let bytes = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        let command: Value = serde_json::from_slice(bytes).unwrap();
+        let method = command["method"].as_str().unwrap();
+        self.sent.push(match command["params"]["type"].as_str() {
+            Some(kind) => format!("{method} {kind}"),
+            None => method.into(),
+        });
+        let result = match method {
+            "Network.enable" => {
+                self.action = self.changes_to;
+                json!({})
+            }
+            "Page.getLayoutMetrics" => json!({"cssVisualViewport":{
+                "offsetX":0.0, "offsetY":0.0, "pageX":0.0, "pageY":0.0,
+                "clientWidth":100.0, "clientHeight":100.0, "scale":1.0
+            }}),
+            "DOM.getNodeForLocation" => json!({"backendNodeId":4,"frameId":"frame-own"}),
+            "DOM.getContentQuads" => json!({"quads":[[10,10,30,10,30,30,10,30]]}),
+            "DOM.getFlattenedDocument" => dom(self.action),
+            "Page.createIsolatedWorld" => json!({"executionContextId":7}),
+            "DOM.resolveNode" => json!({"object":{"objectId":"option"}}),
+            "Runtime.callFunctionOn" => json!({"result":{"value":{
+                "selectionConfirmed":true, "value":"one", "selectedIndex":0
+            }}}),
+            _ => json!({}),
+        };
+        let reply = json!({"id":command["id"],"sessionId":command["sessionId"],"result":result});
+        let mut reply = serde_json::to_vec(&reply).unwrap();
+        reply.push(0);
+        self.replies.push_back(reply);
+        Ok(())
+    }
+
+    fn read(&mut self, destination: &mut [u8]) -> std::io::Result<PipeRead> {
+        let Some(mut reply) = self.replies.pop_front() else {
+            return Ok(PipeRead::WouldBlock);
+        };
+        if reply.len() > destination.len() {
+            self.replies.push_front(reply.split_off(destination.len()));
+        }
+        destination[..reply.len()].copy_from_slice(&reply);
+        Ok(PipeRead::Bytes(reply.len()))
+    }
+}
+
+fn shows(changes_to: &'static str) -> CdpNavigationDriver<SignInPage> {
+    let page = SignInPage {
+        action: "/in",
+        changes_to,
+        sent: Vec::new(),
+        replies: VecDeque::new(),
+    };
+    let mut driver =
+        CdpNavigationDriver::new(page, CdpTransport::new(), CdpFrameDecoder::default());
+    driver.enable_connection_service();
+    driver
+        .identities
+        .attach(Attachment {
+            target_id: "target-own".into(),
+            session_id: "session-own".into(),
+            frame_ids: Vec::new(),
+            context_key: "route-own".into(),
+        })
+        .unwrap();
+    driver.attachment = Some(AttachedTarget {
+        target_id: "target-own".into(),
+        session_id: "session-own".into(),
+        context_key: "route-own".into(),
+    });
+    driver
+}
+
+type Pressed = (Result<BrowserClickOutcome, ClickDriveError>, Vec<String>);
+
+fn click_point(changes_to: &'static str) -> Pressed {
+    let mut driver = shows(changes_to);
+    let position = BrowserClickPosition {
+        x_css: 20.0,
+        y_css: 20.0,
+    };
+    let seen = driver
+        .classify_point("route-own", position, 1, ORIGIN, 5_000)
+        .unwrap()
+        .unwrap();
+    driver.pipe.sent.clear();
+    let result =
+        driver.click_point_classified("route-own", position, 1, ORIGIN, &seen, 5_000, &mut |_| {});
+    (result, driver.pipe.sent)
+}
+
+/// The press that the approval of a saved login covers.
+fn click_saved_login_button(changes_to: &'static str) -> Pressed {
+    let button = BackendNodeIdentity::new("target-own", "frame-own", 4).unwrap();
+    let mut seen =
+        classify_flattened_document(dom("/in").as_object().unwrap(), &button, 1, ORIGIN).unwrap();
+    assert!(seen.form_press.is_some());
+    seen.bound_to_form_press = true;
+    let mut driver = shows(changes_to);
+    let result = driver.click_classified(
+        "route-own",
+        &button,
+        1,
+        ORIGIN,
+        Some(&seen),
+        5_000,
+        &mut |_| {},
+    );
+    (result, driver.pipe.sent)
+}
+
+#[test]
+fn a_click_on_a_point_looks_at_it_last_and_then_presses() {
+    let (result, sent) = click_point("/in");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sent,
+        [
+            "Page.enable",
+            "Network.enable",
+            "Page.setLifecycleEventsEnabled",
+            "Page.getLayoutMetrics",
+            "DOM.getNodeForLocation",
+            "DOM.enable",
+            "DOM.getFlattenedDocument",
+            "Page.getLayoutMetrics",
+            PRESS,
+            RELEASE,
+        ]
+    );
+}
+
+#[test]
+fn a_click_on_an_element_looks_at_it_last_and_then_presses() {
+    let (result, sent) = click_saved_login_button("/in");
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        sent[sent.len() - 7..],
+        [
+            "Page.enable",
+            "Network.enable",
+            "Page.setLifecycleEventsEnabled",
+            "DOM.enable",
+            "DOM.getFlattenedDocument",
+            PRESS,
+            RELEASE,
+        ]
+    );
+}
+
+#[test]
+fn a_choice_in_a_menu_looks_at_it_last_and_then_chooses() {
+    let option = BackendNodeIdentity::new("target-own", "frame-own", 6).unwrap();
+    let seen =
+        classify_flattened_document(dom("/in").as_object().unwrap(), &option, 1, ORIGIN).unwrap();
+    let mut driver = shows("/in");
+    let result = driver.click_classified(
+        "route-own",
+        &option,
+        1,
+        ORIGIN,
+        Some(&seen),
+        5_000,
+        &mut |_| {},
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let sent = driver.pipe.sent;
+    assert!(sent.contains(&"Page.setLifecycleEventsEnabled".to_owned()));
+    assert_eq!(
+        sent[sent.len() - 2..],
+        ["DOM.getFlattenedDocument", "Runtime.callFunctionOn"]
+    );
+}
+
+#[test]
+fn a_target_that_changes_while_the_click_is_prepared_is_not_pressed() {
+    for (result, sent) in [
+        click_point("https://other.example/"),
+        click_saved_login_button("/out"),
+    ] {
+        assert_eq!(result, Err(ClickDriveError::ClassificationChanged));
+        assert!(sent.contains(&"Network.enable".to_owned()), "{sent:?}");
+        assert!(!sent.contains(&PRESS.to_owned()), "{sent:?}");
+    }
+}

@@ -48,6 +48,8 @@ pub(super) struct DomIndexes {
     /// Every `<base href>` of the document. Chrome uses the first in document
     /// order, which a capture doesn't promise to list first.
     pub(super) base_hrefs: Vec<String>,
+    /// Every `<base target>`, for the same reason.
+    pub(super) base_targets: Vec<String>,
     /// Ids that a `form` attribute names and that more than one element has.
     pub(super) ambiguous_form_ids: HashSet<String>,
     pub(super) document_order: Vec<Option<usize>>,
@@ -374,6 +376,7 @@ impl PreparedDocument {
         let mut labelable = HashMap::new();
         let mut base_href = None;
         let mut base_hrefs = Vec::new();
+        let mut base_targets = Vec::new();
         let mut form_ids: HashMap<String, usize> = HashMap::new();
         for (index, node) in counted.iter().enumerate() {
             if by_node.insert(node.node_id, index).is_some() {
@@ -399,6 +402,7 @@ impl PreparedDocument {
                     base_href = node.attributes.get("href").cloned();
                 }
                 base_hrefs.extend(node.attributes.get("href").cloned());
+                base_targets.extend(node.attributes.get("target").cloned());
             }
             if let Some(form) = node.attributes.get("form") {
                 form_ids.entry(form.clone()).or_default();
@@ -612,6 +616,7 @@ impl PreparedDocument {
                 controls_by_form,
                 base_href,
                 base_hrefs,
+                base_targets,
                 ambiguous_form_ids,
                 document_order,
                 preceding_text_inputs,

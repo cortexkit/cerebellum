@@ -138,6 +138,13 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             .and_then(|object| object.get("objectId"))
             .and_then(Value::as_str)
             .ok_or(ClickDriveError::ClassificationChanged)?;
+        let mut tracker = Tracker::default();
+        if self.continuously_serviced {
+            self.enable_lifecycle_events(deadline, clock)
+                .map_err(ClickDriveError::Navigation)?;
+            tracker.begin_loader_fence(self.frame_generation);
+        }
+        // The last look: nothing else may come between it and the choice.
         let nodes = self
             .flattened_dom_nodes_before(attachment, deadline, clock)
             .map_err(ClickDriveError::Navigation)?
@@ -151,12 +158,6 @@ impl<IO: CdpPipeIo> CdpNavigationDriver<IO> {
             return Err(ClickDriveError::Intercepted(
                 serde_json::json!({"reason_code":"target_not_interactive","problem":"option or select is disabled, sensitive, or unavailable"}),
             ));
-        }
-        let mut tracker = Tracker::default();
-        if self.continuously_serviced {
-            self.enable_lifecycle_events(deadline, clock)
-                .map_err(ClickDriveError::Navigation)?;
-            tracker.begin_loader_fence(self.frame_generation);
         }
         let mut dialogs = Vec::new();
         let response = self.command_response_handling_javascript_dialogs("Runtime.callFunctionOn", Some(serde_json::json!({"objectId":object,"functionDeclaration":crate::user_browser::functions::CHOOSE_OPTION,"returnByValue":true}).as_object().unwrap().clone()), session, deadline, None, &mut dialogs, (context_key, &mut tracker), clock)
