@@ -149,10 +149,6 @@ pub(crate) fn resolve_in_inventory(
             resolution => Ok(resolution),
         };
     }
-    let named = |name: &str| name.eq_ignore_ascii_case(target) || names_in_part(name, target);
-    if inventory.blocked.iter().any(|name| named(name)) {
-        return Err(operator_apps::refusal());
-    }
     let mut matches: Vec<_> = inventory
         .apps
         .iter()
@@ -166,6 +162,19 @@ pub(crate) fn resolve_in_inventory(
             .filter(|app| names_in_part(&app.identity.display_name, target))
             .collect();
     }
+    let named = |name: &str, in_part: bool| {
+        name.eq_ignore_ascii_case(target) || (in_part && names_in_part(name, target))
+    };
+    // A word in the title of a window that no agent may use, as in
+    // "Alfonso - Settings", doesn't hide the app that goes by it.
+    let nothing_found = matches.is_empty();
+    if inventory
+        .blocked
+        .iter()
+        .any(|name| named(name, nothing_found))
+    {
+        return Err(operator_apps::refusal());
+    }
     if matches.iter().any(|app| blocked(&app.identity)) {
         return Err(operator_apps::refusal());
     }
@@ -174,10 +183,12 @@ pub(crate) fn resolve_in_inventory(
             return Err(refusal);
         }
     }
+    // An app's full name means the app that was found. Part of a name may mean a
+    // window whose program couldn't be read, so then none may be left.
     let mut unread = inventory
         .unreadable
         .iter()
-        .filter(|name| named(name))
+        .filter(|name| named(name, !full_name))
         .peekable();
     if unread.peek().is_some() {
         return if operator_apps::title_names_operator_app(target)
@@ -188,8 +199,6 @@ pub(crate) fn resolve_in_inventory(
             Err(unreadable("an app with this name could not be identified"))
         };
     }
-    // Part of a name may mean the window whose program couldn't be read. An app's
-    // full name means the app that was found.
     if !full_name {
         inventory.require_complete().map_err(unreadable)?;
     }
@@ -686,6 +695,44 @@ mod tests {
         assert!(matches!(
             resolve_in_inventory("Ordinary", &inventory),
             Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+        ));
+    }
+
+    #[test]
+    fn windows_the_desktop_app_stays_blocked_and_hides_no_other_app() {
+        let inventory = IdentityInventory {
+            apps: vec![fixture(2, 1, "SystemSettings.exe", "Settings Center")],
+            blocked: vec!["Alfonso - Settings".into(), "Alfonso.exe".into()],
+            ..Default::default()
+        };
+        for target in ["Settings Center", "SystemSettings.exe", "Settings"] {
+            assert!(
+                matches!(
+                    resolve_in_inventory(target, &inventory),
+                    Ok(TargetResolution::Resolved(grant)) if grant.pid == 2
+                ),
+                "{target}"
+            );
+        }
+        let alone = IdentityInventory {
+            blocked: inventory.blocked.clone(),
+            ..Default::default()
+        };
+        for (target, inventory) in [
+            ("Alfonso", &inventory),
+            ("alfonso.exe", &inventory),
+            ("Alfonso - Settings", &inventory),
+            ("Settings", &alone),
+        ] {
+            assert_eq!(
+                resolve_in_inventory(target, inventory).unwrap_err()["reason"],
+                "operator_app_blocked",
+                "{target}"
+            );
+        }
+        assert!(matches!(
+            resolve_in_inventory("Notepad", &alone),
+            Ok(TargetResolution::NotRunning)
         ));
     }
 

@@ -1147,6 +1147,10 @@ fn read_inventory(
                 continue;
             }
             Err(IdentityError::Deadline) => return Err(IdentityError::Deadline),
+            Err(_) if names.iter().any(|name| closes_itself(name)) => {
+                inventory.blocked.extend(names);
+                continue;
+            }
             Err(_error) => {
                 #[cfg(all(feature = "desk-probe", debug_assertions))]
                 trace_unreadable_owner(pid, Some(&process), _error);
@@ -1213,6 +1217,15 @@ fn read_inventory(
         );
     }
     Ok(inventory)
+}
+
+/// Whether a program that couldn't be identified goes by the file name of
+/// Alfonso's desktop app. That app closes its process to other programs, so that
+/// none can steer the place where the person gives approvals. It is open nearly
+/// always and no agent may use it, so its windows count as known and blocked.
+/// Another program under this name only blocks itself.
+fn closes_itself(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Alfonso.exe")
 }
 
 /// How many times one inventory takes the list of windows, at most. A window
@@ -1788,6 +1801,19 @@ mod tests {
         assert!(exact_identity_in_inventory(&grant, inventory)
             .unwrap()
             .matches_grant(&grant));
+    }
+
+    #[test]
+    fn windows_only_the_file_name_of_the_desktop_app_counts_as_closed_to_others() {
+        assert!(closes_itself("Alfonso.exe") && closes_itself("alfonso.EXE"));
+        for other in [
+            "Alfonso",
+            "Alfonso - Focus",
+            "Alfonso.exe.txt",
+            "Taskmgr.exe",
+        ] {
+            assert!(!closes_itself(other), "{other}");
+        }
     }
 
     #[test]
