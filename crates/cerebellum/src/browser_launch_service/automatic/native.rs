@@ -35,10 +35,13 @@ fn read<T: Send + 'static>(
     budget: ResolutionBudget,
     read: impl FnOnce(ResolutionBudget) -> Result<T, ()> + Send + 'static,
 ) -> Result<T, ()> {
-    let (reply, result) = mpsc::channel();
     // Filesystem and signing reads can stall in the OS. Unlike the native
     // process barrier, these workers have no authority to release the child.
-    ResolutionWorkers::shared()
+    let place = ResolutionWorkers::shared()
+        .place_blocking(budget, || Ok::<_, ()>(()))?
+        .ok_or(())?;
+    let (reply, result) = mpsc::channel();
+    place
         .start_read(
             budget,
             move |budget| read(budget).map_err(|()| ResolutionFailure::Unverified),

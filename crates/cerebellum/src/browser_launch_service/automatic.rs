@@ -91,7 +91,7 @@ impl Hooks {
     pub(crate) fn report_absence_before_profile_setup() -> Self {
         Self {
             // If a reader actually starts, it must differ from the refusal
-            // produced when the worker pool has no room to start one.
+            // of a start that never got a place in the worker pool.
             resolve: Some(std::sync::Arc::new(|_, _| {
                 Err(ResolutionFailure::NotInstalled)
             })),
