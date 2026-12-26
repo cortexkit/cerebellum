@@ -220,6 +220,12 @@ pub(crate) fn commit_current() -> bool {
         .unwrap_or(true)
 }
 
+/// Carry the selected grants to a worker that cannot see the caller's task locals.
+pub(crate) fn commit_checker() -> impl Fn() -> bool + Send + 'static {
+    let grants = CALL_GRANTS.try_with(Arc::clone).ok();
+    move || grants.as_ref().is_none_or(|grants| grants.is_live())
+}
+
 /// A blocking launch worker has no task-local grant scope. Carry the selected
 /// uses and invocation from its calling task rather than selecting new grants.
 #[cfg(any(windows, test))]

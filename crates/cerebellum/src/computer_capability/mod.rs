@@ -15,9 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
-use cerebellum_computer::app_state::image::{
-    release_through_custody, ImageFronting, ImageUnavailable, ReleasedImage,
-};
+use cerebellum_computer::app_state::image::{ImageFronting, ImageUnavailable, ReleasedImage};
 use cerebellum_computer::app_state::render::{
     single_filter_match, StateHeader, StateRequest, Zoom,
 };
@@ -28,9 +26,8 @@ use cerebellum_computer::app_state::person::{self, ActsOn, OwnInputLedger, SeenM
 use cerebellum_computer::app_state::session::{ElementResolution, RegisteredImage};
 use cerebellum_computer::app_state::source::{
     AppStateReadError, AppStateSource, ElementActionError, ElementHandle, ElementReadError,
-    RawAppState, ReadBounds, RereadTiming, RunningApp, RunningApps,
+    RawAppState, ReadBounds, RereadTiming, RunningApp,
 };
-use cerebellum_computer::app_state::AuditImageCustody;
 use cerebellum_computer::audit::{AuditWriter, ComputerAudit, ComputerCapability, SharedAudit};
 use cerebellum_computer::capture::CaptureBackend;
 use cerebellum_computer::dispatch::post_condition::PostCondition;
@@ -84,6 +81,7 @@ use cerebellum_computer::platform::{
     EffectStatus, HeldStateDisposition, PermissionLiveness, PlatformDriver, SyntheticAction,
     SyntheticKey, SyntheticKeyModifiers, UnsupportedPlatformDriver,
 };
+use cerebellum_core::activity::ActivityLog;
 use cerebellum_core::clock::MonotonicClock;
 use cerebellum_core::journal::JournalIdentity;
 use cerebellum_core::journal::{
@@ -97,6 +95,7 @@ pub(crate) use crate::terminal_arbiter::late_fronting_journal_failures;
 use crate::terminal_arbiter::note_late_fronting_journal_failure;
 
 mod action_effects;
+mod activity;
 mod audit_thread;
 mod wait;
 #[cfg(all(test, any(target_os = "macos", target_os = "windows")))]
@@ -623,6 +622,7 @@ where
     /// The writer owns only journal and custody work. Platform calls run
     /// elsewhere so a hung app cannot hold up journaling for other apps.
     audit: SharedAudit<R, T, S>,
+    activity: ActivityLog,
     serializer: serialize::Serializer,
     /// Whether input this plane posted may still be held down.
     held_input: Arc<held_input::HeldInput>,
@@ -770,6 +770,7 @@ where
     ) -> Self {
         Self {
             audit: AuditWriter::start(audit),
+            activity: ActivityLog::off(),
             serializer: serialize::Serializer::default(),
             held_input: Arc::default(),
             permissions: permissions::CallPermissions::at_startup(),
@@ -816,6 +817,12 @@ where
             #[cfg(all(test, windows))]
             windows_app_state_for_test: None,
         }
+    }
+
+    /// Use the module's shared activity log.
+    pub fn with_activity(mut self, activity: ActivityLog) -> Self {
+        self.activity = activity;
+        self
     }
 
     /// Supply fixed readings instead of using the host's permission probes.
@@ -1128,9 +1135,28 @@ where
         make_backend: impl FnOnce(&cerebellum_computer::platform::ProcessGrant) -> B,
     ) -> Result<Value, CapabilityResultValidationError> {
         let grant_store = Arc::clone(context.management.agent_grants());
+        let activity = Arc::new(activity::Activity::new(
+            &self.activity,
+            &context.identity,
+            capability.capability().capability_id(),
+        ));
+        let witness = context.identity.witness.clone();
         let finish = |capability: ComputerCapability, reply: Value| {
             let mut reply = reply;
             crate::browser::apply_pending_grant_recovery_remedy(&mut reply, &grant_store);
+            if let Some(apps) = reply["apps"].as_array() {
+                activity.items_read(apps.len());
+                activity::observation_seen(&witness);
+            } else if capability == ComputerCapability::Wait
+                && matches!(
+                    reply["outcome"].as_str(),
+                    Some("predicate_satisfied" | "timeout" | "indeterminate")
+                )
+                && reply["attempts"].as_u64().unwrap_or(0) > 0
+            {
+                activity::observation_seen(&witness);
+            }
+            activity.end(reply["outcome"].as_str().unwrap_or("other"));
             self.finish_reply(capability, reply)
         };
         #[cfg(any(target_os = "linux", windows))]
@@ -1244,6 +1270,7 @@ where
         )
         .with_cancel(context.cancel.clone())
         .with_screen(screen.clone())
+        .with_activity(Some(activity.clone()))
         .for_expected_app(&context);
         let disclosures = work.clone();
         let _lane = admitted.lane;
@@ -2694,8 +2721,7 @@ where
         );
     }
 
-    /// Names and identities only, without any per-app grant. The read is
-    /// bounded and journaled by count, never by application names.
+    /// Names and identities only, without any per-app grant.
     async fn serve_list_apps<C: MonotonicClock>(
         &self,
         arguments: &Value,
@@ -2737,22 +2763,7 @@ where
             self.filter_ability_apps(context.management, picks, &mut running.apps, installed)
                 .await;
         }
-        // Asked before the list is used, and answered once the read is on
-        // record.
-        let locked = quarantine::CallWork::current().screen_locked();
-        let audit = self.audit.clone();
-        let identity = context.identity;
-        let summary = match &listed {
-            Ok((RunningApps { apps, .. }, installed)) => {
-                json!({"app_count": (apps.len() + installed.apps.iter().filter(|app| !apps.iter().any(|running| running.bundle_identity == app.bundle_identity)).map(|app| (&app.name, &app.bundle_identity)).collect::<std::collections::BTreeSet<_>>().len()).min(500)})
-            }
-            Err(_) => json!({"app_count":0,"listed":false}),
-        };
-        let journaled = audit_thread::list_apps(audit, identity, summary).await;
-        if journaled.is_err() {
-            return json!({"outcome":"audit_unavailable","remedy":"The list of apps couldn't be recorded, so it was held back. Call list_apps again once. If it's refused again, tell the person."});
-        }
-        if locked {
+        if quarantine::CallWork::current().screen_locked() {
             return screen_locked_reply();
         }
         match listed {

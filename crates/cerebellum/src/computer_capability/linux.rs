@@ -98,6 +98,7 @@ pub(crate) fn plane(
     inputs: &ComputerReleaseInputs,
     admitted: Arc<BTreeSet<String>>,
     journal: JournalPersistence,
+    activity: cerebellum_core::activity::ActivityLog,
 ) -> Result<Arc<RunningComputerPlane>, ComputerPlaneUnavailable> {
     let reviews = &inputs.linux;
     if !LinuxReleaseInputs::GATES
@@ -136,6 +137,7 @@ pub(crate) fn plane(
         ResultSchemaEnforcement::Withhold,
         move || driver_session.driver(),
     )
+    .with_activity(activity)
     .with_app_state_source(Arc::new(Source(session.clone())))
     .with_fronting_bracket_admitted(app_use_fronting)
     .with_app_use_fronting_admitted(app_use_fronting)
@@ -1989,42 +1991,30 @@ pub(super) fn semantic_element_refusal(reason: &'static str) -> Value {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn poll_wait<R, T, S>(
+pub(super) async fn poll_wait(
     session: Arc<LinuxSession>,
-    audit: super::SharedAudit<R, T, S>,
     work: super::quarantine::CallWork,
-    identity: cerebellum_core::journal::JournalIdentity,
     grant: ProcessGrant,
     predicate: cerebellum_computer::dispatch::post_condition::PostCondition,
     timeout_ms: u64,
     cancel: CancelHandle,
     admission: GrantAdmission,
-) -> Value
-where
-    R: cerebellum_core::journal::Redactor + Send + 'static,
-    T: cerebellum_core::journal::SeverityTaxonomy + Send + 'static,
-    S: cerebellum_core::journal::JournalStorage + Send + 'static,
-{
+) -> Value {
     use cerebellum_computer::dispatch::{wait_until_predicate, PlatformPredicatePoller};
-    let mut token = super::audit_thread::token(audit, work.gate(), work.dispatch_deadline());
     match tokio::task::spawn_blocking(move || {
         let _ax = work.bound_ax();
-        let _scope = cerebellum_computer::audit::AccessibilityReadScope::new(grant.pid, None);
-        let lock_work = work.clone();
-        token.record_accessibility_read(identity, ComputerCapability::Wait, &grant, || {
-            let mut poller = PlatformPredicatePoller::new(
-                session.driver(),
-                grant.clone(),
-                Box::new(move || lock_work.screen_locked()),
-            );
-            wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
-                cancel.is_cancelled()
-            })
+        let mut poller = PlatformPredicatePoller::new(
+            session.driver(),
+            grant,
+            Box::new(move || work.screen_locked()),
+        );
+        wait_until_predicate(&mut poller, predicate, timeout_ms, &|| {
+            cancel.is_cancelled()
         })
     })
     .await
     {
-        Ok(Ok(result)) => {
+        Ok(result) => {
             let terminal_reason = match &result.evidence {
                 cerebellum_computer::dispatch::WaitEvidence::Indeterminate { reason, .. }
                     if matches!(
@@ -4299,6 +4289,7 @@ mod tests {
             &inputs,
             Arc::clone(&planes.computer_admitted),
             JournalPersistence::Isolated,
+            planes.activity.clone(),
         );
         assert!(matches!(
             planes.computer,
@@ -4337,6 +4328,7 @@ mod tests {
                 &inputs,
                 Arc::clone(&planes.computer_admitted),
                 JournalPersistence::Isolated,
+                planes.activity.clone(),
             );
             assert!(
                 planes.computer.is_ok(),

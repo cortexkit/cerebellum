@@ -132,10 +132,15 @@ pub struct MacOs26PlatformDriver {
     /// Set for one admitted fronted dispatch or read with a restore obligation.
     fronted_hooks: CallSlot<dyn FrontedDispatchHooks>,
     typed_text_guard: CallSlot<dyn TypedTextGuard>,
+    #[cfg(target_os = "macos")]
+    wait_opt_in: Option<CallSlot<WaitOptIn>>,
     /// Without one, every shortcut that a layout could turn into a refused one
     /// is refused, and the others go to their US positions.
     keyboard_layout_reader: Option<KeyboardLayoutReader>,
 }
+
+#[cfg(target_os = "macos")]
+type WaitOptIn = dyn FnOnce(u32) + Send;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AccessibilityReaderFailure {
@@ -1764,6 +1769,8 @@ impl MacOs26PlatformDriver {
             input_route_evidence: Default::default(),
             user_idle: Arc::new(Mutex::new(UserIdleEstimator::new())),
             fronted_hooks: CallSlot(None),
+            #[cfg(target_os = "macos")]
+            wait_opt_in: None,
             typed_text_guard: CallSlot(None),
             keyboard_layout_reader: None,
         }
@@ -1845,6 +1852,15 @@ impl MacOs26PlatformDriver {
         let capability = crate::audit::ComputerCapability::parse(id)
             .unwrap_or_else(|| panic!("{id} is not a current capability"));
         capability_declaration(capability, context, true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl MacOs26PlatformDriver {
+    /// Ask just before a wait first opts the app in to accessibility.
+    pub fn with_wait_opt_in(mut self, opt_in: impl FnOnce(u32) + Send + 'static) -> Self {
+        self.wait_opt_in = Some(CallSlot(Some(Box::new(opt_in))));
+        self
     }
 }
 
@@ -1961,7 +1977,13 @@ impl PlatformDriver for MacOs26PlatformDriver {
                     ))
                 }
             }
-            cerebellum_macos::prepare_manual_accessibility(request.target.pid);
+            if let Some(wait) = self.wait_opt_in.as_mut() {
+                if let Some(opt_in) = wait.0.take() {
+                    opt_in(request.target.pid);
+                }
+            } else {
+                cerebellum_macos::prepare_manual_accessibility(request.target.pid);
+            }
             let attribute = match request.attribute {
                 AccessibilityReadbackAttribute::Presence => {
                     cerebellum_macos::AxReadbackAttribute::Presence
