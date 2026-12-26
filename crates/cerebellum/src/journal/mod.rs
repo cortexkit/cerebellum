@@ -554,6 +554,7 @@ pub enum PolicyEventDetail {
 /// How a step in the person's Chrome ended. The optional members go into the
 /// entry's free `detail`, which every reader of this format accepts.
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct UserBrowserEnding<'a> {
     pub outcome: &'a str,
     /// The refusal's code. Never a text.
@@ -562,6 +563,7 @@ pub(crate) struct UserBrowserEnding<'a> {
     pub cause: Option<&'a str>,
 }
 
+#[cfg(test)]
 impl<'a> From<&'a str> for UserBrowserEnding<'a> {
     fn from(outcome: &'a str) -> Self {
         Self {
