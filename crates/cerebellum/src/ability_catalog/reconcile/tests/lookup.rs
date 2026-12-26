@@ -216,7 +216,7 @@ async fn unknown_off_platform_builtin_still_suggests_applied_roots() {
     Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .platform = cerebellum_ability::Platform::Linux;
+        .pretend(cerebellum_ability::Platform::Linux);
     let unknown = unknown(&planes, "@cortexkit/ability-mail").await;
     assert!(names(&unknown).contains(&ROOT));
     assert_eq!(names(&unknown), names(&list(&planes).await));
@@ -523,7 +523,7 @@ fn linux_list_planes(home: &Home, install: &std::sync::Arc<Reconciler>) -> Plane
     std::sync::Arc::get_mut(&mut planes.management)
         .unwrap()
         .abilities
-        .platform = cerebellum_ability::Platform::Linux;
+        .pretend(cerebellum_ability::Platform::Linux);
     planes
 }
 

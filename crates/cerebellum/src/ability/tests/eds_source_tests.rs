@@ -323,6 +323,36 @@ async fn eds_source_availability_and_interface_versions_are_per_token() {
     );
 }
 
+/// The apps say it with the sentence that they have for a Mac without the data.
+#[tokio::test]
+async fn a_card_without_the_data_service_says_that_the_source_is_missing() {
+    let mut fake = FakeData::default();
+    fake.owned.clear();
+    let (planes, _) = eds_fixture(fake);
+    for &token in Platform::Linux.tokens() {
+        let gate = Arc::new(TerminalArbiter::new(request(json!({}))));
+        let refused = planes
+            .management
+            .abilities
+            .card_choices(
+                &planes.browser,
+                &facts("cingulate"),
+                gate,
+                token,
+                PickRequest::DesktopChoices,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused,
+            PickError::StoreUnavailable {
+                token: token.as_str().into(),
+                reason: "source_missing",
+            }
+        );
+    }
+}
+
 #[tokio::test]
 async fn eds_source_filters_actual_source_before_paging_and_get_for_three_tokens() {
     for &token in Platform::Linux.tokens() {

@@ -329,7 +329,7 @@ mod outstanding {
         Arc::get_mut(&mut f.planes.management)
             .unwrap()
             .abilities
-            .platform = cerebellum_ability::Platform::MacOs;
+            .pretend(cerebellum_ability::Platform::MacOs);
         let rule = f.allow().await;
         let outstanding = f.outstanding_send(&rule, &[&rule.rule_id]);
         let params = json!({"agent_id":AGENT,"ability":crate::ability::MAIL_DRAFTS});
