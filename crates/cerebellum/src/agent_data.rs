@@ -213,6 +213,13 @@ impl Participant {
         )
     }
 
+    /// [`Self::admit_call`] for an answer that is applied without a call. A Fonso
+    /// that moved away gets no permission here any more.
+    pub(crate) fn admit_agent(&self, agent: &str) -> Result<released::Hold, released::Refusal> {
+        self.released
+            .admit(self.released_path().as_deref(), vec![agent.to_owned()])
+    }
+
     /// Keep counting an admitted call whose native work can outlive its reply.
     /// Take this while the call still has its own hold: it isn't checked
     /// against the released agents again.

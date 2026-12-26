@@ -151,6 +151,18 @@ impl FirstDrain {
         .await;
     }
 
+    /// Resolves when no removal waits any more, however long that takes.
+    pub(crate) async fn until_ready(&self) {
+        let mut state = self.state.subscribe();
+        let _ = state.wait_for(|state| *state == DrainState::Ready).await;
+    }
+
+    /// As if the queue had been read to its end.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self) {
+        self.finish();
+    }
+
     pub(crate) fn draining(&self) -> bool {
         matches!(*self.state.borrow(), DrainState::Draining(_))
     }

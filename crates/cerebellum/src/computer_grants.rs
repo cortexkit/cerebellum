@@ -2511,6 +2511,9 @@ impl ComputerGrants {
         cancelled: impl std::future::Future<Output = LetGo>,
     ) -> Ending {
         let park_end = tokio::time::Instant::now() + park;
+        // Longer than the wait itself: the module's reader leaves the answer to this
+        // call until it is settled below.
+        let _waiting = desk.wait_in_place(&waiter.ask_id);
         let raised_at_ms = desk
             .raised(&waiter.ask_id)
             .and_then(|card| card.lifecycle.raised_at_ms);

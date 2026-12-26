@@ -248,6 +248,7 @@ pub(crate) async fn raise(
     let open = if matches!(request, Request::Website(_)) {
         desk.unapplied(live.session()).into_iter().find(|card| {
             !card.lifecycle.ended
+                && !desk.is_lost_to_a_call(card)
                 && !card.lifecycle.answer_lost
                 && card.subject == subject
                 && card.grant_ids == grant_ids

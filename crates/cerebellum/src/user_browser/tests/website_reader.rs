@@ -1790,6 +1790,7 @@ async fn only_the_last_site_holder_can_save_detach_proof() {
             if cancel_last {
                 expected.lifecycle.deferred_use = false;
                 expected.lifecycle.user_browser_grant = None;
+                expected.lifecycle.taken_back = true;
             } else {
                 expected.lifecycle.user_browser_detached = true;
             }

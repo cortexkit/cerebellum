@@ -80,6 +80,7 @@ impl Planes {
         browser_consent::register(&self);
         login_fill_consent::register(&self);
         user_browser::register(&self);
+        self.consent_drain.guard(&self);
         self
     }
 

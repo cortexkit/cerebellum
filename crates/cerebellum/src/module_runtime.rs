@@ -212,6 +212,15 @@ pub(super) async fn run(
             .as_ref()
             .map(|bus| crate::grant_revokes::start(bus.clone(), planes.clone()));
         #[cfg(not(test))]
+        let _answers = real_module.then(|| {
+            use crate::consent_drain::{arrivals, own_cards};
+            let catalog = config.connection_file_path.clone();
+            [
+                arrivals::Task::spawn(own_cards::keep_reading(planes.clone())),
+                arrivals::Task::spawn(arrivals::catalog_changes(catalog, planes.clone())),
+            ]
+        });
+        #[cfg(not(test))]
         let connection_control = ConnectionControl {
             shared_bus: bus.as_deref(),
             ..connection_control

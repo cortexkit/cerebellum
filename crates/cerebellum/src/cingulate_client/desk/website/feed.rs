@@ -1,6 +1,6 @@
 use super::{owner_matches, select, Identity};
 use crate::cingulate_client::desk::{
-    agent_website_kind, CardState, ConsentDesk, LiveCall, RaisedCard, Record,
+    agent_website_kind, CardState, ConsentDesk, RaisedCard, Record,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -53,7 +53,7 @@ impl WebsiteWalk {
         &mut self,
         record: &Record,
         desk: &ConsentDesk,
-        live: &LiveCall,
+        reads: impl Fn(&RaisedCard) -> bool,
     ) -> bool {
         if !self.seen.insert(record.elicitation_id.clone()) {
             self.duplicates.insert(record.elicitation_id.clone());
@@ -64,7 +64,7 @@ impl WebsiteWalk {
         }) else {
             return false;
         };
-        if super::super::may_apply_from(&card, live) {
+        if reads(&card) {
             if let Some((website, choice, answered_at)) = matched(record, &card) {
                 self.matches.insert(
                     record.elicitation_id.clone(),

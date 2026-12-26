@@ -612,6 +612,7 @@ impl ConsentDesk {
             .values()
             .find(|card| {
                 applicable(card)
+                    && !self.is_lost_to_a_call(card)
                     && card.session == *session
                     && card.subject == subject
                     && website.registered.contains_key(&card.elicitation_id)
