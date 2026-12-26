@@ -1,0 +1,39 @@
+name: Windows check
+on:
+  push:
+    branches: ["train/windows-check-unread-arm"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-check-unread-arm
+  cancel-in-progress: true
+jobs:
+  check:
+    name: unread-arm
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Test the commit itself: tests read its workflows, which this branch replaced.
+          git reset -q --hard "0791a977436dd758e214cfcb89ba8363c1049338"
+          set +e; r=0; cargo test --locked -p cerebellum-computer --lib windows || r=$?; cargo test --locked -p cerebellum --lib windows_ || r=$?; cargo test --locked -p cerebellum --lib open_app || r=$?; cargo test --locked -p cerebellum --lib operator_app || r=$?; cargo clippy --locked -p cerebellum -p cerebellum-computer --all-targets -- -D warnings || r=$?; exit $r
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: out
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 1
