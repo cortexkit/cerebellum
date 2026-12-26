@@ -5,6 +5,7 @@ mod late_proof;
 mod opened_tab;
 mod press_key;
 mod prompts;
+mod queued_calls;
 mod recorded_contracts;
 mod redraw_on_focus;
 mod refusal_texts;
