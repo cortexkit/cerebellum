@@ -116,6 +116,7 @@ mod element_actions;
 pub(crate) mod fronting;
 #[cfg(test)]
 mod fronting_tests;
+pub(crate) mod hidden_apps;
 pub mod image_freshness;
 pub(crate) mod image_withholding;
 #[cfg(target_os = "macos")]
@@ -2789,7 +2790,15 @@ where
                 }
                 let mut apps: Vec<_> = running.iter().map(|app| json!({"name":app.name,"bundle_identity":app.bundle_identity,"running":true,"pid":app.pid,"frontmost":app.frontmost})).collect();
                 apps.extend(inactive.iter().map(|app| json!({"name":app.name,"bundle_identity":app.bundle_identity,"running":false,"frontmost":false})));
-                json!({"outcome":"completed", STATE_TEXT_FIELD:text, "apps":apps, "truncated":truncated,"running_list":running_list,"installed_list":list_state(installed.complete)})
+                #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+                let mut reply = json!({"outcome":"completed", STATE_TEXT_FIELD:text, "apps":apps, "truncated":truncated,"running_list":running_list,"installed_list":list_state(installed.complete)});
+                #[cfg(target_os = "linux")]
+                if let Some(session) = &self.linux_session {
+                    if running.is_empty() || !listed_running.complete {
+                        session.name_hidden_apps(&mut reply).await;
+                    }
+                }
+                reply
             }
             #[cfg(target_os = "linux")]
             Err(_) if self.linux_session.is_some() => {

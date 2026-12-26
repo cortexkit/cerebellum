@@ -559,7 +559,44 @@ impl LinuxSession {
         .unwrap_or(Err("focus_unreadable"))
     }
 
+    /// Whether the desktop's accessibility support is known to be off, so that
+    /// an open app can be missing here. This module never turns it on: that
+    /// changes every app the person uses.
+    async fn hides_apps(&self) -> bool {
+        match self.refresh_with_environment().await {
+            Ok((_, _, environment)) => {
+                session::read_accessibility_switch(&environment).await == Some(false)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Say in a list of apps that open ones may be missing from it.
+    pub(super) async fn name_hidden_apps(&self, reply: &mut Value) {
+        if !self.hides_apps().await {
+            return;
+        }
+        let note = super::hidden_apps::SOME_ARE_HIDDEN;
+        let text = reply[super::STATE_TEXT_FIELD].as_str().unwrap_or_default();
+        reply[super::STATE_TEXT_FIELD] = json!(format!("{text}{note}\n"));
+        // The text an agent reads is built from `apps` and `remedy`.
+        reply["remedy"] = json!(note);
+    }
+
     pub(super) async fn select(
+        self: &Arc<Self>,
+        target: &str,
+    ) -> Result<(ProcessGrant, String), Value> {
+        let mut selected = self.select_visible(target).await;
+        if let Err(refusal) = &mut selected {
+            if refusal["outcome"] == "not_running" && self.hides_apps().await {
+                refusal["remedy"] = json!(super::hidden_apps::APP_MAY_BE_HIDDEN);
+            }
+        }
+        selected
+    }
+
+    async fn select_visible(
         self: &Arc<Self>,
         target: &str,
     ) -> Result<(ProcessGrant, String), Value> {

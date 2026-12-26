@@ -168,6 +168,9 @@ fn rig_with(
 #[path = "linux_picture_tests.rs"]
 mod picture_tests;
 
+#[path = "linux_hidden_apps_tests.rs"]
+mod hidden_apps_tests;
+
 #[path = "linux_updated_app_tests.rs"]
 mod updated_app_tests;
 
