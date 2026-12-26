@@ -1403,6 +1403,8 @@ struct OpenQuestion {
     completion: Arc<watch::Sender<bool>>,
     /// Set only for a login card: what its answers mean.
     login: Option<LoginCard>,
+    /// An earlier run of the module raised the card.
+    restored: bool,
 }
 
 /// What settling a login card needs to know about it.
@@ -1805,6 +1807,7 @@ impl ComputerGrants {
             },
             offered: vec![],
             identity: None,
+            restored: false,
         };
         self.write_agent_answer(&open, false).unwrap();
     }
@@ -2064,7 +2067,7 @@ impl ComputerGrants {
         let mut drain = context.drain.clone();
         let cancelled = async {
             tokio::select! {
-                _ = drain.wait_for(|value| *value) => LetGo::Withdraw,
+                _ = drain.wait_for(|value| *value) => LetGo::Stopping,
                 _ = cancel.cancelled() => if context.route.route_open() && context.route.conversation_open() { LetGo::Detach } else { LetGo::Withdraw },
             }
         };
@@ -2371,6 +2374,7 @@ impl ComputerGrants {
                             settled: settled_tx,
                             completion: Arc::new(completion_tx),
                             login: Some(LoginCard { decline }),
+                            restored: false,
                         },
                     );
                     state
@@ -2523,6 +2527,9 @@ impl ComputerGrants {
         cancelled: impl std::future::Future<Output = LetGo>,
     ) -> Ending {
         let park_end = tokio::time::Instant::now() + park;
+        // Longer than the wait itself: the module's reader leaves the answer to this
+        // call until it is settled below.
+        let _waiting = desk.wait_in_place(&waiter.ask_id);
         let raised_at_ms = desk
             .raised(&waiter.ask_id)
             .and_then(|card| card.lifecycle.raised_at_ms);
@@ -2617,6 +2624,15 @@ impl ComputerGrants {
             .everyday_device_check(device_check_setting)
             .map_err(|ending| card_refusal(&ending))?;
         let subject_key = (subject.clone(), device_check);
+        {
+            // An earlier chat with the same conversation can have an open card. Only
+            // that chat could wait on it.
+            let mut state = lock(&self.state);
+            let open = state.open_by_subject.get(&subject_key);
+            if open.is_some_and(|id| carrier.desk().is_of_another_chat(id, live.session())) {
+                state.open_by_subject.remove(&subject_key);
+            }
+        }
         if let Some((ask_id, id, settled, completion)) =
             join_open(&mut lock(&self.state), &subject_key)
         {
@@ -2745,9 +2761,12 @@ impl ComputerGrants {
                 settled: settled_tx,
                 completion: Arc::new(completion_tx),
                 login: None,
+                restored: false,
             },
         );
         state.open_by_subject.insert(subject_key, ask_id.clone());
+        drop(state);
+        self.save_app_write(&desk, &ask_id);
         Ok((
             Waiter {
                 grants: self,
@@ -2788,6 +2807,7 @@ impl ComputerGrants {
                 subject: question.subject.clone(),
                 offered: question.offered.clone(),
                 identity: question.identity.clone(),
+                restored: question.restored,
             };
             state.applying.insert(ask_id.to_string(), question);
             open
@@ -2802,7 +2822,25 @@ impl ComputerGrants {
                 allows: matches!(ending, CardEnding::Granted { .. }),
             }
         } else {
+            let removals = self.agent_grants.revoke_drain.unread();
             let settlement = self.apply_answer(&open, ending);
+            if executor.is_none()
+                && matches!(
+                    settlement,
+                    Settlement::Ended {
+                        reason: "grant_not_recorded",
+                        ..
+                    }
+                )
+                && removals.was_unread()
+            {
+                // The removals come first. Nobody used the answer, so it comes again.
+                let mut state = lock(&self.state);
+                if let Some(question) = state.applying.remove(ask_id) {
+                    state.questions.insert(ask_id.to_string(), question);
+                }
+                return Err(ApplyFailed("the removals aren't read yet".into()));
+            }
             #[cfg(takeover_timed_approval_reviewed)]
             if executor.is_none() && matches!(settlement, Settlement::Once { .. }) {
                 self.keep_program_takeover(&open);
@@ -3331,6 +3369,7 @@ struct AnsweredQuestion {
     subject: Subject,
     offered: Vec<&'static str>,
     identity: Option<AppIdentity>,
+    restored: bool,
 }
 
 /// A call parked on a question. Dropping it takes the call off the question.
@@ -3420,6 +3459,10 @@ impl ConsentEffects for ComputerGrants {
         state.creating.contains(&card.subject)
             || state.questions.contains_key(&card.elicitation_id)
             || state.applying.contains_key(&card.elicitation_id)
+    }
+
+    fn restore(&self, card: &RaisedCard) -> bool {
+        self.restore_question(card)
     }
 
     fn apply(
@@ -3607,7 +3650,9 @@ pub(crate) mod tests;
 mod agent_enforcement;
 mod cards;
 pub(crate) mod once;
+mod saved_cards;
 pub use cards::AppProvenance;
+pub(crate) use saved_cards::app_writes;
 #[cfg(any(windows, test))]
 pub(crate) mod process_approval;
 #[cfg(any(windows, test))]

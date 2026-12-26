@@ -1,0 +1,205 @@
+{
+  "case": "by-id",
+  "steps": [
+    {
+      "clockMs": 1799827260000,
+      "reply": {
+        "result": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "request": {
+        "method": "consent.request",
+        "params": {
+          "default": "deny",
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "route": "session",
+      "story": "the module files a card for a session"
+    },
+    {
+      "clockMs": 1799827320000,
+      "reply": {
+        "result": {
+          "created_at_ms": 1799827260000,
+          "default": "deny",
+          "detached": true,
+          "elicitation_id": "el_1",
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.detach",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "session",
+      "story": "the call ends without an answer"
+    },
+    {
+      "clockMs": 1799827380000,
+      "reply": {
+        "result": {
+          "created_at_ms": 1799827260000,
+          "default": "deny",
+          "elicitation_id": "el_1",
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "pending",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.get",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "module",
+      "story": "the module looks up the card"
+    },
+    {
+      "clockMs": 1799827440000,
+      "reply": {
+        "result": {
+          "answered_at_ms": 1799827440000,
+          "created_at_ms": 1799827260000,
+          "default": "deny",
+          "elicitation_id": "el_1",
+          "facts": [],
+          "kind": "consent",
+          "late_execution": "execute",
+          "material_damage": true,
+          "on_expiry": "deny",
+          "options": [
+            {
+              "effect": "grant",
+              "id": "allow_always",
+              "label": "Always allow"
+            },
+            {
+              "effect": "decline",
+              "id": "deny",
+              "label": "Not now"
+            }
+          ],
+          "prompt": "Allow interaction with this app?",
+          "requester_label": "reserved:cerebellum",
+          "scope": {
+            "app": "com.apple.TextEdit"
+          },
+          "state": "withdrawn",
+          "subject": {
+            "agent_id": "agent-alf",
+            "head_agent_id": "agent-alf",
+            "label": "ALF"
+          },
+          "target": {
+            "kind": "app",
+            "label": "TextEdit"
+          },
+          "title": "Allow app access",
+          "urgency": "normal"
+        }
+      },
+      "request": {
+        "method": "consent.withdraw",
+        "params": {
+          "elicitation_id": "el_1"
+        }
+      },
+      "route": "module",
+      "story": "the module takes the card back"
+    }
+  ]
+}

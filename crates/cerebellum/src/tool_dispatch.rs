@@ -2721,7 +2721,7 @@ async fn serve_browser_with_consent_inner(
     let cancelled = async {
         tokio::select! {
             biased;
-            _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Withdraw },
+            _ = drain.wait_for(|value| *value) => { draining = true; LetGo::Stopping },
             _ = cancel.cancelled() => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
             _ = invocation_ended => if planes.routes.get(request.0, request.1).is_some() && planes.routes.carries_conversation(conversation_key) { LetGo::Detach } else { LetGo::Withdraw },
         }

@@ -12,12 +12,15 @@ use super::{
 use crate::agent_grants::browser_answer::{BrowserAnswerAdmission, BrowserAnswerWrite};
 use crate::agent_grants::{AgentGrant, AgentGrants, BrowserTarget, GrantHolder, GrantSubject};
 use crate::cingulate_client::answer_time::{applying_recorded_card, Raised, THIRTY_MINUTES_MS};
-use crate::cingulate_client::desk::{ConsentDesk, Ending, RaisedCard, WebsiteEffect};
+use crate::cingulate_client::desk::{
+    ConsentDesk, Ending, OptionWrite, RaisedCard, SavedWrite, WebsiteEffect,
+};
 use crate::cingulate_client::live_call::SessionKey;
 use crate::cingulate_client::wire::{CardState, Record};
 use crate::fleet_permissions::{Enclosed, WebsiteChoice};
 use crate::permission_cards::website_subject::{
-    answer_terms, frozen_terms, WebsiteAnswerTerms, WebsiteGrantTerms,
+    answer_terms, frozen_terms, website_parts, without_device_check, WebsiteAnswerTerms,
+    WebsiteGrantTerms,
 };
 
 impl Question {
@@ -235,6 +238,49 @@ fn sites(origins: &[String], choice: BrowserGrantChoice) -> Vec<Site> {
         .collect()
 }
 
+/// What each option of a card for the agents' own browser writes, in the card's order.
+/// It is read from what the card was frozen with, so it can't be wider than what the
+/// person saw. `None` when an option can't be read.
+pub(crate) fn website_writes(subject: &str, grant_ids: &[String]) -> Option<Vec<OptionWrite>> {
+    grant_ids
+        .iter()
+        .map(|id| {
+            let choice = browser_choice(id)?;
+            let (origins, terms) = frozen_terms(subject, grant_ids, choice).ok()?;
+            Some(option_write(choice, &sites(&origins, choice), &terms))
+        })
+        .collect()
+}
+
+fn browser_choice(id: &str) -> Option<BrowserGrantChoice> {
+    [
+        BrowserGrantChoice::SiteThirtyMinutes,
+        BrowserGrantChoice::OriginAlways,
+        BrowserGrantChoice::AllSitesThirtyMinutes,
+        BrowserGrantChoice::AllSitesAlways,
+    ]
+    .into_iter()
+    .find(|choice| choice.option_id() == id)
+}
+
+fn option_write(
+    choice: BrowserGrantChoice,
+    sites: &[Site],
+    terms: &WebsiteGrantTerms,
+) -> OptionWrite {
+    OptionWrite {
+        option: choice.option_id().into(),
+        subjects: sites.iter().map(Site::subject).collect(),
+        level: terms.severity.tier,
+        hazards: if choice.all_sites() {
+            Vec::new()
+        } else {
+            terms.hazards.iter().copied().collect()
+        },
+        lasting: choice.lasting(),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct Receipt {
     card: String,
@@ -259,6 +305,8 @@ pub(crate) struct WebsiteObservation {
     grant_ids: Vec<String>,
     machine: String,
     sites: HashMap<Site, ObservedSite>,
+    /// Read back from the saved card, because an earlier run of the module raised it.
+    restored: bool,
 }
 
 #[derive(Default)]
@@ -378,6 +426,7 @@ impl ManagementPlane {
             grant_ids: grant_ids.to_vec(),
             machine,
             sites: observed,
+            restored: false,
         }))
     }
 
@@ -408,6 +457,135 @@ impl ManagementPlane {
         order.registered.insert(id.clone(), (card, observed));
         self.record_prepared_consent(question, &id);
         Ok(())
+    }
+
+    /// What the answer to a registered card writes, to be saved with the card.
+    pub(crate) fn write_of_agent_website(&self, id: &str) -> Option<SavedWrite> {
+        let pending = self
+            .pending_browser_grants
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()?;
+        let order = self.agent_website_order.lock().unwrap();
+        let (card, observed) = order.registered.get(id)?;
+        let options = card
+            .grant_ids
+            .iter()
+            .map(|id| {
+                let choice = browser_choice(id)?;
+                let terms = match pending.terms(&card.subject, &card.grant_ids, choice)? {
+                    WebsiteAnswerTerms::Frozen(terms) => terms,
+                    // It never said which sites its options cover.
+                    WebsiteAnswerTerms::Legacy(_) => return None,
+                };
+                let sites = sites(&pending.authorized_origins, choice);
+                Some(option_write(choice, &sites, &terms))
+            })
+            .collect::<Option<_>>()?;
+        let before = observed
+            .sites
+            .values()
+            .filter_map(|site| site.row.clone())
+            // The others live only as long as this run of the module.
+            .filter(|row| row.expires_at_ms.is_none())
+            .collect();
+        Some(SavedWrite::websites(
+            pending.holder.clone()?,
+            &observed.machine,
+            observed.before_request.moment(),
+            options,
+            before,
+        ))
+    }
+
+    /// The answer to this card wasn't used after all, so it must not count as the latest
+    /// one for its websites.
+    pub(crate) fn unsettle_agent_website(&self, id: &str) {
+        let order = self.agent_website_order.lock().unwrap();
+        for slot in order.receipts.values().filter_map(Weak::upgrade) {
+            slot.lock().unwrap().take_if(|receipt| receipt.card == id);
+        }
+    }
+
+    /// Take up again a card whose question isn't in memory, from what was saved with
+    /// it. From here on it is answered and joined like any other.
+    pub(crate) fn restore_agent_website(&self, card: &RaisedCard) -> bool {
+        let (Some(store), Some(write)) = (&self.unified_grants, card.write()) else {
+            return false;
+        };
+        let Some((origins, conversation_key)) = website_parts(&card.subject) else {
+            return false;
+        };
+        let choices: Option<Vec<_>> = card.grant_ids.iter().map(|id| browser_choice(id)).collect();
+        let Some((choices, (_, terms))) = choices.and_then(|choices| {
+            let first = *choices.first()?;
+            let terms = frozen_terms(&card.subject, &card.grant_ids, first).ok()?;
+            Some((choices, terms))
+        }) else {
+            return false;
+        };
+        if store.machine_uuid() != Some(&write.machine) {
+            return false;
+        }
+        let pending = PendingBrowserGrant {
+            can_record: true,
+            holder: Some(write.holder.clone()),
+            conversation_key: conversation_key.clone(),
+            authorized_origins: origins,
+            disclosed_hazards: terms.hazards,
+            severity: terms.severity,
+            choices,
+            frozen_subject: Some(without_device_check(&card.subject).to_owned()),
+            reach: super::website_offer::Reach::Unsaid,
+            standing_agent: None,
+            embedded_local_page: false,
+        };
+        let mut order = self.agent_website_order.lock().unwrap();
+        order.receipts.retain(|_, slot| slot.strong_count() != 0);
+        let mut observed = HashMap::new();
+        for site in pending
+            .choices
+            .iter()
+            .flat_map(|choice| sites(&pending.authorized_origins, *choice))
+        {
+            let key = (write.holder.clone(), write.machine.clone(), site.clone());
+            let latest = order
+                .receipts
+                .get(&key)
+                .and_then(Weak::upgrade)
+                .unwrap_or_else(|| {
+                    let slot = Arc::new(Mutex::new(None));
+                    order.receipts.insert(key, Arc::downgrade(&slot));
+                    slot
+                });
+            let subject = site.subject();
+            let row = write.before.iter().find(|row| row.subject == subject);
+            observed.entry(site).or_insert(ObservedSite {
+                order_stamp: row.and_then(|row| store.browser_answer_order_stamp(row)),
+                row: row.cloned(),
+                receipt: None,
+                latest,
+            });
+        }
+        let observation = WebsiteObservation {
+            before_request: store.website_time_at(write.raised),
+            conversation: conversation_key,
+            session: card.session.clone(),
+            subject: card.subject.clone(),
+            grant_ids: card.grant_ids.clone(),
+            machine: write.machine.clone(),
+            sites: observed,
+            restored: true,
+        };
+        order
+            .registered
+            .insert(card.elicitation_id.clone(), (card.clone(), observation));
+        self.pending_browser_grants
+            .lock()
+            .unwrap()
+            .insert(card.elicitation_id.clone(), pending);
+        true
     }
 
     pub(crate) fn same_browser_offer(&self, question: &Question, id: &str) -> bool {
@@ -647,7 +825,11 @@ impl ManagementPlane {
         // deadline before and after the save.
         let expired = !always && deadline.is_none();
         let installed: Vec<AgentGrant> = batch.iter().map(|(row, _)| row.clone()).collect();
-        let raised = Raised::AfterRemovals(observed.before_request.removals_known);
+        let raised = if observed.restored {
+            Raised::BeforeStart
+        } else {
+            Raised::AfterRemovals(observed.before_request.removals_known)
+        };
         let raised_at_ms = Some(observed.before_request.wall_ms);
         let write = || {
             applying_recorded_card(record, raised_at_ms, raised, || {

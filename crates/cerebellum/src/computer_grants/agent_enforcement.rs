@@ -84,10 +84,10 @@ impl ComputerGrants {
             None
         } else {
             match crate::cingulate_client::answer_time::thirty_minute_window(now) {
-                Some(window) => Some(window),
+                Some(window) if self.can_be_timed(open) => Some(window),
                 // The answer's 30 minutes ran out before it was applied: it
                 // settles, and grants nothing.
-                None => return Ok(()),
+                _ => return Ok(()),
             }
         };
         self.agent_grants.upsert_app_answer(

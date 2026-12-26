@@ -41,8 +41,14 @@ use crate::fleet_permissions::Enclosed;
 use crate::health_sentences::Sentence;
 use crate::journal::call_records::ConsentEnding;
 
+mod own_cards;
+#[cfg(test)]
+pub(crate) use own_cards::same_agent;
+pub(crate) use own_cards::{writes_permission, Admitted, Gate, OwnPass};
 mod program;
+mod saved_write;
 use program::Waiting;
+pub(crate) use saved_write::{OptionWrite, SavedWrite};
 mod website;
 pub(crate) use website::agent_answer_precedes;
 pub(crate) use website::WebsiteEffect;
@@ -326,10 +332,13 @@ pub enum LetGo {
     /// answer: the card is detached and stays answerable, and its answer
     /// reaches the agent as a late answer.
     Detach,
-    /// Nobody is left to want the answer (the conversation is gone, the
-    /// session said goodbye, or the module is draining): the card is
-    /// withdrawn. A card a program's call is still suspended on is left open
-    /// instead.
+    /// The module stops. A card whose answer counts after the restart all the
+    /// same stays open, and the next call about the same thing joins it. Any
+    /// other is withdrawn.
+    Stopping,
+    /// Nobody is left to want the answer (the conversation is gone, or the
+    /// session said goodbye): the card is withdrawn. A card a program's call is
+    /// still suspended on is left open instead.
     Withdraw,
 }
 
@@ -437,6 +446,24 @@ pub struct CardLifecycle {
     /// a Your Chrome card with no confirmed detach and drop its grant intent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) program_waits: bool,
+    /// We decided to take this card back. It stays marked until Approvals confirms
+    /// it, so that a yes which comes first doesn't count, also after a restart.
+    /// Older builds ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) taken_back: bool,
+    /// The chat that asked is over, but the answer still counts for the Fonso. No
+    /// call joins the card any more. Older builds ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) chat_over: bool,
+    /// What the answer writes, for a card about websites in the Fonso's own browser or
+    /// about an app. Older builds ignore it: after a restart they take the card back
+    /// and ask again.
+    #[serde(
+        default,
+        deserialize_with = "saved_write::tolerant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) saved_write: Option<SavedWrite>,
     /// When the card was raised, by the desk's clock. An answer to it came no
     /// earlier, which bounds a 30-minute choice whose record carries no answer
     /// time. Absent from cards raised by older builds, which ignore it.
@@ -857,6 +884,8 @@ pub struct DrainReport {
     pub ignored: Vec<String>,
     /// Cards that could not be withdrawn, applied or saved in this pass.
     pub failed: Vec<String>,
+    /// Cards that were left to a call that waits on them.
+    pub waiting: Vec<String>,
     /// Rows this reader could not interpret.
     pub unread: usize,
     /// The cursor acknowledged, when the pass got that far.
@@ -899,6 +928,14 @@ pub struct ConsentDesk {
     /// arrival; without it the answer cannot grant a temporary permission.
     receipt_clock: Option<Arc<crate::agent_grants::WebsiteClock>>,
     unread_answers: std::sync::atomic::AtomicU64,
+    /// Whether Approvals lets the module read the answers to all of its cards.
+    offered: own_cards::Offered,
+    /// How many cards are on their way to Approvals.
+    filing: std::sync::atomic::AtomicUsize,
+    /// Told when a call stops waiting in place on a card.
+    left_waiting: tokio::sync::Notify,
+    /// The cards whose yes waits until the removals of permissions are read.
+    held_back: Mutex<BTreeSet<String>>,
 }
 
 struct RegistryUnavailable {
@@ -971,6 +1008,10 @@ impl ConsentDesk {
             started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
             unread_answers: Default::default(),
+            offered: Default::default(),
+            filing: Default::default(),
+            left_waiting: Default::default(),
+            held_back: Default::default(),
         }
     }
 
@@ -1003,6 +1044,10 @@ impl ConsentDesk {
             started_at_ms: crate::wall_clock_ms(),
             receipt_clock: None,
             unread_answers: Default::default(),
+            offered: Default::default(),
+            filing: Default::default(),
+            left_waiting: Default::default(),
+            held_back: Default::default(),
         }
     }
 
@@ -1074,9 +1119,11 @@ impl ConsentDesk {
     /// remembered without saving over that file.
     pub async fn session<'a>(&'a self, live: &'a LiveCall) -> Result<DeskSession<'a>, CallError> {
         let route = self.open_live_route(live).await?;
+        self.note_offer(route.features());
         let mut session = DeskSession {
             desk: self,
-            live,
+            live: Some(live),
+            own: None,
             route,
         };
         session.retry_reports().await;
@@ -1103,7 +1150,9 @@ impl ConsentDesk {
     /// The capabilities Cingulate advertises, read afresh from the daemon's
     /// catalog outside any agent's call. `None` when they can't be read.
     pub(crate) async fn peer_features(&self) -> Option<super::features::CingulateFeatures> {
-        self.opener.features().await
+        let features = self.opener.features().await;
+        self.note_offer(features);
+        features
     }
 
     /// The card cerebellum raised under `elicitation_id`, if it still holds it.
@@ -1119,6 +1168,7 @@ impl ConsentDesk {
             .filter(|card| {
                 card.lifecycle.answered
                     && !card.lifecycle.ended
+                    && !card.lifecycle.chat_over
                     && card.lifecycle.final_report.is_none()
             })
             .map(|card| card.session.clone())
@@ -1140,6 +1190,7 @@ impl ConsentDesk {
                 && !card.lifecycle.answered
                 && !card.lifecycle.ended
                 && !card.site_answer_is_void()
+                && !self.outlives_a_restart(card)
         })
     }
 
@@ -1182,6 +1233,8 @@ impl ConsentDesk {
                     && card.session == *session
                     && card.subject == subject
                     && !card.site_answer_is_void()
+                    && !card.lifecycle.chat_over
+                    && !self.is_lost_to_a_call(card)
             })
             .cloned()
     }
@@ -1494,7 +1547,11 @@ impl ConsentDesk {
     /// No route to the consent service is opened: the session has ended, so
     /// it can no longer authorize such a route.
     pub fn forget_session(&self, session: &SessionKey) -> Result<(), String> {
-        self.end_sessions(|owner| owner == session);
+        self.forget_chat(session, false)
+    }
+
+    fn forget_chat(&self, session: &SessionKey, agent_gone: bool) -> Result<(), String> {
+        self.end_sessions(|owner| owner == session, agent_gone);
         lock(&self.single_use)
             .approvals
             .retain(|(owner, _), _| owner != session);
@@ -1513,7 +1570,7 @@ impl ConsentDesk {
         epoch: u64,
     ) -> Result<(), String> {
         let ended = |session: &SessionKey| session.precedes(owner, scope_ref, epoch);
-        self.end_sessions(ended);
+        self.end_sessions(ended, false);
         lock(&self.single_use)
             .approvals
             .retain(|(session, _), _| !ended(session));
@@ -1554,7 +1611,7 @@ impl ConsentDesk {
             (sessions, open)
         };
         for session in &sessions {
-            self.forget_session(session)?;
+            self.forget_chat(session, true)?;
         }
         // An earlier attempt can have ended them here and failed to save that.
         let unsaved = *lock(&self.saving);
@@ -1569,11 +1626,16 @@ impl ConsentDesk {
         !lock(&self.single_use).approvals.is_empty()
     }
 
-    fn end_sessions(&self, ended: impl Fn(&SessionKey) -> bool) {
+    fn end_sessions(&self, ended: impl Fn(&SessionKey) -> bool, agent_gone: bool) {
         let mut website = lock(&self.website);
         website.end_sessions(&ended);
         let mut registry = lock(&self.registry);
+        let mut kept = BTreeSet::new();
         for card in registry.values_mut().filter(|card| ended(&card.session)) {
+            if self.keep_after_chat(card, agent_gone) {
+                kept.insert(card.elicitation_id.clone());
+                continue;
+            }
             card.lifecycle.ended = true;
             card.lifecycle.approval = None;
             if card.lifecycle.answered && card.lifecycle.final_report.is_none() {
@@ -1594,6 +1656,7 @@ impl ConsentDesk {
         let protected = website.protected(&registry);
         registry.retain(|id, card| {
             !ended(&card.session)
+                || kept.contains(id)
                 || protected.contains(id)
                 || (card.lifecycle.answered && !card.lifecycle.reported)
         });
@@ -1653,10 +1716,15 @@ fn prune_finished(registry: &mut HashMap<String, RaisedCard>, website: &WebsiteS
     }
 }
 
-/// One open route to Cingulate, for the life of one held call.
+/// One open route to Cingulate, for the life of one held call, or of one pass
+/// over the answers to all of this module's cards.
 pub struct DeskSession<'a> {
     desk: &'a ConsentDesk,
-    live: &'a LiveCall,
+    /// The call that opened the route. The module's own route has one only while
+    /// an ability's call reads on it.
+    live: Option<&'a LiveCall>,
+    /// Set on the module's own route, which files no card and waits on none.
+    own: Option<OwnPass<'a>>,
     route: Box<dyn CingulateRoute>,
 }
 
@@ -1687,20 +1755,23 @@ fn check_ability_turn_on(features: super::features::CingulateFeatures) -> Result
 }
 
 impl DeskSession<'_> {
+    /// The session that asks here. On the module's own route it can be one that
+    /// no card has.
     pub(crate) fn session_key(&self) -> &SessionKey {
-        self.live.session()
+        self.live
+            .map_or_else(|| own_cards::no_session(), LiveCall::session)
     }
 
     pub(crate) fn settlement_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
-        self.desk.settlement_lock(self.live.session())
+        self.desk.settlement_lock(self.session_key())
     }
 
     pub(crate) fn agent_id(&self) -> Option<&str> {
-        self.live.agent_id()
+        self.live?.agent_id()
     }
 
     pub(crate) fn is_held(&self) -> bool {
-        self.live.is_held()
+        self.live.is_some_and(LiveCall::is_held)
     }
 
     pub(crate) fn known_ids_for(&self, subject: &str) -> BTreeSet<String> {
@@ -1846,9 +1917,12 @@ impl DeskSession<'_> {
                 frozen_grant_ids,
             } => (card.into_details(), Some((store, frozen_grant_ids))),
         };
-        if !self.live.is_held() {
+        let Some(live) = self
+            .live
+            .filter(|live| self.own.is_none() && live.is_held())
+        else {
             return Err(Ending::NoCard(NoCard::CallEnded));
-        }
+        };
         let features = super::features::negotiated(self.route.features());
         let secret_use = card.kind == CardKind::SecretUse;
         let card = card.for_features(features);
@@ -1881,6 +1955,7 @@ impl DeskSession<'_> {
                 return Err(Ending::NoCard(NoCard::GrantStoreUnavailable { remedy }));
             }
         }
+        let _filing = self.desk.begin_filing();
         let result = self
             .route
             .call(wire::CONSENT_REQUEST, card.params.clone())
@@ -1908,7 +1983,7 @@ impl DeskSession<'_> {
             .and_then(Value::as_str)
             .ok_or(Ending::DeliveryFailed)?
             .to_string();
-        if card.kind == CardKind::UserBrowserSite && !self.live.is_held() {
+        if card.kind == CardKind::UserBrowserSite && !live.is_held() {
             return Err(Ending::NoCard(NoCard::CallEnded));
         }
         {
@@ -1923,7 +1998,7 @@ impl DeskSession<'_> {
                 .get(&elicitation_id)
                 .filter(|_| card.kind == CardKind::AbilityTurnOn)
             {
-                if !may_apply_from(existing, self.live)
+                if !may_apply_from(existing, live)
                     || existing.kind != card.kind
                     || existing.subject != subject
                 {
@@ -1936,7 +2011,7 @@ impl DeskSession<'_> {
                 elicitation_id.clone(),
                 RaisedCard {
                     elicitation_id: elicitation_id.clone(),
-                    session: self.live.session().clone(),
+                    session: live.session().clone(),
                     kind: card.kind,
                     subject: subject.to_string(),
                     grant_ids: card.grant_ids,
@@ -1944,7 +2019,7 @@ impl DeskSession<'_> {
                     next_steps: card.next_steps,
                     applied: false,
                     lifecycle: CardLifecycle {
-                        agent_id: self.live.agent_id().map(str::to_string),
+                        agent_id: live.agent_id().map(str::to_string),
                         deferred_use: card.kind.single_use()
                             || card.kind == CardKind::UserBrowserSite,
                         raised_at_ms: Some((self.desk.clock)()),
@@ -2008,7 +2083,9 @@ impl DeskSession<'_> {
         cancelled: impl Future<Output = C>,
     ) -> Woke<C> {
         let _person_wait = crate::tool_display::PersonWait::start();
-        let live = self.live;
+        let Some(live) = self.live.filter(|_| self.own.is_none()) else {
+            return Woke::RouteClosed;
+        };
         let route_closed = async {
             while live.is_held() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2086,7 +2163,7 @@ impl DeskSession<'_> {
             // Being asked to is a defect on this side.
             return (InCall::Settled(Ending::DeliveryFailed), None);
         };
-        if card.kind == CardKind::AbilityTurnOn && !may_apply_from(&card, self.live) {
+        if card.kind == CardKind::AbilityTurnOn && !self.reads(&card) {
             return (
                 InCall::Settled(Ending::NoCard(NoCard::AbilityCardBusy)),
                 None,
@@ -2105,7 +2182,13 @@ impl DeskSession<'_> {
                 let _ = self.detach_or_withdraw(elicitation_id).await;
                 return (InCall::Cancelled, None);
             }
-            Woke::Cancelled(LetGo::Withdraw) => {
+            Woke::Cancelled(LetGo::Stopping)
+                if self.desk.reads_own_cards() && card.write().is_some() =>
+            {
+                let _ = self.detach_or_withdraw(elicitation_id).await;
+                return (InCall::Cancelled, None);
+            }
+            Woke::Cancelled(LetGo::Withdraw | LetGo::Stopping) => {
                 self.withdraw_unless_held(&card).await;
                 return (InCall::Cancelled, None);
             }
@@ -2123,6 +2206,11 @@ impl DeskSession<'_> {
             return (InCall::Settled(Ending::DeliveryFailed), None);
         }
         if let Some(ending) = Ending::of_record(&record, &card) {
+            if matches!(ending, Ending::Granted { .. }) && self.desk.is_held_back(elicitation_id) {
+                // The reader saves this older yes once the removals are read.
+                let ask_id = elicitation_id.to_owned();
+                return (InCall::Pending { ask_id }, None);
+            }
             return (InCall::Settled(ending), Some(record));
         }
         self.park_detach(&card).await
@@ -2179,7 +2267,7 @@ impl DeskSession<'_> {
                 // settlement lock lets a pass that read the card before it was
                 // voided finish first; every later pass sees the voided card
                 // and acknowledges its answer without granting.
-                let settlement = self.desk.settlement_lock(self.live.session());
+                let settlement = self.settlement_lock();
                 let _pass = settlement.lock().await;
                 // A program that still waits for the card needs its intent.
                 if !crate::codemode::program_holds(elicitation_id) {
@@ -2245,6 +2333,7 @@ impl DeskSession<'_> {
     /// (`elicitation_not_owner`, `elicitation_not_found`): no answer to it
     /// can ever be read, so nothing else would clear it from the registry.
     pub async fn withdraw(&mut self, elicitation_id: &str) -> Result<Record, Ending> {
+        self.desk.note_taken_back(elicitation_id);
         match self
             .record(wire::CONSENT_WITHDRAW, wire::id_params(elicitation_id))
             .await
@@ -2319,7 +2408,8 @@ impl DeskSession<'_> {
             .filter(|card| {
                 id.is_none_or(|id| id == card.elicitation_id)
                     && (card.kind != CardKind::AbilityTurnOn || card.applied)
-                    && may_report_from(card, self.live)
+                    && (self.own.is_some()
+                        || self.live.is_some_and(|live| may_report_from(card, live)))
                     && card.lifecycle.final_report.is_some()
                     && !card.lifecycle.reported
                     && !card.lifecycle.report_undeliverable
@@ -2495,7 +2585,14 @@ impl DeskSession<'_> {
             } else {
                 let raw = self
                     .route
-                    .call(wire::CONSENT_ANSWERS, wire::answers_params(since))
+                    .call(
+                        wire::CONSENT_ANSWERS,
+                        if self.own.is_some() {
+                            wire::own_answers_params(since)
+                        } else {
+                            wire::answers_params(since)
+                        },
+                    )
                     .await
                     .map_err(|error| Ending::of_refusal(&error))?;
                 // One arrival reading for the whole page, taken before any of
@@ -2525,7 +2622,7 @@ impl DeskSession<'_> {
                 // on a later page invalidates an otherwise plausible prefix.
                 let mut other = Vec::new();
                 for record in page.records {
-                    if website_walk.observe(&record, self.desk, self.live) {
+                    if website_walk.observe(&record, self.desk, |card| self.reads(card)) {
                         website_records.push(record);
                     } else {
                         other.push(record);
@@ -2535,11 +2632,26 @@ impl DeskSession<'_> {
             };
             let applying_websites = final_cursor.is_some() && website_records.is_empty();
             for record in &mut records {
-                let card = self
+                let mut card = self
                     .desk
                     .raised(&record.elicitation_id)
-                    .filter(|card| may_apply_from(card, self.live));
+                    .filter(|card| self.reads(card));
+                // A session's own pass holds its lock already. Here the cards
+                // belong to many sessions.
+                let _settling = match card.as_ref().filter(|_| self.own.is_some()) {
+                    Some(found) => {
+                        let settling = self.desk.settlement_lock(&found.session);
+                        let settling = settling.lock_owned().await;
+                        card = self.desk.raised(&record.elicitation_id);
+                        Some(settling)
+                    }
+                    None => None,
+                };
                 let Some(card) = card else {
+                    if self.own.is_some() && self.desk.is_filing() {
+                        // It can be the card that is being filed right now.
+                        can_ack = false;
+                    }
                     if let Some(other) = self.desk.raised(&record.elicitation_id) {
                         if !other.lifecycle.ended {
                             can_ack = false;
@@ -2550,7 +2662,11 @@ impl DeskSession<'_> {
                 };
                 let turn_on = card.kind == CardKind::AbilityTurnOn;
                 let website = website_kind(card.kind);
-                if turn_on && ability.is_none() {
+                if turn_on
+                    && !card.lifecycle.ended
+                    && (ability.is_none()
+                        || !self.live.is_some_and(|live| may_apply_from(&card, live)))
+                {
                     // This call cannot settle ability cards, and must not
                     // consume their answers while draining other kinds.
                     can_ack &= card.lifecycle.acked;
@@ -2558,6 +2674,30 @@ impl DeskSession<'_> {
                 }
                 if report.failed.contains(&card.elicitation_id) {
                     continue;
+                }
+                let mut void = self.is_void(&card, record);
+                let mut _admitted = None;
+                let mut nobody_waits = false;
+                if let Some(pass) = self.own.filter(|_| !card.applied && !void) {
+                    // A call that waits on the card is the first to use its
+                    // answer. Only it can use one that allows a single action.
+                    if self.desk.waited_on(&card.elicitation_id) {
+                        can_ack = false;
+                        report.waiting.push(card.elicitation_id.clone());
+                        continue;
+                    }
+                    nobody_waits = pass.nobody_waits(&card, self.live);
+                    let admitted = pass.admit(&card, record);
+                    let after_removals = matches!(admitted, Admitted::AfterRemovals);
+                    self.desk.hold_back(&card.elicitation_id, after_removals);
+                    match admitted {
+                        Admitted::Now(hold) => _admitted = hold,
+                        Admitted::Later | Admitted::AfterRemovals => {
+                            report.failed.push(card.elicitation_id.clone());
+                            continue;
+                        }
+                        Admitted::Never => void = true,
+                    }
                 }
                 seen.push(card.elicitation_id.clone());
                 if card.kind == CardKind::UserBrowserSite
@@ -2597,8 +2737,8 @@ impl DeskSession<'_> {
                     }
                     continue;
                 }
-                if let Some(enclosures) =
-                    enclosures.filter(|_| website && !website_walk.duplicate(&card.elicitation_id))
+                if let Some(enclosures) = enclosures
+                    .filter(|_| website && !void && !website_walk.duplicate(&card.elicitation_id))
                 {
                     enclosures.take_in(&card, record).await;
                 }
@@ -2606,7 +2746,16 @@ impl DeskSession<'_> {
                 let Some(ending) = Ending::of_record(record, &card) else {
                     continue;
                 };
-                let result = if let Some(ability) = ability.filter(|_| turn_on) {
+                let result = if void {
+                    // The flow only hears that its card is over. An ability's
+                    // card has none here.
+                    let told = if turn_on {
+                        Ok(Apply::NoRecord)
+                    } else {
+                        apply(&card, record, &Ending::Withdrawn)
+                    };
+                    told.map(|_| (Apply::NoRecord, None))
+                } else if let Some(ability) = ability.filter(|_| turn_on) {
                     if matches!(ending, Ending::Granted { .. }) {
                         ability.allow(self, &card).await.map(|saved| {
                             (
@@ -2647,6 +2796,7 @@ impl DeskSession<'_> {
                         continue;
                     }
                 };
+                let mut nobody_left = None;
                 // Whoever waits for this answer hears that it allows nothing, whether the
                 // removal was found before the answer was applied or only then.
                 let (applied, ending) = match (applied, ending) {
@@ -2654,8 +2804,19 @@ impl DeskSession<'_> {
                         (Apply::NoRecord, Ending::Declined { choice_id })
                     }
                     (Apply::RemovedSince, ending) => (Apply::NoRecord, ending),
+                    (_, Ending::Granted { choice_id }) if void => {
+                        if card.lifecycle.ended || card.lifecycle.chat_over {
+                            nobody_left = Some(ExecutionReport {
+                                execution: Execution::ApprovedNotExecuted,
+                                reason: Some(ExecutionReason::SessionEnded),
+                            });
+                        }
+                        (Apply::NoRecord, Ending::Declined { choice_id })
+                    }
                     unchanged => unchanged,
                 };
+                let execution = nobody_left.or(execution);
+
                 let failed_agent_website = agent_website_kind(card.kind)
                     && applied == Apply::NoRecord
                     && matches!(ending, Ending::Granted { .. });
@@ -2675,6 +2836,18 @@ impl DeskSession<'_> {
                     Some(ExecutionReport {
                         execution: Execution::ApprovedNotExecuted,
                         reason: Some(ExecutionReason::RefusedAtDispatch),
+                    })
+                } else {
+                    execution
+                };
+                let execution = if nobody_waits
+                    && execution.is_none()
+                    && applied == Apply::Applied
+                    && matches!(&ending, Ending::Granted { choice_id } if choice_id != "allow_once")
+                {
+                    Some(ExecutionReport {
+                        execution: Execution::ApprovedNotExecuted,
+                        reason: Some(ExecutionReason::NobodyWaits),
                     })
                 } else {
                     execution
@@ -2783,7 +2956,14 @@ impl DeskSession<'_> {
             && report.failed.is_empty()
             && self
                 .route
-                .call(wire::CONSENT_ACK, wire::ack_params(cursor))
+                .call(
+                    wire::CONSENT_ACK,
+                    if self.own.is_some() {
+                        wire::own_ack_params(cursor)
+                    } else {
+                        wire::ack_params(cursor)
+                    },
+                )
                 .await
                 .is_ok()
         {

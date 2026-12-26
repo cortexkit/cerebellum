@@ -311,7 +311,7 @@ impl AgentGrants {
         self
     }
 
-    pub(super) fn moment(&self) -> Moment {
+    pub(crate) fn moment(&self) -> Moment {
         Moment {
             uptime_ms: self.elapsed_now().map(|now| now.as_nanos() / 1_000_000),
             wall_ms: self.now_ms(),

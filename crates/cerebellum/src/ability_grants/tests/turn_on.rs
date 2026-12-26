@@ -95,6 +95,7 @@ fn cingulate_with(card_check_setting: bool) -> Arc<ScriptedCingulate> {
         card_check_setting,
         permissions_sign: false,
         option_grant: false,
+        own_cards: false,
     }));
     service
 }
@@ -495,9 +496,21 @@ fn login(id: &str, owner: &LiveCall) -> RaisedCard {
 
 #[tokio::test]
 async fn raising_session_drain_awaits_fresh_choices_in_feed_order_before_lookup() {
+    answers_apply_in_feed_order(false).await;
+}
+
+/// With a route of the module's own, an ability's card is still settled only by a call
+/// of the chat that asked.
+#[tokio::test]
+async fn the_modules_own_route_settles_the_askers_ability_card_in_feed_order() {
+    answers_apply_in_feed_order(true).await;
+}
+
+async fn answers_apply_in_feed_order(own_cards: bool) {
     let home = DataHome::new();
     let store = home.store(Some(MACHINE));
     let service = cingulate();
+    service.offer_own_cards(own_cards);
     let owner = live("original");
     let other = live("other");
     let registry = Arc::new(Registry::default());
@@ -588,16 +601,21 @@ async fn raising_session_drain_awaits_fresh_choices_in_feed_order_before_lookup(
     );
     assert_eq!(publish.lock().unwrap().len(), 1);
     let calls = service.calls();
+    let (answers, ack) = if own_cards {
+        (wire::own_answers_params(0), wire::own_ack_params(1))
+    } else {
+        (json!({"since": 0}), json!({"cursor": 1}))
+    };
     assert_eq!(
         calls[3..],
         [
-            (wire::CONSENT_ANSWERS.into(), json!({"since": 0})),
+            (wire::CONSENT_ANSWERS.into(), answers),
             (wire::CONSENT_GET.into(), json!({"elicitation_id": ASK})),
             (
                 wire::CONSENT_REPORT_EXECUTION.into(),
                 json!({"elicitation_id": ASK, "execution": "executed"})
             ),
-            (wire::CONSENT_ACK.into(), json!({"cursor": 1})),
+            (wire::CONSENT_ACK.into(), ack),
         ]
     );
     assert_eq!(

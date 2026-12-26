@@ -2611,6 +2611,8 @@ impl Context<'_> {
             pending["input_dispatched"] = json!(false);
             return Err(pending);
         }
+        // The module's reader leaves the answer to this call until it is settled.
+        let _waiting = self.planes.consent.wait_in_place(ask_id);
         let holding = SiteCardHold::enter(&self.planes.user_browser_cards, ask_id);
         let mut upgrade = usage.hold(self, &grant, &expected);
         drop(settlement);

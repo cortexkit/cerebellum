@@ -51,6 +51,15 @@ pub fn ack_params(cursor: i64) -> Value {
     json!({"cursor": cursor})
 }
 
+/// The answers to every card of this module, on a route without a session.
+pub fn own_answers_params(since: i64) -> Value {
+    json!({"since": since, "all_scopes": true})
+}
+
+pub fn own_ack_params(cursor: i64) -> Value {
+    json!({"cursor": cursor, "all_scopes": true})
+}
+
 /// What the requester did with an answered card, reported once it is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,6 +77,9 @@ pub enum ExecutionReason {
     TargetGone,
     GrantStoreUnavailable,
     RefusedAtDispatch,
+    /// The permission is saved, but whoever asked is gone, so this one use
+    /// didn't happen.
+    NobodyWaits,
 }
 
 impl ExecutionReason {
@@ -77,6 +89,7 @@ impl ExecutionReason {
             Self::TargetGone => "target_gone",
             Self::GrantStoreUnavailable => "grant_store_unavailable",
             Self::RefusedAtDispatch => "refused_at_dispatch",
+            Self::NobodyWaits => "nobody_waits",
         }
     }
 }

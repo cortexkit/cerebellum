@@ -245,6 +245,7 @@ impl CingulateRoute for ServiceRoute {
             card_check_setting,
             permissions_sign: false,
             option_grant: false,
+            own_cards: false,
         })
     }
     fn call<'a>(
@@ -376,7 +377,7 @@ pub(crate) async fn drain_call(planes: &Planes, channel: u16, epoch: u32) {
     planes.routes.remove(drain_channel, epoch);
 }
 
-struct Running;
+pub(crate) struct Running;
 impl crate::management::TargetResolver for Running {
     fn resolve(&self, bundle: &str) -> cerebellum_computer::platform::TargetResolution {
         cerebellum_computer::platform::TargetResolution::Resolved(
@@ -392,7 +393,7 @@ impl crate::management::TargetResolver for Running {
     }
 }
 
-fn app_planes() -> Planes {
+pub(crate) fn app_planes() -> Planes {
     let mut planes = crate::tests::management_bound_planes_with_admission_facts(
         1,
         1,
@@ -406,7 +407,7 @@ pub(crate) fn app_request(corr: u64) -> Frame {
     Frame::build_with_version(PROTOCOL_VERSION, FrameType::Request, Flags::new(false, Priority::Interactive, false), 1, 1, corr, serde_json::to_vec(&json!({"method":"computer.open_target","params":{"bundle_identity":"com.example.Editor"}})).unwrap()).unwrap()
 }
 
-async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Value {
+pub(crate) async fn wire_reply(rx: &mut tokio::sync::mpsc::Receiver<Frame>) -> Value {
     let frame = tokio::time::timeout(HANG_GUARD, rx.recv())
         .await
         .expect("the holder replies")
