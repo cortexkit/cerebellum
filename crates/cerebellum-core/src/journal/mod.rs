@@ -14,6 +14,7 @@ use crate::identity::SessionKind;
 
 use step::{Accounting, Change, Eviction};
 
+mod appended;
 pub mod codec;
 pub mod late_events;
 pub mod origin;

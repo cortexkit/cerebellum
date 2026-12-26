@@ -248,6 +248,16 @@ mod tests {
         assert_eq!(pin["email-rules"], 2);
     }
 
+    /// The release before the first build that appends steps to an audit journal
+    /// must already read that form, so going back one version keeps the journal.
+    #[test]
+    fn the_audit_journal_reader_is_listed_at_version_5() {
+        assert!(readable_formats().contains(&DurableFormat::new("audit-journal", 5)));
+        let pin = std::fs::read(release_formats_path()).unwrap();
+        let pin: BTreeMap<String, u64> = serde_json::from_slice(&pin).unwrap();
+        assert_eq!(pin["audit-journal"], 5);
+    }
+
     #[test]
     fn restore_latency_is_listed_for_the_staging_floor_gate() {
         assert!(readable_formats().contains(&cerebellum_computer::dispatch::RESTORE_LATENCY_FORMAT));
