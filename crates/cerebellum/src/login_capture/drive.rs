@@ -9,10 +9,7 @@
 use serde_json::{json, Value};
 
 use super::navigate::{NetError, ANSWER_CHECK_MS, ONCE_MORE};
-use super::{
-    CaptureBrowser, CapturePresentError, CookieHeader, CookieHeaderError,
-    WINDOWS_FOREGROUND_REFUSAL,
-};
+use super::{CaptureBrowser, CookieHeader, CookieHeaderError};
 use crate::browser_launch::BrowserProcessLiveness;
 use crate::browser_session::NavigationDriveError;
 
@@ -69,7 +66,11 @@ pub(super) enum Trouble {
 
 impl Trouble {
     /// Find out what is wrong with a browser that just failed with `error`.
-    fn of(browser: &mut dyn CaptureBrowser, error: &CaptureDriveError, deadline_ms: u64) -> Self {
+    pub(super) fn of(
+        browser: &mut dyn CaptureBrowser,
+        error: &CaptureDriveError,
+        deadline_ms: u64,
+    ) -> Self {
         if *error == CaptureDriveError::BrowserEnded
             || browser.liveness() == BrowserProcessLiveness::Gone
         {
@@ -105,69 +106,37 @@ impl Trouble {
     }
 }
 
-/// Why the sign-in window wasn't handed to the person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PresentFailure {
-    Browser(Trouble),
-    WindowsForegroundDenied,
-}
-
-impl PresentFailure {
-    pub(super) fn of(
-        browser: &mut dyn CaptureBrowser,
-        error: &CapturePresentError,
-        deadline_ms: u64,
-    ) -> Self {
-        match error {
-            CapturePresentError::WindowsForegroundDenied => Self::WindowsForegroundDenied,
-            CapturePresentError::Drive(error) => {
-                Self::Browser(Trouble::of(browser, error, deadline_ms))
-            }
-        }
-    }
-
-    pub(super) fn refusal(self) -> Value {
-        const ASK_FIRST: &str =
-            "Ask the person whether they still want to sign in. Capture again only if they do.";
-        let (message, remedy) = match self {
-            Self::WindowsForegroundDenied => (WINDOWS_FOREGROUND_REFUSAL, "retry the capture"),
-            Self::Browser(Trouble::BrowserEnded) => (
-                "The browser window was closed, or the browser ended, before the person could sign in.",
-                ASK_FIRST,
-            ),
-            Self::Browser(Trouble::WindowClosed) => (
-                "The browser window was closed before the person could sign in.",
-                ASK_FIRST,
-            ),
-            Self::Browser(Trouble::BrowserHung) => (
-                "The browser stopped responding while it was showing the sign-in window.",
-                ONCE_MORE,
-            ),
-            Self::Browser(Trouble::StepTimedOut) => (
-                "The browser didn't show the sign-in window in time.",
-                ONCE_MORE,
-            ),
-            Self::Browser(Trouble::StepRefused) => (
-                "The browser didn't carry out a step of showing the sign-in window.",
-                ONCE_MORE,
-            ),
-            Self::Browser(Trouble::ToolFailed) => (
-                "This tool failed while it was showing the sign-in window.",
-                ONCE_MORE,
-            ),
-        };
-        json!({"stage": "present", "message": message, "remedy": remedy})
-    }
-
-    /// The kind of failure as the journal's outcome text names it. `None` for
-    /// a window Windows kept in the background: the browser did its part, so
-    /// that record names only the refusal.
-    pub(super) fn kind(self) -> Option<&'static str> {
-        match self {
-            Self::Browser(trouble) => Some(trouble.kind()),
-            Self::WindowsForegroundDenied => None,
-        }
-    }
+/// The refusal when the sign-in window couldn't be shown to the person.
+pub(super) fn present_refusal(trouble: Trouble) -> Value {
+    const ASK_FIRST: &str =
+        "Ask the person whether they still want to sign in. Capture again only if they do.";
+    let (message, remedy) = match trouble {
+        Trouble::BrowserEnded => (
+            "The browser window was closed, or the browser ended, before the person could sign in.",
+            ASK_FIRST,
+        ),
+        Trouble::WindowClosed => (
+            "The browser window was closed before the person could sign in.",
+            ASK_FIRST,
+        ),
+        Trouble::BrowserHung => (
+            "The browser stopped responding while it was showing the sign-in window.",
+            ONCE_MORE,
+        ),
+        Trouble::StepTimedOut => (
+            "The browser didn't show the sign-in window in time.",
+            ONCE_MORE,
+        ),
+        Trouble::StepRefused => (
+            "The browser didn't carry out a step of showing the sign-in window.",
+            ONCE_MORE,
+        ),
+        Trouble::ToolFailed => (
+            "This tool failed while it was showing the sign-in window.",
+            ONCE_MORE,
+        ),
+    };
+    json!({"stage": "present", "message": message, "remedy": remedy})
 }
 
 /// Read the cookies the holder's request would send, a second time if the

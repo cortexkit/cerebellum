@@ -139,7 +139,7 @@ impl CaptureBrowser for LocalPageBrowser {
         self.real.navigate(&self.page_url, deadline_ms)
     }
 
-    fn present(&mut self, _deadline_ms: u64) -> Result<(), CapturePresentError> {
+    fn present(&mut self, _deadline_ms: u64) -> Result<SignInWindow, CaptureDriveError> {
         panic!("a page that never answered must not be shown to the person")
     }
 

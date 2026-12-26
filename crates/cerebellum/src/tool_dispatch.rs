@@ -180,11 +180,16 @@ pub(super) async fn capture_browser_login(
             let _ = finalized.send(());
         }
     });
-    json!({
+    let mut reply = json!({
         "outcome":"capture_pending", "origin":handoff.origin,
         "expires_in_ms":handoff.expires_in_ms,
         "message":"The capture result will arrive later as a notice; do not poll for it."
-    })
+    });
+    // The text an agent reads shows a reply's `remedy`, but not its `message`.
+    if handoff.window == login_capture::SignInWindow::BehindOtherWindows {
+        reply["remedy"] = json!(login_capture::WINDOW_BEHIND_NOTICE);
+    }
+    reply
 }
 
 /// Resolves to whether this call's reply is the `capture_pending` the caller

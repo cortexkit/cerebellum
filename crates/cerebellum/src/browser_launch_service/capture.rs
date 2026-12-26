@@ -1,8 +1,8 @@
 use super::*;
 use crate::browser_choice::{launch::not_configured, BrowserChoice};
 use crate::login_capture::{
-    CaptureBrowser, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement, CapturePresentError,
-    CaptureScratch,
+    CaptureBrowser, CaptureLaunchRefusal, CaptureLauncher, CapturePlacement, CaptureScratch,
+    SignInWindow,
 };
 use control_launch::Executable;
 
@@ -391,8 +391,12 @@ impl crate::login_capture::CaptureBrowser for ProductionCaptureBrowser {
             .map_err(Into::into)
     }
 
-    fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError> {
-        capture_drive(self.process.present(CAPTURE_CONTEXT_KEY, deadline_ms)).map_err(Into::into)
+    fn present(
+        &mut self,
+        deadline_ms: u64,
+    ) -> Result<SignInWindow, crate::login_capture::CaptureDriveError> {
+        capture_drive(self.process.present(CAPTURE_CONTEXT_KEY, deadline_ms))
+            .map(|()| SignInWindow::InFront)
     }
 
     fn main_frame_url(

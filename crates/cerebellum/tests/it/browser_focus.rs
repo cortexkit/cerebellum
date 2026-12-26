@@ -49,7 +49,7 @@ const HANDOFF: &[(&str, &str, &[&str])] = &[
     (WINDOWS_PROCESS, "fn present(", &["present_window"]),
     (
         WINDOWS_CAPTURE,
-        "fn present(&mut self, deadline_ms: u64) -> Result<(), CapturePresentError>",
+        "fn present(&mut self, deadline_ms: u64) -> Result<SignInWindow, CaptureDriveError>",
         &["present_window"],
     ),
     (
