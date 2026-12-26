@@ -3,7 +3,7 @@ import { ServiceContract } from "./contract.mjs";
 import { MARK_ACK_MS, observerUnavailable } from "./epochs.mjs";
 import { bounded, DEADLINES, DETACH_MS, Refusal, releaseUnconfirmed } from "./errors.mjs";
 import { classifyCommand, FRAME_RECTS_METHOD, HAS_FOCUS_METHOD, NATIVE_SELECT_METHOD, TYPE_CLEAR_STATE_METHOD, PREPARE_TYPE_CLEAR_METHOD, resolveParams, verifyRuntime } from "./commands.mjs";
-import { CHOOSE_OPTION } from "./runtime-functions.mjs";
+import { CHOOSE_OPTION, LEGACY_CHOOSE_OPTION } from "./runtime-functions.mjs";
 import { Frames } from "./frames.mjs";
 import { FrameGeometry } from "./frame-geometry.mjs";
 import { retryExpiredScreenshot, screenshotFrameRects } from "./screenshot-frames.mjs";
@@ -81,7 +81,7 @@ function isFocusTraversalPair(down, up) {
     && isTab(down.params) && isTab(up.params);
 }
 
-export function validatePlan(plan) {
+export function validatePlan(plan, boundNativeSelect = true) {
   if (!closed(plan, ["version", "action", "tab", "url", "opener_tab", "interaction_epoch", "observer_continuity", "commands", "navigation_guard", "focus_hold", "leave_extension_frame"]) || plan.version !== 2) throw new Refusal("invalid_plan");
   const fields = {
     status: ["version", "action"], close: ["version", "action"],
@@ -101,7 +101,7 @@ export function validatePlan(plan) {
       // Chrome can expose an empty loader before a document commits. Preserve
       // top-level reads; frame resolution still rejects such a scope for input.
       if (!closed(command, ["method", "params", "frame_id", "session_id", "loader_id"]) || ["frame_id", "session_id", "loader_id"].some(key => key in command && (typeof command[key] !== "string" || !command[key] && key !== "loader_id")) || ["frame_id", "session_id", "loader_id"].some(key => key in command) && !["frame_id", "session_id", "loader_id"].every(key => key in command)) throw new Refusal("invalid_plan");
-      classifyCommand(command);
+      classifyCommand(command, boundNativeSelect);
       const { method, params } = command;
       if (method === PREPARE_TYPE_CLEAR_METHOD && !plan.navigation_guard) throw new Refusal("invalid_command");
       const keyEvent = method === "Input.dispatchKeyEvent";
@@ -562,9 +562,10 @@ export class Agent {
   }
 
   async prepare(route, command, epoch) {
-    const plan = validatePlan(command);
+    const boundNativeSelect = this.contract.has(43);
+    const plan = validatePlan(command, boundNativeSelect);
     for (const item of plan.commands ?? []) await verifyRuntime(item);
-    const state = { plan, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
+    const state = { plan, boundNativeSelect, route: routeKey(route), epoch, cancelled: false, input: false, attached: false };
     this.active.add(state);
     try {
       this.alive(state);
@@ -1301,13 +1302,13 @@ export class Agent {
     let readObservation = null;
     let preSampleAttempted = false;
     let readFailure;
-    const hasInput = state.plan.commands.some(command => classifyCommand(command) === "input");
+    const hasInput = state.plan.commands.some(command => classifyCommand(command, state.boundNativeSelect) === "input");
     // A focus result can authorize later input, but taking the sample is not input.
     const needsInputBaseline = hasInput || state.plan.commands.some(command => [HAS_FOCUS_METHOD, TYPE_CLEAR_STATE_METHOD].includes(command.method));
     const focusPreparation = state.plan.commands.length === 1 && state.plan.commands[0].method === FOCUS_EMULATION;
     const paintedFrames = new Set();
     const hasRead = state.plan.commands.some(command => ["Accessibility.getFullAXTree", "DOM.getFlattenedDocument", "DOM.getOuterHTML", "Page.captureScreenshot"].includes(command.method));
-    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command) === "read");
+    const metadataOnly = !needsInputBaseline && !hasRead && state.plan.commands.every(command => classifyCommand(command, state.boundNativeSelect) === "read");
     const baseline = this.baselines.get(state.tabId);
     probeReadDiagnostic("plan_baseline", { tabId: state.tabId, hasInput, hasRead, baselinePresent: !!baseline, baselineEpoch: baseline?.epoch, planEpoch: state.plan.interaction_epoch, commandCount: state.plan.commands.length });
     if (needsInputBaseline && (!baseline || !Number.isSafeInteger(state.plan.interaction_epoch) || baseline.epoch !== state.plan.interaction_epoch)) {
@@ -1343,7 +1344,7 @@ export class Agent {
         previousCapture = undefined;
         continue;
       }
-      const kind = classifyCommand(command);
+      const kind = classifyCommand(command, state.boundNativeSelect);
       const checkInput = kind === "input" || focusCheck || clearState;
       const rootRead = kind === "read" && !needsInputBaseline;
       const scope = command.frame_id ? await state.frames.resolve(command, rootRead) : null;
@@ -1370,8 +1371,15 @@ export class Agent {
           if (!Number.isSafeInteger(executionContextId) || executionContextId <= 0) throw new Error("Isolated world unavailable");
           const { object } = await state.frames.send(target, "DOM.resolveNode", { backendNodeId: command.params.backendNodeId, executionContextId });
           if (typeof object?.objectId !== "string" || !object.objectId) throw new Error("Native option unavailable");
+          const params = { objectId: object.objectId, functionDeclaration: LEGACY_CHOOSE_OPTION, returnByValue: true };
+          if (state.boundNativeSelect) {
+            const { object: select } = await state.frames.send(target, "DOM.resolveNode", { backendNodeId: command.params.selectBackendNodeId, executionContextId });
+            if (typeof select?.objectId !== "string" || !select.objectId) throw new Error("Native select unavailable");
+            params.arguments = [{ objectId: select.objectId }];
+            params.functionDeclaration = CHOOSE_OPTION;
+          }
           await state.frames.resolve(command);
-          command = { ...command, method: "Runtime.callFunctionOn", params: { objectId: object.objectId, functionDeclaration: CHOOSE_OPTION, returnByValue: true } };
+          command = { ...command, method: "Runtime.callFunctionOn", params };
         }
         const discharged = releaseDischarged(command);
         const pressed = discharged && state.held?.get(discharged);
