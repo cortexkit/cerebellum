@@ -806,13 +806,21 @@ async fn a_joined_app_card_offers_what_the_first_one_said() {
             .then(wire::CONSENT_REQUEST, created());
         let desk = ConsentDesk::new(Arc::new(cingulate));
         for (session, says) in [("sc_head_first", offered), ("sc_head_second", !offered)] {
-            let mut card = vector_card(CardKind::AppControl);
+            let mut body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
             if says {
-                card.params["facts"]
+                body["params"]["facts"]
                     .as_array_mut()
                     .unwrap()
                     .push(json!({"label": "Accessibility", "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."}));
             }
+            let card = FixtureCard::from_wire_vector(
+                CardKind::AppControl,
+                &body,
+                Duration::from_secs(60),
+                None,
+                None,
+            )
+            .unwrap();
             let (live, _) = live_call(session);
             let mut session = desk.session(&live).await.unwrap();
             let id = session
