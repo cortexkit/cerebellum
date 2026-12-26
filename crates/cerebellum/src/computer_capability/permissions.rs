@@ -415,8 +415,8 @@ fn missing_permission_remedy(_service: PermissionService, label: &str) -> String
     let program = std::env::current_exe().unwrap_or_default();
     let name = listed_name(&program);
     format!(
-        "{} If the permission is still unavailable, restart Browser and Computer Use with \
-         `ck module restart cerebellum`.",
+        "{} If the permission is still unavailable, \
+         restart Browser and Computer Use with `ck module restart cerebellum`.",
         turn_on_in_settings(name, label)
     )
 }

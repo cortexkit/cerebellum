@@ -60,6 +60,10 @@ const FORMATS: &[(&str, Then)] = &[
             "AgentGrants::remove_agent, which refuses the signed records for good and keeps them",
         ),
     ),
+    (
+        "grant-revokes-unread",
+        Kept("it says that a removal couldn't be read, so nobody knows whose it is"),
+    ),
     ("launch-attestation", Kept(JOURNAL)),
     ("launch-recovery-clear", Kept(JOURNAL)),
     (

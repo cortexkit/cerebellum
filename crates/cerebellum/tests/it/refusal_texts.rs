@@ -375,7 +375,11 @@ fn every_refusal_reason_has_its_own_remedy_or_a_text() {
 #[test]
 fn every_sentence_that_asks_for_a_restart_names_the_command() {
     const ASKS: &str = "estart Browser and Computer Use";
-    const COMMAND: &str = " with `ck module restart cerebellum`";
+    // In a sentence, and after a colon, as health writes it.
+    const COMMAND: [&str; 2] = [
+        " with `ck module restart cerebellum`",
+        ": `ck module restart cerebellum`",
+    ];
     let mut files = Vec::new();
     rust_files(&crate_root().join("src"), &mut files);
     let test_files = source_scan::test_only_module_files(&files);
@@ -389,7 +393,7 @@ fn every_sentence_that_asks_for_a_restart_names_the_command() {
             }
             for rest in after(&line, ASKS) {
                 sentences += 1;
-                if !rest.starts_with(COMMAND) {
+                if !COMMAND.iter().any(|command| rest.starts_with(command)) {
                     without.push(format!("{}:{number}", file.display()));
                 }
             }
@@ -397,7 +401,8 @@ fn every_sentence_that_asks_for_a_restart_names_the_command() {
     }
     assert!(
         without.is_empty(),
-        "add{COMMAND} to the sentences at {without:#?}"
+        "add{} to the sentences at {without:#?}",
+        COMMAND[0]
     );
     assert!(sentences >= 8, "only {sentences} sentences were found");
 }
