@@ -1983,6 +1983,10 @@ struct Registry {
 pub struct BrowserSessions {
     /// L1 and the registry's condition variable.
     registry: Arc<(Mutex<Registry>, Condvar)>,
+    /// Told of each new active session, for the sweeper that sleeps without one.
+    activated: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    sweeps: Arc<std::sync::atomic::AtomicUsize>,
     /// L3.
     shutdown: Arc<Mutex<ShutdownSide>>,
     signed_in: Arc<crate::browser_signed_in::SignedInDomains>,
@@ -2560,6 +2564,7 @@ impl BrowserSessions {
             route_key,
             browser_session_id.clone(),
         )));
+        self.activated.notify_waiters();
         LaunchSlot::Acquired { browser_session_id }
     }
 
