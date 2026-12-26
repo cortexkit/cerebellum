@@ -808,10 +808,7 @@ async fn a_joined_app_card_offers_what_the_first_one_said() {
         for (session, says) in [("sc_head_first", offered), ("sc_head_second", !offered)] {
             let mut body = json!({"params": vector("cerebellum-ref-request.json")["params"]});
             if says {
-                body["params"]["facts"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!({"label": "Accessibility", "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."}));
+                body["params"]["facts"] = json!([{"label": "Accessibility", "value": "This also switches on your desktop's accessibility support, so that Fonsos can see your apps."}]);
             }
             let card = FixtureCard::from_wire_vector(
                 CardKind::AppControl,
