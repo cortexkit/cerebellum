@@ -68,6 +68,13 @@ $scratch = Join-Path $env:RUNNER_TEMP "ck-real-browser-$([Guid]::NewGuid())"
 $null = New-Item -ItemType Directory -Path $scratch
 $daemon = $null
 
+# With JSON messages, cargo's own output doesn't say what the compiler found.
+function Write-CompilerErrors($Messages) {
+    $Messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
+        $_.reason -eq 'compiler-message' -and $_.message.level -eq 'error'
+    } | ForEach-Object { [Console]::Error.WriteLine($_.message.rendered) }
+}
+
 function Find-CargoExecutable($Messages, [string] $Name) {
     $executables = @($Messages | ForEach-Object { ConvertFrom-Json $_ } | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.target.name -eq $Name -and $_.executable
@@ -100,13 +107,21 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Peer trust tests failed (exit $LASTEXITCODE)." }
     $artifacts = cargo build --locked --release -p cerebellum-bridge-protocol --features bridge-test-identities `
         --bin peer-trailer --message-format=json
-    if ($LASTEXITCODE -ne 0) { throw "Could not build peer-trailer (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $code = $LASTEXITCODE
+        Write-CompilerErrors $artifacts
+        throw "Could not build peer-trailer (exit $code)."
+    }
     $env:CK_IMAGE_TEST_TRAILER = Find-CargoExecutable $artifacts 'peer-trailer'
 
     Set-FixtureChrome
     $artifacts = cargo build --locked --release -p cerebellum-native-host --no-default-features `
         --bin ck-cerebellum-native-host --message-format=json
-    if ($LASTEXITCODE -ne 0) { throw "Could not build the host without fixture diagnostics (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $code = $LASTEXITCODE
+        Write-CompilerErrors $artifacts
+        throw "Could not build the host without fixture diagnostics (exit $code)."
+    }
     $plainHost = Find-CargoExecutable $artifacts 'ck-cerebellum-native-host'
     $extensionFixture = Join-Path $PSScriptRoot 'extension-session.py'
     python $extensionFixture --scan-release $plainHost
@@ -114,12 +129,20 @@ try {
 
     $artifacts = cargo test --locked --release -p cerebellum-native-host --features bridge-test-identities `
         --test real_browser_ci --no-run --message-format=json
-    if ($LASTEXITCODE -ne 0) { throw "Could not build the release host fixtures (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $code = $LASTEXITCODE
+        Write-CompilerErrors $artifacts
+        throw "Could not build the release host fixtures (exit $code)."
+    }
     $hostImage = Find-CargoExecutable $artifacts 'ck-cerebellum-native-host'
 
     $artifacts = cargo test --locked --release -p cerebellum --features bridge-test-identities `
         --test bridge_peer_ci --no-run --message-format=json
-    if ($LASTEXITCODE -ne 0) { throw "Could not build the scratch Subc daemon fixture (exit $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) {
+        $code = $LASTEXITCODE
+        Write-CompilerErrors $artifacts
+        throw "Could not build the scratch Subc daemon fixture (exit $code)."
+    }
     $testExe = Find-CargoExecutable $artifacts 'bridge_peer_ci'
     $server = Find-CargoExecutable $artifacts 'ck-cerebellum'
     $env:CK_BRIDGE_CI_COORD = $scratch

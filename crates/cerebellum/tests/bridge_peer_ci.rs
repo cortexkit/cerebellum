@@ -30,7 +30,7 @@ async fn signed_listener_round_trips_with_real_extension() {
     #[cfg(windows)]
     {
         subc_os::windows_acl::restrict_current_process().unwrap();
-        cerebellum_windows::let_own_programs_verify_this_process().unwrap();
+        cerebellum_windows::leave_image_query_to_the_person().unwrap();
     }
     let coord = PathBuf::from(std::env::var_os("CK_BRIDGE_CI_COORD").unwrap());
     let bridge = UserBrowserBridge::new();
