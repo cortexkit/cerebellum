@@ -13,7 +13,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::scope_watch::{CorrelationRange, Correlations};
 
-pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(290);
+/// How long the service may take to answer. It gives the person 285 seconds, and
+/// an older one 290.
+pub(crate) const CONFIRM_LIMIT: Duration = Duration::from_secs(295);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cause {

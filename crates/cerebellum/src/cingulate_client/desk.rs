@@ -1012,10 +1012,16 @@ impl ConsentDesk {
 
     /// Whether a card of ours still waits for an answer that counts. An answer
     /// that no call has fetched yet isn't known here, so its card still waits.
+    /// After an hour nobody expects the answer any more, and some cards never get
+    /// one. They must not hold back a restart for ever.
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn any_waiting(&self) -> bool {
+        const EXPECTED_FOR_MS: u64 = 60 * 60 * 1_000;
+        let now = (self.clock)();
         lock(&self.registry).values().any(|card| {
-            !card.applied
+            let raised = card.lifecycle.raised_at_ms;
+            raised.is_some_and(|raised| now.saturating_sub(raised) < EXPECTED_FOR_MS)
+                && !card.applied
                 && !card.lifecycle.answered
                 && !card.lifecycle.ended
                 && !card.site_answer_is_void()

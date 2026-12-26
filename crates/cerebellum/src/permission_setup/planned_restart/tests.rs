@@ -252,7 +252,8 @@ async fn the_restart_is_asked_for_after_the_reply_and_only_once() {
 
 fn waiting_card(home: &std::path::Path) -> Arc<ConsentDesk> {
     let store = Arc::new(FileRegistryStore::new(home.join("raised.json")));
-    let card = |id: &str, applied, answered| RaisedCard {
+    let now = crate::wall_clock_ms();
+    let card = |id: &str, minutes_ago: u64, applied, answered| RaisedCard {
         elicitation_id: id.into(),
         session: SessionKey {
             owner: "\"direct\"".into(),
@@ -267,15 +268,17 @@ fn waiting_card(home: &std::path::Path) -> Arc<ConsentDesk> {
         applied,
         lifecycle: CardLifecycle {
             answered,
+            raised_at_ms: Some(now - minutes_ago * 60_000),
             ..CardLifecycle::default()
         },
     };
     store
         .save(&[
-            card("waits", false, false),
-            // These two don't hold anything back.
-            card("answered", false, true),
-            card("done", true, true),
+            card("waits", 50, false, false),
+            // These don't hold anything back.
+            card("given up", 61, false, false),
+            card("answered", 1, false, true),
+            card("done", 1, true, true),
         ])
         .unwrap();
     Arc::new(ConsentDesk::with_store(

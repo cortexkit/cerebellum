@@ -108,7 +108,7 @@ impl Approval {
                     retry_after_ms: remaining_ms(until),
                 });
             }
-            // A prompt may take 290 seconds. Do not start one the caller cannot
+            // A prompt may take almost five minutes. Do not start one the caller cannot
             // wait for, or spend the action's much shorter platform-work budget.
             if let Some(end) =
                 deadline.filter(|end| end.saturating_duration_since(Instant::now()) < CONFIRM_LIMIT)
