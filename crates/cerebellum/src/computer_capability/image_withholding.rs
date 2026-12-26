@@ -10,8 +10,13 @@ use serde_json::{json, Value};
 pub(super) enum ImageWithholding {
     BeforeCapture,
     AfterCapture,
+    /// A sample of the system windows over the target before the app came
+    /// forward, with the one window that failed it, if it was only one.
     #[cfg(target_os = "macos")]
-    DockWitness,
+    SampleBeforeFront(Option<cerebellum_macos::SystemOverlay>),
+    /// The same sample after the person's app was back.
+    #[cfg(target_os = "macos")]
+    SampleAfterRestore(Option<cerebellum_macos::SystemOverlay>),
     #[cfg(target_os = "macos")]
     PrepareFailed(cerebellum_macos::FrontedVisibilityPrepareError),
 }
@@ -22,7 +27,9 @@ impl ImageWithholding {
             Self::BeforeCapture => "covered_before_capture",
             Self::AfterCapture => "covered_after_capture",
             #[cfg(target_os = "macos")]
-            Self::DockWitness => "dock_witness",
+            Self::SampleBeforeFront(_) => "dock_witness",
+            #[cfg(target_os = "macos")]
+            Self::SampleAfterRestore(_) => "covered_after_capture",
             #[cfg(target_os = "macos")]
             Self::PrepareFailed(_) => "prepare_failed",
         }
@@ -43,7 +50,23 @@ impl ImageWithholding {
         }
         detail
     }
+
+    /// What the person can do about it, for the reply's text only: the
+    /// structured reply has a closed list of stages, which don't name the
+    /// window.
+    pub(super) fn note(self) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        if let Self::SampleBeforeFront(owner) | Self::SampleAfterRestore(owner) = self {
+            return (owner == Some(cerebellum_macos::SystemOverlay::NotificationCenter))
+                .then_some(NOTIFICATION_CENTER_NOTE);
+        }
+        None
+    }
 }
+
+#[cfg(target_os = "macos")]
+const NOTIFICATION_CENTER_NOTE: &str =
+    "Notification Center lies over this window. Close the notifications and try again.";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]

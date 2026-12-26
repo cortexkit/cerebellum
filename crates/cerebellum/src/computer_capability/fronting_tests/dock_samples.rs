@@ -1,6 +1,6 @@
-//! A fronted picture of a window under the Dock's clear full-screen window:
-//! the Dock is sampled before the front request and after the restore, never
-//! while the target is in front.
+//! A fronted picture of a window under a clear full-screen window of the Dock
+//! or of Notification Center: both are sampled before the front request and
+//! after the restore, never while the target is in front.
 
 use super::super::image_freshness::{
     FrontedPreparationError, ImageFreshnessSource, WindowVisibility,
@@ -10,12 +10,14 @@ use super::*;
 use cerebellum_computer::app_state::image::{ImageDecision, ImageUnavailable};
 use cerebellum_computer::capture::*;
 use cerebellum_computer::platform::PermissionLiveness;
+use cerebellum_macos::SystemOverlay;
 use std::time::Instant;
 
 const DOCK: u32 = 37;
+const NOTIFICATIONS: u32 = 41;
 const WINDOW: u32 = 77;
 
-/// One Dock sample: its pixels, how many are not fully transparent, and the
+/// One sample: its pixels, how many are not fully transparent, and the
 /// milliseconds after the test began at which it returned.
 type Sample = Option<(usize, usize, u64)>;
 
@@ -27,6 +29,9 @@ struct Scene {
     in_front: Option<u32>,
     before: Sample,
     after: Sample,
+    /// The two samples of Notification Center's window, if it lies over the
+    /// target all the time.
+    notifications: Option<[Sample; 2]>,
     /// The call is cancelled once the person's app is back.
     cancelled_after_restore: bool,
 }
@@ -36,6 +41,7 @@ const COVERED_BY_CLEAR_DOCK: Scene = Scene {
     in_front: Some(DOCK),
     before: Some((100, 0, 0)),
     after: Some((100, 0, 300)),
+    notifications: None,
     cancelled_after_restore: false,
 };
 
@@ -58,18 +64,32 @@ impl ImageFreshnessSource for DockFreshness {
         let (scene, began) = (self.scene, self.began);
         let (listed, sampled) = (self.screen.clone(), self.screen.clone());
         let samples = std::cell::RefCell::new([scene.before, scene.after].into_iter());
+        let notifications = std::cell::RefCell::new(scene.notifications.into_iter().flatten());
+        let with_notifications = move |dock: Option<u32>| -> Vec<(SystemOverlay, u32)> {
+            let notifications = scene.notifications.map(|_| NOTIFICATIONS);
+            dock.map(|id| (SystemOverlay::Dock, id))
+                .into_iter()
+                .chain(notifications.map(|id| (SystemOverlay::NotificationCenter, id)))
+                .collect()
+        };
         Ok(Some(
             cerebellum_macos::ScriptedVisibility {
                 pid: target.pid,
                 window_id: window_id.parse().unwrap(),
-                dock: scene.prepared,
-                dock_in_list: Box::new(move || {
+                overlays: with_notifications(scene.prepared),
+                overlays_in_list: Box::new(move || {
                     listed.state().log.push("window list".into());
-                    scene.in_front
+                    with_notifications(scene.in_front)
                 }),
-                sample: Box::new(move || {
-                    sampled.state().log.push("dock sample".into());
-                    let sample = samples.borrow_mut().next().expect("at most two samples");
+                sample: Box::new(move |owner| {
+                    let (name, sample) = match owner {
+                        SystemOverlay::Dock => ("dock sample", samples.borrow_mut().next()),
+                        SystemOverlay::NotificationCenter => {
+                            ("notification sample", notifications.borrow_mut().next())
+                        }
+                    };
+                    sampled.state().log.push(name.into());
+                    let sample = sample.expect("at most two samples");
                     sample.map(|(total, nonzero, at_ms)| {
                         (total, nonzero, began + Duration::from_millis(at_ms))
                     })
@@ -160,6 +180,8 @@ struct Taken {
     /// The captured window, or why there is no picture.
     picture: Result<String, ImageUnavailable>,
     stage: Option<Value>,
+    /// The sentence the reply's text adds.
+    note: Option<&'static str>,
     decision: Option<ImageDecision>,
     /// Every sample, window list, pixel request, front and restore, in order.
     log: Vec<String>,
@@ -213,6 +235,7 @@ async fn take(scene: Scene) -> Taken {
     Taken {
         picture,
         stage: trace.withholding.get().map(|stage| stage.detail()),
+        note: trace.withholding.get().and_then(|stage| stage.note()),
         decision,
         log: screen.log(),
     }
@@ -262,6 +285,7 @@ async fn a_failed_or_opaque_first_sample_never_brings_the_app_forward() {
         })
         .await;
         assert_withheld(&taken, "dock_witness");
+        assert_eq!(taken.note, None, "closing notifications wouldn't help");
         assert_eq!(taken.decision, Some(ImageDecision::FullyOverlaid));
         assert_eq!(taken.log, ["dock sample"], "no front request, no pixels");
     }
@@ -316,4 +340,127 @@ async fn a_call_cancelled_after_the_restore_takes_no_second_sample() {
     .await;
     assert_withheld(&taken, "covered_after_capture");
     assert_eq!(taken.log, around(&["dock sample"], &[]));
+}
+
+const NOTE: &str =
+    "Notification Center lies over this window. Close the notifications and try again.";
+const BOTH_SAMPLES: [&str; 2] = ["dock sample", "notification sample"];
+
+#[tokio::test]
+async fn a_window_under_a_standing_banner_still_gives_a_picture() {
+    // A tenth of the target lies under the banner.
+    let clear = Some([Some((100, 10, 0)), Some((100, 10, 300))]);
+    for prepared in [None, Some(DOCK)] {
+        let taken = take(Scene {
+            prepared,
+            in_front: prepared,
+            notifications: clear,
+            ..COVERED_BY_CLEAR_DOCK
+        })
+        .await;
+        assert_eq!(taken.picture, Ok(WINDOW.to_string()));
+        assert_eq!(taken.note, None);
+        let samples = match prepared {
+            Some(_) => &BOTH_SAMPLES[..],
+            None => &BOTH_SAMPLES[1..],
+        };
+        assert_eq!(taken.log, around(samples, samples));
+    }
+}
+
+#[tokio::test]
+async fn a_window_wholly_under_notification_center_is_refused_with_a_way_out() {
+    let opaque = Some((100, 100, 0));
+    let taken = take(Scene {
+        notifications: Some([opaque, None]),
+        ..COVERED_BY_CLEAR_DOCK
+    })
+    .await;
+    assert_withheld(&taken, "dock_witness");
+    assert_eq!(taken.note, Some(NOTE));
+    assert_eq!(taken.log, BOTH_SAMPLES, "no front request, no pixels");
+
+    let taken = take(Scene {
+        notifications: Some([Some((100, 0, 0)), opaque]),
+        ..COVERED_BY_CLEAR_DOCK
+    })
+    .await;
+    assert_withheld(&taken, "covered_after_capture");
+    assert_eq!(taken.note, Some(NOTE));
+    assert_eq!(taken.log, around(&BOTH_SAMPLES, &BOTH_SAMPLES));
+}
+
+/// The structured reply keeps its closed list of stages, so only the text can
+/// say which window is in the way.
+#[tokio::test]
+async fn a_served_read_says_in_its_text_to_close_the_notifications() {
+    let screen = Screen::new(&mail_desk());
+    let driver_screen = screen.clone();
+    let plane = ComputerPlane::with_synthetic_driver_and_result_schema_enforcement(
+        support::audit(),
+        ResultSchemaEnforcement::Withhold,
+        move || FakeDriver {
+            screen: driver_screen.clone(),
+            hooks: None,
+            pointer_guard: None,
+            typed_text_guard: None,
+        },
+    )
+    .with_permission_liveness(support::live_permissions())
+    .with_app_state_source(mail_desk().source())
+    .with_app_use(super::super::app_use::LiveAppUse::approved_for_test(
+        AppUse::Background,
+    ))
+    .with_app_use_fronting_admitted(true)
+    .with_fronting_bracket_admitted(true)
+    .with_fronting_lock(FrontingLock::isolated())
+    .with_image_freshness_source(Arc::new(DockFreshness {
+        screen: screen.clone(),
+        scene: Scene {
+            notifications: Some([Some((100, 100, 0)), None]),
+            ..COVERED_BY_CLEAR_DOCK
+        },
+        began: Instant::now(),
+    }));
+    let management = support::granted_management().await;
+    let clock = cerebellum_core::clock::FakeClock::new();
+    let arguments = json!({
+        "target": support::TARGET_BUNDLE_ID, "include_image": true, "bring_to_front": true,
+    });
+    let who = Who::fixture();
+    let encoded: Value = crate::tool_result::APP_USE_NOTE
+        .scope(std::cell::RefCell::new(None), async {
+            let serve = Box::pin(plane.serve(
+                servable("computer.read_state").unwrap(),
+                &arguments,
+                ServeContext {
+                    cancel: crate::CancelHandle::pending(),
+                    grantee: support::GRANTEE,
+                    identity: who.identity.clone(),
+                    management: &management,
+                    consent: who.consent(),
+                    clock: &clock,
+                    now_ms: 10,
+                },
+                |_| PreparedBackend(screen.clone()),
+            ));
+            let reply = crate::CALL_TERMINAL
+                .scope(under_terminal(), serve)
+                .await
+                .expect("the reply keeps its schema");
+            serde_json::from_slice(&crate::tool_result::encode(reply).unwrap()).unwrap()
+        })
+        .await;
+    let unavailable = &encoded["structuredContent"]["image_unavailable"];
+    assert_eq!(
+        *unavailable,
+        json!({"reason": "window_covered_may_be_stale", "detail": {"stage": "dock_witness"}})
+    );
+    let said = encoded["content"].as_array().unwrap().iter().any(|part| {
+        part["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(NOTE))
+    });
+    assert!(said, "{encoded}");
+    assert_eq!(screen.log(), BOTH_SAMPLES, "the app never came forward");
 }

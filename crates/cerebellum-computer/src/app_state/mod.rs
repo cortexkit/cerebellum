@@ -72,10 +72,12 @@ pub struct ImageReadEvidence {
     /// in the row's open result. Unlike `fronting` above, which describes
     /// only an image bracket, this is the read's whole reply-level record.
     pub fronting_record: Option<crate::audit::FrontingRecord>,
-    pub dock_overlay_exemption: Option<DockOverlayExemption>,
+    pub dock_overlay_exemption: Option<OverlayExemption>,
+    pub notification_center_exemption: Option<OverlayExemption>,
 }
 
-pub struct DockOverlayExemption {
+/// A clear window of macOS itself that the picture was allowed to lie under.
+pub struct OverlayExemption {
     pub window_id: u32,
     pub sample_count: usize,
 }
@@ -267,6 +269,10 @@ impl<
         if let Some(exemption) = &evidence.dock_overlay_exemption {
             result["dock_overlay_window_id"] = serde_json::json!(exemption.window_id);
             result["dock_overlay_sample_count"] = serde_json::json!(exemption.sample_count);
+        }
+        if let Some(exemption) = &evidence.notification_center_exemption {
+            result["notification_center_window_id"] = serde_json::json!(exemption.window_id);
+            result["notification_center_sample_count"] = serde_json::json!(exemption.sample_count);
         }
         result
     }

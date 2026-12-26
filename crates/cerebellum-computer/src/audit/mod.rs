@@ -1277,10 +1277,10 @@ mod gate_tests {
     }
 
     #[test]
-    fn dock_exemption_read_rows_reopen_under_the_existing_journal_format() {
+    fn overlay_exemption_read_rows_reopen_under_the_existing_journal_format() {
         use crate::app_state::image::ImageCustody;
         use crate::app_state::{
-            AuditImageCustody, DockOverlayExemption, ImageReadEvidence, ReadStateSummary,
+            AuditImageCustody, ImageReadEvidence, OverlayExemption, ReadStateSummary,
         };
         use crate::audit::redaction::ExcludeApplicationText;
         use cerebellum_core::journal::storage::JournalStorage;
@@ -1300,18 +1300,17 @@ mod gate_tests {
             .unwrap()
         };
         let audit = AuditWriter::start(open());
-        for dock_overlay_exemption in [
-            None,
-            Some(DockOverlayExemption {
-                window_id: 37,
+        for (dock_window, notification_center_window) in [(None, None), (Some(37), Some(41))] {
+            let exemption = |window_id| OverlayExemption {
+                window_id,
                 sample_count: 276_832,
-            }),
-        ] {
+            };
             let mut identity =
                 journal_identity("principal", "conversation", "project", SessionKind::Primary);
             identity.witness = cerebellum_core::dispatch_witness::DispatchWitness::armed();
             let evidence = std::cell::RefCell::new(ImageReadEvidence {
-                dock_overlay_exemption,
+                dock_overlay_exemption: dock_window.map(exemption),
+                notification_center_exemption: notification_center_window.map(exemption),
                 ..Default::default()
             });
             let mut read = AuditImageCustody {
@@ -1364,10 +1363,19 @@ mod gate_tests {
             })
             .collect();
         assert_eq!(results.len(), 2);
-        assert!(results[0].get("dock_overlay_window_id").is_none());
-        assert!(results[0].get("dock_overlay_sample_count").is_none());
-        assert_eq!(results[1]["dock_overlay_window_id"], 37);
-        assert_eq!(results[1]["dock_overlay_sample_count"], 276_832);
+        for (window, samples, id) in [
+            ("dock_overlay_window_id", "dock_overlay_sample_count", 37),
+            (
+                "notification_center_window_id",
+                "notification_center_sample_count",
+                41,
+            ),
+        ] {
+            assert!(results[0].get(window).is_none());
+            assert!(results[0].get(samples).is_none());
+            assert_eq!(results[1][window], id);
+            assert_eq!(results[1][samples], 276_832);
+        }
     }
 
     #[test]

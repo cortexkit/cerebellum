@@ -578,50 +578,55 @@ pub(super) fn cursor_window_list() -> Option<Vec<crate::window_visibility::Windo
     cursor_windows_from(&dictionaries)
 }
 
-/// Find the Dock's on-screen layer-20 window filling the display that contains
-/// the entire target rectangle. CG window alpha is metadata, not the witness.
-pub(super) fn dock_overlay_window(
-    dock_pid: u32,
-    scratch_rect: [f64; 4],
-) -> Result<Option<(u32, [f64; 4])>, crate::macos::fronted_visibility::DockPrepareFailure> {
+/// The windows and displays that show which system window lies over a target.
+pub(super) fn overlay_scene() -> Result<
+    (
+        Vec<crate::window_visibility::Window>,
+        Vec<crate::window_visibility::Rect>,
+    ),
+    crate::macos::fronted_visibility::DockPrepareFailure,
+> {
     use crate::macos::fronted_visibility::{
         DockPrepareFailure, FrontedVisibilityPrepareError as Kind,
     };
 
-    let [x, y, w, h] = scratch_rect;
-    let displays = display_frames().ok_or_else(|| {
+    let displays = visibility_displays().ok_or_else(|| {
         DockPrepareFailure::new(Kind::DockDisplayBounds, "active display bounds unavailable")
     })?;
-    let mut displays = displays.into_iter().filter(|&[dx, dy, dw, dh]| {
-        w > 0.0 && h > 0.0 && x >= dx && y >= dy && x + w <= dx + dw && y + h <= dy + dh
-    });
-    let Some(display) = displays.next() else {
-        return Ok(None);
-    };
-    if displays.next().is_some() {
-        return Ok(None);
-    }
-    let mut overlays = cursor_window_list()
-        .ok_or_else(|| {
-            DockPrepareFailure::new(Kind::DockWindowList, "CoreGraphics window list unavailable")
-        })?
-        .into_iter()
-        .filter_map(|window| {
-            let bounds = window.bounds?;
-            (window.pid == Some(dock_pid)
-                && window.layer == Some(20)
-                && window
-                    .alpha
-                    .is_some_and(|alpha| alpha.is_finite() && alpha != 0.0)
-                && [bounds.x, bounds.y, bounds.width, bounds.height] == display)
-                .then_some(window.id)
-                .flatten()
-        });
-    let id = overlays.next();
-    if overlays.next().is_some() {
-        return Ok(None);
-    }
-    Ok(id.map(|id| (id, display)))
+    let windows = cursor_window_list().ok_or_else(|| {
+        DockPrepareFailure::new(Kind::DockWindowList, "CoreGraphics window list unavailable")
+    })?;
+    Ok((windows, displays))
+}
+
+/// An on-screen window above the normal level, for the notification probe. It
+/// carries no title: the probe prints everything it reads.
+#[cfg(feature = "desk-probe")]
+pub struct FloatingWindow {
+    pub pid: Option<u32>,
+    pub id: Option<u32>,
+    pub layer: i64,
+    pub alpha: Option<f64>,
+    pub frame: Option<[f64; 4]>,
+}
+
+/// The floating windows, front to back. `None` when the list can't be read.
+#[cfg(feature = "desk-probe")]
+pub fn floating_windows_for_probe() -> Option<Vec<FloatingWindow>> {
+    Some(
+        cursor_window_list()?
+            .into_iter()
+            .filter_map(|window| {
+                Some(FloatingWindow {
+                    pid: window.pid,
+                    id: window.id,
+                    layer: window.layer.filter(|&layer| layer > 0)?,
+                    alpha: window.alpha,
+                    frame: window.bounds.map(|bounds| bounds.frame()),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// The level of the mouse pointer's window (`kCGCursorWindowLevel`).

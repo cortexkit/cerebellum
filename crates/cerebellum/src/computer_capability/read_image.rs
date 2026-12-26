@@ -110,14 +110,15 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                 && !gate.as_ref().is_some_and(|gate| gate.stopped())
         })
     };
-    // Reading whether the Dock's window over the target is transparent can
-    // take most of the time the app may be in front, so it is read here,
-    // before the front request, and again after the restore. If it can't show
-    // the target now, the app doesn't come forward at all.
+    // Reading whether the windows that macOS itself keeps over the target are
+    // transparent can take most of the time the app may be in front, so it is
+    // read here, before the front request, and again after the restore. If
+    // they don't show the target now, the app doesn't come forward at all.
     #[cfg(target_os = "macos")]
     if let Some(visibility) = &mut prepared_visibility {
-        if let Err(decision) = visibility.sample_before_front(&active) {
-            record_native_visibility(trace, ImageWithholding::DockWitness, decision)?;
+        if let Err(refusal) = visibility.sample_before_front(&active) {
+            let stage = ImageWithholding::SampleBeforeFront(refusal.owner);
+            record_native_visibility(trace, stage, refusal.decision)?;
             return Err(ImageUnavailable::WindowCoveredMayBeStale);
         }
     }
@@ -176,12 +177,19 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
                     if let Some(visibility) = &mut prepared_visibility {
                         let (decision, proof) = visibility.check_before();
                         capture_proof = proof;
-                        if let Some(exemption) = visibility.exemption() {
-                            trace.evidence.borrow_mut().dock_overlay_exemption =
-                                Some(cerebellum_computer::app_state::DockOverlayExemption {
-                                    window_id: exemption.window_id,
-                                    sample_count: exemption.sample_count,
-                                });
+                        for exemption in visibility.exemptions() {
+                            use cerebellum_macos::SystemOverlay;
+                            let mut evidence = trace.evidence.borrow_mut();
+                            let recorded = match exemption.owner {
+                                SystemOverlay::Dock => &mut evidence.dock_overlay_exemption,
+                                SystemOverlay::NotificationCenter => {
+                                    &mut evidence.notification_center_exemption
+                                }
+                            };
+                            *recorded = Some(cerebellum_computer::app_state::OverlayExemption {
+                                window_id: exemption.window_id,
+                                sample_count: exemption.sample_count,
+                            });
                         }
                         return record_native_visibility(
                             trace,
@@ -294,16 +302,16 @@ pub(super) fn capture<B: CaptureBackend, D: PlatformDriver>(
         return Err(ImageUnavailable::FrontingUnavailable);
     }
     let pending = captured?;
-    // The person's app is back, so a slow sample costs them nothing. If the
-    // check in front relied on the first sample, the picture is returned only
-    // when this one agrees with it.
+    // The person's app is back, so slow samples cost them nothing. If the
+    // check in front relied on the first samples, the picture is returned only
+    // when these agree with them.
     #[cfg(target_os = "macos")]
     if let Some(visibility) = &prepared_visibility {
-        record_native_visibility(
-            trace,
-            ImageWithholding::AfterCapture,
-            visibility.sample_after_restore(&active),
-        )?;
+        if let Err(refusal) = visibility.sample_after_restore(&active) {
+            let stage = ImageWithholding::SampleAfterRestore(refusal.owner);
+            record_native_visibility(trace, stage, refusal.decision)?;
+            return Err(ImageUnavailable::WindowCoveredMayBeStale);
+        }
     }
     // The app is restored before any scaling or JPEG encoding. Encoding never
     // recaptures: pixels remain the snapshot certified while the app was visible.

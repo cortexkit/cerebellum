@@ -27,16 +27,18 @@ use crate::process_start_time_micros;
 
 #[cfg(feature = "desk-probe")]
 pub mod dock_overlay_probe {
-    pub use super::dock_overlay::{AlphaSample, DockOverlayWitness, WitnessFence};
+    pub use super::dock_overlay::{AlphaSample, OverlayWitness, WitnessFence};
 }
 #[path = "dock_overlay.rs"]
 mod dock_overlay;
+pub use dock_overlay::SystemOverlay;
 #[path = "fronted_visibility.rs"]
 pub(crate) mod fronted_visibility;
 #[cfg(any(test, feature = "test-support"))]
 pub use fronted_visibility::ScriptedVisibility;
 pub use fronted_visibility::{
-    DockExemption, FrontedVisibilityPrepareError, FrontedWindowProof, PreparedFrontedVisibility,
+    FrontedVisibilityPrepareError, FrontedWindowProof, OverlayExemption, OverlayRefusal,
+    PreparedFrontedVisibility,
 };
 
 // The system's image encoders, which is why no encoding crate is vendored.

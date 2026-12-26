@@ -1121,8 +1121,9 @@ fn image_unavailable_line(reason: &str, detail: Option<&Value>) -> String {
                  visible, so the picture was withheld."
             }
             Some("dock_witness") => {
-                "No image: the Dock check before capture failed, and the whole window could not \
-                 be confirmed visible, so no picture was taken."
+                "No image: a window that macOS keeps over the screen, the Dock's or \
+                 Notification Center's, lies over this window, and the check before capture could \
+                 not see through it, so no picture was taken."
             }
             Some("prepare_failed") => {
                 "No image: the visibility check could not be prepared before the app was brought \
@@ -1263,6 +1264,18 @@ mod tests {
         );
         assert!(lines
             .contains(&"Image withholding stage: prepare_failed (dock_capture_lookup).".into()));
+    }
+
+    /// The stage's code names the Dock, but either system window can fail it.
+    #[test]
+    fn a_failed_sample_before_the_front_names_both_windows_it_may_be_about() {
+        let line = image_unavailable_line(
+            "window_covered_may_be_stale",
+            Some(&json!({"stage": "dock_witness"})),
+        );
+        assert!(line.contains("Dock"), "{line}");
+        assert!(line.contains("Notification Center"), "{line}");
+        assert!(line.ends_with("no picture was taken."), "{line}");
     }
 
     #[test]

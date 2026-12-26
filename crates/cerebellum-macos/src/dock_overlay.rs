@@ -1,4 +1,6 @@
-//! Alpha-only witness from a single, prepared Dock window.
+//! Alpha-only samples of the windows that macOS itself keeps over a whole
+//! display: the Dock's, and Notification Center's while a banner stands. Both
+//! are clear almost everywhere, but the window list only gives their frames.
 
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -15,12 +17,105 @@ use objc2_screen_capture_kit::{SCContentFilter, SCScreenshotManager, SCStreamCon
 
 use super::fronted_visibility::{DockPrepareFailure, FrontedVisibilityPrepareError as Kind};
 use super::{find_window, Delivery};
+use crate::window_visibility::{Rect, Window};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-const DOCK_BUNDLE: &str = "com.apple.dock";
 
-pub(super) fn is_dock_bundle(bundle: &str) -> bool {
-    bundle == DOCK_BUNDLE
+/// The two system programs whose window over a target may be sampled. Any
+/// other program's window over it is a cover, and its pixels are never read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemOverlay {
+    Dock,
+    NotificationCenter,
+}
+
+impl SystemOverlay {
+    pub(super) const ALL: [Self; 2] = [Self::Dock, Self::NotificationCenter];
+
+    pub(super) fn bundle(self) -> &'static str {
+        match self {
+            Self::Dock => "com.apple.dock",
+            Self::NotificationCenter => "com.apple.notificationcenterui",
+        }
+    }
+
+    /// The Dock has other windows too, on other layers. Notification Center's
+    /// layer differs between macOS versions (21 on macOS 26, 23 on 15 and 27).
+    fn lies_at(self, layer: i64) -> bool {
+        match self {
+            Self::Dock => layer == 20,
+            Self::NotificationCenter => layer > 0,
+        }
+    }
+
+    /// The only running process with this program's bundle identifier. An app
+    /// can claim the same identifier, and then neither process is trusted.
+    fn process(
+        self,
+        running: &[crate::RunningApplication],
+    ) -> Result<Option<u32>, DockPrepareFailure> {
+        let mut claims = running
+            .iter()
+            .filter(|app| app.bundle_identifier == self.bundle())
+            .map(|app| app.pid);
+        let pid = claims.next();
+        if claims.next().is_some() {
+            return Err(DockPrepareFailure::new(
+                Kind::DockMultipleProcesses,
+                format!("multiple processes claim {}", self.bundle()),
+            ));
+        }
+        Ok(pid)
+    }
+
+    /// This program's window over the whole target: its number, layer and
+    /// frame. `None` without exactly one such window. The alpha listed for a
+    /// window says nothing about its pixels, so it only rules out a hidden one.
+    pub(super) fn window_over(
+        self,
+        pid: u32,
+        target: Rect,
+        windows: &[Window],
+        displays: &[Rect],
+    ) -> Option<(u32, i64, Rect)> {
+        let mut displays = displays.iter().filter(|display| display.contains(target));
+        let display = *displays.next()?;
+        if displays.next().is_some() {
+            return None;
+        }
+        let mut overlays = windows.iter().filter_map(|window| {
+            let layer = window.layer.filter(|&layer| self.lies_at(layer))?;
+            (window.pid == Some(pid)
+                && window
+                    .alpha
+                    .is_some_and(|alpha| alpha.is_finite() && alpha != 0.0)
+                && window.bounds == Some(display))
+            .then_some((window.id?, layer, display))
+        });
+        let overlay = overlays.next();
+        overlay.filter(|_| overlays.next().is_none())
+    }
+}
+
+/// One system window, as identified before it was sampled.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OverlayWindow {
+    pub(super) owner: SystemOverlay,
+    pub(super) pid: u32,
+    pub(super) generation: u64,
+    pub(super) id: u32,
+    pub(super) layer: i64,
+    pub(super) bounds: Rect,
+}
+
+impl OverlayWindow {
+    /// Whether the window list still holds this window as it was sampled.
+    pub(super) fn is(self, window: &Window) -> bool {
+        window.pid == Some(self.pid)
+            && window.id == Some(self.id)
+            && window.layer == Some(self.layer)
+            && window.bounds == Some(self.bounds)
+    }
 }
 
 pub type WitnessFence = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -31,7 +126,6 @@ pub struct AlphaSample {
     pub requested_at: Instant,
     #[cfg(feature = "desk-probe")]
     pub frame_arrived_at: Instant,
-    #[cfg(feature = "desk-probe")]
     pub returned_at: Instant,
     pub total: usize,
     pub nonzero: usize,
@@ -59,13 +153,12 @@ impl AlphaSample {
 }
 
 #[derive(Clone)]
-pub struct DockOverlayWitness {
+pub struct OverlayWitness {
     send: mpsc::Sender<SampleRequest>,
-    pub dock_pid: u32,
-    pub window_id: u32,
-    pub window_rect: [f64; 4],
-    pub(super) dock_generation: u64,
+    pub(super) window: OverlayWindow,
 }
+
+type SampleReply = mpsc::Receiver<Result<AlphaSample, String>>;
 
 struct SampleRequest {
     until: Instant,
@@ -73,50 +166,113 @@ struct SampleRequest {
     reply: mpsc::Sender<Result<AlphaSample, String>>,
 }
 
-impl DockOverlayWitness {
+impl OverlayWitness {
+    /// The witness for the Dock's window alone.
     #[cfg(feature = "desk-probe")]
-    pub fn prepare(scratch_rect: [f64; 4]) -> Result<Self, String> {
-        Self::prepare_for_rect(scratch_rect, false)?
+    pub fn prepare_dock(scratch_rect: [f64; 4]) -> Result<Self, String> {
+        Self::prepare_over(&[SystemOverlay::Dock], scratch_rect, false, None)?
+            .pop()
             .ok_or_else(|| "no matching Dock overlay".into())
     }
 
-    pub(super) fn prepare_for_rect(
-        target_rect: [f64; 4],
-        cover_edges: bool,
-    ) -> Result<Option<Self>, DockPrepareFailure> {
-        Self::prepare_for_rect_until(target_rect, cover_edges, None)
+    /// The witness for one listed Notification Center window, wherever it lies
+    /// and whatever its size, so that a probe can measure it. `rect` is the
+    /// part of the window to sample.
+    #[cfg(feature = "desk-probe")]
+    pub fn prepare_notification_window(
+        (pid, id, layer): (u32, u32, i64),
+        frame: [f64; 4],
+        rect: [f64; 4],
+    ) -> Result<Self, String> {
+        let window = OverlayWindow {
+            owner: SystemOverlay::NotificationCenter,
+            pid,
+            generation: crate::process_start_time_micros(pid).ok_or("process ended")?,
+            id,
+            layer,
+            bounds: Rect::from_frame(frame),
+        };
+        let (witness, setup) = Self::start(window, rect, false)?;
+        setup
+            .recv_timeout(LOOKUP_TIMEOUT)
+            .map_err(|_| "overlay witness setup did not finish")??;
+        Ok(witness)
     }
 
-    pub(super) fn prepare_for_rect_until(
+    /// The process, number and frame of the prepared window.
+    #[cfg(feature = "desk-probe")]
+    pub fn identity(&self) -> (u32, u32, [f64; 4]) {
+        (self.window.pid, self.window.id, self.window.bounds.frame())
+    }
+
+    /// A witness for each window of these programs that lies over the target.
+    pub(super) fn prepare_over(
+        owners: &[SystemOverlay],
         target_rect: [f64; 4],
         cover_edges: bool,
         until: Option<Instant>,
-    ) -> Result<Option<Self>, DockPrepareFailure> {
-        let mut docks = crate::workspace_running_applications()
-            .map_err(|error| DockPrepareFailure::new(Kind::DockWorkspaceLookup, error))?
-            .into_iter()
-            .filter(|app| is_dock_bundle(&app.bundle_identifier));
-        let Some(dock_pid) = docks.next().map(|dock| dock.pid) else {
-            return Ok(None);
-        };
-        if docks.next().is_some() {
-            return Err(DockPrepareFailure::new(
-                Kind::DockMultipleProcesses,
-                "multiple processes claim com.apple.dock",
-            ));
+    ) -> Result<Vec<Self>, DockPrepareFailure> {
+        let running = crate::workspace_running_applications()
+            .map_err(|error| DockPrepareFailure::new(Kind::DockWorkspaceLookup, error))?;
+        let mut processes = Vec::new();
+        for &owner in owners {
+            if let Some(pid) = owner.process(&running)? {
+                let generation = crate::process_start_time_micros(pid).ok_or_else(|| {
+                    DockPrepareFailure::new(
+                        Kind::DockProcessGeneration,
+                        format!("cannot identify the process of {}", owner.bundle()),
+                    )
+                })?;
+                processes.push((owner, pid, generation));
+            }
         }
-        let dock_generation = crate::process_start_time_micros(dock_pid).ok_or_else(|| {
-            DockPrepareFailure::new(
-                Kind::DockProcessGeneration,
-                "cannot identify Dock process generation",
-            )
-        })?;
-        let Some((window_id, window_rect)) =
-            crate::window_image::dock_overlay_window(dock_pid, target_rect)?
-        else {
-            return Ok(None);
-        };
-        let raster = Raster::new(window_rect, target_rect, cover_edges)
+        if processes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (windows, displays) = crate::window_image::overlay_scene()?;
+        // Every window's setup starts before the first is waited for.
+        let mut starting = Vec::new();
+        for (owner, pid, generation) in processes {
+            let target = Rect::from_frame(target_rect);
+            if let Some((id, layer, bounds)) = owner.window_over(pid, target, &windows, &displays) {
+                let window = OverlayWindow {
+                    owner,
+                    pid,
+                    generation,
+                    id,
+                    layer,
+                    bounds,
+                };
+                starting.push(Self::start(window, target_rect, cover_edges)?);
+            }
+        }
+        let setup_end = Instant::now() + LOOKUP_TIMEOUT + Duration::from_secs(1);
+        let setup_end = until.map_or(setup_end, |until| setup_end.min(until));
+        starting
+            .into_iter()
+            .map(|(witness, setup)| {
+                setup
+                    .recv_timeout(setup_end.saturating_duration_since(Instant::now()))
+                    .map_err(|_| {
+                        DockPrepareFailure::new(
+                            Kind::DockWorkerWait,
+                            "overlay witness setup did not finish",
+                        )
+                    })??;
+                Ok(witness)
+            })
+            .collect()
+    }
+
+    /// Start the worker of one window. It answers on the channel once the
+    /// window can be sampled.
+    #[allow(clippy::type_complexity)]
+    fn start(
+        window: OverlayWindow,
+        target_rect: [f64; 4],
+        cover_edges: bool,
+    ) -> Result<(Self, mpsc::Receiver<Result<(), DockPrepareFailure>>), DockPrepareFailure> {
+        let raster = Raster::new(window.bounds.frame(), target_rect, cover_edges)
             .map_err(|error| DockPrepareFailure::new(Kind::DockRaster, error))?;
         let (send, requests) = mpsc::channel::<SampleRequest>();
         let (ready, setup) = mpsc::channel();
@@ -124,12 +280,9 @@ impl DockOverlayWitness {
         // that both samples of a picture use the same window filter and neither
         // has to list windows or build a filter first.
         std::thread::Builder::new()
-            .name("ck-dock-overlay-witness".into())
+            .name("ck-overlay-witness".into())
             .spawn(move || {
-                let prepared = objc2::rc::autoreleasepool(|_| {
-                    Prepared::new(dock_pid, window_id, window_rect, raster)
-                });
-                let prepared = match prepared {
+                let prepared = match objc2::rc::autoreleasepool(|_| Prepared::new(window, raster)) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -141,8 +294,8 @@ impl DockOverlayWitness {
                 }
                 for request in requests {
                     let result = objc2::rc::autoreleasepool(|_| {
-                        if crate::process_start_time_micros(dock_pid) != Some(dock_generation) {
-                            return Err("Dock process generation changed".into());
+                        if crate::process_start_time_micros(window.pid) != Some(window.generation) {
+                            return Err("the overlay's process was replaced".into());
                         }
                         prepared.capture(request.until, request.fence)
                     });
@@ -152,44 +305,51 @@ impl DockOverlayWitness {
             .map_err(|error| {
                 DockPrepareFailure::new(
                     Kind::DockWorkerStart,
-                    format!("cannot start Dock witness worker: {error}"),
+                    format!("cannot start an overlay witness worker: {error}"),
                 )
             })?;
-        let setup_bound = LOOKUP_TIMEOUT + Duration::from_secs(1);
-        setup
-            .recv_timeout(until.map_or(setup_bound, |until| {
-                setup_bound.min(until.saturating_duration_since(Instant::now()))
-            }))
-            .map_err(|_| {
-                DockPrepareFailure::new(Kind::DockWorkerWait, "Dock witness setup did not finish")
-            })??;
-        Ok(Some(Self {
-            send,
-            dock_pid,
-            window_id,
-            window_rect,
-            dock_generation,
-        }))
+        Ok((Self { send, window }, setup))
     }
 
     /// Stop rather than sample a moved or replaced overlay on another display.
     #[cfg(feature = "desk-probe")]
     pub fn compare_window(&self, scratch_rect: [f64; 4]) -> Result<(), String> {
-        if !self.same_generation()
-            || crate::window_image::dock_overlay_window(self.dock_pid, scratch_rect)?
-                != Some((self.window_id, self.window_rect))
+        let (windows, displays) = crate::window_image::overlay_scene()?;
+        let OverlayWindow {
+            owner,
+            pid,
+            id,
+            layer,
+            bounds,
+            ..
+        } = self.window;
+        if self.current().is_none()
+            || owner.window_over(pid, Rect::from_frame(scratch_rect), &windows, &displays)
+                != Some((id, layer, bounds))
         {
             return Err("Dock overlay identity or geometry changed".into());
         }
         Ok(())
     }
 
-    pub(super) fn same_generation(&self) -> bool {
-        crate::process_start_time_micros(self.dock_pid) == Some(self.dock_generation)
+    /// The prepared window, while its process is still running.
+    pub(super) fn current(&self) -> Option<OverlayWindow> {
+        (crate::process_start_time_micros(self.window.pid) == Some(self.window.generation))
+            .then_some(self.window)
     }
 
     /// There is no alternate capture path, including when the cutoff wins.
     pub fn sample(&self, until: Instant, fence: WitnessFence) -> Result<AlphaSample, String> {
+        Self::wait_for_sample(self.request_sample(until, fence)?, until)
+    }
+
+    /// Ask for a sample without waiting, so that two windows are sampled at
+    /// the same time.
+    pub(super) fn request_sample(
+        &self,
+        until: Instant,
+        fence: WitnessFence,
+    ) -> Result<SampleReply, String> {
         let (reply, receive) = mpsc::channel();
         self.send
             .send(SampleRequest {
@@ -197,10 +357,17 @@ impl DockOverlayWitness {
                 fence,
                 reply,
             })
-            .map_err(|_| "Dock witness worker stopped")?;
-        receive
+            .map_err(|_| "overlay witness worker stopped")?;
+        Ok(receive)
+    }
+
+    pub(super) fn wait_for_sample(
+        reply: SampleReply,
+        until: Instant,
+    ) -> Result<AlphaSample, String> {
+        reply
             .recv_timeout(until.saturating_duration_since(Instant::now()))
-            .map_err(|_| "Dock alpha sample did not arrive before the cutoff")?
+            .map_err(|_| "overlay alpha sample did not arrive before the cutoff")?
     }
 }
 
@@ -240,7 +407,7 @@ impl Raster {
             || raster.right > raster.width
             || raster.bottom > raster.height
         {
-            return Err("scratch rect cannot be mapped to Dock pixels".into());
+            return Err("scratch rect cannot be mapped to overlay pixels".into());
         }
         Ok(raster)
     }
@@ -256,17 +423,15 @@ struct Prepared {
 }
 
 impl Prepared {
-    fn new(
-        dock_pid: u32,
-        id: u32,
-        rect: [f64; 4],
-        raster: Raster,
-    ) -> Result<Self, DockPrepareFailure> {
+    fn new(overlay: OverlayWindow, raster: Raster) -> Result<Self, DockPrepareFailure> {
         crate::establish_window_server_connection();
-        let window = find_window(id, LOOKUP_TIMEOUT).map_err(|error| {
+        let window = find_window(overlay.id, LOOKUP_TIMEOUT).map_err(|error| {
             DockPrepareFailure::new(
                 Kind::DockCaptureLookup,
-                format!("ScreenCaptureKit did not supply Dock window {id}: {error}"),
+                format!(
+                    "ScreenCaptureKit did not supply overlay window {}: {error}",
+                    overlay.id
+                ),
             )
         })?;
         // SAFETY: the retained window and owner live through these property reads.
@@ -274,23 +439,23 @@ impl Prepared {
             let owner = window.owningApplication().ok_or_else(|| {
                 DockPrepareFailure::new(
                     Kind::DockCaptureOwner,
-                    "ScreenCaptureKit Dock window has no owner",
+                    "ScreenCaptureKit overlay window has no owner",
                 )
             })?;
             let frame = window.frame();
-            if u32::try_from(owner.processID()).ok() != Some(dock_pid)
-                || !is_dock_bundle(&owner.bundleIdentifier().to_string())
-                || window.windowLayer() != 20
+            if u32::try_from(owner.processID()).ok() != Some(overlay.pid)
+                || owner.bundleIdentifier().to_string() != overlay.owner.bundle()
+                || i64::try_from(window.windowLayer()).ok() != Some(overlay.layer)
                 || [
                     frame.origin.x,
                     frame.origin.y,
                     frame.size.width,
                     frame.size.height,
-                ] != rect
+                ] != overlay.bounds.frame()
             {
                 return Err(DockPrepareFailure::new(
                     Kind::DockCaptureIdentityOrFrame,
-                    "ScreenCaptureKit Dock window identity or frame disagrees with CoreGraphics",
+                    "ScreenCaptureKit overlay window identity or frame disagrees with CoreGraphics",
                 ));
             }
             let filter = SCContentFilter::initWithDesktopIndependentWindow(
@@ -331,17 +496,17 @@ impl Prepared {
             // returns. No pixel buffer or image leaves the callback.
             let outcome = unsafe {
                 if error.as_ref().is_some() {
-                    Err("ScreenCaptureKit refused the Dock window capture".into())
+                    Err("ScreenCaptureKit refused the overlay window capture".into())
                 } else if let Some(image) = image.as_ref() {
                     read_alpha(image, raster).map(|counts| (arrived, counts))
                 } else {
-                    Err("ScreenCaptureKit returned no Dock window image".into())
+                    Err("ScreenCaptureKit returned no overlay window image".into())
                 }
             };
             sink.deliver(outcome);
         });
         if Instant::now() >= until || !fence() {
-            return Err("Dock witness cutoff passed before capture was requested".into());
+            return Err("overlay witness cutoff passed before capture was requested".into());
         }
         #[cfg(feature = "desk-probe")]
         let requested_at = Instant::now();
@@ -356,17 +521,16 @@ impl Prepared {
         }
         let (_frame_arrived_at, counts) = result
             .wait(until.saturating_duration_since(Instant::now()))
-            .ok_or("ScreenCaptureKit Dock window image timed out")??;
+            .ok_or("ScreenCaptureKit overlay window image timed out")??;
         let returned_at = Instant::now();
         if returned_at >= until || !fence() {
-            return Err("Dock alpha sample returned after the cutoff".into());
+            return Err("overlay alpha sample returned after the cutoff".into());
         }
         Ok(AlphaSample {
             #[cfg(feature = "desk-probe")]
             requested_at,
             #[cfg(feature = "desk-probe")]
             frame_arrived_at: _frame_arrived_at,
-            #[cfg(feature = "desk-probe")]
             returned_at,
             total: counts.total,
             nonzero: counts.nonzero,
@@ -381,28 +545,30 @@ impl Prepared {
 fn read_alpha(image: &CGImage, raster: Raster) -> Result<AlphaCounts, String> {
     if (CGImage::width(Some(image)), CGImage::height(Some(image))) != (raster.width, raster.height)
     {
-        return Err("ScreenCaptureKit returned unexpected Dock image dimensions".into());
+        return Err("ScreenCaptureKit returned unexpected overlay image dimensions".into());
     }
     if CGImage::bits_per_component(Some(image)) != 8 || CGImage::bits_per_pixel(Some(image)) != 32 {
-        return Err("Dock image is not a four-channel 8-bit raster".into());
+        return Err("overlay image is not a four-channel 8-bit raster".into());
     }
     let alpha_first = match CGImage::alpha_info(Some(image)) {
         CGImageAlphaInfo::First | CGImageAlphaInfo::PremultipliedFirst => true,
         CGImageAlphaInfo::Last | CGImageAlphaInfo::PremultipliedLast => false,
-        _ => return Err("Dock image has no usable alpha channel".into()),
+        _ => return Err("overlay image has no usable alpha channel".into()),
     };
     let reversed = match CGImage::byte_order_info(Some(image)) {
         CGImageByteOrderInfo::Order32Little => true,
         CGImageByteOrderInfo::Order32Big | CGImageByteOrderInfo::OrderDefault => false,
-        _ => return Err("Dock image has unsupported byte order".into()),
+        _ => return Err("overlay image has unsupported byte order".into()),
     };
     let channel = if alpha_first != reversed { 0 } else { 3 };
-    let provider = CGImage::data_provider(Some(image)).ok_or("Dock image has no pixel provider")?;
-    let data = CGDataProvider::data(Some(&provider)).ok_or("Dock pixel provider is unreadable")?;
+    let provider =
+        CGImage::data_provider(Some(image)).ok_or("overlay image has no pixel provider")?;
+    let data =
+        CGDataProvider::data(Some(&provider)).ok_or("overlay pixel provider is unreadable")?;
     let byte_ptr = data.byte_ptr();
-    let len = usize::try_from(data.length()).map_err(|_| "invalid Dock pixel buffer length")?;
+    let len = usize::try_from(data.length()).map_err(|_| "invalid overlay pixel buffer length")?;
     if byte_ptr.is_null() {
-        return Err("Dock image pixels are unreadable".into());
+        return Err("overlay image pixels are unreadable".into());
     }
     // SAFETY: the retained CFData owns this pointer and length during the scan.
     let bytes = unsafe { std::slice::from_raw_parts(byte_ptr, len) };
@@ -427,7 +593,7 @@ fn count_alpha(
 ) -> Result<AlphaCounts, String> {
     if stride < raster.width.saturating_mul(4) || bytes.len() < stride.saturating_mul(raster.height)
     {
-        return Err("Dock pixel buffer is shorter than its raster".into());
+        return Err("overlay pixel buffer is shorter than its raster".into());
     }
     let mut counts = AlphaCounts {
         total: (raster.right - raster.left) * (raster.bottom - raster.top),
@@ -458,8 +624,74 @@ fn count_alpha(
 mod tests {
     use super::*;
 
+    fn app(pid: u32, bundle: &str) -> crate::RunningApplication {
+        crate::RunningApplication {
+            pid,
+            bundle_identifier: bundle.into(),
+            name: "App".into(),
+            regular: Some(false),
+        }
+    }
+
     #[test]
-    fn dock_alpha_counts_only_scratch_pixels_at_the_inclusive_thresholds() {
+    fn a_system_program_is_known_only_while_one_process_has_its_bundle_name() {
+        for owner in SystemOverlay::ALL {
+            let other = app(1, "com.example.app");
+            assert_eq!(owner.process(&[]).unwrap(), None);
+            assert_eq!(owner.process(&[app(1, "com.example.app")]).unwrap(), None);
+            let mut running = vec![other, app(7, owner.bundle())];
+            assert_eq!(owner.process(&running).unwrap(), Some(7));
+            running.push(app(8, owner.bundle()));
+            assert!(owner.process(&running).is_err(), "{owner:?}");
+        }
+    }
+
+    const DISPLAY: [f64; 4] = [0.0, 0.0, 1920.0, 1080.0];
+    const TARGET: [f64; 4] = [80.0, 100.0, 640.0, 480.0];
+
+    fn listed(pid: u32, layer: i64, frame: [f64; 4]) -> Window {
+        Window {
+            cursor_picture: false,
+            id: Some(41),
+            pid: Some(pid),
+            bounds: Some(Rect::from_frame(frame)),
+            alpha: Some(1.0),
+            layer: Some(layer),
+        }
+    }
+
+    fn found(owner: SystemOverlay, windows: &[Window]) -> bool {
+        let displays = [Rect::from_frame(DISPLAY)];
+        owner
+            .window_over(7, Rect::from_frame(TARGET), windows, &displays)
+            .is_some()
+    }
+
+    #[test]
+    fn only_a_system_program_s_own_window_over_the_whole_target_is_sampled() {
+        for (owner, layer) in [
+            (SystemOverlay::Dock, 20),
+            (SystemOverlay::NotificationCenter, 21),
+            (SystemOverlay::NotificationCenter, 23),
+        ] {
+            let window = || listed(7, layer, DISPLAY);
+            assert!(found(owner, &[window()]));
+            assert!(!found(owner, &[listed(8, layer, DISPLAY)]), "other program");
+            assert!(!found(owner, &[listed(7, 0, DISPLAY)]), "normal layer");
+            let corner = [1500.0, 20.0, 400.0, 100.0];
+            assert!(!found(owner, &[listed(7, layer, corner)]), "beside it");
+            let hidden = Window {
+                alpha: Some(0.0),
+                ..window()
+            };
+            assert!(!found(owner, &[hidden]), "hidden");
+            assert!(!found(owner, &[window(), window()]), "two candidates");
+        }
+        assert!(!found(SystemOverlay::Dock, &[listed(7, 23, DISPLAY)]));
+    }
+
+    #[test]
+    fn alpha_counts_only_scratch_pixels_at_the_inclusive_thresholds() {
         let raster = Raster::new([-5.0, 10.0, 4.0, 3.0], [-4.0, 11.0, 3.0, 1.0], false).unwrap();
         let stride = 20;
         // A non-alpha channel is opaque everywhere; it must not affect counts.

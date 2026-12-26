@@ -1023,7 +1023,10 @@ where
                     picture_to_supplement = Some((image, image_id, background_fronting));
                 }
             }
-            Ok((None, Some((reason, detail)), fronting, background_fronting, _)) => {
+            Ok((None, Some((reason, detail, note)), fronting, background_fronting, _)) => {
+                if let Some(note) = note {
+                    crate::tool_result::withheld_picture_note(note);
+                }
                 image_fronting = background_fronting.or(image_fronting);
                 reply["image_unavailable"] = json!({"reason": reason.as_str()});
                 if let Some(detail) = detail {
@@ -1123,7 +1126,7 @@ where
     ) -> Result<
         (
             Option<ReleasedImage>,
-            Option<(ImageUnavailable, Option<Value>)>,
+            Option<(ImageUnavailable, Option<Value>, Option<&'static str>)>,
             Option<ImageFronting>,
             Option<fronting::Fronting>,
             bool,
@@ -1161,6 +1164,7 @@ where
                             .fronting
                             .and_then(fronting::Fronting::row_record),
                         dock_overlay_exemption: None,
+                        notification_center_exemption: None,
                     },
                 ),
                 withholding: std::cell::Cell::new(None),
@@ -1288,17 +1292,21 @@ where
                     capture_owned_by_grant,
                 ),
                 Err(reason) => {
+                    let withheld = match reason {
+                        ImageUnavailable::FrontingBoundExceeded => None,
+                        _ => image_withholding::record(reason, trace.withholding.get()),
+                    };
                     let detail = match reason {
                         ImageUnavailable::FrontingBoundExceeded => trace
                             .fronting_bound_ms
                             .get()
                             .map(|bound_ms| json!({"bound_ms": bound_ms})),
-                        _ => image_withholding::record(reason, trace.withholding.get())
-                            .map(image_withholding::ImageWithholding::detail),
+                        _ => withheld.map(image_withholding::ImageWithholding::detail),
                     };
+                    let note = withheld.and_then(image_withholding::ImageWithholding::note);
                     (
                         None,
-                        Some((reason, detail)),
+                        Some((reason, detail, note)),
                         fronting,
                         background_fronting,
                         false,
