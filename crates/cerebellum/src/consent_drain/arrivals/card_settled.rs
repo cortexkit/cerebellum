@@ -153,11 +153,12 @@ mod tests {
         );
     }
 
-    /// The library in use has no permission for this subject yet. With one that has
-    /// it, the module subscribes by itself. Expect `Some(SAMPLE)` here then.
+    /// The service gives this right from 0.25.49 on. An older one refuses the
+    /// subscription, and answers are then read with the next call.
     #[test]
-    fn the_present_library_doesnt_allow_it_yet() {
+    fn only_this_module_may_listen_to_its_cards() {
         let names = AccountNames::derive("box_example").unwrap();
-        assert_eq!(subject(&names, "cerebellum"), None);
+        assert_eq!(subject(&names, "cerebellum").as_deref(), Some(SAMPLE));
+        assert_eq!(subject(&names, "striatum"), None);
     }
 }

@@ -60,8 +60,8 @@ cerebellum-ability-host = { path = "../cerebellum-ability-host" }
 base64 = "0.22"
 png = "=0.17.16"
 jpeg-encoder = "=0.6.1"
-cortexkit-bus-naming = "=0.5.22"
-cortexkit-bus-client = "=0.7.3"
+cortexkit-bus-naming = "=0.5.36"
+cortexkit-bus-client = "=0.7.5"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-resource-busy = { workspace = true }
 cerebellum-bridge-protocol = { path = "../cerebellum-bridge-protocol" }
