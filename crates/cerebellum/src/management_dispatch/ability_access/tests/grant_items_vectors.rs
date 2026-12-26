@@ -193,12 +193,12 @@ async fn grant_items_samples_match_the_handler() {
     .await;
 
     // The two longest titles and Calendar fit in one confirmation, and
-    // Reminders no longer does.
+    // Reminders no longer does, so the confirmation says how many there are.
     let titles_too_long = capture(
         desktop(),
         &[(LONG[0], 0), (LONG[1], 0), (CALENDAR, 0), (REMINDERS, 0)],
         |_| {},
-        Answer::None,
+        Answer::Allow,
     )
     .await;
 

@@ -1,1 +1,1 @@
-{"detail":{"field":"/items","max":3,"reason":"invalid_value"},"outcome":"invalid_request"}
+{"result":{"items":[{"ability":"@example/ability-long-0","state":"granted"},{"ability":"@example/ability-long-1","state":"granted"},{"ability":"@cortexkit/ability-calendar","state":"granted"},{"ability":"@cortexkit/ability-reminders","state":"granted"}]}}

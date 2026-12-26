@@ -354,7 +354,7 @@ async fn bad_picks_are_refused_without_echo_or_confirmation() {
 }
 
 #[tokio::test]
-async fn full_address_fits_with_a_long_name_but_counts_against_the_batch_limit() {
+async fn full_address_fits_with_a_long_name_and_a_batch_too_long_for_it_is_counted() {
     let Some(f) = fixture() else { return };
     let address = format!("{}@example.com", "x".repeat(88));
     assert_eq!(address.len(), 100);
@@ -366,18 +366,6 @@ async fn full_address_fits_with_a_long_name_but_counts_against_the_batch_limit()
         .management
         .set_ability_fleet_identity(FleetIdentity::for_test(Fleet("L".repeat(130))));
     assert_eq!(
-        call(
-            &f.planes,
-            GRANT,
-            json!({"agent_id":AGENT,"items":[alpha, beta]})
-        )
-        .await,
-        json!({"outcome":"invalid_request", "detail":{"field":"/items", "reason":"invalid_value", "max":1}})
-    );
-    assert_no_effect(&f, MAIL_ADDRESS);
-    assert_no_effect(&f, ABILITY);
-    assert!(audit(&f).await.is_empty());
-    assert_eq!(
         confirmed(
             &f,
             params(&mail, AGENT, &address),
@@ -385,6 +373,17 @@ async fn full_address_fits_with_a_long_name_but_counts_against_the_batch_limit()
         )
         .await,
         json!({"result":{"state":"granted"}})
+    );
+    let saved = confirmed(
+        &f,
+        json!({"agent_id":AGENT,"items":[alpha, beta]}),
+        &format!("Turn on 2 abilities for {}", "L".repeat(130)),
+    )
+    .await;
+    assert_eq!(
+        saved["result"]["items"].as_array().map(Vec::len),
+        Some(2),
+        "{saved}"
     );
     assert_eq!(
         choices(&f, MAIL_ADDRESS).await["picks"],

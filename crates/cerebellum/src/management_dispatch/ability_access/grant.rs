@@ -121,10 +121,8 @@ impl Call<'_> {
         }
     }
 
-    /// Ask the operator once to turn on every ability of `subject`, naming each
-    /// by its title. A batch whose titles don't all fit is refused before
-    /// anyone is asked. `Err(None)` means the request stopped during the
-    /// confirmation.
+    /// Ask the operator once to turn on every ability of `subject`. `Err(None)`
+    /// means the request stopped during the confirmation.
     async fn confirm(
         &self,
         subject: Subject<'_>,
@@ -134,15 +132,6 @@ impl Call<'_> {
             Some(fleet) => fleet.name(subject.agent_id).await,
             None => None,
         };
-        let fits = titles_that_fit(titles, name.as_deref());
-        // When not even the first title fits, no smaller batch would help, and
-        // the operator confirmation refuses the summary as it does for a
-        // single ability.
-        if (1..titles.len()).contains(&fits) {
-            let mut reply = invalid("/items", "invalid_value");
-            reply["detail"]["max"] = json!(fits);
-            return Err(Some(reply));
-        }
         let summary = match titles {
             [Named {
                 title,
@@ -566,15 +555,6 @@ fn refused_items(refused: Vec<(&str, Value)>) -> Value {
     reply
 }
 
-/// How many titles from the start of the list fit in one confirmation summary.
-fn titles_that_fit(titles: &[Named<'_>], name: Option<&str>) -> usize {
-    (1..=titles.len())
-        .take_while(|&count| {
-            summary(&titles[..count], name).chars().count() <= CONFIRM_SUMMARY_LIMIT
-        })
-        .count()
-}
-
 /// An ability in the confirmation, with whether its picks open every chat and
 /// the mail address it is for.
 #[derive(Clone, Copy)]
@@ -604,12 +584,30 @@ impl<'a> Named<'a> {
 
 const ALL_CHATS_PICKED: &str = " (all chats)";
 
-/// The confirmation summary, naming every ability: "Turn on Calendar,
-/// Contacts and Reminders for Lin". It never stands in a count for the names:
-/// the person must see what they turn on. It also says when every chat was
-/// picked: "Turn on Messages for Lin (all chats)", or next to the title when
-/// it names several abilities.
+/// The confirmation summary. It names every ability while the names fit: "Turn on
+/// Calendar, Contacts and Reminders for Lin". Otherwise it says how many there
+/// are, "Turn on 7 abilities for Lin", because the page that asks for the
+/// confirmation shows them all. One line for one check is better than several
+/// checks for one save.
 fn summary(titles: &[Named<'_>], name: Option<&str>) -> String {
+    let fits = |summary: &String| summary.chars().count() <= CONFIRM_SUMMARY_LIMIT;
+    let named = named_summary(titles, name);
+    if titles.len() < 2 || fits(&named) {
+        return named;
+    }
+    let count = format!("{} abilities", titles.len());
+    let counted = card_text::summary(&count, name);
+    if fits(&counted) {
+        counted
+    } else {
+        card_text::summary(&count, None)
+    }
+}
+
+/// The summary with every name. It also says when every chat was picked: "Turn
+/// on Messages for Lin (all chats)", or next to the title when it names several
+/// abilities.
+fn named_summary(titles: &[Named<'_>], name: Option<&str>) -> String {
     let note = |named: &Named<'_>| {
         if named.all_chats {
             ALL_CHATS_PICKED
@@ -642,10 +640,6 @@ mod tests {
         super::summary(&plain(titles), name)
     }
 
-    fn titles_that_fit(titles: &[&str], name: Option<&str>) -> usize {
-        super::titles_that_fit(&plain(titles), name)
-    }
-
     fn plain<'a>(titles: &[&'a str]) -> Vec<Named<'a>> {
         titles
             .iter()
@@ -676,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn a_summary_lists_every_title_and_never_counts_them() {
+    fn a_summary_names_every_ability_while_the_names_fit() {
         assert_eq!(
             summary(&["Calendar"], Some("Lin")),
             "Turn on Calendar for Lin"
@@ -689,17 +683,30 @@ mod tests {
             summary(&["Calendar", "Contacts", "Reminders"], Some("Lin")),
             "Turn on Calendar, Contacts and Reminders for Lin"
         );
-        let long = "x".repeat(60);
-        let titles = [long.as_str(); 16];
-        assert_eq!(summary(&titles, Some("Lin")).matches(&long).count(), 16);
-        assert_eq!(titles_that_fit(&titles, Some("Lin")), 2);
-        assert_eq!(titles_that_fit(&["x".repeat(200).as_str(), "y"], None), 0);
-        // Exactly at the limit the list still fits, and one more doesn't.
         let fits = "y".repeat(CONFIRM_SUMMARY_LIMIT - "Turn on  and x for Lin".len());
         let named = summary(&[fits.as_str(), "x"], Some("Lin"));
         assert_eq!(named.chars().count(), CONFIRM_SUMMARY_LIMIT);
         assert!(named.contains(&fits));
-        assert_eq!(titles_that_fit(&[&fits, "x"], Some("Lin")), 2);
-        assert_eq!(titles_that_fit(&[&fits, "xy"], Some("Lin")), 1);
+        // One character more, and the line says how many there are.
+        assert_eq!(
+            summary(&[&fits, "xy"], Some("Lin")),
+            "Turn on 2 abilities for Lin"
+        );
+    }
+
+    #[test]
+    fn a_summary_counts_the_abilities_when_their_names_do_not_fit() {
+        let long = "x".repeat(60);
+        assert_eq!(
+            summary(&[long.as_str(); 7], Some("Linda")),
+            "Turn on 7 abilities for Linda"
+        );
+        assert_eq!(
+            summary(&["Calendar", "Contacts"], Some(&"L".repeat(200))),
+            "Turn on 2 abilities for this Fonso"
+        );
+        // Nothing stands in for the name of a single ability.
+        let one = summary(&["x".repeat(200).as_str()], None);
+        assert!(one.chars().count() > CONFIRM_SUMMARY_LIMIT);
     }
 }
