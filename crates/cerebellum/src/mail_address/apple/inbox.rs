@@ -19,6 +19,7 @@ pub(super) struct Kept {
     /// The same mails in the order of their positions. A mail without a
     /// received time has no place in that order and is left out.
     mails: Vec<Listed>,
+    without_date: usize,
     /// The first half of a newer list, whose question ended before Mail had given
     /// the rest. The next question goes on from here. With a very large inbox no
     /// single question might have the time for all of it.
@@ -91,6 +92,7 @@ impl Kept {
     }
 
     fn keep(&mut self, inbox: &Inbox, numbers: Vec<u64>, dates: Vec<Option<i64>>) {
+        self.without_date = dates.iter().filter(|date| date.is_none()).count();
         let mut key = MailKey {
             account: inbox.account.clone(),
             number: 0,
@@ -112,6 +114,10 @@ impl Kept {
         self.mails.sort_unstable();
         self.mails.dedup();
         self.numbers = numbers;
+    }
+
+    pub(super) fn without_date(&self) -> usize {
+        self.without_date
     }
 
     pub(super) fn within(&self, query: PageQuery) -> impl Iterator<Item = Listed> + '_ {

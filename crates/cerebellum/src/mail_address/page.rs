@@ -85,6 +85,7 @@ pub(crate) struct Page {
     entries: Vec<Entry>,
     exhausted: bool,
     resume: Option<Position>,
+    without_date: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,7 +136,17 @@ impl Page {
             entries,
             exhausted,
             resume,
+            without_date: 0,
         })
+    }
+
+    pub(crate) fn with_undated_mail(mut self, count: usize) -> Self {
+        self.without_date = count;
+        self
+    }
+
+    pub(super) fn without_date(&self) -> usize {
+        self.without_date
     }
 
     pub(super) fn answers(&self, query: PageQuery) -> bool {

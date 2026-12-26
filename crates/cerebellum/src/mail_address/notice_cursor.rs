@@ -11,7 +11,8 @@ use super::{
     InboxMail,
 };
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+const LEGACY_VERSION: u8 = 1;
 /// Keeps the longest cursor within the 16 KiB the tool accepts.
 pub(super) const MAX_SEEN: usize = 1_000;
 const HASH_BYTES: usize = 8;
@@ -58,8 +59,9 @@ pub(super) struct Pass {
     /// What the first pass meets was there before anyone asked, so it is
     /// remembered but not counted.
     pub first: bool,
-    /// The second in which the pass began. Mail received in it or later is left
-    /// for a later pass, so mail that keeps arriving can't prolong this one.
+    pub(super) started: i64,
+    /// Starts at `started` but can shrink after a clock correction. Mail at or
+    /// beyond this second is left for a later pass.
     pub bound: i64,
     pub position: Option<Position>,
     /// The newest received time of any mail passed, also of mail for others.
@@ -70,6 +72,7 @@ impl Pass {
     pub(super) fn begin(first: bool, call_second: i64) -> Self {
         Self {
             first,
+            started: call_second,
             bound: call_second,
             position: None,
             newest_second: None,
@@ -80,6 +83,8 @@ impl Pass {
 pub(super) struct Memory {
     /// The oldest received time that can still be new.
     pub floor: i64,
+    /// The start of the last finished pass, if a cursor has recorded it.
+    pub(super) previous_start: Option<i64>,
     /// The mail for the address met so far, with the newest received time of
     /// any copy. Mail older than the floor is no longer needed here.
     pub seen: BTreeMap<MailHash, i64>,
@@ -99,6 +104,7 @@ impl Memory {
         let mut bytes = vec![VERSION];
         bytes.extend(grant.bytes());
         bytes.extend(self.floor.to_be_bytes());
+        bytes.extend(self.previous_start.unwrap_or(i64::MIN).to_be_bytes());
         match &self.pass {
             None => bytes.push(0),
             Some(pass) => {
@@ -110,6 +116,7 @@ impl Memory {
                         | flag(pass.newest_second.is_some(), HAS_NEWEST),
                 );
                 bytes.extend(pass.bound.to_be_bytes());
+                bytes.extend(pass.started.to_be_bytes());
                 if let Some(position) = pass.position {
                     bytes.extend(position.received_second.to_be_bytes());
                     bytes.extend(position.tie_breaker);
@@ -139,29 +146,47 @@ impl Memory {
     pub(super) fn decode(grant: &GrantDigest, cursor: &str) -> Option<Self> {
         let bytes = URL_SAFE_NO_PAD.decode(cursor).ok()?;
         let mut rest = Rest(&bytes);
-        if rest.take()? != [VERSION] || rest.take::<GRANT_DIGEST_BYTES>()? != grant.bytes() {
+        let [version] = rest.take()?;
+        if !matches!(version, VERSION | LEGACY_VERSION)
+            || rest.take::<GRANT_DIGEST_BYTES>()? != grant.bytes()
+        {
             return None;
         }
         let floor = rest.second()?;
+        let previous_start = if version == VERSION {
+            let second = rest.second()?;
+            (second != i64::MIN).then_some(second)
+        } else {
+            None
+        };
         let [flags] = rest.take()?;
         let pass = match flags {
             0 => None,
             _ if flags & UNFINISHED == 0 || flags >= HAS_NEWEST << 1 => return None,
-            _ => Some(Pass {
-                first: flags & FIRST != 0,
-                bound: rest.second()?,
-                position: match flags & HAS_POSITION {
-                    0 => None,
-                    _ => Some(Position {
-                        received_second: rest.second()?,
-                        tie_breaker: rest.take()?,
-                    }),
-                },
-                newest_second: match flags & HAS_NEWEST {
-                    0 => None,
-                    _ => Some(rest.second()?),
-                },
-            }),
+            _ => {
+                let bound = rest.second()?;
+                let started = if version == VERSION {
+                    rest.second()?
+                } else {
+                    bound
+                };
+                Some(Pass {
+                    first: flags & FIRST != 0,
+                    bound,
+                    started,
+                    position: match flags & HAS_POSITION {
+                        0 => None,
+                        _ => Some(Position {
+                            received_second: rest.second()?,
+                            tie_breaker: rest.take()?,
+                        }),
+                    },
+                    newest_second: match flags & HAS_NEWEST {
+                        0 => None,
+                        _ => Some(rest.second()?),
+                    },
+                })
+            }
         };
         if rest.0.len() > MAX_SEEN * SEEN_BYTES {
             return None;
@@ -172,7 +197,12 @@ impl Memory {
             let behind_floor = u32::from_be_bytes(rest.take()?);
             seen.insert(hash, floor.checked_add(behind_floor.into())?);
         }
-        Some(Self { floor, seen, pass })
+        Some(Self {
+            floor,
+            previous_start,
+            seen,
+            pass,
+        })
     }
 }
 
